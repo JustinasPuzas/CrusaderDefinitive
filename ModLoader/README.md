@@ -6,12 +6,22 @@ Close Crusader before changing mods. Select a mod, click **Enable mod** or **Dis
 
 | Project | Where to use it |
 | --- | --- |
-| Captain Duel | In a Steam multiplayer lobby or Custom Skirmish, choose **The Captain - Local Duel** from the custom lord picker. The host runs his strategy controller and can use their configured Terra adviser. |
-| The March Marshal | Pick him for an AI seat in Custom Skirmish or a regular private lobby. His adaptive strategy starts automatically and you keep your settlement. The same loader entry supplies the F5 LAN 2v1 and optional F6 player-seat takeover. |
-| Frontier Lords | In **Lords**, enable all four native opponents with one switch. **View guide** lets you explore the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper individually. |
+| Frontier Lords | One switch installs the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper with their 2.0.1 controller. Each opponent runs its own strategy in a player controller. Choose them for CPU seats in Custom Skirmish or a private Steam lobby. **View guide** explores each lord's portrait and play style. |
 | Large Terrain Editor | Open a saved 800 map in the editor and press F8 for the experimental terrain tools. |
 | Skirmish Map Generator | Choose a layout and an optional seed under **Generate map**, then open the saved map in Custom Skirmish or Multiplayer. |
 | Warden Skirmish | Click **Run skirmish** to run the separate simulator and view the resulting battle replay. |
+
+## Installing Frontier Lords 2.0
+
+Extract the entire **Frontier Lords.zip** or **Crusader Mod Loader - Steam.zip** into a writable folder. Both include the complete loader. Open **Crusader Mod Loader.cmd**, choose **Lords → Frontier Lords**, then **Enable mod** or **Update and enable**. Close and reopen any older loader window after extracting the release so it uses the new catalog.
+
+The installer keeps existing Frontier profiles, castles, portraits and extra player files. Missing release files are added. Disabling parks the profiles and controller together for later use. Previous per-lord receipts and disabled locations are reused. The controller retains the old `BepInEx/plugins/CaptainDuel` directory for upgrades.
+
+Enabling the pack moves the old Captain, March Marshal, Iron Warden, Kestrel, Sapper, Twinwall Sapper and Twinwall Marshal profiles out of the normal picker. Copies in renamed folders are detected by their profile filenames. Retired profiles, old controller binaries and their edits are backed up under `.crusader-mod-loader/frontier-migrations/<transaction>/` on the game or player-profile drive. A failed operation rolls the completed moves back. Third-party profiles and plugins keep their own entries.
+
+The bundled 1600 scenarios retain their published maps, runtime and opponent assets. **Host 1600 through Steam** can temporarily require those scenarios' original lord profiles in the picker. Enabling Frontier Lords again archives those copies. Source assets used by Warden Skirmish and the 1600 tools are included in the release.
+
+New custom lords require an explicit entry in the Frontier controller's roster and loader pack before receiving this strategy logic. The controller's four-lord roster is an explicit opt-in.
 
 ## Playing generated maps
 
@@ -31,7 +41,7 @@ Use **Import mod** to copy a package into the project's `Mods` folder. You can a
 
 The manager recognizes the built-in mods by their existing game and profile locations. Disabling parks the selected plugin or lord folders in `.crusader-mod-loader/disabled` on the same drive. Enabling restores those exact files, including local edits. Shared BepInEx files stay installed for other plugins. **Show file locations** identifies incomplete installs and name collisions.
 
-The launcher uses Windows Python 3, with Tk for native file pickers. Fonts and artwork are bundled for offline use. The two built-in game plugins require Crusader DE 2.8.2 and the .NET Framework 4 x64 compiler for a fresh build. The loader verifies the bundled BepInEx 5.4.23.4 runtime before installing it.
+The launcher uses Windows Python 3, with Tk for native file pickers. Fonts and artwork are bundled for offline use. The game plugins require Crusader DE 2.8.2 and the .NET Framework 4 x64 compiler for a fresh build. The loader verifies the bundled BepInEx 5.4.23.4 runtime before installing it.
 
 ## Author an interactive mod page
 
@@ -70,6 +80,4 @@ Create a private **Multiplayer → Co-op** lobby, select a 1600 user map, and in
 
 The host shares active BepInEx plugin payloads and custom lord files. The guest's extra plugins and lords are parked for the session. Exiting the synced game restores the guest's original files. If that process is interrupted, close Crusader, reopen the loader and click **Restore my mods**. The sync pack limit is 256 MiB and 4,096 files. Mods that depend on external services, patchers, or configuration outside the plugin folders keep those dependencies on each PC.
 
-For a match against the Captain, enable **Captain Duel** in the host's loader. If it shows **Update available**, click **Update and enable Captain** before launching. In a fresh multiplayer skirmish, use the custom lord picker to add one **The Captain - Local Duel** to an AI seat and give him at least one opponent. Start once your friend has rejoined with matching mods. **Steam match · The Captain** confirms the controller is active. The host runs the configured Terra adviser. Guests receive the Captain's orders through Steam.
-
-For a private **Co-op** or **Co-op Extreme** skirmish, leave both human seats available and put the Captain on the enemy side. To give him the adaptive Marshal as an ally, choose **The March Marshal** and choose a map with at least four starting positions. [Captain co-op setup](../Mods/CaptainDuel/README.md#co-op-and-co-op-extreme)
+For a regular match, enable **Frontier Lords**, choose the four Frontier opponents for CPU seats, set teams and start after your friend has matching mods. Each selected Frontier opponent runs its own player controller. The host runs the strategy helpers and sends their orders over Steam. An optional host adviser uses the Frontier configuration described in the controller guide.

@@ -11,7 +11,7 @@ import lobby_helper
 import steam_scenarios
 from lobby_sync import BRIDGE, SYNC, apply_pack, describe, prepare, restore, session_file, snapshot, validate_manifest, write_pack
 from manager import DATA, GAME_EXE, Installation, captain, file_version, find_game
-from packages import builtins
+from packages import ROOT, FRONTIER_LORDS, frontier_lords
 
 
 class LobbySyncTest(unittest.TestCase):
@@ -201,7 +201,7 @@ class LobbySyncTest(unittest.TestCase):
         for name in ("A.dll", "B.dll"):
             self.assertEqual((self.guest.game / "BepInEx/plugins" / name).read_bytes(), b"original")
 
-    def test_prepare_new_guest_and_upgrade_legacy_captain(self):
+    def test_prepare_new_guest_and_upgrade_frontier_controller(self):
         real = find_game()
         if not (real / GAME_EXE).exists():
             self.skipTest("Crusader game assemblies unavailable")
@@ -210,40 +210,34 @@ class LobbySyncTest(unittest.TestCase):
         prepare(self.host)
         self.assertTrue((self.host.game / "BepInEx/plugins" / BRIDGE).read_bytes().startswith(b"MZ"))
         self.assertEqual(describe(self.host), [])
-        mod = builtins()[0]
-        runtime, _ = self.host.paths(mod, mod.units[0])
-        lord, _ = self.host.paths(mod, mod.units[1])
-        for n in ("CaptainDuel.dll", "CaptainPeer.exe"):
-            self.put(runtime / n, b"old")
-        for n in ("The Captain - Local Duel.lordjson", "Duel keep.aivjson"):
-            self.put(lord / n, b"edited")
-        self.assertEqual(self.host.status(mod), "Update available")
-        # The earlier release can also have every expected filename and still run
-        # a controller that only handles local skirmishes and private F8 games.
-        for n in mod.units[0].files:
-            self.put(runtime / n, b"old")
-        for n in mod.units[1].files:
-            self.put(lord / n, b"edited")
-        self.put(runtime / "captain-install.json", b"[]")
+        mod = frontier_lords(ROOT / "CustomLords")
+        runtime, _ = self.host.paths(mod, mod.units[-1])
+        for name in mod.units[-1].files:
+            self.put(runtime / name, b"old")
+        lord, _ = self.host.paths(mod, mod.units[0])
+        for name in mod.units[0].files:
+            self.put(lord / name, b"edited")
+        retired = self.host.profile / "CustomLords/The Captain - Local Duel/The Captain - Local Duel.lordjson"
+        self.put(retired, b"edited legacy profile")
         self.assertEqual(self.host.status(mod), "Update available")
         self.host.change(mod, False)
         self.assertFalse(runtime.exists())
-        self.assertFalse(lord.exists())
-        self.assertEqual(self.host.status(mod), "Update available")
         self.host.change(mod, True)
         self.assertEqual(self.host.status(mod), "Enabled")
         self.assertEqual(file_version(runtime / "CaptainDuel.dll"), tuple(map(int, captain.PLUGIN_VERSION.split("."))))
-        self.assertEqual((lord / "Duel keep.aivjson").read_bytes(), b"edited")
+        for name in mod.units[0].files:
+            self.assertEqual((lord / name).read_bytes(), b"edited")
+        self.assertFalse(retired.exists())
         sig, units = write_pack(self.host, self.file)
-        self.assertEqual(set(next(u for u in units if u["area"] == "plugins")["files"]), set(mod.units[0].files))
-        self.assertEqual(set(next(u for u in units if u["area"] == "lords")["files"]), set(mod.units[1].files))
+        self.assertEqual({u["name"] for u in units if u["area"] == "lords"}, set(FRONTIER_LORDS))
+        self.assertEqual(set(next(u for u in units if u["area"] == "plugins")["files"]), set(mod.units[-1].files))
         self.assertTrue((self.host.game / SYNC / "helper.txt").is_file())
         shutil.copyfile(self.host.game / DATA / "Plugins/x86_64/CrusaderDE.dll",
                         self.guest.game / DATA / "Plugins/x86_64/CrusaderDE.dll")
         apply_pack(self.guest, self.file, sig)
-        guest_runtime, _ = self.guest.paths(mod, mod.units[0])
+        guest_runtime, _ = self.guest.paths(mod, mod.units[-1])
         self.assertEqual(self.guest.status(mod), "Enabled")
-        for name in mod.units[0].files:
+        for name in mod.units[-1].files:
             self.assertEqual((runtime / name).read_bytes(), (guest_runtime / name).read_bytes())
         restore(self.guest)
         self.assertEqual(self.guest.status(mod), "Available")

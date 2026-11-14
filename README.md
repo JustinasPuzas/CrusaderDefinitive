@@ -1,6 +1,6 @@
 # Crusader Definitive
 
-Open **Crusader Mod Loader.cmd** to manage mods and launch Stronghold Crusader Definitive Edition. The host can select Captain Duel and invite friends through a regular Steam lobby. The [loader guide](ModLoader/README.md) covers installation, downloads and rejoining.
+Open **Crusader Mod Loader.cmd** to manage mods and launch Stronghold Crusader Definitive Edition. Enable **Frontier Lords** once, then add your custom opponents in the normal game picker. The [Frontier project notes](Mods/CaptainDuel/README.md) cover the four lords, match modes, team leadership and castle planning. The [loader guide](ModLoader/README.md) covers installation, downloads and rejoining.
 
 | Directory | Put your work here |
 | --- | --- |
@@ -9,7 +9,7 @@ Open **Crusader Mod Loader.cmd** to manage mods and launch Stronghold Crusader D
 | [Mods](Mods) | One directory per mod or tool, including Captain Duel, Player Skirmish and Large Maps. Place importable DLL or ZIP packages directly in this folder. |
 | [Shared game API](Shared/README.md) | Read maps, lord assets, terrain, troops and economies. Place buildings, move troops, step offline games and synchronize multiplayer orders. |
 
-To add a lord, create `CustomLords/<lord name>/` with one `.lordjson`, any `.aivjson` castle layouts, and an optional PNG portrait. Refresh the loader to see it under **Lords**. The four Frontier Lords share one switch and retain individual illustrated guides. The native March Marshal has its own entry. The Captain's profile installs alongside his controller.
+The current playable Frontier roster is the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper. Each selected enemy seat runs a player controller throughout the match. The roster and specialties live in [FrontierLords.cs](Shared/Game/FrontierLords.cs). The [project notes](Mods/CaptainDuel/README.md#adding-a-future-frontier-lord) describe how to add another member. Ordinary imported custom lords and Firefly lords keep their existing behavior.
 
 ## Working in parallel
 

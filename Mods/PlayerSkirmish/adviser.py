@@ -1,4 +1,4 @@
-"""Relay a fresh Captain battlefield snapshot to one signed-in Codex Terra chat."""
+"""Advise a Frontier team through signed-in Codex, or use a legacy Captain chat."""
 import argparse
 from collections import Counter
 import json
@@ -27,6 +27,161 @@ PALETTE = [(66,57,51),(187,158,109),(107,146,86),(149,126,110),(58,127,241),
 SCHEMA = {"type":"object","properties":{"posture":{"type":"string","enum":POSTURES},
           "focus":{"type":"string","enum":FOCUSES},"reason":{"type":"string"}},
           "required":["posture","focus","reason"],"additionalProperties":False}
+MILESTONES = ["economy", "outer_wall", "muster", "relief", "automatic"]
+MODELS = {"luna": "gpt-6-luna", "terra": "gpt-6.1-terra"}
+FRONTIER_SCHEMA = dict(SCHEMA, properties=dict(SCHEMA["properties"],
+    milestone={"type": "string", "enum": MILESTONES}),
+    required=["posture", "focus", "milestone", "reason"])
+FRONTIER_MAX_AGE = 24000
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class FrontierSchedule:
+    """Choose bounded inference times without holding up the simulation."""
+    def __init__(self, mode):
+        if mode not in ("local", "luna", "terra", "both"):
+            raise ValueError("Unknown Frontier adviser mode")
+        self.mode = mode
+        self.last_time = None
+        self.last_tick = None
+        self.last_terra = None
+        self.retry_at = 0
+        self.threats = set()
+        self.stage = 0
+        self.peace = None
+        self.pending = set()
+
+    def choose(self, state, now):
+        threats = set(state.get("threatenedKeeps", []))
+        if threats - self.threats:
+            self.pending.add("a team keep is threatened")
+        self.threats = threats
+        stage = state.get("growthStage", 0)
+        if stage > self.stage:
+            self.pending.add("the team reached an outer perimeter milestone")
+        self.stage = stage
+        peace = state.get("peaceTicksRemaining", 0) > 0
+        if self.peace is True and not peace:
+            self.pending.add("peacetime ended")
+        self.peace = peace
+        if self.mode == "local" or not state.get("leader") or now < self.retry_at:
+            return None
+        elapsed = float("inf") if self.last_time is None else now - self.last_time
+        ticks = float("inf") if self.last_tick is None else state["tick"] - self.last_tick
+        if elapsed < 45 or ticks < 1200:
+            return None
+        if self.pending and self.mode in ("terra", "both") and (self.last_terra is None or now-self.last_terra >= 90):
+            return "terra"
+        if elapsed >= 180 and ticks >= 7200:
+            return "terra" if self.mode == "terra" else "luna"
+        return None
+
+    def record(self, source, state, now, success):
+        self.last_time, self.last_tick = now, state["tick"]
+        if source == "terra":
+            self.last_terra = now
+            if success:
+                self.pending.clear()
+        if not success:
+            self.retry_at = now + 120
+
+
+def frontier_packet(state, source):
+    fields = ("match", "tick", "seat", "team", "frontier", "adviser", "phase", "posture", "focus",
+              "milestone", "growthStage", "enclosed", "alliedSeats", "threatenedKeeps", "gold", "food",
+              "wood", "stone", "population", "housing", "nearKeep", "peaceMinutes", "peaceTicksRemaining",
+              "sincePeaceEnded", "ironMines", "bakeries", "peasantsAvailable", "adviceSource", "appliedTick")
+    data = {key: state[key] for key in fields if key in state}
+    armies = {}
+    for owner, kind, x, y in state.get("units", []):
+        armies.setdefault(owner, Counter())[NAMES.get(kind, "unit " + str(kind))] += 1
+    data["armiesBySeat"] = armies
+    data["keeps"] = [b for b in state.get("buildings", []) if 40 <= b[1] <= 44]
+    job = "Review a major team decision" if source == "terra" else "Choose the next routine economic and military priority"
+    return (job + " for a Frontier lord team in Stronghold Crusader. You advise only this match and team. "
+            "The elected leader shares the resulting plan with its teammates. The current snapshot supersedes earlier observations. "
+            "Allied seats are listed explicitly. On the attached map blue is the leader, and other seats have distinct colors. "
+            "Use the packet alone to identify allies and enemies. Do not use tools, read files or change anything. "
+            "Choose one posture (balanced, fortify, raid, assault), recruitment focus (balanced, mobile, ranged, heavy), "
+            "and milestone. economy grows sustainable food, housing and income; outer_wall extends the shared perimeter "
+            "when its economy and stone permit; muster prepares the field army; relief protects a threatened ally and "
+            "helps it rebuild; automatic lets the local controller choose. The local controller pays all costs, checks "
+            "terrain and handles emergencies. During peace it builds and trades, with recruitment and combat after peace. "
+            "There are 2,400 game ticks per game minute. Give one short reason based on observed resources and threats. "
+            "Return only the schema JSON.\n" + json.dumps(data, separators=(",", ":")))
+
+
+def run_codex(command, message, folder, stop, timeout=90):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding="utf-8", errors="replace", cwd=folder,
+                          creationflags=NO_WINDOW) as child:
+        deadline = time.monotonic() + timeout
+        while not stop.is_set() and time.monotonic() < deadline:
+            try:
+                stdout, stderr = child.communicate(message, timeout=0.5)
+                return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                message = None
+        child.kill()
+        child.communicate()
+        raise RuntimeError("Match ended or adviser timed out.")
+
+
+def current_frontier_reply(state, latest, modified):
+    return (all(latest.get(key) == state.get(key) for key in ("match", "team", "seat", "adviser"))
+            and latest.get("leader") is True
+            and 0 <= latest["tick"] - state["tick"] <= FRONTIER_MAX_AGE
+            and latest.get("appliedTick", -1) < state["tick"]
+            and (latest.get("peaceTicksRemaining", 0) > 0) == (state.get("peaceTicksRemaining", 0) > 0)
+            and time.time() - modified <= 60)
+
+
+def relay_frontier(exe, source, state, folder, stop):
+    if (source not in MODELS or not state.get("leader") or
+            state.get("adviser") not in (source, "both")):
+        raise ValueError("Only the elected team leader can request its configured adviser")
+    session = folder / (source + "-session.txt")
+    with tempfile.TemporaryDirectory(prefix=source + "-advice-", dir=folder) as work:
+        stage = Path(work)
+        image, schema, answer = (stage / name for name in ("map.png", "schema.json", "answer.json"))
+        draw_map(state, image)
+        schema.write_text(json.dumps(FRONTIER_SCHEMA), encoding="utf-8")
+        # Ignore optional desktop integrations. Authentication still uses the signed-in CLI account.
+        command = [exe, "exec", "--ignore-user-config", "-s", "read-only"]
+        active = None
+        if session.exists():
+            active = str(uuid.UUID(session.read_text(encoding="ascii").strip()))
+            command += ["resume"]
+        command += ["--json", "--skip-git-repo-check", "-m", MODELS[source],
+                    "-c", 'model_reasoning_effort="low"', "-i", str(image),
+                    "--output-schema", str(schema), "-o", str(answer)]
+        if active:
+            command += [active]
+        command += ["-"]
+        result = run_codex(command, frontier_packet(state, source), folder, stop)
+        if result.returncode or not answer.is_file():
+            raise RuntimeError(result.stderr[-1400:] or "Codex returned no plan")
+        plan = json.loads(answer.read_text(encoding="utf-8-sig"))
+        if (plan.get("posture") not in POSTURES or plan.get("focus") not in FOCUSES or
+                plan.get("milestone") not in MILESTONES or not isinstance(plan.get("reason"), str)):
+            raise ValueError("Unknown Frontier strategy from Codex")
+        for line in result.stdout.splitlines():
+            event = json.loads(line)
+            if event.get("type") == "thread.started":
+                session.write_text(str(uuid.UUID(event["thread_id"])), encoding="ascii")
+                break
+        statefile = folder / "state.json"
+        latest = json.loads(statefile.read_text(encoding="utf-8-sig"))
+        if stop.is_set() or not current_frontier_reply(state, latest, statefile.stat().st_mtime):
+            print("Discarded an outdated team plan.", flush=True)
+            return False
+        plan.update(match=state["match"], team=state["team"], seat=state["seat"], tick=state["tick"], source=source)
+        pending = folder / "plan.pending"
+        pending.write_text(json.dumps(plan), encoding="utf-8")
+        os.replace(pending, folder / "plan.json")
+        print("Team {} | {} | tick {} | {} / {} / {}".format(
+            state["team"], source, state["tick"], plan["posture"], plan["focus"], plan["milestone"]), flush=True)
+        return True
 
 
 def draw_map(state, path):
@@ -143,27 +298,121 @@ def relay(exe, chat, state, folder, stop):
         return True
 
 
+def find_codex():
+    exe = shutil.which("codex.exe")
+    if exe:
+        return exe
+    bins = (Path(os.environ["LOCALAPPDATA"]) / "OpenAI/Codex/bin").glob("*/codex.exe")
+    return next((str(p) for p in sorted(bins, key=lambda p: p.stat().st_mtime, reverse=True)), None)
+
+
+def watch_parent(parent, stop):
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x00100000, False, parent)
+    if not handle:
+        stop.set()
+        return
+
+    def watch():
+        try:
+            kernel.WaitForSingleObject(ctypes.c_void_p(handle), 0xffffffff)
+        finally:
+            stop.set()
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def run_frontier(exe, match, team, mode, parent, once=False):
+    if mode == "local":
+        return
+    import msvcrt
+    folder = ROOT / match / ("team-" + str(team))
+    folder.mkdir(parents=True, exist_ok=True)
+    # Each team owns its lock and its two CLI sessions. Other matches and teams can run concurrently.
+    with (folder / "wrapper.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return
+        stop = threading.Event()
+        watch_parent(parent, stop)
+        lease = folder / "listening"
+
+        def heartbeat():
+            while not stop.is_set():
+                lease.touch()
+                stop.wait(10)
+        thread = threading.Thread(target=heartbeat, daemon=True)
+        thread.start()
+        schedule = FrontierSchedule(mode)
+        statefile = folder / "state.json"
+        started = time.time()
+        try:
+            print("Frontier team {} adviser ready ({})".format(team, mode), flush=True)
+            while not stop.is_set():
+                if statefile.exists() and statefile.stat().st_mtime >= max(started-1, time.time()-60):
+                    try:
+                        state = json.loads(statefile.read_text(encoding="utf-8-sig"))
+                        if (state.get("match") != match or state.get("team") != team or
+                                state.get("adviser") != mode or not state.get("leader")):
+                            stop.wait(1)
+                            continue
+                        source = schedule.choose(state, time.monotonic())
+                        if source:
+                            success = False
+                            try:
+                                success = relay_frontier(exe, source, state, folder, stop)
+                            finally:
+                                schedule.record(source, state, time.monotonic(), success)
+                            if once and success:
+                                return
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                        print("Team {} adviser unavailable: {}".format(team, error), flush=True)
+                        if once:
+                            raise SystemExit(1)
+                stop.wait(1)
+        finally:
+            stop.set()
+            thread.join()
+            lease.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chat",help="Codex chat UUID to use and remember on this PC")
     parser.add_argument("--once",action="store_true",help="Exit after one decision")
     parser.add_argument("--match",help=argparse.SUPPRESS)
     parser.add_argument("--parent",type=int,help=argparse.SUPPRESS)
+    parser.add_argument("--frontier", action="store_true", help="Advise one elected Frontier team leader")
+    parser.add_argument("--team", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--mode", choices=("local", "luna", "terra", "both"), default="both",
+                        help="Frontier adviser selection (default: both)")
     args = parser.parse_args()
     if bool(args.match)!=bool(args.parent):
         parser.error("Match and parent are required together.")
     match=uuid.UUID(args.match).hex if args.match else None
     ROOT.mkdir(parents=True,exist_ok=True)
+    if args.frontier:
+        if not match or args.team is None or args.team < 0 or args.team > 8:
+            parser.error("A Frontier match, team (0-8) and parent process are required.")
+        if args.mode == "local":
+            return
+        exe = find_codex()
+        if not exe:
+            print("Codex CLI unavailable. The Frontier team continues with local decisions.", flush=True)
+            return
+        run_frontier(exe, match, args.team, args.mode, args.parent, args.once)
+        return
     config = ROOT/"terra-thread.txt"
     if args.chat:
         config.write_text(str(uuid.UUID(args.chat)),encoding="ascii")
     if not config.is_file():
         parser.error("Pass --chat followed by the UUID of your Captain strategy chat on this PC.")
     chat = str(uuid.UUID(config.read_text().strip()))
-    exe = shutil.which("codex.exe")
-    if not exe:
-        bins = (Path(os.environ["LOCALAPPDATA"])/"OpenAI/Codex/bin").glob("*/codex.exe")
-        exe = next((str(p) for p in sorted(bins,key=lambda p:p.stat().st_mtime,reverse=True)),None)
+    exe = find_codex()
     if not exe:
         parser.error("Sign in to Codex and add its CLI to PATH on the host PC.")
     # An OS lock also releases if the adviser is forcibly closed.

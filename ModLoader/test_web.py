@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import http.client
 import json
 import re
+import shutil
 from pathlib import Path
 import tempfile
 import threading
@@ -11,7 +12,7 @@ import zipfile
 from unittest.mock import patch
 
 from app import LibraryWindow, LocalServer
-from manager import DATA, GAME_EXE, Installation, import_mod
+from manager import DATA, GAME_EXE, Installation, find_game, import_mod
 from packages import library, lord_folder, package
 
 
@@ -53,7 +54,14 @@ class WebLibraryTests(unittest.TestCase):
     def test_installation_actions_and_stale_view(self):
         base = self.server.prefix
         self.assertEqual(self.request("GET", base + "api/state")[1]["game"], str(self.install.game))
-        with patch("manager.require_closed"):
+        native = self.install.game / DATA / "Plugins/x86_64/CrusaderDE.dll"
+        native.parent.mkdir(parents=True)
+        shutil.copyfile(find_game() / DATA / "Plugins/x86_64/CrusaderDE.dll", native)
+        def build(data, files, stage):
+            for name in ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py"):
+                files["game", "BepInEx/plugins/CaptainDuel/" + name] = b"frontier"
+        with patch("manager.require_closed"), patch("manager.captain.build", side_effect=build), \
+                patch("manager.file_version", return_value=(2, 0, 1, 0)):
             self.assertEqual(self.action("enable", key="frontier-lords")[0], 200)
             entries = self.request("GET", base + "api/state")[1]["mods"]
             pack = next(m for m in entries if m["key"] == "frontier-lords")

@@ -17,8 +17,8 @@ using CrusaderDE;
 using E=EngineInterface;
 
 #if !MARSHAL_PICKER
-[assembly: AssemblyFileVersion("1.8.1.0")]
-[BepInPlugin("local.captain.duel","Captain Duel","1.8.1")]
+[assembly: AssemblyFileVersion("2.0.1.0")]
+[BepInPlugin("local.captain.duel","Frontier Lords","2.0.1")]
 public sealed class CaptainDuelPlugin : BaseUnityPlugin
 #else
 internal static class CaptainDuelPlugin
@@ -60,7 +60,7 @@ internal static class CaptainDuelPlugin
         using(var sha=SHA256.Create())
         {
             if (!String.Equals(BitConverter.ToString(sha.ComputeHash(stream)).Replace("-",""),Crusader.Game.GameBuild.NativeSha256,StringComparison.OrdinalIgnoreCase))
-            { Notice="Captain Duel needs Crusader DE 2.8.2."; logger.LogWarning(Notice); return; }
+            { Notice="Frontier Lords requires Crusader DE 2.8.2."; logger.LogWarning(Notice); return; }
         }
         var patches=new Harmony("local.captain.duel");
         foreach(var type in typeof(CaptainDuelPlugin).Assembly.GetTypes())
@@ -71,11 +71,13 @@ internal static class CaptainDuelPlugin
 
     internal static void StartPeer(int seed,bool steam=false)
     {
-        foreach(int seat in Roster.Controllers) StartSeat(seed,seat,steam || Roster.Controllers.Count()>1);
+        string session=Guid.NewGuid().ToString("N");
+        string rules=Crusader.Game.FrontierLords.ReadRules();
+        foreach(int seat in Roster.Controllers) StartSeat(seed,seat,steam || Roster.Controllers.Count()>1,session,rules);
         if(!steam) E.DLL_StartMultiplayerGameSynced();
         Running=!steam; Starting=false; SeedPending=false; DuelFrame.Reset();
     }
-    private static void StartSeat(int seed,int seat,bool batch)
+    private static void StartSeat(int seed,int seat,bool batch,string session,string rules)
     {
         var listener=new TcpListener(IPAddress.Loopback,0);
         listener.Start(1);
@@ -83,10 +85,13 @@ internal static class CaptainDuelPlugin
         {
             string key=Guid.NewGuid().ToString("N");
             int port=((IPEndPoint)listener.LocalEndpoint).Port;
-            var peer=Process.Start(new ProcessStartInfo {
+            var launch=new ProcessStartInfo {
                 FileName=PeerPath,Arguments="\""+Data+"\" "+port+" "+key+(batch?" steam":" duel"),
                 UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(PeerPath)
-            });
+            };
+            launch.EnvironmentVariables["FRONTIER_SESSION"]=session;
+            launch.EnvironmentVariables["FRONTIER_TEAM_RULES"]=rules;
+            var peer=Process.Start(launch);
             processes.Add(peer);
             var pending=listener.BeginAcceptTcpClient(null,null);
             using (var wait=pending.AsyncWaitHandle) {
@@ -142,8 +147,11 @@ public sealed class DuelOverlay : MonoBehaviour
         if (CaptainDuelPlugin.Notice.Length>0) {
             if(GUI.Button(new Rect(12,12,Math.Min(Screen.width-24,700),52),CaptainDuelPlugin.Notice+"   [Dismiss]"))
                 CaptainDuelPlugin.Notice="";
-        } else if(SteamCaptain.Active && !CaptainDuelPlugin.Roster.HasMarshal) GUI.Box(new Rect(12,12,200,26),SteamCaptain.Mode+" · "+CaptainDuelPlugin.LeaderName);
-        else if(CaptainDuelPlugin.Running && !CaptainDuelPlugin.Roster.HasMarshal) GUI.Box(new Rect(12,12,190,26),"Local duel · "+CaptainDuelPlugin.LeaderName);
+        } else if((SteamCaptain.Active || CaptainDuelPlugin.Running) && !CaptainDuelPlugin.Roster.HasMarshal) {
+            int count=CaptainDuelPlugin.Roster.Controllers.Count();
+            string mode=SteamCaptain.Active ? SteamCaptain.Mode : "Custom Skirmish";
+            GUI.Box(new Rect((Screen.width-270)/2,5,270,26),mode+" · "+count+(count==1 ? " Frontier lord" : " Frontier lords"));
+        }
     }
 }
 
@@ -168,7 +176,11 @@ internal static class ChooseDuel
         var list=__instance.currentLobby.members;
         SortedDictionary<int,string> selected;
         try { selected=PickerSeats.Select(__instance.currentLobby,__instance); }
-        catch(InvalidDataException e) { CaptainDuelPlugin.Notice=e.Message; return false; }
+        catch(InvalidDataException e) {
+            CaptainDuelPlugin.Notice=e.Message;
+            if(FatControler.instance.GetComponent<DuelOverlay>()==null) FatControler.instance.gameObject.AddComponent<DuelOverlay>();
+            return false;
+        }
         if(selected.Count==0 || FRONT_Multiplayer.spectatorMode) return true;
         if(FatControler.instance.GetComponent<DuelOverlay>()==null)
             FatControler.instance.gameObject.AddComponent<DuelOverlay>();

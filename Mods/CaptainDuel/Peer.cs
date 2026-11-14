@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -114,6 +115,8 @@ internal static unsafe class PeerMatch
         var bot=marshal ? null : team ? new Captain(2,"player",true) :
             new Captain(roster.Captain,"opponent",false,roster.Opponents(),roster.AlliedCpuSeats());
         if(bot!=null) {
+            if(!team && FrontierLords.Names.Contains(roster.LeaderName))
+                bot.SetFrontier(roster.LeaderName,roster.FrontierParty(),roster.TeamOf(roster.Captain));
             bot.SetPeaceMinutes(peaceMinutes);
             bot.ConfigureArena(mapTitle,prebuilt);
             bot.StartConfiguredAdviser();

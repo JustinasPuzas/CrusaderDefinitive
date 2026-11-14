@@ -47,16 +47,22 @@ public sealed unsafe partial class Captain
 
     private void Recruit(int tick, E.PlayStateReturnData* hud)
     {
-        if(openStart && shared==null) {
+        if(openStart && shared==null && frontierName==null) {
             if(Count(counts,8)>0 && hud->peasants_available_for_troops>0 && hud->gold>=60) playerOrders.Recruit((Enums.eChimps)Assassin, 1);
             return;
         }
-        if(Count(counts,8)==0 || hud->peasants_available_for_troops<(tick<5000 ? 6 : 1)) return;
+        if(hud->peasants_available_for_troops<(tick<5000 && frontierName==null ? 6 : 1)) return;
         int reserve=tick<6000 ? 450 : hud->total_food<15 ? 75 : 20;
+        if(specialty==FrontierLords.Specialty.Armour && Count(counts,9)>0 && hud->gold>35 &&
+            hud->resources[20]>0 && hud->resources[24]>0 && tick%100==0) {
+            playerOrders.Recruit(Enums.eChimps.CHIMP_TYPE_PIKEMAN,1);
+            return;
+        }
         if(StockCrossbows && Count(counts,9)>0 && hud->resources[18]>0 && hud->resources[23]>0 && hud->gold>30 && tick%40!=0) {
             playerOrders.Recruit(Enums.eChimps.CHIMP_TYPE_XBOWMAN, 1);
             return;
         }
+        if(Count(counts,8)==0) return;
         int available=hud->gold-reserve;
         if(available<12) return;
         int guard=peaceMinutes>0 ? Math.Min(48,12+threatCount) : Math.Min(34,8+threatCount);
@@ -70,13 +76,18 @@ public sealed unsafe partial class Captain
             playerOrders.Recruit((Enums.eChimps)Bow, 1);
             return;
         }
+        if(frontierName!=null && available>=100 && tick%100==0 &&
+            (specialty==FrontierLords.Specialty.Food || heavyEnemies>=8 || focus=="ranged") && ownMix[1]<guard) {
+            playerOrders.Recruit((Enums.eChimps)Bow,1);
+            return;
+        }
         if(available<60 || Count(counts,108)==0) return;
-        if(focus=="mobile" && ownMix[2]<3 && available>=160 && tick%100==0)
+        if((focus=="mobile" || specialty==FrontierLords.Specialty.Cavalry || frontierName!=null && siegeEngines>=2) && ownMix[2]<(specialty==FrontierLords.Specialty.Cavalry?14:3) && available>=160 && tick%100==0)
             playerOrders.Recruit((Enums.eChimps)Horse, 1);
         else if(focus=="ranged" && ownMix[1]<4 && available>=150 && tick%100==0)
             playerOrders.Recruit((Enums.eChimps)Bow, 1);
         else
-            playerOrders.Recruit((Enums.eChimps)(tick%100<(focus=="heavy" ? 50 : 40) ? Sapper : Assassin), 1);
+            playerOrders.Recruit((Enums.eChimps)(tick%100<(specialty==FrontierLords.Specialty.Siege ? 70 : focus=="heavy" ? 50 : 40) ? Sapper : Assassin), 1);
     }
 
     private bool Riders(int tick,List<Soldier> ours,List<Soldier> foes)
@@ -163,7 +174,7 @@ public sealed unsafe partial class Captain
         if(reliefHomeGuard.Count>0) ours=ours.Where(u=>!reliefHomeGuard.Contains(u.Serial)).ToList();
         if(PostTowerWatch(tick,ours,foes,buildings)) return;
         if(reliefHomeGuard.Count>0) ours=ours.Where(u=>!towerWatch.Contains(u.Serial)).ToList();
-        if(openStart && openTarget!=null) {
+        if(openStart && openTarget!=null && frontierName==null) {
             if(tick<nextAssault) return;
             var party=ours.Where(u=>u.Type==Assassin).Take(500).ToList();
             if(party.Count==0 || !committed && party.Count<(peaceEndTick>0 ? 42 : 18)) return;
@@ -190,9 +201,10 @@ public sealed unsafe partial class Captain
         if(assaultSeat!=enemy.Owner) {
             assaultSeat=enemy.Owner; firstBarrierDistance=0; committed=false; charging.Clear();
         }
-        var force=ours.Where(u=>u.Type==Sapper || u.Type==Assassin || u.Type==24 || u.Type==85).Take(500).ToList();
+        var force=ours.Where(u=>u.Type==Sapper || u.Type==Assassin || u.Type==24 || u.Type==85 || frontierName!=null && u.Type==25).Take(500).ToList();
         int threshold=posture=="assault" ? 36 : posture=="fortify" && threatCount>=8 ? 46 : 42;
         if(peaceEndTick>0 && opponents.Count>1) threshold=78;
+        if(frontierMilestone=="muster") threshold=Math.Max(96,threshold);
         if(force.Count==0 || (!committed && force.Count<threshold)) { Riders(tick,ours,foes); return; }
         committed=true;
         InviteSiege(tick,enemy.Owner,keeps,hud);

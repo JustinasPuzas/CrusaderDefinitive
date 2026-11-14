@@ -194,6 +194,7 @@ public sealed unsafe partial class Captain
             wanted=Math.Max(8,Math.Max((3*pressure+1)/2,baseline));
         }
         // A reserve still marching home cannot cover a fresh dispatch.
+        if(frontierMilestone=="relief" && pressure>0) wanted+=field.Count/12;
         var available=field.Where(u=>!reliefHomeGuard.Contains(u.Serial));
         if(returning.Count>0) available=available.Where(u=>reliefParty.Contains(u.Serial));
         var force = available.OrderByDescending(u=>threat.Keep.Owner==reliefSeat && reliefParty.Contains(u.Serial))
@@ -213,7 +214,7 @@ public sealed unsafe partial class Captain
     private void InviteSiege(int tick, int target, List<Building> keeps, E.PlayStateReturnData* hud)
     {
         keeps=keeps.Where(k=>!NeedsRelief(k.Owner)).ToList();
-        if (keeps.Count == 0 || tick < nextJointAttack || !Opposes(target)) return;
+        if (frontierName!=null && !frontierLeader || keeps.Count == 0 || tick < nextJointAttack || !Opposes(target)) return;
         int index = opponents.Where(s => hud->lord_alive[s-1] != 0).OrderBy(s => s).ToList().IndexOf(target);
         if (index < 0 || index >= 6) return;
         foreach (var keep in keeps)

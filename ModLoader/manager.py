@@ -9,9 +9,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
 
-from packages import CAPTAIN, LIBRARY, adaptive_marshal, frontier_lords, check_overlap, library, lord_folder, package
+from packages import LIBRARY, RETIRED_LORDS, frontier_lords, check_overlap, library, lord_folder, package
 
 from Mods.CaptainDuel import setup as captain
 from Mods.LargeMaps.editor_plugin import compile_plugin
@@ -73,7 +74,7 @@ def import_mod(source, folder=LIBRARY):
         others, _ = library(folder)
         if target.exists() and target.read_bytes() == staged.read_bytes():
             for item in others:
-                if item.key == mod.key or item.companion == target:
+                if item.key == mod.key:
                     return item.key
         check_overlap(mod, others)
         if target.exists():
@@ -100,8 +101,8 @@ def require_closed(game):
             raise ValueError("Close Crusader, then try again. The game loads mods at startup.")
 
 
-def runtime_files(game):
-    files = get_loader()
+def runtime_files(game, loader=None):
+    files = get_loader(loader)
     for (_, name), payload in files.items():
         target = game / name
         if not target.exists() or target.read_bytes() == payload:
@@ -118,24 +119,6 @@ def runtime_files(game):
 
 
 def payloads(mod, game, stage, runtime):
-    if mod.companion:
-        profile, controller = lord_folder(mod.source), package(mod.companion)
-        if adaptive_marshal(profile, controller) != mod:
-            raise ValueError("The March Marshal package changed. Refresh the library.")
-        result = payloads(controller, game, stage, runtime)
-        result.update({(1, name): (profile.source / name).read_bytes() for name in profile.units[0].files})
-        return result
-    if mod.roster:
-        if frontier_lords(mod.source) != mod:
-            raise ValueError("The lord pack changed. Refresh the library and try again.")
-        return {(index, name): (folder / name).read_bytes() for index, folder in enumerate(mod.roster)
-                for name in mod.units[index].files}
-    if mod.key == "captain":
-        binaries = dict(runtime)
-        captain.build(game / DATA, binaries, stage)
-        result = {(0, name): binaries["game", mod.units[0].name + "/" + name] for name in mod.units[0].files}
-        result.update({(1, name): data for name, data in captain.lord_files().items()})
-        return result
     if mod.key == "terrain":
         for (_, name), contents in runtime.items():
             if name.startswith("BepInEx/core/"):
@@ -165,16 +148,23 @@ def payloads(mod, game, stage, runtime):
 
 
 class Installation:
-    def __init__(self, game, profile=None):
+    def __init__(self, game, profile=None, loader=None):
         self.game = Path(game).resolve()
         self.profile = (profile or default_profile()).resolve()
         self.bases = {"game": self.game, "lords": self.profile}
+        self.loader = loader
 
     def paths(self, mod, unit):
         base = self.bases[unit.area]
         live_root = base / "CustomLords" if unit.area == "lords" else base
         active = live_root / unit.name
         parked = base / STORE / "disabled" / (unit.owner or mod.key) / unit.name
+        if mod.key == "frontier-lords" and unit.area == "lords" and not active.exists() and not parked.exists():
+            previous = list((base / STORE / "disabled").glob("*/" + unit.name))
+            if len(previous) > 1:
+                raise ValueError("Multiple disabled copies need attention: " + unit.name)
+            if previous:
+                parked = previous[0]
         for path in (active, parked):
             if path.resolve() != path:
                 raise ValueError("A linked mod path needs manual attention: " + str(path))
@@ -209,24 +199,21 @@ class Installation:
         states = set()
         for index, unit in enumerate(mod.units):
             state = self.unit_state(mod, unit)
-            if (unit.owner or mod.key).startswith(("import-", "source-lord-")) and state != "Available" and not self.receipt(mod, index).is_file():
+            if mod.key != "frontier-lords" and (unit.owner or mod.key).startswith(("import-", "source-lord-")) and state != "Available" and not self.receipt(mod, index).is_file():
                 return "Conflict"
             states.add(state)
-        if mod.companion and "Conflict" not in states and "Incomplete" not in states:
-            active, parked = self.paths(mod, mod.units[0])
-            binary = (active if active.exists() else parked) / "MarchMarshal.dll"
-            if binary.is_file() and file_version(binary) < (1, 2, 0, 0):
+        if mod.key == "frontier-lords":
+            if "Conflict" in states:
+                return "Conflict"
+            for unit in mod.units:
+                if any(path.exists() and not path.is_dir() for path in self.paths(mod, unit)):
+                    return "Conflict"
+            plugin = mod.units[-1]
+            active, parked = self.paths(mod, plugin)
+            binary = (active if active.is_dir() else parked) / "CaptainDuel.dll"
+            if ("Incomplete" in states or self.retired_paths() or
+                    (binary.is_file() and file_version(binary) < tuple(map(int, captain.PLUGIN_VERSION.split("."))))):
                 return "Update available"
-        if mod.key == "captain" and "Conflict" not in states:
-            # The previous release can have the same filenames as the Steam
-            # controller. Check the DLL version in either the active or parked set.
-            pairs = [self.paths(mod, u) for u in mod.units]
-            plugin, lord = [active if active.is_dir() else parked for active, parked in pairs]
-            if (all((plugin / n).is_file() for n in ("CaptainDuel.dll", "CaptainPeer.exe")) and
-                all((lord / n).is_file() for n in (CAPTAIN + ".lordjson", "Duel keep.aivjson"))):
-                release_version = tuple(map(int, captain.PLUGIN_VERSION.split(".")))
-                if "Incomplete" in states or file_version(plugin / "CaptainDuel.dll") < release_version:
-                    return "Update available"
         for problem in ("Conflict", "Incomplete"):
             if problem in states:
                 return problem
@@ -240,33 +227,29 @@ class Installation:
             require_closed(self.game)
             if (self.game / STORE / "lobby/session.json").exists():
                 raise ValueError("Restore your own mods in the loader before changing this lobby setup.")
-            updates = [mod]
-            if enable and mod.companion:
-                captain_mod = next(item for item in library()[0] if item.key == "captain")
-                captain_folder, _ = self.paths(captain_mod, captain_mod.units[0])
-                if captain_folder.is_dir() and self.status(captain_mod) == "Update available":
-                    updates.append(captain_mod)
             with ExitStack() as cleanup:
-                moves = []
-                destinations = set()
-                for item in updates:
-                    for src, dest in self._stage_change(item, enable, cleanup):
-                        # Both plugins can need the same new BepInEx runtime files.
-                        if dest not in destinations:
-                            moves.append((src, dest))
-                            destinations.add(dest)
+                moves = self._stage_change(mod, enable, cleanup)
                 completed = []
                 try:
                     for src, dest in moves:
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         src.rename(dest)
                         completed.append((src, dest))
+                    # Steam can launch directly after a roster change. An existing
+                    # lobby bridge must offer the same profiles as the new picker.
+                    if mod.key == "frontier-lords":
+                        from lobby_sync import BRIDGE, snapshot
+                        if (self.game / "BepInEx/plugins" / BRIDGE).is_file():
+                            snapshot(self, Path(cleanup.enter_context(tempfile.TemporaryDirectory(
+                                dir=self.game / STORE))), completed)
                 except BaseException:
                     for src, dest in reversed(completed):
                         dest.rename(src)
                     raise
 
     def _stage_change(self, mod, enable, cleanup):
+        if mod.key == "frontier-lords":
+            return self._stage_frontier(mod, enable, cleanup)
         status = self.status(mod)
         if status in {"Conflict", "Incomplete"}:
             raise ValueError("Check these mod paths for missing files, an existing unmanaged copy, or both "
@@ -274,15 +257,14 @@ class Installation:
                              "\n".join(str(path) for u in mod.units for path in self.paths(mod, u) if path.exists()))
         if not enable and status in {"Available", "Disabled"}:
             return []
-        if enable and (mod.key in {"captain", "terrain"} or mod.companion):
+        if enable and mod.key == "terrain":
             native = self.game / DATA / "Plugins/x86_64/CrusaderDE.dll"
             if hashlib.sha256(native.read_bytes()).hexdigest() != NATIVE_SHA256:
                 raise ValueError(mod.title + " requires Windows Crusader DE 2.8.2.")
         stage = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="crusader-build-")))
         runtime = runtime_files(self.game) if enable and mod.plugin else {}
         states = [self.unit_state(mod, unit) for unit in mod.units]
-        updating = status == "Update available"
-        data = payloads(mod, self.game, stage, runtime) if enable and ("Available" in states or updating) else {}
+        data = payloads(mod, self.game, stage, runtime) if enable and "Available" in states else {}
         # Stage on each destination volume. Every commit is a same-volume,
         # non-overwriting Windows rename, even with Steam on another drive.
         staging = {}
@@ -308,28 +290,7 @@ class Installation:
                 moves.append((pending, target))
         for i, (unit, state) in enumerate(zip(mod.units, states)):
             active, parked = self.paths(mod, unit)
-            if enable and updating and state != "Available":
-                existing = active if active.is_dir() else parked
-                for name in unit.files:
-                    target = existing / name
-                    if target.resolve() != target:
-                        raise ValueError("Check linked mod file: " + str(target))
-                    if target.exists():
-                        if i == 1 or target.read_bytes() == data[i, name]:
-                            continue
-                        # Keep previous binaries and any local changes, even
-                        # for installations predating ownership receipts.
-                        backup_dir = "marshal-upgrades" if mod.companion else "captain-upgrades"
-                        permanent = self.game / STORE / backup_dir / stage.name / name
-                        if permanent.resolve() != permanent:
-                            raise ValueError("The mod backup path is linked: " + str(permanent))
-                        moves.append((target, permanent))
-                    pending = staged(unit.area, "upgrade-" + name)
-                    pending.write_bytes(data[i, name])
-                    moves.append((pending, target))
-                if existing == parked:
-                    moves.append((parked, active))
-            elif enable and state == "Available":
+            if enable and state == "Available":
                 source = staged(unit.area, str(i))
                 for name in unit.files or ("",):
                     file = source / name if name else source
@@ -344,19 +305,142 @@ class Installation:
                         moves.append((record, receipt))
             elif enable and state == "Disabled":
                 moves.append((parked, active))
-            elif not enable and (state == "Enabled" or (updating and active.is_dir())):
+            elif not enable and state == "Enabled":
                 moves.append((active, parked))
         if enable and mod.plugin:
             self.check_duplicate_plugins(mod)
         return moves
 
-    def check_duplicate_plugins(self, mod):
-        unit = mod.units[0]
-        target, _ = self.paths(mod, unit)
-        names = {Path(name).name.casefold() for name in unit.files or (unit.name,) if name.lower().endswith(".dll")}
-        for dll in (self.game / "BepInEx/plugins").rglob("*.dll"):
-            if dll.name.casefold() in names and dll != target and target not in dll.parents:
-                raise ValueError("A DLL with the same name is already active: " + str(dll))
+    def retired_paths(self):
+        """Find legacy picker profiles and controller copies, preserving other mods."""
+        retired = []
+        names = {name.casefold() for name in RETIRED_LORDS}
+        root = self.profile / "CustomLords"
+        if root.resolve() != root:
+            raise ValueError("The custom lord directory is linked: " + str(root))
+        for entry in root.iterdir() if root.is_dir() else ():
+            profiles = list(entry.rglob("*.lordjson")) if entry.is_dir() else [entry]
+            matching = [path for path in profiles
+                        if path.suffix.casefold() == ".lordjson" and path.stem.casefold() in names]
+            if matching:
+                retired.extend([entry] if len(matching) == len(profiles) else matching)
+        plugins = self.game / "BepInEx/plugins"
+        controller = plugins / "CaptainDuel"
+        for path in plugins.rglob("*") if plugins.is_dir() else ():
+            if (not path.is_file() or controller in path.parents or
+                    (plugins / "SixKeepsSteam") in path.parents):
+                continue
+            if path.name.casefold() in {"marchmarshal.dll", "marchmarshalpeer.exe", "captainduel.dll", "captainpeer.exe"}:
+                retired.append(path)
+        for path in retired:
+            if path.resolve() != path:
+                raise ValueError("A legacy mod path is linked: " + str(path))
+        return retired
+
+    def _stage_frontier(self, mod, enable, cleanup):
+        status = self.status(mod)
+        if status == "Conflict":
+            raise ValueError("Resolve the active and disabled copies or linked files before changing Frontier Lords.")
+        moves = []
+        staging = {}
+        backup_id = uuid.uuid4().hex
+
+        def staged(area, name, data):
+            if area not in staging:
+                folder = self.bases[area] / STORE
+                if folder.resolve() != folder:
+                    raise ValueError("The staging folder is linked: " + str(folder))
+                folder.mkdir(parents=True, exist_ok=True)
+                staging[area] = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=folder)))
+            pending = staging[area] / name
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            pending.write_bytes(data)
+            return pending
+
+        def archive(path, area):
+            base = self.bases[area]
+            backup = base / STORE / "frontier-migrations" / backup_id / path.relative_to(base)
+            if backup.resolve() != backup:
+                raise ValueError("The Frontier backup path is linked: " + str(backup))
+            moves.append((path, backup))
+
+        if not enable:
+            for unit in mod.units:
+                active, parked = self.paths(mod, unit)
+                if active.exists():
+                    moves.append((active, parked))
+            return moves
+        native = self.game / DATA / "Plugins/x86_64/CrusaderDE.dll"
+        if hashlib.sha256(native.read_bytes()).hexdigest() != NATIVE_SHA256:
+            raise ValueError("Frontier Lords requires Windows Crusader DE 2.8.2.")
+        if frontier_lords(mod.source) != mod:
+            raise ValueError("The Frontier pack changed. Refresh the library.")
+        runtime = runtime_files(self.game, self.loader)
+        for (_, name), contents in runtime.items():
+            target = self.game / name
+            if target.resolve() != target:
+                raise ValueError("The runtime path is linked: " + str(target))
+            if not target.exists():
+                moves.append((staged("game", "runtime/" + name, contents), target))
+        retired = self.retired_paths()
+        for path in retired:
+            archive(path, "lords" if self.profile / "CustomLords" in path.parents else "game")
+        plugin = mod.units[-1]
+        active, parked = self.paths(mod, plugin)
+        existing = active if active.exists() else parked
+        binary = existing / "CaptainDuel.dll"
+        upgrade = (not all((existing / name).is_file() for name in plugin.files) or
+                   file_version(binary) < tuple(map(int, captain.PLUGIN_VERSION.split("."))))
+        binaries = dict(runtime)
+        if upgrade:
+            build = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="frontier-build-")))
+            captain.build(self.game / DATA, binaries, build)
+        for index, unit in enumerate(mod.units):
+            active, parked = self.paths(mod, unit)
+            existing = active if active.exists() else parked
+            new_unit = not existing.exists()
+            for name in unit.files:
+                target = existing / name
+                if target.resolve() != target or (target.exists() and not target.is_file()):
+                    raise ValueError("Check this Frontier file: " + str(target))
+                if unit.area == "lords":
+                    if target.exists():
+                        continue  # Preserve edited profiles, castles and portraits.
+                    contents = (mod.roster[index] / name).read_bytes()
+                elif upgrade:
+                    contents = binaries["game", unit.name + "/" + name]
+                    if target.exists():
+                        if target.read_bytes() == contents:
+                            continue
+                        archive(target, unit.area)
+                else:
+                    continue
+                pending = staged(unit.area, str(index) + "/" + name, contents)
+                if not new_unit:
+                    moves.append((pending, target))
+            if new_unit:
+                moves.append((staging[unit.area] / str(index), active))
+            elif not active.exists():
+                # Files were staged under the old parked location so the directory
+                # can be restored intact, including player-created files.
+                moves.append((parked, active))
+            if unit.area == "lords":
+                receipt = self.receipt(mod, index)
+                if not receipt.exists():
+                    record = staged(unit.area, "receipt-" + str(index), unit.name.encode())
+                    moves.append((record, receipt))
+        self.check_duplicate_plugins(mod, retired)
+        return moves
+
+    def check_duplicate_plugins(self, mod, ignored=()):
+        for unit in mod.units:
+            if unit.area != "game":
+                continue
+            target, _ = self.paths(mod, unit)
+            names = {Path(name).name.casefold() for name in unit.files or (unit.name,) if name.lower().endswith(".dll")}
+            for dll in (self.game / "BepInEx/plugins").rglob("*.dll"):
+                if dll not in ignored and dll.name.casefold() in names and dll != target and target not in dll.parents:
+                    raise ValueError("A DLL with the same name is already active: " + str(dll))
 
     def launch(self):
         from lobby_sync import prepare
