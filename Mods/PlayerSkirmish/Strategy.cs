@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Crusader.Game;
 using E = EngineInterface;
 
 public sealed unsafe partial class Captain
@@ -12,7 +13,8 @@ public sealed unsafe partial class Captain
     private int nextRiderOrder, lastRetreat = -1000;
     private Soldier enemyLord;
     private uint trackedRider;
-    private int nextGarrison, nextAssault;
+    private int nextGarrison, nextAssault, nextTowerWatch;
+    private readonly HashSet<uint> towerWatch=new HashSet<uint>();
     private const int Sapper=(int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_SAPPER;
     private const int WallFlag=1 << 8, MoatFlag=1 << 30;
     private int assaultSeat, firstBarrierDistance, nextCharge;
@@ -45,7 +47,7 @@ public sealed unsafe partial class Captain
 
     private void Recruit(int tick, E.PlayStateReturnData* hud)
     {
-        if(openStart) {
+        if(openStart && shared==null) {
             if(Count(counts,8)>0 && hud->peasants_available_for_troops>0 && hud->gold>=60) playerOrders.Recruit((Enums.eChimps)Assassin, 1);
             return;
         }
@@ -115,6 +117,35 @@ public sealed unsafe partial class Captain
         return true;
     }
 
+    private bool PostTowerWatch(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings)
+    {
+        if(shared==null || tick<nextTowerWatch) return false;
+        nextTowerWatch=tick+200;
+        towerWatch.Clear();
+        var ranged=ours.Where(u=>u.Type==22 || u.Type==23 || u.Type==Bow || u.Type==Sling)
+            .OrderBy(u=>u.Distance(home.X+3,home.Y+3)).ThenBy(u=>u.Serial).ToList();
+        // Four nearest shooters stay with the lord. Only the surplus can be posted.
+        var relief=ranged.Skip(4).ToList();
+        if(relief.Count==0) return false;
+        var posts=from tower in buildings where tower.Owner==seat && TeamEnclosure.Tower(tower.Type)
+            && curtain.Any(s=>s.Mapper==110 && Math.Abs(s.X-tower.X)<=3 && Math.Abs(s.Y-tower.Y)<=3)
+            let pressure=foes.Count(u=>u.Distance(tower.X+1,tower.Y+1)<=28 && u.Type!=30 && u.Type!=31 && u.Type!=32)
+            orderby pressure descending,tower.Id select new {tower,pressure};
+        bool sent=false;
+        foreach(var post in posts) {
+            int x=post.tower.X+1,y=post.tower.Y+1;
+            var squad=relief.OrderBy(u=>u.Distance(x,y)).ThenBy(u=>u.Serial)
+                .Take(post.pressure>=3?6:2).ToList();
+            foreach(var u in squad) {towerWatch.Add(u.Serial);relief.Remove(u);}
+            var moving=squad.Where(u=>Terrain(u.X,u.Y).structure_layer!=post.tower.Id).ToList();
+            if(!sent && moving.Count>0) {
+                Order(tick,post.pressure>=3?"Reinforce threatened tower":"Post tower watch",moving,x,y,new int[0]);
+                sent=true;
+            }
+        }
+        return sent;
+    }
+
     private void Maneuver(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings)
     {
         if(peaceActive) return;
@@ -126,6 +157,7 @@ public sealed unsafe partial class Captain
             }
         }
         if (orderPhase!=0 || drawing!=null || ours.Count==0) return;
+        if(PostTowerWatch(tick,ours,foes,buildings)) return;
         if(openStart && openTarget!=null) {
             if(tick<nextAssault) return;
             var party=ours.Where(u=>u.Type==Assassin).Take(500).ToList();
@@ -139,7 +171,8 @@ public sealed unsafe partial class Captain
         }
         if(enemyLord==null) return;
         if(tick>=nextGarrison) {
-            var guards=ours.Where(u=>(u.Type==Sling || u.Type==Bow || u.Type==23) && u.Distance(home.X+3,home.Y+3)>5).ToList();
+            var guards=ours.Where(u=>(u.Type==Sling || u.Type==Bow || u.Type==22 || u.Type==23) &&
+                !towerWatch.Contains(u.Serial) && u.Distance(home.X+3,home.Y+3)>5).ToList();
             if(guards.Count>=4) {
                 Order(tick,"Keep garrison",guards,home.X+3,home.Y+3,new int[0]);
                 nextGarrison=tick+1000;

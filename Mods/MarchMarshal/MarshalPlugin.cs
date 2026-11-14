@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using BepInEx;
 using HarmonyLib;
 using Crusader.Game;
@@ -9,13 +10,14 @@ namespace MarchMarshal
 {
     // A volunteer's ordinary player seat runs the controller. This gives it a
     // native sender identity in Steam, in Captain Duel and in private LAN games.
-    [BepInPlugin("local.crusader.marchmarshal","March Marshal","1.0.0")]
+    [BepInPlugin("local.crusader.marchmarshal","March Marshal","1.1.0")]
     public sealed class MarshalPlugin : BaseUnityPlugin
     {
         private static volatile bool enabledForSeat;
         private static volatile int localSeat;
         private static volatile bool configuredPeace;
         private static Marshal bot;
+        private static int[] cpuSeats=new int[0];
         private static PeaceClock timer;
         private static Battlefield board;
         private static bool eligible;
@@ -51,6 +53,7 @@ namespace MarchMarshal
                     retData.computer_register4,retData.computer_register5,retData.computer_register6,retData.computer_register7};
                 if(fromSaveGame || seat<1 || seat>8 || roster[seat-1]!=0 || retData.mapSize<=0 || !prepared) {eligible=false;return;}
                 localSeat=seat;
+                cpuSeats=Enumerable.Range(1,8).Where(id=>roster[id-1]>0).ToArray();
                 timer=new PeaceClock(configuredPeace);
                 eligible=true;
             }
@@ -97,7 +100,7 @@ namespace MarchMarshal
                     timer.Read(buf.memory,buf.numTiles);
                     if(!enabledForSeat){bot=null;return;}
                     if(board==null) board=new Battlefield();
-                    if(bot==null) bot=new Marshal(localSeat);
+                    if(bot==null) bot=new Marshal(localSeat,cpuSeats);
                     E.PlayState h=buf.gameState;
                     bot.Step(h.game_time,h.gold,h.total_food,h.population,h.housing_cap,h.peasants_available_for_troops,
                         h.popularity,h.tax_rate,h.resources,h.teams,timer.Active,board);

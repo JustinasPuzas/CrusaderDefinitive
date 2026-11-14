@@ -19,7 +19,7 @@ PLUGIN = Path("BepInEx/plugins/CaptainDuel")
 MARKER = "The Captain - Local Duel"
 MANIFEST = PLUGIN / "captain-install.json"
 PLUGIN_FILES = ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py")
-PLUGIN_VERSION = "1.4.1.0"
+PLUGIN_VERSION = "1.5.0.0"
 
 
 def lord_files():

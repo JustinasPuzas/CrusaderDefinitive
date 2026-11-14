@@ -133,8 +133,12 @@ public sealed unsafe partial class Captain
                 Log(tick, "Built " + p.Name + " (" + total + ")");
             counts[p.Type] = total;
         }
-        if(curtain==null && !ChooseSharedCurtain(tick,buildings)) ChooseLayout(tick);
-        bool buildCastle=sharedAlly!=0 ? tick>=1200 && (peaceActive || threatCount<8) :
+        if(shared==null && alliedLords.Count>0 && tick>=nextSharedSurvey && tick<=12000) {
+            nextSharedSurvey=tick+2400;
+            TrySharedCurtain(tick,buildings);
+        }
+        if(curtain==null) ChooseLayout(tick);
+        bool buildCastle=shared!=null ? tick>=1200 && (peaceActive || threatCount<8) :
             !BuildForRush && tick>=12000 && hud->resources[4]>=10;
         if(buildCastle && BuildCurtain(tick,hud,own,buildings)) return;
         var priorities = buildPlans.Where(p => Count(counts,p.Type) < p.Goal)
@@ -181,7 +185,7 @@ public sealed unsafe partial class Captain
         int wood=hud->resources[2],gold=hud->gold;
         // Each stockpile pad holds one kind of material. Clear unused trade
         // goods so newly purchased stone and construction timber can arrive.
-        if(sharedAlly!=0 && !enclosed && (hud->resources[4]<10 || wood<5)) {
+        if(shared!=null && !enclosed && (hud->resources[4]<10 || wood<5)) {
             if(hud->resources[(int)Goods.STORED_RAW_HOPS]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
             if(hud->resources[(int)Goods.STORED_PITCH_RAW]>0) playerOrders.Sell(Goods.STORED_PITCH_RAW);
         }
@@ -198,7 +202,7 @@ public sealed unsafe partial class Captain
             if(gold>850 && leather<45 && hud->resources[23]<hud->resources[18]) playerOrders.Buy(Goods.STORED_LEATHER_ARMOUR);
         }
         if(hud->resources[6]>=5)playerOrders.Sell(Goods.STORED_IRON_INGOTS);
-        int stoneReserve=sharedAlly!=0 && !enclosed ? 25 : openStart?15:4;
+        int stoneReserve=shared!=null && !enclosed ? 25 : openStart?15:4;
         if(hud->resources[4]>stoneReserve)playerOrders.Sell(Goods.STORED_STONE_BLOCKS);
         if(wood>(openStart || tick<8000?40:22))playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
         else if(wood<(openStart?18:20) && gold>(openStart?(tick<16500?2200:290):(tick<8000?220:320)))playerOrders.Buy(Goods.STORED_WOOD_PLANKS);

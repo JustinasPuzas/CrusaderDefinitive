@@ -59,6 +59,12 @@ Submit a placement once, then check subsequent observations before retrying. Ter
 
 `PlayerEconomy` copies all 25 HUD goods slots plus gold, population, housing, popularity, free peasants, food, tax rate and game clock. The HUD belongs to the local seat. To change taxes in a headless controller, call `OpenKeep`, issue `SetTax` on the following tick, then `CloseKeep` a few ticks later and check `PlayerEconomy.TaxRate`. For other players, query observable buildings, troops and the seat-indexed match score. Coordinates use the native 800-wide array. `TryReadTile` returns false outside that array. Within it, inspect the tile's terrain and path fields for the active map. The [1600 terrain editor](../Mods/LargeMaps/README.md) translates between a project coordinate and an 800-wide editing window.
 
+## Share a defensive perimeter
+
+Call `TeamEnclosure.Plan(home, alliedKeeps, enemy, buildings, readTile)` with a current building snapshot and the eligible same-team CPU keeps. A null result selects the lord's individual layout. Reserve the tiles reported by `Reserved(x,y)` during economic construction. In an enclosure, permanent terrain fills part of the boundary, and a friendly gate, tower or standing wall can satisfy existing wall work.
+
+Future player controllers sharing a team should use one coordinator's plan and the same list of participating builder seats. Each consumes only `WorkFor(ownSeat, activeBuilders)`. This assigns each site to the nearest participating keep and breaks ties by seat number. Native CPU lords contribute their existing defenses and continue following their AIV. A lord supplies and pays for its own player orders. Recheck construction in the simulation and call `TryBypass` if a later obstruction blocks the contour.
+
 ## Recruit, move and engage
 
 Call `orders.Recruit(Enums.eChimps.CHIMP_TYPE_ARAB_SLINGER, 1)` when the match rules permit hiring. Use the current match's peacetime, recruitment building, gold and peasant availability. Low-level game actions can accept requests that a locked UI panel would suppress. Costs, selection and command effects can be checked on subsequent ticks.

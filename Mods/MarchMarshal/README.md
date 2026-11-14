@@ -14,6 +14,8 @@ In a regular private Steam skirmish, **F6** hands the local human settlement to 
 
 **The March Marshal** is a separate native custom lord. Enable the editable lord entry in the loader to add its castle and static army preferences to the regular picker. The standalone lord ZIP is for installations without that entry. This variant uses the game's built-in AI, with a castle adapted from the Kestrel's Falcon Roost and a lord definition adapted from the Sapper. The F5 and F6 modes use the adaptive controller and require only the controller ZIP.
 
+In a regular lobby, the F6 Marshal can plan a common enclosure with nearby same-team CPU keeps. He uses the same terrain survey as the Captain and supplies the additional construction from his settlement. The native March Marshal in the picker contributes its existing castle to a nearby Captain's plan.
+
 ## Recorded matches
 
 Two independent player-seat simulations played the local Captain controller on Border Patrol. Both used the ordinary starting goods setting, fairness 3, prebuild off, no external adviser and ten minutes on the native peace timer. Both replicas checked their battlefield clocks and hashes throughout play.

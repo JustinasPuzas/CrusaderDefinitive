@@ -22,12 +22,52 @@ internal static unsafe class GameApiProbe
             Assembly.LoadFrom(Path.Combine(data, "Managed", new AssemblyName(request.Name).Name + ".dll"));
         if (!SetDllDirectory(Path.Combine(data, "Plugins", "x86_64"))) throw new IOException("Missing native DLL directory.");
         CheckOrders();
+        CheckTeamEnclosure();
         CheckSimulation(data, args[1], args[2]);
     }
 
     private static void Require(bool condition, string message)
     {
         if (!condition) throw new Exception(message);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CheckTeamEnclosure()
+    {
+        var home=new Building{Id=1,Owner=1,Type=40,X=300,Y=300};
+        var second=new Building{Id=2,Owner=2,Type=40,X=332,Y=309};
+        var third=new Building{Id=3,Owner=3,Type=40,X=340,Y=326};
+        var far=new Building{Id=4,Owner=4,Type=40,X=500,Y=420};
+        var buildings=new[]{home,second,third,far};
+        var water=new E.LogicDebugInfo{logic_layer=0x100000};
+        var ford=new E.LogicDebugInfo{logic_layer=0x200000,path_connection_layer=1};
+        var open=new E.LogicDebugInfo{path_connection_layer=1};
+        Require(TeamEnclosure.NaturalBarrier(water) && !TeamEnclosure.NaturalBarrier(ford) &&
+            !TeamEnclosure.NaturalBarrier(new E.LogicDebugInfo()),"A ford or unknown blockage became a permanent defense.");
+        Require(TeamEnclosure.NaturalBarrier(new E.LogicDebugInfo{logic_layer=128,default_height_layer=80}) &&
+            !TeamEnclosure.NaturalBarrier(new E.LogicDebugInfo{logic_layer=128,default_height_layer=80,path_connection_layer=1}),
+            "A traversable slope was counted as a cliff.");
+        Func<int,int,E.LogicDebugInfo> read=(x,y)=>x<=287?water:open;
+        var plan=TeamEnclosure.Plan(home,new[]{far,third,second},far,buildings,read);
+        Require(plan!=null && plan.Keeps.Count==3 && plan.NaturalTiles>=40 &&
+            plan.Sites.All(p=>p.X>287),"Nearby allies did not share the riverbank.");
+        var mine=plan.WorkFor(1,new[]{1,2}).ToArray();
+        var theirs=plan.WorkFor(2,new[]{1,2}).ToArray();
+        Require(mine.Length>0 && theirs.Length>0 && mine.Length+theirs.Length==plan.Sites.Count &&
+            !mine.Intersect(theirs).Any(),"A shared site had zero or multiple builders.");
+        Require(plan.Sites.Any(s=>s.KeepPost) && !plan.WorkFor(4,new[]{1,2}).Any(),"Keep defenses or seat filter failed.");
+        // Pick the east wall away from the gate if the enemy-facing gate sits here.
+        var blocked=plan.Sites.First(p=>p.Mapper==25 && p.X==352 && p.Y>290 && p.Y<330 &&
+            Math.Abs(p.Y-plan.Sites[0].Y)>8);
+        Func<int,int,E.LogicDebugInfo> occupied=(x,y)=>x==blocked.X && y==blocked.Y?
+            new E.LogicDebugInfo{structure_layer=42}:read(x,y);
+        Require(plan.TryBypass(blocked.X,blocked.Y,buildings,occupied) && !plan.Sites.Contains(blocked) &&
+            plan.Sites.Any(s=>s.X>352),"The wall did not reconnect around new construction.");
+        var dry=TeamEnclosure.Plan(home,new[]{second},far,buildings,(x,y)=>open);
+        var corner=dry.Sites.First(p=>p.Mapper==25 && p.X==288 && p.Y==321);
+        Require(dry.TryBypass(corner.X,corner.Y,buildings,(x,y)=>x==288 && y==321?
+            new E.LogicDebugInfo{structure_layer=42}:open) && !dry.Sites.Contains(corner),"Blocked corner was left open.");
+        Require(TeamEnclosure.Plan(home,new[]{far},far,buildings,read)==null,"A distant keep joined the enclosure.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

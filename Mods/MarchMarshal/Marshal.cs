@@ -17,6 +17,9 @@ namespace MarchMarshal
         private readonly Dictionary<string,int> tries = new Dictionary<string,int>();
         private readonly Dictionary<string,int> counts = new Dictionary<string,int>();
         private readonly List<Site> defenses = new List<Site>();
+        private readonly HashSet<int> cpuSeats;
+        private TeamEnclosure enclosure;
+        private int nextSurvey,nextBypass;
         private Building home;
         private TroopOrder gesture;
         private readonly Dictionary<string,List<int>> deposits=new Dictionary<string,List<int>>();
@@ -29,14 +32,27 @@ namespace MarchMarshal
         internal string Doctrine = "reserve";
         internal int Ranged, Heavy, Siege, EnemyTotal, LastDispatch, OrdersSent;
         internal int WallCount { get { return defenses.Count(s=>s.Mapper==25 && s.Standing); } }
-        internal int MouseX { get { return drawing!=null ? drawing.X : gesture==null ? -1 : gesture.MouseX; } }
-        internal int MouseY { get { return drawing!=null ? drawing.Y : gesture==null ? -1 : gesture.MouseY; } }
+        internal int MouseX { get { return drawing!=null ? (drawing.Mapper==27 && drawPhase>=2?drawing.EndX:drawing.X) : gesture==null ? -1 : gesture.MouseX; } }
+        internal int MouseY { get { return drawing!=null ? (drawing.Mapper==27 && drawPhase>=2?drawing.EndY:drawing.Y) : gesture==null ? -1 : gesture.MouseY; } }
         private static readonly string[] buildings={"granary","market","woodcutter","hovel","post","orchard","iron","quarry","ox","hunter","armoury","barracks","bakery","stockpile"};
-        private sealed class Site { internal int X,Y,Mapper,Retry,Failures; internal bool Standing; }
+        private sealed class Site { internal int X,Y,EndX,EndY,Mapper,Retry,Failures; internal bool Standing,TowerAccess; }
 
-        internal Marshal(int seat)
+        private void UseEnclosure()
+        {
+            var old=defenses.ToDictionary(s=>Tuple.Create(s.Mapper,s.X,s.Y));
+            defenses.Clear();
+            foreach(var p in enclosure.WorkFor(seat,new[]{seat})) {
+                Site s;
+                if(!old.TryGetValue(Tuple.Create(p.Mapper,p.X,p.Y),out s))
+                    s=new Site{X=p.X,Y=p.Y,EndX=p.EndX,EndY=p.EndY,Mapper=p.Mapper,TowerAccess=p.TowerAccess};
+                defenses.Add(s);
+            }
+        }
+
+        internal Marshal(int seat, IEnumerable<int> cpuSeats=null)
         {
             this.seat=seat;
+            this.cpuSeats=new HashSet<int>(cpuSeats ?? new int[0]);
             orders=new PlayerOrders(seat);
         }
 
@@ -52,7 +68,7 @@ namespace MarchMarshal
             }
             if(gesture!=null) {gesture.Advance(); if(gesture.Complete) gesture=null;}
             if(drawing!=null) {
-                E.DLL_MapAction(25,drawing.X,drawing.Y,0,seat,true,true,drawPhase++);
+                E.DLL_MapAction(drawing.Mapper,MouseX,MouseY,0,seat,true,true,drawPhase++);
                 if(drawPhase==4) drawing=null;
             }
             if(clock>=nextCensus) {
@@ -73,6 +89,13 @@ namespace MarchMarshal
                 Siege=enemy.Count(u=>u.Type==39 || u.Type==40 || u.Type==58 || u.Type==59 || u.Type==61 || u.Type==77);
                 Doctrine=Siege>=2 ? "siege hunters" : EnemyTotal>=5 && Ranged*2>=EnemyTotal ? "missile screen" :
                     EnemyTotal>=5 && Heavy*3>=EnemyTotal ? "crossbow line" : "field reserve";
+                if(targetKeep!=null && enclosure==null && cpuSeats.Count>0 && teams[seat]!=0 &&
+                    clock>=nextSurvey && clock<12000) {
+                    nextSurvey=clock+2400;
+                    var allies=structures.Where(b=>cpuSeats.Contains(b.Owner) && !hostile(b.Owner) && b.Type>=40 && b.Type<=44);
+                    enclosure=TeamEnclosure.Plan(home,allies,targetKeep,structures,ReadTile);
+                    if(enclosure!=null) UseEnclosure();
+                }
                 if(defenses.Count==0 && targetKeep!=null) PlanFront();
                 nextCensus=clock+32;
             }
@@ -178,6 +201,7 @@ namespace MarchMarshal
                         if(name=="ox") {x+=placement.Next(-7,8);y+=placement.Next(-7,8);}
                     }
                     if(!GameWorld.TryReadTile(x,y,out tile) || tile.structure_layer!=0 ||
+                       (enclosure!=null && enclosure.Reserved(x,y)) ||
                        defenses.Any(s=>Distance(x,y,s.X,s.Y)<4) ||
                        (name=="orchard" && tile.town_oasis==0)) continue;
                     orders.Build(BuildOption.Find(name),x,y);
@@ -211,18 +235,35 @@ namespace MarchMarshal
             }
         }
 
+        private static E.LogicDebugInfo ReadTile(int x,int y)
+        {
+            E.LogicDebugInfo tile;
+            GameWorld.TryReadTile(x,y,out tile);
+            return tile;
+        }
+
         private bool Fortify(int clock,int stone)
         {
             foreach(var s in defenses.Where(s=>s.Retry<=clock)) {
                 E.LogicDebugInfo tile;
                 if(!GameWorld.TryReadTile(s.X,s.Y,out tile)) continue;
-                s.Standing=s.Mapper==25 ? tile.wall_gfx_layer!=0 && tile.height_layer>tile.default_height_layer :
-                    structures.Any(b=>b.Owner==seat && (s.Mapper==110 ? b.Type==74 : b.Type==45 || b.Type==46) && Distance(b.X,b.Y,s.X,s.Y)<=3);
+                s.Standing=s.Mapper==27 ? TeamEnclosure.Stair(tile) : s.Mapper==25 ? TeamEnclosure.Wall(tile) &&
+                    (enclosure==null || enclosure.Keeps.Any(k=>k.Owner==tile.wall_owner_layer+1)) ||
+                    enclosure!=null && tile.structure_layer!=0 && structures.Any(b=>b.Id==tile.structure_layer &&
+                        (TeamEnclosure.Gate(b.Type)||TeamEnclosure.Tower(b.Type)) && enclosure.Keeps.Any(k=>k.Owner==b.Owner)) :
+                    structures.Any(b=>b.Owner==seat && (s.Mapper==110 ? b.Type==74 : TeamEnclosure.Gate(b.Type)) && Distance(b.X,b.Y,s.X,s.Y)<=3);
                 if(s.Standing) {s.Retry=clock+400; s.Failures=0; continue;}
+                if(enclosure!=null && s.Mapper==25 && !s.TowerAccess && clock>=nextBypass &&
+                    (tile.structure_layer!=0 || tile.path_connection_layer<=0 || s.Failures>=4)) {
+                    if(enclosure.TryBypass(s.X,s.Y,structures,ReadTile)) {
+                        UseEnclosure(); nextBypass=clock+180;return false;
+                    }
+                    s.Retry=clock+600;
+                }
                 if(tile.structure_layer!=0 || tile.path_connection_layer<=0 || stone<(s.Mapper==25?1:10)) continue;
                 s.Retry=clock+180+Math.Min(1800,s.Failures++*100);
                 E.DLL_StartMapAction(s.Mapper);
-                if(s.Mapper==25){drawing=s;drawPhase=0;}
+                if(s.Mapper==25 || s.Mapper==27){drawing=s;drawPhase=0;}
                 else E.DLL_MapAction(s.Mapper,s.X,s.Y,0,seat,true,false,1);
                 return true;
             }

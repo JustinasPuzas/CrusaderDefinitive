@@ -10,7 +10,11 @@ The host runs the player controller and starts the configured Terra adviser auto
 
 Launch the normal game and create a private **Multiplayer → Co-op** or **Co-op Extreme** skirmish. Choose a map with at least four starts for two humans and two enemy lords. Invite your friend, add **The Captain - Local Duel** and a native lord such as **The March Marshal** to the enemy side, then ready up and click the pointing hand at the bottom right. The in-game indicator shows **Co-op · The Captain** or **Co-op Extreme · The Captain**. You can also start with just the host and the Captain.
 
-The Captain surveys allied CPU keeps within 64 tiles on each map axis. Where the terrain allows it, he reserves a wall around both keeps, buys or produces the stone, and builds the entrance first. The native lord keeps its own castle, troops and economy. With distant starts or an obstructed perimeter, the Captain builds his usual individual defenses. Peace time gives him a chance to finish the outer walls before fighting starts.
+The Captain tries to enclose nearby allied CPU keeps together. On **Close-Knit Lords 2v2**, put the Captain and March Marshal at the two close starts on the same bank. Set peacetime if you want to watch construction before the first attack.
+
+The survey includes allies within 64 tiles on each map axis and keeps a courtyard around each keep. It checks the route from the proposed entrance to each settlement, reuses standing allied walls and counts impassable river, sea and cliff tiles as part of the boundary. Fords need a defended approach. The Captain buys or produces stone for the missing sections, adds lookout towers where there is room, and tries to reconnect the wall around later obstructions. He keeps a home guard and can reinforce a threatened tower. With distant starts or no viable shared route, he builds his individual defenses.
+
+The March Marshal and other native CPU lords follow their own castle blueprints. Their existing walls, gates and towers can contribute to the shared perimeter. The Captain pays for his additions.
 
 ## Private match with a friend
 
