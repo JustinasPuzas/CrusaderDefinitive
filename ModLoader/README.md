@@ -7,6 +7,8 @@ Close Crusader before changing mods. Select a mod, click **Enable mod** or **Dis
 | Project | Where to use it |
 | --- | --- |
 | Captain Duel | In a Steam multiplayer lobby or Custom Skirmish, choose **The Captain - Local Duel** from the custom lord picker. The host runs his strategy controller and can use their configured Terra adviser. |
+| March Marshal Controller | Enable on both PCs and press F5 on the main menu for a private LAN/VPN 2v1. F6 toggles control of your own human seat in a regular private Steam skirmish. |
+| The March Marshal | Enable this native custom lord and choose it for an AI seat. The game runs its castle and army preferences. |
 | Hard Lords | Choose **The Iron Warden**, **The Kestrel** or **The Sapper** in the custom lord picker. |
 | Large Terrain Editor | Open a saved 800 map in the editor and press F8 for the experimental terrain tools. |
 | Skirmish Map Generator | Choose a layout and an optional seed under **Generate map**, then open the saved map in Custom Skirmish or Multiplayer. |

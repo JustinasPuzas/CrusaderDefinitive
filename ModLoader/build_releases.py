@@ -4,7 +4,7 @@ import os
 import tempfile
 import zipfile
 
-from packages import ROOT, library
+from packages import LIBRARY, MARSHAL_CONTROLLER, ROOT, library
 from Shared.game import api_sources
 
 
@@ -15,6 +15,7 @@ def files_in(folder, suffixes):
 
 
 def build():
+    marshal = LIBRARY / MARSHAL_CONTROLLER
     captain = files_in("Mods/CaptainDuel", {".cs", ".py", ".md"})
     skirmish = files_in("Mods/PlayerSkirmish", {".cs", ".py", ".md", ".html"})
     terrain = files_in("Mods/LargeMaps", {".cs", ".py", ".md"})
@@ -48,7 +49,7 @@ def build():
         archive(stage, "Captain Private Multiplayer.zip", captain + controller + shared + lords +
                 [ROOT / "Start Terra Adviser.cmd", ROOT / "Install Captain Duel.cmd", ROOT / "Remove Captain Duel.cmd"])
         archive(stage, "Crusader Mod Loader - Steam.zip", play + loader + captain + terrain + shared + lords + pages +
-                [p for p in skirmish if p.name != "Warden skirmish.html"] + [ROOT / "Crusader Mod Loader.cmd"])
+                [p for p in skirmish if p.name != "Warden skirmish.html"] + [ROOT / "Crusader Mod Loader.cmd", marshal])
         for path in sorted(stage.iterdir()):
             os.replace(path, release / path.name)
             print(release / path.name)

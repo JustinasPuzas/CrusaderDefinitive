@@ -14,6 +14,8 @@ from Shared.catalog import lord_files
 LIBRARY = ROOT / "Mods"
 PLUGIN_ROOT = "BepInEx/plugins/"
 CAPTAIN = "The Captain - Local Duel"
+MARSHAL_CONTROLLER = "March Marshal Controller.zip"
+MARSHAL_LORD = "The March Marshal"
 LORD_EXTENSIONS = {".lordjson", ".aivjson", ".png"}
 BAD_NAME = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 
@@ -74,8 +76,12 @@ def lord_folder(folder, *, hard_lords=False):
     if not units:
         raise ValueError("No custom lords found in " + str(folder))
     key = "hard-lords" if hard_lords else "source-lord-" + hashlib.sha256(folder.name.casefold().encode()).hexdigest()[:16]
-    return Mod(key, folder.name, "Custom lords", "Adds " + ", ".join(u.name for u in units) + " to the custom lord picker.",
-               "Open Custom Skirmish and pick a lord for an opponent's seat.", tuple(units), folder, page=page)
+    description = "Adds " + ", ".join(u.name for u in units) + " to the custom lord picker."
+    usage = "Open Custom Skirmish and pick a lord for an opponent's seat."
+    if folder.name == MARSHAL_LORD and not hard_lords:
+        description = "The native AI lord with the March Gate castle and the Marshal's army preferences."
+        usage = "In Custom Skirmish or a regular private lobby, choose The March Marshal for an AI seat. For adaptive play with F5 or F6, enable March Marshal Controller."
+    return Mod(key, folder.name, "Custom lords", description, usage, tuple(units), folder, page=page)
 
 
 def package(path, *, hard_lords=False):
@@ -139,8 +145,15 @@ def package(path, *, hard_lords=False):
     files = tuple(relative for _, relative, _ in members)
     if not any(f.lower().endswith(".dll") for f in files):
         raise ValueError("No plugin DLL or custom lord was found in this ZIP.")
-    return Mod(key, title, "BepInEx plugin", "Installs the plugin and its bundled files together.",
-               "Enable the plugin and start Crusader. Its controls depend on the mod.",
+    description = "Installs the plugin and its bundled files together."
+    usage = "Enable the plugin and start Crusader. Its controls depend on the mod."
+    if path.name == MARSHAL_CONTROLLER and set(files) == {"MarchMarshal.dll", "MarchMarshalPeer.exe"}:
+        description = "An adaptive player for private 2v1 matches or your own human seat."
+        usage = ("Enable the controller on both PCs. From the main menu, press F5 to host or join a private LAN/VPN "
+                 "2v1 on Border Patrol. Each friend commands a settlement. The host shares the invite code and a "
+                 "reachable IPv4 address (TCP 37283). In a regular private Steam skirmish, press F6 to hand your "
+                 "own settlement to the Marshal. Press F6 again to take it back.")
+    return Mod(key, title, "BepInEx plugin", description, usage,
                (Unit("game", destination, files),), path, members, page=page)
 
 

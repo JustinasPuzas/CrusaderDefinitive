@@ -1,0 +1,30 @@
+Border Patrol | Stronghold Crusader DE 2.8.2 | two windowed game clients, one packaged Marshal helper
+Same Windows PC, separate game and profile directories. TCP over loopback. The QA bootstrap disabled Steam and entered the host and guest connection details. The host observer sampled the engine after each tick.
+March Marshal Controller.zip SHA-256 25E6A045A7E4DE01996D52A70902E1F3EC5D9AE7A08563E60B4285904A01CBD2
+
+Host
+[Info   :March Marshal] March Marshal private match started on seat 1
+[Info   :March Marshal] Marshal verified frame 1 seat 1 clock 2 hash 636A07D4
+[Info   :March Marshal] Marshal verified frame 600 seat 1 clock 601 hash 3FEEA2C7
+[Info   :March Marshal] Marshal verified frame 1200 seat 1 clock 1201 hash A0ED45F3
+QA census clock=6000 troops=0 recruited=0 goldAcquired=376 foodProduced=48 towers=2 gates=1
+[Info   :March Marshal] Marshal verified frame 6000 seat 1 clock 6001 hash 5F963554
+QA census clock=12000 troops=0 recruited=0 goldAcquired=2027 foodProduced=190 towers=2 gates=1
+[Info   :March Marshal] Marshal verified frame 12000 seat 1 clock 12001 hash F0A1A82D
+QA census clock=18000 troops=0 recruited=0 goldAcquired=3613 foodProduced=316 towers=2 gates=1
+[Info   :March Marshal] Marshal verified frame 18000 seat 1 clock 18001 hash B418FDA7
+QA census clock=24000 troops=0 recruited=0 goldAcquired=5585 foodProduced=457 towers=2 gates=1
+[Info   :March Marshal] Marshal verified frame 24000 seat 1 clock 24001 hash 023950D6
+QA census clock=30000 troops=78 recruited=67 goldAcquired=7575 foodProduced=599 towers=2 gates=1
+[Info   :March Marshal] Marshal verified frame 30000 seat 1 clock 30001 hash 0BF9FAAB
+
+Guest
+[Info   :March Marshal] March Marshal private match started on seat 3
+[Info   :March Marshal] Marshal verified frame 1 seat 3 clock 2 hash 636A07D4
+[Info   :March Marshal] Marshal verified frame 600 seat 3 clock 601 hash 3FEEA2C7
+[Info   :March Marshal] Marshal verified frame 1200 seat 3 clock 1201 hash A0ED45F3
+[Info   :March Marshal] Marshal verified frame 6000 seat 3 clock 6001 hash 5F963554
+[Info   :March Marshal] Marshal verified frame 12000 seat 3 clock 12001 hash F0A1A82D
+[Info   :March Marshal] Marshal verified frame 18000 seat 3 clock 18001 hash B418FDA7
+[Info   :March Marshal] Marshal verified frame 24000 seat 3 clock 24001 hash 023950D6
+[Info   :March Marshal] Marshal verified frame 30000 seat 3 clock 30001 hash 0BF9FAAB
