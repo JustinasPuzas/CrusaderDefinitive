@@ -189,6 +189,7 @@ function landscapeOptions() {
   const label = el("label","","Landscape");
   const select = el("select");
   select.name = "landscape";
+  select.addEventListener("change", sendPageContext);
   for (const [value,name] of Object.entries(state.landscapes)) {
     const option = el("option","",name);
     option.value = value;
@@ -231,7 +232,8 @@ function sendPageContext() {
   const mod = state.mods.find(entry => entry.key === activeDialog);
   if (!frame?.contentWindow || !mod) return;
   const preset = dialog.querySelector("[name=preset]")?.value;
-  frame.contentWindow.postMessage({type:"crusader:context", key:mod.key, status:mod.status, preset}, "*");
+  const landscape = dialog.querySelector("[name=landscape]")?.value;
+  frame.contentWindow.postMessage({type:"crusader:context", key:mod.key, status:mod.status, preset, landscape}, "*");
 }
 window.addEventListener("message", event => {
   const frame = dialog.querySelector(".mod-page");

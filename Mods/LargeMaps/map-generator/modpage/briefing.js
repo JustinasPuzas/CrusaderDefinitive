@@ -9,11 +9,18 @@ const canvas = document.querySelector("canvas");
 const pen = canvas.getContext("2d");
 const crossings = document.querySelector("#rivers");
 let preset = "2v4";
+let landscape = "classic";
+const features = {
+  reedwater: {name:"Reedwater Fords",summary:"Three shallow crossings link the banks. Look for farmland and timber along the river bends."},
+  caravan: {name:"Caravan Wells",summary:"Follow the road to the two oases. The northern stop has iron and the southern stop has quarry stone."}
+};
 
 function draw() {
   const layout = layouts[preset];
-  document.querySelector("#title").textContent = layout.name;
-  document.querySelector("#summary").textContent = layout.summary;
+  const detail = features[landscape] || layout;
+  document.querySelector("#title").textContent = detail.name;
+  document.querySelector("#summary").textContent = detail.summary;
+  document.querySelector("#feature").textContent = landscape==="caravan"?"Show deposits":"Show crossings";
   document.querySelector("#first").textContent = layout.sides[0];
   document.querySelector("#second").textContent = layout.sides[1];
   pen.clearRect(0,0,420,340);
@@ -29,15 +36,25 @@ function draw() {
   for(let i=-800;i<=1600;i+=60) {
     pen.beginPath();pen.moveTo(i,0);pen.lineTo(i+800,800);pen.moveTo(i,0);pen.lineTo(i-800,800);pen.stroke();
   }
-  function riverX(y) { return 400 + Math.sin(y/48)*11; }
-  pen.beginPath();
-  for(let y=0;y<=800;y+=4) pen.lineTo(riverX(y),y);
-  pen.lineWidth=20; pen.strokeStyle="#88a49a"; pen.stroke();
-  if(crossings.checked) {
-    for(const y of (preset==="2v4"?[289,400,511]:[289,511])) {
-      pen.save();pen.translate(riverX(y),y);
-      pen.fillStyle="#8c7951";pen.fillRect(-26,-10,52,20);pen.strokeStyle="#deca94";pen.lineWidth=3;
-      pen.strokeRect(-26,-10,52,20);pen.restore();
+  if (landscape==="caravan") {
+    pen.beginPath();pen.moveTo(120,440);pen.quadraticCurveTo(260,380,380,290);
+    pen.quadraticCurveTo(354,400,374,513);pen.quadraticCurveTo(520,490,670,402);
+    pen.lineWidth=14;pen.strokeStyle="#b4936f";pen.stroke();
+    for (const [x,y,color] of [[380,290,"#715758"],[374,513,"#a19986"]]) {
+      pen.fillStyle="#9daa67";pen.beginPath();pen.ellipse(x-21,y,17,10,-.4,0,Math.PI*2);pen.fill();
+      if (crossings.checked) {pen.fillStyle=color;pen.fillRect(x+12,y+4,16,12);}
+    }
+  } else {
+    const riverX = y => 400 + Math.sin(y/70)*(landscape==="reedwater"?38:11);
+    pen.beginPath();
+    for(let y=0;y<=800;y+=4) pen.lineTo(riverX(y),y);
+    pen.lineWidth=20; pen.strokeStyle="#88a49a"; pen.stroke();
+    if(crossings.checked) {
+      for(const y of (preset==="2v4" || landscape==="reedwater"?[289,400,511]:[289,511])) {
+        pen.save();pen.translate(riverX(y),y);
+        pen.fillStyle="#8c7951";pen.fillRect(-26,-10,52,20);pen.strokeStyle="#deca94";pen.lineWidth=3;
+        pen.strokeRect(-26,-10,52,20);pen.restore();
+      }
     }
   }
   layout.seats.forEach(([x,y],i)=>{
@@ -55,7 +72,7 @@ document.addEventListener("keydown",event=>{
 });
 window.addEventListener("message",event=>{
   if(event.source===parent && event.data?.type==="crusader:context" && Object.hasOwn(layouts,event.data.preset)) {
-    preset=event.data.preset;draw();
+    preset=event.data.preset;landscape=event.data.landscape || "classic";draw();
   }
 });
 new ResizeObserver(()=>parent.postMessage({type:"crusader:resize",height:Math.ceil(document.querySelector("main").getBoundingClientRect().height)+1},"*")).observe(document.querySelector("main"));
