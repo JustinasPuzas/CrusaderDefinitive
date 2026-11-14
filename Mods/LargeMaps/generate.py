@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, default_profile, find_game, framework_dir
+from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, default_profile, find_game, framework_dir
 
 
 PRESETS = {"1v1": "Twin Oases", "2v2": "Four Crowns", "2v4": "Six Lords Crossing"}
@@ -134,7 +134,7 @@ def generate(game, maps, preset, seed):
         compile_args = [str(compiler), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
         compile_args += ["/r:" + str(data / "Managed" / (ref + ".dll")) for ref in MANAGED]
         compile_args += [str(HERE / f) for f in ("SkirmishMap.cs", "NativeMapSession.cs")]
-        compile_args.append(str(ROOT / "Shared/Battlefield.cs"))
+        compile_args.extend(str(path) for path in api_sources())
         def run(args):
             proc = subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=180,
                                   creationflags=subprocess.CREATE_NO_WINDOW)

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Crusader.Game;
 using System.Linq;
 using System.Web.Script.Serialization;
 using E = EngineInterface;
@@ -34,9 +35,8 @@ public sealed unsafe partial class Captain
 
     private static E.LogicDebugInfo Terrain(int x, int y)
     {
-        E.LogicDebugInfo cell = new E.LogicDebugInfo();
-        if (x >= 0 && x < 800 && y >= 0 && y < 800)
-            E.DLL_GetLayerDebug(x, y, (byte*)&cell);
+        E.LogicDebugInfo cell;
+        GameWorld.TryReadTile(x, y, out cell);
         return cell;
     }
 

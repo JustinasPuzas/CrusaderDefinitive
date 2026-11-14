@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Crusader.Online;
 
 // One simulation tick collects each native player's outgoing commands. Every
 // replica then receives the same batch, in seat order, before advancing again.
@@ -22,7 +23,7 @@ internal static class LobbyFrames
     {
         if(bytes.Length<8 || bytes.Length>1000008) throw new InvalidDataException("Invalid seat report.");
         var orders=new byte[bytes.Length-8]; Buffer.BlockCopy(bytes,8,orders,0,orders.Length);
-        TeamFrames.Validate(orders);
+        OrderBatch.Validate(orders);
         return new TeamFrames.Report {Clock=BitConverter.ToInt32(bytes,0),Hash=BitConverter.ToUInt32(bytes,4),Orders=orders};
     }
     private static void ApplyBatch(byte[] bytes,int local,int[] seats)
@@ -34,10 +35,10 @@ internal static class LobbyFrames
                 int n=r.ReadInt32();
                 if(n<0 || n>1000000 || n>m.Length-m.Position) throw new InvalidDataException("Invalid command batch.");
                 var block=r.ReadBytes(n);
-                TeamFrames.Validate(block); orders.Add(block);
+                OrderBatch.Validate(block); orders.Add(block);
             }
             if(m.Position!=m.Length) throw new InvalidDataException("Extra commands after batch.");
-            for(int i=0;i<seats.Length;i++) if(seats[i]!=local) TeamFrames.Apply(orders[i],seats[i],local);
+            for(int i=0;i<seats.Length;i++) if(seats[i]!=local) OrderBatch.Apply(orders[i],seats[i],local);
         }
     }
     internal static void Host(int host,int captain,int[] seats,DuelWire bot,TeamFrames.Report own,byte flags,

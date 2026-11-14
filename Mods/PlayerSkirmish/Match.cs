@@ -1,11 +1,11 @@
 using System;
 using System.IO;
 using System.Linq;
-using System.Text;
+using Crusader.Game;
+using Crusader.Offline;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Web.Script.Serialization;
 using E = EngineInterface;
 
 public static class Program
@@ -39,8 +39,7 @@ public static unsafe class Match
         string assets = Path.Combine(data, "StreamingAssets");
         string map = Path.Combine(assets, "Maps", "Border Patrol.map");
         if (!File.Exists(map)) throw new FileNotFoundException(map);
-        E.sendPath(assets, Path.Combine(work, "auto.sav"), work);
-        var setup = E.initMultiplayerGame(true, new byte[0]);
+        var setup = OfflineSimulation.BeginSetup(assets, work);
         setup.advanced_skirmish_options = 1;
         setup.advopt_pre_build = 1;
         setup.advopt_enemy_hps = 1;
@@ -52,59 +51,42 @@ public static unsafe class Match
         E.setMultiplayerStartingData(setup);
         E.InitAIVLoading();
         E.RegisterMPPlayer(1, "The Captain", 0, true, -1);
-        E.RegisterSkirmishUser(2, 30, 0, 0);
-        var json = new JavaScriptSerializer();
-        var profile = json.Deserialize<CustomisationFileManager.LordRoot>(File.ReadAllText(Path.Combine(work, "The Iron Warden.lordjson")));
-        var castle = json.Deserialize<AIVLoader.SaveData>(File.ReadAllText(Path.Combine(work, "Iron Gate.aivjson")));
-        var config = E.CreateAILordConfigData(profile.lord);
-        E.ImportAIV(1, 0, castle.GetRawData(), 1);
-        E.setCustomLordConfig(ref config, 2);
-        E.DLL_SetMPRandSeed(seed);
-        E.LoadMapReturnData loaded = new E.LoadMapReturnData();
-        byte[] path = Encoding.Unicode.GetBytes(map), name = Encoding.Unicode.GetBytes(Path.GetFileName(map));
-        fixed (byte* p = path, n = name)
-        {
-            E.DLL_LoadMapToPlay(-1, p, path.Length, (byte*)&loaded, false, n, name.Length, false, -1, 0, false);
-        }
+        CustomLord.Register(2, 30, 0, Path.Combine(work, "The Iron Warden.lordjson"),
+            Path.Combine(work, "Iron Gate.aivjson"));
+        var loaded = OfflineSimulation.LoadMap(map, seed);
         if (loaded.mapSize != 400 || loaded.computer_register0 != 0 || loaded.computer_register1 != 31)
             throw new InvalidDataException("Expected a local human seat and a custom AI on Border Patrol.");
-        E.StartMultiplayerGame(false);
-        E.DLL_SetMPRandSeed(seed);
+        var simulation = OfflineSimulation.Start(seed);
         var captain = new Captain();
         bool stopped = false;
         var board = new Battlefield();
-        var tiles = new short[14700000];
-        var radar = new byte[4 * 802 * 802];
-        var state = new byte[Math.Max(Marshal.SizeOf(typeof(E.PlayStateReturnData)), 2000000)];
-        var chores = new byte[1000000];
-        var selection = new int[20000];
         Console.WriteLine("Border Patrol | The Captain (human seat) vs The Iron Warden (prebuilt) | seed " + seed);
-        E.multiplayer_stats_export score = new E.multiplayer_stats_export();
         int tick = 0;
-        fixed (short* t = tiles) fixed (byte* r = radar, d = state, c = chores) fixed (int* selected = selection)
+        bool finished = false;
+        OfflineSimulation.AfterTick afterTick = delegate(E.PlayStateReturnData* hud, int* selected)
         {
-            E.PlayStateReturnData* hud = (E.PlayStateReturnData*)d;
-            for (tick = 1; tick <= limit; tick++)
+            if (capture && (tick == 1 || tick % Math.Max(300, limit / 550) == 0))
+                captain.Capture(tick, hud, board);
+            if (tick == 1 || tick % 10 == 0 || tick == limit)
             {
-                E.DLL_RunTick(t, r, false, captain.MouseX, captain.MouseY, false, false, false, d, false, false, false, false, false, false, false, false,
-                    0, 0, 32, 32, 128, 128, 1, 1, false, false, 400, 400, c, selected, false, -1, -1, 0, 32, 0, 32);
-                if (capture && (tick == 1 || tick % Math.Max(300, limit / 550) == 0))
-                    captain.Capture(tick, hud, board);
-                if (tick == 1 || tick % 10 == 0 || tick == limit)
-                {
-                    E.DLL_GetMPScoreData((byte*)&score);
-                    if (score.time_lord_killed[1] != 0 || score.time_lord_killed[2] != 0 || tick == limit) break;
-                }
-                if (interactive && tick >= 50 && captain.Manual) {
-                    if (tick % 10 == 0) captain.ObserveArmy(hud);
-                    if (!captain.ManualTurn(tick, hud, board, selected)) { stopped = true; break; }
-                } else if (!interactive || !captain.Manual) {
-                    captain.Step(tick, hud, board, selected);
-                }
+                var score = GameWorld.ReadScore();
+                finished = score.time_lord_killed[1] != 0 || score.time_lord_killed[2] != 0 || tick == limit;
             }
-            if (capture) captain.Capture(tick, hud, board);
-            E.DLL_GetMPScoreData((byte*)&score);
-            captain.Finish(tick, seed, hud, &score, report, stopped);
+            if (!finished && interactive && tick >= 50 && captain.Manual) {
+                if (tick % 10 == 0) captain.ObserveArmy(hud);
+                stopped = !captain.ManualTurn(tick, hud, board, selected);
+            } else if (!finished && (!interactive || !captain.Manual)) {
+                captain.Step(tick, hud, board, selected);
+            }
+            if (finished || stopped) {
+                if (capture) captain.Capture(tick, hud, board);
+                var finalScore = GameWorld.ReadScore();
+                captain.Finish(tick, seed, hud, &finalScore, report, stopped);
+            }
+        };
+        while (!finished && !stopped) {
+            tick++;
+            simulation.Step(captain.MouseX, captain.MouseY, afterTick);
         }
         return 0;
     }

@@ -5,6 +5,8 @@ using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using Crusader.Game;
+using Crusader.Online;
 using E=EngineInterface;
 
 // Wire version, game data, roster and rules are identical on all three replicas.
@@ -49,11 +51,7 @@ internal static class TeamMatch
     }
     internal static unsafe E.LoadMapReturnData LoadNative(string data)
     {
-        var map=MapPath(data);
-        var path=System.Text.Encoding.Unicode.GetBytes(map);
-        var name=System.Text.Encoding.Unicode.GetBytes(Path.GetFileName(map));
-        var loaded=new E.LoadMapReturnData();
-        fixed(byte* p=path,n=name) E.DLL_LoadMapToPlay(-1,p,path.Length,(byte*)&loaded,false,n,name.Length,false,-1,0,false);
+        var loaded=GameWorld.LoadSkirmishMap(MapPath(data));
         E.SetUTF8MapName(MapTitle);
         return loaded;
     }
@@ -70,44 +68,6 @@ internal static class TeamMatch
 internal static class TeamFrames
 {
     internal const byte Audit=4;
-    private const int Limit=1000000;
-    internal static byte[] Pack(byte[] native)
-    {
-        int end=0;
-        while(end<=native.Length-4) {
-            int size=BitConverter.ToInt32(native,end);
-            if(size<0) {
-                var result=new byte[end];
-                Buffer.BlockCopy(native,0,result,0,end);
-                return result;
-            }
-            if(size==0 || size>native.Length-end-5) throw new InvalidDataException("Invalid engine order size.");
-            end+=5+size;
-        }
-        throw new InvalidDataException("Missing end of engine orders.");
-    }
-    internal static void Validate(byte[] data)
-    {
-        if(data.Length>Limit) throw new InvalidDataException("Order batch too large.");
-        for(int p=0;p<data.Length;) {
-            if(data.Length-p<5) throw new InvalidDataException("Incomplete order header.");
-            int n=BitConverter.ToInt32(data,p);
-            if(n<=0 || n>data.Length-p-5 || data[p+4]>8) throw new InvalidDataException("Invalid order header.");
-            p+=5+n;
-        }
-    }
-    internal static void Apply(byte[] data,int sender,int recipient)
-    {
-        for(int p=0;p<data.Length;) {
-            int n=BitConverter.ToInt32(data,p);
-            if(data[p+4]==0 || data[p+4]==recipient) {
-                var payload=new byte[n];
-                Buffer.BlockCopy(data,p+5,payload,0,n);
-                E.ReceiveChore(sender,payload,n);
-            }
-            p+=5+n;
-        }
-    }
     internal sealed class Report
     {
         internal int Clock;
@@ -116,7 +76,7 @@ internal static class TeamFrames
     }
     internal static Report Make(int clock,byte flags,byte[] native,Battlefield board)
     {
-        return new Report {Clock=clock,Hash=(flags&Audit)!=0?DuelState.Fingerprint(board):0,Orders=Pack(native)};
+        return new Report {Clock=clock,Hash=(flags&Audit)!=0?DuelState.Fingerprint(board):0,Orders=OrderBatch.Pack(native)};
     }
     private static void Write(DuelWire wire,Report report,byte flags)
     {
@@ -128,7 +88,7 @@ internal static class TeamFrames
     private static Report Read(DuelWire wire,byte flags)
     {
         var r=new Report {Clock=wire.Input.ReadInt32(),Hash=(flags&Audit)!=0?wire.Input.ReadUInt32():0,Orders=wire.ReadBlock()};
-        Validate(r.Orders);
+        OrderBatch.Validate(r.Orders);
         return r;
     }
     private static void Release(DuelWire wire,Report host,Report other)
@@ -149,15 +109,15 @@ internal static class TeamFrames
             throw new InvalidDataException("The three battlefields diverged at "+host.Clock+"/"+bot.Clock+"/"+ally.Clock+".");
         Release(captain,host,ally);
         Release(guest,host,bot);
-        Apply(bot.Orders,2,1);
-        Apply(ally.Orders,3,1);
+        OrderBatch.Apply(bot.Orders,2,1);
+        OrderBatch.Apply(ally.Orders,3,1);
     }
     internal static void Client(int seat,DuelWire wire,Report local,byte flags)
     {
         Write(wire,local,flags);
         byte[] host=wire.ReadBlock(),other=wire.ReadBlock();
-        Validate(host); Validate(other);
-        Apply(host,1,seat);
-        Apply(other,5-seat,seat);
+        OrderBatch.Validate(host); OrderBatch.Validate(other);
+        OrderBatch.Apply(host,1,seat);
+        OrderBatch.Apply(other,5-seat,seat);
     }
 }

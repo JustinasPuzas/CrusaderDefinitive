@@ -5,6 +5,7 @@ import tempfile
 import zipfile
 
 from packages import ROOT
+from Shared.game import api_sources
 
 
 def files_in(folder, suffixes):
@@ -19,10 +20,10 @@ def build():
     loader = [p for p in files_in("ModLoader", {".cs", ".py", ".md"})
               if not p.name.startswith("test_") and p.name != "build_releases.py"]
     loader += [p for p in (ROOT / "ModLoader/web").rglob("*") if p.is_file()]
-    shared = files_in("Shared", {".cs", ".py", ".zip"})
+    shared = files_in("Shared", {".cs", ".py", ".zip", ".md"})
     lords = files_in("CustomLords", {".lordjson", ".aivjson", ".png"})
     play = [ROOT / "Start Terra Adviser.cmd", ROOT / "Play Skirmish.cmd"]
-    core = [p for p in shared if p.name in {"game.py", "Battlefield.cs"}]
+    core = api_sources(offline=True) + [ROOT / "Shared/game.py", ROOT / "Shared/catalog.py", ROOT / "Shared/README.md"]
     release = ROOT / "dist"
     release.mkdir(exist_ok=True)
 

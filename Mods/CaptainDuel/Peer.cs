@@ -5,7 +5,7 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
+using Crusader.Game;
 using E=EngineInterface;
 
 internal static class PeerMain
@@ -78,10 +78,7 @@ internal static unsafe class PeerMatch
             E.InitAIVLoading();
             var roster=SkirmishRoster.ReadAndApply(wire,humanName);
             E.DLL_SetMPRandSeed(1234);
-            var path=Encoding.Unicode.GetBytes(map);
-            var name=Encoding.Unicode.GetBytes(Path.GetFileName(map));
-            var loaded=new E.LoadMapReturnData();
-            fixed(byte* p=path,n=name) E.DLL_LoadMapToPlay(-1,p,path.Length,(byte*)&loaded,false,n,name.Length,false,-1,0,false);
+            var loaded=GameWorld.LoadSkirmishMap(map);
             if(loaded.mapSize<=0 || loaded.playerID!=roster.Captain)
                 throw new InvalidDataException("Map did not assign the selected Captain seat.");
             E.SetUTF8MapName(mapTitle);

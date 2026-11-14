@@ -9,6 +9,7 @@ using HarmonyLib;
 using Steamworks;
 using UnityEngine;
 using CrusaderDE;
+using Crusader.Online;
 using E=EngineInterface;
 
 // The regular lobby supplies the map, rules, teams, Steam identities and native
@@ -60,23 +61,18 @@ internal static class SteamCaptain
                 announced=lobby.identifier;
         }
     }
-    private static int[] Markers(Platform_Multiplayer.MPLobby lobby)
+    private static int[] Markers(SteamLobby lobby)
     {
-        string[] encoded={null,null,lobby.AIVDataPlayer2,lobby.AIVDataPlayer3,lobby.AIVDataPlayer4,
-            lobby.AIVDataPlayer5,lobby.AIVDataPlayer6,lobby.AIVDataPlayer7,lobby.AIVDataPlayer8};
-        return lobby.members.Where(m=>m.SkirmishMember).Select(m=>{
-            int slot=lobby.getThisPlayerFromSteamID(m.id.m_SteamID);
-            if(slot<=0 || slot>8) return 0;
-            string[] fields=(encoded[slot]??"").Split(':');
-            return String.Equals(m.customLordName,CaptainDuelPlugin.Marker,StringComparison.OrdinalIgnoreCase) ||
-                (fields.Length>=5 && String.Equals(fields[4],CaptainDuelPlugin.Marker,StringComparison.OrdinalIgnoreCase)) ? slot : 0;
-        }).Where(slot=>slot!=0).ToArray();
+        return lobby.Members.Where(m => !m.IsSteamPeer && m.Seat >= 1 && m.Seat <= 8 &&
+            (String.Equals(m.CustomLord, CaptainDuelPlugin.Marker, StringComparison.OrdinalIgnoreCase) ||
+             String.Equals(m.EncodedCustomLord, CaptainDuelPlugin.Marker, StringComparison.OrdinalIgnoreCase)))
+            .Select(m => m.Seat).ToArray();
     }
     internal static bool HostReady(Platform_Multiplayer mp)
     {
         var lobby=mp.GetActiveLobby();
         if(lobby==null || !lobby.isHost) return true;
-        var markers=Markers(lobby);
+        var markers=Markers(SteamLobby.Capture(lobby));
         if(markers.Length==0) return true;
         if(markers.Length!=1) {Notice("Choose one Captain for this match.");return false;}
         var captain=lobby.GetLobbyMemberFromThis_PlayerID(markers[0]);
@@ -98,17 +94,16 @@ internal static class SteamCaptain
         CaptainDuelPlugin.Stop();
         var lobby=mp.GetActiveLobby();
         if(lobby==null || map==null || coopTrailID!=0) return;
-        int[] markers=Markers(lobby);
+        var snapshot=SteamLobby.Capture(lobby);
+        int[] markers=Markers(snapshot);
         if(markers.Length==0) return;
         Guid id;
         if(markers.Length!=1 || !Guid.TryParseExact(SteamMatchmaking.GetLobbyData(lobby.id,MatchKey),"N",out id))
             throw new InvalidDataException("Missing matching Captain lobby setup. Recreate the lobby with Captain Duel enabled.");
         int captain=markers[0];
-        var members=lobby.members.Where(m=>!m.SkirmishMember).ToDictionary(
-            m=>lobby.getThisPlayerFromSteamID(m.id.m_SteamID),m=>m.id);
-        int host=members.Single(p=>p.Value==SteamMatchmaking.GetLobbyOwner(lobby.id)).Key;
-        int local=members.Single(p=>p.Value==SteamUser.GetSteamID()).Key;
-        if(members.Keys.Any(k=>k<=0 || k>8) || members.ContainsKey(captain))
+        var members=snapshot.Members.Where(m=>m.IsSteamPeer).ToDictionary(m=>m.Seat,m=>m.Id);
+        int host=snapshot.HostSeat, local=snapshot.LocalSeat;
+        if(!members.ContainsKey(host) || !members.ContainsKey(local) || members.Keys.Any(k=>k<=0 || k>8) || members.ContainsKey(captain))
             throw new InvalidDataException("Steam lobby seat assignments changed.");
         var target=new Match {Host=host,Local=local,Captain=captain,
             Seats=members.Keys.Concat(new[]{captain}).OrderBy(x=>x).ToArray(),

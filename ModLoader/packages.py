@@ -10,6 +10,7 @@ from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Shared.game import ROOT
+from Shared.catalog import lord_files
 LIBRARY = ROOT / "Mods"
 PLUGIN_ROOT = "BepInEx/plugins/"
 CAPTAIN = "The Captain - Local Duel"
@@ -57,9 +58,8 @@ def lord_folder(folder, *, hard_lords=False):
     units = []
     for lord in folders:
         safe_parts(lord.name)
-        files = tuple(sorted(p.name for p in lord.iterdir() if p.is_file() and p.suffix.lower() in LORD_EXTENSIONS))
-        if sum(n.lower().endswith(".lordjson") for n in files) != 1:
-            raise ValueError("Expected one .lordjson in " + str(lord))
+        assets = lord_files(lord)
+        files = tuple(sorted(p.name for p in (assets.profile, *assets.castles, *assets.portraits)))
         for name in files:
             safe_parts(name)
         units.append(Unit("lords", lord.name, files))

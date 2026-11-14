@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using E = EngineInterface;
-using Action = Enums.GameActionCommand;
 
 public sealed unsafe partial class Captain
 {
@@ -66,7 +65,7 @@ public sealed unsafe partial class Captain
             if (total>=18 && tick>=nextSpecialist && tick%1800<700 && threatCount*2<total && hud->total_food>=20) return;
             best=0;
         }
-        Command(Action.MakeTroop,1,mercTypes[best]);
+        playerOrders.Recruit((Enums.eChimps)mercTypes[best], 1);
         ownMix[best]++;
         if(best!=0) nextSpecialist=tick+1400;
     }
