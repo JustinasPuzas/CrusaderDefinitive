@@ -69,7 +69,8 @@ class LoaderTest(unittest.TestCase):
         mods, issues = library()
         self.assertFalse(issues)
         pack, = [mod for mod in mods if mod.key == "frontier-lords"]
-        self.assertEqual([u.name for u in pack.units], list(FRONTIER_LORDS))
+        self.assertEqual([u.name for u in pack.units if u.area == "lords"], list(FRONTIER_LORDS))
+        self.assertEqual(pack.units[-1].files, ("FrontierDefences.dll", "CastleSurvey.exe"))
         self.assertNotIn("hard-lords", [mod.key for mod in mods])
         first, second = [lord_folder(folder) for folder in pack.roster[:2]]
         self.install.change(first, True)
@@ -89,6 +90,12 @@ class LoaderTest(unittest.TestCase):
         self.assertEqual(edited.read_bytes(), b"edited castle")
         self.assertFalse((old_parked / "modpage").exists())
         self.assertTrue(self.install.receipt(second, 0).is_file())
+        _, binaries = self.install.paths(pack, pack.units[-1])
+        (binaries / "CastleSurvey.exe").write_bytes(b"old survey")
+        self.assertEqual(self.install.status(pack), "Update available")
+        self.install.change(pack, True)
+        self.assertEqual(self.install.status(pack), "Enabled")
+        self.assertEqual((old_active.parent / second.units[0].name / edited.name).read_bytes(), b"edited castle")
 
     def test_existing_lords_restore_edits_and_ignore_other_lords(self):
         self.install.change(self.lords, True)

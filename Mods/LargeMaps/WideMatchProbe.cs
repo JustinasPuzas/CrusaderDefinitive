@@ -65,12 +65,21 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
                 match.Tick(); match.CheckTwinwall();
             }
 #if WIDE_PLAY
+            else if(phase=="frontier-survey" || phase=="frontier-verify") {
+                bool survey=phase=="frontier-survey";
+                match.Cooperative=!File.Exists(Path.Combine(dir,"solo-frontier"));
+                match.frontierSurvey=survey;
+                match.Start();
+                for(int i=110;i<(survey?700:6000);i++)match.Tick();
+                var seats=match.FrontierSeats();
+                CastlePlans.Evaluate(survey,seats,match.frontierPlans,new Battlefield(),FrontierTile,width);
+            }
             else if(phase=="castle-peer") {
                 using(var link=WideCoop.Connect(dir,width)) {
                     match.LocalSeat=link.Seat; match.Cooperative=true; match.pendingLink=link;
                     match.Start();
                     for(int tick=0;tick<6000;tick++) match.Tick();
-                    match.CheckTwinwall();
+                    match.VerifyCoopKeeps();
                     Console.WriteLine("Local multiplayer seat "+link.Seat+" passed.");
                 }
             }
@@ -380,7 +389,12 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
 #if WIDE_PLAY
             if(File.Exists(Path.Combine(dir,"lords.txt"))) {
                 string[] assets=File.ReadAllLines(Path.Combine(dir,"lords.txt"))[i-2].Split('\t');
-                Crusader.Offline.CustomLord.Register(i,30+i-2,i<=2?1:2,assets[0],assets[1]);
+                short[] wing=null;
+                if(frontierSurvey && i>=3){
+                    var bp=Blueprint.Read(ReadLayout(assets[1]));
+                    wing=bp.Write(bp.Frames.Take(2).Concat(new[]{new Blueprint.Frame(25,CastleFacing.MarkerCells)}));
+                } else frontierPlans.TryGetValue(i,out wing);
+                Crusader.Offline.CustomLord.Register(i,30+i-2,i<=2?1:2,assets[0],assets[1],wing);
                 continue;
             }
 #endif
@@ -481,6 +495,10 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     }
     private void Start(bool verifyResources=false)
     {
+#if WIDE_PLAY
+        string wings=Path.Combine(dir,"frontier-wings");
+        if(File.Exists(wings))frontierPlans=MatchPlan.Results(wings);
+#endif
         Init(160); Load("six-keeps.map",true);
         if(verifyResources) CheckResources();
         Register();
@@ -530,6 +548,19 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     internal void Advance() { Tick(); }
 #if WIDE_PLAY
     private WideCoop pendingLink;
+    private bool frontierSurvey;
+    private Dictionary<int,short[]> frontierPlans=new Dictionary<int,short[]>();
+    private static E.LogicDebugInfo FrontierTile(int x,int y) {
+        var t=new E.LogicDebugInfo(); E.DLL_GetLayerDebug(x,y,(byte*)&t);return t;
+    }
+    private static short[] ReadLayout(string path){
+        return new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<AIVLoader.SaveData>(File.ReadAllText(path)).GetRawData();
+    }
+    private List<DefenceSeat> FrontierSeats(){
+        var roster=File.ReadAllLines(Path.Combine(dir,"lords.txt"));
+        return Enumerable.Range(1,6).Select(id=>new DefenceSeat{Id=id,Team=id<=2?1:2,Frontier=id>=3,
+            Layout=id>=3?ReadLayout(roster[id-2].Split('\t')[1]):new short[0]}).ToList();
+    }
     internal static WideMatchProbe OpenCoop(string work,WideCoop link)
     {
         var match=new WideMatchProbe(work,WideRuntime.Width) { LocalSeat=link.Seat, Cooperative=true };
@@ -545,7 +576,16 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         Link.Checkpoint.Write(save+".checkpoint",Path.Combine(dir,"six-keeps.map"),Link.CheckpointId(frame),frame,state);
     }
     internal void VerifyCoopKeeps() {
-        if(Twinwall) CheckTwinwall();
+        if(File.Exists(Path.Combine(dir,"frontier-roster"))){
+            CheckKeeps("Frontier battlefield");
+            if(frontierPlans.Count>0){
+                var buildings=new Battlefield().Buildings();
+                var keeps=buildings.Where(b=>b.Type>=40 && b.Type<=44).ToList();
+                var planned=Courtyard.Load(Path.Combine(dir,"courtyards"),keeps).Where(c=>frontierPlans.ContainsKey(c.A.Keep.Owner)).ToList();
+                if(planned.Count*2!=frontierPlans.Count || planned.Any(c=>!c.Complete(buildings,FrontierTile)))
+                    throw new IOException("The shared Frontier courtyard is incomplete.");
+            }
+        } else if(Twinwall) CheckTwinwall();
         else CheckKeeps("Co-op battlefield");
     }
     private uint TwinwallWallHash(uint hash)

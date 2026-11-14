@@ -37,6 +37,10 @@ def frontier_pack(destination, lords):
 
 
 def build():
+    from Mods.FrontierDefences.build import HERE as defence_dir, input_digest
+    with zipfile.ZipFile(defence_dir / "Frontier Defences.zip") as plugin:
+        if plugin.comment != input_digest() or plugin.testzip():
+            raise ValueError("Rebuild the Frontier Defences plugin before packaging the Steam loader.")
     marshal = LIBRARY / MARSHAL_CONTROLLER
     captain = files_in("Mods/CaptainDuel", {".cs", ".py", ".md"})
     skirmish = files_in("Mods/PlayerSkirmish", {".cs", ".py", ".md", ".html"})
@@ -44,6 +48,7 @@ def build():
     loader = [p for p in files_in("ModLoader", {".cs", ".py", ".md"})
               if not p.name.startswith("test_") and p.name != "build_releases.py"]
     loader += [p for p in (ROOT / "ModLoader/web").rglob("*") if p.is_file()]
+    loader += files_in("Mods/FrontierDefences", {".cs", ".py", ".zip"})
     captain += [ROOT / "Mods/MarchMarshal" / name for name in ("Marshal.cs", "PeaceClock.cs")]
     with Release():
         loader.append(BUNDLE)

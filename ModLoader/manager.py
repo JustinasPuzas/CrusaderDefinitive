@@ -128,8 +128,11 @@ def payloads(mod, game, stage, runtime):
     if mod.roster:
         if frontier_lords(mod.source) != mod:
             raise ValueError("The lord pack changed. Refresh the library and try again.")
-        return {(index, name): (folder / name).read_bytes() for index, folder in enumerate(mod.roster)
-                for name in mod.units[index].files}
+        result = {(index, name): (folder / name).read_bytes() for index, folder in enumerate(mod.roster)
+                  for name in mod.units[index].files}
+        with zipfile.ZipFile(Path(__file__).resolve().parents[1] / "Mods/FrontierDefences/Frontier Defences.zip") as archive:
+            result.update({(len(mod.roster), name): archive.read(name) for name in mod.units[-1].files})
+        return result
     if mod.key == "captain":
         binaries = dict(runtime)
         captain.build(game / DATA, binaries, stage)
@@ -212,6 +215,14 @@ class Installation:
             if (unit.owner or mod.key).startswith(("import-", "source-lord-")) and state != "Available" and not self.receipt(mod, index).is_file():
                 return "Conflict"
             states.add(state)
+        if mod.roster and "Conflict" not in states and "Incomplete" not in states:
+            unit = mod.units[-1]
+            live, parked = self.paths(mod, unit)
+            plugin = live if live.is_dir() else parked
+            if plugin.is_dir():
+                with zipfile.ZipFile(Path(__file__).resolve().parents[1] / "Mods/FrontierDefences/Frontier Defences.zip") as archive:
+                    if any((plugin / name).read_bytes() != archive.read(name) for name in unit.files):
+                        return "Update available"
         if mod.companion and "Conflict" not in states and "Incomplete" not in states:
             active, parked = self.paths(mod, mod.units[0])
             binary = (active if active.exists() else parked) / "MarchMarshal.dll"
@@ -315,11 +326,11 @@ class Installation:
                     if target.resolve() != target:
                         raise ValueError("Check linked mod file: " + str(target))
                     if target.exists():
-                        if i == 1 or target.read_bytes() == data[i, name]:
+                        if unit.area == "lords" or target.read_bytes() == data[i, name]:
                             continue
                         # Keep previous binaries and any local changes, even
                         # for installations predating ownership receipts.
-                        backup_dir = "marshal-upgrades" if mod.companion else "captain-upgrades"
+                        backup_dir = "frontier-upgrades" if mod.roster else ("marshal-upgrades" if mod.companion else "captain-upgrades")
                         permanent = self.game / STORE / backup_dir / stage.name / name
                         if permanent.resolve() != permanent:
                             raise ValueError("The mod backup path is linked: " + str(permanent))
@@ -351,14 +362,27 @@ class Installation:
         return moves
 
     def check_duplicate_plugins(self, mod):
-        unit = mod.units[0]
-        target, _ = self.paths(mod, unit)
-        names = {Path(name).name.casefold() for name in unit.files or (unit.name,) if name.lower().endswith(".dll")}
-        for dll in (self.game / "BepInEx/plugins").rglob("*.dll"):
-            if dll.name.casefold() in names and dll != target and target not in dll.parents:
-                raise ValueError("A DLL with the same name is already active: " + str(dll))
+        for unit in mod.units:
+            if unit.area != "game":
+                continue
+            target, _ = self.paths(mod, unit)
+            names = {Path(name).name.casefold() for name in unit.files or (unit.name,) if name.lower().endswith(".dll")}
+            for dll in (self.game / "BepInEx/plugins").rglob("*.dll"):
+                if dll.name.casefold() in names and dll != target and target not in dll.parents:
+                    raise ValueError("A DLL with the same name is already active: " + str(dll))
 
     def launch(self):
-        from lobby_sync import prepare
+        from lobby_sync import prepare, session_file
+        from steam_scenarios import PLUGIN, Release
+        if not session_file(self).exists():
+            frontier = next((mod for mod in library()[0] if mod.key == "frontier-lords"), None)
+            if frontier and all(self.unit_state(frontier, unit) == "Enabled" for unit in frontier.units[:-1]):
+                # A previously enabled data-only pack gains its companion on the next launch.
+                if self.unit_state(frontier, frontier.units[-1]) == "Available" or self.status(frontier) == "Update available":
+                    self.change(frontier, True)
+                if self.status(frontier) == "Enabled":
+                    with Release() as release:
+                        if release.previous_plugin(self.game / "BepInEx/plugins" / PLUGIN):
+                            release.enable_host(self)
         prepare(self)
         subprocess.Popen([str(self.game / GAME_EXE)], cwd=self.game)
