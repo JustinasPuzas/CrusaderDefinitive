@@ -40,6 +40,12 @@ internal static unsafe class GameApiProbe
         var third=new Building{Id=3,Owner=3,Type=40,X=340,Y=326};
         var far=new Building{Id=4,Owner=4,Type=40,X=500,Y=420};
         var buildings=new[]{home,second,third,far};
+        var wall=new E.LogicDebugInfo{logic_layer=0x100,height_layer=98,default_height_layer=8};
+        Require(TeamEnclosure.Wall(wall),"The raised physical wall without a sprite was missed.");
+        wall.height_layer=8;
+        Require(!TeamEnclosure.Wall(wall),"An unraised tile was counted as a physical wall.");
+        wall.height_layer=98; wall.structure_layer=1;
+        Require(!TeamEnclosure.Wall(wall),"A building footprint was counted as a curtain wall.");
         var water=new E.LogicDebugInfo{logic_layer=0x100000};
         var ford=new E.LogicDebugInfo{logic_layer=0x200000,path_connection_layer=1};
         var open=new E.LogicDebugInfo{path_connection_layer=1};

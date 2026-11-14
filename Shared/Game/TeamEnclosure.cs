@@ -42,7 +42,12 @@ namespace Crusader.Game
                 if(builder.Owner==seat) yield return site;
             }
         }
-        public static bool Wall(E.LogicDebugInfo t) {return t.wall_gfx_layer!=0 && t.height_layer>t.default_height_layer;}
+        public static bool Wall(E.LogicDebugInfo t)
+        {
+            // Headless wide matches can have a physical curtain wall before a sprite is available.
+            return t.height_layer>t.default_height_layer &&
+                (t.wall_gfx_layer!=0 || (t.structure_layer==0 && (t.logic_layer&0x100)!=0));
+        }
         public static bool Gate(int type) {return type>=45 && type<=48 || type>=127 && type<=134;}
         public static bool Tower(int type) {return type>=74 && type<=78;}
         public static bool Stair(E.LogicDebugInfo tile)

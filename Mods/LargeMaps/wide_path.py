@@ -1,6 +1,7 @@
 """Extend three native path/order routines in the disposable width probe."""
 from wide_runtime import ARENA, GRID, MANAGER, STOCK, build_plan
 from wide_ground_order import bind_ground_order
+from wide_walls import bind_wall_placement
 
 # Windows DE 2.8.2. These are four-byte immediate/displacement fields in
 # movehere, the breadth-first search, and the routine that packs directions.
@@ -69,4 +70,6 @@ def build_path_plan(native, output, width=1600):
     plan.operand(0x19b1d3, GRID+STOCK.reverse, plan.grid+world.reverse)
     plan.operand(0x19b1df, GRID+STOCK.rows+8, plan.grid+world.rows+8)
     bind_ground_order(plan, queue, PATH_CONTEXT)
+    if width == 1600:
+        bind_wall_placement(plan)
     plan.write(output)
