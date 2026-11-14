@@ -16,6 +16,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
 #endif
     private readonly int[,] starts;
     internal readonly bool Twinwall;
+    internal string WorkDirectory { get { return dir; } }
     private bool checkApproaches;
     internal int LocalSeat = 1;
     internal bool Cooperative;
@@ -101,6 +102,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
             TickAt(tip,y);
         }
         TickAt(x,y);
+        for(int tick=0;tick<16;tick++) TickAt(x,y);
         for(int i=-1;i<=6;i++) {
             var tile=new E.LogicDebugInfo();
             E.DLL_GetLayerDebug(x+i,y,(byte*)&tile);
@@ -109,6 +111,9 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
                 if(wall) throw new IOException("Wall drag extended beyond its endpoints.");
                 continue;
             }
+            int frame=i==0 ? 47 : i==5 ? 32 : 16-((x+i)&15);
+            if(tile.wall_gfx_layer!=0xa0000+frame)
+                throw new IOException("Unexpected wall sprite at ("+(x+i)+","+y+"): "+tile.wall_gfx_layer+".");
             int links=i==0 ? 0x04 : i==5 ? 0x40 : 0x44;
             if(!wall || tile.structure_layer!=0 || tile.wall_owner_layer!=4 || (tile.logic_layer&0x100)==0 ||
                tile.height_layer-tile.default_height_layer!=90 || tile.path_linkage_layer!=links)
@@ -153,6 +158,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
             WidePathProbe.ReserveQueue();
             if(width!=WideRuntime.Width) throw new InvalidOperationException("Runtime width mismatch.");
             sections=new WideMapSections(runtime.Layer,width);
+            if(width==1600 && runtime.HasWallPlacement) wallSprites=new WideWallSprites(runtime,width);
         }
 #endif
         return info;
@@ -164,11 +170,17 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         var d=new E.LoadMapReturnData();
         fixed(byte* p=path,n=name) E.DLL_LoadMapToPlay(-1,p,path.Length,(byte*)&d,false,n,name.Length,false,-1,0,false);
         if(d.errorCode!=1 || d.mapSize!=width) throw new IOException("Multiplayer map load failed.");
+#if WIDE_RUNTIME
+        if(wallSprites!=null) wallSprites.RefreshAll();
+#endif
         return d;
     }
     private void Save(string filename,bool map)
     {
         byte[] path=PathBytes(filename);
+#if WIDE_RUNTIME
+        if(wallSprites!=null) wallSprites.RefreshAll();
+#endif
         fixed(byte* p=path)
             if(E.DLL_SaveSaveGame(p,path.Length,mid,mid,mid,mid,false,false,map)<=0)
                 throw new IOException("Native save failed: "+filename);
@@ -180,6 +192,9 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         fixed(byte* p=path)
             if(E.DLL_LoadSaveGame(p,path.Length,(byte*)&d,map)<=0 || d.mapSize!=width)
                 throw new IOException("Native load failed: "+filename);
+#if WIDE_RUNTIME
+        if(wallSprites!=null) wallSprites.RefreshAll();
+#endif
         return d;
     }
     private static int Offset(int x,int y)
@@ -407,6 +422,8 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
                         if(Crusader.Game.TeamEnclosure.Gate(fort.Type)) gates.Add(k);
                     }
                     else if(t.structure_layer==0 && Crusader.Game.TeamEnclosure.Wall(t)) {
+                        if((t.wall_gfx_layer>>16)!=10)
+                            throw new IOException("Missing curtain sprite at ("+x+","+y+").");
                         walls[k]=closed[k]=t.wall_owner_layer+1;
                     }
                 }

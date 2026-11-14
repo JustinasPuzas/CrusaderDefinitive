@@ -33,7 +33,7 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
         args.append("/define:WIDE_RUNTIME")
         if width == 3200:
             args.append("/define:WIDE3200")
-        sources.extend(["WideRuntime.cs", "WidePathProbe.cs", "GroundOrderProbe.cs", "ResourceBrushProbe.cs"])
+        sources.extend(["WideRuntime.cs", "WideWallSprites.cs", "WidePathProbe.cs", "GroundOrderProbe.cs", "ResourceBrushProbe.cs"])
     if window:
         args.extend(["/define:WIDE_PLAY", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll",
                      "/r:System.Web.Extensions.dll"])

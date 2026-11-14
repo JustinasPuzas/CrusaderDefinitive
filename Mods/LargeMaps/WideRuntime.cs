@@ -18,6 +18,7 @@ internal sealed unsafe class WideRuntime
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate void Build(IntPtr owner);
 
+    internal bool HasWallPlacement { get; private set; }
     private readonly byte* image;
     private readonly Dictionary<int, IntPtr> layers = new Dictionary<int, IntPtr>();
     private readonly Dictionary<int, int> sizes = new Dictionary<int, int>();
@@ -99,6 +100,7 @@ internal sealed unsafe class WideRuntime
                     throw new InvalidDataException("Wrong native bytes at RVA " + sites[i].ToString("X"));
                 values[i] = reader.ReadInt32();
                 int site=sites[i];
+                if(site==0x545dd) HasWallPlacement=true; // Expanded AIV curtain placement.
                 if ((site>=0x4bc10 && site<0x4c192) || (site>=0x50190 && site<0x50217) ||
                     (site>=0x59a90 && site<0x59b47))
                     builderFields.Add(new KeyValuePair<int,int>(site,stock));

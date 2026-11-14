@@ -12,9 +12,12 @@ from Shared.game import NATIVE_SHA256
 
 
 BUNDLE = ROOT / "ModLoader/resources/Six Keeps Steam 1600.zip"
-RELEASE = "745307635f78b4808ffd22b04ff42158509c700dbb2c34266cef3785743dfd22"
+RELEASE = "0fe144ff904f7e300529082df5431fe4fd9522a8d7dcbb826d69aa3875c2b0bd"
 PLUGIN = "SixKeepsSteam"
-PREVIOUS_PLUGIN = "cead4fdcb458433f128017c038041c7c248929694930d37e9eb14b8d278a3967"
+PREVIOUS_PLUGINS = {
+    "cead4fdcb458433f128017c038041c7c248929694930d37e9eb14b8d278a3967",
+    "dd7523565724eb9f7c8936f7f044157acc61f2c3b1611f18cf686d66d397056b",
+}
 
 
 class Release:
@@ -89,7 +92,7 @@ class Release:
             if path.is_file():
                 files[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
         digest = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode())
-        return digest.hexdigest() == PREVIOUS_PLUGIN
+        return digest.hexdigest() in PREVIOUS_PLUGINS
 
     def enable_host(self, install):
         from lobby_sync import build_id, child, local_roots, session_file

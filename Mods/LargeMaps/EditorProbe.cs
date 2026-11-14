@@ -40,7 +40,7 @@ internal static class EditorProbe
         if(mode=="path") { WidePathProbe.Run(work); return 0; }
 #endif
 #if WIDE_PLAY
-        if(mode=="coop" || mode=="coop-check" || mode=="play" || mode=="continue")
+        if(mode=="coop" || mode=="coop-check" || mode=="play" || mode=="continue" || mode=="wall-view-check")
             WideRuntime.ReserveArena(Path.Combine(work,"wide-runtime.bin"));
         if(mode=="coop-map") { WideMatchProbe.PrepareCoopMap(work); return 0; }
         if(mode=="coop" || mode=="coop-check") return WidePlay.Open(work,mode);
@@ -50,7 +50,7 @@ internal static class EditorProbe
             WideMatchProbe.OpenMatch(work,File.ReadAllText(Path.Combine(work,"save-path.txt")).Trim()).CheckResumedSimulation();
             return 0;
         }
-        if(mode=="play" || mode=="continue" || mode=="window-check" || mode=="edit" || mode=="edit-check" || mode=="edit-verify")
+        if(mode=="play" || mode=="continue" || mode=="window-check" || mode=="wall-view-check" || mode=="edit" || mode=="edit-check" || mode=="edit-verify")
             return WidePlay.Open(work,mode);
 #endif
         if (mode.StartsWith("combined-",StringComparison.Ordinal))

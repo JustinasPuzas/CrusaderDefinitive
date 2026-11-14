@@ -12,6 +12,9 @@ internal unsafe class NativeMapSession
     internal WideCoop Link;
 #endif
 
+#if WIDE_RUNTIME
+    protected WideWallSprites wallSprites;
+#endif
     protected void Tick()
     {
         TickAt(400,400);
@@ -26,6 +29,9 @@ internal unsafe class NativeMapSession
         if(Link!=null) {
             fixed(byte* data=state) Link.Exchange(chores,((E.PlayStateReturnData*)data)->game_time);
         }
+#endif
+#if WIDE_RUNTIME
+        if(wallSprites!=null) wallSprites.Advance();
 #endif
     }
 

@@ -301,6 +301,8 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         if (scenario!="classic") File.Copy(Path.Combine(maps,"landscape.txt"),Path.Combine(work,"landscape.txt"),true);
         string[] roster = File.ReadAllLines(Path.Combine(assets,"roster.txt"));
         if(scenario=="twinwall") {
+            try { SteamWallArt.Prepare(work); }
+            catch(Exception e) { Log.LogWarning("Could not read the installed wall art: "+e.Message); }
             string[] castles={"Warden Keep.aivjson","Kestrel Keep.aivjson","North Wing.aivjson","South Wing.aivjson"};
             for(int index=0;index<castles.Length;index++) {
                 int line=1+index;

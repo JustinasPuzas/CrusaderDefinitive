@@ -141,10 +141,10 @@ def add_briefing(data, stage):
 def compile_plugin(data, core, output, sources=None):
     refs = [core / "BepInEx.dll", core / "0Harmony.dll"]
     refs += [data / "Managed" / (s+".dll") for s in ["Assembly-CSharp","UnityEngine",
-        "UnityEngine.CoreModule","UnityEngine.IMGUIModule","UnityEngine.InputLegacyModule","Noesis.NoesisGUI","com.rlabrecque.steamworks.net"]]
+        "UnityEngine.CoreModule","UnityEngine.ImageConversionModule","UnityEngine.IMGUIModule","UnityEngine.InputLegacyModule","Noesis.NoesisGUI","com.rlabrecque.steamworks.net"]]
     subprocess.run([str(framework_dir()/"csc.exe"),"/nologo","/target:library","/optimize+","/out:"+str(output)] +
                    ["/r:"+str(r) for r in refs] +
-                   [str(p) for p in (sources or [HERE/"SteamWideLobby.cs", HERE/"SteamWideBridge.cs",
+                   [str(p) for p in (sources or [HERE/"SteamWideLobby.cs", HERE/"SteamWideBridge.cs", HERE/"SteamWallArt.cs",
                                                  ROOT/"Shared/Online/SteamLobby.cs"])],check=True)
 
 

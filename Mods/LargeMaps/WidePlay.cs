@@ -23,10 +23,11 @@ internal sealed class WidePlay : Form
     private readonly Dictionary<int,uint> selected = new Dictionary<int,uint>();
     private List<Soldier> soldiers;
     private List<Building> buildings;
-    private readonly List<Rectangle>[] castleWalls = Enumerable.Range(0,7).Select(i=>new List<Rectangle>()).ToArray();
+    private struct WallTile { internal int X,Y,Owner,Frame; }
+    private readonly List<WallTile> castleWalls = new List<WallTile>();
     private int nextWallSurvey;
     private readonly bool showCastleWalls;
-    private Bitmap terrain;
+    private Bitmap terrain, wallArt;
     private float cx=831, cy=800, scale=3;
     private int speed=3;
     private Point down;
@@ -56,7 +57,7 @@ internal sealed class WidePlay : Form
         if(title=="Classic") title="Six Keeps Crossing";
         string saveFile=File.ReadAllText(Path.Combine(work,"save-path.txt")).Trim();
         bool editing=mode.StartsWith("edit",StringComparison.Ordinal);
-        bool resume=mode=="continue";
+        bool resume=mode=="continue" || mode=="wall-view-check";
         if(mode=="play" && File.Exists(saveFile))
         {
             var choice=MessageBox.Show("Continue your saved "+MapSize+" match? Choose No to start a fresh match.",
@@ -88,6 +89,7 @@ internal sealed class WidePlay : Form
                     window.SaveEdits();
                     return 0;
                 }
+                if(mode=="wall-view-check") return window.VerifyWallView();
                 if(mode=="window-check") return window.VerifyWindow();
                 Application.Run(window);
             }
@@ -108,6 +110,11 @@ internal sealed class WidePlay : Form
     {
         game=session; saveFile=savePath; editing=editor;
         showCastleWalls=!editor && game.Twinwall;
+        string art=Path.Combine(session.WorkDirectory,"wall-art-282.png");
+        if(showCastleWalls && File.Exists(art)) {
+            using(var sheet=new Bitmap(art))
+                if(sheet.Width==512 && sheet.Height==512) wallArt=new Bitmap(sheet);
+        }
         for(int seat=1;seat<=6;seat++) names[seat]=game.LordName(seat);
         cx=Center+31; cy=Center;
         Text=title+"   ·   "+MapSize+"   ·   2 vs 4";
@@ -236,25 +243,19 @@ internal sealed class WidePlay : Form
     }
     private unsafe void SurveyWalls()
     {
-        foreach(var runs in castleWalls) runs.Clear();
-        // Scan the three castle districts and group contiguous tiles into strips.
-        // Re-reading live ownership also removes breached sections on the next survey.
+        castleWalls.Clear();
+        // Sample the native display layer in the three castle districts.
         for(int seat=3;seat<=5;seat++) {
             int left=game.StartX(seat)-48,right=game.StartX(seat)+48;
             int bottom=game.StartY(seat==5?6:seat)+48;
             for(int y=game.StartY(seat)-48;y<=bottom;y++) {
-                int owner=0,start=left;
-                for(int x=left;x<=right+1;x++) {
-                    int current=0;
-                    if(x<=right) {
-                        E.LogicDebugInfo tile=new E.LogicDebugInfo();
-                        E.DLL_GetLayerDebug(x,y,(byte*)&tile);
-                        if(tile.structure_layer==0 && TeamEnclosure.Wall(tile) &&
-                           tile.wall_owner_layer>=0 && tile.wall_owner_layer<6) current=tile.wall_owner_layer+1;
-                    }
-                    if(current==owner) continue;
-                    if(owner!=0) castleWalls[owner].Add(new Rectangle(start,y,x-start,1));
-                    start=x;owner=current;
+                for(int x=left;x<=right;x++) {
+                    E.LogicDebugInfo tile=new E.LogicDebugInfo();
+                    E.DLL_GetLayerDebug(x,y,(byte*)&tile);
+                    if(tile.structure_layer==0 && tile.height_layer>tile.default_height_layer &&
+                       (tile.logic_layer&0x100)!=0 && (tile.wall_gfx_layer>>16)==10 &&
+                       tile.wall_owner_layer>=0 && tile.wall_owner_layer<6)
+                        castleWalls.Add(new WallTile { X=x,Y=y,Owner=tile.wall_owner_layer+1,Frame=tile.wall_gfx_layer&0xffff });
                 }
             }
         }
@@ -370,6 +371,38 @@ internal sealed class WidePlay : Form
         finally { bitmap.UnlockBits(data); }
         return bitmap;
     }
+    private void DrawCastleWalls(Graphics g)
+    {
+        using(var stone=new SolidBrush(Color.FromArgb(201,187,157)))
+        using(var coping=new SolidBrush(Color.FromArgb(236,224,194)))
+        using(var shadow=new SolidBrush(Color.FromArgb(96,81,66)))
+        using(var trim=new SolidBrush(Color.Gray)) {
+            foreach(var tile in castleWalls) {
+                Point p=Screen(tile.X,tile.Y),q=Screen(tile.X+1,tile.Y+1);
+                int w=Math.Max(1,q.X-p.X),h=Math.Max(1,q.Y-p.Y);
+                if(p.X+w<=0 || p.Y+h<=0 || p.X>=board.Width || p.Y>=board.Height) continue;
+                trim.Color=Colors[tile.Owner];
+                if(scale<3) { g.FillRectangle(trim,p.X,p.Y,w,h); continue; }
+                g.FillRectangle(shadow,p.X,p.Y,w,h);
+                g.FillRectangle(stone,p.X,p.Y,w-1,h-1);
+                if(wallArt!=null && scale>=5) {
+                    int frame=tile.Frame;
+                    g.DrawImage(wallArt,new Rectangle(p.X,p.Y,w,h),(frame%8)*64,(frame/8)*64,64,64,GraphicsUnit.Pixel);
+                    g.FillRectangle(trim,p.X,p.Y+h-1,w,1);
+                    continue;
+                }
+                if(scale<5) continue;
+                // The stock frame identifies straight runs and caps. Accent the
+                // parapet along the run, leaving a seat-coloured band at its foot.
+                bool horizontal=tile.Frame>=1 && tile.Frame<=16;
+                bool vertical=tile.Frame==0 || (tile.Frame>=17 && tile.Frame<=31);
+                if(horizontal) g.FillRectangle(coping,p.X,p.Y,w-1,Math.Max(1,h/4));
+                else if(vertical) g.FillRectangle(coping,p.X,p.Y,Math.Max(1,w/4),h-1);
+                else g.FillRectangle(coping,p.X+1,p.Y+1,Math.Max(1,w/2),Math.Max(1,h/2));
+                g.FillRectangle(trim,p.X,p.Y+h-1,w,1);
+            }
+        }
+    }
     private void PaintBoard(object s,PaintEventArgs e)
     {
         Graphics g=e.Graphics; g.Clear(Color.FromArgb(40,46,48));
@@ -381,15 +414,7 @@ internal sealed class WidePlay : Form
             line.DashStyle=DashStyle.Dash; g.DrawLine(line,seam,0,seam,board.Height);
         }
         g.DrawString("x = "+Center,Font,Brushes.DimGray,seam+4,5);
-        for(int lord=3;lord<=6;lord++) {
-            if(castleWalls[lord].Count==0) continue;
-            using(var stone=new SolidBrush(Color.FromArgb(205,Colors[lord]))) {
-                foreach(var run in castleWalls[lord]) {
-                    Point p=Screen(run.X,run.Y),end=Screen(run.Right,run.Bottom);
-                    g.FillRectangle(stone,p.X,p.Y,Math.Max(1,end.X-p.X),Math.Max(1,end.Y-p.Y));
-                }
-            }
-        }
+        DrawCastleWalls(g);
         foreach(var structure in buildings)
         {
             Point p=Screen(structure.X,structure.Y);
@@ -443,12 +468,38 @@ internal sealed class WidePlay : Form
         }
         throw new IOException("Window march did not arrive.");
     }
+    private int VerifyWallView()
+    {
+        if(!showCastleWalls) throw new IOException("Wall view check requires Twinwall.");
+        CreateControl(); PerformLayout();
+        VerifyCastles();
+        cx=game.StartX(5); cy=(game.StartY(5)+game.StartY(6))/2; scale=6;
+        using(var picture=new Bitmap(board.Width,board.Height))
+        using(var g=Graphics.FromImage(picture))
+        using(var paint=new PaintEventArgs(g,board.ClientRectangle)) {
+            PaintBoard(board,paint);
+            foreach(int seat in new[]{5,6}) {
+                bool visible=castleWalls.Where(t=>t.Owner==seat && t.Frame>=1 && t.Frame<=16).Any(t=>{
+                    Point p=Screen(t.X,t.Y);
+                    if(!board.ClientRectangle.Contains(p.X+2,p.Y+5)) return false;
+                    int stone=picture.GetPixel(p.X+2,p.Y+2).ToArgb();
+                    bool textured=stone!=picture.GetPixel(p.X+4,p.Y+3).ToArgb();
+                    bool face=wallArt==null ? stone==Color.FromArgb(201,187,157).ToArgb() : textured;
+                    return face && picture.GetPixel(p.X+2,p.Y+5).ToArgb()==Colors[seat].ToArgb();
+                });
+                if(!visible) throw new IOException("Missing visible stone or owner trim for seat "+seat+".");
+            }
+            picture.Save(Path.Combine(Path.GetDirectoryName(saveFile),"wall-view.png"),ImageFormat.Png);
+        }
+        Console.WriteLine("Rendered both wings from their wall sprites.");
+        return 0;
+    }
     private void VerifyCastles()
     {
         game.VerifyCoopKeeps();
         if(!showCastleWalls) return;
         SurveyWalls();
-        if(Enumerable.Range(3,4).Any(seat=>castleWalls[seat].Sum(run=>run.Width)<50))
+        if(Enumerable.Range(3,4).Any(seat=>castleWalls.Count(w=>w.Owner==seat)<50))
             throw new IOException("A completed castle is missing from the tactical map.");
     }
     private int VerifyCoop(bool resumed)
@@ -537,7 +588,7 @@ internal sealed class WidePlay : Form
     }
     protected override void Dispose(bool disposing)
     {
-        if(disposing) { clock.Dispose(); if(terrain!=null) terrain.Dispose(); }
+        if(disposing) { clock.Dispose(); if(terrain!=null) terrain.Dispose(); if(wallArt!=null) wallArt.Dispose(); }
         base.Dispose(disposing);
     }
 }
