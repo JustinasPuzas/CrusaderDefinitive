@@ -39,6 +39,10 @@ public sealed class SixKeepsBriefing : BaseUnityPlugin
                 __result = "Hold the marsh crossings and bring your ally down from the hill. Defeat the four enemy lords.\n\n" +
                     "The hill watch used to light one fire for a traveller and two for a caravan. " +
                     "Last night it burned four. At first light your ferryman came up from the reeds carrying four broken arrows.";
+            if (String.Equals(title, "Twinwall March 1600", StringComparison.OrdinalIgnoreCase))
+                __result = "Defeat all four enemy lords. The Sapper and the March Marshal share the eastern castle.\n\n" +
+                    "The Sapper dug the foundations and the Marshal brought the stone. Each kept a gate key. " +
+                    "The Iron Warden and the Kestrel heard the terms and went home to bar their own gates.";
         }
     }
 }

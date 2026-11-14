@@ -75,7 +75,7 @@ internal sealed class CoopCheckpoint
                     default: throw new IOException("Unknown co-op command in checkpoint.");
                 }
             }
-            if(next!=commands.Count || link.Frame!=EndFrame || WideCoop.Fingerprint()!=ExpectedState)
+            if(next!=commands.Count || link.Frame!=EndFrame || link.Fingerprint()!=ExpectedState)
                 throw new IOException("The co-op checkpoint could not reproduce the saved battlefield.");
         } finally { replaying=false; }
     }

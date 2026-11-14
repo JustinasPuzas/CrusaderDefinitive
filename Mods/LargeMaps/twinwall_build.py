@@ -79,7 +79,7 @@ def build(game, output):
         stage=work/"package"
         profile=stage/"profile"
         map_file,_=generate(game,profile/"Maps","2v4",SEED,title=TITLE,landscape="twinwall")
-        prepare_lords(work,"twinwall")
+        prepare_lords(work,"twinwall",800)
         roster=[]
         for i,line in enumerate((work/"lords.txt").read_text(encoding="utf-8").splitlines()):
             lord,castle=map(Path,line.split("\t"))
@@ -111,7 +111,7 @@ def build(game, output):
 
 
 def check_wide(game):
-    """Release gate: never offer the wide map until both phases pass on its real tiles."""
+    """Verify the native castles, then both human seats and their replayed checkpoint."""
     with tempfile.TemporaryDirectory(prefix="twinwall-1600-") as tmp:
         work=Path(tmp)
         data=game/(GAME_NAME+"_Data")
@@ -121,6 +121,13 @@ def check_wide(game):
         for phase in ("write","keeps","castle","castle-load"):
             subprocess.run([str(exe),str(data),str(work),"match-1600-"+phase],
                            cwd=work,env=wide_environment(),timeout=180,check=True)
+        from check_coop import check
+        # Reuse this exact native map for both halves of the multiplayer check.
+        host_map=work/"1600"/str(SEED)/"twinwall"/"six-keeps.map"
+        host_map.parent.mkdir(parents=True)
+        shutil.copyfile(work/"six-keeps.map",host_map)
+        for resume in (False,True):
+            check(1600,work,resume,"twinwall",SEED)
 
 
 if __name__=="__main__":

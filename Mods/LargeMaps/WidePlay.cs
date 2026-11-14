@@ -23,6 +23,9 @@ internal sealed class WidePlay : Form
     private readonly Dictionary<int,uint> selected = new Dictionary<int,uint>();
     private List<Soldier> soldiers;
     private List<Building> buildings;
+    private readonly List<Rectangle>[] castleWalls = Enumerable.Range(0,7).Select(i=>new List<Rectangle>()).ToArray();
+    private int nextWallSurvey;
+    private readonly bool showCastleWalls;
     private Bitmap terrain;
     private float cx=831, cy=800, scale=3;
     private int speed=3;
@@ -104,6 +107,7 @@ internal sealed class WidePlay : Form
     private WidePlay(WideMatchProbe session,string savePath,bool editor,string title)
     {
         game=session; saveFile=savePath; editing=editor;
+        showCastleWalls=!editor && game.Twinwall;
         for(int seat=1;seat<=6;seat++) names[seat]=game.LordName(seat);
         cx=Center+31; cy=Center;
         Text=title+"   ·   "+MapSize+"   ·   2 vs 4";
@@ -224,7 +228,36 @@ internal sealed class WidePlay : Form
     {
         soldiers=world.Army(); buildings=world.Buildings();
         var hud=game.Economy();
+        if(showCastleWalls && hud.Clock>=nextWallSurvey) {
+            SurveyWalls();
+            nextWallSurvey=hud.Clock+60;
+        }
         economy.Text=string.Format("   Gold {0}   Food {1}   People {2}",hud.Gold,hud.Food,hud.Population);
+    }
+    private unsafe void SurveyWalls()
+    {
+        foreach(var runs in castleWalls) runs.Clear();
+        // Scan the three castle districts and group contiguous tiles into strips.
+        // Re-reading live ownership also removes breached sections on the next survey.
+        for(int seat=3;seat<=5;seat++) {
+            int left=game.StartX(seat)-48,right=game.StartX(seat)+48;
+            int bottom=game.StartY(seat==5?6:seat)+48;
+            for(int y=game.StartY(seat)-48;y<=bottom;y++) {
+                int owner=0,start=left;
+                for(int x=left;x<=right+1;x++) {
+                    int current=0;
+                    if(x<=right) {
+                        E.LogicDebugInfo tile=new E.LogicDebugInfo();
+                        E.DLL_GetLayerDebug(x,y,(byte*)&tile);
+                        if(tile.structure_layer==0 && TeamEnclosure.Wall(tile) &&
+                           tile.wall_owner_layer>=0 && tile.wall_owner_layer<6) current=tile.wall_owner_layer+1;
+                    }
+                    if(current==owner) continue;
+                    if(owner!=0) castleWalls[owner].Add(new Rectangle(start,y,x-start,1));
+                    start=x;owner=current;
+                }
+            }
+        }
     }
     private void Message()
     {
@@ -348,14 +381,25 @@ internal sealed class WidePlay : Form
             line.DashStyle=DashStyle.Dash; g.DrawLine(line,seam,0,seam,board.Height);
         }
         g.DrawString("x = "+Center,Font,Brushes.DimGray,seam+4,5);
+        for(int lord=3;lord<=6;lord++) {
+            if(castleWalls[lord].Count==0) continue;
+            using(var stone=new SolidBrush(Color.FromArgb(205,Colors[lord]))) {
+                foreach(var run in castleWalls[lord]) {
+                    Point p=Screen(run.X,run.Y),end=Screen(run.Right,run.Bottom);
+                    g.FillRectangle(stone,p.X,p.Y,Math.Max(1,end.X-p.X),Math.Max(1,end.Y-p.Y));
+                }
+            }
+        }
         foreach(var structure in buildings)
         {
             Point p=Screen(structure.X,structure.Y);
             if(!board.ClientRectangle.Contains(p)) continue;
             bool keep=structure.Type>=40 && structure.Type<=44;
-            int r=keep?6:2;
+            bool gate=showCastleWalls && TeamEnclosure.Gate(structure.Type);
+            int r=keep?6:gate?4:2;
             using(var brush=new SolidBrush(Colors[Math.Min(6,structure.Owner)]))
                 g.FillRectangle(brush,p.X-r,p.Y-r,2*r+1,2*r+1);
+            if(gate) g.DrawRectangle(Pens.Wheat,p.X-r,p.Y-r,2*r,2*r);
             if(keep) {
                 g.DrawRectangle(Pens.Black,p.X-r,p.Y-r,2*r+1,2*r+1);
                 string label=structure.Owner>=1 && structure.Owner<=6?names[structure.Owner]:"Keep";

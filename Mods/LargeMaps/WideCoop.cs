@@ -130,14 +130,19 @@ internal sealed class WideCoop : IDisposable
     }
     private string CheckpointPrefix;
     internal string CheckpointId(int tick) { return CheckpointPrefix+tick.ToString("X32"); }
-    internal static uint Fingerprint()
+    internal Func<uint,uint> CastleState;
+    internal uint Fingerprint(bool comparingPeers=false)
     {
         var board=new Battlefield(); uint h=2166136261;
         foreach(var b in board.Buildings())
             foreach(int n in new[]{b.Id,b.Owner,b.Type,b.X,b.Y,b.Health}) h=unchecked((h^(uint)n)*16777619);
-        foreach(var u in board.Army(true))
-            foreach(int n in new[]{u.Id,(int)u.Serial,u.Owner,u.Type,u.X,u.Y,(int)u.Health}) h=unchecked((h^(uint)n)*16777619);
-        return h;
+        foreach(var u in board.Army(true)) {
+            // Opponent recruits can have a different transient allocation serial on the
+            // two native seats. Their slot, lord, type, position and HP are synchronized.
+            int serial=comparingPeers && CastleState!=null && u.Owner>=3 ? 0 : (int)u.Serial;
+            foreach(int n in new[]{u.Id,serial,u.Owner,u.Type,u.X,u.Y,(int)u.Health}) h=unchecked((h^(uint)n)*16777619);
+        }
+        return CastleState==null ? h : CastleState(h);
     }
     internal void Exchange(byte[] raw,int clock)
     {
@@ -145,7 +150,7 @@ internal sealed class WideCoop : IDisposable
         // Native multiplayer flow control can hold the guest for one tick.
         // Compare snapshots at identical game times even if delivered on adjacent wire frames.
         bool audit=clock%100==0 && clock!=lastAudit;
-        uint hash=audit?Fingerprint():0;
+        uint hash=audit?Fingerprint(true):0;
         if(audit) { localAudits.Add(clock,hash); lastAudit=clock; }
         byte[] orders=OrderBatch.Pack(raw);
         // Alternate write/read order so large simultaneous batches cannot fill both sockets.

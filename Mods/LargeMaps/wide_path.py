@@ -37,8 +37,8 @@ PATH_CONTEXT = 0x60ad660
 
 
 
-def build_path_plan(native, output, width=1600):
-    plan = build_plan(native, output, width)
+def build_path_plan(native, output, width=1600, arena=ARENA):
+    plan = build_plan(native, output, width, arena)
     world = plan.world
     queue = 0x30000000 if width == 1600 else 0x60000000
     # The native neighbor table follows the packed layers. Its address is

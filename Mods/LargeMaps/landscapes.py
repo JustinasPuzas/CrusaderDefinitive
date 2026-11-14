@@ -5,7 +5,8 @@ import random
 
 LANDSCAPES = {"classic": "Classic", "reedwater": "Reedwater Fords", "caravan": "Caravan Wells",
               "thornwatch": "Thornwatch Marches"}
-STEAM_SCENARIOS = {"reedwater": 17, "caravan": 73, "thornwatch": 91}
+STEAM_SCENARIOS = {"reedwater": 17, "caravan": 73, "thornwatch": 91, "twinwall": 113}
+WIDE_LANDSCAPES = {**LANDSCAPES, "twinwall":"Twinwall March"}
 GRASS, WOOD, STONE, IRON = 19, 41, 12, 16
 RIVER, FORD, DIRT, SAND, SCRUB = 14, 15, 18, 11, 341
 

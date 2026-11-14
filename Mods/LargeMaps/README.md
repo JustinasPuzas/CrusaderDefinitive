@@ -4,7 +4,7 @@ Paint a 1600- or 3200-wide terrain project through a movable 800-wide native edi
 
 ## Play Six Keeps Crossing
 
-For a shared enemy castle in the ordinary Steam game, see [Twinwall March](Twinwall%20March.md). This separate **800-wide** map uses two native castle blueprints. Build its verified package with `py -3 -B Mods/LargeMaps/twinwall_build.py "dist/Twinwall March.zip"`. The experimental 1600 version is kept out of the picker until `--check-wide` confirms real walls beside the keeps.
+Choose **Twinwall March 1600** in a private Steam Co-op lobby for two human keeps against four custom lords. The Sapper and the March Marshal build one eastern curtain around two keeps, with a gate each. The Iron Warden and the Kestrel each build a private castle. The tactical view colors the walls by their current owner. To test construction, movement, saves and both seats locally, run `py -3 -B Mods/LargeMaps/twinwall_build.py --check-wide`. The separate 800-wide edition opens in the stock game. [Twinwall March 800](Twinwall%20March.md)
 
 **Thornwatch Marches** (seed 91) gives the host marsh causeways and the allied keep a raised summit. Trees grow individually and in small stands among stone, scrub and shrubs. The four opponents occupy wooded approaches or rocky spurs. Choose it in **Landscape** or select **Thornwatch Marches 1600** in a Steam lobby.
 

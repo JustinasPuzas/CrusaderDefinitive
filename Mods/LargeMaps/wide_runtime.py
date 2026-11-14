@@ -29,7 +29,7 @@ LAYERS = {
 
 
 class Plan:
-    def __init__(self, native, width):
+    def __init__(self, native, width, arena=ARENA):
         if width not in (1600, 3200):
             raise ValueError("Unsupported expanded width")
         self.world = Layout(width)
@@ -44,14 +44,14 @@ class Plan:
         size, self.start, _, file_offset = struct.unpack_from("<IIII", raw, section+8)
         self.text = raw[file_offset:file_offset+size]
         self.edits = {}
-        self.grid = ARENA
+        self.grid = arena
         self.scratch = self.grid + ((self.world.end + 4095) & ~4095)
         cursor = self.scratch + width*width*4
         self.layers = {}
         for rva, stride in LAYERS.items():
             self.layers[rva] = cursor
             cursor += (self.world.cells*stride + 4095) & ~4095
-        self.size = cursor-ARENA
+        self.size = cursor-self.grid
 
     def operand(self, site, original, new):
         if struct.unpack_from("<i", self.text, site-self.start)[0] != original:
@@ -66,7 +66,7 @@ class Plan:
     def write(self, out):
         with open(out, "wb") as f:
             f.write(b"CLWIDE01")
-            f.write(struct.pack("<6i",self.world.width,ARENA,self.size,self.grid,self.scratch,len(self.layers)))
+            f.write(struct.pack("<6i",self.world.width,self.grid,self.size,self.grid,self.scratch,len(self.layers)))
             for rva, new in self.layers.items():
                 f.write(struct.pack("<3i",rva,new,self.world.cells*LAYERS[rva]))
             f.write(struct.pack("<i",len(self.edits)))
@@ -74,8 +74,8 @@ class Plan:
                 f.write(struct.pack("<3i",site,old,new))
 
 
-def build_plan(native, output, width=1600):
-    plan = Plan(native, width)
+def build_plan(native, output, width=1600, arena=ARENA):
+    plan = Plan(native, width, arena)
     world = plan.world
     shift_delta = (width // 800).bit_length() - 1
     # Preserve the existing 0xe4-byte geometry header and all the fields after
@@ -123,7 +123,7 @@ def build_plan(native, output, width=1600):
     # dirty-region updater indexes it directly using image+RVA+32*y.
     # The builder consumes scratch only during reconstruction. Give the
     # neighbor table dedicated storage so save/load can rebuild both.
-    neighbors = ARENA+plan.size
+    neighbors = plan.grid+plan.size
     plan.size += 32*width
     plan.relative(0xd9111,MANAGER,neighbors)
     # The size-N brush enumerator reads neighbor offsets directly through
@@ -215,10 +215,10 @@ def build_plan(native, output, width=1600):
     cells=coarse*coarse
     # The generation mark uses the expression 48*(index+constant); keep
     # its displacement from the retained owner divisible by 48.
-    records=ARENA+plan.size
+    records=plan.grid+plan.size
     records += (owner-records)%48
     queues=records+48*cells
-    plan.size=queues+8*cells-ARENA
+    plan.size=queues+8*cells-plan.grid
     coarse_rules={0x1e81:(records-owner)//48,0x6400:cells,
                   0x18783c:queues-owner,0x1a083c:queues+4*cells-owner}
     for delta in range(48):

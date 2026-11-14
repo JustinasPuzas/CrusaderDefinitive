@@ -20,7 +20,7 @@ from manager import Installation, check_game, find_game, import_mod
 from lobby_sync import restore, session_file, trusted_hosts
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Mods.LargeMaps.generate import PRESETS, LANDSCAPES, generate
-from Mods.LargeMaps.landscapes import STEAM_SCENARIOS
+from Mods.LargeMaps.landscapes import STEAM_SCENARIOS, WIDE_LANDSCAPES
 
 LOADER_POLICY = ("default-src 'self'; object-src 'none'; base-uri 'none'; "
                  "frame-ancestors 'none'; form-action 'none'")
@@ -98,6 +98,7 @@ class LibraryWindow:
                                 use=mod.use, status=status, action=mod_action(mod, status)))
         self.pages = pages
         return dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
+                    wideLandscapes={key:WIDE_LANDSCAPES[key] for key in ("classic", *STEAM_SCENARIOS)},
                     canRestore=valid and session_file(self.install).is_file(),
                     hasTrustedHosts=valid and bool(trusted_hosts(self.install)))
 
@@ -168,7 +169,7 @@ class LibraryWindow:
                 raise ValueError("Unknown Six Keeps play mode.")
             extra = [] if mode == "solo" else ["--" + mode]
             landscape = body.get("landscape", "classic")
-            if landscape not in LANDSCAPES:
+            if landscape != "classic" and landscape not in STEAM_SCENARIOS:
                 raise ValueError("Choose a listed landscape.")
             if landscape != "classic" and mode != "join":
                 extra.extend(["--landscape", landscape, "--seed", str(STEAM_SCENARIOS[landscape])])

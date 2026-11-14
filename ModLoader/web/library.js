@@ -185,12 +185,12 @@ function present(type,title) {
   body.replaceChildren();
   return body;
 }
-function landscapeOptions() {
+function landscapeOptions(choices=state.landscapes) {
   const label = el("label","","Landscape");
   const select = el("select");
   select.name = "landscape";
   select.addEventListener("change", sendPageContext);
-  for (const [value,name] of Object.entries(state.landscapes)) {
+  for (const [value,name] of Object.entries(choices)) {
     const option = el("option","",name);
     option.value = value;
     select.append(option);
@@ -295,7 +295,7 @@ function openDetails(key,locations) {
   if (mod.action==="generate") pad.append(generatorOptions());
   if (mod.action==="play-wide") {
     const options = el("div","generator-options");
-    options.append(landscapeOptions());
+    options.append(landscapeOptions(state.wideLandscapes));
     pad.append(options);
   }
   pad.append(actionButton(mod,"gold"));

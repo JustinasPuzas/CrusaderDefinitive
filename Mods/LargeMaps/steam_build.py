@@ -10,7 +10,7 @@ import tempfile
 import zipfile
 
 from play_wide import prepare_lords, write_plan
-from Mods.LargeMaps.landscapes import LANDSCAPES, STEAM_SCENARIOS
+from Mods.LargeMaps.landscapes import WIDE_LANDSCAPES, STEAM_SCENARIOS
 from probe import compile_engine, wide_environment
 from generate import generate
 from Shared.catalog import custom_lords
@@ -37,19 +37,31 @@ def build(game, stage, previous=None):
     with tempfile.TemporaryDirectory(prefix="six-keeps-steam-") as tmp:
         work = Path(tmp)
         exe = compile_engine(data, work, expanded=True, navigation=True, window=True)
-        prepare_lords(work)
         def run(mode):
             subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=240,
                            env=wide_environment())
         shutil.copyfile(exe, plugin / "SixKeeps.exe")
-        shutil.copyfile(work / "wide-runtime.bin", plugin / "wide-runtime.bin")
+        current_runtime = (work / "wide-runtime.bin").read_bytes()
+        # Older checkpoints replay their order history using their original native rules.
+        previous = previous or ROOT / "ModLoader/resources/Six Keeps Steam 1600.zip"
+        with zipfile.ZipFile(previous) as archive:
+            stable_runtime = archive.read((plugin / "wide-runtime.bin").relative_to(stage).as_posix())
+        (plugin / "wide-runtime.bin").write_bytes(stable_runtime)
         markers = stage / "profile/Maps"
         markers.mkdir(parents=True, exist_ok=True)
         for style, seed in {"classic":42, **STEAM_SCENARIOS}.items():
-            title = TITLE if style=="classic" else LANDSCAPES[style] + " 1600"
+            title = TITLE if style=="classic" else WIDE_LANDSCAPES[style] + " 1600"
             dest = plugin if style=="classic" else plugin / "maps" / style
             dest.mkdir(parents=True, exist_ok=True)
             marker = markers / (title+".map")
+            prepare_lords(work, style)
+            (work / "wide-runtime.bin").write_bytes(current_runtime if style == "twinwall" else stable_runtime)
+            if style == "twinwall":
+                from wide_path import build_path_plan
+                build_path_plan(data / "Plugins/x86_64/CrusaderDE.dll",dest / "wide-runtime-alt.bin",1600,0x20000000)
+                (dest / "wide-runtime.bin").write_bytes(current_runtime)
+                for castle in ("Warden Keep.aivjson", "Kestrel Keep.aivjson", "North Wing.aivjson", "South Wing.aivjson"):
+                    shutil.copyfile(work / castle, dest / castle)
             if previous:
                 # Rebuilding a native map changes its bytes and invalidates an
                 # existing paired checkpoint. Reuse each previously shipped seed.
@@ -61,6 +73,12 @@ def build(game, stage, previous=None):
                             files.append(dest/"landscape.txt")
                         for file in [marker,*files]:
                             file.write_bytes(archive.read(file.relative_to(stage).as_posix()))
+                        if style == "twinwall":
+                            for name in ("keeps.txt","seed.txt","landscape.txt"):
+                                shutil.copyfile(dest / name,work / name)
+                            shutil.copyfile(dest / "coop.map",work / "six-keeps.map")
+                            run("match-1600-castle")
+                            run("match-1600-castle-load")
                         continue
             write_plan(work, seed, 1600, style)
             run("match-1600-write")
@@ -71,10 +89,14 @@ def build(game, stage, previous=None):
                 run("match-1600-crossing" if style=="thornwatch" else "match-1600-native")
                 run("match-1600-resume")
             run("coop-map")
+            if style == "twinwall":
+                shutil.copyfile(work / "coop.map", work / "six-keeps.map")
+                run("match-1600-castle")
+                run("match-1600-castle-load")
             for name in ["coop.map", "seed.txt", "keeps.txt", "landscape.txt"]:
                 shutil.copyfile(work / name, dest / name)
             generate(game, markers, "2v4", seed, title=title, landscape=style)
-    (plugin / "scenarios.txt").write_text("".join(f"{LANDSCAPES[s]} 1600\t{s}\n" for s in STEAM_SCENARIOS),encoding="ascii")
+    (plugin / "scenarios.txt").write_text("".join(f"{WIDE_LANDSCAPES[s]} 1600\t{s}\n" for s in STEAM_SCENARIOS),encoding="ascii")
     lines = []
     for index, name in enumerate(names):
         lord = by_name[name]

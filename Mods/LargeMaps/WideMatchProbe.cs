@@ -15,6 +15,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     private IDisposable sections;
 #endif
     private readonly int[,] starts;
+    internal readonly bool Twinwall;
     private bool checkApproaches;
     internal int LocalSeat = 1;
     internal bool Cooperative;
@@ -30,6 +31,8 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     private WideMatchProbe(string dir, int width)
     {
         this.dir=dir; this.width=width; mid=width/2;
+        string landscape=Path.Combine(dir,"landscape.txt");
+        Twinwall=File.Exists(landscape) && File.ReadAllText(landscape).Trim()=="Twinwall March";
         starts=new int[,] {{mid-35,mid-26},{mid-125,mid+95},{mid+75,mid-115},
                             {mid+75,mid+115},{mid+185,mid-55},{mid+185,mid+55}};
         string sites=Path.Combine(dir,"keeps.txt");
@@ -444,6 +447,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
 #endif
 #if WIDE_PLAY
         Link=pendingLink;
+        if(Link!=null && Twinwall) Link.CastleState=TwinwallWallHash;
 #endif
         for(int i=0;i<110;i++) Tick();
         CheckKeeps("Skirmish after reopening the map");
@@ -477,11 +481,30 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     }
     internal void SaveCheckpoint(string save,int frame)
     {
-        uint state=WideCoop.Fingerprint();
+        uint state=Link.Fingerprint();
         SaveMatch(save);
         Link.Checkpoint.Write(save+".checkpoint",Path.Combine(dir,"six-keeps.map"),Link.CheckpointId(frame),frame,state);
     }
-    internal void VerifyCoopKeeps() { CheckKeeps("Co-op battlefield"); }
+    internal void VerifyCoopKeeps() {
+        if(Twinwall) CheckTwinwall();
+        else CheckKeeps("Co-op battlefield");
+    }
+    private uint TwinwallWallHash(uint hash)
+    {
+        // Both replicas compare the actual wall positions and owners at the same game clock.
+        // Visiting each tile in map order also distinguishes a breach from an intact wall.
+        for(int seat=3;seat<=5;seat++) {
+            for(int y=StartY(seat)-48;y<=StartY(seat==5?6:seat)+48;y++)
+                for(int x=StartX(seat)-48;x<=StartX(seat)+48;x++) {
+                    E.LogicDebugInfo tile=new E.LogicDebugInfo(); E.DLL_GetLayerDebug(x,y,(byte*)&tile);
+                    if(tile.structure_layer==0 && Crusader.Game.TeamEnclosure.Wall(tile)) {
+                        hash=unchecked((hash^(uint)(y*width+x))*16777619);
+                        hash=unchecked((hash^(uint)(tile.wall_owner_layer+1))*16777619);
+                    }
+                }
+        }
+        return hash;
+    }
     internal void RecruitArcher()
     {
         if(Link!=null) Link.Checkpoint.Record(Link.Frame,"recruit",new[]{1});

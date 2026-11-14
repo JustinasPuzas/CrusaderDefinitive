@@ -6,7 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from landscapes import LANDSCAPES
+from landscapes import WIDE_LANDSCAPES
 
 
 def check(size, folder, resume, landscape, seed):
@@ -46,7 +46,7 @@ def check(size, folder, resume, landscape, seed):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size", type=int, choices=(1600, 3200), default=1600)
-    parser.add_argument("--landscape", choices=LANDSCAPES, default="classic")
+    parser.add_argument("--landscape", choices=WIDE_LANDSCAPES, default="classic")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, help="Retain the test checkpoints in a dedicated directory")
     parser.add_argument("--resume-only", action="store_true", help="Test a retained checkpoint")

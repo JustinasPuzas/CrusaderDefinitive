@@ -40,6 +40,8 @@ internal static class EditorProbe
         if(mode=="path") { WidePathProbe.Run(work); return 0; }
 #endif
 #if WIDE_PLAY
+        if(mode=="coop" || mode=="coop-check" || mode=="play" || mode=="continue")
+            WideRuntime.ReserveArena(Path.Combine(work,"wide-runtime.bin"));
         if(mode=="coop-map") { WideMatchProbe.PrepareCoopMap(work); return 0; }
         if(mode=="coop" || mode=="coop-check") return WidePlay.Open(work,mode);
         if(mode=="validate-edit") { WideMatchProbe.ValidateEditor(work); return 0; }

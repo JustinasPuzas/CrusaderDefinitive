@@ -14,6 +14,7 @@ from Shared.game import NATIVE_SHA256
 BUNDLE = ROOT / "ModLoader/resources/Six Keeps Steam 1600.zip"
 RELEASE = "bef549f999a74f9d9ceb1e54c30a4e9e9cbd93bb8bd8b4a350808203bd1e6b6d"
 PLUGIN = "SixKeepsSteam"
+PREVIOUS_PLUGIN = "cead4fdcb458433f128017c038041c7c248929694930d37e9eb14b8d278a3967"
 
 
 class Release:
@@ -77,6 +78,19 @@ class Release:
             if not target.exists():
                 atomic(target, self.archive.read(member))
 
+    @staticmethod
+    def previous_plugin(root):
+        if not root.is_dir() or root.resolve() != root:
+            return False
+        files = {}
+        for path in root.rglob("*"):
+            if path.resolve() != path:
+                return False
+            if path.is_file():
+                files[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode())
+        return digest.hexdigest() == PREVIOUS_PLUGIN
+
     def enable_host(self, install):
         from lobby_sync import build_id, child, local_roots, session_file
         from manager import check_game, exclusive, require_closed
@@ -110,7 +124,15 @@ class Release:
             for (area, name), files in self.units.items():
                 live = child(roots[area], name)
                 disabled = parked.get(name) if area == "lords" else None
-                if disabled and disabled.exists():
+                if area == "plugins" and name == PLUGIN and self.previous_plugin(live):
+                    stage = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=install.game)))
+                    replacement = stage / "new"
+                    for relative, (member, expected) in files.items():
+                        target = child(replacement, relative)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(self.archive.read(member))
+                    moves.extend([(live, stage / "previous"), (replacement, live)])
+                elif disabled and disabled.exists():
                     if live.exists():
                         raise ValueError("Resolve active and disabled copies of " + name + " before hosting.")
                     add_files(disabled, files)

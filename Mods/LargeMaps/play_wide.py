@@ -14,10 +14,10 @@ import tempfile
 from probe import compile_engine, wide_environment
 from Shared.catalog import custom_lords
 from Shared.game import GAME_NAME, find_game
-from Mods.LargeMaps.landscapes import LANDSCAPES, battlefield
+from Mods.LargeMaps.landscapes import WIDE_LANDSCAPES, battlefield
 
 
-def prepare_lords(work, landscape="classic"):
+def prepare_lords(work, landscape="classic", width=1600):
     available = {lord.profile.stem: lord for lord in custom_lords()}
     lines = []
     for name in ("The Captain - Local Duel", "The Iron Warden", "The Kestrel", "The Sapper", "The March Marshal"):
@@ -28,6 +28,9 @@ def prepare_lords(work, landscape="classic"):
         if landscape == "twinwall" and name in ("The Sapper", "The March Marshal"):
             from Mods.LargeMaps.twinwall import write_wing
             castle = write_wing(work, castle, name == "The Sapper")
+        if landscape == "twinwall" and width == 1600 and name in ("The Iron Warden", "The Kestrel"):
+            from Mods.LargeMaps.twinwall import write_independent
+            castle = write_independent(work,castle,name == "The Iron Warden")
         lines.append(f"{lord.profile}\t{castle}\n")
     (work / "lords.txt").write_text("".join(lines), encoding="utf-8")
 
@@ -45,7 +48,7 @@ def connection(args):
             port, args.size, args.seed = int(port), int(size), int(seed)
         except ValueError:
             raise ValueError("Paste the full invite printed by the host.") from None
-        if not host or args.landscape not in LANDSCAPES or args.size not in (1600, 3200) or not 1 <= port <= 65535:
+        if not host or args.landscape not in WIDE_LANDSCAPES or args.size not in (1600, 3200) or not 1 <= port <= 65535:
             raise ValueError("Invalid co-op invite.")
         if len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
             raise ValueError("Invalid co-op invite key.")
@@ -107,6 +110,9 @@ def write_plan(work, seed, width, landscape):
     rows("keeps.txt", starts)
     rows("terrain.txt", ground + home)
     rows("home-terrain.txt", home)
+    # A release build can visit several maps in the same native work directory.
+    for extra in ("summit.txt", "approaches.txt"):
+        (work / extra).unlink(missing_ok=True)
     if landscape=="thornwatch":
         from Mods.LargeMaps.thornwatch import summit
         hx,hy=starts[1]
@@ -117,11 +123,13 @@ def write_plan(work, seed, width, landscape):
         rows("approaches.txt", [(x+141,y+12), (x+12,y+16)])
     rows("witnesses.txt", witnesses)
     (work / "seed.txt").write_text(str(seed), encoding="ascii")
-    (work / "landscape.txt").write_text("Twinwall March" if landscape=="twinwall" else LANDSCAPES[landscape], encoding="ascii")
+    (work / "landscape.txt").write_text(WIDE_LANDSCAPES[landscape], encoding="ascii")
 
 
 def play(args):
     peer = connection(args)
+    if args.landscape=="twinwall" and args.size!=1600:
+        raise ValueError("Choose size 1600 for Twinwall March.")
     if not 0 <= args.seed < 2**31:
         raise ValueError("Choose a seed between 0 and 2147483647.")
     data = (args.game or find_game()).resolve() / (GAME_NAME + "_Data")
@@ -148,7 +156,7 @@ def play(args):
         cache = Path(os.environ["LOCALAPPDATA"]) / "Crusader Mod Loader" / "Six Keeps Runtime"
         exe = compile_engine(data, work, expanded=True, navigation=True, window=True, width=args.size,
                              cache=cache if peer else None)
-        prepare_lords(work, args.landscape)
+        prepare_lords(work, args.landscape, args.size)
         write_plan(work, args.seed, args.size, args.landscape)
         (work / "save-path.txt").write_text(str(saved_game), encoding="utf-8")
         (work / "map-target.txt").write_text(str(map_file), encoding="utf-8")
@@ -208,7 +216,7 @@ def play(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--landscape", choices=LANDSCAPES, default="classic")
+    parser.add_argument("--landscape", choices=WIDE_LANDSCAPES, default="classic")
     parser.add_argument("--size", type=int, choices=[1600,3200], default=1600)
     parser.add_argument("--game", type=Path)
     parser.add_argument("--output", type=Path, help="Map and save directory")

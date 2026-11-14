@@ -31,11 +31,36 @@ internal sealed unsafe class WideRuntime
     internal const int Width = 1600;
 #endif
     private const int Manager = 0x405edb0, Header = 0x3a11dc0;
+    private static IntPtr reservedArena;
+    private static string reservedPlan;
+
+    // WinForms and sockets can load libraries into the wide battlefield's address range.
+    // Reserve it as soon as the game library is loaded, before opening the tactical window.
+    internal static void ReserveArena(string plan)
+    {
+        if(TryReserveArena(plan)) return;
+        string alternative=Path.Combine(Path.GetDirectoryName(plan),"wide-runtime-alt.bin");
+        if(File.Exists(alternative) && TryReserveArena(alternative)) return;
+        throw new IOException("Could not reserve the wide battlefield's memory.");
+    }
+    private static bool TryReserveArena(string plan)
+    {
+        using(var reader=new BinaryReader(File.OpenRead(plan))) {
+            if(System.Text.Encoding.ASCII.GetString(reader.ReadBytes(8))!="CLWIDE01" || reader.ReadInt32()!=Width)
+                throw new InvalidDataException("Wrong relocation plan.");
+            int offset=reader.ReadInt32(),bytes=reader.ReadInt32();
+            IntPtr address=IntPtr.Add(GameBuild.RequireSupportedModule(),offset);
+            if(VirtualAlloc(address,(UIntPtr)(uint)bytes,0x3000,4)!=address) return false;
+            reservedArena=address;
+            reservedPlan=plan;
+            return true;
+        }
+    }
 
     internal WideRuntime(string plan)
     {
         image = (byte*)GameBuild.RequireSupportedModule();
-        using (var reader = new BinaryReader(File.OpenRead(plan)))
+        using (var reader = new BinaryReader(File.OpenRead(reservedPlan ?? plan)))
         {
             if (System.Text.Encoding.ASCII.GetString(reader.ReadBytes(8)) != "CLWIDE01" ||
                 reader.ReadInt32() != Width) throw new InvalidDataException("Wrong relocation plan.");
@@ -44,8 +69,10 @@ internal sealed unsafe class WideRuntime
             grid = (IntPtr)(image + reader.ReadInt32());
             reader.ReadInt32(); // Scratch lives in the same arena.
             var target = (IntPtr)(image + arena);
-            if (VirtualAlloc(target, (UIntPtr)(uint)bytes, 0x3000, 4) != target)
+            if (reservedArena != target && VirtualAlloc(target, (UIntPtr)(uint)bytes, 0x3000, 4) != target)
                 throw new IOException("The private engine arena is unavailable.");
+            reservedArena=IntPtr.Zero;
+            reservedPlan=null;
             int count = reader.ReadInt32();
             for (int i=0; i<count; i++)
             {
