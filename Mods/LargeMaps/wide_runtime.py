@@ -95,7 +95,7 @@ def build_plan(native, output):
     # Only audited routines in the click -> event 0x15 -> post-tick write
     # path. Never globally replace constants shared with unrelated systems.
     ranges = [(0x839d0,0x83ca3), (0x111d0,0x11507), (0x6fe90,0x709a0),
-              (0x6a620,0x6a780), (0xe3360,0xe3590), (0x7ae50,0x7b032),
+              (0x6a620,0x6a780), (0xe3360,0xe3448), (0x7ae50,0x7b032),
               (0xd86f0,0xd90d0), (0xe3b90,0xe4307)]
     values = {GRID+STOCK.rows+8:plan.grid+WORLD.rows+8,
               GRID+STOCK.reverse:plan.grid+WORLD.reverse,
@@ -125,6 +125,44 @@ def build_plan(native, output):
     neighbors = ARENA+plan.size
     plan.size += 32*WIDTH
     plan.relative(0xd9111,MANAGER,neighbors)
+    # The size-N brush enumerator reads neighbor offsets directly through
+    # the manager pointer. Its visited and terrain layers share that base.
+    for site in (0xe344f,0xe350d):
+        plan.relative(site,MANAGER,neighbors)
+    for layer,sites in ((0x52c2550,(0xe3465,0xe34c4,0xe34d8)),(0x48f71b0,(0xe3489,))):
+        for site in sites:
+            plan.operand(site,layer-MANAGER,plan.layers[layer]-neighbors)
+    plan.operand(0xe33ce,2*STOCK.cells,2*WORLD.cells)
+
+    # Tree placement checks the area around the trunk, allocates an organism,
+    # and marks its footprint. The object pool keeps its original capacity.
+    plant_sites = [
+        (STOCK.width-1, WIDTH-1, (0x6e2dd,0x6e2e9,0xf3834,0xf3840)),
+        (STOCK.width, WIDTH, (0x6e2f6,0xf384d)),
+        (GRID+STOCK.mask, plan.grid+WORLD.mask, (0x6e310,0xf385f)),
+        (GRID+STOCK.rows+8, plan.grid+WORLD.rows+8, (0x6e355,0xf38bc,0x1074b8,0x595a1)),
+        (STOCK.cells-1, WORLD.cells-1, (0xf391e,)),
+        (2*STOCK.cells, 2*WORLD.cells, (0xf3896,)),
+        (MANAGER, neighbors, (0xf3957,)),
+    ]
+    for layer,sites in ((0x48f71b0,(0x6e374,0x6e3c6,0x6e481,0x6e497,0x595fd,0x5961c)),
+                        (0x4ace010,(0x6e3ef,0x6e4ab))):
+        plant_sites.append((layer-MANAGER,plan.layers[layer]-MANAGER,sites))
+    for layer,sites in ((0x5225b10,(0xf38d0,0xf3929,0xf39dc)),
+                        (0x52c2550,(0xf38e4,0xf3966,0xf39e9)),
+                        (0x4ace010,(0xf3978,)),(0x48f71b0,(0xf39c6,)),(0x485a770,(0x1074ec,))):
+        plant_sites.append((layer,plan.layers[layer],sites))
+    for before,after,sites in plant_sites:
+        for site in sites:
+            plan.operand(site,before,after)
+    plan.relative(0xf3883,0x52c2550,plan.layers[0x52c2550])
+    # Both editor initialization and map-to-play reset the search generation.
+    # Clear the matching visited layer or a reused generation can invalidate
+    # a healthy tree when the loader checks the area around its trunk.
+    for site in (0x5bd89,0x71728):
+        plan.relative(site,0x52c2550,plan.layers[0x52c2550])
+    for site in (0x5bda2,0x71741):
+        plan.operand(site,2*STOCK.cells,2*WORLD.cells)
     for start,end in [(0xd86f0,0xd90d0),(0xe3b90,0xe4307)]:
         for delta in range(0,32,4):
             old=MANAGER+delta

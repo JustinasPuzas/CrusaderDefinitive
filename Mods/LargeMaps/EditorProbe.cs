@@ -29,7 +29,8 @@ internal static class EditorProbe
     {
         E.sendPath(Path.Combine(data, "StreamingAssets"), Path.Combine(work, "auto.sav"), work);
 #if WIDE_RUNTIME
-        if (mode.StartsWith("ground-order-", StringComparison.Ordinal))
+        if (mode.StartsWith("ground-order-", StringComparison.Ordinal) ||
+            mode.StartsWith("resource-brush-", StringComparison.Ordinal))
         {
             string[] parts = mode.Split('-');
             GroundOrderProbe.Run(work, int.Parse(parts[2]), parts[3]);

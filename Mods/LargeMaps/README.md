@@ -78,3 +78,18 @@ On DE 2.8.2, clicking (826,794) gave the archers 81, 79, 80 and 77 planned
 steps at tick 100. All four crossed x=800 and reached their individual formation
 tiles by tick 1297. The match save restored the same soldiers on those tiles
 and all six keeps. The Unity window and rendering remain outside this test.
+
+### Native resource brushes on the 1600 map
+
+Run `py -3 -B Mods/LargeMaps/probe.py --resources --timeout 90` to compare
+stock 800 with the experimental 1600 world. The test plants an individual tree
+(action 41) and uses size-five quarry (12) and iron (16) brushes near each of
+six keeps. Two additional districts exercise high x and high y. At width 1600
+their tree coordinates are (1508,808) and (784,1508).
+
+Each mineral brush produces the stock 41-tile diamond and leaves its outer
+ring untouched. All eight native trees, 328 quarry tiles and 328 iron tiles
+survive separate editor load, skirmish start and match save/load processes.
+The skirmish AI resource scan counts wood 24, stone 328 and iron 328 at their
+expected world cells. These checks cover simulation data. The distant mineral
+tiles still reported a zero ground graphic in the isolated wide editor.
