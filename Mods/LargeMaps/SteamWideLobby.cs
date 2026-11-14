@@ -11,7 +11,7 @@ using HarmonyLib;
 using Steamworks;
 using UnityEngine;
 
-[BepInPlugin("local.crusader.sixkeepssteam", "Six Keeps Steam Co-op", "1.0.0")]
+[BepInPlugin("local.crusader.sixkeepssteam", "Six Keeps Steam Co-op", "1.1.0")]
 public sealed class SteamWideLobby : BaseUnityPlugin
 {
     void Awake()
@@ -50,7 +50,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
     Callback<SteamNetConnectionStatusChangedCallback_t> statusCallback;
     readonly List<Child> children = new List<Child>();
     readonly List<HSteamNetConnection> checkSockets = new List<HSteamNetConnection>();
-    bool host, resume, checking, previousBackground, backgroundChanged;
+    bool host, resume, checking, solo, soloAvailable, previousBackground, backgroundChanged;
     bool marked;
     float nextPoll, deadline;
     Platform_Multiplayer.MPLobby lobby;
@@ -95,7 +95,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
                 }
             }
             foreach (var child in children) {
-                if (child.Bridge.Failure != null) throw new IOException(child.Bridge.Failure);
+                if (child.Bridge != null && child.Bridge.Failure != null) throw new IOException(child.Bridge.Failure);
                 if (child.Process.HasExited) {
                     if (checking && child.Process.ExitCode == 0 && children.Any(c => !c.Process.HasExited)) break;
                     bool ok = children.All(c => c.Process.HasExited && c.Process.ExitCode == 0);
@@ -117,6 +117,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
             (frontLobby == null || selected == null ? "" : selected.fileName);
         if (observed != observation) { observed = observation; Log.LogDebug("Map selection " + observed); }
         bool chosen = IsMap(current);
+        soloAvailable = false;
         if (id != lobbyId || marked != chosen) {
             Finish(null);
             lobby = current; lobbyId = id; marked = chosen; notice = "";
@@ -132,7 +133,12 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         bool ownerNow = SteamMatchmaking.GetLobbyOwner(id) == SteamUser.GetSteamID();
         if (ownerNow != host) { Finish("The lobby owner changed."); host = ownerNow; }
         if (host) {
-            if (token.Length != 0 && !checking && !Members().Any(m => m.Id == peer))
+            if (token.Length == 0 && SteamMatchmaking.GetNumLobbyMembers(id) == 1) {
+                var rows = Members();
+                soloAvailable = rows.Count(m => m.IsSteamPeer) == 1 && rows.Any(m => m.IsSteamPeer && m.Id == SteamUser.GetSteamID()) &&
+                    RosterIssue(rows) == null;
+            }
+            if (token.Length != 0 && !checking && !solo && !Members().Any(m => m.Id == peer))
                 Finish("Your friend left the lobby.");
             return;
         }
@@ -165,9 +171,8 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         backgroundChanged = true; Application.runInBackground = true;
     }
 
-    string RosterIssue()
+    string RosterIssue(IList<SteamLobby.Member> roster)
     {
-        var roster = Members();
         var ai = roster.Where(m => m.IsComputer).ToArray();
         if (ai.Length != 4 || Lords.Any(name => !ai.Any(m =>
              String.Equals(m.CustomLord,name,StringComparison.OrdinalIgnoreCase) ||
@@ -186,14 +191,25 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
     {
         if (!marked || !host || token.Length != 0) return;
         try {
-            var humans = Members().Where(m => m.IsSteamPeer).ToArray();
-            if (humans.Length != 2 || SteamMatchmaking.GetNumLobbyMembers(lobbyId) != 2)
-                throw new IOException("Invite one Steam friend to fill the second human keep.");
+            var roster = Members();
+            var humans = roster.Where(m => m.IsSteamPeer).ToArray();
+            int steamPlayers = SteamMatchmaking.GetNumLobbyMembers(lobbyId);
+            if (humans.Length != steamPlayers || !humans.Any(m => m.Id == SteamUser.GetSteamID()))
+                throw new IOException("Waiting for Steam to finish updating the player list.");
+            string issue = RosterIssue(roster); if (issue != null) throw new IOException(issue);
+            if (steamPlayers == 1) {
+                if (load && !File.Exists(Path.Combine(SoloFolder(),"six-keeps.sav")))
+                    throw new IOException("Start a solo match and save it before choosing Resume.");
+                solo = true;
+                Begin(Guid.NewGuid().ToString("N"),SteamUser.GetSteamID(),load);
+                Launch(HSteamNetConnection.Invalid,1);
+                return;
+            }
+            if (steamPlayers != 2) throw new IOException("Six Keeps supports one or two human players.");
             var guest = humans.Single(m => m.Id != SteamUser.GetSteamID());
             if (SteamMatchmaking.GetLobbyMemberData(lobbyId, guest.Id, Capability) != version)
                 throw new IOException("Your friend needs the same Six Keeps Steam package.");
             if (!guest.Ready) throw new IOException("Waiting for your friend to ready up.");
-            string issue = RosterIssue(); if (issue != null) throw new IOException(issue);
             if (load && !CheckpointExists(guest.Id, 1)) throw new IOException("No paired checkpoint for these two players.");
             Begin(Guid.NewGuid().ToString("N"), guest.Id, load);
             listener = SteamNetworkingSockets.CreateListenSocketP2P(VirtualPort, 0, null);
@@ -208,7 +224,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
     void ConnectionChanged(SteamNetConnectionStatusChangedCallback_t change)
     {
         try {
-            if (token.Length == 0 || (checking && localDial == HSteamNetConnection.Invalid)) return;
+            if (token.Length == 0 || solo || (checking && localDial == HSteamNetConnection.Invalid)) return;
             if (checking && change.m_hConn == localDial) {
                 if (change.m_info.m_eState == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_Connected) {
                     dialReady = true; LaunchLocalPair();
@@ -246,6 +262,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         string ally = (seat == 1 ? other : SteamUser.GetSteamID()).m_SteamID.ToString();
         return Path.Combine(saveRoot, checking ? "local-test" : owner + "-" + ally, "player-" + seat);
     }
+    string SoloFolder() { return Path.Combine(saveRoot, "solo-" + SteamUser.GetSteamID().m_SteamID); }
     bool CheckpointExists(CSteamID other, int seat)
     { return File.Exists(Path.Combine(PlayerFolder(other,seat),"six-keeps.sav.checkpoint")); }
 
@@ -259,7 +276,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
 
     void Launch(HSteamNetConnection socket, int seat)
     {
-        string parent = PlayerFolder(peer, seat), work = Path.Combine(parent, token);
+        string parent = solo ? SoloFolder() : PlayerFolder(peer, seat), work = Path.Combine(parent, token);
         Directory.CreateDirectory(work);
         foreach (string file in new[]{"coop.map","wide-runtime.bin","keeps.txt","seed.txt"})
             File.Copy(Path.Combine(assets,file),Path.Combine(work,file),true);
@@ -267,13 +284,21 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         File.WriteAllLines(Path.Combine(work,"lords.txt"), roster.Select(row =>
             String.Join("\t",row.Split('\t').Select(p => Path.Combine(assets,p)).ToArray())).ToArray());
         File.WriteAllText(Path.Combine(work,"save-path.txt"), Path.Combine(parent,"six-keeps.sav"));
-        var bridge = new SteamWideBridge(socket);
+        SteamWideBridge bridge = null;
         try {
-            File.WriteAllLines(Path.Combine(work,"coop.txt"),new[]{seat.ToString(),"127.0.0.1",bridge.Port.ToString(),
-                token,resume?"resume":"new",bridge.Ticket,"steam"});
+            string mode;
+            if (solo) {
+                File.Move(Path.Combine(work,"coop.map"),Path.Combine(work,"six-keeps.map"));
+                mode = resume ? "continue" : "play";
+            } else {
+                bridge = new SteamWideBridge(socket);
+                File.WriteAllLines(Path.Combine(work,"coop.txt"),new[]{seat.ToString(),"127.0.0.1",bridge.Port.ToString(),
+                    token,resume?"resume":"new",bridge.Ticket,"steam"});
+                mode = checking ? "coop-check" : "coop";
+            }
             string log = Path.Combine(parent,"last-match.log");
             var launch = new ProcessStartInfo(Path.Combine(assets,"SixKeeps.exe"),
-                    Q(Application.dataPath) + " " + Q(work) + " " + (checking?"coop-check":"coop"));
+                    Q(Application.dataPath) + " " + Q(work) + " " + mode);
             launch.WorkingDirectory = work; launch.UseShellExecute = false; launch.CreateNoWindow = true;
             launch.RedirectStandardOutput = true; launch.RedirectStandardError = true;
             var process = new Process { StartInfo = launch };
@@ -286,8 +311,9 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
             process.Start();
             children.Add(new Child { Bridge = bridge, Process = process, Work = work });
             process.BeginOutputReadLine(); process.BeginErrorReadLine();
-            Say(checking ? "Checking the two local Steam sockets…" : "Turn to the Six Keeps tactical window to play.");
-        } catch { bridge.Dispose(); throw; }
+            Say(solo ? "Solo 2v4 opened. The Captain commands your allied keep." :
+                checking ? "Checking the two local Steam sockets…" : "Turn to the Six Keeps tactical window to play.");
+        } catch { if (bridge != null) bridge.Dispose(); throw; }
     }
 
     // Exercise the actual Steam reliable transport with two independent native seats on one PC.
@@ -325,9 +351,9 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
 
     void Finish(string message)
     {
-        bool clear = host && !checking && token.Length != 0 && lobbyId.m_SteamID != 0;
+        bool clear = host && !checking && !solo && token.Length != 0 && lobbyId.m_SteamID != 0;
         foreach (var c in children) {
-            c.Bridge.Dispose();
+            if (c.Bridge != null) c.Bridge.Dispose();
             try {
                 if (!c.Process.HasExited && !c.Process.WaitForExit(200)) c.Process.Kill();
                 c.Process.WaitForExit(); c.Process.Dispose();
@@ -344,7 +370,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         listener = HSteamListenSocket.Invalid; connection = HSteamNetConnection.Invalid;
         if (clear) SteamMatchmaking.SetLobbyData(lobbyId,StartKey,"");
         if (backgroundChanged) { Application.runInBackground = previousBackground; backgroundChanged = false; }
-        token = ""; checking = false;
+        token = ""; checking = false; solo = false;
         if (message != null) Say(message);
     }
     void OnDestroy()
@@ -357,13 +383,17 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
     void OnGUI()
     {
         if (!marked) return;
-        GUILayout.BeginArea(new Rect(8,Math.Max(45,Screen.height/2-75),410,140),GUI.skin.box);
-        GUILayout.Label("Six Keeps Crossing 1600   •   Steam co-op");
+        // The parchment is centered in the window; ultrawide screens have side bars.
+        float contentWidth = Math.Min(Screen.width,Screen.height * 16f/9f);
+        float panelWidth = Math.Min(410f,contentWidth * .30f);
+        float center = Screen.width / 2f + contentWidth * .115f;
+        GUILayout.BeginArea(new Rect(center-panelWidth/2f,Screen.height*.34f,panelWidth,145),GUI.skin.box);
         GUILayout.Label(notice);
         if (host && token.Length == 0) {
+            if (soloAvailable) GUILayout.Label("The Captain will take your allied keep. Invite a friend to play co-op.");
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Start 2v4 (F9)")) HostStart(false);
-            if (GUILayout.Button("Resume 2v4 (F10)")) HostStart(true);
+            if (GUILayout.Button(soloAvailable ? "Play with Captain (F9)" : "Start 2v4 (F9)")) HostStart(false);
+            if (GUILayout.Button("Resume (F10)")) HostStart(true);
             GUILayout.EndHorizontal();
             if (Environment.GetCommandLineArgs().Contains("-sixKeepsTest")) {
                 GUILayout.BeginHorizontal();
@@ -382,6 +412,27 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         {
             frontLobby = __instance.currentLobby;
             selected = ___selectedMPHeader;
+            if (Instance != null && Instance.soloAvailable && Instance.token.Length == 0 && frontLobby != null &&
+                frontLobby.id == Instance.lobbyId && IsMap(frontLobby) && __instance.RefMultiplayerPlayButton != null &&
+                !__instance.RefMultiplayerPlayButton.IsEnabled)
+                __instance.RefMultiplayerPlayButton.IsEnabled = true;
+        }
+    }
+
+    [HarmonyPatch(typeof(FRONT_Multiplayer), "ButtonClicked")]
+    static class PlaySelectedMap
+    {
+        [HarmonyPriority(Priority.First)]
+        static bool Prefix(FRONT_Multiplayer __instance,string param)
+        {
+            if (param != "Play" && param != "COOP_START") return true;
+            var l = __instance.currentLobby;
+            if (Instance == null || !IsMap(l) || !l.isHost || FRONT_Multiplayer.skirmishGame) return true;
+            Instance.Poll();
+            // The regular two-human path keeps the game's own ready checks.
+            if (SteamMatchmaking.GetNumLobbyMembers(l.id) != 1) return true;
+            Instance.HostStart(false);
+            return false;
         }
     }
 
