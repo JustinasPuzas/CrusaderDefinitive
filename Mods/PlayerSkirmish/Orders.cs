@@ -37,12 +37,15 @@ public sealed unsafe partial class Captain
         {
             int phase = orderPhase++;
             if (phase == 1) {
+                Command(Enums.GameActionCommand.CloseTroopsPanel,0,0);
+                MouseX=MouseY=-1;
                 E.DLL_TroopSelection(1, false, false, 0, null, false, false, 0,null,10,10,false,orderUnits.Length,group);
             } else if (phase == 2 || phase == 3) {
                 E.DLL_TroopSelection(phase, false,false,orderUnits.Length,group,true,phase == 2,0,null,200,200,false,0,null);
                 MouseX = orderX; MouseY = orderY;
             } else if (phase == 5 || phase == 6) {
                 if (phase == 5) {
+                    Command(Enums.GameActionCommand.Troops_ChangeStance,-1,289);
                     previousConfirmed = 0;
                     for (int i=0; i<hud->numSelectedChimps; i++) {
                         uint serial;
@@ -52,6 +55,8 @@ public sealed unsafe partial class Captain
                     }
                 }
                 E.DLL_TroopSelection(0,phase==5,phase==6,0,null,false,false,targetUnits.Length,targets,220,220,false,0,null);
+            } else if (phase==4 || phase==7) {
+                E.DLL_TroopSelection(0,false,false,0,null,false,false,targetUnits.Length,targets,220,220,false,0,null);
             } else if (phase == 8) {
                 Log(tick, orderName + ": game selected " + previousConfirmed + " troops");
                 if (orderName == "Counterattack" && previousConfirmed > 0) {

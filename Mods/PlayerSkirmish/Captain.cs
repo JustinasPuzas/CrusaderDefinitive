@@ -21,14 +21,16 @@ public sealed unsafe partial class Captain
     private readonly Dictionary<int, int> counts = new Dictionary<int, int>();
     private Building home, enemy;
     private bool hasEconomy;
+    private int nextTax, proposedTax, closeKeep;
     private int lastSummary, highestArmy;
     private readonly Random placement = new Random(438);
     private static readonly Plan[] plans = {
-        new Plan(80, 19, "granary", 1, 12), new Plan(77, 26, "market", 1, 18),
-        new Plan(86, 8, "mercenary post", 1, 20), new Plan(51, 3, "woodcutter", 8, 34),
-        new Plan(54, 1, "hovel", 8, 24), new Plan(72, 32, "orchard", 8, 55),
-        new Plan(90, 5, "iron mine", 5, 65), new Plan(78, 7, "hunter", 4, 35),
-        new Plan(56, 20, "quarry", 2, 65), new Plan(55, 4, "ox tether", 3, 28)
+        new Plan(80,19,"granary",1,16),new Plan(77,26,"market",1,20),
+        new Plan(86,8,"mercenary post",1,22),new Plan((int)Enums.eMappers.MAPPER_BEDOUIN_STOCKADE,108,"stockade",1,22),
+        new Plan(51,3,"woodcutter",12,43),new Plan(54,1,"hovel",24,40),new Plan(72,32,"orchard",10,68),
+        new Plan(90,5,"iron mine",12,100),new Plan(56,20,"quarry",6,95),new Plan(55,4,"ox tether",8,40),
+        new Plan(75,17,"bakery",18,34),new Plan(70,30,"wheat",8,85),new Plan(74,34,"mill",2,25),
+        new Plan(78,7,"hunter",3,48),new Plan(52,10,"stockpile",12,24)
     };
     private sealed class Plan
     {
@@ -51,6 +53,26 @@ public sealed unsafe partial class Captain
         int value;
         return table.TryGetValue(key, out value) ? value : 0;
     }
+    private readonly Dictionary<int,List<int>> deposits=new Dictionary<int,List<int>>();
+    private bool ResourceSite(Plan p,int attempt,ref int x,ref int y)
+    {
+        if(p.Type!=5 && p.Type!=20 && p.Type!=32 && p.Type!=30) return true;
+        List<int> cells;
+        if(!deposits.TryGetValue(p.Type,out cells)) {
+            cells=new List<int>();
+            for(int dx=-p.Radius;dx<=p.Radius;dx+=2) for(int dy=-p.Radius;dy<=p.Radius;dy+=2) {
+                var t=Terrain(home.X+dx,home.Y+dy);
+                bool fits=p.Type==5 ? t.town_iron>0 : p.Type==20 ? t.town_stone_value>0 : t.town_oasis>0;
+                if(fits) cells.Add((home.X+dx)*800+home.Y+dy);
+            }
+            cells=cells.OrderBy(c=>Math.Abs(c/800-home.X)+Math.Abs(c%800-home.Y)).ToList();
+            deposits[p.Type]=cells;
+        }
+        if(cells.Count==0) return false;
+        int cell=cells[placement.Next(Math.Min(cells.Count,20+attempt*2))];
+        x=cell/800+placement.Next(-1,2); y=cell%800+placement.Next(-1,2);
+        return true;
+    }
     private void Build(int tick, E.PlayStateReturnData* hud, List<Building> own)
     {
         foreach (var p in plans)
@@ -60,9 +82,12 @@ public sealed unsafe partial class Captain
                 Log(tick, "Built " + p.Name + " (" + total + ")");
             counts[p.Type] = total;
         }
-        if (BuildCurtain(tick,hud,own)) return;
+        if(curtain==null) ChooseLayout(tick);
+        if(tick>=12000 && hud->resources[4]>=10 && BuildCurtain(tick,hud,own)) return;
         var priorities = plans.Where(p => Count(counts,p.Type) < p.Goal)
-            .Where(p => p.Type != 4 || Count(counts,20) > 0)
+            .Where(p=>p.Type!=4 || Count(counts,20)>0)
+            .Where(p=>p.Type!=17 || Count(counts,34)>0 || hud->resources[16]>3)
+            .Where(p=>p.Type!=34 || Count(counts,30)>0)
             .Where(p => p.Type != 1 || hud->housing_cap - hud->population < 12)
             .OrderBy(p => Count(counts,p.Type) == 0 && (p.Type==19 || p.Type==26 || p.Type==8) ? 0 : 1)
             .ThenBy(p => Count(lastTrial,p.Type) + Count(counts,p.Type) * 32);
@@ -75,6 +100,20 @@ public sealed unsafe partial class Captain
             int y = home.Y + placement.Next(-radius, radius + 1);
             lastTrial[p.Type] = tick;
             trials[p.Type] = attempt + 1;
+            if (p.Type==10) {
+                var piles=own.Where(z=>z.Type==10).ToList();
+                if(piles.Count==0) continue;
+                var adjacent=piles[placement.Next(piles.Count)];
+                int offset=placement.Next(2)==0 ? -4 : 4;
+                x=adjacent.X+(attempt%2==0 ? offset : 0);
+                y=adjacent.Y+(attempt%2==0 ? 0 : offset);
+            }
+            if(p.Type==4) {
+                var quarries=own.Where(z=>z.Type==20).ToList();
+                var quarry=quarries[placement.Next(quarries.Count)];
+                x=quarry.X+placement.Next(-6,12); y=quarry.Y+placement.Next(-6,12);
+            }
+            if(!ResourceSite(p,attempt,ref x,ref y)) continue;
             if (Reserved(x,y)) continue;
             var ground=Terrain(x,y);
             if (ground.structure_layer!=0 || (p.Type==32 && ground.town_oasis==0)) continue;
@@ -86,15 +125,23 @@ public sealed unsafe partial class Captain
     private void Economy(int tick, E.PlayStateReturnData* hud)
     {
         if (Count(counts,26) == 0) return;
-        if (hud->resources[6] >= 5) Command(Action.SellGoods, 0, 6);
-        if (hud->resources[4] > 15) Command(Action.SellGoods, 0, 4);
-        if (hud->resources[2] > 40) Command(Action.SellGoods, 0, 2);
-        else if (hud->resources[2] < 20 && hud->gold > 220 && tick < 28000) Command(Action.BuyGoods, 0, 2);
-        if (hud->total_food < 24 && hud->gold > 35) Command(Action.BuyGoods, 0, 10);
-        // Buy a second food type before raising taxes. Lower taxes if people start leaving.
-        if (hud->resources[11] < 4 && hud->gold > 180) Command(Action.BuyGoods, 0, 11);
-        int tax = hud->popularity < 65 ? 3 : hud->popularity > 85 ? 9 : 6;
-        if (hud->tax_rate != tax) Command(Action.SetTaxRate, home.Id, tax);
+        int wood=hud->resources[2],gold=hud->gold;
+        if(hud->resources[6]>=5)Command(Action.SellGoods,0,6);
+        if(hud->resources[4]>=5)Command(Action.SellGoods,0,4);
+        if(wood>(tick<8000?40:22))Command(Action.SellGoods,0,2);
+        else if(wood<20 && gold>(tick<8000?220:320))Command(Action.BuyGoods,0,2);
+        if(hud->resources[10]>70)Command(Action.SellGoods,0,10);
+        if(hud->resources[13]>50)Command(Action.SellGoods,0,13);
+        if(Count(counts,17)>0 && hud->resources[16]<3 && gold>80)Command(Action.BuyGoods,0,16);
+        if(hud->total_food<18 && gold>=32)Command(Action.BuyGoods,0,10);
+        if(hud->resources[11]<3 && gold>135)Command(Action.BuyGoods,0,11);
+        if(hud->resources[12]<3 && gold>220)Command(Action.BuyGoods,0,12);
+        int tax=hud->popularity<62?3:hud->popularity>=82?10:6;
+        if (hud->tax_rate!=tax && tick>=nextTax && orderPhase==0 && drawing==null) {
+            Command(Action.SelectBuildingType,home.Type,0);
+            E.DLL_SetAppMode((int)Enums.AppModes.APP_MODE_IN_BUILDING,(int)Enums.InBuildingModes.INSIDE_KEEP);
+            proposedTax=tax;closeKeep=tick+5;nextTax=tick+300;
+        }
         if (!hasEconomy && hud->population >= 15 && Count(counts,3) >= 2 && hud->total_food > 0)
         {
             hasEconomy = true;
@@ -103,6 +150,14 @@ public sealed unsafe partial class Captain
     }
     public void Step(int tick, E.PlayStateReturnData* hud, Battlefield board, int* selected)
     {
+        if(closeKeep>0) {
+            if(tick==closeKeep-4) Command(Action.SetTaxRate,home.Id,proposedTax);
+            if(tick>=closeKeep) {
+                E.DLL_SetAppMode((int)Enums.AppModes.APP_MODE_MAIN_GAME,0);
+                closeKeep=0;
+            }
+            return;
+        }
         if (orderPhase > 0) AdvanceOrder(tick, hud, selected);
         if (drawing!=null) DrawWall();
         if (tick < 50 || tick % 10 != 0) return;
@@ -112,13 +167,14 @@ public sealed unsafe partial class Captain
             bool first=home==null || enemy==null;
             home=own.FirstOrDefault(b=>b.Type>=40 && b.Type<=44);
             if(home==null) return;
-            enemy=buildings.Where(b=>Opposes(b.Owner) && b.Type>=40 && b.Type<=44)
+            enemy=buildings.Where(b=>Opposes(b.Owner) && hud->lord_alive[b.Owner-1]!=0 && b.Type>=40 && b.Type<=44)
                 .OrderBy(b=>Math.Max(Math.Abs(b.X-home.X),Math.Abs(b.Y-home.Y))).FirstOrDefault();
             if(enemy==null) return;
             if(first) Log(tick, "Keep locations " + home.X + "," + home.Y + " and " + enemy.X + "," + enemy.Y);
         }
         if (orderPhase == 0) Build(tick, hud, own);
         if (tick % 50 == 0) Economy(tick, hud);
+        if(closeKeep>0) return;
         if (tick % 50 == 0) {
             var figures=board.Army(true);
             enemyLord=figures.FirstOrDefault(u=>u.Owner==enemy.Owner && u.Type==55);
@@ -145,19 +201,40 @@ public sealed unsafe partial class Captain
     {
         if (lastCapture == tick) return;
         lastCapture = tick;
-        var forts = board.Buildings().Where(b => (b.Owner == 1 || b.Owner == 2) &&
+        var forts = board.Buildings().Where(b => (b.Owner == seat || Opposes(b.Owner)) &&
             b.Type != 67 && b.Type != 68 && (b.Type < 49 || b.Type >= 74 && b.Type <= 78));
-        var army = board.Army().Where(u => u.Owner == 1 || u.Owner == 2);
+        var army = board.Army().Where(u => u.Owner == seat || Opposes(u.Owner));
         frames.Add(new { tick, population=hud->population, food=hud->total_food, gold=hud->gold,
             buildings=forts.Select(b => new[]{b.Owner,b.Type,b.X,b.Y}).ToArray(),
             troops=army.Select(u => new[]{u.Owner,u.Type,u.X,u.Y}).ToArray() });
     }
-    public void Finish(int tick, int seed, E.PlayStateReturnData* hud, E.multiplayer_stats_export* score, string path, bool stopped)
+    private readonly Dictionary<int,int> eliminated=new Dictionary<int,int>();
+    private string[] players;
+    public bool ObserveResult(int tick,E.PlayStateReturnData* hud,E.multiplayer_stats_export* score,string[] names,int rivals)
     {
-        string outcome = score->time_lord_killed[1] > 0 ? "Captain defeated" : score->time_lord_killed[2] > 0 ? "Warden defeated" : stopped ? "Stopped by player" : "Reached time limit";
-        Log(tick, String.Format("{0}. Troops recruited {1} vs {2}. Buildings lost {3} vs {4}.", outcome,score->troops_produced[1],score->troops_produced[2],score->buildings_lost[1],score->buildings_lost[2]));
+        if(players==null) players=names.Take(rivals+1).ToArray();
+        for(int id=1;id<=players.Length;id++) {
+            if(hud->lord_alive[id-1]!=0 || score->time_lord_killed[id]<=0 || eliminated.ContainsKey(id)) continue;
+            eliminated[id]=tick;
+            Log(tick,players[id-1]+" eliminated.");
+        }
+        return eliminated.ContainsKey(seat) || opponents.All(id=>eliminated.ContainsKey(id));
+    }
+    public void Finish(int tick, int seed, E.PlayStateReturnData* hud, E.multiplayer_stats_export* score, string path, bool stopped,int goldPerSeat)
+    {
+        bool won=opponents.All(id=>eliminated.ContainsKey(id)) && !eliminated.ContainsKey(seat);
+        string outcome=won ? "Captain victorious" : eliminated.ContainsKey(seat) ? "Captain defeated" : stopped ? "Stopped by player" : "Reached time limit";
+        var scores=new List<object>();
+        int enemyRecruits=0,enemyLosses=0;
+        for(int id=1;id<=opponents.Count+1;id++) {
+            if(id!=seat) {enemyRecruits+=score->troops_produced[id];enemyLosses+=score->buildings_lost[id];}
+            scores.Add(new {seat=id,name=players==null ? null : players[id-1],team=score->teams[id],alive=hud->lord_alive[id-1]!=0,
+                winner=score->winners[id],deathMonth=score->time_lord_killed[id],eliminationTick=Count(eliminated,id),lordKills=score->lords_killed[id],
+                recruits=score->troops_produced[id],buildingsLost=score->buildings_lost[id]});
+        }
+        Log(tick,String.Format("{0}. Troops recruited {1} vs {2}. Buildings lost {3} vs {4}.",outcome,score->troops_produced[seat],enemyRecruits,score->buildings_lost[seat],enemyLosses));
         if (path.Length > 0) File.WriteAllText(path, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new {
-            map="Border Patrol", seed,tick,outcome,economyEstablished=hasEconomy, siegeSeen, siegeRepelled, counterOrdered, counterArrived,
+            map="Border Patrol", seed,tick,outcome,scores,advicePlans,goldPerSeat,prebuilt=true,economyEstablished=hasEconomy, siegeSeen, siegeRepelled, counterOrdered, counterArrived,
             captainRecruited=score->troops_produced[1], wardenRecruited=score->troops_produced[2], peakArmy=highestArmy,
             captainBuildingsLost=score->buildings_lost[1], wardenBuildingsLost=score->buildings_lost[2],
             foodProduced=score->food_produced[1], woodProduced=score->wood_produced[1], ironProduced=score->iron_produced[1],

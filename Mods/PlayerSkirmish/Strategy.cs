@@ -8,12 +8,17 @@ public sealed unsafe partial class Captain
 {
     private const int Bow=70, Sling=72, Assassin=73, Horse=74, Sword=75;
     private static readonly int[] mercTypes = {Sling,Bow,Horse,Assassin,Sword};
-    private static readonly int[] mercCosts = {12,75,80,60,80};
     private readonly int[] ownMix = new int[5];
-    private int threatCount, rangedEnemies, heavyEnemies, siegeEngines, enemyCount, nextSpecialist;
-    private int nextManeuver, nextRiderOrder, lastRetreat = -1000;
+    private int threatCount, rangedEnemies, heavyEnemies, siegeEngines, enemyCount;
+    private int nextRiderOrder, lastRetreat = -1000;
     private Soldier enemyLord;
     private uint trackedRider;
+    private int nextGarrison, nextAssault;
+    private const int Sapper=(int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_SAPPER;
+    private const int WallFlag=1 << 8, MoatFlag=1 << 30;
+    private int assaultSeat, firstBarrierDistance, nextCharge;
+    private bool committed;
+    private readonly HashSet<uint> charging=new HashSet<uint>();
     private int retreatX, retreatY, kiteDistance;
     private bool measuredKite;
     private static bool Siege(int type) { return type==39 || type==40 || type==58 || type==59 || type==61 || type==77; }
@@ -41,34 +46,23 @@ public sealed unsafe partial class Captain
 
     private void Recruit(int tick, E.PlayStateReturnData* hud)
     {
-        if (Count(counts,8)==0 || hud->peasants_available_for_troops < (tick<3500 && threatCount<4 ? 3 : 1)) return;
-        int reserve = hud->total_food<12 ? 45 : 20;
+        if(Count(counts,8)==0 || hud->peasants_available_for_troops<(tick<5000 ? 6 : 1)) return;
+        int reserve=tick<6000 ? 450 : hud->total_food<15 ? 75 : 20;
         int available=hud->gold-reserve;
-        int total=ownMix.Sum();
-        if (available<mercCosts[0]) return;
-        // Smooth desired mix as enemy units arrive or die. New recruits count immediately until the next census.
-        int[] weight={55,12,16,10,10};
-        if (tick<3500) weight[0]+=35;
-        if (heavyEnemies*3>=Math.Max(1,enemyCount)) { weight[2]+=28; weight[4]+=15; weight[0]-=12; }
-        if (rangedEnemies*2>=Math.Max(1,enemyCount)) { weight[3]+=26; weight[4]+=12; }
-        if (siegeEngines>0) {weight[2]+=15; weight[3]+=10;}
-        if (focus=="mobile") weight[2]+=35;
-        if (focus=="ranged") weight[1]+=35;
-        if (focus=="heavy") weight[4]+=35;
-        int best=0;
-        double priority=Double.MinValue;
-        for (int i=0;i<weight.Length;i++) {
-            double score=(double)weight[i]/(1+ownMix[i]);
-            if (score>priority) {best=i; priority=score;}
+        if(available<12) return;
+        int guard=Math.Min(34,8+threatCount);
+        if(posture=="fortify" && threatCount>=8) guard+=4;
+        if(ownMix[0]<guard && tick%40==0) {
+            Command(Action.MakeTroop,1,Sling);
+            return;
         }
-        // Keep a cheap emergency screen. Once secure, bank gold for the counter unit.
-        if (available<mercCosts[best]) {
-            if (total>=18 && tick>=nextSpecialist && tick%1800<700 && threatCount*2<total && hud->total_food>=20) return;
-            best=0;
-        }
-        Command(Action.MakeTroop,1,mercTypes[best]);
-        ownMix[best]++;
-        if(best!=0) nextSpecialist=tick+1400;
+        if(available<60 || Count(counts,108)==0) return;
+        if(focus=="mobile" && ownMix[2]<3 && available>=160 && tick%100==0)
+            Command(Action.MakeTroop,1,Horse);
+        else if(focus=="ranged" && ownMix[1]<4 && available>=150 && tick%100==0)
+            Command(Action.MakeTroop,1,Bow);
+        else
+            Command(Action.MakeTroop,1,tick%100<(focus=="heavy" ? 50 : 40) ? Sapper : Assassin);
     }
 
     private bool Riders(int tick,List<Soldier> ours,List<Soldier> foes)
@@ -119,51 +113,62 @@ public sealed unsafe partial class Captain
             }
         }
         if (orderPhase!=0 || drawing!=null || ours.Count==0) return;
-        var nearby=foes.Where(u=>u.Distance(home.X,home.Y)<=75).ToList();
-        if (tick>=nextManeuver) {
-            if (nearby.Count>=4) {
-                var target=nearby.OrderBy(u=>Siege(u.Type)?0:1).ThenBy(u=>u.Distance(home.X,home.Y)).First();
-                var guards=ours.Where(u=>u.Type!=Horse && u.Distance(home.X,home.Y)<=90).ToList();
-                if (guards.Count>0) {
-                    Order(tick,"Intercept",guards,target.X,target.Y,new[]{target.Id});
-                    nextManeuver=tick+400; return;
-                }
-            } else if (tick>=3500 && ours.Count>=24) {
-                int reserve=Math.Max(12,ours.Count/(posture=="fortify"?2:3));
-                var guard=new HashSet<int>(ours.OrderBy(u=>u.Distance(home.X,home.Y)).Take(reserve).Select(u=>u.Id));
-                var force=ours.Where(u=>!guard.Contains(u.Id)).OrderByDescending(u=>u.Type==Assassin).Take(500).ToList();
-                bool assault=tick>=16000 && force.Count>=(posture=="assault"?32:52) &&
-                    (force.Count*2>=enemyCount || siegeRepelled);
-                var target=buildings.Where(b=>Opposes(b.Owner) && (b.Type==3 || b.Type==5 || b.Type==19 || b.Type==20 || b.Type==32))
-                    .OrderBy(b=>foes.Count(u=>u.Distance(b.X,b.Y)<24)*6+Math.Abs(b.X-home.X)+Math.Abs(b.Y-home.Y)).FirstOrDefault();
-                if (assault || (target!=null && posture!="fortify" && force.Count>=(posture=="raid"?10:15))) {
-                    bool atKeep=assault && (target==null || force.Count(u=>u.Distance(enemy.X,enemy.Y)<45)>18 ||
-                        force.Count>=110);
-                    int x=atKeep || target==null ? enemy.X : target.X;
-                    int y=atKeep || target==null ? enemy.Y : target.Y;
-                    if (!assault) force=force.OrderByDescending(u=>u.Type==Horse || u.Type==Assassin).Take(posture=="raid"?28:18).ToList();
-                    int[] targets=new int[0];
-                    if(atKeep && enemyLord!=null && force.Count(u=>u.Distance(enemyLord.X,enemyLord.Y)<25)>=6) {
-                        x=enemyLord.X; y=enemyLord.Y; targets=new[]{enemyLord.Id};
-                    }
-                    // Aim at a reachable approach when the column is far away. Once
-                    // troops are beside the target, a click on its footprint attacks it.
-                    if(targets.Length==0 && force.Count(u=>u.Distance(x,y)<16)<3) {
-                        int best=int.MaxValue, approachX=x, approachY=y;
-                        for(int dx=-7; dx<=7; dx+=2) for(int dy=-7; dy<=7; dy+=2) {
-                            var cell=Terrain(x+dx,y+dy);
-                            if(cell.path_connection_layer<=0 || cell.structure_layer!=0 || cell.wall_owner_layer!=0) continue;
-                            int cost=Math.Abs(x+dx-home.X)+Math.Abs(y+dy-home.Y);
-                            if(cost<best) {best=cost; approachX=x+dx; approachY=y+dy;}
-                        }
-                        x=approachX; y=approachY;
-                    }
-                    Order(tick,assault ? (siegeRepelled?"Counterattack":"Assault") : "Economy raid",force,x,y,targets);
-                    nextManeuver=tick+(assault?1200:900); return;
-                }
+        if(enemyLord==null) return;
+        if(tick>=nextGarrison) {
+            var guards=ours.Where(u=>(u.Type==Sling || u.Type==Bow || u.Type==23) && u.Distance(home.X+3,home.Y+3)>5).ToList();
+            if(guards.Count>=4) {
+                Order(tick,"Keep garrison",guards,home.X+3,home.Y+3,new int[0]);
+                nextGarrison=tick+1000;
+                return;
             }
-            nextManeuver=tick+100;
         }
-        Riders(tick,ours,foes);
+        if(tick<nextAssault) { Riders(tick,ours,foes); return; }
+        if(assaultSeat!=enemy.Owner) {
+            assaultSeat=enemy.Owner; firstBarrierDistance=0; committed=false; charging.Clear();
+        }
+        var force=ours.Where(u=>u.Type==Sapper || u.Type==Assassin || u.Type==24 || u.Type==85).Take(500).ToList();
+        int threshold=posture=="assault" ? 36 : posture=="fortify" && threatCount>=8 ? 46 : 42;
+        if(force.Count==0 || (!committed && force.Count<threshold)) { Riders(tick,ours,foes); return; }
+        committed=true;
+        var gate=buildings.Where(b=>b.Owner==enemy.Owner && ((b.Type>=45 && b.Type<=48)||(b.Type>=127 && b.Type<=134)))
+            .OrderBy(b=>Math.Abs(b.X-home.X)+Math.Abs(b.Y-home.Y)).FirstOrDefault();
+        if(gate==null || force.Any(u=>u.Distance(enemyLord.X,enemyLord.Y)<12)) {
+            Order(tick,"Strike keep",force,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
+            nextAssault=tick+200;
+            return;
+        }
+
+        int dx=Math.Sign(gate.X-enemy.X), dy=Math.Sign(gate.Y-enemy.Y);
+        if(Math.Abs(gate.X-enemy.X)>Math.Abs(gate.Y-enemy.Y)) dy=0; else dx=0;
+        int x=enemy.X-dy*11, y=enemy.Y+dx*11;
+        int barrier=0;
+        bool moat=false;
+        for(int dist=50;dist>0;dist--) {
+            var tile=Terrain(x+dist*dx,y+dist*dy);
+            moat=(tile.logic_layer & MoatFlag)!=0;
+            if(!moat && ((tile.logic_layer & WallFlag)==0 || tile.structure_layer!=0)) continue;
+            x+=dist*dx; y+=dist*dy; barrier=dist; break;
+        }
+        if(firstBarrierDistance==0 && barrier>0 && !moat) firstBarrierDistance=barrier;
+        if(tick>=nextCharge && (barrier==0 || firstBarrierDistance-barrier>=3)) {
+            var assassins=force.Where(u=>u.Type==Assassin && (!charging.Contains(u.Serial) || u.Distance(enemyLord.X,enemyLord.Y)>32)).ToList();
+            if(assassins.Count>=4) {
+                foreach(var unit in assassins) charging.Add(unit.Serial);
+                Order(tick,"Exploit crossing",assassins,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
+                nextCharge=tick+750; nextAssault=tick+50; return;
+            }
+        }
+        var workers=force.Where(u=>u.Type!=Assassin).ToList();
+        if(workers.Count>0 && force.Any(u=>u.Distance(x,y)<28)) force=workers;
+        if(barrier==0) {
+            Order(tick,"Finish lord",force,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
+            nextAssault=tick+400; return;
+        }
+        string name=moat ? "Fill enemy moat" : "Breach outer wall";
+        if(force.All(u=>u.Distance(x,y)>25)) {
+            x+=dx*6; y+=dy*6; name="March to crossing";
+        }
+        Order(tick,name,force,x,y,new int[0]);
+        nextAssault=tick+200;
     }
 }

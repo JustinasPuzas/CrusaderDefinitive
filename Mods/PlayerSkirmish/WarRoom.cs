@@ -16,6 +16,8 @@ public sealed unsafe partial class Captain
     private string[] terrainRows;
     private int mapLeft, mapTop, tileStep;
     private bool ioFailed;
+    private bool checkpoints, waitingForPlan;
+    private readonly List<object> advicePlans=new List<object>();
 
     internal void StartConfiguredAdviser()
     {
@@ -72,11 +74,13 @@ public sealed unsafe partial class Captain
         public int tick {get;set;}
         public string posture {get;set;}
         public string focus {get;set;}
+        public string reason {get;set;}
     }
 
     private void WarRoom(int tick, E.PlayStateReturnData* hud, List<Building> buildings, List<Soldier> troops)
     {
-        if (tick-adviceTick > 3000) { posture="balanced"; focus="balanced"; }
+        if(checkpoints && !waitingForPlan) return;
+        if (!checkpoints && tick-adviceTick > 3000) { posture="balanced"; focus="balanced"; }
         try {
             string folder = Path.Combine(adviserRoot,matchId);
             string lease = Path.Combine(folder,"listening");
@@ -92,6 +96,7 @@ public sealed unsafe partial class Captain
                     tick-plan.tick<=3000 && new[]{"balanced","fortify","raid","assault"}.Contains(plan.posture) &&
                     new[]{"balanced","mobile","ranged","heavy"}.Contains(plan.focus)) {
                     adviceTick=plan.tick; posture=plan.posture; focus=plan.focus;
+                    advicePlans.Add(new {tick,plan.posture,plan.focus,plan.reason});
                     Log(tick,"Terra plan from tick " + adviceTick + ": " + posture + ", " + focus);
                 }
             }
@@ -99,7 +104,7 @@ public sealed unsafe partial class Captain
             if (terrainRows==null) SampleMap(buildings);
             var combatants = troops.Where(u=>u.Owner==seat || Opposes(u.Owner)).ToList();
             var snapshot = new {
-                version=1, match=matchId, tick, seat, phase=Phase(tick), posture, focus,
+                version=1, match=matchId, tick, seat, checkpoint=checkpoints, phase=Phase(tick), posture, focus,
                 appliedTick=adviceTick, gold=hud->gold, food=hud->total_food, wood=hud->resources[2], stone=hud->resources[4],
                 population=hud->population, housing=hud->housing_cap, home=new[]{home.X,home.Y},
                 nearKeep=combatants.Count(u=>Opposes(u.Owner) && u.Distance(home.X,home.Y)<=75),
@@ -115,5 +120,19 @@ public sealed unsafe partial class Captain
             if (!ioFailed) Console.Error.WriteLine("Captain adviser unavailable: "+e.Message);
             ioFailed=true;
         }
+    }
+    internal void EnableCheckpoints() {checkpoints=true;StartConfiguredAdviser();}
+    internal void WaitForAdvice(int tick,E.PlayStateReturnData* hud,Battlefield board)
+    {
+        if(home==null || enemy==null) return;
+        waitingForPlan=true;
+        var timer=System.Diagnostics.Stopwatch.StartNew();
+        var buildings=board.Buildings();var troops=board.Army();
+        while(adviceTick!=tick) {
+            WarRoom(tick,hud,buildings,troops);
+            if(timer.Elapsed.TotalSeconds>145) throw new IOException("No fresh Terra reply for checkpoint "+tick+". Check the adviser and Codex sign-in.");
+            if(adviceTick!=tick) System.Threading.Thread.Sleep(200);
+        }
+        waitingForPlan=false;
     }
 }

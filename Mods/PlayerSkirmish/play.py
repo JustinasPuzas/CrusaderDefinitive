@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 
@@ -17,6 +18,10 @@ def main():
     parser.add_argument("--game", type=Path, help="Game installation folder (auto-detected by default)")
     parser.add_argument("--ticks", type=int, default=160000, help="Simulation time limit (default 160000)")
     parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--opponents", type=int, choices=(1,2,3), default=1,
+                        help="Face the Iron Warden, then add the Kestrel and the Sapper as his allies")
+    parser.add_argument("--terra", action="store_true", help="Wait for live Terra advice at strategic checkpoints")
+    parser.add_argument("--war-chest",action="store_true",help="Use the equal 10,000-gold starting preset for every seat")
     parser.add_argument("--report", type=Path, help="Save the match events and final score as JSON")
     parser.add_argument("--replay", type=Path, help="Save a self-contained, playable HTML battle map")
     parser.add_argument("--open-replay", action="store_true", help="Open the saved replay in the default browser")
@@ -42,11 +47,20 @@ def main():
         refs += [data / "Managed" / (name + ".dll") for name in MANAGED]
         cmd = [str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/optimize+", "/out:" + str(exe)]
         subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(ROOT / "Shared/Battlefield.cs")] + [str(p) for p in sorted(HERE.glob("*.cs"))], check=True)
-        for name in ["The Iron Warden.lordjson", "Iron Gate.aivjson"]:
-            (work / name).write_bytes((ROOT / "CustomLords/Hard Lords/The Iron Warden" / name).read_bytes())
+        opponents = [("The Iron Warden", "Iron Gate"), ("The Kestrel", "Falcon Roost"), ("The Sapper", "Breach Yard")]
+        for lord, castle in opponents[:args.opponents]:
+            source = ROOT / "CustomLords/Hard Lords" / lord
+            for name in [lord + ".lordjson", castle + ".aivjson"]:
+                shutil.copyfile(source / name, work / name)
+        if args.terra:
+            root = Path(os.environ.get("CAPTAIN_ADVISER_DIR") or Path(os.environ["LOCALAPPDATA"])/"CrusaderCaptain/adviser")
+            if not (root/"terra-thread.txt").is_file():
+                parser.error("Configure the Terra strategy chat before using --terra.")
+            shutil.copy2(HERE/"adviser.py",work/"adviser.py")
         log = work / "match.json"
         run = subprocess.run([str(exe), str(data), str(work), str(args.ticks), str(args.seed),
-                              str(log) if args.report or args.replay else "", str(bool(args.replay)), str(args.interactive)], cwd=work)
+                              str(log) if args.report or args.replay else "", str(bool(args.replay)), str(args.interactive),
+                              str(args.opponents),str(args.terra),str(args.war_chest)], cwd=work)
         if run.returncode:
             return run.returncode
         if args.report:
