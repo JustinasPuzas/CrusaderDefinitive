@@ -95,6 +95,10 @@ class WebLibraryTests(unittest.TestCase):
             command=launch.call_args.args[0]
             self.assertEqual(Path(command[2]).name,"play_wide.py")
             self.assertEqual(command[-2:],["--game",str(self.install.game)])
+            for mode in ("host","join"):
+                self.assertEqual(self.action("play-wide", key="six-keeps", mode=mode)[0], 200)
+                self.assertEqual(launch.call_args.args[0][-1], "--"+mode)
+            self.assertEqual(self.action("play-wide", key="six-keeps", mode="unknown")[0], 400)
 
     def test_mod_page_fallback_and_directory_boundaries(self):
         base = self.server.prefix

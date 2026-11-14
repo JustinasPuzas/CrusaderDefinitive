@@ -51,7 +51,8 @@ def build():
         archive(stage, "Crusader Mod Loader - Steam.zip", play + loader + captain + terrain + shared + lords + pages +
                 [p for p in skirmish if p.name != "Warden skirmish.html"] +
                 [ROOT / name for name in ("Crusader Mod Loader.cmd", "Play Six Keeps 1600.cmd",
-                                          "Edit Six Keeps 1600.cmd", "Play Six Keeps 3200.cmd")] + [marshal])
+                                          "Edit Six Keeps 1600.cmd", "Play Six Keeps 3200.cmd",
+                                          "Host Six Keeps Co-op.cmd", "Join Six Keeps Co-op.cmd")] + [marshal])
         for path in sorted(stage.iterdir()):
             os.replace(path, release / path.name)
             print(release / path.name)

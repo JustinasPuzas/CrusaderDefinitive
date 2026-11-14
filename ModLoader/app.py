@@ -144,9 +144,13 @@ class LibraryWindow:
             return {"message": "Skirmish complete. Your battle replay is open."}
         if name == "play-wide":
             python = Path(sys.executable).with_name("python.exe")
+            mode = body.get("mode", "solo")
+            if mode not in ("solo", "host", "join"):
+                raise ValueError("Unknown Six Keeps play mode.")
+            extra = [] if mode == "solo" else ["--" + mode]
             subprocess.Popen([str(python), "-B", str(ROOT / "Mods/LargeMaps/play_wide.py"),
-                              "--game", str(self.install.game)], cwd=ROOT,
-                             creationflags=subprocess.CREATE_NO_WINDOW)
+                              "--game", str(self.install.game), *extra], cwd=ROOT,
+                             creationflags=subprocess.CREATE_NO_WINDOW if mode == "solo" else subprocess.CREATE_NEW_CONSOLE)
             return {"message": "Starting Six Keeps Crossing."}
         self.install.change(mod, name == "enable")
         return {"message": mod.title + (" enabled." if name == "enable" else " disabled.")}
