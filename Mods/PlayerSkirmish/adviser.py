@@ -19,9 +19,11 @@ FOCUSES = ["balanced", "mobile", "ranged", "heavy"]
 NAMES = {22:"archer",23:"crossbow",24:"spearman",25:"pikeman",26:"maceman",27:"swordsman",
          28:"knight",39:"catapult",40:"trebuchet",58:"siege tower",59:"ram",60:"shield",
          61:"ballista",70:"Arabian archer",71:"slave",72:"slinger",73:"assassin",74:"horse archer",
-         75:"Arabian swordsman",76:"fire thrower",77:"fire ballista",78:"camel lancer"}
+         75:"Arabian swordsman",76:"fire thrower",77:"fire ballista",78:"camel lancer",
+         79:"healer",80:"eunuch",81:"ambusher",82:"skirmisher",83:"heavy camel",84:"sapper",85:"demolisher"}
 PALETTE = [(66,57,51),(187,158,109),(107,146,86),(149,126,110),(58,127,241),
-           (234,74,68),(218,103,212),(18,57,137),(137,28,26),(134,40,128),(255,246,178)]
+           (234,74,68),(218,103,212),(18,57,137),(137,28,26),(134,40,128),(255,246,178),
+           (245,156,62),(162,91,15)]
 SCHEMA = {"type":"object","properties":{"posture":{"type":"string","enum":POSTURES},
           "focus":{"type":"string","enum":FOCUSES},"reason":{"type":"string"}},
           "required":["posture","focus","reason"],"additionalProperties":False}
@@ -35,13 +37,13 @@ def draw_map(state, path):
         strip = b"".join(bytes([{"#":0,".":1,"o":2,"^":3}[c]]) * scale for c in row)
         for dy in range(scale):
             pixels[y*scale+dy][:] = strip
-    rivals = sorted({owner for owner,*_ in state["buildings"] if owner != state["seat"]})
+    rivals = sorted({entity[0] for entity in state["buildings"]+state["units"] if entity[0] != state["seat"]})
     def draw(entity, radius, building=False):
         owner, kind, tx, ty = entity
         x = (tx-state["mapLeft"])*scale//state["tileStep"]
         y = (ty-state["mapTop"])*scale//state["tileStep"]
-        team = 0 if owner == state["seat"] else 1 + (owner != rivals[0])
-        color = (7 if building else 4) + team
+        team = 0 if owner == state["seat"] else min(3,1+rivals.index(owner))
+        color = ((7,8,9,12) if building else (4,5,6,11))[team]
         keep = building and 40 <= kind <= 44
         for py in range(max(0,y-radius),min(size,y+radius+1)):
             for px in range(max(0,x-radius),min(size,x+radius+1)):
@@ -70,11 +72,16 @@ def packet(state):
         seats.setdefault(owner,Counter())[NAMES.get(kind,"unit "+str(kind))] += 1
     fields = ("match","tick","seat","phase","posture","focus","gold","food","wood","stone","population","housing","nearKeep")
     data = {k:state[k] for k in fields}
+    for key in ("peaceMinutes","peaceTicksRemaining","sincePeaceEnded","ironMines","bakeries","peasantsAvailable"):
+        if key in state:
+            data[key] = state[key]
     data["armiesBySeat"] = seats
     data["keeps"] = [b for b in state["buildings"] if 40 <= b[1] <= 44]
     return ("Advise the Captain in Stronghold Crusader from this single current observation. Examine the attached tactical map. "
-            "Blue is your seat, red and magenta are opponents. Bright dots are troops, darker squares are buildings, "
+            "Blue is your seat. Opponents, in seat order, are red, magenta and orange when present. Bright dots are troops, darker squares are buildings, "
             "yellow outlines mark keeps. Green is oasis influence, gray-brown is higher ground, dark ground is disconnected. "
+            "During peace this seat can build and trade. Recruitment and military orders unlock at the end. "
+            "peaceTicksRemaining and sincePeaceEnded use 2,400 ticks per game minute. "
             "nearKeep counts enemies within 75 tiles. Choose one strategic posture and recruitment focus from the schema, "
             "with one short reason grounded in this frame. The local controller handles movement, budget and emergencies. "
             "Use only the packet and map. Return JSON only.\n"+json.dumps(data,separators=(",",":")))
@@ -125,7 +132,7 @@ def relay(exe, chat, state, folder, stop):
         statefile = folder/"state.json"
         latest = json.loads(statefile.read_text(encoding="utf-8-sig"))
         if (latest["match"] != state["match"] or latest["tick"] - state["tick"] > 3000
-                or time.time()-statefile.stat().st_mtime > 35):
+                or (not state.get("checkpoint") and time.time()-statefile.stat().st_mtime > 35)):
             print("Discarded an outdated plan.",flush=True)
             return False
         plan.update(match=state["match"],tick=state["tick"])
@@ -199,13 +206,13 @@ def main():
             last = None
             while not stop.is_set():
                 candidates=folder.glob("state.json") if match else ROOT.glob("*/state.json")
-                files = [p for p in candidates if p.stat().st_mtime >= max(started-1,time.time()-35)]
+                files = [p for p in candidates if p.stat().st_mtime >= (started-1 if match else max(started-1,time.time()-35))]
                 if files:
                     statefile = max(files,key=lambda p:p.stat().st_mtime)
                     try:
                         state = json.loads(statefile.read_text(encoding="utf-8-sig"))
                         key = (state["match"],state["tick"])
-                        if key != last:
+                        if key != last and (state.get("checkpoint") or time.time()-statefile.stat().st_mtime<35):
                             last = key
                             if relay(exe,chat,state,statefile.parent,stop) and args.once:
                                 for _ in range(100):
@@ -215,7 +222,8 @@ def main():
                                         print("Captain applied the plan.",flush=True)
                                         return
                                 raise RuntimeError("Plan published, game acknowledgement timed out.")
-                            stop.wait(60)
+                            if not state.get("checkpoint"):
+                                stop.wait(60)
                     except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
                         print(str(error),flush=True)
                         if args.once:

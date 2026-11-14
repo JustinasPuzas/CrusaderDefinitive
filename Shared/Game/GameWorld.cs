@@ -78,6 +78,25 @@ namespace Crusader.Game
             return true;
         }
 
+        public static bool TryReadPeaceTimer(short[] tiles, int renderCount, out int remainingClockTicks)
+        {
+            const int stride = 21;
+            int capacity = tiles.Length / stride;
+            int count = renderCount <= 0 ? capacity : Math.Min(renderCount, capacity);
+            for (int i = 0; i < count; i++)
+            {
+                int start = i * stride;
+                if (tiles[start] < 0) break;
+                if (tiles[start] == 14 && tiles[start + 3] == (int)Enums.eOnScreenText.OST_PEACETIMER)
+                {
+                    remainingClockTicks = tiles[start + 11] + 10000 * tiles[start + 12];
+                    return true;
+                }
+            }
+            remainingClockTicks = 0;
+            return false;
+        }
+
         public static E.multiplayer_stats_export ReadScore()
         {
             GameBuild.EnsureSupported();

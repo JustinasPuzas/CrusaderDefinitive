@@ -8,6 +8,8 @@ public sealed unsafe partial class Captain
 {
     public bool Manual { get; private set; }
     private readonly PlayerOrders playerOrders;
+    private int mapMin, mapMax=800;
+    internal void SetMapBounds(int size) {mapMin=(800-size)/2; mapMax=mapMin+size;}
     private long nextPrompt = 50;
 
     public Captain(int localSeat = 1, string opponent = "Warden", bool teamMatch=false,int[] enemySeats=null)
@@ -62,6 +64,10 @@ public sealed unsafe partial class Captain
             var words = line.ToLowerInvariant().Split(new[]{' ','\t'},StringSplitOptions.RemoveEmptyEntries);
             if (words.Length == 0) continue;
             string verb = words[0];
+            if(hud->game_time<peaceEndClock && (verb=="recruit" || verb=="engage" || verb=="move")) {
+                Console.WriteLine("Military orders resume when peacetime ends.");
+                continue;
+            }
             if (verb == "quit") return false;
             if (verb == "auto") { Manual=false; Log(tick,"Player handed command to the Captain."); return true; }
             if (verb == "status") { Status(tick,hud,board); continue; }
@@ -82,7 +88,7 @@ public sealed unsafe partial class Captain
             }
             int x,y;
             if (words.Length==4 && int.TryParse(words[2],out x) && int.TryParse(words[3],out y) &&
-                x>=200 && x<600 && y>=200 && y<600)
+                x>=mapMin && x<mapMax && y>=mapMin && y<mapMax)
             {
                 var building = BuildOption.Find(words[1]);
                 if (verb=="build" && building != null)

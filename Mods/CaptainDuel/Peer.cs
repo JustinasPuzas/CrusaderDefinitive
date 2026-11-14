@@ -86,15 +86,24 @@ internal static unsafe class PeerMatch
             E.DLL_StartMultiplayerGameSynced();
             wire.Output.Write(loaded.mapSize);
             wire.Output.Flush();
-            Play(wire,false,roster,steam);
+            int peaceMinutes;
+            bool prebuilt;
+            fixed(byte* ptr=setup) {
+                var options=(E.MultiplayerSetupTransferData*)ptr;
+                peaceMinutes=options->peacetime;
+                prebuilt=options->advanced_skirmish_options!=0 && options->advopt_pre_build!=0;
+            }
+            Play(wire,false,roster,steam,peaceMinutes,mapTitle,prebuilt);
         }
         finally {
             if (Directory.Exists(work)) Directory.Delete(work,true);
         }
     }
-    private static void Play(DuelWire wire,bool team=false,SkirmishRoster roster=null,bool steam=false)
+    private static void Play(DuelWire wire,bool team=false,SkirmishRoster roster=null,bool steam=false,int peaceMinutes=0,string mapTitle="Border Patrol",bool prebuilt=true)
     {
         var bot=team ? new Captain(2,"player",true) : new Captain(roster.Captain,"opponent",false,roster.Opponents());
+        bot.SetPeaceMinutes(peaceMinutes);
+        bot.ConfigureArena(mapTitle,prebuilt);
         bot.StartConfiguredAdviser();
         var seats=steam ? roster.PlayerSeats() : null;
         var board=new Battlefield();
@@ -111,9 +120,14 @@ internal static unsafe class PeerMatch
                 byte flags;
                 try { flags=wire.Input.ReadByte(); } catch(EndOfStreamException){ return; }
                 if(flags==255) return;
-                E.DLL_RunTick(t,r,false,bot.MouseX,bot.MouseY,false,false,false,d,(flags&1)!=0,false,false,false,false,false,false,false,
-                    0,0,32,32,128,128,1,1,false,false,400,400,c,selected,(flags&2)!=0,-1,-1,0,32,0,32);
+                int renderCount=E.DLL_RunTick(t,r,false,bot.MouseX,bot.MouseY,false,false,false,d,(flags&1)!=0,false,false,false,false,false,false,false,
+                    0,0,32,32,128,128,1,1,false,false,400,400,c,selected,(flags&2)!=0,prebuilt?24000:-32767,prebuilt?-32767:32000,
+                    Math.Max(0,bot.MouseX-10),Math.Max(32,bot.MouseX+10),Math.Max(0,bot.MouseY-10),Math.Max(32,bot.MouseY+10));
                 var hud=(E.PlayStateReturnData*)d;
+                int remaining;
+                if (peaceMinutes > 0 && !bot.SawPeaceTimer && steps <= 100 &&
+                    GameWorld.TryReadPeaceTimer(tiles, renderCount, out remaining))
+                    bot.ObservePeaceTimer(hud->game_time, remaining);
                 if(steam) {
                     LobbyFrames.Helper(wire,roster.Captain,seats,TeamFrames.Make(hud->game_time,flags,orders,board));
                 } else if(team) {

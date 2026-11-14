@@ -32,7 +32,9 @@ namespace Crusader.Game
             NextPhase = 1;
         }
 
-        public void Advance()
+        public void Advance() { Advance(false, false); }
+
+        public void Advance(bool releaseBetweenClicks, bool changeStance)
         {
             if (Complete) return;
             GameBuild.EnsureSupported();
@@ -42,6 +44,7 @@ namespace Crusader.Game
                 switch (phase)
                 {
                     case 1:
+                        if (releaseBetweenClicks) E.DLL_GameAction((int)Enums.GameActionCommand.CloseTroopsPanel, 0, 0, 0);
                         E.DLL_TroopSelection(1, false, false, 0, null, false, false, 0, null, 10, 10, false, units.Length, group);
                         break;
                     case 2: case 3:
@@ -49,7 +52,13 @@ namespace Crusader.Game
                         MouseX = destinationX;
                         MouseY = destinationY;
                         break;
+                    case 4: case 7:
+                        if (releaseBetweenClicks)
+                            E.DLL_TroopSelection(0, false, false, 0, null, false, false, targets.Length, underCursor, 220, 220, false, 0, null);
+                        break;
                     case 5: case 6:
+                        if (phase == 5 && changeStance)
+                            E.DLL_GameAction((int)Enums.GameActionCommand.Troops_ChangeStance, -1, 289, 0);
                         E.DLL_TroopSelection(0, phase == 5, phase == 6, 0, null, false, false, targets.Length, underCursor, 220, 220, false, 0, null);
                         break;
                     case 8:

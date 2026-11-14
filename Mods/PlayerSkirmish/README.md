@@ -1,6 +1,6 @@
 # The Captain
 
-The Captain plays the local human seat against the Iron Warden on Border Patrol. The controller polls the player's HUD, spends the player's resources, places buildings, recruits mercenaries, selects groups and issues orders. The installed game engine handles placement restrictions, production, movement, damage and the opposing lord. The simulation runs in a separate Windows process without a Steam login or a lobby.
+The Captain plays a local human seat against the Iron Warden. Add the Kestrel and the Sapper as allies with `--opponents 2` or `--opponents 3`. The controller polls the player's HUD, spends the player's resources, places buildings, recruits mercenaries, selects groups and issues orders. The installed game engine handles placement restrictions, production, movement, damage and the opposing lord. The simulation runs in a separate Windows process without a Steam login or a lobby.
 
 Double-click **Play Skirmish.cmd** in the project root to run a match and open its tactical replay. **Mods/PlayerSkirmish/Warden skirmish.html** is a recorded match you can watch immediately. The replay samples troop and building positions. Use the milestone menu to jump to the first attack or the result.
 
@@ -14,6 +14,19 @@ py -3 .\Mods\PlayerSkirmish\play.py --seed 1234 --ticks 150000 --report match.js
 
 The launcher checks the F: library and the local Steam library folders. Use `--game` to select a different installation. It requires 64-bit Windows, Python 3.8 or later, the Windows .NET Framework compiler, the supplied lord pack and the tested 2.8.2 game binaries. It compiles the controller into a temporary directory using the installed game assemblies. It checks the native DLL fingerprint because the read-only building and troop layouts are version-specific.
 
+The [battle briefs and recorded matches](Battles/Battle%20briefs.md) cover the opening rush, the Warden siege and the 15- and 30-minute build-up trials.
+
+## Peacetime and training matches
+
+Use `--peace-minutes 15` or `--peace-minutes 30` to set the game's multiplayer peace timer. The Captain can build workshops and fortifications during peace. He waits for the native recruitment lock to expire before hiring or sending troops. For a match with multiple enemies, he gathers a home garrison before dispatching his first assault. Reports include an economic and military snapshot every 6,000 ticks and a separate snapshot when peace ends.
+
+~~~powershell
+py -3 .\Mods\PlayerSkirmish\play.py --opponents 3 --peace-minutes 30 --terra --ticks 240000 --report peace.json --replay peace.html
+py -3 .\Mods\PlayerSkirmish\play.py --map "Crater Lake" --build-from-scratch --opponents 3 --replay open.html
+~~~
+
+Border Patrol, prebuilt enemy castles, 2,000 gold per seat and zero peacetime are the defaults. All opponents share a team. Use `--war-chest` for the equal 10,000-gold starting preset. `--terra` requires a configured adviser chat. The simulation waits for its reply at turn checkpoints and records each applied plan. Run one live-advised match at a time on a host. Unadvised matches can run independently.
+
 ## Interactive play
 
 To issue the orders yourself, or let a chat agent issue them through a terminal, start an interactive match.
@@ -24,12 +37,12 @@ py -3 .\Mods\PlayerSkirmish\play.py --interactive
 
 The simulation pauses between commands. `status` displays stocks, buildings, troop locations and nearby enemies. `step 900` advances time. In a tested opening, `build granary 256 396` and `build post 280 395` placed those buildings. After peasants arrived, `recruit slinger 5` hired five mercenaries. `move all 337 409` sent the currently available soldiers across the map. `engage all X Y` targets an enemy soldier near the specified tile. Type `help` for the full list, `auto` to hand over the rest of the match to the controller or `quit` to finish early.
 
-## Opponent and objectives
+## How the Captain plays
 
-- One local human seat against the Warden with his prebuilt fortress. The map and starting rules stay fixed when changing the seed. In-game timing can also introduce variation between matches.
-- The Captain uses simulation coordinates and terrain to position his gate, towers and walls. He buys food when short, trades surplus materials and pays for his army. An optional visual adviser runs through **Start Terra Adviser.cmd** on the host. It sends a schematic tactical map and army counts to a signed-in Terra chat roughly once per minute. In accelerated offline simulations, the battle can advance too quickly for a reply to remain current.
-- The Captain recognizes an assault when at least eight enemy soldiers including a siege engine, or ten including three pikemen or swordsmen, are within 75 tiles of its keep. It marks the attack cleared after 1,800 ticks with at most two troops in that area. These thresholds are the controller's observation rule.
-- The Captain can raid before the first siege. Horse archers can break away from melee contact, and recruitment shifts toward counters to the rival’s units. Larger late attacks retain a home guard. The counterattack arrival event requires five soldiers from a confirmed counterattack order within 65 tiles of the enemy keep.
-- Match outcomes and recruitment totals come from the engine. A time limit can end the run while both lords are alive. JSON reports include events, input settings, goods produced and buildings lost. Siege milestones describe the autonomous controller's observations while it has command. Passing `--replay` adds sampled battlefield frames.
+When enemies have to build their castles, he recruits a group of assassins once the lobby permits it and sends reinforcements toward the next surviving enemy lord. Against a prebuilt fortress he looks for walls and moats near a gate, assigns troops to open a crossing and sends assassins through it. For a prebuilt duel with peace he stocks crossbows and leather armour, then pays to turn available peasants into crossbowmen once recruitment opens. Against several prebuilt fortresses he first assembles ranged defenders at home. Horse archers can break contact with nearby melee troops.
+
+He places iron mines on deposits and farms on oasis tiles. He plans a gate and two flanking towers against the nearby terrain. He trades surplus supplies and adjusts taxes to attract peasants before recruitment opens. The offline ladder records how many troops and how much food, gold and population survive each siege.
+
+Terra receives a schematic battlefield map and the current economy and army counts. In a live game the optional adviser runs asynchronously. Offline, `--terra` pauses at decision checkpoints and records the orders to fortify or attack and the preferred troop mix. The controller handles recruitment, building placement and individual troop orders. On an open start the scripted assassin rush takes precedence. A match that reaches its tick limit with opposing lords alive is reported as unresolved.
 
 The building and unit observations use field layouts cross-checked against this local build. [SHCDE Script Extender API](https://rawra-stronghold-crusader.gitlab.io/shcde-script-extender/api/SHCDESE.API.GameUnitManagerAPI.html)

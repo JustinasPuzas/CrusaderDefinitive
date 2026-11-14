@@ -41,7 +41,7 @@ public sealed unsafe partial class Captain
                 if (orderName == "Counterattack") expeditionMembers.Add(serial);
             }
         }
-        activeOrder.Advance();
+        activeOrder.Advance(releaseBetweenClicks: true, changeStance: !openStart);
         MouseX = activeOrder.MouseX;
         MouseY = activeOrder.MouseY;
         if (activeOrder.Complete) {

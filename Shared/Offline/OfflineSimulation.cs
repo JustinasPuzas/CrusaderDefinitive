@@ -21,21 +21,7 @@ namespace Crusader.Offline
         // frames report a negative count and terminate the list with a sentinel.
         public bool TryReadPeaceTimer(out int remainingClockTicks)
         {
-            const int stride = 21;
-            int capacity = tiles.Length / stride;
-            int count = renderCount < 0 ? capacity : Math.Min(renderCount, capacity);
-            for (int i = 0; i < count; i++)
-            {
-                int start = i * stride;
-                if (tiles[start] < 0) break;
-                if (tiles[start] == 14 && tiles[start + 3] == (int)Enums.eOnScreenText.OST_PEACETIMER)
-                {
-                    remainingClockTicks = tiles[start + 11] + 10000 * tiles[start + 12];
-                    return true;
-                }
-            }
-            remainingClockTicks = 0;
-            return false;
+            return GameWorld.TryReadPeaceTimer(tiles, renderCount, out remainingClockTicks);
         }
 
         // The caller sets game options, starting positions, and registers human/AI seats
@@ -70,6 +56,18 @@ namespace Crusader.Offline
         // Call on the simulation thread. Pointers belong to this callback only.
         public void Step(int mouseX, int mouseY, AfterTick afterTick)
         {
+            Step(mouseX, mouseY, afterTick, -1, -1, 0, 32, 0, 32);
+        }
+
+        public void Step(int mouseX, int mouseY, AfterTick afterTick, bool prebuilt)
+        {
+            Step(mouseX, mouseY, afterTick, prebuilt ? 24000 : -32767, prebuilt ? -32767 : 32000,
+                 Math.Max(0, mouseX-10), Math.Max(32, mouseX+10), Math.Max(0, mouseY-10), Math.Max(32, mouseY+10));
+        }
+
+        private void Step(int mouseX, int mouseY, AfterTick afterTick, int probeX, int probeY,
+                          int minX, int maxX, int minY, int maxY)
+        {
             if (afterTick == null) throw new ArgumentNullException("afterTick");
             fixed (short* t = tiles)
             fixed (byte* r = radar, d = state, c = chores)
@@ -78,7 +76,7 @@ namespace Crusader.Offline
                 renderCount = E.DLL_RunTick(t, r, false, mouseX, mouseY, false, false, false, d,
                     false, false, false, false, false, false, false, false,
                     0, 0, 32, 32, 128, 128, 1, 1, false, false, 400, 400, c, selected,
-                    false, -1, -1, 0, 32, 0, 32);
+                    false, probeX, probeY, minX, maxX, minY, maxY);
                 afterTick((E.PlayStateReturnData*)d, selected);
             }
         }

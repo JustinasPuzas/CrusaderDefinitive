@@ -17,7 +17,7 @@ using E=EngineInterface;
 // separately: Steam otherwise attributes every host packet to the host's seat.
 internal static class SteamCaptain
 {
-    internal const string Version="1.3.0.0", Capability="captain_player_v13", MatchKey="captain_match_v13";
+    internal const string Version="1.4.0.0", Capability="captain_player_v14", MatchKey="captain_match_v14";
     internal static bool Configured {get {return session!=null;}}
     internal static volatile bool Active;
     private static volatile Match session;
@@ -82,7 +82,7 @@ internal static class SteamCaptain
         }
         var missing=lobby.members.FirstOrDefault(m=>!m.SkirmishMember && !m.IsSelf() &&
             SteamMatchmaking.GetLobbyMemberData(lobby.id,m.id,Capability)!=Version);
-        if(missing!=null) {Notice(missing.Name+" needs Captain Duel 1.3.0 enabled before starting.");return false;}
+        if(missing!=null) {Notice(missing.Name+" needs Captain Duel 1.4.0 enabled before starting.");return false;}
         if(!SteamMatchmaking.SetLobbyData(lobby.id,MatchKey,Guid.NewGuid().ToString("N"))) {
             Notice("Steam could not publish the Captain match settings. Start again.");return false;
         }
