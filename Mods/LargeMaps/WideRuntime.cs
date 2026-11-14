@@ -108,6 +108,33 @@ internal sealed unsafe class WideRuntime
         ((Build)Marshal.GetDelegateForFunctionPointer((IntPtr)(image+rva),typeof(Build)))(owner);
     }
 
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int UpdateNavigationCell(IntPtr context, int y, int packed);
+
+    // Use the engine's terrain/structure/neighbor tests to construct the
+    // navigation links for every interior tile of the new flat world.
+    private void InitializeNavigation()
+    {
+        var update=(UpdateNavigationCell)Marshal.GetDelegateForFunctionPointer((IntPtr)(image+0xd86f0),typeof(UpdateNavigationCell));
+        IntPtr context=(IntPtr)(image+0x60ad660);
+        byte* links=(byte*)Layer(0x51890d0,Width*(Width/2+1));
+        short* components=(short*)Layer(0x50ec690,2*Width*(Width/2+1));
+        uint* flags=(uint*)Layer(0x48f71b0,4*Width*(Width/2+1));
+        int packed=0;
+        for(int y=0;y<Width;y++)
+        {
+            int length=2*Math.Min(y+1,Width-y);
+            for(int i=0;i<length;i++,packed++)
+            {
+                if((flags[packed]&0x30)!=0) continue;
+                update(context,y,packed);
+                // A fresh blank map has one connected walkable component.
+                // Component maintenance on non-flat or edited maps is a separate path.
+                if (links[packed]!=0) components[packed]=1;
+            }
+        }
+    }
+
     private static int Bias(int y)
     {
         int row = Math.Min(y+1,Width-y);
@@ -154,6 +181,7 @@ internal sealed unsafe class WideRuntime
             rt.coarse[i*48+16]=1;
             rt.coarse[((side-1)*side+i)*48+16]=1;
         }
+        rt.InitializeNavigation();
         return rt;
     }
 
@@ -167,6 +195,12 @@ internal sealed unsafe class WideRuntime
         var clock = new ProbeClock();
         clock.Step();
         var rt = Open(Path.Combine(work,"wide-runtime.bin"));
+        int far=Expected(1520,800);
+        byte* links=(byte*)rt.Layer(0x51890d0,far+1);
+        short* components=(short*)rt.Layer(0x50ec690,2*(far+1));
+        if (links[far]!=255 || components[far]!=1 || links[0]!=0)
+            throw new IOException("Native flat terrain navigation failed.");
+        Console.WriteLine("Open ground at (1520,800) has eight links and component 1; the map edge is closed.");
         int[,] points = {{900,399},{100,400},{800,800},{1520,800},{799,800},{20,801},{800,1560}};
         for (int i=0; i<points.GetLength(0); i++)
         {

@@ -180,5 +180,41 @@ def build_plan(native, output):
         before=struct.unpack_from("<i",plan.text,site-plan.start)[0]
         # shl r64,5 -> shl r64,6: five times x shifted by six is 320*x.
         plan.operand(site,before,before+(1<<24))
+    # Build coarse resource records from the live tile layers at startup and
+    # on the stock update path. 48 bytes per record, ordered x-major.
+    for start,end in [(0x50720,0x50d80),(0x516b0,0x516cb)]:
+        region=plan.text[start-plan.start:end-plan.start]
+        rules=dict(values)
+        for delta in range(48):
+            rules[0x5b830+delta]=records-owner+delta
+        for old,new in rules.items():
+            for hit in re.finditer(re.escape(struct.pack("<i",old)),region):
+                plan.operand(start+hit.start(),old,new)
+    for field in (0x50750,0x50764,0x507a7,0x507b4):
+        plan.operand(field,160,coarse)
+    for field in (0x5077a,0x507ea):
+        plan.operand(field,160*48,coarse*48)
+    for field in (0x508a3,0x508ae):
+        plan.operand(field,157,coarse-3)
+    for field in (0x50abb,0x50d51):
+        plan.operand(field,STOCK.cells,WORLD.cells)
+    plan.operand(0x516c2,160*160*48,coarse*coarse*48)
+    for field in (0x508be,0x508ef,0x5091e,0x509ee,0x50a6b,0x50b27,0x50c02,
+                  0x50c73,0x50c9f,0x50d07,0x50d28,0x83bcf):
+        before=struct.unpack_from("<i",plan.text,field-plan.start)[0]
+        plan.operand(field,before,before+(1<<24))
+    for field,stock in ((0x50837,0x48f71b0),(0x50844,0x4a312b0),(0x50acd,0x4e79d90)):
+        plan.relative(field,stock,plan.layers[stock])
+    surface=0x4a312b0
+    for field,other in [(0x50916,0x4e2b870),(0x50975,0x5cdae70)]:
+        plan.operand(field,other-surface,plan.layers[other]-plan.layers[surface])
+    plan.relative(0x572d7,0x50ec690,plan.layers[0x50ec690])
+    plan.relative(0x572de,0x50ec690+2*STOCK.cells,plan.layers[0x50ec690]+2*WORLD.cells)
+    # Debug export must inspect the same coarse records consumed by the lord AI.
+    region=plan.text[0x83be4-plan.start:0x83c6f-plan.start]
+    for delta in range(48):
+        old=owner+0x5b830+delta
+        for hit in re.finditer(re.escape(struct.pack("<i",old)),region):
+            plan.operand(0x83be4+hit.start(),old,records+delta)
     plan.write(output)
     return plan

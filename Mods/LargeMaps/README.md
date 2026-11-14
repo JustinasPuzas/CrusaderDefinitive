@@ -59,10 +59,13 @@ The native inspector reads expanded layers by original layer RVA.
 `Layer(stockRva, requiredBytes)` returns the same buffer to a native save-section
 binder in that process. The stock geometry builders are restored immediately after
 constructing the private grid so stock reload paths can rebuild their own storage.
-The dedicated AI coarse grid and queues permit skirmish startup. Interior coarse
-resource fields still need producers for full-game AI behavior.
+The native AI resource scan uses 320×320 coarse cells and enlarged queues.
+The game computes navigation links from each interior tile of the initial flat
+world. A distant open cell has eight links and component 1. Full AI economy
+behavior and component updates after changing the terrain still need validation.
 
 The separate two-process 2v4 integration fixture restored all six keeps and four
 archers and ran 110 skirmish ticks. A four-archer ground order toward (826,794)
-then lost a tracked soldier. The simulation, AI resource evaluation and Unity
-renderer still need validation before a playable release.
+left the order target at the starting coordinates with zero planned steps at
+tick 100. The four soldiers did not reach the target. Non-flat navigation, full AI
+gameplay and the Unity renderer also need validation before a playable release.
