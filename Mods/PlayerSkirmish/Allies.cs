@@ -13,6 +13,8 @@ public sealed unsafe partial class Captain
     private int nextSupply, nextRequest, nextJointAttack, nextDefend, reliefUntil;
     private readonly Dictionary<int,int> lastGift = new Dictionary<int,int>();
     private readonly HashSet<uint> reliefParty = new HashSet<uint>();
+    private readonly HashSet<uint> reliefHomeGuard = new HashSet<uint>();
+    private int nextHomeOrder;
 
     private List<Building> AlliedKeeps(List<Building> buildings, E.PlayStateReturnData* hud)
     {
@@ -135,14 +137,14 @@ public sealed unsafe partial class Captain
 
     private bool TeamRelief(int tick, List<Soldier> ours, List<Soldier> foes, List<Building> keeps)
     {
+        reliefHomeGuard.Clear();
+        if(!keeps.Any(k=>NeedsRelief(k.Owner)) && reliefParty.Count==0 && threatCount<8) return false;
         var field=ours.Where(u=>FieldFighter(u) && !towerWatch.Contains(u.Serial)).ToList();
         var living=new HashSet<uint>(field.Select(u=>u.Serial));
         reliefParty.IntersectWith(living);
-        if(!keeps.Any(k=>k.Owner==reliefSeat && NeedsRelief(k.Owner))) {
-            reliefParty.Clear(); reliefSeat=0;
-        }
-        if (keeps.Count == 0) return false;
-        if (threatCount >= 8 && foes.Count(u=>u.Distance(home.X,home.Y)<=35 && (FieldFighter(u)||Siege(u.Type)))>=6) {
+        var hostiles=foes.Where(u=>FieldFighter(u)||Siege(u.Type)).ToList();
+        var close=hostiles.Where(u=>u.Distance(home.X,home.Y)<=35).ToList();
+        if (keeps.Count>0 && close.Count>=6) {
             if (tick >= nextDefend) {
                 var nearest = keeps.Where(k=>!NeedsRelief(k.Owner)).OrderBy(k =>
                     Math.Max(Math.Abs(k.X-home.X),Math.Abs(k.Y-home.Y))).FirstOrDefault();
@@ -152,30 +154,57 @@ public sealed unsafe partial class Captain
                     Log(tick,"Called allied seat " + nearest.Owner + " to defend the keep");
                 }
             }
-            var recalled=field.Where(u=>reliefParty.Contains(u.Serial)).ToList();
+            // Keep defenders and recalled troops on this assignment until the attack clears.
+            reliefHomeGuard.UnionWith(living);
+            if(field.Count==0 || tick<nextHomeOrder) return false;
+            var closest=close.OrderBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).First();
+            Order(tick,"Defend home keep",field,closest.X,closest.Y,new[]{closest.Id});
+            nextHomeOrder=tick+400;
             reliefParty.Clear(); reliefSeat=0;
-            if(recalled.Count==0) return false;
-            var closest=foes.Where(u=>FieldFighter(u)||Siege(u.Type)).OrderBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).First();
-            Order(tick,"Recall relief to defend home",recalled,closest.X,closest.Y,new[]{closest.Id});
             return true;
         }
-        if (reliefSeat!=0 && tick < reliefUntil) return false;
+        if(!keeps.Any(k=>k.Owner==reliefSeat && NeedsRelief(k.Owner))) {
+            reliefParty.Clear(); reliefSeat=0;
+        }
         var threat = keeps.Where(k=>NeedsRelief(k.Owner)).Select(k => new {Keep=k,
-            Attackers=foes.Where(u => u.Distance(k.X,k.Y) <= 50 && (FieldFighter(u)||Siege(u.Type))).ToList()})
+            Attackers=hostiles.Where(u => u.Distance(k.X,k.Y) <= 50).ToList()})
             .OrderByDescending(x => AttackOnKeep(x.Attackers)).ThenByDescending(x=>x.Keep.Owner==reliefSeat)
             .ThenByDescending(x=>x.Attackers.Count).ThenBy(x=>x.Keep.Owner).FirstOrDefault();
         if (threat == null) return false;
-        var guard = new HashSet<uint>(field.OrderBy(u => u.Distance(home.X,home.Y)).ThenBy(u => u.Serial)
-            .Take(Math.Max(8,field.Count/3)).Select(u => u.Serial));
-        var force = field.Where(u => !guard.Contains(u.Serial)).OrderByDescending(u=>threat.Keep.Owner==reliefSeat && reliefParty.Contains(u.Serial))
+        // Armies near neighboring keeps can appear in both circles. Count the ones
+        // on our approach, plus anyone already at our own walls, as home pressure.
+        var approach=hostiles.Where(u=>u.Distance(home.X,home.Y)<=75 &&
+            (u.Distance(home.X,home.Y)<=35 || u.Distance(home.X,home.Y)<=u.Distance(threat.Keep.X,threat.Keep.Y)));
+        int homePressure=approach.Sum(u=>Siege(u.Type)?4:1);
+        int reserve=Math.Max((field.Count+2)/3,8+2*homePressure);
+        var guard=field.OrderBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).Take(reserve).ToList();
+        reliefHomeGuard.UnionWith(guard.Select(u=>u.Serial));
+        bool recall=reliefParty.Overlaps(reliefHomeGuard);
+        reliefParty.ExceptWith(reliefHomeGuard);
+        var returning=guard.Where(u=>u.Distance(home.X,home.Y)>24).ToList();
+        if((returning.Count>0 || recall) && (tick>=nextHomeOrder || recall)) {
+            nextHomeOrder=tick+400;
+            if(GuardKeep(tick,home,recall ? guard : returning,"Rally home guard",recall)) return true;
+        }
+        if(reliefSeat==threat.Keep.Owner && tick<reliefUntil) return false;
+        int pressure=threat.Attackers.Sum(u=>Siege(u.Type)?4:1);
+        int wanted=Math.Max(8,(field.Count+9)/10);
+        if(pressure>0) {
+            int baseline=Math.Min((field.Count+3)/4,2*pressure+8);
+            wanted=Math.Max(8,Math.Max((3*pressure+1)/2,baseline));
+        }
+        // A reserve still marching home cannot cover a fresh dispatch.
+        var available=field.Where(u=>!reliefHomeGuard.Contains(u.Serial));
+        if(returning.Count>0) available=available.Where(u=>reliefParty.Contains(u.Serial));
+        var force = available.OrderByDescending(u=>threat.Keep.Owner==reliefSeat && reliefParty.Contains(u.Serial))
             .ThenBy(u => u.Distance(threat.Keep.X,threat.Keep.Y)).ThenBy(u => u.Serial)
-            .Take(Math.Min(30,Math.Max(8,threat.Attackers.Count+4))).ToList();
+            .Take(wanted).ToList();
         reliefParty.Clear();
         if (force.Count < 5) { reliefSeat=0; return false; }
         reliefSeat=threat.Keep.Owner;
         reliefParty.UnionWith(force.Select(u => u.Serial));
         reliefUntil=tick+600;
-        if(threat.Attackers.Count==0) return GuardAlly(tick,threat.Keep,force);
+        if(threat.Attackers.Count==0) return GuardKeep(tick,threat.Keep,force,"Guard allied seat "+reliefSeat+" during repairs");
         var target = threat.Attackers.OrderBy(u => u.Distance(threat.Keep.X,threat.Keep.Y)).ThenBy(u => u.Serial).First();
         Order(tick,"Reinforce allied seat " + threat.Keep.Owner,force,target.X,target.Y,new[]{target.Id});
         return true;

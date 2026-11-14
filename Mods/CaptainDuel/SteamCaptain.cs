@@ -18,6 +18,7 @@ using E=EngineInterface;
 // separately: Steam otherwise attributes every host packet to the host's seat.
 internal static class SteamCaptain
 {
+    // Both the standalone Marshal and Captain builds use this peer protocol version.
     internal const string Version="1.8.0.0", Capability="adaptive_lords_v18", MatchKey="adaptive_match_v18";
     internal static bool Configured {get {return session!=null;}}
     internal static string Mode {get {var m=session; return m==null ? "Steam match" : m.Mode;}}
