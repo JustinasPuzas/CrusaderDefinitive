@@ -18,7 +18,7 @@ using E=EngineInterface;
 // separately: Steam otherwise attributes every host packet to the host's seat.
 internal static class SteamCaptain
 {
-    internal const string Version="1.7.0.0", Capability="captain_player_v17", MatchKey="captain_match_v17";
+    internal const string Version="1.7.1.0", Capability="captain_player_v17", MatchKey="captain_match_v17";
     internal static bool Configured {get {return session!=null;}}
     internal static string Mode {get {var m=session; return m==null ? "Steam match" : m.Mode;}}
     internal static volatile bool Active;

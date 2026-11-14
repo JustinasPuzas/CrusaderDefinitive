@@ -136,7 +136,7 @@ public sealed unsafe partial class Captain
         }
         if(shared==null && alliedLords.Count>0 && tick>=nextSharedSurvey && tick<=12000) {
             nextSharedSurvey=tick+2400;
-            TrySharedCurtain(tick,buildings);
+            TrySharedCurtain(tick,buildings,hud);
         }
         if(curtain==null) ChooseLayout(tick);
         bool buildCastle=shared!=null ? tick>=1200 && (peaceActive || threatCount<8) :
@@ -203,9 +203,12 @@ public sealed unsafe partial class Captain
             if(gold>850 && leather<45 && hud->resources[23]<hud->resources[18]) playerOrders.Buy(Goods.STORED_LEATHER_ARMOUR);
         }
         if(hud->resources[6]>=(forgingForTeam ? 20 : 5))playerOrders.Sell(Goods.STORED_IRON_INGOTS);
-        int stoneReserve=shared!=null && !enclosed ? 25 : openStart?15:4;
+        bool supportingRepairs=allyDefenses.Values.Any(ally=>ally.Helping);
+        int stoneReserve=supportingRepairs ? 50 : shared!=null && !enclosed ? 25 : openStart?15:4;
         if(hud->resources[4]>stoneReserve)playerOrders.Sell(Goods.STORED_STONE_BLOCKS);
-        if(wood>(openStart || tick<8000?40:22))playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
+        else if(supportingRepairs && hud->resources[4]<40 && gold>700 && hud->total_food>=25 && tick%300==0)
+            playerOrders.Buy(Goods.STORED_STONE_BLOCKS);
+        if(wood>(supportingRepairs?55:openStart || tick<8000?40:22))playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
         else if(wood<(openStart?18:20) && gold>(openStart?(tick<16500?2200:290):(tick<8000?220:320)))playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
         if(hud->resources[10]>(openStart?45:70))playerOrders.Sell(Goods.STORED_FOOD_BREAD);
         if(hud->resources[13]>(openStart?30:50))playerOrders.Sell(Goods.STORED_FOOD_FRUIT);

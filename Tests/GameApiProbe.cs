@@ -24,6 +24,7 @@ internal static unsafe class GameApiProbe
         CheckOrders();
         CheckTeamEnclosure();
         CheckSimulation(data, args[1], args[2]);
+        Captain.CheckAllyRelief();
     }
 
     private static void Require(bool condition, string message)
