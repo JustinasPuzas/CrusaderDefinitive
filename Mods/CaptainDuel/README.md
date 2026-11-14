@@ -1,0 +1,43 @@
+# Play against the Captain
+
+## Regular Steam multiplayer lobby
+
+Enable **Captain Duel** in the Crusader Mod Loader on the host and every guest PC, then launch Crusader normally. In a fresh multiplayer skirmish, invite your friend through Steam. Add **The Captain - Local Duel** from the custom lord picker, set the teams and start the match. The Captain can occupy an AI slot alongside other lords. Choose one Captain and give him at least one opponent. The **Steam match · The Captain** indicator confirms that the controller is active.
+
+The host runs the player controller and starts the configured Terra adviser automatically. Guests receive the Captain’s orders over Steam. Only the host needs a signed-in Codex installation for Terra. The Captain plays locally if the host has no adviser configured. The Steam route uses the selected skirmish map and ordinary lobby settings. Start a fresh match after leaving or losing a connection. This release supports fresh skirmishes. Saved-game resume and co-op campaign trails use separate game paths.
+
+## Private match with a friend
+
+Both players need the same mod and the Windows 2.8.2 game. On your friend's computer, extract the mod ZIP into a folder, exit Crusader and run **Install Captain Duel.cmd**. Launch Crusader normally on each PC and open **Private Captain 2v1** on the main menu (F8).
+
+1. The host selects **Host private match** (F9) and shares the 12-character invite code and their reachable IPv4 address. F7 copies the code.
+2. The ally enters that address and code, then selects **Join as ally** (F10). Click a field or use Tab to switch fields. Ctrl+V or **Paste in field** replaces the selected field.
+3. On connection, Border Patrol loads on both PCs. The host and ally command separate settlements on one team. The host's PC runs the Captain and relays player orders.
+
+Use the host's LAN address on the same home network, or its reachable VPN address if you're on different networks. The session uses direct TCP on port **37282**. If the connection times out, check that the host is waiting and that the host firewall permits inbound game traffic on that port from the friend's address. The game checks the invite code and map before admitting the ally. The socket is unencrypted, so use a trusted LAN or encrypted private VPN.
+
+This version starts a fresh three-player match on Border Patrol with a fixed starting setup. Leaving or losing a connection ends the team session. It has no mid-match joining or saved-game resume. You can start another match from the main menu.
+
+## One-on-one duel
+
+Launch **Stronghold Crusader: Definitive Edition** normally. Open **Custom Skirmish** and choose a skirmish map such as **Border Patrol**. Add **The Captain - Local Duel** through the custom lord picker. You can also add ordinary or custom lords and choose teams. Start the match. **Local duel · The Captain** in the upper-left corner confirms the controller connected.
+
+You command your settlement with the ordinary game controls. The Captain plays the second seat from a separate process on your PC. His player-controlled seat builds from the starting keep even when the game grants prebuilt castles to CPU lords. He chooses the position and width of a fortified front from the terrain, leaves space for the gate, and pays for stone, towers and walls. He recruits against the opposing army, sends mounted archers away from close melee troops, raids exposed production and can launch a late assault of up to 500 soldiers while keeping a home guard.
+
+This version supports fresh local duels on the Windows 2.8.2 build. Game Options uses multiplayer timing and play continues behind the menu. To start over, quit the mission and start a new Custom Skirmish. Resuming a saved duel with the controller is unsupported.
+
+## Play with the Terra adviser
+
+This host already has a strategy chat configured. Selecting the Captain starts the adviser in the background when the match begins. It exits when the controller stops. To watch the decisions in a console, open **Start Terra Adviser.cmd** before the game instead.
+
+The wrapper sends a small tactical map, unit counts, threats near the keep and the Captain’s economy to Codex. Positions and unit types come from the simulation. Each reply chooses a posture and a recruiting focus. The controller keeps moving while Terra thinks and checks the match and age of each reply before applying it. The wrapper waits at least 60 seconds between calls. Calls count towards the signed-in account’s Codex usage.
+
+To configure Terra on another host, run `py -3 Mods/PlayerSkirmish/adviser.py --chat YOUR-CHAT-UUID` once from the extracted folder. Use the ID from a dedicated Codex chat. If the desktop app holds that chat open for writing, the wrapper forks it, prints the live chat ID and remembers the fork for subsequent turns. Configuration and the latest state for each advised match live under `%LOCALAPPDATA%\CrusaderCaptain\adviser`.
+
+## Installation
+
+The mod installs into the game’s BepInEx plugins folder and adds the selectable opponent to your local CustomLords folder. On this PC, once installed, just start the game. To reinstall, exit the game and run **Install Captain Duel.cmd** from the project folder. The installer verifies the game build and the BepInEx archive, then compiles the plugin and the helper against your installed game. It requires Python 3.8 or later and the Windows .NET Framework 4 compiler.
+
+To remove it, exit the game and run **Remove Captain Duel.cmd**. The uninstaller keeps files that predated installation, modified files and the loader if other plugins need it.
+
+The game log is in `BepInEx/LogOutput.log` inside the installation folder. A team session records `Private team match started on human seat` and periodic checks of the battlefield. The one-on-one duel records `Exact Captain connected on local seat 2`. [BepInEx release](https://github.com/BepInEx/BepInEx/releases/tag/v5.4.23.4)

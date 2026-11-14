@@ -1,0 +1,365 @@
+"""Prepare a reproducible lobby pack and temporarily activate it on a guest PC."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+import zipfile
+
+from manager import DATA, GAME_EXE, STORE, check_game, exclusive, require_closed, runtime_files
+from Shared.game import framework_dir
+from packages import LIBRARY, ROOT, LORD_EXTENSIONS, library, safe_parts
+
+
+BRIDGE = "CrusaderLobbySync.dll"
+SYNC = Path(STORE) / "lobby"
+LIMIT = 256 * 1024 * 1024
+MAX_FILES = 4096
+MAX_UNITS = 256
+
+
+def atomic(path, data):
+    if path.is_file() and path.read_bytes() == data:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+    try:
+        temp.write_bytes(data)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def checked(path):
+    if path.resolve() != path or getattr(path.stat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Linked files cannot be shared or replaced: " + str(path))
+    return path
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def build_id(install):
+    return digest((install.game / DATA / "Plugins/x86_64/CrusaderDE.dll").read_bytes())
+
+
+def local_roots(install):
+    return {"plugins": install.game / "BepInEx/plugins", "lords": install.profile / "CustomLords"}
+
+
+def valid_name(area, name):
+    if area not in ("plugins", "lords") or len(safe_parts(name)) != 1 or name.casefold() == BRIDGE.casefold():
+        raise ValueError("Invalid lobby mod destination.")
+
+
+def child(root, name):
+    path = root / name
+    if path.resolve() != path:
+        raise ValueError("Linked mod destination: " + str(path))
+    return path
+
+
+def describe(install, folder=LIBRARY):
+    """Select only mod payloads. Saves, runtime, installer receipts and profile settings stay private."""
+    session = session_file(install)
+    if session.is_file():
+        record = json.loads(session.read_bytes())
+        if "units" in record:
+            roots = local_roots(install)
+            return [(u["area"], u["name"], child(roots[u["area"]], u["name"]), [f for f in u["files"] if f])
+                    for u in record["units"]]
+    mods, _ = library(folder)
+    active = []
+    known = set()
+    roots = local_roots(install)
+    for mod in mods:
+        for unit in mod.units:
+            area = "plugins" if unit.area == "game" else "lords"
+            name = Path(unit.name).name
+            known.add((area, name.casefold()))
+            path, _ = install.paths(mod, unit)
+            if not path.exists():
+                continue
+            if (install.unit_state(mod, unit) != "Enabled" and
+                    not (mod.key == "captain" and install.status(mod) == "Update available")):
+                raise ValueError("Resolve the incomplete or conflicting mod before hosting: " + mod.title)
+            files = list(unit.files)
+            if area == "lords":
+                files = [p.name for p in path.iterdir() if p.is_file() and p.suffix.lower() in LORD_EXTENSIONS]
+            elif path.is_dir():
+                files = [p.relative_to(path).as_posix() for p in path.rglob("*") if p.is_file()
+                         and p.name.casefold() != "captain-install.json"]
+            active.append((area, name, path, files))
+    for area, root in roots.items():
+        if not root.is_dir():
+            continue
+        for path in root.iterdir():
+            if (area, path.name.casefold()) in known or path.name.casefold() == BRIDGE.casefold():
+                continue
+            if area == "lords" and path.is_dir() and any(path.glob("*.lordjson")):
+                files = [p.name for p in path.iterdir() if p.is_file() and p.suffix.lower() in LORD_EXTENSIONS]
+                active.append((area, path.name, path, files))
+            elif area == "plugins" and path.is_file() and path.suffix.lower() == ".dll":
+                active.append((area, path.name, path, []))
+            elif area == "plugins" and path.is_dir() and any(path.rglob("*.dll")):
+                # For an unmanaged plugin directory, its adjacent assets are part of the install.
+                files = [p.relative_to(path).as_posix() for p in path.rglob("*") if p.is_file()]
+                active.append((area, path.name, path, files))
+    return sorted(active, key=lambda item: (item[0], item[1].casefold()))
+
+
+def write_pack(install, target, folder=LIBRARY):
+    units = []
+    objects = set()
+    total = count = 0
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+        for area, name, base, files in describe(install, folder):
+            valid_name(area, name)
+            checked(base)
+            entries = {}
+            for relative in sorted(files or [""], key=str.casefold):
+                if relative:
+                    safe_parts(relative)
+                path = checked(base / relative if relative else base)
+                if path.name.casefold() == BRIDGE.casefold():
+                    raise ValueError("Remove the duplicate lobby sync bridge at " + str(path))
+                total += path.stat().st_size
+                count += 1
+                if total > LIMIT or count > MAX_FILES:
+                    raise ValueError("Lobby mods exceed the 256 MiB or 4,096-file limit.")
+                data = path.read_bytes()
+                signature = digest(data)
+                entries[relative] = signature
+                if signature not in objects:
+                    archive.writestr("files/" + signature, data)
+                    objects.add(signature)
+            units.append({"area": area, "name": name, "files": entries})
+        manifest = {"version": 1, "build": build_id(install), "units": units}
+        raw = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
+        validate_manifest(raw)
+        archive.writestr("manifest.json", raw)
+    if target.stat().st_size > LIMIT:
+        raise ValueError("Compressed lobby pack exceeds 256 MiB.")
+    return digest(raw), units
+
+
+def validate_manifest(raw):
+    if len(raw) > 2 * 1024 * 1024:
+        raise ValueError("Lobby manifest is too large.")
+    manifest = json.loads(raw)
+    sha = re.compile("[0-9a-f]{64}")
+    if (not isinstance(manifest, dict) or manifest.get("version") != 1 or
+        not isinstance(manifest.get("build"), str) or not sha.fullmatch(manifest["build"]) or
+        not isinstance(manifest.get("units"), list) or len(manifest["units"]) > MAX_UNITS):
+        raise ValueError("Unsupported lobby pack.")
+    seen = set()
+    count = 0
+    for unit in manifest["units"]:
+        area, name, files = unit["area"], unit["name"], unit["files"]
+        valid_name(area, name)
+        key = (area, name.casefold())
+        if key in seen or not isinstance(files, dict) or not files:
+            raise ValueError("Invalid or duplicate lobby mod.")
+        seen.add(key)
+        count += len(files)
+        paths = {f.casefold() for f in files}
+        if count > MAX_FILES or len(paths) != len(files):
+            raise ValueError("Too many or duplicate lobby files.")
+        if "" in files and (len(files) != 1 or area != "plugins" or not name.lower().endswith(".dll")):
+            raise ValueError("Expected a standalone plugin DLL.")
+        for f, h in files.items():
+            if f:
+                parts = safe_parts(f)
+                if parts[-1].casefold() == "captain-install.json":
+                    raise ValueError("A lobby pack cannot supply local installer receipts.")
+                if parts[-1].casefold() == BRIDGE.casefold():
+                    raise ValueError("A lobby pack cannot supply the sync bridge.")
+                if any("/".join(parts[:i]).casefold() in paths for i in range(1, len(parts))):
+                    raise ValueError("File and directory names collide.")
+                if area == "lords" and (len(parts) != 1 or Path(f).suffix.lower() not in LORD_EXTENSIONS):
+                    raise ValueError("Unexpected custom lord file.")
+            if not isinstance(h, str) or not sha.fullmatch(h):
+                raise ValueError("Invalid file hash.")
+    return manifest
+
+
+def snapshot(install):
+    location = child(install.game, SYNC)
+    location.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=location) as tmp:
+        pending = Path(tmp) / "out.zip"
+        signature, units = write_pack(install, pending)
+        os.replace(pending, location / "out.zip")
+        names = list(dict.fromkeys(u["name"][4:] if u["name"].startswith("CML-") else u["name"] for u in units))
+        title = ", ".join(names) if names else "No gameplay mods"
+        title = "".join(c if c.isprintable() else " " for c in title)[:220]
+        atomic(location / "offer.txt", (signature + "\n" + title).encode())
+
+
+def session_file(install):
+    return child(install.game, SYNC / "session.json")
+
+
+def unit_paths(install, unit, token):
+    area, name = unit["area"], unit["name"]
+    valid_name(area, name)
+    if not re.fullmatch("[0-9a-f]{32}", token):
+        raise ValueError("Invalid lobby session record.")
+    live = child(local_roots(install)[area], name)
+    store = install.game if area == "plugins" else install.profile
+    base = child(store, SYNC / "sessions" / token)
+    return live, child(base / "before", name), child(base / "after", name), child(base / "new", name)
+
+
+def restore_locked(install):
+    path = session_file(install)
+    if not path.exists():
+        return
+    record = json.loads(path.read_bytes())
+    for unit in reversed(record["changes"]):
+        live, before, after, pending = unit_paths(install, unit, record["token"])
+        if before.exists() or (not unit["original"] and not pending.exists()):
+            if live.exists() and not after.exists():
+                after.parent.mkdir(parents=True, exist_ok=True)
+                live.rename(after)
+            if before.exists():
+                before.rename(live)
+        # Keep changes made to lobby files in "after". Retrying restoration
+        # must never move an already restored original.
+    path.unlink()
+    # Discard unchanged downloads. Keep only session copies with player edits.
+    for unit in record.get("units", []):
+        _, _, after, _ = unit_paths(install, unit, record["token"])
+        if not after.exists():
+            continue
+        try:
+            names = [p.relative_to(after).as_posix() for p in after.rglob("*") if p.is_file()] if after.is_dir() else [""]
+            if set(names) == set(unit["files"]) and all(
+                digest(checked(after / n if n else after).read_bytes()) == unit["files"][n] for n in names
+            ):
+                if after.is_dir():
+                    shutil.rmtree(after)
+                else:
+                    after.unlink()
+        except (OSError, ValueError):
+            pass  # Restoration succeeded. A locked session copy can be kept.
+
+
+def restore(install):
+    with exclusive(install.profile):
+        require_closed(install.game)
+        restore_locked(install)
+        snapshot(install)
+
+
+def apply_pack(install, archive_path, expected):
+    """Stage and verify all files before replacing any active units."""
+    with exclusive(install.profile):
+        check_game(install.game)
+        require_closed(install.game)
+        if archive_path.stat().st_size > LIMIT:
+            raise ValueError("Lobby download is too large.")
+        with zipfile.ZipFile(archive_path) as z:
+            index = {item.filename: item for item in z.infolist()}
+            if len(index) > MAX_FILES + 1 or len(index) != len(z.infolist()) or index["manifest.json"].file_size > 2*1024*1024:
+                raise ValueError("Invalid lobby archive index.")
+            raw = z.read("manifest.json")
+            if digest(raw) != expected:
+                raise ValueError("Lobby manifest differs from the host's offer.")
+            manifest = validate_manifest(raw)
+            if manifest["build"] != build_id(install):
+                raise ValueError("Both players need the same Crusader game build.")
+            wanted = {(u["area"], u["name"].casefold()): u for u in manifest["units"]}
+            hashes = [h for u in wanted.values() for h in u["files"].values()]
+            if set(index) != {"manifest.json"} | {"files/" + h for h in hashes} or sum(index["files/" + h].file_size for h in hashes) > LIMIT:
+                raise ValueError("Invalid lobby archive contents or size.")
+            token = uuid.uuid4().hex
+            dirs = set()
+            try:
+                for u in wanted.values():
+                    _, _, _, pending = unit_paths(install, u, token)
+                    dirs.add(pending.parent.parent)
+                    for relative, h in u["files"].items():
+                        data = z.read("files/" + h)
+                        if digest(data) != h:
+                            raise ValueError("Damaged lobby file: " + (relative or u["name"]))
+                        dest = pending / relative if relative else pending
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(data)
+                # A second lobby always builds on the player's own setup.
+                restore_locked(install)
+                local = {(a, n.casefold()): n for a, n, _, _ in describe(install)}
+                changes = []
+                for key in sorted(set(local) | set(wanted)):
+                    u = wanted.get(key)
+                    name = u["name"] if u else local[key]
+                    unit = {"area": key[0], "name": name}
+                    live, _, _, _ = unit_paths(install, unit, token)
+                    if live.exists() and key not in local:
+                        raise ValueError("A local file or folder already uses " + str(live))
+                    unit["original"] = live.exists()
+                    changes.append(unit)
+                atomic(session_file(install), json.dumps({"token": token, "changes": changes, "units": manifest["units"]}).encode())
+                try:
+                    for unit in changes:
+                        live, before, _, new = unit_paths(install, unit, token)
+                        if unit["original"]:
+                            before.parent.mkdir(parents=True, exist_ok=True)
+                            live.rename(before)
+                        if new.exists():
+                            live.parent.mkdir(parents=True, exist_ok=True)
+                            new.rename(live)
+                except BaseException:
+                    restore_locked(install)
+                    raise
+            finally:
+                # Uncommitted staging data is disposable. Never remove a backup.
+                for base in dirs:
+                    staging = base / "new"
+                    if staging.is_dir():
+                        shutil.rmtree(staging)
+
+
+def prepare(install):
+    """Build the bridge locally and refresh the pack before game startup."""
+    check_game(install.game)
+    with exclusive(install.profile):
+        require_closed(install.game)
+        with tempfile.TemporaryDirectory(prefix="crusader-lobby-") as tmp:
+            stage = Path(tmp)
+            runtime = runtime_files(install.game)
+            for (_, name), payload in runtime.items():
+                target = child(install.game, name)
+                if not target.exists():
+                    atomic(target, payload)
+            destination = child(install.game, "BepInEx/plugins/" + BRIDGE)
+            state = child(install.game, SYNC)
+            source = ROOT / "ModLoader/LobbySync.cs"
+            marker = state / "bridge.sha256"
+            fingerprint = digest(source.read_bytes()) + build_id(install)
+            if not (destination.is_file() and marker.is_file() and
+                    marker.read_text() == fingerprint + digest(destination.read_bytes())):
+                if destination.exists() and not marker.exists():
+                    raise ValueError("A different file already uses " + str(destination))
+                refs = [install.game / "BepInEx/core" / n for n in ["BepInEx.dll", "0Harmony.dll"]]
+                refs += [install.game / DATA / "Managed" / (n + ".dll") for n in
+                         ["Assembly-CSharp", "UnityEngine", "UnityEngine.CoreModule", "UnityEngine.IMGUIModule",
+                          "com.rlabrecque.steamworks.net", "Noesis.NoesisGUI"]]
+                exe = framework_dir() / "csc.exe"
+                output = stage / BRIDGE
+                subprocess.run([str(exe), "/nologo", "/target:library", "/optimize+", "/out:" + str(output)] +
+                               ["/r:" + str(ref) for ref in refs] + [str(source)], check=True)
+                blob = output.read_bytes()
+                atomic(destination, blob)
+                atomic(marker, (fingerprint + digest(blob)).encode())
+            # Paths are local configuration. No path from the network is executed.
+            atomic(state / "helper.txt", (sys.executable + "\n" + str(ROOT / "ModLoader/lobby_helper.py")).encode())
+            snapshot(install)

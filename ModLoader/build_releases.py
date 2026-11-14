@@ -1,0 +1,53 @@
+"""Build portable Windows releases from this checkout into dist/."""
+from pathlib import Path
+import os
+import tempfile
+import zipfile
+
+from packages import ROOT
+
+
+def files_in(folder, suffixes):
+    return sorted(path for path in (ROOT / folder).rglob("*")
+                  if path.is_file() and path.suffix.lower() in suffixes and "__pycache__" not in path.parts)
+
+
+def build():
+    captain = files_in("Mods/CaptainDuel", {".cs", ".py", ".md"})
+    skirmish = files_in("Mods/PlayerSkirmish", {".cs", ".py", ".md", ".html"})
+    terrain = files_in("Mods/LargeMaps", {".cs", ".py", ".md"})
+    loader = [p for p in files_in("ModLoader", {".cs", ".py", ".md"})
+              if not p.name.startswith("test_") and p.name != "build_releases.py"]
+    shared = files_in("Shared", {".cs", ".py", ".zip"})
+    lords = files_in("CustomLords", {".lordjson", ".aivjson", ".png"})
+    play = [ROOT / "Start Terra Adviser.cmd", ROOT / "Play Skirmish.cmd"]
+    core = [p for p in shared if p.name in {"game.py", "Battlefield.cs"}]
+    release = ROOT / "dist"
+    release.mkdir(exist_ok=True)
+
+    def archive(stage, name, paths, base=ROOT):
+        pending = stage / name
+        with zipfile.ZipFile(pending, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as pack:
+            for path in sorted(set(paths)):
+                pack.write(path, path.relative_to(base).as_posix())
+        with zipfile.ZipFile(pending) as pack:
+            if pack.testzip() is not None:
+                raise IOError("Could not verify " + name)
+
+    with tempfile.TemporaryDirectory(dir=release) as temp:
+        stage = Path(temp)
+        hard = ROOT / "CustomLords/Hard Lords"
+        archive(stage, "Hard Lords.zip", [p for p in lords if hard in p.parents], hard)
+        archive(stage, "Captain player tool.zip", play + skirmish + core + [p for p in lords if hard in p.parents])
+        controller = [p for p in skirmish if p.suffix in {".cs", ".py"}]
+        archive(stage, "Captain Private Multiplayer.zip", captain + controller + shared + lords +
+                [ROOT / "Start Terra Adviser.cmd", ROOT / "Install Captain Duel.cmd", ROOT / "Remove Captain Duel.cmd"])
+        archive(stage, "Crusader Mod Loader - Steam.zip", play + loader + captain + terrain + shared + lords +
+                [p for p in skirmish if p.name != "Warden skirmish.html"] + [ROOT / "Crusader Mod Loader.cmd"])
+        for path in sorted(stage.iterdir()):
+            os.replace(path, release / path.name)
+            print(release / path.name)
+
+
+if __name__ == "__main__":
+    build()

@@ -1,0 +1,188 @@
+"""Describe the project mods and read drop-in BepInEx and custom lord packages."""
+import hashlib
+import os
+import re
+import sys
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from Shared.game import ROOT
+LIBRARY = ROOT / "Mods"
+PLUGIN_ROOT = "BepInEx/plugins/"
+CAPTAIN = "The Captain - Local Duel"
+LORD_EXTENSIONS = {".lordjson", ".aivjson", ".png"}
+BAD_NAME = re.compile(r'[<>:"\\|?*\x00-\x1f]')
+
+
+@dataclass(frozen=True)
+class Unit:
+    area: str
+    name: str
+    # Expected paths inside a directory. An empty tuple denotes a single file.
+    files: tuple = ()
+
+
+@dataclass(frozen=True)
+class Mod:
+    key: str
+    title: str
+    kind: str
+    description: str
+    use: str
+    units: tuple = ()
+    source: Path = None
+    members: tuple = ()  # (unit index, relative output, ZIP member)
+
+    @property
+    def plugin(self):
+        return any(unit.area == "game" for unit in self.units)
+
+
+def safe_parts(name):
+    parts = name.split("/")
+    reserved = getattr(os.path, "isreserved", None)
+    if any(not part or part in {".", ".."} or BAD_NAME.search(part)
+           or part.endswith((" ", ".")) or (reserved(part) if reserved else PureWindowsPath(part).is_reserved())
+           for part in parts):
+        raise ValueError("Unsupported package path: " + name)
+    return parts
+
+
+def lord_folder(folder, *, hard_lords=False):
+    """Use editable lord assets directly in the same shape as an imported ZIP."""
+    folders = sorted(p for p in folder.iterdir() if p.is_dir()) if hard_lords else [folder]
+    units = []
+    for lord in folders:
+        safe_parts(lord.name)
+        files = tuple(sorted(p.name for p in lord.iterdir() if p.is_file() and p.suffix.lower() in LORD_EXTENSIONS))
+        if sum(n.lower().endswith(".lordjson") for n in files) != 1:
+            raise ValueError("Expected one .lordjson in " + str(lord))
+        for name in files:
+            safe_parts(name)
+        units.append(Unit("lords", lord.name, files))
+    if not units:
+        raise ValueError("No custom lords found in " + str(folder))
+    key = "hard-lords" if hard_lords else "source-lord-" + hashlib.sha256(folder.name.casefold().encode()).hexdigest()[:16]
+    return Mod(key, folder.name, "Custom lords", "Adds " + ", ".join(u.name for u in units) + " to the custom lord picker.",
+               "Open Custom Skirmish and pick a lord for an opponent's seat.", tuple(units), folder)
+
+
+def package(path, *, hard_lords=False):
+    """Map archive members to dedicated plugin or lord folders without running installers."""
+    safe_parts(path.name)
+    key = "import-" + hashlib.sha256(path.name.casefold().encode()).hexdigest()[:16]
+    title = path.stem
+    destination = PLUGIN_ROOT + "CML-" + title
+    if path.suffix.lower() == ".dll":
+        return Mod(key, title, "BepInEx plugin", "A local BepInEx plugin for Crusader.",
+                   "Enable the plugin and start Crusader. Its controls depend on the mod.",
+                   (Unit("game", destination, (path.name,)),), path)
+    if path.suffix.lower() != ".zip":
+        raise ValueError("Choose a BepInEx DLL, plugin ZIP or custom lord ZIP.")
+    with zipfile.ZipFile(path) as archive:
+        entries = [entry for entry in archive.infolist() if not entry.is_dir()]
+        if sum(entry.file_size for entry in entries) > 256 * 1024 * 1024 or len(entries) > 4096:
+            raise ValueError("The package exceeds the 256 MB or 4,096-file import limit.")
+        names = [entry.filename for entry in entries]
+        if not names or len({name.casefold() for name in names}) != len(names):
+            raise ValueError("The ZIP is empty or contains duplicate filenames.")
+        for entry in entries:
+            safe_parts(entry.orig_filename)
+    if any(name.lower().endswith(".lordjson") for name in names):
+        folders = {}
+        members = []
+        for name in names:
+            parts = safe_parts(name)
+            if len(parts) != 2 or Path(name).suffix.lower() not in LORD_EXTENSIONS:
+                raise ValueError("Lord ZIPs need one folder per lord with its .lordjson, castle layouts and optional portrait.")
+            folder, filename = parts
+            folders.setdefault(folder, []).append(filename)
+        if len({folder.casefold() for folder in folders}) != len(folders):
+            raise ValueError("Two lord folders have the same Windows name.")
+        units = []
+        for index, (folder, files) in enumerate(folders.items()):
+            if sum(f.lower().endswith(".lordjson") for f in files) != 1:
+                raise ValueError("Expected one .lordjson in " + folder)
+            units.append(Unit("lords", folder, tuple(files)))
+            members.extend((index, f, folder + "/" + f) for f in files)
+        return Mod("hard-lords" if hard_lords else key, title, "Custom lords",
+                   "Adds " + ", ".join(folders) + " to the custom lord picker.",
+                   "Open Custom Skirmish and pick a lord for an opponent's seat.",
+                   tuple(units), path, tuple(members))
+    # Only the contents of the plugin tree are installed. Full installers and
+    # Doorstop/runtime packages require a different installation procedure.
+    prefix = PLUGIN_ROOT.lower()
+    wrapped = any(n.lower().startswith(prefix) for n in names)
+    if wrapped:
+        extra = [n for n in names if not n.lower().startswith(prefix)
+                 and Path(n).suffix.lower() not in {".txt", ".md"}]
+        if extra:
+            raise ValueError("This ZIP contains files outside BepInEx/plugins. Import the plugin files separately.")
+    elif any(n.lower().startswith("bepinex/") or Path(n).name.lower() == "winhttp.dll" for n in names):
+        raise ValueError("Import the mod's plugin files. The loader supplies BepInEx.")
+    members = tuple((0, n[len(prefix):] if wrapped else n, n) for n in names
+                    if not wrapped or n.lower().startswith(prefix))
+    files = tuple(relative for _, relative, _ in members)
+    if not any(f.lower().endswith(".dll") for f in files):
+        raise ValueError("No plugin DLL or custom lord was found in this ZIP.")
+    return Mod(key, title, "BepInEx plugin", "Installs the plugin and its bundled files together.",
+               "Enable the plugin and start Crusader. Its controls depend on the mod.",
+               (Unit("game", destination, files),), path, members)
+
+
+def builtins():
+    from manager import captain
+    return [
+        Mod("captain", "Captain Duel", "Game plugin",
+            "Add the Captain's strategy controller to a Steam multiplayer lobby or local skirmish.",
+            "In Multiplayer, host a lobby and use the custom lord picker to add The Captain - Local Duel to an AI seat. "
+            "Invite your friend through Steam. The host runs the Captain and can use their configured Terra adviser.",
+            (Unit("game", PLUGIN_ROOT + "CaptainDuel", captain.PLUGIN_FILES),
+             Unit("lords", CAPTAIN, tuple(captain.lord_files())))),
+        lord_folder(ROOT / "CustomLords/Hard Lords", hard_lords=True),
+        Mod("terrain", "Large Terrain Editor", "Experimental editor plugin",
+            "Paint a 1600-tile terrain project through the game's 800-tile editor window. "
+            "The prototype supports grass and dirt brushes.",
+            "Open a saved 800 map in the editor and press F8. Save the terrain as a .clterrain project.",
+            (Unit("game", PLUGIN_ROOT + "LargeTerrainEditor.dll"),)),
+        Mod("skirmish", "Warden Skirmish", "Standalone tool",
+            "Simulate the Captain against the Iron Warden with the installed game engine.",
+            "Run the skirmish to generate Latest skirmish.html and open the battle replay in your browser.")
+    ]
+
+
+def check_overlap(mod, others):
+    targets = {(u.area, u.name.casefold()) for u in mod.units}
+    for other in others:
+        if any((u.area, u.name.casefold()) in targets for u in other.units):
+            raise ValueError("This package uses a folder or file already listed under " + other.title + ".")
+
+
+def library(folder=LIBRARY, lords_folder=None):
+    mods = builtins()
+    issues = []
+    if lords_folder is None:
+        lords_folder = ROOT / "CustomLords"
+    for path in sorted(lords_folder.iterdir()):
+        if not path.is_dir() or path.name in {CAPTAIN, "Hard Lords"} or not any(path.glob("*.lordjson")):
+            continue
+        try:
+            mod = lord_folder(path)
+            check_overlap(mod, mods)
+            mods.append(mod)
+        except (OSError, ValueError) as exc:
+            issues.append(path.name + ": " + str(exc))
+    if folder.is_dir():
+        for path in sorted(folder.iterdir()):
+            if path.suffix.lower() not in {".dll", ".zip"} or not path.is_file():
+                continue
+            try:
+                mod = package(path)
+                check_overlap(mod, mods)
+                mods.append(mod)
+            except (OSError, ValueError, zipfile.BadZipFile) as exc:
+                issues.append(path.name + ": " + str(exc))
+    return mods, issues

@@ -1,0 +1,46 @@
+using System;
+using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using E = EngineInterface;
+
+internal static class EditorProbe
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetDllDirectory(string path);
+
+    public static int Main(string[] args)
+    {
+        if (args.Length != 3) throw new ArgumentException("Expected game data path, temporary directory and probe mode.");
+        string data = Path.GetFullPath(args[0]);
+        AppDomain.CurrentDomain.AssemblyResolve += delegate(object sender, ResolveEventArgs request) {
+            string file = Path.Combine(data, "Managed", new AssemblyName(request.Name).Name + ".dll");
+            return File.Exists(file) ? Assembly.LoadFrom(file) : null;
+        };
+        if (!SetDllDirectory(Path.Combine(data, "Plugins", "x86_64")))
+            throw new IOException("Cannot set native library search path.");
+        return Run(data, Path.GetFullPath(args[1]), args[2]);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static unsafe int Run(string data, string work, string mode)
+    {
+        E.sendPath(Path.Combine(data, "StreamingAssets"), Path.Combine(work, "auto.sav"), work);
+        if (mode.StartsWith("terrain-", StringComparison.Ordinal))
+            return EditorRoundTrip.Run(work, mode);
+        int size = int.Parse(mode);
+        if (size != 800 && size != 1600) throw new ArgumentOutOfRangeException("size");
+        E.LoadMapReturnData loaded = new E.LoadMapReturnData();
+        Console.WriteLine("Calling DLL_PreInitMap_Editor for " + size);
+        Console.Out.Flush();
+        // This is the native call used by newMapEditor. The managed wrapper also
+        // updates a Unity GameMap instance, which is unavailable in this process.
+        E.DLL_PreInitMap_Editor(size, 0, false, false, (byte*)&loaded);
+        Console.WriteLine("RESULT requested=" + size + " returned=" + loaded.mapSize +
+            " error=" + loaded.errorCode + " rotation=" + loaded.mapRotation);
+        Console.WriteLine("Initialization alone does not establish playable terrain or working save files.");
+        return loaded.errorCode == 1 && loaded.mapSize == size ? 0 : 2;
+    }
+}

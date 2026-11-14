@@ -1,0 +1,71 @@
+"""Run the isolated Crusader DE editor and large-map geometry probes."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, find_game, framework_dir
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--game", type=Path)
+    parser.add_argument("--size", type=int, choices=[800, 1600], action="append", help="Repeat to probe both sizes (default).")
+    parser.add_argument("--timeout", type=int, default=30, help="Maximum seconds per isolated native call.")
+    kinds = parser.add_mutually_exclusive_group()
+    kinds.add_argument("--geometry", action="store_true", help="Run the expanded native tile and rotation routines on private storage.")
+    kinds.add_argument("--terrain", action="store_true", help="Paint, save and reopen the terrain project and a native editor viewport in separate processes.")
+    args = parser.parse_args()
+    if os.name != "nt":
+        parser.error("This probe requires 64-bit Windows and the installed game.")
+    if not 1 <= args.timeout <= 120:
+        parser.error("Use a timeout between 1 and 120 seconds.")
+    if args.terrain and args.size:
+        parser.error("The terrain round trip uses a 1600 world with 800 editor views.")
+    data = (args.game or find_game()).resolve() / (GAME_NAME + "_Data")
+    native = data / "Plugins/x86_64/CrusaderDE.dll"
+    if hashlib.sha256(native.read_bytes()).hexdigest() != NATIVE_SHA256:
+        parser.error("Native DLL differs from the supported DE 2.8.2 build.")
+    compiler = framework_dir() / "csc.exe"
+    source = Path(__file__).with_name("EditorProbe.cs")
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="crusader-large-map-probe-") as temporary:
+        work = Path(temporary)
+        exe = work / "EditorProbe.exe"
+        refs = [data / "Managed" / (name + ".dll") for name in MANAGED]
+        if not args.geometry:
+            subprocess.run([str(compiler), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)] +
+                           ["/r:" + str(ref) for ref in refs] +
+                           [str(source), str(source.with_name("EditorRoundTrip.cs")), str(source.with_name("TerrainDocument.cs"))], check=True)
+        cases = ["terrain-write", "terrain-project", "terrain-native-load"] if args.terrain else (args.size or [800, 1600])
+        for size in cases:
+            if args.geometry:
+                command = [sys.executable, "-B", str(source.with_name("geometry.py").resolve()), str(native), str(size)]
+                print(f"\nNative tile geometry, requested size {size}", flush=True)
+            else:
+                command = [str(exe), str(data), str(work), str(size)]
+                print(f"\nEditor probe: {size}", flush=True)
+            try:
+                result = subprocess.run(command, cwd=work,
+                                        capture_output=True, text=True, timeout=args.timeout)
+                print(result.stdout, end="")
+                print(result.stderr, end="", file=sys.stderr)
+                print(f"Process exit code {result.returncode} (0x{result.returncode & 0xffffffff:08X})")
+                failed |= result.returncode != 0
+            except subprocess.TimeoutExpired:
+                print(f"Probe exceeded {args.timeout} seconds. Child process terminated.")
+                failed = True
+            if args.terrain and failed:
+                break
+    return int(failed)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

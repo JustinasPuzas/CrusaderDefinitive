@@ -1,0 +1,67 @@
+"""Run a local skirmish against the Iron Warden with the installed DE engine."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))
+from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, find_game, framework_dir
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--game", type=Path, help="Game installation folder (auto-detected by default)")
+    parser.add_argument("--ticks", type=int, default=160000, help="Simulation time limit (default 160000)")
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--report", type=Path, help="Save the match events and final score as JSON")
+    parser.add_argument("--replay", type=Path, help="Save a self-contained, playable HTML battle map")
+    parser.add_argument("--open-replay", action="store_true", help="Open the saved replay in the default browser")
+    parser.add_argument("--interactive", action="store_true", help="Pause the simulation for player commands in the terminal")
+    args = parser.parse_args()
+    if args.ticks < 1 or not -2147483648 <= args.seed <= 2147483647 or args.ticks > 2147483646:
+        parser.error("Use a positive 32-bit tick limit and a signed 32-bit seed.")
+    if args.open_replay and not args.replay:
+        parser.error("--open-replay requires --replay")
+    if args.report and args.replay and args.report.resolve() == args.replay.resolve():
+        parser.error("Use separate files for the JSON report and the HTML replay.")
+    data = (args.game or find_game()).resolve() / (GAME_NAME + "_Data")
+    native = data / "Plugins/x86_64/CrusaderDE.dll"
+    if not native.is_file():
+        parser.error("Game files not found. Pass --game with the installation folder.")
+    if hashlib.sha256(native.read_bytes()).hexdigest() != NATIVE_SHA256:
+        parser.error("This game build has different native data layouts. This controller supports DE 2.8.2.")
+    framework = framework_dir()
+    with tempfile.TemporaryDirectory(prefix="warden-skirmish-") as tmp:
+        work = Path(tmp)
+        exe = work / "Captain.exe"
+        refs = [framework / "System.Web.Extensions.dll"]
+        refs += [data / "Managed" / (name + ".dll") for name in MANAGED]
+        cmd = [str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/optimize+", "/out:" + str(exe)]
+        subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(ROOT / "Shared/Battlefield.cs")] + [str(p) for p in sorted(HERE.glob("*.cs"))], check=True)
+        for name in ["The Iron Warden.lordjson", "Iron Gate.aivjson"]:
+            (work / name).write_bytes((ROOT / "CustomLords/Hard Lords/The Iron Warden" / name).read_bytes())
+        log = work / "match.json"
+        run = subprocess.run([str(exe), str(data), str(work), str(args.ticks), str(args.seed),
+                              str(log) if args.report or args.replay else "", str(bool(args.replay)), str(args.interactive)], cwd=work)
+        if run.returncode:
+            return run.returncode
+        if args.report:
+            args.report.write_bytes(log.read_bytes())
+        if args.replay:
+            template = (HERE / "replay.html").read_text(encoding="utf-8")
+            payload = log.read_text(encoding="utf-8-sig").replace("<", "\\u003c")
+            args.replay.write_text(template.replace("__MATCH_DATA__", payload), encoding="utf-8")
+            print("Replay saved to", args.replay.resolve())
+            if args.open_replay:
+                os.startfile(args.replay.resolve())
+        return 0
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

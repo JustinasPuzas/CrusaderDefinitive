@@ -1,0 +1,7 @@
+* text=auto
+*.cmd text eol=crlf
+*.png binary
+*.zip binary
+# Preserve native lord asset bytes for lobby hashes and legacy installations.
+*.lordjson -text whitespace=cr-at-eol
+*.aivjson -text whitespace=cr-at-eol
