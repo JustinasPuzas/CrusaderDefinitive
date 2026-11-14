@@ -11,8 +11,24 @@ internal unsafe class NativeMapSession
 
     protected void Tick()
     {
+        TickAt(400,400);
+    }
+
+    protected void TickAt(int mouseX,int mouseY)
+    {
         fixed (short* t = tiles) fixed (byte* r = radar, s = state, c = chores) fixed (int* units = selected)
-            E.DLL_RunTick(t,r,false,400,400,false,false,false,s,false,false,false,false,false,false,false,false,
+            E.DLL_RunTick(t,r,false,mouseX,mouseY,false,false,false,s,false,false,false,false,false,false,false,false,
                 0,0,32,32,128,128,1,1,false,false,400,400,c,units,false,-1,-1,0,32,0,32);
+    }
+
+    protected bool HasSelection(int id)
+    {
+        fixed(byte* data=state)
+        {
+            int count=((E.PlayStateReturnData*)data)->numSelectedChimps;
+            for(int i=0;i<count && i<selected.Length/2;i++)
+                if(selected[i*2]==id) return true;
+            return false;
+        }
     }
 }
