@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Six Keeps Crossing · Choose your seat</title>
+  <style>
+    :root { color-scheme: dark; font: 14px/1.45 "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #22271f; color: #e8e4d5; }
+    main { padding: 16px; }
+    fieldset { border: 0; padding: 0; margin: 0; }
+    legend, h2 { font: normal 21px/1.2 Georgia, serif; color: #eddfbc; margin: 0 0 10px; }
+    .roles { display: flex; flex-wrap: wrap; gap: 4px; }
+    label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; padding: 4px 10px 4px 6px; border: 1px solid #69634d; border-radius: 4px; }
+    label:has(:checked) { background: #3e412d; border-color: #c6ab72; }
+    input { accent-color: #d6ba7b; }
+    .teams { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(155px,100%),1fr)); gap: 8px; margin: 14px 0; }
+    section { padding: 10px 12px; border-left: 3px solid #d2b475; background: #30352a; }
+    section + section { border-color: #bd7c61; background: #35312a; }
+    h2 { font-size: 16px; margin-bottom: 4px; }
+    ul { list-style: none; margin: 0; padding: 0; }
+    p { margin: 0; color: #d0d0bf; }
+  </style>
+</head>
+<body>
+  <main>
+    <fieldset>
+      <legend>Choose your seat</legend>
+      <div class="roles">
+        <label><input type="radio" name="role" value="solo" checked>Solo</label>
+        <label><input type="radio" name="role" value="host">Co-op host</label>
+        <label><input type="radio" name="role" value="guest">Co-op guest</label>
+      </div>
+    </fieldset>
+    <div class="teams">
+      <section><h2>Allied keeps</h2><ul><li id="first">1 · You</li><li id="second">2 · The Captain</li></ul></section>
+      <section><h2>Enemy keeps</h2><ul><li>The Iron Warden</li><li>The Kestrel</li><li>The Sapper</li><li>The March Marshal</li></ul></section>
+    </div>
+    <p id="instructions" aria-live="polite">Choose Play 1600 map. You command four archers at the crossing. The Captain runs the other allied keep.</p>
+  </main>
+  <script>
+    const roles = {
+      solo: ["You", "The Captain", document.querySelector("#instructions").textContent],
+      host: ["You", "Your friend", "Choose Host co-op and send the invite to your friend on the same LAN. Save creates a checkpoint for both keeps."],
+      guest: ["Your friend", "You", "Choose Join co-op and paste your friend's invite. Use Home to find your own keep and its four archers."]
+    };
+    document.querySelector("fieldset").addEventListener("change", event => {
+      const [first, second, instructions] = roles[event.target.value];
+      document.querySelector("#first").textContent = "1 · " + first;
+      document.querySelector("#second").textContent = "2 · " + second;
+      document.querySelector("#instructions").textContent = instructions;
+    });
+    const main = document.querySelector("main");
+    new ResizeObserver(() => {
+      parent.postMessage({ type: "crusader:resize", height: main.offsetHeight }, "*");
+    }).observe(main);
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape") parent.postMessage({ type: "crusader:close" }, "*");
+    });
+  </script>
+</body>
+</html>

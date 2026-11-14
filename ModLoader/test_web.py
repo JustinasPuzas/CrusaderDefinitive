@@ -103,12 +103,17 @@ class WebLibraryTests(unittest.TestCase):
     def test_mod_page_fallback_and_directory_boundaries(self):
         base = self.server.prefix
         entries = {m["key"]: m for m in self.request("GET", base + "api/state")[1]["mods"]}
-        self.assertIsNone(entries["skirmish"]["page"])
+        self.assertIn(b"Co-op guest", self.request("GET", base + entries["six-keeps"]["page"])[1])
         page = base + entries["map-generator"]["page"]
         self.assertIn(b"<canvas", self.request("GET", page)[1])
         self.assertIn(b"draw()", self.request("GET", page.replace("index.html", "briefing.js"))[1])
         for route in ("%2e%2e/generate.py", "%2fWindows", "no-such.css", "%2e%2e%5cgenerate.py"):
             self.assertEqual(self.request("GET", page.replace("index.html", route))[0], 404)
+        plain = self.root / "Plain.dll"
+        plain.touch()
+        with patch("app.library", return_value=([package(plain)], [])):
+            state = self.request("GET", base + "api/state")[1]
+        self.assertIsNone(state["mods"][0]["page"])
 
     def test_imported_page_assets_are_served_separately_from_installed_files(self):
         source = self.root / "Siege.zip"

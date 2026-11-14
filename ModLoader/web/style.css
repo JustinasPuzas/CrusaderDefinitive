@@ -88,6 +88,7 @@ h2{font:500 clamp(26px,2.65vw,42px)/1.15 Cinzel,Georgia,serif;letter-spacing:-.0
 .card-action{position:relative;z-index:2;background:#2c2f27;min-height:30px;font-size:13px;padding:3px 9px;border-color:#494c40}
 .card-action svg{width:13px;height:13px}
 .card-hint{width:16px;height:16px;color:#b09970;margin-right:3px}
+.guide-hint{display:inline-flex;align-items:center;gap:2px;color:#d9c397;font-size:13px;line-height:1.15}
 .library-foot{gap:9px;margin:27px 0 0;opacity:.7}
 .rule{height:1px;background:linear-gradient(90deg,transparent,#55523d);flex:1}.rule:last-child{transform:rotate(180deg)}
 .diamond{width:5px;height:5px;transform:rotate(45deg);background:#9c8558}

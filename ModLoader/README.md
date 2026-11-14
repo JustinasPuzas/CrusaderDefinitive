@@ -48,7 +48,7 @@ My Siege Mod.zip
         └── siege.png
 ```
 
-Import the ZIP and click its card title to open the page, even while the mod is disabled. An editable custom lord uses the same `modpage/` directory beside its `.lordjson`. The Hard Lords pack has one shared page at `CustomLords/Hard Lords/modpage/`. Built-in mods keep their pages in their own source directories. The generator's [interactive starting-position guide](../Mods/LargeMaps/map-generator/modpage/index.html) includes a canvas diagram, layout changes and a checkbox.
+Import the ZIP and click **View guide** on its card, even while the mod is disabled. An editable custom lord uses the same `modpage/` directory beside its `.lordjson`. The Hard Lords pack has one shared page at `CustomLords/Hard Lords/modpage/`. Built-in mods keep their pages in their own source directories. The three tools in `Mods/LargeMaps` use `modpage/` for the editor, `map-generator/modpage/` for the generator and `six-keeps/modpage/` for Six Keeps Crossing. The generator's [interactive starting-position guide](../Mods/LargeMaps/map-generator/modpage/index.html) includes a canvas diagram, layout changes and a checkbox.
 
 The loader displays the page in a sandboxed frame. Inline scripts and styles, relative scripts, and reads of packaged assets work offline. The loader owns the install, launch and generate controls. Pages stay in the local mod library. For a friend to see an imported page, share the original mod ZIP with them.
 

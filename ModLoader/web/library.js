@@ -88,15 +88,24 @@ function card(mod) {
   picture.append(asset(mod),badge(mod));
   const info = el("div","card-info");
   const heading = el("h3");
-  const link = el("button","details-link",mod.title);
+  const link = el("button","details-link",mod.page ? "View guide" : mod.title);
   link.dataset.key = mod.key;
   link.setAttribute("aria-haspopup","dialog");
   link.onclick = () => openDetails(mod.key);
-  heading.append(link);
   const foot = el("div","card-footer");
   const chevron = icon("chevron");
   chevron.classList.add("card-hint");
-  foot.append(actionButton(mod,"card-action"),chevron);
+  foot.append(actionButton(mod,"card-action"));
+  if (mod.page) {
+    heading.textContent = mod.title;
+    link.classList.add("guide-hint");
+    link.setAttribute("aria-label","View guide · "+mod.title);
+    link.append(chevron);
+    foot.append(link);
+  } else {
+    heading.append(link);
+    foot.append(chevron);
+  }
   info.append(metadata(mod),heading,el("p","",art(mod)[3]),foot);
   item.append(picture,info);
   return item;

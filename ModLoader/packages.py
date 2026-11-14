@@ -181,7 +181,8 @@ def builtins():
         Mod("six-keeps", "Six Keeps Crossing", "Standalone tool",
             "Play a seeded 2v4 against the Iron Warden, Kestrel, Sapper and March Marshal in a separate tactical window.",
             "Host co-op and give your LAN invite to a friend. They can choose Join co-op and paste it. "
-            "Each player can build and command their own army. Use Save for a shared checkpoint."),
+            "Each player can build and command their own army. Use Save for a shared checkpoint.",
+            page=folder_page(ROOT / "Mods/LargeMaps/six-keeps/modpage")),
         Mod("map-generator", "Skirmish Map Generator", "Standalone tool",
             "Generate an 800-wide battlefield with mirrored starts for 1v1 or 2v2, or give two defenders "
             "a second economy each against four attackers.",
