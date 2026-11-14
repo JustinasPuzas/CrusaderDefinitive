@@ -33,6 +33,8 @@ def layout(preset, seed, landscape="classic"):
         inner = rng.randint(614, 623)
         starts = [(defender, 320), (defender, 479), (outer, 232), (outer, 567),
                   (inner, 350), (inner, 449)]
+        if landscape == "twinwall":
+            starts[4:] = [(inner,383), (inner,415)]
 
     strokes = []
 
@@ -108,6 +110,10 @@ def layout(preset, seed, landscape="classic"):
         if preset == "2v4" and seat >= 5:
             fx = 1  # Put the rear castles' mines clear of the allied front row.
         for tool, dx, dy, size in patches:
+            if landscape == "twinwall" and preset == "2v4" and seat >= 5:
+                # The two adjoining keeps farm and mine on their outside flanks.
+                paint(tool, sx + dx, sy + (-1 if seat==5 else 1)*abs(dy), size)
+                continue
             paint(tool, sx + fx * dx, sy + fy * dy, size)
             if preset == "2v4" and seat <= 2:
                 # The defenders get a second economic district behind each keep.
@@ -119,9 +125,9 @@ def layout(preset, seed, landscape="classic"):
 def generate(game, maps, preset, seed, *, title=None, landscape="classic"):
     if preset not in PRESETS or not 0 <= seed <= 2147483647:
         raise ValueError("Choose a listed layout and a seed between 0 and 2147483647.")
-    if landscape not in LANDSCAPES:
+    if landscape not in LANDSCAPES and not (landscape=="twinwall" and preset=="2v4"):
         raise ValueError("Choose a listed landscape.")
-    name = PRESETS[preset] if landscape == "classic" else LANDSCAPES[landscape]
+    name = PRESETS[preset] if landscape == "classic" else "Twinwall March" if landscape=="twinwall" else LANDSCAPES[landscape]
     title = title or f"{name} {preset} - {seed}"
     maps = Path(maps).resolve()
     target = maps / (title + ".map")

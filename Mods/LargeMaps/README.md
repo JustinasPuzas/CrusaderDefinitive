@@ -4,6 +4,8 @@ Paint a 1600- or 3200-wide terrain project through a movable 800-wide native edi
 
 ## Play Six Keeps Crossing
 
+For a shared enemy castle in the ordinary Steam game, see [Twinwall March](Twinwall%20March.md). This separate **800-wide** map uses two native castle blueprints. Build its verified package with `py -3 -B Mods/LargeMaps/twinwall_build.py "dist/Twinwall March.zip"`. The experimental 1600 version is kept out of the picker until `--check-wide` confirms real walls beside the keeps.
+
 **Thornwatch Marches** (seed 91) gives the host marsh causeways and the allied keep a raised summit. Trees grow individually and in small stands among stone, scrub and shrubs. The four opponents occupy wooded approaches or rocky spurs. Choose it in **Landscape** or select **Thornwatch Marches 1600** in a Steam lobby.
 
 **Reedwater Fords** has three shallow crossings and groves along the river bends. **Caravan Wells** follows a road between farmable oases with iron at the northern stop and quarry stone at the southern stop. The generator lays down the landscape, reserves routes, places frontier resources and then builds the starting economies. Each allied player in a 2v4 receives two home districts.
