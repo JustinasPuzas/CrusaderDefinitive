@@ -17,8 +17,8 @@ import webbrowser
 import zipfile
 
 from manager import Installation, check_game, find_game, import_mod
-from lobby_sync import restore, session_file
-from packages import ROOT, library, safe_parts
+from lobby_sync import restore, session_file, trusted_hosts
+from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Mods.LargeMaps.generate import PRESETS, LANDSCAPES, generate
 from Mods.LargeMaps.landscapes import STEAM_SCENARIOS
 
@@ -87,11 +87,19 @@ class LibraryWindow:
             if mod.page:
                 pages[mod.key] = mod.page
             page_url = "pages/" + quote(mod.key, safe="") + "/index.html" if mod.page else None
-            entries.append(dict(page=page_url, key=mod.key, title=mod.title, kind=mod.kind, description=mod.description,
+            roster = []
+            for unit, folder in zip(mod.units, mod.roster):
+                page = folder_page(folder / "modpage")
+                if page:
+                    pages[unit.owner] = page
+                roster.append(dict(name=unit.name, description=FRONTIER_LORDS[unit.name],
+                                   page="pages/" + unit.owner + "/index.html" if page else None))
+            entries.append(dict(page=page_url, roster=roster, key=mod.key, title=mod.title, kind=mod.kind, description=mod.description,
                                 use=mod.use, status=status, action=mod_action(mod, status)))
         self.pages = pages
         return dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
-                    canRestore=valid and session_file(self.install).is_file())
+                    canRestore=valid and session_file(self.install).is_file(),
+                    hasTrustedHosts=valid and bool(trusted_hosts(self.install)))
 
     def action(self, body):
         name = body.get("action")
@@ -115,6 +123,10 @@ class LibraryWindow:
         if name == "restore":
             restore(self.install)
             return {"message": "Your original mods are restored."}
+        if name == "forget-hosts":
+            for path in trusted_hosts(self.install):
+                path.unlink(missing_ok=True)
+            return {"message": "Forgot trusted hosts. Future mod changes will ask first."}
         mods, _ = library()
         mod = next((item for item in mods if item.key == body.get("key")), None)
         if mod is None:

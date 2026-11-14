@@ -9,7 +9,7 @@ Close Crusader before changing mods. Select a mod, click **Enable mod** or **Dis
 | Captain Duel | In a Steam multiplayer lobby or Custom Skirmish, choose **The Captain - Local Duel** from the custom lord picker. The host runs his strategy controller and can use their configured Terra adviser. |
 | March Marshal Controller | Enable on both PCs and press F5 on the main menu for a private LAN/VPN 2v1. F6 toggles control of your own human seat in a regular private Steam skirmish. |
 | The March Marshal | Enable this native custom lord and choose it for an AI seat. The game runs its castle and army preferences. |
-| Hard Lords | Choose **The Iron Warden**, **The Kestrel** or **The Sapper** in the custom lord picker. |
+| Frontier Lords | In **Lords**, enable all four native opponents with one switch. **View guide** lets you explore the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper individually. |
 | Large Terrain Editor | Open a saved 800 map in the editor and press F8 for the experimental terrain tools. |
 | Skirmish Map Generator | Choose a layout and an optional seed under **Generate map**, then open the saved map in Custom Skirmish or Multiplayer. |
 | Warden Skirmish | Click **Run skirmish** to run the separate simulator and view the resulting battle replay. |
@@ -28,7 +28,7 @@ Use **Import mod** to copy a package into the project's `Mods` folder. You can a
 
 - **Single plugin** — a compiled BepInEx 5 plugin DLL for the Windows Mono edition of Crusader DE.
 - **Plugin with assets or dependencies** — zip the DLL with its supporting files, keeping their relative paths. A ZIP with a `BepInEx/plugins/` tree also works. Use a plugin-only package when your mod has a separate installer.
-- **Custom lords** — follow the editable examples in `CustomLords/Hard Lords/`. Give each lord its own top-level folder with one `.lordjson`, its `.aivjson` castle layouts and an optional PNG portrait.
+- **Custom lords** — follow the editable examples in `CustomLords/The Copper Rider/`. Give each lord its own top-level folder with one `.lordjson`, its `.aivjson` castle layouts and an optional PNG portrait.
 
 The manager recognizes the built-in mods by their existing game and profile locations. Disabling parks the selected plugin or lord folders in `.crusader-mod-loader/disabled` on the same drive. Enabling restores those exact files, including local edits. Shared BepInEx files stay installed for other plugins. **Show file locations** identifies incomplete installs and name collisions.
 
@@ -63,7 +63,7 @@ Optional browser messages connect the page to its surroundings.
 1. Give your friend **Crusader Mod Loader - Steam.zip** from the release folder. Extract the entire ZIP into a writable folder and open **Crusader Mod Loader.cmd**. Both PCs need Windows Python 3.8 or later with Tk, the .NET Framework 4 x64 compiler, and the same Steam game build.
 2. Choose the host's mods, then use **Launch Crusader** in the loader on **both PCs**. Launching prepares the Steam sync plugin and the list of active files for that run. The friend's library can start empty of enabled mods.
 3. Create a regular **Multiplayer** lobby and invite your friend through Steam. Leave the lobby open while they rejoin. If both setups match, your friend can ready up straight away.
-4. If their files differ, your friend sees the host's mod list in the lobby. **Sync mods, restart and rejoin** downloads the pack from the lobby owner through Steam, verifies the game build and file hashes, and restarts Crusader. Accepting runs the host's plugins on the guest PC, so use this with a host you trust. A private Steam lobby may require a fresh Steam invite if it refuses re-entry.
+4. If the files differ, your friend sees your Steam name and mod list. Choose **Sync once** for this session or **Always sync with this host** to sync automatically on future joins with that Steam account. Syncing runs the host's plugins on the guest PC. Crusader restarts and rejoins the lobby after the download. If a private lobby refuses re-entry, send a fresh invite. The guest can clear remembered hosts in **Settings → Forget trusted hosts**.
 
 The host shares active BepInEx plugin payloads and custom lord files. The guest's extra plugins and lords are parked for the session. Exiting the synced game restores the guest's original files. If that process is interrupted, close Crusader, reopen the loader and click **Restore my mods**. The sync pack limit is 256 MiB and 4,096 files. Mods that depend on external services, patchers, or configuration outside the plugin folders keep those dependencies on each PC.
 

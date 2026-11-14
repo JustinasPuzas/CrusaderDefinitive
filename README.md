@@ -9,7 +9,7 @@ Open **Crusader Mod Loader.cmd** to manage mods and launch Stronghold Crusader D
 | [Mods](Mods) | One directory per mod or tool, including Captain Duel, Player Skirmish and Large Maps. Place importable DLL or ZIP packages directly in this folder. |
 | [Shared game API](Shared/README.md) | Read maps, lord assets, terrain, troops and economies. Place buildings, move troops, step offline games and synchronize multiplayer orders. |
 
-To add a lord, create `CustomLords/<lord name>/` with one `.lordjson`, any `.aivjson` castle layouts, and an optional PNG portrait. Refresh the loader to see the new entry. The three lords in `CustomLords/Hard Lords/` install together. The Captain's profile installs alongside his controller.
+To add a lord, create `CustomLords/<lord name>/` with one `.lordjson`, any `.aivjson` castle layouts, and an optional PNG portrait. Refresh the loader to see it under **Lords**. The four Frontier Lords share one switch and retain individual illustrated guides. The native March Marshal has its own entry. The Captain's profile installs alongside his controller.
 
 ## Working in parallel
 
@@ -33,4 +33,4 @@ py -3 -B -m unittest discover -s Tests -v
 py -3 -B ModLoader/build_releases.py
 ```
 
-The release builder writes the friend loader, standalone Captain installer, offline player tool, and Hard Lords pack to `dist/`. Build from the checkout whose changes you intend to share. The installed Steam game and Windows player profile are common to all worktrees. Use the test suite’s temporary installs for development.
+The release builder writes the friend loader, standalone Captain installer, offline player tool, Frontier Lords pack and legacy Hard Lords archive to `dist/`. Warden Skirmish and Six Keeps read their original opponent assets from the checkout. The installed Steam game and Windows player profile are common to all worktrees. Use the test suite’s temporary installs for development.

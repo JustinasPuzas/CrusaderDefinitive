@@ -208,6 +208,12 @@ def session_file(install):
     return child(install.game, SYNC / "session.json")
 
 
+def trusted_hosts(install):
+    folder = child(install.game, SYNC)
+    return [child(folder, path.name) for path in folder.glob("trusted-*-*.txt")
+            if re.fullmatch(r"trusted-[0-9]{1,20}-[0-9]{1,20}\.txt", path.name) and path.is_file()]
+
+
 def unit_paths(install, unit, token):
     area, name = unit["area"], unit["name"]
     valid_name(area, name)

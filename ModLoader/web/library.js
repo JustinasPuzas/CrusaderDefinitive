@@ -4,7 +4,6 @@ const $ = selector => document.querySelector(selector);
 const all = selector => Array.from(document.querySelectorAll(selector));
 const illustrations = {
   captain: ["captain", "swords", "Game plugin", "Bring the Captain’s strategy controller into Steam lobbies and local skirmishes."],
-  "hard-lords": ["lords", "crown", "Custom lords", "Face the Iron Warden, the Kestrel, and the Sapper in Custom Skirmish."],
   terrain: ["terrain", "map", "Editor plugin", "Paint grass and dirt across a 1,600-tile terrain project in the map editor."],
   "map-generator": ["terrain", "map", "Standalone tool", "Generate a seeded skirmish map for two, four, or six players."],
   "six-keeps": ["terrain", "flag", "Standalone tool", "Play solo or with a friend against four custom lords."],
@@ -92,7 +91,7 @@ function card(mod) {
   picture.append(asset(mod),badge(mod));
   const info = el("div","card-info");
   const heading = el("h3");
-  const link = el("button","details-link",mod.page ? "View guide" : mod.title);
+  const link = el("button","details-link",mod.page || mod.roster?.length ? "View guide" : mod.title);
   link.dataset.key = mod.key;
   link.setAttribute("aria-haspopup","dialog");
   link.onclick = () => openDetails(mod.key);
@@ -100,7 +99,7 @@ function card(mod) {
   const chevron = icon("chevron");
   chevron.classList.add("card-hint");
   foot.append(actionButton(mod,"card-action"));
-  if (mod.page) {
+  if (mod.page || mod.roster?.length) {
     heading.textContent = mod.title;
     link.classList.add("guide-hint");
     link.setAttribute("aria-label","View guide · "+mod.title);
@@ -132,18 +131,18 @@ function button(text,cls,click) {
 }
 function renderCards() {
   if (!state) return;
-  const title = {library:"Mod library", enabled:"Enabled mods", tools:"Tools"}[view];
+  const title = {library:"Mod library", enabled:"Enabled mods", tools:"Tools", plugins:"Plugins", lords:"Lords"}[view];
   $("#page-title").textContent = title;
-  const selected = state.mods.filter(m => view === "library" || (view === "enabled" ? m.status === "Enabled" : category(m) === "tools"));
+  const selected = state.mods.filter(m => view === "library" || (view === "enabled" ? m.status === "Enabled" : category(m) === view));
   $("#total").textContent = selected.length+" "+(selected.length === 1 ? "item" : "items");
   const query = $("#search").value.trim().toLowerCase();
-  const matching = selected.filter(m => (view === "tools" || filter === "all" || category(m) === filter)
-    && [m.title,m.kind,m.description].some(value => value.toLowerCase().includes(query)));
+  const matching = selected.filter(m => (filter === "all" || category(m) === filter)
+    && [m.title,m.kind,m.description,...(m.roster || []).map(lord=>lord.name)].some(value => value.toLowerCase().includes(query)));
   cards.replaceChildren(...matching.map(card));
   $("#empty").hidden = matching.length > 0;
   $("#empty").textContent = query || filter !== "all" ? "No items match these filters." :
       view === "enabled" ? "No mods enabled. Choose a mod in the library to enable it." : "No items in this collection.";
-  $("#filters").hidden = view === "tools";
+  $("#filters").hidden = view !== "library" && view !== "enabled";
   all("[data-filter]").forEach(b => b.setAttribute("aria-pressed",String(b.dataset.filter===filter)));
   all("[data-view]").forEach(b => {
     b.classList.toggle("selected",b.dataset.view===view);
@@ -154,7 +153,8 @@ function render() {
   renderCards();
   $("#nav-total").textContent = state.mods.length;
   $("#nav-enabled").textContent = state.mods.filter(m=>m.status==="Enabled").length;
-  $("#nav-tools").textContent = state.mods.filter(m=>category(m)==="tools").length;
+  for (const section of ["tools","plugins","lords"])
+    $("#nav-"+section).textContent = state.mods.filter(m=>category(m)===section).length;
   document.querySelector("#game-tag span").textContent = state.valid ? "Game detected" : "Game folder needed";
   $("#game-tag").classList.toggle("ok",state.valid);
   $("#launch").disabled = busy || !state.valid;
@@ -261,9 +261,26 @@ function openDetails(key,locations) {
   image.className = "dialog-art";
   const pad = el("div","dialog-pad");
   pad.append(metadata(mod),el("h2","",mod.title),badge(mod));
-  if (mod.page) {
+  let page = mod.page;
+  if (mod.roster?.length) {
+    const choice = el("select");
+    const label = el("label","roster-choice","Explore a lord");
+    for (const lord of mod.roster) choice.add(new Option(lord.name, lord.page || ""));
+    label.append(choice);
+    const summary = el("p","",mod.roster[0].description);
+    summary.setAttribute("aria-live","polite");
+    pad.append(label,summary);
+    page = choice.value;
+    choice.onchange = () => {
+      summary.textContent = mod.roster[choice.selectedIndex].description;
+      const old = pad.querySelector(".mod-page");
+      old?.remove();
+      if (choice.value) summary.after(embeddedPage({...mod,title:choice.selectedOptions[0].text,page:choice.value}));
+    };
+  }
+  if (page) {
     dialog.classList.add("has-page");
-    pad.append(embeddedPage(mod));
+    pad.append(embeddedPage({...mod,title:mod.roster?.[0]?.name || mod.title,page}));
     const instructions = el("details","mod-instructions");
     instructions.append(el("summary","","How to use"),el("p","",mod.description),el("p","",mod.use));
     pad.append(instructions);
@@ -286,7 +303,7 @@ function openDetails(key,locations) {
     for (const [mode,label] of [["host","Host co-op"],["join","Join co-op"]])
       pad.append(button(label,"secondary",()=>perform("play-wide",mod.key,{mode,landscape:pad.querySelector("[name=landscape]").value})));
   }
-  if (!mod.page) body.append(image);
+  if (!page) body.append(image);
   body.append(pad);
 }
 function openSettings() {
@@ -295,8 +312,10 @@ function openSettings() {
   const pad = el("div","dialog-pad");
   pad.append(el("h2","","Settings"),el("h3","","Game folder"),el("p","path",state.game),
     button("Choose game folder…","secondary",()=>perform("folder")));
-  if (state.canRestore) pad.append(el("h3","","Steam lobby sync"),
-    button("Restore my mods","secondary",()=>perform("restore")));
+  pad.append(el("h3","","Steam lobby sync"),
+    el("p","","Launch Crusader on both PCs and join through Steam Multiplayer. Choose Always sync with this host in the lobby to sync automatically on future joins."));
+  if (state.hasTrustedHosts) pad.append(button("Forget trusted hosts","secondary",()=>perform("forget-hosts")));
+  if (state.canRestore) pad.append(button("Restore my mods","secondary",()=>perform("restore")));
   body.append(pad);
 }
 async function readState() {

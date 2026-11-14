@@ -11,7 +11,7 @@ using Steamworks;
 using UnityEngine;
 using CrusaderDE;
 
-[BepInPlugin("local.crusader.lobbysync", "Crusader Lobby Sync", "1.0.0")]
+[BepInPlugin("local.crusader.lobbysync", "Crusader Lobby Sync", "1.1.0")]
 public sealed class CrusaderLobbySync : BaseUnityPlugin
 {
     internal static string Folder;
@@ -92,7 +92,7 @@ public sealed class LobbyTransfer : MonoBehaviour
     CSteamID lobby, owner;
     string offered = "", description = "", note = "", incoming;
     FileStream download, sending;
-    bool host, cancelled, restarting;
+    bool host, cancelled, restarting, autoPending;
     float nextPoll, requested;
     int total;
     float warningUntil;
@@ -141,7 +141,7 @@ public sealed class LobbyTransfer : MonoBehaviour
         bool hosting = active != null && active.isHost && leader == SteamUser.GetSteamID();
         if (id != lobby || leader != owner || hosting != host) {
             StopTransfer();
-            lobby = id; owner = leader; offered = ""; note = ""; cancelled = false;
+            lobby = id; owner = leader; offered = ""; note = ""; cancelled = false; autoPending = false;
             host = hosting;
             if (active != null) SteamMatchmaking.SetLobbyMemberData(id, MemberKey, Local);
             if (host) {
@@ -156,11 +156,30 @@ public sealed class LobbyTransfer : MonoBehaviour
             offered = Hash.IsMatch(value) ? value : "";
             description = SteamMatchmaking.GetLobbyData(id, SummaryKey);
             cancelled = false;
-            if (Mismatch()) mp.SetMemberReadyState(false);
+            note = "";
+            autoPending = Mismatch();
+            if (autoPending) mp.SetMemberReadyState(false);
+        }
+        if (autoPending && CurrentOffer()) {
+            autoPending = false;
+            if (!cancelled && File.Exists(TrustFile())) Begin();
         }
     }
 
     bool Mismatch() { return !host && offered.Length == 64 && offered != Local; }
+    string TrustFile()
+    {
+        return Path.Combine(Folder, "trusted-" + SteamUser.GetSteamID().m_SteamID + "-" + owner.m_SteamID + ".txt");
+    }
+
+    bool CurrentOffer()
+    {
+        var mp = Platform_Multiplayer.Instance;
+        var active = mp == null ? null : mp.GetActiveLobby();
+        return !restarting && Mismatch() && FatControler.currentScene == Enums.SceneIDS.FrontEnd
+            && active != null && active.id == lobby && SteamMatchmaking.GetLobbyOwner(lobby) == owner
+            && SteamMatchmaking.GetLobbyData(lobby, OfferKey) == offered;
+    }
     internal bool CanReady()
     {
         PollLobby();
@@ -269,6 +288,7 @@ public sealed class LobbyTransfer : MonoBehaviour
 
     void Begin()
     {
+        if (!CurrentOffer()) return;
         StopTransfer();
         incoming = Path.Combine(Folder, Guid.NewGuid().ToString("N") + ".zip");
         download = new FileStream(incoming, FileMode.CreateNew, FileAccess.Write, FileShare.None);
@@ -278,6 +298,7 @@ public sealed class LobbyTransfer : MonoBehaviour
 
     void Receive(byte[] p, int offset, int size)
     {
+        if (!CurrentOffer()) { StopTransfer(); return; }
         if (offset != download.Length) return;
         if (size <= 0 || size > Limit || (total != 0 && total != size) ||
             p.Length - 81 != Math.Min(Block, size - offset)) throw new IOException("Invalid lobby download.");
@@ -300,13 +321,18 @@ public sealed class LobbyTransfer : MonoBehaviour
     {
         if (host && Time.realtimeSinceStartup < warningUntil)
             GUI.Box(new Rect(12, 45, 395, 40), "Waiting for your friend to sync mods and rejoin.");
-        if (!Mismatch() || cancelled || restarting) return;
-        GUILayout.BeginArea(new Rect(Math.Max(8, (Screen.width - 440) / 2), 35, 440, 185), GUI.skin.box);
-        GUILayout.Label("Host's lobby mods");
+        if (!Mismatch() || cancelled || restarting || FatControler.currentScene != Enums.SceneIDS.FrontEnd) return;
+        GUILayout.BeginArea(new Rect(Math.Max(8, (Screen.width - 440) / 2), 35, 440, 235), GUI.skin.box);
+        GUILayout.Label("Lobby mods · " + SteamFriends.GetFriendPersonaName(owner));
         GUILayout.Label(description);
         if (download == null) {
-            GUILayout.Label(note.Length == 0 ? "Joining will run this host's plugins on your PC and restart Crusader once." : note);
-            if (GUILayout.Button("Sync mods, restart and rejoin")) { try { Begin(); } catch (Exception e) { Fail(e); } }
+            GUILayout.Label(note.Length == 0 ? "Syncing runs this host's plugins on your PC. Crusader will restart and rejoin." : note);
+            if (GUILayout.Button("Sync once")) { try { Begin(); } catch (Exception e) { Fail(e); } }
+            if (GUILayout.Button("Always sync with this host")) {
+                try {
+                    if (CurrentOffer()) { File.WriteAllText(TrustFile(), ""); Begin(); }
+                } catch (Exception e) { Fail(e); }
+            }
         } else GUILayout.Label("Downloading " + (total == 0 ? "…" : (100L * download.Length / total) + "%"));
         if (GUILayout.Button("Cancel")) { StopTransfer(); cancelled = true; }
         GUILayout.EndArea();

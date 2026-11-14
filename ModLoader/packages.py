@@ -4,7 +4,7 @@ import os
 import re
 import sys
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 
 
@@ -32,6 +32,8 @@ class Unit:
     name: str
     # Expected paths inside a directory. An empty tuple denotes a single file.
     files: tuple = ()
+    # A collection reuses the original mod's parked folder and ownership receipt.
+    owner: str = ""
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,7 @@ class Mod:
     members: tuple = ()  # (unit index, relative output, ZIP member)
 
     page: Path = None  # Directory containing index.html, or the source ZIP with modpage/index.html.
+    roster: tuple = ()
 
     @property
     def plugin(self):
@@ -166,6 +169,15 @@ def package(path, *, hard_lords=False):
                (Unit("game", destination, files),), path, members, page=page)
 
 
+def frontier_lords(root):
+    members = [lord_folder(root / name) for name in FRONTIER_LORDS]
+    units = tuple(replace(member.units[0], owner=member.key) for member in members)
+    return Mod("frontier-lords", "Frontier Lords", "Custom lords",
+               "Four native AI opponents: the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper.",
+               "Enable the pack, then choose a lord for any AI seat in Custom Skirmish or a Steam lobby.",
+               units, root, roster=tuple(member.source for member in members))
+
+
 def builtins():
     from manager import captain
     return [
@@ -178,7 +190,6 @@ def builtins():
             "The host runs the Captain and can use their configured Terra adviser.",
             (Unit("game", PLUGIN_ROOT + "CaptainDuel", captain.PLUGIN_FILES),
              Unit("lords", CAPTAIN, tuple(captain.lord_files()))), page=folder_page(ROOT / "Mods/CaptainDuel/modpage")),
-        lord_folder(ROOT / "CustomLords/Hard Lords", hard_lords=True),
         Mod("terrain", "Large Terrain Editor", "Experimental editor plugin",
             "Paint a 1600-tile terrain project through the game's 800-tile editor window. "
             "The prototype supports grass and dirt brushes.",
@@ -214,8 +225,15 @@ def library(folder=LIBRARY, lords_folder=None):
     issues = []
     if lords_folder is None:
         lords_folder = ROOT / "CustomLords"
+    roster_names = set()
+    if all((lords_folder / name).is_dir() for name in FRONTIER_LORDS):
+        try:
+            mods.append(frontier_lords(lords_folder))
+            roster_names = set(FRONTIER_LORDS)
+        except (OSError, ValueError) as exc:
+            issues.append("Frontier Lords: " + str(exc))
     for path in sorted(lords_folder.iterdir()):
-        if not path.is_dir() or path.name in {CAPTAIN, "Hard Lords"} or not any(path.glob("*.lordjson")):
+        if not path.is_dir() or path.name in {CAPTAIN, "Hard Lords"} or path.name in roster_names or not any(path.glob("*.lordjson")):
             continue
         try:
             mod = lord_folder(path)

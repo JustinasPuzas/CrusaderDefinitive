@@ -5,7 +5,7 @@ import tempfile
 import zipfile
 
 from html import escape
-from packages import FRONTIER_LORDS, LIBRARY, MARSHAL_CONTROLLER, ROOT, library
+from packages import FRONTIER_LORDS, LIBRARY, MARSHAL_CONTROLLER, ROOT, folder_page, library
 from Shared.game import api_sources
 
 
@@ -45,8 +45,10 @@ def build():
     loader += [p for p in (ROOT / "ModLoader/web").rglob("*") if p.is_file()]
     shared = files_in("Shared", {".cs", ".py", ".zip", ".md"})
     lords = files_in("CustomLords", {".lordjson", ".aivjson", ".png"})
-    pages = [p for mod in library()[0] if mod.page and mod.page.is_dir()
-             for p in mod.page.rglob("*") if p.is_file() and p.resolve() == p.absolute()]
+    page_dirs = [page for mod in library()[0] for page in
+                 [mod.page, *(folder_page(lord / "modpage") for lord in mod.roster)]
+                 if page and page.is_dir()]
+    pages = [p for folder in page_dirs for p in folder.rglob("*") if p.is_file() and p.resolve() == p.absolute()]
     play = [ROOT / "Start Terra Adviser.cmd", ROOT / "Play Skirmish.cmd"]
     core = api_sources(offline=True) + [ROOT / "Shared/game.py", ROOT / "Shared/catalog.py", ROOT / "Shared/README.md"]
     release = ROOT / "dist"

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import zipfile
 
-from packages import CAPTAIN, LIBRARY, check_overlap, library, lord_folder, package
+from packages import CAPTAIN, LIBRARY, frontier_lords, check_overlap, library, lord_folder, package
 
 from Mods.CaptainDuel import setup as captain
 from Mods.LargeMaps.editor_plugin import compile_plugin
@@ -117,6 +117,11 @@ def runtime_files(game):
 
 
 def payloads(mod, game, stage, runtime):
+    if mod.roster:
+        if frontier_lords(mod.source) != mod:
+            raise ValueError("The lord pack changed. Refresh the library and try again.")
+        return {(index, name): (folder / name).read_bytes() for index, folder in enumerate(mod.roster)
+                for name in mod.units[index].files}
     if mod.key == "captain":
         binaries = dict(runtime)
         captain.build(game / DATA, binaries, stage)
@@ -161,7 +166,7 @@ class Installation:
         base = self.bases[unit.area]
         live_root = base / "CustomLords" if unit.area == "lords" else base
         active = live_root / unit.name
-        parked = base / STORE / "disabled" / mod.key / unit.name
+        parked = base / STORE / "disabled" / (unit.owner or mod.key) / unit.name
         for path in (active, parked):
             if path.resolve() != path:
                 raise ValueError("A linked mod path needs manual attention: " + str(path))
@@ -169,7 +174,8 @@ class Installation:
 
     def receipt(self, mod, index):
         base = self.bases[mod.units[index].area]
-        path = base / STORE / "installed" / mod.key / str(index)
+        unit = mod.units[index]
+        path = base / STORE / "installed" / (unit.owner or mod.key) / str(0 if unit.owner else index)
         if path.resolve() != path:
             raise ValueError("The mod record is a link: " + str(path))
         return path
@@ -195,7 +201,7 @@ class Installation:
         states = set()
         for index, unit in enumerate(mod.units):
             state = self.unit_state(mod, unit)
-            if mod.key.startswith(("import-", "source-lord-")) and state != "Available" and not self.receipt(mod, index).is_file():
+            if (unit.owner or mod.key).startswith(("import-", "source-lord-")) and state != "Available" and not self.receipt(mod, index).is_file():
                 return "Conflict"
             states.add(state)
         if mod.key == "captain" and "Conflict" not in states:
@@ -290,11 +296,11 @@ class Installation:
                             file.parent.mkdir(parents=True, exist_ok=True)
                             file.write_bytes(data[i, name])
                         moves.append((source, active))
-                        if mod.key.startswith(("import-", "source-lord-")):
+                        if (unit.owner or mod.key).startswith(("import-", "source-lord-")):
                             receipt = self.receipt(mod, i)
                             if not receipt.exists():
                                 record = staged(unit.area, "record-" + str(i))
-                                record.write_text(mod.source.name, encoding="utf-8")
+                                record.write_text(unit.name if unit.owner else mod.source.name, encoding="utf-8")
                                 moves.append((record, receipt))
                     elif enable and state == "Disabled":
                         moves.append((parked, active))

@@ -54,11 +54,15 @@ class WebLibraryTests(unittest.TestCase):
         base = self.server.prefix
         self.assertEqual(self.request("GET", base + "api/state")[1]["game"], str(self.install.game))
         with patch("manager.require_closed"):
-            self.assertEqual(self.action("enable", key="hard-lords")[0], 200)
+            self.assertEqual(self.action("enable", key="frontier-lords")[0], 200)
             entries = self.request("GET", base + "api/state")[1]["mods"]
-            self.assertEqual(next(m for m in entries if m["key"] == "hard-lords")["status"], "Enabled")
-            self.assertEqual(self.action("enable", key="hard-lords")[0], 400)
-            self.assertEqual(self.action("disable", key="hard-lords")[0], 200)
+            pack = next(m for m in entries if m["key"] == "frontier-lords")
+            self.assertEqual(pack["status"], "Enabled")
+            self.assertEqual(len(pack["roster"]), 4)
+            for lord in pack["roster"]:
+                self.assertEqual(self.request("GET", base + lord["page"])[0], 200)
+            self.assertEqual(self.action("enable", key="frontier-lords")[0], 400)
+            self.assertEqual(self.action("disable", key="frontier-lords")[0], 200)
         with patch.object(self.install, "launch") as launch:
             self.assertEqual(self.action("launch")[0], 200)
             launch.assert_called_once_with()
@@ -72,6 +76,19 @@ class WebLibraryTests(unittest.TestCase):
                                       {"Origin":"https://example.com", "Content-Type":"application/json"})[0], 403)
         for route in ("", "style.css", "library.js", "crest.svg", "assets/captain.jpg"):
             self.assertEqual(self.request("GET", base + route)[0], 200, route)
+
+    def test_forget_steam_hosts_removes_only_local_trust_records(self):
+        folder = self.install.game / ".crusader-mod-loader/lobby"
+        folder.mkdir(parents=True)
+        token = folder / "trusted-76561198000000001-76561198000000002.txt"
+        token.touch()
+        offer = folder / "offer.txt"
+        offer.write_text("keep")
+        self.assertTrue(self.request("GET", self.server.prefix + "api/state")[1]["hasTrustedHosts"])
+        self.assertEqual(self.action("forget-hosts")[0], 200)
+        self.assertFalse(token.exists())
+        self.assertFalse(self.request("GET", self.server.prefix + "api/state")[1]["hasTrustedHosts"])
+        self.assertEqual(offer.read_text(), "keep")
 
     def test_web_page_element_ids_are_unique(self):
         # A duplicate SVG symbol ID previously hid the search input from the first render.

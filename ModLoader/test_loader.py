@@ -7,7 +7,7 @@ from unittest import mock
 import zipfile
 
 from manager import DATA, GAME_EXE, Installation, find_game, import_mod
-from packages import builtins, library, package
+from packages import ROOT, FRONTIER_LORDS, builtins, library, lord_folder, package
 
 
 class LoaderTest(unittest.TestCase):
@@ -22,7 +22,8 @@ class LoaderTest(unittest.TestCase):
         (self.game / GAME_EXE).touch()
         self.install = Installation(self.game, self.root / "profile")
         mods = {mod.key: mod for mod in builtins()}
-        self.captain, self.lords, self.terrain = (mods[key] for key in ("captain", "hard-lords", "terrain"))
+        self.captain, self.terrain = (mods[key] for key in ("captain", "terrain"))
+        self.lords = lord_folder(ROOT / "CustomLords/Hard Lords", hard_lords=True)
         # The live process check is tested separately. All writes use the fake install.
         guard = mock.patch("manager.require_closed")
         guard.start()
@@ -49,6 +50,31 @@ class LoaderTest(unittest.TestCase):
         self.install.change(controller, False)
         self.assertTrue((parked / "MarchMarshalPeer.exe").is_file())
         self.assertEqual(self.install.status(lord), "Enabled")
+
+    def test_frontier_pack_keeps_legacy_files_receipts_and_guides(self):
+        mods, issues = library()
+        self.assertFalse(issues)
+        pack, = [mod for mod in mods if mod.key == "frontier-lords"]
+        self.assertEqual([u.name for u in pack.units], list(FRONTIER_LORDS))
+        self.assertNotIn("hard-lords", [mod.key for mod in mods])
+        first, second = [lord_folder(folder) for folder in pack.roster[:2]]
+        self.install.change(first, True)
+        self.install.change(second, True)
+        self.install.change(second, False)
+        old_active, _ = self.install.paths(first, first.units[0])
+        _, old_parked = self.install.paths(second, second.units[0])
+        edited = next(old_parked.glob("*.aivjson"))
+        edited.write_bytes(b"edited castle")
+        self.assertEqual(self.install.status(pack), "Mixed")
+        self.install.change(pack, True)
+        self.assertEqual(self.install.status(pack), "Enabled")
+        self.assertTrue(old_active.is_dir())
+        self.assertEqual((self.install.paths(second, second.units[0])[0] / edited.name).read_bytes(), b"edited castle")
+        self.install.change(pack, False)
+        self.assertEqual(self.install.status(pack), "Disabled")
+        self.assertEqual(edited.read_bytes(), b"edited castle")
+        self.assertFalse((old_parked / "modpage").exists())
+        self.assertTrue(self.install.receipt(second, 0).is_file())
 
     def test_existing_lords_restore_edits_and_ignore_other_lords(self):
         self.install.change(self.lords, True)

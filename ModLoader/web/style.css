@@ -126,4 +126,8 @@ dialog.has-page{width:min(700px,calc(100vw - 30px))}
 .mod-page{display:block;width:100%;margin:15px 0;border:0;outline:1px solid #535442;border-radius:5px;background:#20241d}
 .mod-instructions{margin:14px 0;color:var(--muted)}
 .mod-instructions summary{width:fit-content;cursor:pointer;font-weight:600;color:var(--gold)}
+.roster-choice{display:grid;gap:4px;margin-top:12px;color:var(--gold);font-size:14px}
+.roster-choice select{font:inherit;color:var(--cream);background:#191c18;border:1px solid #545644;border-radius:4px;padding:7px}
+.roster-choice~.mod-page{height:clamp(350px,65vh,630px)}
+@media(max-width:600px){.sidebar{flex-wrap:wrap}.sidebar nav{order:3;width:100%;overflow-x:auto;gap:2px}.sidebar nav .nav-item{flex:none}.sidebar nav .nav-item span{white-space:nowrap}}
 @media(max-width:480px){.has-page .dialog-pad{padding:16px}.has-page .dialog-pad>h2{font-size:22px}}
