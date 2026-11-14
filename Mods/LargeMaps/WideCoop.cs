@@ -107,6 +107,13 @@ internal sealed class WideCoop : IDisposable
             foreach(string line in File.ReadAllLines(Path.Combine(work,"lords.txt")))
                 foreach(string asset in line.Split('\t'))
                     if(!link.ReadBytes(32).SequenceEqual(Hash(asset))) throw new IOException("Custom lord files differ.");
+            if(File.Exists(Path.Combine(work,"frontier-roster"))) {
+                foreach(string name in new[]{"frontier-wings","courtyards"}){
+                    byte[] digest=Hash(Path.Combine(work,name));
+                    w.Write(digest);w.Flush();
+                    if(!link.ReadBytes(32).SequenceEqual(digest))throw new IOException("Frontier castle plans differ.");
+                }
+            }
             string save=File.ReadAllText(Path.Combine(work,"save-path.txt")).Trim();
             if(seat==1) { w.Write(config[4]=="resume"); w.Flush(); }
             bool resume=seat==1?config[4]=="resume":r.ReadBoolean();

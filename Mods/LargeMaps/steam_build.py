@@ -116,7 +116,26 @@ def build(game, stage, previous=None):
             shutil.copytree(lord.profile.parent, stage / "profile/CustomLords" / name, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("modpage"))
     (plugin / "roster.txt").write_text("\n".join(lines), encoding="utf-8")
+    add_frontier(plugin)
+
     finish_package(data, stage)
+
+
+def add_frontier(plugin):
+    from ModLoader.packages import FRONTIER_LORDS
+    available = {lord.profile.stem: lord for lord in custom_lords()}
+    lines = []
+    for name in FRONTIER_LORDS:
+        lord = available[name]
+        paths = []
+        for source in (lord.profile, lord.castles[0]):
+            relative = Path("lords") / name / source.name
+            dest = plugin / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
+            paths.append(relative.as_posix())
+        lines.append("\t".join(paths))
+    (plugin / "frontier.txt").write_text("\n".join(lines), encoding="utf-8")
 
 
 def finish_package(data, stage):
@@ -144,7 +163,7 @@ def compile_plugin(data, core, output, sources=None):
         "UnityEngine.CoreModule","UnityEngine.ImageConversionModule","UnityEngine.IMGUIModule","UnityEngine.InputLegacyModule","Noesis.NoesisGUI","com.rlabrecque.steamworks.net"]]
     subprocess.run([str(framework_dir()/"csc.exe"),"/nologo","/target:library","/optimize+","/out:"+str(output)] +
                    ["/r:"+str(r) for r in refs] +
-                   [str(p) for p in (sources or [HERE/"SteamWideLobby.cs", HERE/"SteamWideBridge.cs", HERE/"SteamWallArt.cs",
+                   [str(p) for p in (sources or [HERE/"SteamWideLobby.cs", HERE/"SteamWideBridge.cs", HERE/"SteamWallArt.cs", HERE/"WideDefences.cs",
                                                  ROOT/"Shared/Online/SteamLobby.cs"])],check=True)
 
 

@@ -173,9 +173,11 @@ def package(path, *, hard_lords=False):
 def frontier_lords(root):
     members = [lord_folder(root / name) for name in FRONTIER_LORDS]
     units = tuple(replace(member.units[0], owner=member.key) for member in members)
+    units += (Unit("game", PLUGIN_ROOT + "FrontierDefences", ("FrontierDefences.dll", "CastleSurvey.exe")),)
     return Mod("frontier-lords", "Frontier Lords", "Custom lords",
                "Four native AI opponents: the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper.",
-               "Enable the pack, then choose a lord for any AI seat in Custom Skirmish or a Steam lobby.",
+               "Choose Frontier Lords on the same team in Custom Skirmish or a Steam lobby. Nearby allies check the terrain "
+               "and build a shared courtyard when both wings and gates fit. Other starts use each lord’s own castle.",
                units, root, roster=tuple(member.source for member in members))
 
 

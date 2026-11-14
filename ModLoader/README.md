@@ -8,7 +8,7 @@ Close Crusader before changing mods. Select a mod, click **Enable mod** or **Dis
 | --- | --- |
 | Captain Duel | In a Steam multiplayer lobby or Custom Skirmish, choose **The Captain - Local Duel** from the custom lord picker. The host runs his strategy controller and can use their configured Terra adviser. |
 | The March Marshal | Pick him for an AI seat in Custom Skirmish or a regular private lobby. His adaptive strategy starts automatically and you keep your settlement. The same loader entry supplies the F5 LAN 2v1 and optional F6 player-seat takeover. |
-| Frontier Lords | In **Lords**, enable all four native opponents with one switch. **View guide** lets you explore the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper individually. |
+| Frontier Lords | Enable the pack and choose the Salt Widow, Copper Rider, Bellfounder or Orchard Keeper as ordinary same-team opponents. Nearby pairs test a shared courtyard on the selected map. Each lord builds its own wing and gate. Starts too far apart or without a usable perimeter keep their original castles. |
 | Large Terrain Editor | Open a saved 800 map in the editor and press F8 for the experimental terrain tools. |
 | Skirmish Map Generator | Choose a layout and an optional seed under **Generate map**, then open the saved map in Custom Skirmish or Multiplayer. |
 | Warden Skirmish | Click **Run skirmish** to run the separate simulator and view the resulting battle replay. |

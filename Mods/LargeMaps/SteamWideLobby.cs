@@ -36,6 +36,19 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
     const string Map = "Six Keeps Crossing 1600", Capability = "sixkeeps_build1", StartKey = "sixkeeps_match1";
     static readonly Dictionary<string,string> scenarios = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     string scenario;
+    static readonly string[] Frontier={"The Salt Widow","The Copper Rider","The Bellfounder","The Orchard Keeper"};
+    string[] frontierTeam;
+    string[] SelectedFrontier(IList<SteamLobby.Member> roster)
+    {
+        var cpu=roster.Where(m=>m.IsComputer).OrderBy(m=>m.Seat).ToArray();
+        if(cpu.Length!=4)return null;
+        var names=cpu.Select(m=>Frontier.FirstOrDefault(n=>String.Equals(n,m.CustomLord,StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(n,m.EncodedCustomLord,StringComparison.OrdinalIgnoreCase))).ToArray();
+        if(names.Any(n=>n==null))return null;
+        // The wide helper has its own fixed seat order. Preserve the validated
+        // two-human opening regardless of the order the host added these lords.
+        return Frontier.All(n=>names.Contains(n))?Frontier:null;
+    }
     const int VirtualPort = 26816;
     static readonly string[] Lords = { "The Iron Warden", "The Kestrel", "The Sapper", "The March Marshal" };
     internal static SixKeepsLobbyUI Instance;
@@ -176,6 +189,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
 
     void Begin(string key, CSteamID other, bool load)
     {
+        frontierTeam=SelectedFrontier(Members());
         token = key; peer = other; resume = load;
         deadline = Time.realtimeSinceStartup + 90;
         previousBackground = Application.runInBackground;
@@ -185,10 +199,10 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
     string RosterIssue(IList<SteamLobby.Member> roster)
     {
         var ai = roster.Where(m => m.IsComputer).ToArray();
-        if (ai.Length != 4 || Lords.Any(name => !ai.Any(m =>
+        if (SelectedFrontier(roster)==null && (ai.Length != 4 || Lords.Any(name => !ai.Any(m =>
              String.Equals(m.CustomLord,name,StringComparison.OrdinalIgnoreCase) ||
-             String.Equals(m.EncodedCustomLord,name,StringComparison.OrdinalIgnoreCase))))
-            return "Add Iron Warden, Kestrel, Sapper and March Marshal to the enemy side.";
+             String.Equals(m.EncodedCustomLord,name,StringComparison.OrdinalIgnoreCase)))))
+            return "Choose Salt Widow, Copper Rider, Bellfounder and Orchard Keeper, or the original four enemy lords.";
         if (lobby.gameTypeCoop != "1") {
             var humans = roster.Where(m => m.IsSteamPeer).ToArray();
             if (humans.Length == 0 || ai[0].Team <= 0 || humans[0].Team <= 0 || ai[0].Team == humans[0].Team ||
@@ -209,7 +223,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
                 throw new IOException("Waiting for Steam to finish updating the player list.");
             string issue = RosterIssue(roster); if (issue != null) throw new IOException(issue);
             if (steamPlayers == 1) {
-                if (load && !File.Exists(Path.Combine(SoloFolder(),"six-keeps.sav")))
+                if (load && !HasSave(SoloFolder(),"six-keeps.sav"))
                     throw new IOException("Start a solo match and save it before choosing Resume.");
                 solo = true;
                 Begin(Guid.NewGuid().ToString("N"),SteamUser.GetSteamID(),load);
@@ -273,10 +287,19 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         string ally = (seat == 1 ? other : SteamUser.GetSteamID()).m_SteamID.ToString();
         return Path.Combine(ScenarioSaves(), checking ? "local-test" : owner + "-" + ally, "player-" + seat);
     }
-    string ScenarioSaves() { return scenario=="classic" ? saveRoot : Path.Combine(saveRoot,scenario); }
+    string ScenarioSaves() {
+        string root=scenario=="classic" ? saveRoot : Path.Combine(saveRoot,scenario);
+        var team=frontierTeam ?? (lobby==null?null:SelectedFrontier(Members()));
+        return team==null ? root : Path.Combine(root,"frontier-"+String.Join("-",team.Select(n=>Array.IndexOf(Frontier,n).ToString()).ToArray()));
+    }
     string SoloFolder() { return Path.Combine(ScenarioSaves(), "solo-" + SteamUser.GetSteamID().m_SteamID); }
     bool CheckpointExists(CSteamID other, int seat)
-    { return File.Exists(Path.Combine(PlayerFolder(other,seat),"six-keeps.sav.checkpoint")); }
+    { return HasSave(PlayerFolder(other,seat),"six-keeps.sav.checkpoint"); }
+    bool HasSave(string parent,string name){
+        if(File.Exists(Path.Combine(parent,name)))return true;
+        return (frontierTeam!=null || SelectedFrontier(Members())!=null) && Directory.Exists(parent) &&
+            Directory.GetDirectories(parent).Any(d=>Path.GetFileName(d).Length==64 && File.Exists(Path.Combine(d,name)));
+    }
 
     sealed class Child
     {
@@ -303,15 +326,24 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         if(scenario=="twinwall") {
             try { SteamWallArt.Prepare(work); }
             catch(Exception e) { Log.LogWarning("Could not read the installed wall art: "+e.Message); }
-            string[] castles={"Warden Keep.aivjson","Kestrel Keep.aivjson","North Wing.aivjson","South Wing.aivjson"};
+            string[] castles=frontierTeam!=null?new string[0]:new[]{"Warden Keep.aivjson","Kestrel Keep.aivjson","North Wing.aivjson","South Wing.aivjson"};
             for(int index=0;index<castles.Length;index++) {
                 int line=1+index;
                 roster[line]=roster[line].Split('\t')[0]+"\t"+Path.Combine(maps,castles[index]);
             }
         }
+        if(frontierTeam!=null){
+            var library=File.ReadAllLines(Path.Combine(assets,"frontier.txt")).ToDictionary(row=>
+                Path.GetFileNameWithoutExtension(row.Split('\t')[0]),StringComparer.OrdinalIgnoreCase);
+            for(int i=0;i<4;i++)roster[i+1]=library[frontierTeam[i]];
+            File.WriteAllText(Path.Combine(work,"frontier-roster"),String.Join("\n",frontierTeam));
+        }
         File.WriteAllLines(Path.Combine(work,"lords.txt"), roster.Select(row =>
             String.Join("\t",row.Split('\t').Select(p => Path.Combine(assets,p)).ToArray())).ToArray());
-        File.WriteAllText(Path.Combine(work,"save-path.txt"), Path.Combine(parent,"six-keeps.sav"));
+        string planId=WideDefences.Prepare(work,assets,solo);
+        string saveDirectory=planId.Length==0?parent:Path.Combine(parent,planId);
+        Directory.CreateDirectory(saveDirectory);
+        File.WriteAllText(Path.Combine(work,"save-path.txt"), Path.Combine(saveDirectory,"six-keeps.sav"));
         SteamWideBridge bridge = null;
         try {
             string mode;
@@ -399,7 +431,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         listener = HSteamListenSocket.Invalid; connection = HSteamNetConnection.Invalid;
         if (clear) SteamMatchmaking.SetLobbyData(lobbyId,StartKey,"");
         if (backgroundChanged) { Application.runInBackground = previousBackground; backgroundChanged = false; }
-        token = ""; checking = false; solo = false;
+        token = ""; checking = false; solo = false; frontierTeam=null;
         if (message != null) Say(message);
     }
     void OnDestroy()
