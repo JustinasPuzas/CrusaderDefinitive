@@ -31,4 +31,10 @@ internal unsafe class NativeMapSession
             return false;
         }
     }
+
+    internal Crusader.Game.PlayerEconomy Economy()
+    {
+        fixed(byte* data=state)
+            return new Crusader.Game.PlayerEconomy((E.PlayStateReturnData*)data);
+    }
 }

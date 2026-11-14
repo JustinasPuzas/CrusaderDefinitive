@@ -1,0 +1,361 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using E = EngineInterface;
+
+// Certification scenario, always in disposable processes. There is deliberately
+// no fallback to moving units by rewriting their coordinates or using a lord.
+internal sealed unsafe class WideMatchProbe : NativeMapSession
+{
+    private readonly int width, mid;
+    private readonly string dir;
+#if WIDE_RUNTIME
+    private IDisposable sections;
+#endif
+    private readonly int[,] starts;
+    private WideMatchProbe(string dir, int width)
+    {
+        this.dir=dir; this.width=width; mid=width/2;
+        starts=new int[,] {{mid-35,mid-26},{mid-125,mid+95},{mid+75,mid-115},
+                            {mid+75,mid+115},{mid+185,mid-55},{mid+185,mid+55}};
+        string sites=Path.Combine(dir,"keeps.txt");
+        if(File.Exists(sites))
+        {
+            var lines=File.ReadAllLines(sites);
+            if(lines.Length!=6) throw new InvalidDataException("Expected six starting sites.");
+            for(int i=0;i<6;i++)
+            {
+                var fields=lines[i].Split(' ').Select(int.Parse).ToArray();
+                if(fields.Length!=2 || !Inside(fields[0],fields[1])) throw new InvalidDataException("Invalid keep site.");
+                starts[i,0]=fields[0]; starts[i,1]=fields[1];
+            }
+        }
+    }
+    internal static int Run(string dir, int width, string phase)
+    {
+        try
+        {
+            var match=new WideMatchProbe(dir,width);
+            if(phase=="write") match.Write();
+            else if(phase=="order") match.VerifyEditorOrders();
+            else if(phase=="march" || phase=="native" || phase=="keeps") match.March(phase);
+            else if(phase=="resume" || phase=="reload-keeps") match.Resume(phase=="reload-keeps");
+            else throw new ArgumentException("Unknown match phase");
+            return 0;
+        }
+        catch(Exception e) {Console.Error.WriteLine(e.Message); return 1;}
+    }
+    private void VerifyEditorOrders()
+    {
+        Init(width);
+        Load("six-keeps.map",true);
+        CheckKeeps("Fresh editor process after map save");
+#if WIDE_RUNTIME
+        var archers=new Battlefield().Army().Where(u=>u.Owner==1 && u.Type==(int)Enums.eChimps.CHIMP_TYPE_ARCHER).ToList();
+        if(archers.Count!=4) throw new InvalidDataException("Expected four saved archers. Found "+archers.Count+
+            ". Live military: "+string.Join(" ",new Battlefield().Army(true).Select(u=>u.Owner+"/"+u.Type+"@"+u.X+","+u.Y)));
+        WidePathProbe.VerifyOrders(archers);
+#endif
+    }
+    private E.LoadMapReturnData Init(int size)
+    {
+        E.LoadMapReturnData info=new E.LoadMapReturnData();
+        E.DLL_PreInitMap_Editor(size,0,false,true,(byte*)&info);
+        if(info.errorCode!=1 || info.mapSize!=size) throw new IOException("Cannot initialize editor.");
+#if WIDE_RUNTIME
+        if(width>800 && sections==null)
+        {
+            Tick();
+            var runtime=WideRuntime.Open(Path.Combine(dir,"wide-runtime.bin"));
+            WidePathProbe.ReserveQueue();
+            if(width!=WideRuntime.Width) throw new InvalidOperationException("Runtime width mismatch.");
+            sections=new WideMapSections(runtime.Layer,width);
+        }
+#endif
+        return info;
+    }
+    private byte[] PathBytes(string filename) {return Encoding.Unicode.GetBytes(Path.Combine(dir,filename));}
+    private void Save(string filename,bool map)
+    {
+        byte[] path=PathBytes(filename);
+        fixed(byte* p=path)
+            if(E.DLL_SaveSaveGame(p,path.Length,mid,mid,mid,mid,false,false,map)<=0)
+                throw new IOException("Native save failed: "+filename);
+    }
+    private E.LoadMapReturnData Load(string filename,bool map)
+    {
+        E.LoadMapReturnData d=new E.LoadMapReturnData();
+        byte[] path=PathBytes(filename);
+        fixed(byte* p=path)
+            if(E.DLL_LoadSaveGame(p,path.Length,(byte*)&d,map)<=0 || d.mapSize!=width)
+                throw new IOException("Native load failed: "+filename);
+        return d;
+    }
+    private static int Offset(int x,int y)
+    {
+        E.LogicDebugInfo d=new E.LogicDebugInfo(); E.DLL_GetLayerDebug(x,y,(byte*)&d); return d.mapOfset;
+    }
+    private void Write()
+    {
+        Init(width); E.DLL_SetMPRandSeed(Seed()); Tick();
+        // Both calls are safe on the unpatched build. Refuse to issue any
+        // actions beyond the stock row table until lookup is demonstrably wide.
+        if(width>800 && Offset(900,399)==Offset(100,400))
+            throw new InvalidDataException("1600 blocked before keep placement: (900,399) aliases (100,400).");
+        string terrain=Path.Combine(dir,"terrain.txt");
+        if(File.Exists(terrain))
+        {
+            foreach(string line in File.ReadLines(terrain))
+            {
+                var stroke=line.Split(' ').Select(int.Parse).ToArray();
+                if(stroke.Length!=4 || !Inside(stroke[1],stroke[2]))
+                    throw new InvalidDataException("Invalid terrain stroke.");
+                E.DLL_StartMapAction(stroke[0]);
+                E.DLL_MapAction(stroke[0],stroke[1],stroke[2],stroke[3],1,false,false,1);
+                Tick();
+            }
+            Tick();
+        }
+        for(int i=0;i<6;i++)
+        {
+            E.DLL_SetEditorPlayer(i+1); Stamp(60,starts[i,0],starts[i,1],i+1);
+            if(width>800) Console.WriteLine("Editor submitted seat {0} at ({1},{2}).",i+1,starts[i,0],starts[i,1]);
+        }
+        if(width>800) CheckKeeps("Editor placement");
+        E.DLL_SetEditorPlayer(1);
+        for(int n=0;n<4;n++) Stamp((int)Enums.eMappers.MAPPER_PEOPLE_ARCHERS,starts[0,0]+10+n,starts[0,1]+16,1);
+        if(width>800) Console.WriteLine("Military before save: "+string.Join(" ",new Battlefield().Army(true).Select(u=>u.Owner+"/"+u.Type+"@"+u.X+","+u.Y)));
+        Save("six-keeps.map",true);
+    }
+    private void CheckResources()
+    {
+        string path=Path.Combine(dir,"terrain.txt");
+        if(!File.Exists(path)) return;
+        var totals=new Dictionary<int,int[]>();
+        var painted=new Dictionary<int,int[]>();
+        foreach(string line in File.ReadLines(path))
+        {
+            int[] stroke=line.Split(' ').Select(int.Parse).ToArray();
+            E.LogicDebugInfo tile=new E.LogicDebugInfo();
+            E.DLL_GetLayerDebug(stroke[1],stroke[2],(byte*)&tile);
+            bool present;
+            switch(stroke[0])
+            {
+                case 19: present=(tile.logic2_layer&16)!=0; break;
+                case 41: present=(tile.logic_layer&0x1000)!=0; break;
+                case 12: present=(tile.logic_layer&0x20000)!=0; break;
+                case 16: present=(tile.logic_layer&0x80000)!=0; break;
+                default: continue;
+            }
+            int tool=stroke[0];
+            int seat=Enumerable.Range(0,6).OrderBy(i=>Math.Pow(starts[i,0]-stroke[1],2)+Math.Pow(starts[i,1]-stroke[2],2)).First();
+            if(!totals.ContainsKey(tool)) { totals.Add(tool,new int[6]); painted.Add(tool,new int[6]); }
+            totals[tool][seat]++;
+            if(present) painted[tool][seat]++;
+        }
+        foreach(var entry in totals)
+        {
+            var counts=painted[entry.Key];
+            Console.WriteLine("Resource mapper {0}, loaded centers by seat: {1}.",entry.Key,string.Join(", ",counts));
+            for(int i=0;i<6;i++)
+                if(counts[i]<1 || counts[i]<entry.Value[i]*0.75) throw new IOException("Resource district is missing at keep "+(i+1));
+            double ratio=(double)(counts[0]+counts[1])/counts.Skip(2).Sum();
+            if(ratio<.9 || ratio>1.1) throw new IOException("Generated teams' resource totals differ by more than ten percent.");
+        }
+    }
+    private void Stamp(int tool,int x,int y,int seat)
+    {
+        E.DLL_StartMapAction(tool); E.DLL_MapAction(tool,x,y,0,seat,false,false,1);
+        E.DLL_MapAction(tool,x,y,0,seat,false,false,3); Tick();
+    }
+    private void Register()
+    {
+        var setup=E.initMultiplayerGame(true,new byte[0]);
+        for(int i=0;i<8;i++) setup.start_keep_location_order[i]=i<6?i:-10;
+        setup.advanced_skirmish_options=1; setup.starting_goods_level=3;
+        setup.fairness=3; setup.autosave=0; setup.advopt_pre_build=0;
+        E.setMultiplayerStartingData(setup); E.InitAIVLoading();
+        E.RegisterMPPlayer(1,"Player",1,true,-1);
+        for(int i=2;i<=6;i++)
+        {
+            E.RegisterSkirmishUser(i,0,0,i<=2?1:2);
+            AIVLoader.UploadDefaultAIV(0,i,false,false);
+        }
+    }
+    private void CheckKeeps(string when)
+    {
+        var keeps=new Battlefield().Buildings().Where(b=>b.Type>=40 && b.Type<=44).ToList();
+        int n=0;
+        for(int seat=1;seat<=6;seat++)
+            if(keeps.Count(b=>b.Owner==seat && Math.Abs(b.X-starts[seat-1,0])<=5 &&
+                Math.Abs(b.Y-starts[seat-1,1])<=5)==1) n++;
+        Console.WriteLine("{0}: {1}/6 occupied keeps at the requested world coordinates.",when,n);
+        if(n!=6) throw new InvalidDataException("Missing or misplaced keep. Live seats: "+string.Join("; ",
+            keeps.Select(b=>b.Owner+"@"+b.X+","+b.Y)));
+    }
+    private int Seed()
+    {
+        string file=Path.Combine(dir,"seed.txt");
+        return File.Exists(file) ? int.Parse(File.ReadAllText(file)) : 42;
+    }
+    internal bool Inside(int x,int y)
+    {
+        if(y<5 || y>=width-5) return false;
+        int left=mid-Math.Min(y+1,width-y);
+        return x>=left+5 && x<width-left-5;
+    }
+    private void Start()
+    {
+        Init(160); Load("six-keeps.map",true); CheckResources(); Register();
+        byte[] path=PathBytes("six-keeps.map"), name=Encoding.Unicode.GetBytes("six-keeps.map");
+        E.LoadMapReturnData d=new E.LoadMapReturnData();
+        fixed(byte* p=path,n=name) E.DLL_LoadMapToPlay(-1,p,path.Length,(byte*)&d,false,n,name.Length,false,-1,0,false);
+        if(d.errorCode!=1 || d.mapSize!=width || d.multiplayerMap!=1) throw new IOException("Skirmish launch failed.");
+        E.StartMultiplayerGame(false); E.DLL_SetMPRandSeed(Seed());
+        Console.WriteLine("Loaded lord registrations: {0}, {1}, {2}, {3}, {4}, {5}.",
+            d.computer_register0,d.computer_register1,d.computer_register2,d.computer_register3,d.computer_register4,d.computer_register5);
+#if WIDE_RUNTIME
+        if(width>800) WidePathProbe.RebuildNavigation();
+#endif
+        for(int i=0;i<110;i++) Tick();
+        CheckKeeps("Skirmish after reopening the map");
+    }
+#if WIDE_RUNTIME
+    internal static WideMatchProbe OpenMatch(string work,string savedGame)
+    {
+        var match=new WideMatchProbe(work,WideRuntime.Width);
+        if(savedGame==null) match.Start();
+        else
+        {
+            match.Init(160);
+            match.Register();
+            match.Load(savedGame,false);
+            WidePathProbe.RebuildNavigation();
+            match.Tick();
+        }
+        return match;
+    }
+    internal void Advance() { Tick(); }
+    internal bool Build(Crusader.Game.BuildOption building,int x,int y)
+    {
+        if(!Inside(x,y)) return false;
+        var board=new Battlefield();
+        var existing=new HashSet<int>(board.Buildings().Select(b=>b.Id));
+        E.DLL_StartMapAction((int)building.Mapper);
+        E.DLL_MapAction((int)building.Mapper,x,y,0,1,true,false,1);
+        for(int i=0;i<4;i++) Tick();
+        return board.Buildings().Any(b=>b.Owner==1 && b.Type==(int)building.Structure && !existing.Contains(b.Id) &&
+            Math.Abs(b.X-x)<=8 && Math.Abs(b.Y-y)<=8);
+    }
+    internal void CheckOpening()
+    {
+        var board=new Battlefield();
+        Console.WriteLine("Initial home structures: "+string.Join(", ",board.Buildings().Where(b=>b.Owner==1).Select(b=>b.Type+"@"+b.X+","+b.Y)));
+        if(!Build(Crusader.Game.BuildOption.Find("hovel"),mid-55,mid+12) ||
+           !Build(Crusader.Game.BuildOption.Find("granary"),mid-34,mid+24))
+            throw new IOException("Opening construction check failed.");
+        foreach(int frame in new[]{0,3000,10000})
+        {
+            for(int i=0;i<(frame==10000?7000:frame);i++) Tick();
+            Console.WriteLine("Opening frame {0}, structures per seat {1}, population {2}, food {3}, wood {4}, game clock {5}.",
+                frame,string.Join(", ",Enumerable.Range(1,6).Select(s=>board.Buildings().Count(b=>b.Owner==s))),
+                Economy().Population,Economy().Food,Economy().Stock(Enums.Goods.STORED_WOOD_PLANKS),Economy().Clock);
+        }
+        CheckKeeps("After 10000 opening ticks");
+    }
+    internal void SaveMatch(string target)
+    {
+        string tmp=Path.Combine(Path.GetDirectoryName(target),Guid.NewGuid().ToString("N")+".sav");
+        try
+        {
+            Save(tmp,false);
+            if(File.Exists(target)) File.Replace(tmp,target,null);
+            else File.Move(tmp,target);
+        }
+        finally { if(File.Exists(tmp)) File.Delete(tmp); }
+    }
+#endif
+    private void March(string phase)
+    {
+        Start();
+        if(phase=="keeps") { Save("six-keeps.sav",false); return; }
+        var board=new Battlefield();
+        var force=board.Army().Where(u=>u.Owner==1 && u.X<mid).OrderBy(u=>u.Id).Take(4).ToArray();
+        if(force.Length<2) throw new InvalidDataException("Need at least two player-owned field soldiers west of the boundary; found "+force.Length+".");
+        int[] ids=force.Select(u=>u.Id).ToArray();
+        int tx=mid+16, ty=starts[0,1]+20;
+        Console.WriteLine("Ground order: {0} soldiers from {1} to ({2},{3}); boundary x={4}.",
+            ids.Length,string.Join(" ",force.Select(u=>"("+u.X+","+u.Y+")")),tx,ty,mid);
+#if WIDE_RUNTIME
+        if(phase=="native") WidePathProbe.MoveGroup(force,tx,ty);
+        else
+#endif
+        GroundOrder(ids,tx,ty);
+        var serials=force.ToDictionary(u=>u.Id,u=>u.Serial);
+        var prev=force.ToDictionary(u=>u.Id,u=>u.X);
+        var crossed=new HashSet<int>();
+        for(int t=0;t<3600;t++)
+        {
+            Tick();
+            if(t%4!=0) continue;
+            var group=board.Army().Where(u=>u.Owner==1 && serials.ContainsKey(u.Id) && serials[u.Id]==u.Serial).ToList();
+            if(width>800 && (t==0 || t==100))
+            {
+                byte* unit=(byte*)Crusader.Game.GameBuild.RequireSupportedModule()+0x67e8400+ids[0]*0x490;
+                E.LogicDebugInfo targetTile=new E.LogicDebugInfo(); E.DLL_GetLayerDebug(tx,ty,(byte*)&targetTile);
+                Console.WriteLine("Tick {0}: order target {1},{2}, planned steps {3}, movement {4}, target connectivity {5}.",
+                    t,*(short*)(unit+0x744),*(short*)(unit+0x746),*(short*)(unit+0x754),*(short*)(unit+0x74e),((int*)&targetTile)[30]);
+            }
+            if(group.Count!=force.Length) throw new InvalidDataException("Lost a tracked soldier at tick "+t+
+                ". Last observed x="+string.Join(",",prev.Values)+". Surviving IDs="+string.Join(",",group.Select(u=>u.Id)));
+            foreach(var u in group)
+            {
+                if(Math.Abs(u.X-prev[u.Id])>6) throw new InvalidDataException("A soldier jumped across the map.");
+                if(prev[u.Id]<mid && u.X>=mid) crossed.Add(u.Id);
+                prev[u.Id]=u.X;
+            }
+            if(crossed.Count==force.Length && group.All(u=>u.X>=mid && u.Distance(tx,ty)<=7))
+            {
+                Console.WriteLine("All {0} tracked soldiers crossed and arrived by tick {1}.",force.Length,t+1);
+                CheckKeeps("After the crossing");
+                Save("six-keeps.sav",false);
+                File.WriteAllLines(Path.Combine(dir,"soldiers.txt"),group.Select(u=>u.Id+" "+u.Serial+" "+u.X+" "+u.Y));
+                return;
+            }
+        }
+        throw new InvalidDataException("Squad did not cross and reach the ordered destination.");
+    }
+    internal void GroundOrder(int[] ids,int tx,int ty)
+    {
+        if(ids.Length==0 || !Inside(tx,ty)) throw new ArgumentException("Invalid squad or destination.");
+        fixed(int* group=ids)
+        {
+            E.DLL_GameAction((int)Enums.GameActionCommand.CloseTroopsPanel,0,0,0);
+            E.DLL_TroopSelection(1,false,false,0,null,false,false,0,null,10,10,false,ids.Length,group); TickAt(-1,-1);
+            E.DLL_TroopSelection(2,false,false,ids.Length,group,true,true,0,null,200,200,false,0,null); TickAt(tx,ty);
+            E.DLL_TroopSelection(3,false,false,ids.Length,group,true,false,0,null,200,200,false,0,null); TickAt(tx,ty);
+            E.DLL_TroopSelection(0,false,false,0,null,false,false,0,null,220,220,false,0,null); TickAt(tx,ty);
+            if(ids.Any(id=>!HasSelection(id))) throw new InvalidDataException("Squad selection failed.");
+            E.DLL_TroopSelection(0,true,false,0,null,false,false,0,null,220,220,false,0,null); TickAt(tx,ty);
+            E.DLL_TroopSelection(0,false,true,0,null,false,false,0,null,220,220,false,0,null); TickAt(tx,ty);
+            E.DLL_TroopSelection(0,false,false,0,null,false,false,0,null,220,220,false,0,null);
+        }
+    }
+    private void Resume(bool checkKeepsOnly)
+    {
+        Init(160); Register(); Load("six-keeps.sav",false); Tick();
+        CheckKeeps("Fresh process after loading the match save");
+        if(checkKeepsOnly) return;
+        var army=new Battlefield().Army();
+        foreach(string line in File.ReadAllLines(Path.Combine(dir,"soldiers.txt")))
+        {
+            string[] s=line.Split(' '); int x=int.Parse(s[2]),y=int.Parse(s[3]);
+            if(!army.Any(u=>u.Owner==1 && u.Id==int.Parse(s[0]) && u.Serial==uint.Parse(s[1]) &&
+                u.X>=mid && u.Distance(x,y)<=2))
+                throw new InvalidDataException("Reload lost a tracked soldier or its world position.");
+        }
+        Console.WriteLine("Match save restored the same soldiers east of x={0}.",mid);
+    }
+}

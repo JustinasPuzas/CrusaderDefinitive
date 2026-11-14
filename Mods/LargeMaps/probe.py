@@ -6,21 +6,69 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import shutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, find_game, framework_dir
 
 
+def compile_engine(data, work, expanded=False, navigation=False, window=False, width=1600):
+    here = Path(__file__).resolve().parent
+    sources = ["EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs",
+               "NativeWidthProbe.cs", "WideSaveProbe.cs", "WideMapSections.cs", "WideMatchProbe.cs"]
+    exe = work / "EditorProbe.exe"
+    args = [str(framework_dir() / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
+    if expanded:
+        if navigation:
+            from wide_path import build_path_plan as build_plan
+        else:
+            from wide_runtime import build_plan
+        build_plan(data / "Plugins/x86_64/CrusaderDE.dll", work / "wide-runtime.bin", width)
+        args.append("/define:WIDE_RUNTIME")
+        if width == 3200:
+            args.append("/define:WIDE3200")
+        sources.extend(["WideRuntime.cs", "WidePathProbe.cs", "GroundOrderProbe.cs"])
+    if window:
+        args.extend(["/define:WIDE_PLAY", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll"])
+        sources.append("WidePlay.cs")
+    args.extend("/r:" + str(data / "Managed" / (name + ".dll")) for name in MANAGED)
+    args.extend(str(here / name) for name in sources)
+    subprocess.run(args + [str(p) for p in api_sources()], check=True)
+    return exe
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path)
+    parser.add_argument("--fixture-output", type=Path, help="Keep the map and match save in a new research folder after a passing match or keep check.")
     parser.add_argument("--size", type=int, choices=[800, 1600, 3200], action="append", help="Repeat to probe multiple widths.")
     parser.add_argument("--timeout", type=int, default=30, help="Maximum seconds per isolated native call.")
     kinds = parser.add_mutually_exclusive_group()
+    kinds.add_argument("--ground-order", action="store_true", help="Verify each soldier reaches its exact formation tile in the stock and 1600 maps.")
+    kinds.add_argument("--relocated", action="store_true", help="Check distant paint, keeps and archers in an isolated expanded editor.")
+    kinds.add_argument("--native-match", action="store_true", help="Run the AI skirmish, move four real soldiers using the native ground order, save and reopen the match.")
+    kinds.add_argument("--keeps", action="store_true", help="Round-trip six occupied 1600 keeps in a started match, across three processes.")
+    kinds.add_argument("--orders", action="store_true", help="Reopen the wide map and verify native move orders for four real archers.")
+    kinds.add_argument("--path", action="store_true", help="Verify a native route and every packed direction across x=800, with a blocked control.")
+    kinds.add_argument("--combined", action="store_true", help="Bind native terrain lookup and the serializer to the same 1600-wide tiles.")
+    kinds.add_argument("--match", action="store_true", help="Require a 2v4 map and match save, six keeps and a real squad crossing; defaults to stock control then 1600.")
+    kinds.add_argument("--wide-save", action="store_true", help="Round-trip 1600-wide native tile sections in two isolated processes.")
     kinds.add_argument("--geometry", action="store_true", help="Run the expanded native tile and rotation routines on private storage.")
     kinds.add_argument("--terrain", action="store_true", help="Paint, save and reopen the terrain project and a native editor viewport in separate processes.")
     kinds.add_argument("--native-width", action="store_true", help="Measure stock single-map indexing, save/load and six native skirmish keep positions.")
     args = parser.parse_args()
+    if args.native_match and args.size and args.size not in ([1600], [3200]):
+        parser.error("--native-match accepts one expanded width at a time.")
+    if args.fixture_output and (not (args.keeps or args.match or args.native_match) or args.fixture_output.exists()):
+        parser.error("--fixture-output needs a new folder and either --keeps or --match.")
+    if args.ground_order and 3200 in (args.size or []):
+        parser.error("--ground-order supports the stock 800 and 1600 formation fixtures.")
+    if args.match and 3200 in (args.size or []) and args.size != [3200]:
+        parser.error("Run the 3200 fixture separately so it uses the matching runtime.")
+    if args.wide_save and 800 in (args.size or []):
+        parser.error("Choose 1600 or 3200 for expanded save sections.")
+    if (args.combined or args.path or args.orders or args.keeps) and args.size:
+        parser.error("This runtime check uses 1600.")
     if os.name != "nt":
         parser.error("This probe requires 64-bit Windows and the installed game.")
     if not 1 <= args.timeout <= 120:
@@ -31,19 +79,36 @@ def main():
     native = data / "Plugins/x86_64/CrusaderDE.dll"
     if hashlib.sha256(native.read_bytes()).hexdigest() != NATIVE_SHA256:
         parser.error("Native DLL differs from the supported DE 2.8.2 build.")
-    compiler = framework_dir() / "csc.exe"
     source = Path(__file__).with_name("EditorProbe.cs")
     failed = False
     with tempfile.TemporaryDirectory(prefix="crusader-large-map-probe-") as temporary:
         work = Path(temporary)
         exe = work / "EditorProbe.exe"
-        refs = [data / "Managed" / (name + ".dll") for name in MANAGED]
         if not args.geometry:
-            subprocess.run([str(compiler), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)] +
-                           ["/r:" + str(ref) for ref in refs] +
-                           [str(source.with_name(n)) for n in ("EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs", "NativeWidthProbe.cs")] +
-                           [str(p) for p in api_sources()], check=True)
+            navigation = args.path or args.match or args.orders or args.keeps or args.native_match or args.ground_order
+            width = 3200 if (args.native_match or args.match) and args.size==[3200] else 1600
+            exe = compile_engine(data, work, args.relocated or args.combined or navigation, navigation, width=width)
         cases = args.size or [800, 1600, 3200]
+        if args.relocated:
+            cases = ["relocated"]
+        if args.match:
+            cases = [f"match-{width}-{phase}" for width in (args.size or [800, 1600])
+                     for phase in ("write", "march", "resume")]
+        if args.ground_order:
+            cases = [f"ground-order-{width}-{phase}" for width in (args.size or [800,1600])
+                     for phase in ("write","march","reload")]
+        if args.wide_save:
+            cases = [f"sections-{width}-{phase}" for width in (args.size or [1600]) for phase in ("write","read")]
+        if args.combined:
+            cases = ["combined-write", "combined-read"]
+        if args.path:
+            cases = ["path"]
+        if args.orders:
+            cases = ["match-1600-write","match-1600-order"]
+        if args.keeps:
+            cases = ["match-1600-write","match-1600-keeps","match-1600-reload-keeps"]
+        if args.native_match:
+            cases = [f"match-{width}-{phase}" for phase in ("write","native","resume")]
         if args.native_width:
             cases = [f"width-{width}" for width in cases]
         if args.terrain:
@@ -66,8 +131,12 @@ def main():
             except subprocess.TimeoutExpired:
                 print(f"Probe exceeded {args.timeout} seconds. Child process terminated.")
                 failed = True
-            if args.terrain and failed:
+            if (args.terrain or args.wide_save or args.match or args.combined or args.orders or args.keeps or args.native_match or args.ground_order) and failed:
                 break
+        if args.fixture_output and not failed:
+            args.fixture_output.mkdir(parents=True)
+            for name in ("six-keeps.map","six-keeps.sav"):
+                shutil.copyfile(work / name,args.fixture_output / name)
     return int(failed)
 
 

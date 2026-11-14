@@ -23,6 +23,42 @@ class Layout:
         self.end = self.rows + 12 * (width + 1)
 
 
+def patch_geometry_operands(width, old, new, operand, border_offset):
+    # Each address below is an instruction operand, relative to the stock
+    # module. Keep this list explicit: e.g. some 1600 constants mean 2*800.
+    for before, after, locations in [
+        (4*800**2, 4*width**2, [0x4bc42]),
+        (399, new.half-1, [0x4bc57]), (400, new.half, [0x4bc64]),
+        (798, width-2, [0x4bc73,0x59afc]), (799, width-1, [0x4bf27]),
+        (800, width, [0x4bccf,0x4bcdb,0x4bd46,0x4bd56,0x4bde2,0x4bf12,
+                      0x4bf9c,0x4bff9,0x4c019,0x4c029,0x4c059,0x4c09c,
+                      0x4c0de,0x4c0f5,0x4c127,0x4c163,0x4c16c,0x59af2,0x501c5,0x50206]),
+        (-800, -width, [0x4bdd7,0x4be29,0x4be77,0x4bebc,0x4befe,0x4bf4c,0x4bfb2]),
+        (1600, 2*width, [0x4bde9,0x4bed5,0x4bfb9,0x4c0b5]),
+        (801, width+1, [0x4bdf0,0x4bedc,0x4bfc0,0x4c0bc]),
+        (3204, 4*(width+1), [0x4bdfa,0x4bee6,0x4bfca,0x4c0c6]),
+        (320000, width*new.half, [0x4bcf2,0x4bf6b]),
+        (319200, width*(new.half-1), [0x4bd5e]),
+        (639200, width*(width-1), [0x4be48]),
+        (old.rotations//4, new.rotations//4, [0x4c072,0x4c108]),
+        (old.reverse, new.reverse, [0x501e3]),
+        (old.rows+4, new.rows+4, [0x4bc5e]),
+        (old.rows+8, new.rows+8, [0x501a0]),
+        (old.rows+12*400+4, new.rows+12*new.half+4, [0x4bce2]),
+        # Border flag offsets are relative to the terrain manager argument.
+        (0x898400, border_offset, [0x59aa3,0x59abf,0x59ae4,0x59b03,0x59b1b,0x59b35]),
+        (0x8983fc, border_offset-4, [0x59acb,0x59b27]),
+    ]:
+        for site in locations:
+            operand(site, before, after)
+    for delta, sites in [(0,[0x4bd8b,0x4be42,0x4be85,0x4bf22,0x4bf65,0x4c022]),
+                         (8,[0x4bd92]), (16,[0x4bd99]), (24,[0x4bda0]), (32,[0x4bd71])]:
+        for site in sites:
+            operand(site, old.rotations+delta, new.rotations+delta)
+    for delta, site in [(4,0x4bd6a),(0,0x4bd79),(8,0x4bd81)]:
+        operand(site, old.rows+800*12+delta, new.rows+width*12+delta)
+
+
 def run(native, width):
     if width not in (800, 1600, 3200) or C.sizeof(C.c_void_p) != 8:
         raise ValueError("Expected 64-bit Python and width 800, 1600 or 3200")
@@ -81,39 +117,7 @@ def run(native, width):
         relative(0x4bc51, 0x1a8d20, thunk, 0x4bc10, 0)
         relative(0x501b1, 0x48f71b0, flags, 0x50190, 0x700)
 
-        # Each address below is an instruction operand, relative to the stock
-        # module. Keep this list explicit: e.g. some 1600 constants mean 2*800.
-        for before, after, locations in [
-            (4*800**2, scratch_bytes, [0x4bc42]),
-            (399, new.half-1, [0x4bc57]), (400, new.half, [0x4bc64]),
-            (798, width-2, [0x4bc73,0x59afc]), (799, width-1, [0x4bf27]),
-            (800, width, [0x4bccf,0x4bcdb,0x4bd46,0x4bd56,0x4bde2,0x4bf12,
-                          0x4bf9c,0x4bff9,0x4c019,0x4c029,0x4c059,0x4c09c,
-                          0x4c0de,0x4c0f5,0x4c127,0x4c163,0x4c16c,0x59af2,0x501c5,0x50206]),
-            (-800, -width, [0x4bdd7,0x4be29,0x4be77,0x4bebc,0x4befe,0x4bf4c,0x4bfb2]),
-            (1600, 2*width, [0x4bde9,0x4bed5,0x4bfb9,0x4c0b5]),
-            (801, width+1, [0x4bdf0,0x4bedc,0x4bfc0,0x4c0bc]),
-            (3204, 4*(width+1), [0x4bdfa,0x4bee6,0x4bfca,0x4c0c6]),
-            (320000, width*new.half, [0x4bcf2,0x4bf6b]),
-            (319200, width*(new.half-1), [0x4bd5e]),
-            (639200, width*(width-1), [0x4be48]),
-            (old.rotations//4, new.rotations//4, [0x4c072,0x4c108]),
-            (old.reverse, new.reverse, [0x501e3]),
-            (old.rows+4, new.rows+4, [0x4bc5e]),
-            (old.rows+8, new.rows+8, [0x501a0]),
-            (old.rows+12*400+4, new.rows+12*new.half+4, [0x4bce2]),
-            # Run the edge initializer directly on the separate flags buffer.
-            (0x898400, 0, [0x59aa3,0x59abf,0x59ae4,0x59b03,0x59b1b,0x59b35]),
-            (0x8983fc, -4, [0x59acb,0x59b27]),
-        ]:
-            for site in locations:
-                operand(site, before, after)
-        for delta, sites in [(0,[0x4bd8b,0x4be42,0x4be85,0x4bf22,0x4bf65,0x4c022]),
-                             (8,[0x4bd92]), (16,[0x4bd99]), (24,[0x4bda0]), (32,[0x4bd71])]:
-            for site in sites:
-                operand(site, old.rotations+delta, new.rotations+delta)
-        for delta, site in [(4,0x4bd6a),(0,0x4bd79),(8,0x4bd81)]:
-            operand(site, old.rows+800*12+delta, new.rows+width*12+delta)
+        patch_geometry_operands(width, old, new, operand, 0)
 
         previous = C.c_uint()
         if not kernel.VirtualProtect(image, page, 0x20, C.byref(previous)):

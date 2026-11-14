@@ -1,6 +1,21 @@
 # Large Terrain Editor 0.2.0 for Crusader DE 2.8.2
 
-Paint a 1600- or 3200-wide terrain project through a movable 800-wide native editor view. Each project uses one set of world coordinates. The visible window can be exported as a normal 800-wide map. **Full-width skirmish gameplay is still experimental and fails the native acceptance checks below.** The separate procedural skirmish generator currently targets 800.
+Paint a 1600- or 3200-wide terrain project through a movable 800-wide native editor view. Each project uses one set of world coordinates. The visible window can be exported as a normal 800-wide map. The Steam skirmish generator exports 800-wide maps. Six Keeps Crossing has its own tactical window for full-width matches.
+
+## Play Six Keeps Crossing
+
+Double-click **Play Six Keeps 1600.cmd** in the project root. Select your four blue archers with **Select army** or drag a rectangle around them. Right-click just beyond the dotted x=800 line to send them across. The starting archers are at x=775–778. **Home** returns to the garrison, **Whole map** shows the six keeps, the wheel zooms and middle-drag pans. **Save** writes the match. Relaunch the same size and seed and choose **Yes** to continue.
+
+The launcher requires Windows, Python 3 and the installed DE 2.8.2 game. It opens a separate tactical view and runs the installed simulation in a private process. Each seed has a player and one Rat against four Rats. Keep positions and oasis shape vary with the seed. Each defender receives two home resource districts and each opposing seat gets one. The generator compares the teams' resources after reopening the native map. This measures starting supplies. Competitive balance and full-length AI behavior are still unverified.
+
+From the project root:
+
+```powershell
+py -3 -B Mods/LargeMaps/play_wide.py --size 1600 --seed 42
+py -3 -B Mods/LargeMaps/play_wide.py --size 3200 --seed 42
+```
+
+Maps and saves are kept under `%LOCALAPPDATA%/Crusader Mod Loader/Six Keeps Crossing/<size>/<seed>/`. Use the matching launcher for these native files. The Steam skirmish picker, Unity renderer, network multiplayer and F8 project export use different paths.
 
 ## Update from 0.1.2
 
@@ -44,3 +59,30 @@ The native-width check uses the **unmodified** engine. It requests the given wid
 The native editor and skirmish loader returned the requested width at all three sizes. The saved oversized files still use a simulation with aliased tile coordinates. Without a relocation of the backing layers, a large size field and a radar header cannot provide world-addressable playable terrain or a seeded six-player battlefield at those widths.
 
 For this DLL build the packed coordinate builder starts at RVA 0x4bc10, the terrain border initializer at 0x59a90 and the reverse lookup builder at 0x50190. A normal simulation path checks x and y against 799 at 0x10f0d and 0x10f21 and indexes a fixed grid with stride 800 at 0x10f2e. Native editor initialization at 0x5bccc iterates 320,800 packed positions. The managed renderer also declares RAW_MAP_SIZE=800, an 800Ã—800 height map and a 640,000-byte debug layer. These subsystems still need full-width integration before enabling skirmish export at 1600 or 3200.
+
+
+### 1600 native relocation experiment
+
+Run `py -3 -B Mods/LargeMaps/probe.py --relocated` on the supported Windows build.
+This starts a disposable native editor process. It verifies distant grass clicks and
+unchanged neighbors through the game's mapper and tick, places six owned keeps,
+and checks that four archer stamps turn into live units. The in-game F8 plugin
+uses its existing 800-wide viewport. The tactical launcher installs these changes in its own process.
+
+The native inspector reads expanded layers by original layer RVA.
+`WideRuntime.Open(plan)` builds the coordinate tables once after editor initialization.
+`Layer(stockRva, requiredBytes)` returns the same buffer to a native save-section
+binder in that process. The stock geometry builders are restored immediately after
+constructing the private grid so stock reload paths can rebuild their own storage.
+The native AI resource scan uses 320×320 coarse cells and enlarged queues.
+A grass click at (1520,800) saved in the map and produced two resource counts
+of 1 on skirmish load. The adjacent unpainted coarse cell at (1515,800) read 0.
+The game computes navigation links from each interior tile of the initial flat
+world. A distant open cell has eight links and component 1. Full AI economy
+behavior and component updates after changing the terrain still need validation.
+
+### Reproduce the crossings
+
+`probe.py --match --size 1600 --timeout 120` writes the map, starts the 2v4 skirmish, sends the ordinary ground right-click through native selection, and follows all four soldier IDs. A third process opens the resulting match save and checks all six keeps and the soldiers on the far side. Use `--size 3200` for the x=1600 crossing. `--ground-order` runs a separate test for exact final formation positions at 800 and 1600. `--wide-save --size 3200` exercises the native serializer and loader with markers in all 25 expanded tile sections.
+
+`play_wide.py --check --size 1600 --output <new-folder>` also exercises the tactical window's projection, box selection and right-click on the seeded map. The same check runs at 3200. Both sizes use private, enlarged native file buffers. Seed 42 passed on both widths, including saved soldier identities, positions and six occupied keeps. The width check on the stock engine above is a baseline.

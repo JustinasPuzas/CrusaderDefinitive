@@ -11,6 +11,7 @@ internal static class EditorProbe
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool SetDllDirectory(string path);
 
+    [STAThread]
     public static int Main(string[] args)
     {
         if (args.Length != 3) throw new ArgumentException("Expected game data path, temporary directory and probe mode.");
@@ -28,6 +29,37 @@ internal static class EditorProbe
     private static unsafe int Run(string data, string work, string mode)
     {
         E.sendPath(Path.Combine(data, "StreamingAssets"), Path.Combine(work, "auto.sav"), work);
+#if WIDE_RUNTIME
+        if(mode.StartsWith("ground-order-",StringComparison.Ordinal))
+        {
+            string[] pieces=mode.Split('-');
+            GroundOrderProbe.Run(work,int.Parse(pieces[2]),pieces[3]);
+            return 0;
+        }
+        if(mode=="relocated") { WideRuntime.Prove(work); return 0; }
+        if(mode=="path") { WidePathProbe.Run(work); return 0; }
+#endif
+#if WIDE_PLAY
+        if(mode=="opening") { WideMatchProbe.OpenMatch(work,null).CheckOpening(); return 0; }
+        if(mode=="play" || mode=="continue" || mode=="window-check")
+            return WidePlay.Open(work,mode);
+#endif
+        if (mode.StartsWith("combined-",StringComparison.Ordinal))
+        {
+            WideSaveProbe.Run(work,mode=="combined-write",true);
+            return 0;
+        }
+        if(mode.StartsWith("match-",StringComparison.Ordinal))
+        {
+            string[] parts=mode.Split('-');
+            return WideMatchProbe.Run(work,int.Parse(parts[1]),string.Join("-",parts,2,parts.Length-2));
+        }
+        if (mode.StartsWith("sections-",StringComparison.Ordinal))
+        {
+            string[] fields = mode.Split('-');
+            WideSaveProbe.Run(work, fields[2]=="write",false,int.Parse(fields[1]));
+            return 0;
+        }
         if (mode.StartsWith("terrain-", StringComparison.Ordinal))
             return EditorRoundTrip.Run(work, mode);
         if (mode.StartsWith("width-", StringComparison.Ordinal))
