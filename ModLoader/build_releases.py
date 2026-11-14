@@ -49,7 +49,9 @@ def build():
         archive(stage, "Captain Private Multiplayer.zip", captain + controller + shared + lords +
                 [ROOT / "Start Terra Adviser.cmd", ROOT / "Install Captain Duel.cmd", ROOT / "Remove Captain Duel.cmd"])
         archive(stage, "Crusader Mod Loader - Steam.zip", play + loader + captain + terrain + shared + lords + pages +
-                [p for p in skirmish if p.name != "Warden skirmish.html"] + [ROOT / "Crusader Mod Loader.cmd", marshal])
+                [p for p in skirmish if p.name != "Warden skirmish.html"] +
+                [ROOT / name for name in ("Crusader Mod Loader.cmd", "Play Six Keeps 1600.cmd",
+                                          "Edit Six Keeps 1600.cmd", "Play Six Keeps 3200.cmd")] + [marshal])
         for path in sorted(stage.iterdir()):
             os.replace(path, release / path.name)
             print(release / path.name)

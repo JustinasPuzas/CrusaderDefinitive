@@ -39,6 +39,9 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         {
             var match=new WideMatchProbe(dir,width);
             if(phase=="write") match.Write();
+#if WIDE_RUNTIME
+            else if(phase=="opening") { match.Start(); match.CheckOpening(); }
+#endif
             else if(phase=="order") match.VerifyEditorOrders();
             else if(phase=="march" || phase=="native" || phase=="keeps") match.March(phase);
             else if(phase=="resume" || phase=="reload-keeps") match.Resume(phase=="reload-keeps");
@@ -206,9 +209,11 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         int left=mid-Math.Min(y+1,width-y);
         return x>=left+5 && x<width-left-5;
     }
-    private void Start()
+    private void Start(bool verifyResources=false)
     {
-        Init(160); Load("six-keeps.map",true); CheckResources(); Register();
+        Init(160); Load("six-keeps.map",true);
+        if(verifyResources) CheckResources();
+        Register();
         byte[] path=PathBytes("six-keeps.map"), name=Encoding.Unicode.GetBytes("six-keeps.map");
         E.LoadMapReturnData d=new E.LoadMapReturnData();
         fixed(byte* p=path,n=name) E.DLL_LoadMapToPlay(-1,p,path.Length,(byte*)&d,false,n,name.Length,false,-1,0,false);
@@ -238,6 +243,51 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         return match;
     }
     internal void Advance() { Tick(); }
+    internal static WideMatchProbe OpenEditor(string work)
+    {
+        var editor=new WideMatchProbe(work,WideRuntime.Width);
+        editor.Init(160);
+        editor.Load("six-keeps.map",true);
+        editor.Tick();
+        E.DLL_SetEditorPlayer(1);
+        return editor;
+    }
+    internal void Paint(int tool,int x,int y,int size)
+    {
+        if(!Inside(x,y)) return;
+        E.DLL_StartMapAction(tool);
+        E.DLL_MapAction(tool,x,y,size,1,false,false,1);
+        Tick();
+    }
+    internal void SaveEditor()
+    {
+        Save("edited.map",true);
+        var checker=new System.Diagnostics.ProcessStartInfo {
+            FileName=System.Reflection.Assembly.GetExecutingAssembly().Location,
+            Arguments="\""+Environment.GetCommandLineArgs()[1]+"\" \""+dir+"\" validate-edit",
+            WorkingDirectory=dir,UseShellExecute=false,CreateNoWindow=true
+        };
+        using(var process=System.Diagnostics.Process.Start(checker))
+        {
+            if(!process.WaitForExit(120000)) { process.Kill(); throw new IOException("Map validation timed out."); }
+            if(process.ExitCode!=0) throw new IOException("Map validation failed.");
+        }
+        string target=File.ReadAllText(Path.Combine(dir,"map-target.txt")).Trim();
+        File.Replace(Path.Combine(dir,"edited.map"),target,target+".bak");
+    }
+    internal static void ValidateEditor(string work)
+    {
+        var editor=new WideMatchProbe(work,WideRuntime.Width);
+        editor.Init(160); editor.Load("edited.map",true); editor.CheckKeeps("Edited map");
+    }
+    internal static bool ResourceTile(int x,int y,int tool)
+    {
+        E.LogicDebugInfo tile=new E.LogicDebugInfo();
+        E.DLL_GetLayerDebug(x,y,(byte*)&tile);
+        if(tool==19) return (tile.logic2_layer&16)!=0;
+        int flag=tool==41?0x1000:tool==12?0x20000:0x80000;
+        return (tile.logic_layer&flag)!=0;
+    }
     internal bool Build(Crusader.Game.BuildOption building,int x,int y)
     {
         if(!Inside(x,y)) return false;
@@ -252,7 +302,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     internal void CheckOpening()
     {
         var board=new Battlefield();
-        Console.WriteLine("Initial home structures: "+string.Join(", ",board.Buildings().Where(b=>b.Owner==1).Select(b=>b.Type+"@"+b.X+","+b.Y)));
+        var initial=Enumerable.Range(1,6).Select(s=>board.Buildings().Count(b=>b.Owner==s)).ToArray();
         if(!Build(Crusader.Game.BuildOption.Find("hovel"),mid-55,mid+12) ||
            !Build(Crusader.Game.BuildOption.Find("granary"),mid-34,mid+24))
             throw new IOException("Opening construction check failed.");
@@ -264,6 +314,9 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
                 Economy().Population,Economy().Food,Economy().Stock(Enums.Goods.STORED_WOOD_PLANKS),Economy().Clock);
         }
         CheckKeeps("After 10000 opening ticks");
+        if(Economy().Population<=0 || Economy().Food<=0 ||
+           Enumerable.Range(2,5).Any(s=>board.Buildings().Count(b=>b.Owner==s)<=initial[s-1]))
+            throw new IOException("The player economy or an AI settlement failed to develop.");
     }
     internal void SaveMatch(string target)
     {
@@ -279,7 +332,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
 #endif
     private void March(string phase)
     {
-        Start();
+        Start(phase=="keeps");
         if(phase=="keeps") { Save("six-keeps.sav",false); return; }
         var board=new Battlefield();
         var force=board.Army().Where(u=>u.Owner==1 && u.X<mid).OrderBy(u=>u.Id).Take(4).ToArray();

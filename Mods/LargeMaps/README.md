@@ -4,11 +4,12 @@ Paint a 1600- or 3200-wide terrain project through a movable 800-wide native edi
 
 ## Play Six Keeps Crossing
 
-Double-click **Play Six Keeps 1600.cmd** in the project root. Select your four blue archers with **Select army** or drag a rectangle around them. Right-click just beyond the dotted x=800 line to send them across. The starting archers are at x=775�778. **Home** returns to the garrison, **Whole map** shows the six keeps, the wheel zooms and middle-drag pans. **Save** writes the match. Relaunch the same size and seed and choose **Yes** to continue.
+Double-click **Play Six Keeps 1600.cmd** in the project root. Select your four blue archers with **Select army** or drag a rectangle around them. Right-click just beyond the dotted x=800 line to send them across. The starting archers are at x=775–778. **Home** returns to the garrison, **Whole map** shows the six keeps, the wheel zooms and middle-drag pans. **Save** writes the match. Relaunch the same size and seed and choose **Yes** to continue.
 
 The launcher requires Windows, Python 3 and the installed DE 2.8.2 game. It opens a separate tactical view and runs the installed simulation in a private process. Each seed has a player and one Rat against four Rats. Keep positions and oasis shape vary with the seed. Each defender receives two home resource districts and each opposing seat gets one. The generator compares the teams' resources after reopening the native map. This measures starting supplies. Competitive balance and full-length AI behavior are still unverified.
 
-From the project root:
+The mod loader's **Six Keeps Crossing → Play 1600 map** opens the same window. **Edit Six Keeps 1600.cmd** opens the full-width map for that seed. Choose Oasis, Tree, Quarry stone or Iron and drag on the ground. **Save map** reopens the edited map in a second process to check its six keeps before replacing it. The previous file is saved as `six-keeps.map.bak`. Start a new match to play your edited map. A saved match carries its own terrain.**Play Six Keeps 3200.cmd** launches the 3200 version. Add `--seed 17` on the command line to choose another layout. To edit 3200, run `py -3 -B Mods/LargeMaps/play_wide.py --size 3200 --edit`.The opening test places a hovel and granary, advances the native simulation for 10,000 ticks and requires positive population and food, all five AI settlements to have expanded, and all six keeps to survive. Full-match AI behavior and competitive balance remain unverified.
+From the project root:
 
 ```powershell
 py -3 -B Mods/LargeMaps/play_wide.py --size 1600 --seed 42
@@ -58,7 +59,7 @@ The native-width check uses the **unmodified** engine. It requests the given wid
 
 The native editor and skirmish loader returned the requested width at all three sizes. The saved oversized files still use a simulation with aliased tile coordinates. Without a relocation of the backing layers, a large size field and a radar header cannot provide world-addressable playable terrain or a seeded six-player battlefield at those widths.
 
-For this DLL build the packed coordinate builder starts at RVA 0x4bc10, the terrain border initializer at 0x59a90 and the reverse lookup builder at 0x50190. A normal simulation path checks x and y against 799 at 0x10f0d and 0x10f21 and indexes a fixed grid with stride 800 at 0x10f2e. Native editor initialization at 0x5bccc iterates 320,800 packed positions. The managed renderer also declares RAW_MAP_SIZE=800, an 800×800 height map and a 640,000-byte debug layer. These subsystems still need full-width integration before enabling skirmish export at 1600 or 3200.
+For this DLL build the packed coordinate builder starts at RVA 0x4bc10, the terrain border initializer at 0x59a90 and the reverse lookup builder at 0x50190. A normal simulation path checks x and y against 799 at 0x10f0d and 0x10f21 and indexes a fixed grid with stride 800 at 0x10f2e. Native editor initialization at 0x5bccc iterates 320,800 packed positions. The managed renderer also declares RAW_MAP_SIZE=800, an 800Ã—800 height map and a 640,000-byte debug layer. These subsystems still need full-width integration before enabling skirmish export at 1600 or 3200.
 
 
 ### 1600 native relocation experiment
@@ -74,7 +75,7 @@ The native inspector reads expanded layers by original layer RVA.
 `Layer(stockRva, requiredBytes)` returns the same buffer to a native save-section
 binder in that process. The stock geometry builders are restored immediately after
 constructing the private grid so stock reload paths can rebuild their own storage.
-The native AI resource scan uses 320�320 coarse cells and enlarged queues.
+The native AI resource scan uses 320×320 coarse cells and enlarged queues.
 A grass click at (1520,800) saved in the map and produced two resource counts
 of 1 on skirmish load. The adjacent unpainted coarse cell at (1515,800) read 0.
 The game computes navigation links from each interior tile of the initial flat

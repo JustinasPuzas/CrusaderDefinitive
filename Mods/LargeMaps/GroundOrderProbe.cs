@@ -28,6 +28,10 @@ internal sealed unsafe class GroundOrderProbe : NativeMapSession
         switch (phase)
         {
             case "write": probe.Write(); break;
+            case "paint": probe.Write(true); break;
+            case "editor": probe.ReadResources(true); break;
+            case "play": probe.ReadResources(false); break;
+            case "saved": probe.ReadSavedResources(); break;
             case "march": probe.March(); break;
             case "reload": probe.Resume(); break;
             default: throw new ArgumentException("Unknown ground order phase " + phase);
@@ -68,7 +72,7 @@ internal sealed unsafe class GroundOrderProbe : NativeMapSession
     {
         E.LogicDebugInfo d=new E.LogicDebugInfo(); E.DLL_GetLayerDebug(x,y,(byte*)&d); return d.mapOfset;
     }
-    private void Write()
+    private void Write(bool resources = false)
     {
         Init(width); E.DLL_SetMPRandSeed(42); Tick();
         // Both calls are safe on the unpatched build. Refuse to issue any
@@ -84,6 +88,12 @@ internal sealed unsafe class GroundOrderProbe : NativeMapSession
         E.DLL_SetEditorPlayer(1);
         for(int n=0;n<4;n++) Stamp((int)Enums.eMappers.MAPPER_PEOPLE_ARCHERS,starts[0,0]+10+n,starts[0,1]+16,1);
         CheckArchers(new Battlefield());
+        if (resources)
+        {
+            var brushes = new ResourceBrushProbe(width, starts);
+            brushes.Paint();
+            brushes.Verify("After painting");
+        }
         Save("six-keeps.map",true);
     }
     private void Stamp(int tool,int x,int y,int seat)
@@ -122,7 +132,7 @@ internal sealed unsafe class GroundOrderProbe : NativeMapSession
         return archers;
     }
 
-    private void March()
+    private void OpenSkirmish()
     {
         Init(160);
         Load("six-keeps.map", true);
@@ -138,7 +148,40 @@ internal sealed unsafe class GroundOrderProbe : NativeMapSession
         if (width > 800) WidePathProbe.RebuildNavigation();
         for (int i = 0; i < 110; i++) Tick();
         CheckKeeps("Skirmish after reopening the map");
+    }
 
+    private void ReadResources(bool editor)
+    {
+        if (editor)
+        {
+            Init(160);
+            Load("six-keeps.map", true);
+            Tick();
+            CheckKeeps("Editor reload");
+        }
+        else OpenSkirmish();
+        var brushes = new ResourceBrushProbe(width, starts);
+        brushes.Verify(editor ? "Editor reload" : "Skirmish startup");
+        if (!editor)
+        {
+            brushes.VerifyResourceScan();
+            Save("six-keeps.sav", false);
+        }
+    }
+
+    private void ReadSavedResources()
+    {
+        Init(160);
+        Register();
+        Load("six-keeps.sav", false);
+        Tick();
+        CheckKeeps("Skirmish save reload");
+        new ResourceBrushProbe(width, starts).Verify("Skirmish save reload");
+    }
+
+    private void March()
+    {
+        OpenSkirmish();
         var board = new Battlefield();
         var archers = CheckArchers(board);
         int tx = mid + 26, ty = mid - 6;

@@ -27,7 +27,7 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
         args.append("/define:WIDE_RUNTIME")
         if width == 3200:
             args.append("/define:WIDE3200")
-        sources.extend(["WideRuntime.cs", "WidePathProbe.cs", "GroundOrderProbe.cs"])
+        sources.extend(["WideRuntime.cs", "WidePathProbe.cs", "GroundOrderProbe.cs", "ResourceBrushProbe.cs"])
     if window:
         args.extend(["/define:WIDE_PLAY", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll"])
         sources.append("WidePlay.cs")
@@ -44,6 +44,7 @@ def main():
     parser.add_argument("--size", type=int, choices=[800, 1600, 3200], action="append", help="Repeat to probe multiple widths.")
     parser.add_argument("--timeout", type=int, default=30, help="Maximum seconds per isolated native call.")
     kinds = parser.add_mutually_exclusive_group()
+    kinds.add_argument("--resources", action="store_true", help="Compare native brush footprints and AI resource counts before and after reload.")
     kinds.add_argument("--ground-order", action="store_true", help="Verify each soldier reaches its exact formation tile in the stock and 1600 maps.")
     kinds.add_argument("--relocated", action="store_true", help="Check distant paint, keeps and archers in an isolated expanded editor.")
     kinds.add_argument("--native-match", action="store_true", help="Run the AI skirmish, move four real soldiers using the native ground order, save and reopen the match.")
@@ -61,8 +62,8 @@ def main():
         parser.error("--native-match accepts one expanded width at a time.")
     if args.fixture_output and (not (args.keeps or args.match or args.native_match) or args.fixture_output.exists()):
         parser.error("--fixture-output needs a new folder and either --keeps or --match.")
-    if args.ground_order and 3200 in (args.size or []):
-        parser.error("--ground-order supports the stock 800 and 1600 formation fixtures.")
+    if (args.resources or args.ground_order) and 3200 in (args.size or []):
+        parser.error("This stock comparison uses the 800 and 1600 fixtures.")
     if args.match and 3200 in (args.size or []) and args.size != [3200]:
         parser.error("Run the 3200 fixture separately so it uses the matching runtime.")
     if args.wide_save and 800 in (args.size or []):
@@ -85,7 +86,7 @@ def main():
         work = Path(temporary)
         exe = work / "EditorProbe.exe"
         if not args.geometry:
-            navigation = args.path or args.match or args.orders or args.keeps or args.native_match or args.ground_order
+            navigation = args.path or args.match or args.orders or args.keeps or args.native_match or args.ground_order or args.resources
             width = 3200 if (args.native_match or args.match) and args.size==[3200] else 1600
             exe = compile_engine(data, work, args.relocated or args.combined or navigation, navigation, width=width)
         cases = args.size or [800, 1600, 3200]
@@ -97,6 +98,9 @@ def main():
         if args.ground_order:
             cases = [f"ground-order-{width}-{phase}" for width in (args.size or [800,1600])
                      for phase in ("write","march","reload")]
+        if args.resources:
+            cases = [f"resource-brush-{width}-{phase}" for width in (args.size or [800,1600])
+                     for phase in ("paint","editor","play","saved")]
         if args.wide_save:
             cases = [f"sections-{width}-{phase}" for width in (args.size or [1600]) for phase in ("write","read")]
         if args.combined:
@@ -131,7 +135,7 @@ def main():
             except subprocess.TimeoutExpired:
                 print(f"Probe exceeded {args.timeout} seconds. Child process terminated.")
                 failed = True
-            if (args.terrain or args.wide_save or args.match or args.combined or args.orders or args.keeps or args.native_match or args.ground_order) and failed:
+            if (args.terrain or args.wide_save or args.match or args.combined or args.orders or args.keeps or args.native_match or args.ground_order or args.resources) and failed:
                 break
         if args.fixture_output and not failed:
             args.fixture_output.mkdir(parents=True)

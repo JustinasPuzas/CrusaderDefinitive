@@ -36,6 +36,13 @@ def terrain(seed, width):
         for dy in ([-34, 34] if seat < 2 else [34]):
             for x, y in patch:
                 yield 19, cx + side * 29 + x, cy + dy + y, 1
+            for x in range(-7,8,3):
+                for y in range(-5,6,3):
+                    yield 41, cx + side * 47 + x, cy + dy + y, 1
+            for tool, offset in ((12,58),(16,73)):
+                for x in (-2,0,2):
+                    for y in (-2,0,2):
+                        yield tool, cx + side * offset + x, cy + dy + y, 1
 
 
 def play(args):
@@ -43,7 +50,7 @@ def play(args):
         raise ValueError("Choose a seed between 0 and 2147483647.")
     data = (args.game or find_game()).resolve() / (GAME_NAME + "_Data")
     folder = args.output or Path(os.environ["LOCALAPPDATA"]) / "Crusader Mod Loader" / "Six Keeps Crossing"
-    folder = folder.resolve() / str(args.size) / str(args.seed)
+    folder = folder.absolute() / str(args.size) / str(args.seed)
     folder.mkdir(parents=True, exist_ok=True)
     map_file = folder / "six-keeps.map"
     saved_game = folder / "six-keeps.sav"
@@ -61,6 +68,7 @@ def play(args):
         (work / "terrain.txt").write_text("".join(" ".join(map(str, stroke)) + "\n"
                                                  for stroke in terrain(args.seed,args.size)), encoding="ascii")
         (work / "save-path.txt").write_text(str(saved_game), encoding="utf-8")
+        (work / "map-target.txt").write_text(str(map_file), encoding="utf-8")
         def run(mode, timeout=None):
             subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=timeout)
         if not map_file.exists():
@@ -70,7 +78,15 @@ def play(args):
             (work / "publish.map").rename(map_file)
         else:
             shutil.copyfile(map_file, work / map_file.name)
-        if args.opening:
+        if args.prepare:
+            print("Ready:", map_file)
+        elif args.edit_check:
+            run("edit-check",180)
+            shutil.copyfile(map_file, work / map_file.name)
+            run("edit-verify",180)
+        elif args.edit:
+            run("edit")
+        elif args.opening:
             run("opening", 180)
         elif args.check:
             if saved_game.exists():
@@ -91,8 +107,11 @@ if __name__ == "__main__":
     parser.add_argument("--game", type=Path)
     parser.add_argument("--output", type=Path, help="Map and save directory")
     checks=parser.add_mutually_exclusive_group()
+    checks.add_argument("--prepare", action="store_true", help="Generate and validate this map without opening the window")
     checks.add_argument("--check", action="store_true", help="Exercise the tactical window controls in a new output directory")
     checks.add_argument("--opening", action="store_true", help="Inspect the opening economy after 10000 ticks")
+    checks.add_argument("--edit", action="store_true", help="Open the full-width terrain editor for this seed")
+    checks.add_argument("--edit-check", action="store_true", help="Paint and reload a tile across the center line")
     try:
         play(parser.parse_args())
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:

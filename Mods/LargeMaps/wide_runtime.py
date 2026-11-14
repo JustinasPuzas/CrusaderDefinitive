@@ -91,13 +91,18 @@ def build_plan(native, output, width=1600):
     # Only audited routines in the click -> event 0x15 -> post-tick write
     # path. Never globally replace constants shared with unrelated systems.
     ranges = [(0x839d0,0x83ca3), (0x111d0,0x11507), (0x6fe90,0x709a0),
-              (0x6a620,0x6a780), (0xe3360,0xe3590), (0x7ae50,0x7b032),
+              (0x6a620,0x6a780), (0xe3360,0xe3448), (0x7ae50,0x7b032),
               (0xd86f0,0xd90d0), (0xe3b90,0xe4307)]
     values = {GRID+STOCK.rows+8:plan.grid+world.rows+8,
               GRID+STOCK.reverse:plan.grid+world.reverse,
               GRID+STOCK.mask:plan.grid+world.mask,
               STOCK.rows+8:world.rows+8}
     values.update(plan.layers)
+    # The settlement cache validates its keep, camp, stockpile and production
+    # slots against the structure occupying each building's packed tile.
+    plan.operand(0xcc21e,0x4b6aa50,plan.layers[0x4b6aa50])
+    plan.operand(0x69738,STOCK.mask,plan.grid+world.mask-GRID)
+    plan.operand(0x6979a,STOCK.mask,plan.grid+world.mask-GRID)
     values.update({rva-MANAGER:new-MANAGER for rva,new in plan.layers.items()})
     for start,end in ranges:
         for old,new in values.items():
@@ -121,6 +126,44 @@ def build_plan(native, output, width=1600):
     neighbors = ARENA+plan.size
     plan.size += 32*width
     plan.relative(0xd9111,MANAGER,neighbors)
+    # The size-N brush enumerator reads neighbor offsets directly through
+    # the manager pointer. Its visited and terrain layers share that base.
+    for site in (0xe344f,0xe350d):
+        plan.relative(site,MANAGER,neighbors)
+    for layer,sites in ((0x52c2550,(0xe3465,0xe34c4,0xe34d8)),(0x48f71b0,(0xe3489,))):
+        for site in sites:
+            plan.operand(site,layer-MANAGER,plan.layers[layer]-neighbors)
+    plan.operand(0xe33ce,2*STOCK.cells,2*world.cells)
+
+    # Tree placement checks the area around the trunk, allocates an organism,
+    # and marks its footprint. The object pool keeps its original capacity.
+    plant_sites = [
+        (STOCK.width-1, width-1, (0x6e2dd,0x6e2e9,0xf3834,0xf3840)),
+        (STOCK.width, width, (0x6e2f6,0xf384d)),
+        (GRID+STOCK.mask, plan.grid+world.mask, (0x6e310,0xf385f)),
+        (GRID+STOCK.rows+8, plan.grid+world.rows+8, (0x6e355,0xf38bc,0x1074b8,0x595a1)),
+        (STOCK.cells-1, world.cells-1, (0xf391e,)),
+        (2*STOCK.cells, 2*world.cells, (0xf3896,)),
+        (MANAGER, neighbors, (0xf3957,)),
+    ]
+    for layer,sites in ((0x48f71b0,(0x6e374,0x6e3c6,0x6e481,0x6e497,0x595fd,0x5961c)),
+                        (0x4ace010,(0x6e3ef,0x6e4ab))):
+        plant_sites.append((layer-MANAGER,plan.layers[layer]-MANAGER,sites))
+    for layer,sites in ((0x5225b10,(0xf38d0,0xf3929,0xf39dc)),
+                        (0x52c2550,(0xf38e4,0xf3966,0xf39e9)),
+                        (0x4ace010,(0xf3978,)),(0x48f71b0,(0xf39c6,)),(0x485a770,(0x1074ec,))):
+        plant_sites.append((layer,plan.layers[layer],sites))
+    for before,after,sites in plant_sites:
+        for site in sites:
+            plan.operand(site,before,after)
+    plan.relative(0xf3883,0x52c2550,plan.layers[0x52c2550])
+    # Both editor initialization and map-to-play reset the search generation.
+    # Clear the matching visited layer or a reused generation can invalidate
+    # a healthy tree when the loader checks the area around its trunk.
+    for site in (0x5bd89,0x71728):
+        plan.relative(site,0x52c2550,plan.layers[0x52c2550])
+    for site in (0x5bda2,0x71741):
+        plan.operand(site,2*STOCK.cells,2*world.cells)
     for start,end in [(0xd86f0,0xd90d0),(0xe3b90,0xe4307)]:
         for delta in range(0,32,4):
             old=MANAGER+delta
@@ -133,7 +176,14 @@ def build_plan(native, output, width=1600):
                  (0x7b060,0x7b5c4),(0xeb9a0,0xec12c),(0xd0630,0xd097c),
                  (0x93750,0x93e18),(0x118ca0,0x118dee),(0x17fef0,0x18042a),
                  (0x1909a0,0x190b2b),(0x19a240,0x19a4fa),(0xde0c0,0xde69e),
-                 (0x18be50,0x18bf18),(0x182470,0x182ade),(0x182b00,0x184fcc)]
+                 (0x18be50,0x18bf18),(0x182470,0x182ade),(0x182b00,0x184fcc),
+                 (0x53d00,0x54cb1),(0x57080,0x572a1),(0x51790,0x52266),
+                 (0x52270,0x539ac),(0x5036a,0x504da),(0x50533,0x50616),
+                 (0x696d0,0x69847),(0x628f0,0x62aa8),(0x61fc0,0x6223d),(0x79ab0,0x79b83)]
+    # The AI validates a candidate castle site against the live layout layer.
+    for field in (0x53d84,0x53f61,0x5402c,0x54074,0x541bd,0x54247,0x542cb,0x54357):
+        plan.relative(field,0x5cdae6f,plan.layers[0x5cdae70]-1)
+    plan.relative(0x543cc,0x5cdae71,plan.layers[0x5cdae70]+1)
     for start,end in keep_ranges:
         rules = dict(values)
         # In these routines the engine header remains stock. Redirect only
@@ -174,11 +224,20 @@ def build_plan(native, output, width=1600):
     for delta in range(48):
         coarse_rules[0x5b830+delta]=records-owner+delta
     coarse_rules[0x5b818]=records-owner-24
-    for start,end in [(0x55fe0,0x565fe), (0x575b0,0x57b7d)]:
+    for start,end in [(0x55fe0,0x565fe), (0x575b0,0x57b7d), (0x57b80,0x58f89)]:
         region=plan.text[start-plan.start:end-plan.start]
         for old,new in coarse_rules.items():
             for hit in re.finditer(re.escape(struct.pack("<i",old)),region):
                 plan.operand(start+hit.start(),old,new)
+    # The castle planners use the same coarse records and flood queues.
+    start,end=0x57b80,0x58f89
+    region=plan.text[start-plan.start:end-plan.start]
+    for hit in re.finditer(rb"[\x48\x49]\xc1[\xe0-\xe7]\x05",region):
+        site=start+hit.start()
+        old=struct.unpack_from("<i",plan.text,site-plan.start)[0]
+        plan.operand(site,old,old+(shift_delta<<24))
+    for hit in re.finditer(rb"\x81[\xf8-\xff]\x9f\x00\x00\x00",region):
+        plan.operand(start+hit.end()-4,159,coarse-1)
     # The second flood is used by the AI placement search on ordinary ticks.
     for site in (0x577f9,0x57805):
         plan.operand(site,158,coarse-2)

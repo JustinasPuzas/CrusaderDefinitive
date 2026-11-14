@@ -87,6 +87,15 @@ class WebLibraryTests(unittest.TestCase):
             generate.assert_called_once_with(self.install.game, target.parent, "2v4", 147)
         self.assertEqual(self.action("generate", key="map-generator", preset="2v4", seed="-7")[0], 400)
 
+    def test_wide_map_launches_with_selected_game(self):
+        entries = {m["key"]: m for m in self.request("GET", self.server.prefix + "api/state")[1]["mods"]}
+        self.assertEqual(entries["six-keeps"]["action"], "play-wide")
+        with patch("app.subprocess.Popen") as launch:
+            self.assertEqual(self.action("play-wide", key="six-keeps")[0], 200)
+            command=launch.call_args.args[0]
+            self.assertEqual(Path(command[2]).name,"play_wide.py")
+            self.assertEqual(command[-2:],["--game",str(self.install.game)])
+
     def test_mod_page_fallback_and_directory_boundaries(self):
         base = self.server.prefix
         entries = {m["key"]: m for m in self.request("GET", base + "api/state")[1]["mods"]}

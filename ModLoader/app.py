@@ -34,6 +34,8 @@ ACTIONS = {
 def mod_action(mod, status):
     if mod.key == "map-generator" and status == "Ready":
         return "generate"
+    if mod.key == "six-keeps" and status == "Ready":
+        return "play-wide"
     return ACTIONS[status]
 
 
@@ -140,6 +142,12 @@ class LibraryWindow:
                             "--replay", str(replay), "--open-replay"], check=True,
                            creationflags=subprocess.CREATE_NO_WINDOW)
             return {"message": "Skirmish complete. Your battle replay is open."}
+        if name == "play-wide":
+            python = Path(sys.executable).with_name("python.exe")
+            subprocess.Popen([str(python), "-B", str(ROOT / "Mods/LargeMaps/play_wide.py"),
+                              "--game", str(self.install.game)], cwd=ROOT,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+            return {"message": "Starting Six Keeps Crossing."}
         self.install.change(mod, name == "enable")
         return {"message": mod.title + (" enabled." if name == "enable" else " disabled.")}
 

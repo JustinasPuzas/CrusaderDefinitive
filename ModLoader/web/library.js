@@ -7,9 +7,10 @@ const illustrations = {
   "hard-lords": ["lords", "crown", "Custom lords", "Face the Iron Warden, the Kestrel, and the Sapper in Custom Skirmish."],
   terrain: ["terrain", "map", "Editor plugin", "Paint grass and dirt across a 1,600-tile terrain project in the map editor."],
   "map-generator": ["terrain", "map", "Standalone tool", "Generate a seeded skirmish map for two, four, or six players."],
+  "six-keeps": ["terrain", "flag", "Standalone tool", "Play a 2v4 skirmish across a 1,600-tile battlefield."],
   skirmish: ["skirmish", "flag", "Standalone tool", "Pit the Captain against the Iron Warden and watch the battle replay."],
 };
-const labels = {generate:"Generate map",enable:"Enable mod", disable:"Disable mod", run:"Run skirmish", locations:"Show file locations", folder:"Choose game folder"};
+const labels = {"play-wide":"Play 1600 map", generate:"Generate map",enable:"Enable mod", disable:"Disable mod", run:"Run skirmish", locations:"Show file locations", folder:"Choose game folder"};
 let state = null;
 let view = "library";
 let filter = "all";

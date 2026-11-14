@@ -176,6 +176,10 @@ def builtins():
             "Simulate the Captain against the Iron Warden with the installed game engine.",
             "Run the skirmish to generate Latest skirmish.html and open the battle replay in your browser.",
             page=folder_page(ROOT / "Mods/PlayerSkirmish/modpage")),
+        Mod("six-keeps", "Six Keeps Crossing", "Standalone tool",
+            "Play a seeded 2v4 on a 1600-wide battlefield in a separate tactical window.",
+            "Select army and right-click to move. Save and relaunch to continue. "
+            "Use Edit Six Keeps 1600.cmd to paint the map, or Play Six Keeps 3200.cmd for the larger field."),
         Mod("map-generator", "Skirmish Map Generator", "Standalone tool",
             "Generate an 800-wide battlefield with mirrored starts for 1v1 or 2v2, or give two defenders "
             "a second economy each against four attackers.",

@@ -29,6 +29,10 @@ internal sealed class WidePlay : Form
     private Point down;
     private PointF origin;
     private bool selecting, panning;
+    private readonly bool editing;
+    private bool painting, dirty;
+    private int brush=19, brushSize=3;
+    private Point lastPaint;
     private Point? target;
     private BuildOption build;
     private readonly string saveFile;
@@ -44,6 +48,7 @@ internal sealed class WidePlay : Form
     {
         Application.EnableVisualStyles();
         string saveFile=File.ReadAllText(Path.Combine(work,"save-path.txt")).Trim();
+        bool editing=mode.StartsWith("edit",StringComparison.Ordinal);
         bool resume=mode=="continue";
         if(mode=="play" && File.Exists(saveFile))
         {
@@ -52,17 +57,44 @@ internal sealed class WidePlay : Form
             if(choice==DialogResult.Cancel) return 0;
             resume=choice==DialogResult.Yes;
         }
-        var game=WideMatchProbe.OpenMatch(work,resume?saveFile:null);
-        using(var window=new WidePlay(game,saveFile))
+        var game=editing?WideMatchProbe.OpenEditor(work):WideMatchProbe.OpenMatch(work,resume?saveFile:null);
+        if(mode=="edit-verify")
         {
+            VerifyEditTiles();
+            return 0;
+        }
+        using(var window=new WidePlay(game,saveFile,editing))
+        {
+            if(mode=="edit-check")
+            {
+                int[] tools={19,41,12,16};
+                for(int i=0;i<tools.Length;i++) {
+                    window.brush=tools[i]; window.PaintAt(new Point(Center+126+i*15,Center+12));
+                }
+                window.brush=19; window.PaintAt(new Point(Center+16,Center+24));
+                window.PaintLine(new Point(Center+44,Center+24));
+                VerifyEditTiles();
+                window.SaveEdits();
+                return 0;
+            }
             if(mode=="window-check") return window.VerifyWindow();
             Application.Run(window);
         }
         return 0;
     }
-    private WidePlay(WideMatchProbe session,string savePath)
+    private static void VerifyEditTiles()
     {
-        game=session; saveFile=savePath;
+        int[] tools={19,41,12,16};
+        for(int i=0;i<tools.Length;i++)
+            if(!WideMatchProbe.ResourceTile(Center+126+i*15,Center+12,tools[i]))
+                throw new IOException("Editor resource check failed for mapper "+tools[i]);
+        for(int x=Center+16;x<=Center+44;x++)
+            if(!WideMatchProbe.ResourceTile(x,Center+24,19)) throw new IOException("Gap in the saved brush stroke.");
+        Console.WriteLine("Editor grass, tree, quarry and iron present beyond x="+Center);
+    }
+    private WidePlay(WideMatchProbe session,string savePath,bool editor)
+    {
+        game=session; saveFile=savePath; editing=editor;
         cx=Center+31; cy=Center;
         Text="Six Keeps Crossing   ·   "+MapSize+"   ·   2 vs 4";
         ClientSize=new Size(1080,720); MinimumSize=new Size(740,500);
@@ -92,23 +124,56 @@ internal sealed class WidePlay : Form
             try { game.SaveMatch(saveFile); status.Text="Saved at "+DateTime.Now.ToShortTimeString(); }
             catch(IOException ex) { status.Text=ex.Message; } });
         tools.Items.Add(economy);
+        if(editing)
+        {
+            Text="Edit Six Keeps Crossing   ·   "+MapSize;
+            foreach(ToolStripItem item in tools.Items)
+                if(item.Text!="Home" && item.Text!="Whole map") item.Visible=false;
+            var brushes=new ToolStripDropDownButton("Oasis");
+            var options=new Dictionary<string,int>{{"Oasis",19},{"Tree",41},{"Quarry stone",12},{"Iron",16}};
+            foreach(var entry in options) {
+                var choice=entry;
+                brushes.DropDownItems.Add(choice.Key,null,delegate { brush=choice.Value; brushes.Text=choice.Key; });
+            }
+            tools.Items.Add(brushes);
+            var radius=new ToolStripDropDownButton("Brush 3");
+            foreach(int n in new[]{1,3,5,9})
+            {
+                int size=n;
+                radius.DropDownItems.Add(size.ToString(),null,delegate { brushSize=size; radius.Text="Brush "+size; });
+            }
+            tools.Items.Add(radius);
+            tools.Items.Add("Save map",null,delegate {
+                try { SaveEdits(); } catch(IOException ex) { status.Text=ex.Message; } });
+            FormClosing+=delegate(object sender,FormClosingEventArgs e) {
+                if(!dirty) return;
+                var answer=MessageBox.Show("Save the changes to this map?","Six Keeps Crossing",
+                    MessageBoxButtons.YesNoCancel);
+                if(answer==DialogResult.Cancel) e.Cancel=true;
+                if(answer==DialogResult.Yes)
+                    try { SaveEdits(); } catch(IOException ex) { status.Text=ex.Message; e.Cancel=true; }
+            };
+        }
         var footer=new Panel { Dock=DockStyle.Bottom,Height=34 };
         footer.Controls.Add(status);
         Controls.Add(board); Controls.Add(footer); Controls.Add(tools);
         KeyPreview=true;
         KeyDown+=delegate(object s,KeyEventArgs e) {
             if(e.KeyCode==Keys.Escape) { build=null; selected.Clear(); Message(); board.Invalidate(); }
-            if(e.KeyCode==Keys.Space) pause.PerformClick();
+            if(e.KeyCode==Keys.Space && !editing) pause.PerformClick();
         };
         board.Paint+=PaintBoard;
         board.MouseDown+=delegate(object s,MouseEventArgs e) {
             board.Focus(); down=e.Location; origin=new PointF(cx,cy);
-            selecting=e.Button==MouseButtons.Left && build==null;
+            painting=editing && e.Button==MouseButtons.Left;
+            if(painting) { PaintAt(World(e.Location)); board.Capture=true; }
+            selecting=!editing && e.Button==MouseButtons.Left && build==null;
             panning=e.Button==MouseButtons.Middle;
             if(selecting || panning) board.Capture=true;
         };
         board.MouseMove+=delegate(object s,MouseEventArgs e) {
             if(panning) { cx=origin.X-(e.X-down.X)/scale; cy=origin.Y-(e.Y-down.Y)/scale; }
+            if(painting) PaintLine(World(e.Location));
             if(selecting || panning) board.Invalidate();
         };
         board.MouseUp+=delegate(object s,MouseEventArgs e) { Release(e.Button,e.Location); };
@@ -123,7 +188,7 @@ internal sealed class WidePlay : Form
             for(int i=0;i<speed;i++) game.Advance();
             RefreshWorld(); board.Invalidate();
         };
-        Shown+=delegate { clock.Start(); board.Focus(); };
+        Shown+=delegate { if(!editing) clock.Start(); board.Focus(); };
     }
     private void RefreshWorld()
     {
@@ -133,7 +198,30 @@ internal sealed class WidePlay : Form
     }
     private void Message()
     {
-        status.Text="Drag to select   ·   Right-click to move   ·   Wheel to zoom   ·   Middle-drag to pan";
+        status.Text=(editing?"Drag to paint":"Drag to select   ·   Right-click to move")+"   ·   Wheel to zoom   ·   Middle-drag to pan";
+    }
+    private void PaintAt(Point tile)
+    {
+        if(!game.Inside(tile.X,tile.Y)) return;
+        game.Paint(brush,tile.X,tile.Y,brushSize); lastPaint=tile; dirty=true;
+        int reach=brushSize+2;
+        for(int y=Math.Max(0,tile.Y-reach);y<=Math.Min(terrain.Height-1,tile.Y+reach);y++)
+            for(int x=Math.Max(0,tile.X-reach);x<=Math.Min(terrain.Width-1,tile.X+reach);x++)
+                if(game.Inside(x,y)) terrain.SetPixel(x,y,Color.FromArgb(TileColor(x,y)|unchecked((int)0xff000000)));
+        status.Text="Painted ("+tile.X+", "+tile.Y+")."; board.Invalidate();
+    }
+    private void PaintLine(Point end)
+    {
+        if(!game.Inside(end.X,end.Y)) return;
+        Point start=lastPaint;
+        int length=Math.Max(Math.Abs(end.X-start.X),Math.Abs(end.Y-start.Y));
+        for(int i=1;i<=length;i++)
+            PaintAt(new Point(start.X+(int)Math.Round((end.X-start.X)*(double)i/length),
+                              start.Y+(int)Math.Round((end.Y-start.Y)*(double)i/length)));
+    }
+    private void SaveEdits()
+    {
+        game.SaveEditor(); dirty=false; status.Text="Saved edits. Close the editor to play this map.";
     }
     private void SelectArmy()
     {
@@ -147,6 +235,10 @@ internal sealed class WidePlay : Form
     private bool Selected(Soldier u) { uint serial; return selected.TryGetValue(u.Id,out serial) && serial==u.Serial; }
     private void Release(MouseButtons button,Point location)
     {
+        if(editing) {
+            if(painting && button==MouseButtons.Left) PaintLine(World(location));
+            painting=panning=false; board.Capture=false; return;
+        }
         Point dest=World(location);
         if(button==MouseButtons.Right && game.Inside(dest.X,dest.Y))
         {
@@ -175,9 +267,17 @@ internal sealed class WidePlay : Form
         }
         selecting=panning=false; board.Capture=false; board.Invalidate();
     }
+    private static unsafe int TileColor(int x,int y)
+    {
+        E.LogicDebugInfo tile=new E.LogicDebugInfo();
+        E.DLL_GetLayerDebug(x,y,(byte*)&tile);
+        int flags=tile.logic_layer;
+        return (flags&0x1000)!=0?0x49683e:(flags&0x20000)!=0?0xa19986:
+               (flags&0x80000)!=0?0x715758:(tile.logic2_layer&16)!=0?0x9daa67:0xd9c79e;
+    }
     private unsafe Bitmap ReadTerrain()
     {
-        const int size=MapSize/2;
+        const int size=MapSize;
         var bitmap=new Bitmap(size,size,PixelFormat.Format32bppRgb);
         var data=bitmap.LockBits(new Rectangle(0,0,size,size),ImageLockMode.WriteOnly,bitmap.PixelFormat);
         try
@@ -187,16 +287,7 @@ internal sealed class WidePlay : Form
                 int* row=(int*)((byte*)data.Scan0+data.Stride*y);
                 for(int x=0;x<size;x++)
                 {
-                    int color=0x282e30;
-                    if(game.Inside(x*2,y*2))
-                    {
-                        E.LogicDebugInfo tile=new E.LogicDebugInfo();
-                        E.DLL_GetLayerDebug(x*2,y*2,(byte*)&tile);
-                        int flags=tile.logic_layer;
-                        color=(flags&0x1000)!=0?0x49683e:(flags&0x20000)!=0?0xa19986:
-                              (flags&0x80000)!=0?0x715758:(tile.logic2_layer&16)!=0?0x9daa67:0xd9c79e;
-                    }
-                    row[x]=color;
+                    row[x]=game.Inside(x,y)?TileColor(x,y):0x282e30;
                 }
             }
         }

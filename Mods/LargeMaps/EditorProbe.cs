@@ -30,7 +30,7 @@ internal static class EditorProbe
     {
         E.sendPath(Path.Combine(data, "StreamingAssets"), Path.Combine(work, "auto.sav"), work);
 #if WIDE_RUNTIME
-        if(mode.StartsWith("ground-order-",StringComparison.Ordinal))
+        if(mode.StartsWith("ground-order-",StringComparison.Ordinal) || mode.StartsWith("resource-brush-",StringComparison.Ordinal))
         {
             string[] pieces=mode.Split('-');
             GroundOrderProbe.Run(work,int.Parse(pieces[2]),pieces[3]);
@@ -40,8 +40,9 @@ internal static class EditorProbe
         if(mode=="path") { WidePathProbe.Run(work); return 0; }
 #endif
 #if WIDE_PLAY
+        if(mode=="validate-edit") { WideMatchProbe.ValidateEditor(work); return 0; }
         if(mode=="opening") { WideMatchProbe.OpenMatch(work,null).CheckOpening(); return 0; }
-        if(mode=="play" || mode=="continue" || mode=="window-check")
+        if(mode=="play" || mode=="continue" || mode=="window-check" || mode=="edit" || mode=="edit-check" || mode=="edit-verify")
             return WidePlay.Open(work,mode);
 #endif
         if (mode.StartsWith("combined-",StringComparison.Ordinal))
