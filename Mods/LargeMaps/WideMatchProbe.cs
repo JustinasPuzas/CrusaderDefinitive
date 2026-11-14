@@ -153,7 +153,8 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     }
     private void CheckResources()
     {
-        string path=Path.Combine(dir,"terrain.txt");
+        string path=Path.Combine(dir,"home-terrain.txt");
+        if(!File.Exists(path)) path=Path.Combine(dir,"terrain.txt");
         if(!File.Exists(path)) return;
         var totals=new Dictionary<int,int[]>();
         var painted=new Dictionary<int,int[]>();
@@ -186,6 +187,71 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
             double ratio=(double)(counts[0]+counts[1])/counts.Skip(2).Sum();
             if(ratio<.9 || ratio>1.1) throw new IOException("Generated teams' resource totals differ by more than ten percent.");
         }
+        string witnesses=Path.Combine(dir,"witnesses.txt");
+        if(File.Exists(witnesses) && new FileInfo(witnesses).Length>0)
+            CheckLandscape(File.ReadAllLines(witnesses));
+    }
+
+    private void CheckLandscape(string[] rows)
+    {
+        var reachable=new bool[width*width];
+        const int blocked=0x10|0x20|0x80|0x400|0x1000|0x20000|0x80000|0x100000;
+        for(int y=5;y<width-5;y++)
+        {
+            int left=mid-Math.Min(y+1,width-y)+5;
+            for(int x=left;x<width-left;x++)
+            {
+                E.LogicDebugInfo tile=new E.LogicDebugInfo();
+                E.DLL_GetLayerDebug(x,y,(byte*)&tile);
+                // Empty wide-editor land can have a zero primary logic layer.
+                // The playable diamond is bounded above; exclude solid terrain.
+                reachable[y*width+x]=(tile.logic_layer&blocked)==0;
+            }
+        }
+        var seen=new bool[reachable.Length];
+        var queue=new Queue<int>();
+        int start=(StartY(1)+12)*width+StartX(1);
+        if(!reachable[start]) {
+            E.LogicDebugInfo tile=new E.LogicDebugInfo();
+            E.DLL_GetLayerDebug(StartX(1),StartY(1)+12,(byte*)&tile);
+            throw new IOException("Blocked starting castle entrance, logic flags "+tile.logic_layer.ToString("X")+"/"+tile.logic2_layer.ToString("X"));
+        }
+        seen[start]=true;
+        queue.Enqueue(start);
+        int[] steps={1,-1,width,-width};
+        while(queue.Count>0)
+        {
+            int i=queue.Dequeue();
+            foreach(int step in steps)
+            {
+                int next=i+step;
+                if(reachable[next] && !seen[next]) { seen[next]=true; queue.Enqueue(next); }
+            }
+        }
+        for(int seat=1;seat<=6;seat++)
+            if(!seen[(StartY(seat)+12)*width+StartX(seat)])
+                throw new IOException("No ground route to keep "+seat);
+        foreach(string row in rows)
+        {
+            int[] s=row.Split(' ').Select(int.Parse).ToArray();
+            E.LogicDebugInfo tile=new E.LogicDebugInfo();
+            E.DLL_GetLayerDebug(s[1],s[2],(byte*)&tile);
+            bool present;
+            switch(s[0]) {
+                case 14: present=(tile.logic_layer&0x100000)!=0; break;
+                case 15: present=(tile.logic_layer&0x200000)!=0; break;
+                case 18: present=(tile.logic2_layer&2)!=0; break;
+                default: present=ResourceTile(s[1],s[2],s[0]); break;
+            }
+            if(!present) throw new IOException("Missing landscape tile "+row+" flags "+tile.logic_layer.ToString("X")+"/"+tile.logic2_layer.ToString("X"));
+            if(s[0]==14) continue;
+            // Mineral outcrops are solid. Check for a reachable approach at their edge.
+            bool access=false;
+            for(int y=s[2]-8;y<=s[2]+8;y++)
+                for(int x=s[1]-8;x<=s[1]+8;x++) access |= seen[y*width+x];
+            if(!access) throw new IOException("Isolated landscape feature "+row);
+        }
+        Console.WriteLine("Verified connected ground approaches to all six keeps and "+rows.Length+" saved landscape samples.");
     }
     private void Stamp(int tool,int x,int y,int seat)
     {

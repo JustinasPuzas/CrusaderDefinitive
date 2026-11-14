@@ -6,15 +6,17 @@ import socket
 import subprocess
 import sys
 import tempfile
+from landscapes import LANDSCAPES
 
 
-def check(size, folder, resume):
+def check(size, folder, resume, landscape, seed):
     runner = [sys.executable, "-B", str(Path(__file__).with_name("play_wide.py")), "--coop-check",
               "--output", str(folder)]
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    host = subprocess.Popen(runner + ["--host", "--bind", "127.0.0.1", "--size", str(size), "--port", str(port)] +
+    host = subprocess.Popen(runner + ["--host", "--bind", "127.0.0.1", "--size", str(size), "--port", str(port),
+                                      "--landscape", landscape, "--seed", str(seed)] +
                             (["--resume"] if resume else []), stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
     ally = None
@@ -44,6 +46,8 @@ def check(size, folder, resume):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size", type=int, choices=(1600, 3200), default=1600)
+    parser.add_argument("--landscape", choices=LANDSCAPES, default="classic")
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, help="Retain the test checkpoints in a dedicated directory")
     parser.add_argument("--resume-only", action="store_true", help="Test a retained checkpoint")
     args = parser.parse_args()
@@ -51,4 +55,4 @@ if __name__ == "__main__":
         parser.error("--resume-only needs --output")
     with tempfile.TemporaryDirectory(prefix="six-keeps-coop-") as tmp:
         for resume in ((True,) if args.resume_only else (False, True)):
-            check(args.size, args.output or Path(tmp), resume)
+            check(args.size, args.output or Path(tmp), resume, args.landscape, args.seed)

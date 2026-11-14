@@ -48,13 +48,16 @@ internal sealed class WidePlay : Form
     internal static int Open(string work,string mode)
     {
         Application.EnableVisualStyles();
+        string titlePath=Path.Combine(work,"landscape.txt");
+        string title=File.Exists(titlePath)?File.ReadAllText(titlePath).Trim():"Classic";
+        if(title=="Classic") title="Six Keeps Crossing";
         string saveFile=File.ReadAllText(Path.Combine(work,"save-path.txt")).Trim();
         bool editing=mode.StartsWith("edit",StringComparison.Ordinal);
         bool resume=mode=="continue";
         if(mode=="play" && File.Exists(saveFile))
         {
             var choice=MessageBox.Show("Continue your saved "+MapSize+" match? Choose No to start a fresh match.",
-                "Six Keeps Crossing",MessageBoxButtons.YesNoCancel);
+                title,MessageBoxButtons.YesNoCancel);
             if(choice==DialogResult.Cancel) return 0;
             resume=choice==DialogResult.Yes;
         }
@@ -67,7 +70,7 @@ internal sealed class WidePlay : Form
                 VerifyEditTiles();
                 return 0;
             }
-            using(var window=new WidePlay(game,saveFile,editing))
+            using(var window=new WidePlay(game,saveFile,editing,title))
             {
                 if(mode=="coop-check") return window.VerifyCoop(link.Resumed);
                 if(mode=="edit-check")
@@ -98,12 +101,12 @@ internal sealed class WidePlay : Form
             if(!WideMatchProbe.ResourceTile(x,Center+24,19)) throw new IOException("Gap in the saved brush stroke.");
         Console.WriteLine("Editor grass, tree, quarry and iron present beyond x="+Center);
     }
-    private WidePlay(WideMatchProbe session,string savePath,bool editor)
+    private WidePlay(WideMatchProbe session,string savePath,bool editor,string title)
     {
         game=session; saveFile=savePath; editing=editor;
         for(int seat=1;seat<=6;seat++) names[seat]=game.LordName(seat);
         cx=Center+31; cy=Center;
-        Text="Six Keeps Crossing   ·   "+MapSize+"   ·   2 vs 4";
+        Text=title+"   ·   "+MapSize+"   ·   2 vs 4";
         if(game.Cooperative) { Text+="   ·   Player "+game.LocalSeat; Home(); }
         ClientSize=new Size(1080,720); MinimumSize=new Size(740,500);
         StartPosition=FormStartPosition.CenterScreen;
@@ -136,7 +139,7 @@ internal sealed class WidePlay : Form
         tools.Items.Add(economy);
         if(editing)
         {
-            Text="Edit Six Keeps Crossing   ·   "+MapSize;
+            Text="Edit "+title+"   ·   "+MapSize;
             foreach(ToolStripItem item in tools.Items)
                 if(item.Text!="Home" && item.Text!="Whole map") item.Visible=false;
             var brushes=new ToolStripDropDownButton("Oasis");
@@ -299,8 +302,15 @@ internal sealed class WidePlay : Form
         E.LogicDebugInfo tile=new E.LogicDebugInfo();
         E.DLL_GetLayerDebug(x,y,(byte*)&tile);
         int flags=tile.logic_layer;
-        return (flags&0x1000)!=0?0x49683e:(flags&0x20000)!=0?0xa19986:
-               (flags&0x80000)!=0?0x715758:(tile.logic2_layer&16)!=0?0x9daa67:0xd9c79e;
+        if((flags&0x200000)!=0) return 0x85adaa;
+        if((flags&0x100000)!=0) return 0x487d88;
+        if((flags&0x1000)!=0) return 0x49683e;
+        if((flags&0x20000)!=0) return 0xa19986;
+        if((flags&0x80000)!=0) return 0x715758;
+        if((tile.logic2_layer&16)!=0) return 0x9daa67;
+        if((tile.logic2_layer&128)!=0) return 0xb7b18a;
+        if((tile.logic2_layer&64)!=0) return 0xe6c997;
+        return (tile.logic2_layer&2)!=0?0xb4936f:0xd9c79e;
     }
     private unsafe Bitmap ReadTerrain()
     {

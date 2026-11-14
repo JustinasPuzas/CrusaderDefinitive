@@ -19,7 +19,8 @@ import zipfile
 from manager import Installation, check_game, find_game, import_mod
 from lobby_sync import restore, session_file
 from packages import ROOT, library, safe_parts
-from Mods.LargeMaps.generate import PRESETS, generate
+from Mods.LargeMaps.generate import PRESETS, LANDSCAPES, generate
+from Mods.LargeMaps.landscapes import STEAM_SCENARIOS
 
 LOADER_POLICY = ("default-src 'self'; object-src 'none'; base-uri 'none'; "
                  "frame-ancestors 'none'; form-action 'none'")
@@ -89,7 +90,7 @@ class LibraryWindow:
             entries.append(dict(page=page_url, key=mod.key, title=mod.title, kind=mod.kind, description=mod.description,
                                 use=mod.use, status=status, action=mod_action(mod, status)))
         self.pages = pages
-        return dict(presets=PRESETS, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
+        return dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
                     canRestore=valid and session_file(self.install).is_file())
 
     def action(self, body):
@@ -133,7 +134,7 @@ class LibraryWindow:
             if not isinstance(seed, str) or (seed and (not seed.isascii() or not seed.isdigit() or len(seed) > 10)):
                 raise ValueError("Enter a seed from 0 to 2147483647 or leave it blank.")
             target, report = generate(self.install.game, self.install.profile / "Maps", body.get("preset"),
-                                      int(seed) if seed else secrets.randbelow(2**31))
+                                      int(seed) if seed else secrets.randbelow(2**31), landscape=body.get("landscape","classic"))
             return {"map": str(target), "report": report}
         if name == "run":
             replay = ROOT / "Latest skirmish.html"
@@ -148,6 +149,11 @@ class LibraryWindow:
             if mode not in ("solo", "host", "join"):
                 raise ValueError("Unknown Six Keeps play mode.")
             extra = [] if mode == "solo" else ["--" + mode]
+            landscape = body.get("landscape", "classic")
+            if landscape not in LANDSCAPES:
+                raise ValueError("Choose a listed landscape.")
+            if landscape != "classic" and mode != "join":
+                extra.extend(["--landscape", landscape, "--seed", str(STEAM_SCENARIOS[landscape])])
             subprocess.Popen([str(python), "-B", str(ROOT / "Mods/LargeMaps/play_wide.py"),
                               "--game", str(self.install.game), *extra], cwd=ROOT,
                              creationflags=subprocess.CREATE_NO_WINDOW if mode == "solo" else subprocess.CREATE_NEW_CONSOLE)

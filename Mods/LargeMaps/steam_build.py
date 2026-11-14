@@ -1,4 +1,4 @@
-"""Build the two-PC Steam lobby package for Six Keeps Crossing, seed 42."""
+"""Build the Six Keeps Steam lobby maps and their full-width battlefields."""
 import argparse
 import hashlib
 import json
@@ -9,7 +9,8 @@ import sys
 import tempfile
 import zipfile
 
-from play_wide import prepare_lords, sites, terrain
+from play_wide import prepare_lords, write_plan
+from Mods.LargeMaps.landscapes import LANDSCAPES, STEAM_SCENARIOS
 from probe import compile_engine
 from generate import generate
 from Shared.catalog import custom_lords
@@ -20,7 +21,7 @@ TITLE = "Six Keeps Crossing 1600"
 HERE = Path(__file__).resolve().parent
 
 
-def build(game, stage):
+def build(game, stage, previous=None):
     data = game / (GAME_NAME + "_Data")
     if hashlib.sha256((data / "Plugins/x86_64/CrusaderDE.dll").read_bytes()).hexdigest() != NATIVE_SHA256:
         raise ValueError("This build needs Stronghold Crusader DE 2.8.2.")
@@ -37,18 +38,36 @@ def build(game, stage):
         work = Path(tmp)
         exe = compile_engine(data, work, expanded=True, navigation=True, window=True)
         prepare_lords(work)
-        (work / "seed.txt").write_text("42", encoding="ascii")
-        (work / "keeps.txt").write_text("".join(f"{x} {y}\n" for x, y in sites(42,1600)), encoding="ascii")
-        (work / "terrain.txt").write_text("".join(" ".join(map(str,s))+"\n" for s in terrain(42,1600)), encoding="ascii")
         def run(mode):
             subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=240)
-        run("match-1600-write")
-        run("match-1600-keeps")
-        run("coop-map")
         shutil.copyfile(exe, plugin / "SixKeeps.exe")
-        for name in ["wide-runtime.bin", "coop.map", "seed.txt", "keeps.txt"]:
-            shutil.copyfile(work / name, plugin / name)
-    generate(game, stage / "profile/Maps", "2v4", 42, title=TITLE)
+        shutil.copyfile(work / "wide-runtime.bin", plugin / "wide-runtime.bin")
+        markers = stage / "profile/Maps"
+        markers.mkdir(parents=True, exist_ok=True)
+        for style, seed in {"classic":42, **STEAM_SCENARIOS}.items():
+            title = TITLE if style=="classic" else LANDSCAPES[style] + " 1600"
+            dest = plugin if style=="classic" else plugin / "maps" / style
+            dest.mkdir(parents=True, exist_ok=True)
+            if previous and style=="classic":
+                # Native save headers vary with time. Preserve the shipped map bytes
+                # for existing installations and paired checkpoints when upgrading.
+                with zipfile.ZipFile(previous) as archive:
+                    for name in ("coop.map","keeps.txt","seed.txt"):
+                        (dest/name).write_bytes(archive.read((dest/name).relative_to(stage).as_posix()))
+                    marker = markers / (title+".map")
+                    marker.write_bytes(archive.read(marker.relative_to(stage).as_posix()))
+                continue
+            write_plan(work, seed, 1600, style)
+            run("match-1600-write")
+            run("match-1600-keeps")
+            if style!="classic":
+                run("match-1600-native")
+                run("match-1600-resume")
+            run("coop-map")
+            for name in ["coop.map", "seed.txt", "keeps.txt", "landscape.txt"]:
+                shutil.copyfile(work / name, dest / name)
+            generate(game, markers, "2v4", seed, title=title, landscape=style)
+    (plugin / "scenarios.txt").write_text("".join(f"{LANDSCAPES[s]} 1600\t{s}\n" for s in STEAM_SCENARIOS),encoding="ascii")
     lines = []
     for index, name in enumerate(names):
         lord = by_name[name]
@@ -98,10 +117,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--game", type=Path)
+    parser.add_argument("--previous", type=Path, help="Published package whose original map and marker should be retained")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="six-keeps-release-") as folder:
         stage = Path(folder)
-        build(args.game or find_game(), stage)
+        build(args.game or find_game(), stage, args.previous)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(args.output, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(stage.rglob("*")):

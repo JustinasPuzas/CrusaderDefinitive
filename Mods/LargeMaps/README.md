@@ -4,6 +4,10 @@ Paint a 1600- or 3200-wide terrain project through a movable 800-wide native edi
 
 ## Play Six Keeps Crossing
 
+**Reedwater Fords** has three shallow crossings and groves along the river bends. **Caravan Wells** follows a road between farmable oases with iron at the northern stop and quarry stone at the southern stop. The generator lays down the landscape, reserves routes, places frontier resources and then builds the starting economies. Each allied player in a 2v4 receives two home districts.
+
+In the mod loader, choose a **Landscape** in the **Skirmish Map Generator** for a stock 800 map, or in **Six Keeps Crossing** to play one of the 1600 scenarios. To roll a new wide layout, run `py -3 -B Mods/LargeMaps/play_wide.py --landscape caravan --size 1600 --seed 73` and change the seed. Use `reedwater` for the river map. The direct co-op invite carries the landscape and seed. The Steam package includes both published scenarios with separate saves.
+
 Double-click **Play Six Keeps 1600.cmd** in the project root. Select your four blue archers with **Select army** or drag a rectangle around them. Right-click just beyond the dotted x=800 line to send them across. The starting archers are at x=775–778. **Home** returns to the garrison, **Whole map** shows the six keeps, the wheel zooms and middle-drag pans. **Save** writes the match. Relaunch the same size and seed and choose **Yes** to continue.
 
 The launcher requires Windows, Python 3 and the installed DE 2.8.2 game. The Iron Warden, Kestrel, Sapper and March Marshal use the project's custom lord profiles and castle layouts. A fresh solo game gives you the Captain's profile as your ally. Keep positions and oasis shape vary with the seed. Each defender receives two home resource districts and each opposing seat gets one. The generator compares the teams' resources after reopening the native map.

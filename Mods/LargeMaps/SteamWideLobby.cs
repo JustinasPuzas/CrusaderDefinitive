@@ -11,7 +11,7 @@ using HarmonyLib;
 using Steamworks;
 using UnityEngine;
 
-[BepInPlugin("local.crusader.sixkeepssteam", "Six Keeps Steam Co-op", "1.1.1")]
+[BepInPlugin("local.crusader.sixkeepssteam", "Six Keeps Steam Co-op", "1.2.0")]
 public sealed class SteamWideLobby : BaseUnityPlugin
 {
     void Awake()
@@ -34,6 +34,8 @@ static class AttachSixKeeps
 public sealed class SixKeepsLobbyUI : MonoBehaviour
 {
     const string Map = "Six Keeps Crossing 1600", Capability = "sixkeeps_build1", StartKey = "sixkeeps_match1";
+    static readonly Dictionary<string,string> scenarios = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+    string scenario;
     const int VirtualPort = 26816;
     static readonly string[] Lords = { "The Iron Warden", "The Kestrel", "The Sapper", "The March Marshal" };
     internal static SixKeepsLobbyUI Instance;
@@ -60,20 +62,29 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         Instance = this;
         assets = Path.GetDirectoryName(typeof(SteamWideLobby).Assembly.Location);
         version = File.ReadAllText(Path.Combine(assets, "release.txt")).Trim();
+        scenarios.Clear();
+        scenarios.Add(Map, "classic");
+        foreach(string row in File.ReadAllLines(Path.Combine(assets,"scenarios.txt"))) {
+            string[] fields = row.Split('\t');
+            scenarios.Add(fields[0],fields[1]);
+        }
         saveRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                                 "Crusader Mod Loader", "Six Keeps Steam");
         Say("Six Keeps Steam is ready.");
     }
 
     void Say(string message) { notice = message; Log.LogInfo(message); }
-    static bool IsMap(Platform_Multiplayer.MPLobby l)
+    static string SelectedScenario(Platform_Multiplayer.MPLobby l)
     {
-        if (l == null || !l.id.IsValid()) return false;
-        return String.Equals(l.mapFileName, Map, StringComparison.OrdinalIgnoreCase) ||
-            String.Equals(l.mapName, Map, StringComparison.OrdinalIgnoreCase) ||
-            (frontLobby != null && frontLobby.id == l.id && selected != null &&
-             String.Equals(selected.fileName,Map,StringComparison.OrdinalIgnoreCase));
+        if (l == null || !l.id.IsValid()) return null;
+        string key;
+        foreach (var name in new[] { l.mapFileName, l.mapName,
+            frontLobby != null && frontLobby.id == l.id && selected != null ? selected.fileName : null })
+            if (!String.IsNullOrEmpty(name) && scenarios.TryGetValue(Path.GetFileNameWithoutExtension(name),out key))
+                return key;
+        return null;
     }
+    static bool IsMap(Platform_Multiplayer.MPLobby l) { return SelectedScenario(l)!=null; }
 
     void Update()
     {
@@ -116,20 +127,20 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         string observation = id.m_SteamID + "/" + (current == null ? "" : current.mapFileName) + "/" +
             (frontLobby == null || selected == null ? "" : selected.fileName);
         if (observed != observation) { observed = observation; Log.LogDebug("Map selection " + observed); }
-        bool chosen = IsMap(current);
+        string chosen = SelectedScenario(current);
         soloAvailable = false;
-        if (id != lobbyId || marked != chosen) {
+        if (id != lobbyId || scenario != chosen) {
             Finish(null);
-            lobby = current; lobbyId = id; marked = chosen; notice = "";
-            if (chosen) {
+            lobby = current; lobbyId = id; scenario = chosen; marked = chosen != null; notice = "";
+            if (marked) {
                 host = current.isHost && SteamMatchmaking.GetLobbyOwner(id) == SteamUser.GetSteamID();
                 lastStart = SteamMatchmaking.GetLobbyData(id, StartKey);
                 SteamMatchmaking.SetLobbyMemberData(id, Capability, version);
-                Say("Six Keeps Crossing 1600 selected in Steam lobby.");
+                Say(scenarios.First(s => s.Value == scenario).Key+" selected in Steam lobby.");
             }
         }
         lobby = current;
-        if (!chosen) return;
+        if (!marked) return;
         bool ownerNow = SteamMatchmaking.GetLobbyOwner(id) == SteamUser.GetSteamID();
         if (ownerNow != host) { Finish("The lobby owner changed."); host = ownerNow; }
         if (host) {
@@ -150,7 +161,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         lastStart = start;
         string[] parts = start.Split('/');
         Guid key;
-        if (parts.Length != 3 || !Guid.TryParseExact(parts[0], "N", out key) ||
+        if (parts.Length != 4 || parts[3] != scenario || !Guid.TryParseExact(parts[0], "N", out key) ||
             parts[1] != SteamUser.GetSteamID().m_SteamID.ToString() || (parts[2] != "new" && parts[2] != "resume")) return;
         var me = Members().FirstOrDefault(m => m.Id == SteamUser.GetSteamID());
         if (me == null || !me.Ready) { Say("Ready up before the host starts Six Keeps."); return; }
@@ -214,7 +225,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
             Begin(Guid.NewGuid().ToString("N"), guest.Id, load);
             listener = SteamNetworkingSockets.CreateListenSocketP2P(VirtualPort, 0, null);
             if (listener == HSteamListenSocket.Invalid) throw new IOException("Steam could not open the match.");
-            lastStart = token + "/" + peer.m_SteamID + "/" + (load ? "resume" : "new");
+            lastStart = token + "/" + peer.m_SteamID + "/" + (load ? "resume" : "new") + "/" + scenario;
             if (!SteamMatchmaking.SetLobbyData(lobbyId, StartKey, lastStart))
                 throw new IOException("Steam could not publish the start.");
             Say("Connecting your two keeps through Steam…");
@@ -260,9 +271,10 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
     {
         string owner = (seat == 1 ? SteamUser.GetSteamID() : other).m_SteamID.ToString();
         string ally = (seat == 1 ? other : SteamUser.GetSteamID()).m_SteamID.ToString();
-        return Path.Combine(saveRoot, checking ? "local-test" : owner + "-" + ally, "player-" + seat);
+        return Path.Combine(ScenarioSaves(), checking ? "local-test" : owner + "-" + ally, "player-" + seat);
     }
-    string SoloFolder() { return Path.Combine(saveRoot, "solo-" + SteamUser.GetSteamID().m_SteamID); }
+    string ScenarioSaves() { return scenario=="classic" ? saveRoot : Path.Combine(saveRoot,scenario); }
+    string SoloFolder() { return Path.Combine(ScenarioSaves(), "solo-" + SteamUser.GetSteamID().m_SteamID); }
     bool CheckpointExists(CSteamID other, int seat)
     { return File.Exists(Path.Combine(PlayerFolder(other,seat),"six-keeps.sav.checkpoint")); }
 
@@ -278,8 +290,11 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
     {
         string parent = solo ? SoloFolder() : PlayerFolder(peer, seat), work = Path.Combine(parent, token);
         Directory.CreateDirectory(work);
-        foreach (string file in new[]{"coop.map","wide-runtime.bin","keeps.txt","seed.txt"})
-            File.Copy(Path.Combine(assets,file),Path.Combine(work,file),true);
+        string maps = scenario=="classic" ? assets : Path.Combine(assets,"maps",scenario);
+        foreach (string file in new[]{"coop.map","keeps.txt","seed.txt"})
+            File.Copy(Path.Combine(maps,file),Path.Combine(work,file),true);
+        File.Copy(Path.Combine(assets,"wide-runtime.bin"),Path.Combine(work,"wide-runtime.bin"),true);
+        if (scenario!="classic") File.Copy(Path.Combine(maps,"landscape.txt"),Path.Combine(work,"landscape.txt"),true);
         string[] roster = File.ReadAllLines(Path.Combine(assets,"roster.txt"));
         File.WriteAllLines(Path.Combine(work,"lords.txt"), roster.Select(row =>
             String.Join("\t",row.Split('\t').Select(p => Path.Combine(assets,p)).ToArray())).ToArray());

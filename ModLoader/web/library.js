@@ -75,10 +75,14 @@ function actionButton(mod, cls) {
   btn.disabled = busy;
   btn.dataset.mod = mod.key;
   btn.onclick = () => {
+    if (mod.action === "play-wide") {
+      if (!dialog.open) return openDetails(mod.key);
+      return perform(mod.action,mod.key,{landscape:dialog.querySelector("[name=landscape]").value});
+    }
     if (mod.action !== "generate") return perform(mod.action,mod.key);
     if (!dialog.open) return openDetails(mod.key);
     const form = $("#generator-options");
-    if (form.reportValidity()) perform("generate",mod.key,{preset:form.elements.preset.value,seed:form.elements.seed.value});
+    form.requestSubmit();
   };
   return btn;
 }
@@ -181,6 +185,18 @@ function present(type,title) {
   body.replaceChildren();
   return body;
 }
+function landscapeOptions() {
+  const label = el("label","","Landscape");
+  const select = el("select");
+  select.name = "landscape";
+  for (const [value,name] of Object.entries(state.landscapes)) {
+    const option = el("option","",name);
+    option.value = value;
+    select.append(option);
+  }
+  label.append(select);
+  return label;
+}
 function generatorOptions() {
   const form = el("form","generator-options");
   form.id = "generator-options";
@@ -203,10 +219,10 @@ function generatorOptions() {
   input.pattern = "[0-9]{1,10}";
   input.maxLength = 10;
   seedLabel.append(input);
-  form.append(layout,seedLabel);
+  form.append(layout,landscapeOptions(),seedLabel);
   form.onsubmit = e => {
     e.preventDefault();
-    if (!busy) perform("generate","map-generator",{preset:select.value,seed:input.value});
+    if (!busy) perform("generate","map-generator",{preset:select.value,landscape:form.elements.landscape.value,seed:input.value});
   };
   return form;
 }
@@ -258,10 +274,15 @@ function openDetails(key,locations) {
     locations.forEach(path=>pad.append(el("p","path",path)));
   }
   if (mod.action==="generate") pad.append(generatorOptions());
+  if (mod.action==="play-wide") {
+    const options = el("div","generator-options");
+    options.append(landscapeOptions());
+    pad.append(options);
+  }
   pad.append(actionButton(mod,"gold"));
   if (mod.action==="play-wide") {
     for (const [mode,label] of [["host","Host co-op"],["join","Join co-op"]])
-      pad.append(button(label,"secondary",()=>perform("play-wide",mod.key,{mode})));
+      pad.append(button(label,"secondary",()=>perform("play-wide",mod.key,{mode,landscape:pad.querySelector("[name=landscape]").value})));
   }
   if (!mod.page) body.append(image);
   body.append(pad);
@@ -319,6 +340,7 @@ async function perform(action,key,options={}) {
   if (action==="generate" && dialog.open && $("#generator-options")) {
     const form=$("#generator-options");
     form.elements.preset.value=options.preset;
+      form.elements.landscape.value=options.landscape;
     form.elements.seed.value=options.seed;
     sendPageContext();
   }

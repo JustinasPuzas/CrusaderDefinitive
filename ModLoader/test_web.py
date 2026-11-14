@@ -82,9 +82,9 @@ class WebLibraryTests(unittest.TestCase):
     def test_generator_uses_selected_layout_and_profile(self):
         target = self.install.profile / "Maps" / "Example.map"
         with patch("app.generate", return_value=(target, "Verified")) as generate:
-            status, payload = self.action("generate", key="map-generator", preset="2v4", seed="147")
+            status, payload = self.action("generate", key="map-generator", preset="2v4", seed="147", landscape="reedwater")
             self.assertEqual((status, payload), (200, {"map": str(target), "report": "Verified"}))
-            generate.assert_called_once_with(self.install.game, target.parent, "2v4", 147)
+            generate.assert_called_once_with(self.install.game, target.parent, "2v4", 147, landscape="reedwater")
         self.assertEqual(self.action("generate", key="map-generator", preset="2v4", seed="-7")[0], 400)
 
     def test_wide_map_launches_with_selected_game(self):

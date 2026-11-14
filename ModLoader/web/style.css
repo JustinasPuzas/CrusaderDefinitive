@@ -117,7 +117,7 @@ dialog::backdrop{background:#0c100ed4}
 
 .dialog-status{margin:0 24px 20px;border-left:2px solid var(--gold);padding:4px 10px;color:#eee3c7;font-size:14px}
 
-.generator-options{display:grid;grid-template-columns:1.8fr 1fr;gap:12px;margin:15px 0}
+.generator-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(124px,1fr));gap:12px;margin:15px 0}
 .generator-options label{display:grid;gap:5px;font-size:14px;color:var(--muted)}
 .generator-options select,.generator-options input{font:inherit;background:#191c18;color:var(--cream);border:1px solid #545644;padding:7px 8px;border-radius:4px;min-width:0;width:100%}
 

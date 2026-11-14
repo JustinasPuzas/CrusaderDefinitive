@@ -14,6 +14,7 @@ import tempfile
 from probe import compile_engine
 from Shared.catalog import custom_lords
 from Shared.game import GAME_NAME, find_game
+from Mods.LargeMaps.landscapes import LANDSCAPES, battlefield
 
 
 def prepare_lords(work):
@@ -31,11 +32,16 @@ def connection(args):
     if args.join:
         invite = input("Paste your friend's invite: ") if args.join is True else args.join
         try:
-            host, port, size, seed, key = invite.strip().split("/")
+            fields = invite.strip().split("/")
+            if len(fields) == 6:
+                args.landscape = fields.pop(4)
+            else:
+                args.landscape = "classic"
+            host, port, size, seed, key = fields
             port, args.size, args.seed = int(port), int(size), int(seed)
         except ValueError:
             raise ValueError("Paste the full invite printed by the host.") from None
-        if not host or args.size not in (1600, 3200) or not 1 <= port <= 65535:
+        if not host or args.landscape not in LANDSCAPES or args.size not in (1600, 3200) or not 1 <= port <= 65535:
             raise ValueError("Invalid co-op invite.")
         if len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
             raise ValueError("Invalid co-op invite key.")
@@ -61,7 +67,7 @@ def sites(seed, width):
     return [(mid-35, mid-26)] + [(mid+(x-800)*width//1600, mid+(y-800)*width//1600) for x,y in points[1:]]
 
 
-def terrain(seed, width):
+def terrain(seed, width, landscape="classic"):
     rng = random.Random(seed)
     # Every district uses the same oasis shape. The two defenders each receive two districts.
     patch = []
@@ -76,10 +82,25 @@ def terrain(seed, width):
             for x in range(-7,8,3):
                 for y in range(-5,6,3):
                     yield 41, cx + side * 47 + x, cy + dy + y, 1
-            for tool, offset in ((12,58),(16,73)):
+            deposits = ((16,59),(12,73)) if landscape == "caravan" else ((12,58),(16,73))
+            for tool, offset in deposits:
                 for x in (-2,0,2):
                     for y in (-2,0,2):
                         yield tool, cx + side * offset + x, cy + dy + y, 1
+
+
+def write_plan(work, seed, width, landscape):
+    starts = sites(seed, width)
+    home = list(terrain(seed, width, landscape))
+    ground, witnesses = ([], []) if landscape == "classic" else battlefield(landscape, seed, width, starts, 2)
+    def rows(name, values):
+        (work / name).write_text("".join(" ".join(map(str, row)) + "\n" for row in values), encoding="ascii")
+    rows("keeps.txt", starts)
+    rows("terrain.txt", ground + home)
+    rows("home-terrain.txt", home)
+    rows("witnesses.txt", witnesses)
+    (work / "seed.txt").write_text(str(seed), encoding="ascii")
+    (work / "landscape.txt").write_text(LANDSCAPES[landscape], encoding="ascii")
 
 
 def play(args):
@@ -89,6 +110,8 @@ def play(args):
     data = (args.game or find_game()).resolve() / (GAME_NAME + "_Data")
     folder = args.output or Path(os.environ["LOCALAPPDATA"]) / "Crusader Mod Loader" / "Six Keeps Crossing"
     folder = folder.absolute() / str(args.size) / str(args.seed)
+    if args.landscape != "classic":
+        folder /= args.landscape
     folder.mkdir(parents=True, exist_ok=True)
     map_file = folder / "six-keeps.map"
     saved_game = folder / "six-keeps.sav"
@@ -109,10 +132,7 @@ def play(args):
         exe = compile_engine(data, work, expanded=True, navigation=True, window=True, width=args.size,
                              cache=cache if peer else None)
         prepare_lords(work)
-        (work / "seed.txt").write_text(str(args.seed), encoding="ascii")
-        (work / "keeps.txt").write_text("".join(f"{x} {y}\n" for x, y in sites(args.seed,args.size)), encoding="ascii")
-        (work / "terrain.txt").write_text("".join(" ".join(map(str, stroke)) + "\n"
-                                                 for stroke in terrain(args.seed,args.size)), encoding="ascii")
+        write_plan(work, args.seed, args.size, args.landscape)
         (work / "save-path.txt").write_text(str(saved_game), encoding="utf-8")
         (work / "map-target.txt").write_text(str(map_file), encoding="utf-8")
         def run(mode, timeout=None):
@@ -140,7 +160,8 @@ def play(args):
                     raise ValueError("There is no co-op checkpoint for this map.")
                 if not resume:
                     run("coop-map", 180)
-                print(f"Invite: {host}/{port}/{args.size}/{args.seed}/{key}", flush=True)
+                suffix = "" if args.landscape == "classic" else args.landscape + "/"
+                print(f"Invite: {host}/{port}/{args.size}/{args.seed}/{suffix}{key}", flush=True)
             mode = "resume" if resume else "new"
             (work / "coop.txt").write_text(f"{seat}\n{host}\n{port}\n{key}\n{mode}\n{args.bind}\n", encoding="ascii")
             run("coop-check" if args.coop_check else "coop")
@@ -169,6 +190,7 @@ def play(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--landscape", choices=LANDSCAPES, default="classic")
     parser.add_argument("--size", type=int, choices=[1600,3200], default=1600)
     parser.add_argument("--game", type=Path)
     parser.add_argument("--output", type=Path, help="Map and save directory")
