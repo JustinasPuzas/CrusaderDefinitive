@@ -17,8 +17,8 @@ using CrusaderDE;
 using E=EngineInterface;
 
 #if !MARSHAL_PICKER
-[assembly: AssemblyFileVersion("1.8.0.0")]
-[BepInPlugin("local.captain.duel","Captain Duel","1.8.0")]
+[assembly: AssemblyFileVersion("1.8.1.0")]
+[BepInPlugin("local.captain.duel","Captain Duel","1.8.1")]
 public sealed class CaptainDuelPlugin : BaseUnityPlugin
 #else
 internal static class CaptainDuelPlugin

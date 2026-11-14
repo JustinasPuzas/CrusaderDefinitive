@@ -160,7 +160,9 @@ public sealed unsafe partial class Captain
         var keeps = AlliedKeeps(buildings,hud);
         if(TeamRelief(tick,ours,foes,keeps)) return;
         if(reliefParty.Count>0) ours=ours.Where(u=>!reliefParty.Contains(u.Serial)).ToList();
+        if(reliefHomeGuard.Count>0) ours=ours.Where(u=>!reliefHomeGuard.Contains(u.Serial)).ToList();
         if(PostTowerWatch(tick,ours,foes,buildings)) return;
+        if(reliefHomeGuard.Count>0) ours=ours.Where(u=>!towerWatch.Contains(u.Serial)).ToList();
         if(openStart && openTarget!=null) {
             if(tick<nextAssault) return;
             var party=ours.Where(u=>u.Type==Assassin).Take(500).ToList();

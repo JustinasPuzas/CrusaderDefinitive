@@ -98,7 +98,7 @@ public sealed unsafe partial class Captain
         }
     }
 
-    private bool GuardAlly(int tick,Building keep,List<Soldier> troops)
+    private bool GuardKeep(int tick,Building keep,List<Soldier> troops,string order,bool recall=false)
     {
         // The keep's origin is inside its footprint. Rally outside on walkable ground.
         for(int radius=6;radius<=18;radius+=3)
@@ -107,9 +107,10 @@ public sealed unsafe partial class Captain
                 int x=keep.X+dx,y=keep.Y+dy;
                 var tile=Terrain(x,y);
                 if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || TeamEnclosure.Wall(tile)) continue;
-                var moving=troops.Where(u=>u.Distance(x,y)>9).ToList();
+                // A recalled soldier can still be at home with an outstanding order to leave.
+                var moving=recall ? troops : troops.Where(u=>u.Distance(x,y)>9).ToList();
                 if(moving.Count==0) return false;
-                Order(tick,"Guard allied seat "+keep.Owner+" during repairs",moving,x,y,new int[0]);
+                Order(tick,order,moving,x,y,new int[0]);
                 return true;
             }
         return false;
