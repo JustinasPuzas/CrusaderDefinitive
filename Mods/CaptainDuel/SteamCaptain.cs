@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection.Emit;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -19,6 +20,7 @@ internal static class SteamCaptain
 {
     internal const string Version="1.4.0.0", Capability="captain_player_v14", MatchKey="captain_match_v14";
     internal static bool Configured {get {return session!=null;}}
+    internal static string Mode {get {var m=session; return m==null ? "Steam match" : m.Mode;}}
     internal static volatile bool Active;
     private static volatile Match session;
     private static volatile string failure;
@@ -32,6 +34,7 @@ internal static class SteamCaptain
     {
         internal int Host,Local,Captain;
         internal int[] Seats;
+        internal string Mode;
         internal SteamOrders Wire;
     }
 
@@ -61,12 +64,16 @@ internal static class SteamCaptain
                 announced=lobby.identifier;
         }
     }
+    private static bool IsMarker(SteamLobby.Member member)
+    {
+        return !member.IsSteamPeer && member.Seat>=1 && member.Seat<=8 &&
+            (String.Equals(member.CustomLord,CaptainDuelPlugin.Marker,StringComparison.OrdinalIgnoreCase) ||
+             String.Equals(member.EncodedCustomLord,CaptainDuelPlugin.Marker,StringComparison.OrdinalIgnoreCase));
+    }
+
     private static int[] Markers(SteamLobby lobby)
     {
-        return lobby.Members.Where(m => !m.IsSteamPeer && m.Seat >= 1 && m.Seat <= 8 &&
-            (String.Equals(m.CustomLord, CaptainDuelPlugin.Marker, StringComparison.OrdinalIgnoreCase) ||
-             String.Equals(m.EncodedCustomLord, CaptainDuelPlugin.Marker, StringComparison.OrdinalIgnoreCase)))
-            .Select(m => m.Seat).ToArray();
+        return lobby.Members.Where(IsMarker).Select(member=>member.Seat).ToArray();
     }
     internal static bool HostReady(Platform_Multiplayer mp)
     {
@@ -77,19 +84,24 @@ internal static class SteamCaptain
         if(markers.Length!=1) {Notice("Choose one Captain for this match.");return false;}
         var captain=lobby.GetLobbyMemberFromThis_PlayerID(markers[0]);
         int team=lobby.getTeam(captain);
+        if(!lobby.coopTrailGame && lobby.gameTypeCoop=="1" && team!=0 &&
+            lobby.members.Any(m=>!m.SkirmishMember && lobby.getTeam(m)==team)) {
+            Notice("In Co-op the Captain needs an enemy slot opposite both human players. Remove and re-add the Captain on the enemy side.");
+            return false;
+        }
         if(!lobby.members.Any(m=>m!=captain && (team==0 || lobby.getTeam(m)!=team))) {
             Notice("Choose an opposing team for at least one player or lord."); return false;
         }
         var missing=lobby.members.FirstOrDefault(m=>!m.SkirmishMember && !m.IsSelf() &&
             SteamMatchmaking.GetLobbyMemberData(lobby.id,m.id,Capability)!=Version);
-        if(missing!=null) {Notice(missing.Name+" needs Captain Duel 1.4.0 enabled before starting.");return false;}
+        if(missing!=null) {Notice(missing.Name+" needs a compatible Captain Duel enabled before starting.");return false;}
         if(!SteamMatchmaking.SetLobbyData(lobby.id,MatchKey,Guid.NewGuid().ToString("N"))) {
             Notice("Steam could not publish the Captain match settings. Start again.");return false;
         }
         CaptainDuelPlugin.Notice="";
         return true;
     }
-    internal static void Configure(Platform_Multiplayer mp,FileHeader map,int coopTrailID)
+    internal static void Configure(Platform_Multiplayer mp,FileHeader map,int coopTrailID,E.MultiplayerSetupData settings)
     {
         CaptainDuelPlugin.Stop();
         var lobby=mp.GetActiveLobby();
@@ -105,7 +117,8 @@ internal static class SteamCaptain
         int host=snapshot.HostSeat, local=snapshot.LocalSeat;
         if(!members.ContainsKey(host) || !members.ContainsKey(local) || members.Keys.Any(k=>k<=0 || k>8) || members.ContainsKey(captain))
             throw new InvalidDataException("Steam lobby seat assignments changed.");
-        var target=new Match {Host=host,Local=local,Captain=captain,
+        string mode=lobby.gameTypeCoop=="1" ? (settings.extreme_troops!=0 ? "Co-op Extreme" : "Co-op") : "Steam match";
+        var target=new Match {Host=host,Local=local,Captain=captain,Mode=mode,
             Seats=members.Keys.Concat(new[]{captain}).OrderBy(x=>x).ToArray(),
             Wire=new SteamOrders(id,members,local,host)};
         CaptainDuelPlugin.Roster=new SkirmishRoster(host,captain);
@@ -114,7 +127,7 @@ internal static class SteamCaptain
         CaptainDuelPlugin.Starting=true;
         session=target;
         Notice("");
-        CaptainDuelPlugin.DuelLog.LogInfo("Steam Captain selected on seat "+captain+", local human "+local+", map "+map.display_filename);
+        CaptainDuelPlugin.DuelLog.LogInfo(mode+" Captain selected on seat "+captain+", local human "+local+", map "+map.display_filename);
     }
     internal static void HostSeed(int seed)
     {
@@ -187,14 +200,78 @@ internal static class SteamCaptain
     }
 }
 
+// The regular lobby's Play button rejects a lone Steam host when every other
+// member occupies an AI slot. The Captain occupies one of those slots until
+// the selected map starts. Account for that seat when starting and count human
+// admission capacity when showing Invite. The other readiness checks stay native.
+[HarmonyPatch(typeof(FRONT_Multiplayer),"Update")]
+internal static class SteamCaptainLobbyPlay
+{
+    internal static int CountForStart(Platform_Multiplayer.MPLobby lobby)
+    {
+        int count=lobby.CountAIPlayers();
+        if(!lobby.isHost || lobby.coopTrailGame || count==0 || lobby.numLobbyMembers!=count+1)
+            return count;
+        return HasOneCaptain(lobby) ? count-1 : count;
+    }
+
+    private static bool HasOneCaptain(Platform_Multiplayer.MPLobby lobby)
+    {
+        int captains=0;
+        foreach(var member in lobby.members) {
+            if(!member.SkirmishMember || member.SkirmishHumanMember) continue;
+            int seat=lobby.getThisPlayerFromSteamID(member.id.m_SteamID);
+            if(seat>=1 && seat<=8 && SteamLobby.Member.MatchesCustomLord(lobby,member,seat,CaptainDuelPlugin.Marker))
+                captains++;
+        }
+        return captains==1;
+    }
+
+    internal static int InviteCapacity(Platform_Multiplayer.MPLobby lobby,FileHeader map)
+    {
+        int original=lobby.iMaxPlayers;
+        if(!lobby.isHost || lobby.coopTrailGame || lobby.gameTypeCoop!="1" || map==null || !HasOneCaptain(lobby))
+            return original;
+        // Native Steam capacity counts humans and guarantees two seats in Co-op.
+        // The Invite button compares against all rows, including the selected lords.
+        int cpu=lobby.CountAIPlayers();
+        return Math.Min(map.maxPlayers,cpu+Math.Max(2,original-cpu));
+    }
+
+    private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        var count=AccessTools.Method(typeof(Platform_Multiplayer.MPLobby),"CountAIPlayers");
+        var forStart=AccessTools.Method(typeof(SteamCaptainLobbyPlay),"CountForStart");
+        var invite=AccessTools.Field(typeof(FRONT_Multiplayer),"RefMultiplayerInvite");
+        var map=AccessTools.Field(typeof(FRONT_Multiplayer),"selectedMPHeader");
+        var maximum=AccessTools.PropertyGetter(typeof(Platform_Multiplayer.MPLobby),"iMaxPlayers");
+        var forInvite=AccessTools.Method(typeof(SteamCaptainLobbyPlay),"InviteCapacity");
+        bool inviteButton=false;
+        foreach(var instruction in instructions) {
+            if(instruction.LoadsField(invite)) inviteButton=true;
+            if(inviteButton && instruction.Calls(maximum)) {
+                yield return new CodeInstruction(OpCodes.Ldarg_0);
+                yield return new CodeInstruction(OpCodes.Ldfld,map);
+                instruction.opcode=OpCodes.Call;
+                instruction.operand=forInvite;
+                inviteButton=false;
+            } else if(instruction.Calls(count)) {
+                instruction.opcode=OpCodes.Call;
+                instruction.operand=forStart;
+            }
+            yield return instruction;
+        }
+    }
+}
+
 [HarmonyPatch(typeof(Platform_Multiplayer),"HostStartGame")]
 internal static class SteamCaptainReady { static bool Prefix(Platform_Multiplayer __instance) {return SteamCaptain.HostReady(__instance);} }
 [HarmonyPatch(typeof(Platform_Multiplayer),"StartGame")]
 internal static class SteamCaptainSetup
 {
-    static bool Prefix(Platform_Multiplayer __instance,FileHeader map,int coopTrailID)
+    static bool Prefix(Platform_Multiplayer __instance,E.MultiplayerSetupData __0,FileHeader map,int coopTrailID)
     {
-        try {SteamCaptain.Configure(__instance,map,coopTrailID);return true;}
+        try {SteamCaptain.Configure(__instance,map,coopTrailID,__0);return true;}
         catch(Exception e) {SteamCaptain.Abort(e);return false;}
     }
 }

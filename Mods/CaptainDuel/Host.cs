@@ -16,8 +16,8 @@ using UnityEngine;
 using CrusaderDE;
 using E=EngineInterface;
 
-[assembly: AssemblyFileVersion("1.4.0.0")]
-[BepInPlugin("local.captain.duel","Captain Duel","1.4.0")]
+[assembly: AssemblyFileVersion("1.4.1.0")]
+[BepInPlugin("local.captain.duel","Captain Duel","1.4.1")]
 public sealed class CaptainDuelPlugin : BaseUnityPlugin
 {
     internal const string Marker = "The Captain - Local Duel";
@@ -117,7 +117,7 @@ public sealed class DuelOverlay : MonoBehaviour
         if (CaptainDuelPlugin.Notice.Length>0) {
             if(GUI.Button(new Rect(12,12,Math.Min(Screen.width-24,700),52),CaptainDuelPlugin.Notice+"   [Dismiss]"))
                 CaptainDuelPlugin.Notice="";
-        } else if(SteamCaptain.Active) GUI.Box(new Rect(12,12,200,26),"Steam match · The Captain");
+        } else if(SteamCaptain.Active) GUI.Box(new Rect(12,12,200,26),SteamCaptain.Mode+" · The Captain");
         else if(CaptainDuelPlugin.Running) GUI.Box(new Rect(12,12,190,26),"Local duel · The Captain");
     }
 }

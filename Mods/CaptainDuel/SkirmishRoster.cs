@@ -51,6 +51,11 @@ internal sealed class SkirmishRoster
     {
         return entries.Where(e=>e.Type==Kind.Human || e.Type==Kind.Captain).Select(e=>e.Seat).OrderBy(s=>s).ToArray();
     }
+    internal int[] AlliedCpuSeats()
+    {
+        return entries.Where(e=>e.Type==Kind.Cpu && e.Team!=0 && e.Team==teams[Captain])
+            .Select(e=>e.Seat).ToArray();
+    }
     internal void Write(DuelWire wire)
     {
         wire.Output.Write(Human); wire.Output.Write(Captain); wire.Output.Write(entries.Count);

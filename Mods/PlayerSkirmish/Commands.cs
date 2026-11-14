@@ -12,11 +12,12 @@ public sealed unsafe partial class Captain
     internal void SetMapBounds(int size) {mapMin=(800-size)/2; mapMax=mapMin+size;}
     private long nextPrompt = 50;
 
-    public Captain(int localSeat = 1, string opponent = "Warden", bool teamMatch=false,int[] enemySeats=null)
+    public Captain(int localSeat = 1, string opponent = "Warden", bool teamMatch=false,int[] enemySeats=null,int[] alliedCpuSeats=null)
     {
         playerOrders = new PlayerOrders(localSeat);
         seat = localSeat;
         opponents=new HashSet<int>(enemySeats ?? (teamMatch ? new[]{1,3} : new[]{3-localSeat}));
+        alliedLords=new HashSet<int>(alliedCpuSeats ?? new int[0]);
         rivalName = opponent;
         Manual = true;
     }

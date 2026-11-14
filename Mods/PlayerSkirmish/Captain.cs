@@ -123,7 +123,7 @@ public sealed unsafe partial class Captain
         x=cell/800+placement.Next(-1,2); y=cell%800+placement.Next(-1,2);
         return true;
     }
-    private void Build(int tick, E.PlayStateReturnData* hud, List<Building> own)
+    private void Build(int tick, E.PlayStateReturnData* hud, List<Building> own, List<Building> buildings)
     {
         var buildPlans=BuildForRush ? openingPlans : StockCrossbows ? armedPlans : plans;
         foreach (var p in buildPlans)
@@ -133,8 +133,10 @@ public sealed unsafe partial class Captain
                 Log(tick, "Built " + p.Name + " (" + total + ")");
             counts[p.Type] = total;
         }
-        if(curtain==null) ChooseLayout(tick);
-        if(!BuildForRush && tick>=12000 && hud->resources[4]>=10 && BuildCurtain(tick,hud,own)) return;
+        if(curtain==null && !ChooseSharedCurtain(tick,buildings)) ChooseLayout(tick);
+        bool buildCastle=sharedAlly!=0 ? tick>=1200 && (peaceActive || threatCount<8) :
+            !BuildForRush && tick>=12000 && hud->resources[4]>=10;
+        if(buildCastle && BuildCurtain(tick,hud,own,buildings)) return;
         var priorities = buildPlans.Where(p => Count(counts,p.Type) < p.Goal)
             .Where(p=>p.Type!=66 || peaceMinutes>0 && tick>9000 && hud->gold>550)
             .Where(p=>p.Type!=4 || Count(counts,20)>0)
@@ -177,6 +179,12 @@ public sealed unsafe partial class Captain
     {
         if (Count(counts,26) == 0) return;
         int wood=hud->resources[2],gold=hud->gold;
+        // Each stockpile pad holds one kind of material. Clear unused trade
+        // goods so newly purchased stone and construction timber can arrive.
+        if(sharedAlly!=0 && !enclosed && (hud->resources[4]<10 || wood<5)) {
+            if(hud->resources[(int)Goods.STORED_RAW_HOPS]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
+            if(hud->resources[(int)Goods.STORED_PITCH_RAW]>0) playerOrders.Sell(Goods.STORED_PITCH_RAW);
+        }
         if(BuildForRush && tick>7000 && tick<28000 && opponents.Count>=3 && gold<130) {
             if(hud->resources[4]>=5) playerOrders.Sell(Goods.STORED_STONE_BLOCKS);
             if(wood>4) playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
@@ -190,7 +198,8 @@ public sealed unsafe partial class Captain
             if(gold>850 && leather<45 && hud->resources[23]<hud->resources[18]) playerOrders.Buy(Goods.STORED_LEATHER_ARMOUR);
         }
         if(hud->resources[6]>=5)playerOrders.Sell(Goods.STORED_IRON_INGOTS);
-        if(hud->resources[4]>(openStart?15:4))playerOrders.Sell(Goods.STORED_STONE_BLOCKS);
+        int stoneReserve=sharedAlly!=0 && !enclosed ? 25 : openStart?15:4;
+        if(hud->resources[4]>stoneReserve)playerOrders.Sell(Goods.STORED_STONE_BLOCKS);
         if(wood>(openStart || tick<8000?40:22))playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
         else if(wood<(openStart?18:20) && gold>(openStart?(tick<16500?2200:290):(tick<8000?220:320)))playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
         if(hud->resources[10]>(openStart?45:70))playerOrders.Sell(Goods.STORED_FOOD_BREAD);
@@ -244,7 +253,7 @@ public sealed unsafe partial class Captain
             if(enemy==null) return;
             if(first) Log(tick, "Keep locations " + home.X + "," + home.Y + " and " + enemy.X + "," + enemy.Y);
         }
-        if (orderPhase == 0) Build(tick, hud, own);
+        if (orderPhase == 0) Build(tick, hud, own, buildings);
         if (tick % 50 == 0) Economy(tick, hud);
         if(closeKeep>0) return;
         if (tick % 50 == 0) {
