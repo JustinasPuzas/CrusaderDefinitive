@@ -28,6 +28,11 @@ internal static class EditorProbe
     private static unsafe int Run(string data, string work, string mode)
     {
         E.sendPath(Path.Combine(data, "StreamingAssets"), Path.Combine(work, "auto.sav"), work);
+        if (mode == "relocated-1600")
+        {
+            WideRuntime.Prove(work);
+            return 0;
+        }
         if (mode.StartsWith("terrain-", StringComparison.Ordinal))
             return EditorRoundTrip.Run(work, mode);
         if (mode.StartsWith("width-", StringComparison.Ordinal))

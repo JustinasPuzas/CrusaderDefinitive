@@ -44,3 +44,25 @@ The native-width check uses the **unmodified** engine. It requests the given wid
 The native editor and skirmish loader returned the requested width at all three sizes. The saved oversized files still use a simulation with aliased tile coordinates. Without a relocation of the backing layers, a large size field and a radar header cannot provide world-addressable playable terrain or a seeded six-player battlefield at those widths.
 
 For this DLL build the packed coordinate builder starts at RVA 0x4bc10, the terrain border initializer at 0x59a90 and the reverse lookup builder at 0x50190. A normal simulation path checks x and y against 799 at 0x10f0d and 0x10f21 and indexes a fixed grid with stride 800 at 0x10f2e. Native editor initialization at 0x5bccc iterates 320,800 packed positions. The managed renderer also declares RAW_MAP_SIZE=800, an 800×800 height map and a 640,000-byte debug layer. These subsystems still need full-width integration before enabling skirmish export at 1600 or 3200.
+
+
+### 1600 native relocation experiment
+
+Run `py -3 -B Mods/LargeMaps/probe.py --relocated` on the supported Windows build.
+This starts a disposable native editor process. It verifies distant grass clicks and
+unchanged neighbors through the game's mapper and tick, places six owned keeps,
+and checks that four archer stamps turn into live units. The in-game F8 plugin
+uses its existing 800-wide viewport. The experiment has no installation entry point.
+
+The native inspector reads expanded layers by original layer RVA.
+`WideRuntime.Open(plan)` builds the coordinate tables once after editor initialization.
+`Layer(stockRva, requiredBytes)` returns the same buffer to a native save-section
+binder in that process. The stock geometry builders are restored immediately after
+constructing the private grid so stock reload paths can rebuild their own storage.
+The dedicated AI coarse grid and queues permit skirmish startup. Interior coarse
+resource fields still need producers for full-game AI behavior.
+
+The separate two-process 2v4 integration fixture restored all six keeps and four
+archers and ran 110 skirmish ticks. A four-archer ground order toward (826,794)
+then lost a tracked soldier. The simulation, AI resource evaluation and Unity
+renderer still need validation before a playable release.

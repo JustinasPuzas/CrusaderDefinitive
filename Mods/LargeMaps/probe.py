@@ -20,7 +20,10 @@ def main():
     kinds.add_argument("--geometry", action="store_true", help="Run the expanded native tile and rotation routines on private storage.")
     kinds.add_argument("--terrain", action="store_true", help="Paint, save and reopen the terrain project and a native editor viewport in separate processes.")
     kinds.add_argument("--native-width", action="store_true", help="Measure stock single-map indexing, save/load and six native skirmish keep positions.")
+    kinds.add_argument("--relocated", action="store_true", help="Run the experimental 1600 relocation in a disposable engine process.")
     args = parser.parse_args()
+    if args.relocated and args.size not in (None, [1600]):
+        parser.error("The relocation experiment currently targets 1600.")
     if os.name != "nt":
         parser.error("This probe requires 64-bit Windows and the installed game.")
     if not 1 <= args.timeout <= 120:
@@ -41,9 +44,13 @@ def main():
         if not args.geometry:
             subprocess.run([str(compiler), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)] +
                            ["/r:" + str(ref) for ref in refs] +
-                           [str(source.with_name(n)) for n in ("EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs", "NativeWidthProbe.cs")] +
+                           [str(source.with_name(n)) for n in ("EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs", "NativeWidthProbe.cs", "WideRuntime.cs")] +
                            [str(p) for p in api_sources()], check=True)
         cases = args.size or [800, 1600, 3200]
+        if args.relocated:
+            from wide_runtime import build_plan
+            build_plan(native, work / "wide-runtime.bin")
+            cases = ["relocated-1600"]
         if args.native_width:
             cases = [f"width-{width}" for width in cases]
         if args.terrain:
