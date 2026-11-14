@@ -16,8 +16,8 @@ using UnityEngine;
 using CrusaderDE;
 using E=EngineInterface;
 
-[assembly: AssemblyFileVersion("1.5.0.0")]
-[BepInPlugin("local.captain.duel","Captain Duel","1.5.0")]
+[assembly: AssemblyFileVersion("1.6.0.0")]
+[BepInPlugin("local.captain.duel","Captain Duel","1.6.0")]
 public sealed class CaptainDuelPlugin : BaseUnityPlugin
 {
     internal const string Marker = "The Captain - Local Duel";

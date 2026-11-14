@@ -53,7 +53,7 @@ public sealed unsafe partial class Captain
             activeOrder = null;
         }
     }
-    private void Tactics(int tick, List<Soldier> troops, List<Building> buildings)
+    private void Tactics(int tick, List<Soldier> troops, List<Building> buildings, E.PlayStateReturnData* hud)
     {
         var ours = troops.Where(u => u.Owner == seat).ToList();
         if (startDistances.Count > 0 && tick-lastOrder >= 500 && observations == 0) {
@@ -80,6 +80,6 @@ public sealed unsafe partial class Captain
             counterArrived = true;
             Log(tick,"Counterattack reached the " + rivalName + "'s castle approaches.");
         }
-        Maneuver(tick,ours,troops.Where(u=>Opposes(u.Owner)).ToList(),buildings);
+        Maneuver(tick,ours,troops.Where(u=>Opposes(u.Owner)).ToList(),buildings,hud);
     }
 }

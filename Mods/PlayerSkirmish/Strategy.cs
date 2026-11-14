@@ -146,7 +146,7 @@ public sealed unsafe partial class Captain
         return sent;
     }
 
-    private void Maneuver(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings)
+    private void Maneuver(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings,E.PlayStateReturnData* hud)
     {
         if(peaceActive) return;
         if (!measuredKite && trackedRider!=0) {
@@ -157,6 +157,9 @@ public sealed unsafe partial class Captain
             }
         }
         if (orderPhase!=0 || drawing!=null || ours.Count==0) return;
+        var keeps = AlliedKeeps(buildings,hud);
+        if(TeamRelief(tick,ours,foes,keeps)) return;
+        if(reliefParty.Count>0) ours=ours.Where(u=>!reliefParty.Contains(u.Serial)).ToList();
         if(PostTowerWatch(tick,ours,foes,buildings)) return;
         if(openStart && openTarget!=null) {
             if(tick<nextAssault) return;
@@ -165,6 +168,7 @@ public sealed unsafe partial class Captain
             committed=true;
             var reinforcements=party.Where(u=>u.Distance(openTarget.X,openTarget.Y)>24).ToList();
             if(reinforcements.Count>=6 && reinforcements.Count<party.Count) party=reinforcements;
+            InviteSiege(tick,openTarget.Owner,keeps,hud);
             Order(tick,"Keep strike on seat "+openTarget.Owner,party,openTarget.X,openTarget.Y,new[]{openTarget.Id});
             nextAssault=tick+1000;
             return;
@@ -189,6 +193,7 @@ public sealed unsafe partial class Captain
         if(peaceEndTick>0 && opponents.Count>1) threshold=78;
         if(force.Count==0 || (!committed && force.Count<threshold)) { Riders(tick,ours,foes); return; }
         committed=true;
+        InviteSiege(tick,enemy.Owner,keeps,hud);
         var gate=buildings.Where(b=>b.Owner==enemy.Owner && ((b.Type>=45 && b.Type<=48)||(b.Type>=127 && b.Type<=134)))
             .OrderBy(b=>Math.Abs(b.X-home.X)+Math.Abs(b.Y-home.Y)).FirstOrDefault();
         bool atKeep=peaceMinutes>0 ? force.Count(u=>u.Distance(enemyLord.X,enemyLord.Y)<8)>=4

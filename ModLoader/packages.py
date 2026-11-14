@@ -14,6 +14,12 @@ from Shared.catalog import lord_files
 LIBRARY = ROOT / "Mods"
 PLUGIN_ROOT = "BepInEx/plugins/"
 CAPTAIN = "The Captain - Local Duel"
+FRONTIER_LORDS = {
+    "The Salt Widow": "Armourers, crossbowmen and pikemen defend the Salt Exchange.",
+    "The Copper Rider": "Horse archers raid from the Bridle Courts, with swordsmen and foot archers in reserve.",
+    "The Bellfounder": "Two engineers' guilds equip Bronze Court for sieges under crossbow cover.",
+    "The Orchard Keeper": "The orchards, mills and bakeries of Citrus Court feed a large ranged garrison.",
+}
 MARSHAL_CONTROLLER = "March Marshal Controller.zip"
 MARSHAL_LORD = "The March Marshal"
 LORD_EXTENSIONS = {".lordjson", ".aivjson", ".png"}
@@ -78,6 +84,9 @@ def lord_folder(folder, *, hard_lords=False):
     key = "hard-lords" if hard_lords else "source-lord-" + hashlib.sha256(folder.name.casefold().encode()).hexdigest()[:16]
     description = "Adds " + ", ".join(u.name for u in units) + " to the custom lord picker."
     usage = "Open Custom Skirmish and pick a lord for an opponent's seat."
+    if folder.name in FRONTIER_LORDS and not hard_lords:
+        description = FRONTIER_LORDS[folder.name]
+        usage = "Choose this lord for a CPU seat in Custom Skirmish or a private lobby. Put allied lords on the same team. Open the guide for the portrait and play style."
     if folder.name == MARSHAL_LORD and not hard_lords:
         description = "The native AI lord with the March Gate castle and the Marshal's army preferences."
         usage = "In Custom Skirmish or a regular private lobby, choose The March Marshal for an AI seat. For adaptive play with F5 or F6, enable March Marshal Controller."

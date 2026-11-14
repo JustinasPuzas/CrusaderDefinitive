@@ -126,6 +126,7 @@ public sealed unsafe partial class Captain
     private void Build(int tick, E.PlayStateReturnData* hud, List<Building> own, List<Building> buildings)
     {
         var buildPlans=BuildForRush ? openingPlans : StockCrossbows ? armedPlans : plans;
+        if (forgingForTeam) buildPlans = buildPlans.Where(p => p.Type != 11).Concat(new[]{teamArmoury,teamArmourer}).ToArray();
         foreach (var p in buildPlans)
         {
             int total = own.Count(b => b.Type == p.Type);
@@ -201,7 +202,7 @@ public sealed unsafe partial class Captain
             if(gold>850 && crossbows<45 && leather>=crossbows) playerOrders.Buy(Goods.STORED_CROSSBOWS);
             if(gold>850 && leather<45 && hud->resources[23]<hud->resources[18]) playerOrders.Buy(Goods.STORED_LEATHER_ARMOUR);
         }
-        if(hud->resources[6]>=5)playerOrders.Sell(Goods.STORED_IRON_INGOTS);
+        if(hud->resources[6]>=(forgingForTeam ? 20 : 5))playerOrders.Sell(Goods.STORED_IRON_INGOTS);
         int stoneReserve=shared!=null && !enclosed ? 25 : openStart?15:4;
         if(hud->resources[4]>stoneReserve)playerOrders.Sell(Goods.STORED_STONE_BLOCKS);
         if(wood>(openStart || tick<8000?40:22))playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
@@ -258,6 +259,7 @@ public sealed unsafe partial class Captain
             if(first) Log(tick, "Keep locations " + home.X + "," + home.Y + " and " + enemy.X + "," + enemy.Y);
         }
         if (orderPhase == 0) Build(tick, hud, own, buildings);
+        TeamSupplies(tick,hud,buildings);
         if (tick % 50 == 0) Economy(tick, hud);
         if(closeKeep>0) return;
         if (tick % 50 == 0) {
@@ -271,7 +273,7 @@ public sealed unsafe partial class Captain
             }
             ReadArmies(troops);
             WarRoom(tick,hud,buildings,troops);
-            Tactics(tick,troops,buildings);
+            Tactics(tick,troops,buildings,hud);
         }
         if(!peaceActive) Recruit(tick, hud);
         int army = ObserveArmy(hud);

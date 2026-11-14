@@ -38,6 +38,7 @@ namespace Crusader.Game
             new BuildOption("tower", Mapper.MAPPER_TOWER1, Structure.STRUCT_TOWER1),
             new BuildOption("stockade", Mapper.MAPPER_BEDOUIN_STOCKADE, Structure.STRUCT_BEDOUIN_STOCKADE),
             new BuildOption("garden", Mapper.MAPPER_GARDEN1, Structure.STRUCT_GARDEN),
+            new BuildOption("armourer", Mapper.MAPPER_ARMOURER, Structure.STRUCT_ARMOURERS_WORKSHOP),
             new BuildOption("fletcher", Mapper.MAPPER_FLETCHER, Structure.STRUCT_FLETCHERS_WORKSHOP),
             new BuildOption("bakery", Mapper.MAPPER_BAKER, Structure.STRUCT_BAKERS_WORKSHOP),
             new BuildOption("wheat", Mapper.MAPPER_WHEATFARM, Structure.STRUCT_WHEATFARM),

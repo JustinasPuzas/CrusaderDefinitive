@@ -19,7 +19,7 @@ PLUGIN = Path("BepInEx/plugins/CaptainDuel")
 MARKER = "The Captain - Local Duel"
 MANIFEST = PLUGIN / "captain-install.json"
 PLUGIN_FILES = ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py")
-PLUGIN_VERSION = "1.5.0.0"
+PLUGIN_VERSION = "1.6.0.0"
 
 
 def lord_files():
@@ -57,7 +57,7 @@ def build(data, files, stage):
         libs.append(dll)
     game_refs = [managed / (n + ".dll") for n in MANAGED]
     extra = [managed / (n + ".dll") for n in ["UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule", "com.rlabrecque.steamworks.net"]]
-    captain = [ROOT / "Mods/PlayerSkirmish" / (n + ".cs") for n in ["Captain", "Commands", "Orders", "Strategy", "Castle", "WarRoom"]]
+    captain = [ROOT / "Mods/PlayerSkirmish" / (n + ".cs") for n in ["Captain", "Commands", "Orders", "Strategy", "Castle", "WarRoom", "Allies"]]
     for name, refs, sources, options in [
         ("CaptainDuel.dll", game_refs + extra + libs, [HERE / n for n in ["Host.cs", "TeamGame.cs", "TeamMenu.cs", "PrivateLobby.cs", "SteamCaptain.cs", "SteamOrders.cs"]] + api_sources(online=True, steam=True), ["/target:library"]),
         ("CaptainPeer.exe", game_refs + [fw / "System.Web.Extensions.dll"], [HERE / "Peer.cs"] + api_sources(online=True) + captain, []),
