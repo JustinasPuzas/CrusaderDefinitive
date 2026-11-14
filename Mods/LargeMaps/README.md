@@ -60,6 +60,8 @@ The native inspector reads expanded layers by original layer RVA.
 binder in that process. The stock geometry builders are restored immediately after
 constructing the private grid so stock reload paths can rebuild their own storage.
 The native AI resource scan uses 320×320 coarse cells and enlarged queues.
+A grass click at (1520,800) saved in the map and produced two resource counts
+of 1 on skirmish load. The adjacent unpainted coarse cell at (1515,800) read 0.
 The game computes navigation links from each interior tile of the initial flat
 world. A distant open cell has eight links and component 1. Full AI economy
 behavior and component updates after changing the terrain still need validation.
