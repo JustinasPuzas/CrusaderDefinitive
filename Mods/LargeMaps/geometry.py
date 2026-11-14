@@ -24,8 +24,8 @@ class Layout:
 
 
 def run(native, width):
-    if width not in (800, 1600) or C.sizeof(C.c_void_p) != 8:
-        raise ValueError("Expected 64-bit Python and width 800 or 1600")
+    if width not in (800, 1600, 3200) or C.sizeof(C.c_void_p) != 8:
+        raise ValueError("Expected 64-bit Python and width 800, 1600 or 3200")
     if hashlib.sha256(native.read_bytes()).hexdigest() != NATIVE_SHA256:
         raise ValueError("Unexpected native DLL version")
     dll = C.WinDLL(str(native.resolve()))
@@ -42,6 +42,7 @@ def run(native, width):
     page = 4096
     scratch_bytes = 4 * width ** 2
     reserve = page + scratch_bytes + 4 * new.cells + new.end
+    print(f"Isolated coordinate tables, scratch and border flags: {reserve:,} bytes", flush=True)
     image = kernel.VirtualAlloc(None, reserve, 0x3000, 0x04)
     if not image:
         raise C.WinError(C.get_last_error())

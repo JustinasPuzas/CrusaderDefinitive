@@ -30,8 +30,13 @@ internal static class EditorProbe
         E.sendPath(Path.Combine(data, "StreamingAssets"), Path.Combine(work, "auto.sav"), work);
         if (mode.StartsWith("terrain-", StringComparison.Ordinal))
             return EditorRoundTrip.Run(work, mode);
+        if (mode.StartsWith("width-", StringComparison.Ordinal))
+        {
+            NativeWidthProbe.Run(work, int.Parse(mode.Substring(6)));
+            return 0;
+        }
         int size = int.Parse(mode);
-        if (size != 800 && size != 1600) throw new ArgumentOutOfRangeException("size");
+        if (size != 800 && size != 1600 && size != 3200) throw new ArgumentOutOfRangeException("size");
         E.LoadMapReturnData loaded = new E.LoadMapReturnData();
         Console.WriteLine("Calling DLL_PreInitMap_Editor for " + size);
         Console.Out.Flush();

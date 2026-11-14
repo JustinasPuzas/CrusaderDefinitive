@@ -8,24 +8,25 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, find_game, framework_dir
+from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, find_game, framework_dir
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path)
-    parser.add_argument("--size", type=int, choices=[800, 1600], action="append", help="Repeat to probe both sizes (default).")
+    parser.add_argument("--size", type=int, choices=[800, 1600, 3200], action="append", help="Repeat to probe multiple widths.")
     parser.add_argument("--timeout", type=int, default=30, help="Maximum seconds per isolated native call.")
     kinds = parser.add_mutually_exclusive_group()
     kinds.add_argument("--geometry", action="store_true", help="Run the expanded native tile and rotation routines on private storage.")
     kinds.add_argument("--terrain", action="store_true", help="Paint, save and reopen the terrain project and a native editor viewport in separate processes.")
+    kinds.add_argument("--native-width", action="store_true", help="Measure stock single-map indexing, save/load and six native skirmish keep positions.")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("This probe requires 64-bit Windows and the installed game.")
     if not 1 <= args.timeout <= 120:
         parser.error("Use a timeout between 1 and 120 seconds.")
-    if args.terrain and args.size:
-        parser.error("The terrain round trip uses a 1600 world with 800 editor views.")
+    if args.terrain and 800 in (args.size or []):
+        parser.error("Terrain projects have width 1600 or 3200.")
     data = (args.game or find_game()).resolve() / (GAME_NAME + "_Data")
     native = data / "Plugins/x86_64/CrusaderDE.dll"
     if hashlib.sha256(native.read_bytes()).hexdigest() != NATIVE_SHA256:
@@ -40,8 +41,14 @@ def main():
         if not args.geometry:
             subprocess.run([str(compiler), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)] +
                            ["/r:" + str(ref) for ref in refs] +
-                           [str(source), str(source.with_name("EditorRoundTrip.cs")), str(source.with_name("TerrainDocument.cs"))], check=True)
-        cases = ["terrain-write", "terrain-project", "terrain-native-load"] if args.terrain else (args.size or [800, 1600])
+                           [str(source.with_name(n)) for n in ("EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs", "NativeWidthProbe.cs")] +
+                           [str(p) for p in api_sources()], check=True)
+        cases = args.size or [800, 1600, 3200]
+        if args.native_width:
+            cases = [f"width-{width}" for width in cases]
+        if args.terrain:
+            cases = [f"terrain-{phase}-{width}" for width in (args.size or [1600,3200])
+                     for phase in ("write", "project", "native-load")]
         for size in cases:
             if args.geometry:
                 command = [sys.executable, "-B", str(source.with_name("geometry.py").resolve()), str(native), str(size)]

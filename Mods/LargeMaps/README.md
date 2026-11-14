@@ -1,44 +1,46 @@
-# 1600 terrain editor for Crusader DE 2.8.2
+# Large Terrain Editor 0.2.0 for Crusader DE 2.8.2
 
-The F8 toolbar lets you paint a continuous 1600-wide diamond with Crusader's grass and dirt brushes. The editor renders one 800-wide window at a time. Overlapping windows refer to the same tiles. Save a `.clterrain` project to keep the entire world, or export the current window to a standard 800-wide `.map`. A single playable 1600 battlefield still needs native simulation, rendering and save-format changes.
+Paint a 1600- or 3200-wide terrain project through a movable 800-wide native editor view. Each project uses one set of world coordinates. The visible window can be exported as a normal 800-wide map. **Full-width skirmish gameplay is still experimental and fails the native acceptance checks below.** The separate procedural skirmish generator currently targets 800.
 
-## Using the editor
+## Update from 0.1.2
 
-On this PC, the existing BepInEx loader can load the plugin. To install or reinstall it from the project directory:
+1. In your existing game, press F8 and choose **Save project**. Note the displayed project path and close Crusader normally when you are ready.
+2. From the checkout containing this release, run `py -3 -B Mods/LargeMaps/editor_plugin.py --install`. This compiles and replaces only the terrain plugin DLL in the existing BepInEx folder. Restart the game and open the map editor.
+3. Press F8, choose **Latest saved project** or enter the old path, then **Reopen project**. If the previous session closed with unsaved edits, look for `Recovery.clterrain` in the same folder. To keep a named copy, reopen the recovery file, change the filename in the panel and choose **Save project**. A 0.1.2 grass/dirt project opens directly. Its first save over the old path leaves a byte-for-byte copy beside it with a `.v1.bak` suffix. New files use the 0.2.0 format. To use the backup with 0.1.2, copy it to a fresh filename ending in `.clterrain`.
+4. To remove only the toolbar after closing the game, use `py -3 -B Mods/LargeMaps/editor_plugin.py --remove`. The installer and remover do not touch terrain documents.
 
-```powershell
-py -3 -B Mods/LargeMaps/editor_plugin.py --install
-```
+## Editing
 
-1. Start the game after installation. Open Map Editor and create a blank map, or save your current map first. Press **F8**.
-2. Choose **New terrain project** and confirm. Select the smallest grass or dirt brush in the ordinary editor. The initial window starts at world (400, 400), so the centre is already near the old coordinate limit. The toolbar reports the world coordinates of your last stroke.
-3. Use **East**, **West**, **North** and **South** to shift the editor window by 200. Painted cells carry across the overlap. Use **Centre** to return to the original view.
-4. Click **Save project**. To continue in another session, open F8, choose **Latest saved project** or enter its path, then **Reopen project**. The default directory is `Maps/LargeTerrain` under the game's user data directory.
-5. **Export current 800 .map** writes the current view to the regular user Maps directory. That file opens in the normal editor. The full project stores grass and dirt on flat ground. Buildings, other terrain types, troops and cross-window gameplay are outside this version.
+Save any ordinary editor map before choosing **New terrain project**. Choose 1600 or 3200. To move the F8 panel, hold the left mouse button on its **Drag to move** title bar and release it at the new position. The panel remembers its position across launches. To move the terrain view, use the direction buttons to pan by 200 tiles. **Centre** returns to the middle. With the toolbar hidden, a compact status control shows tool restrictions and can reopen it.
 
-To remove the toolbar, run `py -3 -B Mods/LargeMaps/editor_plugin.py --remove` and restart the game. Saved projects remain on disk.
+Use the game's ordinary brush controls for grass/oasis, dirt, land, stones, quarry boulders, iron, river, ford, scrub grass, individual trees and supported shrubs. Brush sizes 1 through 9 use the native mapper. Trees place one engine object per click or drag sample even with a large brush selected. A brush must fit within the editable diamond and current window; shift the window for edits near its edge. Native tree and terrain sprite variants can vary after reconstruction; saved positions, action order and resource types are the project data. An object whose trunk is outside the loaded view is reconstructed when its trunk enters the view.
 
-## Native checks
+**Undo last stroke** removes the last click or drag and rebuilds the view. Undo history lasts for the open session. **Save project** writes the full terrain project. **Export current 800 .map** saves just the visible view to the game's Maps directory. **Save and return to ordinary editor** saves the project, exports that view and lets you continue working on the 800 map using the ordinary editor. Make buildings, scenario settings and gameplay changes in that ordinary map. Those edits belong to the export.
 
-From the project directory on 64-bit Windows, run:
+## Reproduce the checks
 
-```powershell
-py -3 Mods/LargeMaps/probe.py --geometry
-py -3 Mods/LargeMaps/probe.py --terrain
-```
+From the repository root on 64-bit Windows with a supported game installation:
 
-The geometry check compares the stock 800 routines with the expanded 1600 routines. The terrain check uses three fresh processes. The first paints 153 world tiles with the native editor and saves the terrain project. The second reopens it, reads two views from the native terrain layer, and exports an 800-wide map. The third reopens that map through the native editor loader and checks the edited cells and an untouched neighbour. All outputs from this check are temporary.
+~~~powershell
+py -3 -B Mods/LargeMaps/probe.py --terrain --timeout 90
+py -3 -B Mods/LargeMaps/probe.py --geometry --size 1600 --size 3200 --timeout 90
+py -3 -B Mods/LargeMaps/probe.py --native-width --timeout 90
+~~~
 
-Both checks require 64-bit Python and the supported game installation. Pass `--game "path to game"` if Steam library discovery misses it. The terrain and editor initialization probes and the plugin installer also use the Windows .NET Framework 4 compiler.
+These run separate processes with temporary save paths. The terrain check uses the managed mapper click/drag calls used by the editor and checks native readback. It paints at both sides of world x=799/800 or 1599/1600, and at x=1500 or 3100, undoes a drag, reopens in overlapping views, rotates four ways and reopens a native 800 export. Readback covers wood, quarry stone, iron, farm ground, river and ford. The checks do not automate a physical mouse or verify the appearance of the GUI.
 
-## What works
+The geometry check runs copies of three audited engine routines with their own expanded storage. It verifies every coordinate in the diamond and all four rotation permutations. Width 1600 has 1,281,600 packed positions and uses 41,018,800 bytes for the experiment. Width 3200 has 5,123,200 positions and uses 163,953,200 bytes. This excludes the simulation's terrain, pathfinding and rendering buffers.
 
-The geometry experiment copies three routines from the hash-checked installed DLL into its own process. It redirects their working memory, adjusts the dimension-dependent operands, and calls the routines with storage for the requested size. Nothing is installed in the game. The game uses a diamond inside the square coordinate space. Widening the diamond from 800 to 1600 increases its packed position count from 320,800 to 1,281,600.
+### Single-map simulation and serialization limits
 
-The experiment checks every square coordinate against the expected diamond, checks the row and reverse lookup tables, and verifies that each of the four camera rotation tables visits every packed position exactly once. It checks that tiles near the far east and south edges are marked as interior. The editor initialization check separately shows that the unmodified editor returns the requested logical size for both 800 and 1600.
+The native-width check uses the **unmodified** engine. It requests the given width, places six keeps, paints a tile, writes a normal multiplayer map, reloads it, starts a skirmish, reads back keep positions and issues a movement order when a human unit exists.
 
-## Integration boundary
+| Requested width | Click and packing result | Keeps at requested positions | Movement result |
+| --- | --- | --- | --- |
+| 800 | Farm flag present at (500,399) | 6/6 | Selected unit reached (325,381) |
+| 1600 | (900,399) and (100,400) share native offset 160500; no farm flag from distant click | 2/6 | Selected unit failed to reach (900,399) after 3200 ticks |
+| 3200 | (1700,399) and (101,401) share native offset 161300; no farm flag from distant click | 0/6 | No human unit available for a movement order |
 
-On this build the coordinate table builder starts at DLL RVA `0x4bc10`, the packed terrain border initializer at `0x59a90`, and the routine that populates the reverse row lookup at `0x50190`. The module still has ordinary simulation code that directly reads its original globals and assumes width 800. For example, lookup code at `0x10f0d` checks the first coordinate against 799 before the multiply at `0x10f2e`.
+The native editor and skirmish loader returned the requested width at all three sizes. The saved oversized files still use a simulation with aliased tile coordinates. Without a relocation of the backing layers, a large size field and a radar header cannot provide world-addressable playable terrain or a seeded six-player battlefield at those widths.
 
-The toolbar uses native brush actions in local viewport coordinates. The terrain document stores one brush value per world tile in diamond row order. Reopening or moving the window rebuilds it from that document and replays up to 128 native brush commands per tick. Camera and simulation coordinates within each exported map are local to its 800-wide window.
+For this DLL build the packed coordinate builder starts at RVA 0x4bc10, the terrain border initializer at 0x59a90 and the reverse lookup builder at 0x50190. A normal simulation path checks x and y against 799 at 0x10f0d and 0x10f21 and indexes a fixed grid with stride 800 at 0x10f2e. Native editor initialization at 0x5bccc iterates 320,800 packed positions. The managed renderer also declares RAW_MAP_SIZE=800, an 800×800 height map and a 640,000-byte debug layer. These subsystems still need full-width integration before enabling skirmish export at 1600 or 3200.

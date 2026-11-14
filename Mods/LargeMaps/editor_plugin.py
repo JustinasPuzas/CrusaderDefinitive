@@ -65,7 +65,7 @@ def main():
             shutil.copyfile(assembly, staged)
             os.replace(staged, target)
             print("Installed", target)
-            print("Start the game, open a saved 800 map in the editor, and press F8.")
+            print("Large Terrain Editor 0.2.0 is ready for the next game launch. Open Map Editor and press F8.")
 
 
 if __name__ == "__main__":
