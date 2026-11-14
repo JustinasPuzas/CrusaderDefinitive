@@ -58,6 +58,10 @@ The standard release covers fresh skirmishes. Resuming saved Steam matches and c
 - **Four allies, short peace.** The original Salt Widow exhausted her timber and filled her housing. After the housing fix she hired 27 troops with the prebuilt option off and 23 with it on by update 16,000. Across four team/starting-castle combinations the human observer and four controller replicas passed 1,104 battlefield comparisons.
 - **Long-peace development on Border Patrol.** Each lord reserved an outer route before its workshops filled the keep approaches. All four completed a first perimeter. By update 85,000 there were 157–170 buildings and 46–49 physical wall tiles at least 25 tiles from the keep in the four development runs.
 
+### Strength benchmark
+
+The Copper Rider played Crater Lake with 2,000 starting gold per seat, prebuilt enemy castles, seed 1234 and 30 minutes of peace. Local strategy was active. The engine recorded a defeat against the Iron Warden at update 139,750, against the Warden and Kestrel at 103,140, and against those two plus the Sapper at 101,910. The Rider recruited 25, 36 and 18 troops respectively. He repelled the first siege in the duel. His treasury and food reserve at the end of peace were both zero in that match.
+
 ## Reproducing match checks
 
 ```powershell
