@@ -66,8 +66,15 @@ The game computes navigation links from each interior tile of the initial flat
 world. A distant open cell has eight links and component 1. Full AI economy
 behavior and component updates after changing the terrain still need validation.
 
-The separate two-process 2v4 integration fixture restored all six keeps and four
-archers and ran 110 skirmish ticks. A four-archer ground order toward (826,794)
-left the order target at the starting coordinates with zero planned steps at
-tick 100. The four soldiers did not reach the target. Non-flat navigation, full AI
-gameplay and the Unity renderer also need validation before a playable release.
+### Ground orders on the 1600 map
+
+Run `py -3 -B Mods/LargeMaps/probe.py --ground-order --timeout 90` from the
+repository root. It runs the stock 800 control and the experimental 1600 map.
+Each starts with an editor-created map, launches a six-keep skirmish in a fresh
+process, selects four archers and feeds a ground right-click through the native
+selection and tick entry points. A third process reloads the resulting match.
+
+On DE 2.8.2, clicking (826,794) gave the archers 81, 79, 80 and 77 planned
+steps at tick 100. All four crossed x=800 and reached their individual formation
+tiles by tick 1297. The match save restored the same soldiers on those tiles
+and all six keeps. The Unity window and rendering remain outside this test.

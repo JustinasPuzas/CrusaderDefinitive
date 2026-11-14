@@ -27,6 +27,7 @@ LAYERS = {
     0x51890d0:1, 0x51d75f0:1, 0x5225b10:2, 0x52c2550:2, 0x535ef90:1,
     0x53ad4b0:1, 0x53fb9d0:1, 0x5449ef0:1, 0x5759230:18,
     0x57f5c70:2, 0x5cdae70:1, 0x5d2aca0:1,
+    0x5f011a0:2,  # transient object ID under the cursor, indexed by packed tile
 }
 
 
@@ -75,6 +76,12 @@ class Plan:
 
 def build_plan(native, output):
     plan = Plan(native)
+    # Object registration, removal, lookup, initialization and rebuild all
+    # access the same per-tile index. Object records themselves stay in place.
+    object_ids = 0x5f011a0
+    for site in (0x59362, 0x61eb0, 0x69567, 0x7241f, 0x7fa8e):
+        plan.operand(site, object_ids - MANAGER, plan.layers[object_ids] - MANAGER)
+    plan.operand(0x72427, STOCK.cells * 2, WORLD.cells * 2)
     # Preserve the existing 0xe4-byte geometry header and all the fields after
     # the stock object. Only the three builder arguments point at the new grid.
     patch_geometry_operands(WIDTH, STOCK, WORLD, plan.operand, plan.layers[0x48f71b0]-MANAGER)

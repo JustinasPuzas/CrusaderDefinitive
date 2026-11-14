@@ -21,9 +21,12 @@ def main():
     kinds.add_argument("--terrain", action="store_true", help="Paint, save and reopen the terrain project and a native editor viewport in separate processes.")
     kinds.add_argument("--native-width", action="store_true", help="Measure stock single-map indexing, save/load and six native skirmish keep positions.")
     kinds.add_argument("--relocated", action="store_true", help="Run the experimental 1600 relocation in a disposable engine process.")
+    kinds.add_argument("--ground-order", action="store_true", help="Right-click four selected archers across the center and reload their exact formation. Defaults to stock 800 and experimental 1600.")
     args = parser.parse_args()
     if args.relocated and args.size not in (None, [1600]):
         parser.error("The relocation experiment currently targets 1600.")
+    if args.ground_order and 3200 in (args.size or []):
+        parser.error("The ground-order runtime supports widths 800 and 1600.")
     if os.name != "nt":
         parser.error("This probe requires 64-bit Windows and the installed game.")
     if not 1 <= args.timeout <= 120:
@@ -42,11 +45,22 @@ def main():
         exe = work / "EditorProbe.exe"
         refs = [data / "Managed" / (name + ".dll") for name in MANAGED]
         if not args.geometry:
+            ground_support = []
+            if args.ground_order:
+                ground_support = ["/define:WIDE_RUNTIME", str(source.with_name("GroundOrderProbe.cs")),
+                                  str(source.with_name("WideMapSections.cs"))]
             subprocess.run([str(compiler), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)] +
+                           ground_support +
                            ["/r:" + str(ref) for ref in refs] +
                            [str(source.with_name(n)) for n in ("EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs", "NativeWidthProbe.cs", "WideRuntime.cs")] +
                            [str(p) for p in api_sources()], check=True)
         cases = args.size or [800, 1600, 3200]
+        if args.ground_order:
+            widths = args.size or [800, 1600]
+            if 1600 in widths:
+                from wide_path import build_path_plan
+                build_path_plan(native, work / "wide-runtime.bin")
+            cases = [f"ground-order-{width}-{phase}" for width in widths for phase in ("write", "march", "reload")]
         if args.relocated:
             from wide_runtime import build_plan
             build_plan(native, work / "wide-runtime.bin")
@@ -73,7 +87,7 @@ def main():
             except subprocess.TimeoutExpired:
                 print(f"Probe exceeded {args.timeout} seconds. Child process terminated.")
                 failed = True
-            if args.terrain and failed:
+            if (args.terrain or args.ground_order) and failed:
                 break
     return int(failed)
 

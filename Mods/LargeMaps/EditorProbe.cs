@@ -28,6 +28,14 @@ internal static class EditorProbe
     private static unsafe int Run(string data, string work, string mode)
     {
         E.sendPath(Path.Combine(data, "StreamingAssets"), Path.Combine(work, "auto.sav"), work);
+#if WIDE_RUNTIME
+        if (mode.StartsWith("ground-order-", StringComparison.Ordinal))
+        {
+            string[] parts = mode.Split('-');
+            GroundOrderProbe.Run(work, int.Parse(parts[2]), parts[3]);
+            return 0;
+        }
+#endif
         if (mode == "relocated-1600")
         {
             WideRuntime.Prove(work);
