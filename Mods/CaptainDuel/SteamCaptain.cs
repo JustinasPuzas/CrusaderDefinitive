@@ -19,7 +19,7 @@ using E=EngineInterface;
 internal static class SteamCaptain
 {
     // Peers must agree on the Frontier-only picker and roster rules.
-    internal const string Version="2.0.1.0", Capability="frontier_lords_v2", MatchKey="frontier_match_v2";
+    internal const string Version="2.0.2.0", Capability="frontier_lords_v2", MatchKey="frontier_match_v2";
     internal static bool Configured {get {return session!=null;}}
     internal static string Mode {get {var m=session; return m==null ? "Steam match" : m.Mode;}}
     internal static volatile bool Active;

@@ -225,10 +225,16 @@ public sealed unsafe partial class Captain
         if(hud->resources[13]>(openStart?30:50))playerOrders.Sell(Goods.STORED_FOOD_FRUIT);
         if(Count(counts,17)>0 && hud->resources[16]<3 && gold>80)playerOrders.Buy(Goods.STORED_FLOUR);
         if(hud->total_food<(openStart?24:18) && gold>(openStart?35:31))playerOrders.Buy(Goods.STORED_FOOD_BREAD);
-        if(hud->resources[11]<(openStart?4:3) && gold>(openStart?750:135))playerOrders.Buy(Goods.STORED_FOOD_CHEESE);
-        if(!openStart && hud->resources[12]<3 && gold>220)playerOrders.Buy(Goods.STORED_FOOD_MEAT);
+        int warReserve=frontierName!=null && peaceMinutes>=10 ? Math.Min(1200,300+opponents.Count*200) : 0;
+        if(hud->resources[11]<(openStart?4:3) && gold>Math.Max(warReserve,openStart?750:135))playerOrders.Buy(Goods.STORED_FOOD_CHEESE);
+        if(!openStart && hud->resources[12]<3 && gold>Math.Max(warReserve,220))playerOrders.Buy(Goods.STORED_FOOD_MEAT);
         int tax=hud->popularity<62?3:hud->popularity>=82?10:6;
-        if(peaceMinutes>0 && peaceEndClock-hud->game_time<6500 && (gold>200 || hud->popularity<78))
+        if(frontierName!=null) {
+            // The neutral keep rate is 3; lower rates pay gold to the population.
+            // Preserve the war chest when recruitment opens, especially on long truces.
+            tax=hud->total_food<20 || hud->popularity<58 ? 3 : hud->popularity>=78 ? 5 : 4;
+        }
+        else if(peaceMinutes>0 && peaceEndClock-hud->game_time<6500 && (gold>200 || hud->popularity<78))
             tax=StockCrossbows && !peaceActive && tick-peaceEndTick>=8500
                 ? (hud->popularity<65 ? 3 : hud->popularity>=83 ? 10 : 6) : 1;
         if(BuildForRush) tax=hud->popularity<65 ? 3 : hud->popularity>=83 ? 11 : 5;

@@ -60,7 +60,9 @@ The standard release covers fresh skirmishes. Resuming saved Steam matches and c
 
 ### Strength benchmark
 
-The Copper Rider played Crater Lake with 2,000 starting gold per seat, prebuilt enemy castles, seed 1234 and 30 minutes of peace. Local strategy was active. The engine recorded a defeat against the Iron Warden at update 139,750, against the Warden and Kestrel at 103,140, and against those two plus the Sapper at 101,910. The Rider recruited 25, 36 and 18 troops respectively. He repelled the first siege in the duel. His treasury and food reserve at the end of peace were both zero in that match.
+The initial 2.0 build of the Copper Rider played Crater Lake with 2,000 starting gold per seat, prebuilt enemy castles, seed 1234 and 30 minutes of peace. Local strategy was active. The engine recorded a defeat against the Iron Warden at update 139,750, against the Warden and Kestrel at 103,140, and against those two plus the Sapper at 101,910. The Rider recruited 25, 36 and 18 troops respectively. He repelled the first siege in the duel. His treasury and food reserve at the end of peace were both zero in that match.
+
+In 2.0.2 Frontier lords use the neutral tax setting when food or popularity drops. During long truces they reserve gold before buying extra food varieties. Under the same conditions the Rider had 170, 711 and 582 gold when peace ended. He survived the Warden duel to the 160,000-update limit. Against two opponents he hired 64 troops and lost at update 100,650. Against three he hired 54 troops and lost at update 101,830. Those two defenses fell slightly sooner than in the first test. A victory against any of these configurations still needs to be demonstrated.
 
 ## Reproducing match checks
 

@@ -6,7 +6,7 @@ Close Crusader before changing mods. Select a mod, click **Enable mod** or **Dis
 
 | Project | Where to use it |
 | --- | --- |
-| Frontier Lords | One switch installs the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper with their 2.0.1 controller. Each opponent runs its own strategy in a player controller. Choose them for CPU seats in Custom Skirmish or a private Steam lobby. **View guide** explores each lord's portrait and play style. |
+| Frontier Lords | One switch installs the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper with their 2.0.2 controller. Each opponent runs its own strategy in a player controller. Choose them for CPU seats in Custom Skirmish or a private Steam lobby. **View guide** explores each lord's portrait and play style. |
 | Large Terrain Editor | Open a saved 800 map in the editor and press F8 for the experimental terrain tools. |
 | Skirmish Map Generator | Choose a layout and an optional seed under **Generate map**, then open the saved map in Custom Skirmish or Multiplayer. |
 | Warden Skirmish | Click **Run skirmish** to run the separate simulator and view the resulting battle replay. |

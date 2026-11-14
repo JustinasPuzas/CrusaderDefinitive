@@ -12,7 +12,7 @@ from Shared.game import ROOT, MANAGED, api_sources, find_game, framework_dir
 
 PLUGIN = Path("BepInEx/plugins/CaptainDuel")
 PLUGIN_FILES = ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py")
-PLUGIN_VERSION = "2.0.1.0"
+PLUGIN_VERSION = "2.0.2.0"
 
 
 def build(data, files, stage):
@@ -46,7 +46,7 @@ def install(game, loader_path):
     from manager import Installation
     from packages import frontier_lords
     Installation(game, loader=loader_path).change(frontier_lords(ROOT / "CustomLords"), True)
-    print("Installed Frontier Lords 2.0.1 in", game)
+    print("Installed Frontier Lords 2.0.2 in", game)
 
 
 def remove(game):

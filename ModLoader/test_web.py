@@ -61,7 +61,7 @@ class WebLibraryTests(unittest.TestCase):
             for name in ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py"):
                 files["game", "BepInEx/plugins/CaptainDuel/" + name] = b"frontier"
         with patch("manager.require_closed"), patch("manager.captain.build", side_effect=build), \
-                patch("manager.file_version", return_value=(2, 0, 1, 0)):
+                patch("manager.file_version", return_value=(2, 0, 2, 0)):
             self.assertEqual(self.action("enable", key="frontier-lords")[0], 200)
             entries = self.request("GET", base + "api/state")[1]["mods"]
             pack = next(m for m in entries if m["key"] == "frontier-lords")

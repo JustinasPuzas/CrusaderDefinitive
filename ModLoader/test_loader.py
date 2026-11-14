@@ -37,12 +37,12 @@ class LoaderTest(unittest.TestCase):
 
         def build(data, files, stage):
             for name in self.captain.units[-1].files:
-                files["game", "BepInEx/plugins/CaptainDuel/" + name] = b"Frontier 2.0.1"
+                files["game", "BepInEx/plugins/CaptainDuel/" + name] = b"Frontier 2.0.2"
         compiler = mock.patch("manager.captain.build", side_effect=build)
         compiler.start()
         self.addCleanup(compiler.stop)
         version = mock.patch("manager.file_version", side_effect=lambda p:
-                             (2, 0, 1, 0) if p.read_bytes() == b"Frontier 2.0.1" else (1, 0, 0, 0))
+                             (2, 0, 2, 0) if p.read_bytes() == b"Frontier 2.0.2" else (1, 0, 0, 0))
         version.start()
         self.addCleanup(version.stop)
 
