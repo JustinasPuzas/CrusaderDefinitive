@@ -38,7 +38,7 @@ PATH_CONTEXT = 0x60ad660
 
 
 
-def build_path_plan(native, output, width=1600, arena=ARENA):
+def build_path_plan(native, output, width=1600, *, arena=ARENA, wall_placement=True):
     plan = build_plan(native, output, width, arena)
     world = plan.world
     queue = 0x30000000 if width == 1600 else 0x60000000
@@ -70,6 +70,6 @@ def build_path_plan(native, output, width=1600, arena=ARENA):
     plan.operand(0x19b1d3, GRID+STOCK.reverse, plan.grid+world.reverse)
     plan.operand(0x19b1df, GRID+STOCK.rows+8, plan.grid+world.rows+8)
     bind_ground_order(plan, queue, PATH_CONTEXT)
-    if width == 1600:
+    if width == 1600 and wall_placement:
         bind_wall_placement(plan)
     plan.write(output)

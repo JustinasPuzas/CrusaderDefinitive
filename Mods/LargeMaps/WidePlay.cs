@@ -443,6 +443,14 @@ internal sealed class WidePlay : Form
         }
         throw new IOException("Window march did not arrive.");
     }
+    private void VerifyCastles()
+    {
+        game.VerifyCoopKeeps();
+        if(!showCastleWalls) return;
+        SurveyWalls();
+        if(Enumerable.Range(3,4).Any(seat=>castleWalls[seat].Sum(run=>run.Width)<50))
+            throw new IOException("A completed castle is missing from the tactical map.");
+    }
     private int VerifyCoop(bool resumed)
     {
         CreateControl(); PerformLayout();
@@ -452,7 +460,7 @@ internal sealed class WidePlay : Form
         var group=army.Where(u=>u.Owner==seat).ToArray();
         string soldiersFile=saveFile+".test-squad";
         if(resumed) {
-            game.VerifyCoopKeeps();
+            VerifyCastles();
             var tracked=new List<Soldier>();
             foreach(string line in File.ReadAllLines(soldiersFile)) {
                 string[] fields=line.Split(' ');
@@ -509,7 +517,7 @@ internal sealed class WidePlay : Form
         for(int ai=3;ai<=6;ai++)
             if(final.Count(b=>b.Owner==ai)<=initial.Count(b=>b.Owner==ai))
                 throw new IOException("Custom lord "+ai+" failed to expand.");
-        game.VerifyCoopKeeps();
+        VerifyCastles();
         if(seat==1) game.Link.WantSave=true;
         for(int i=0;i<16;i++) game.Advance();
         var surviving=world.Army().Where(u=>group.Any(g=>g.Id==u.Id && g.Serial==u.Serial)).ToArray();

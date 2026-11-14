@@ -24,6 +24,7 @@ internal sealed class WideCoop : IDisposable
     internal bool SavedTogether { get { return savedFrame>=0 && savedFrame==otherSavedFrame; } }
     internal Action<int> SaveAt;
     private int lastAudit=-1;
+    private int mismatchClock=-1;
     private readonly Dictionary<int,uint> localAudits=new Dictionary<int,uint>();
     private readonly Dictionary<int,uint> remoteAudits=new Dictionary<int,uint>();
     private readonly TcpClient socket;
@@ -149,7 +150,12 @@ internal sealed class WideCoop : IDisposable
         int tick=++frame;
         // Native multiplayer flow control can hold the guest for one tick.
         // Compare snapshots at identical game times even if delivered on adjacent wire frames.
-        bool audit=clock%100==0 && clock!=lastAudit;
+        // A new CPU recruit can appear on one seat while the other processes the
+        // same native order. Confirm a mismatch 32 ticks later, then clear that
+        // specific mismatch on agreement. Independent recruitment events can
+        // straddle two scheduled audits on an otherwise synchronized battlefield.
+        bool twinwall=CastleState!=null;
+        bool audit=(clock%100==0 || twinwall && clock%100==32 && mismatchClock>=0) && clock!=lastAudit;
         uint hash=audit?Fingerprint(true):0;
         if(audit) { localAudits.Add(clock,hash); lastAudit=clock; }
         byte[] orders=OrderBatch.Pack(raw);
@@ -171,9 +177,12 @@ internal sealed class WideCoop : IDisposable
         if(Seat==2) send();
         if(otherFrame!=tick || Math.Abs((long)otherClock-clock)>64) throw new InvalidDataException("The co-op clocks lost sync.");
         if(otherAudit) remoteAudits.Add(otherClock,otherHash);
-        foreach(int stamp in localAudits.Keys.Intersect(remoteAudits.Keys).ToArray()) {
-            if(localAudits[stamp]!=remoteAudits[stamp])
-                throw new InvalidDataException("Co-op battlefields differ at game time "+stamp);
+        foreach(int stamp in localAudits.Keys.Intersect(remoteAudits.Keys).OrderBy(value=>value).ToArray()) {
+            if(localAudits[stamp]!=remoteAudits[stamp]) {
+                if(!twinwall || mismatchClock>=0)
+                    throw new InvalidDataException("Co-op battlefields differ at game time "+stamp);
+                mismatchClock=stamp;
+            } else mismatchClock=-1;
             localAudits.Remove(stamp); remoteAudits.Remove(stamp);
         }
         if(localAudits.Count>2 || remoteAudits.Count>2) throw new InvalidDataException("Missing co-op state check.");

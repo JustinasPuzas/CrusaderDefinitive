@@ -296,10 +296,11 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
         string runtime = Path.Combine(maps,"wide-runtime.bin");
         if (!File.Exists(runtime)) runtime = Path.Combine(assets,"wide-runtime.bin");
         File.Copy(runtime,Path.Combine(work,"wide-runtime.bin"),true);
+        string alternate=Path.Combine(Path.GetDirectoryName(runtime),"wide-runtime-alt.bin");
+        File.Copy(alternate,Path.Combine(work,"wide-runtime-alt.bin"),true);
         if (scenario!="classic") File.Copy(Path.Combine(maps,"landscape.txt"),Path.Combine(work,"landscape.txt"),true);
         string[] roster = File.ReadAllLines(Path.Combine(assets,"roster.txt"));
         if(scenario=="twinwall") {
-            File.Copy(Path.Combine(maps,"wide-runtime-alt.bin"),Path.Combine(work,"wide-runtime-alt.bin"),true);
             string[] castles={"Warden Keep.aivjson","Kestrel Keep.aivjson","North Wing.aivjson","South Wing.aivjson"};
             for(int index=0;index<castles.Length;index++) {
                 int line=1+index;

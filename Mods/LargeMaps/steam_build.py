@@ -13,6 +13,7 @@ from play_wide import prepare_lords, write_plan
 from Mods.LargeMaps.landscapes import WIDE_LANDSCAPES, STEAM_SCENARIOS
 from probe import compile_engine, wide_environment
 from generate import generate
+from wide_path import build_path_plan
 from Shared.catalog import custom_lords
 from Shared.game import GAME_NAME, ROOT, find_game, framework_dir, NATIVE_SHA256
 from Shared.bepinex import get_loader
@@ -47,6 +48,12 @@ def build(game, stage, previous=None):
         with zipfile.ZipFile(previous) as archive:
             stable_runtime = archive.read((plugin / "wide-runtime.bin").relative_to(stage).as_posix())
         (plugin / "wide-runtime.bin").write_bytes(stable_runtime)
+        native = data / "Plugins/x86_64/CrusaderDE.dll"
+        legacy_plan = work / "legacy.bin"
+        build_path_plan(native,legacy_plan,wall_placement=False)
+        if legacy_plan.read_bytes() != stable_runtime:
+            raise ValueError("Legacy Steam runtime differs from the published checkpoint rules.")
+        build_path_plan(native,plugin / "wide-runtime-alt.bin",arena=0x20000000,wall_placement=False)
         markers = stage / "profile/Maps"
         markers.mkdir(parents=True, exist_ok=True)
         for style, seed in {"classic":42, **STEAM_SCENARIOS}.items():
@@ -57,8 +64,7 @@ def build(game, stage, previous=None):
             prepare_lords(work, style)
             (work / "wide-runtime.bin").write_bytes(current_runtime if style == "twinwall" else stable_runtime)
             if style == "twinwall":
-                from wide_path import build_path_plan
-                build_path_plan(data / "Plugins/x86_64/CrusaderDE.dll",dest / "wide-runtime-alt.bin",1600,0x20000000)
+                build_path_plan(native,dest / "wide-runtime-alt.bin",arena=0x20000000)
                 (dest / "wide-runtime.bin").write_bytes(current_runtime)
                 for castle in ("Warden Keep.aivjson", "Kestrel Keep.aivjson", "North Wing.aivjson", "South Wing.aivjson"):
                     shutil.copyfile(work / castle, dest / castle)
