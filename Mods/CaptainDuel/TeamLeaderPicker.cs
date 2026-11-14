@@ -5,10 +5,11 @@ using CrusaderDE;
 using Steamworks;
 using UnityEngine;
 
-// Host opt-in for a single controller seat in an otherwise native lord team.
+// Automatic team leadership with an optional host override for this lobby.
 internal static class TeamLeaderPicker
 {
-    private const string LobbyKey = "allied_lord_leader_v16";
+    private const string LobbyKey = "allied_lord_leader_v16"; // Retain existing manual choices.
+    private const string Automatic = "auto", Disabled = "off";
     private static Platform_Multiplayer.MPLobby lastLobby;
     private static string localChoice = "";
 
@@ -39,6 +40,22 @@ internal static class TeamLeaderPicker
         return lobby.getThisPlayerFromSteamID(member.id.m_SteamID) + "/" + lobby.getTeam(member) + "/" + Name(lobby,member,panel);
     }
 
+    private static Platform_Multiplayer.MPLobbyMember AutoLeader(Platform_Multiplayer.MPLobby lobby,
+        FRONT_Multiplayer panel, List<Platform_Multiplayer.MPLobbyMember> options)
+    {
+        var custom = options.Where(member => {
+            int seat = lobby.getThisPlayerFromSteamID(member.id.m_SteamID);
+            if (!ReferenceEquals(panel,null) && panel.AIVs != null && seat <= panel.AIVs.Length) {
+                var info = panel.AIVs[seat-1];
+                if (info != null) return !info.builtInLord && info.lordConfig != null;
+            }
+            return Crusader.Online.SteamLobby.Member.HasCustomProfile(lobby,member,seat);
+        });
+        // Options are in seat order. Stable grouping also resolves tied team sizes.
+        return custom.GroupBy(lobby.getTeam).Where(team => team.Count() >= 2)
+            .OrderByDescending(team => team.Count()).Select(team => team.First()).FirstOrDefault();
+    }
+
     internal static void InputLobby(FRONT_Multiplayer panel)
     {
         var lobby = panel.currentLobby;
@@ -54,16 +71,24 @@ internal static class TeamLeaderPicker
             Show("The Captain is already leading his team."); return;
         }
         string current = local ? localChoice : SteamMatchmaking.GetLobbyData(lobby.id,LobbyKey);
-        int index = choices.FindIndex(m => Token(lobby,m,infoPanel) == current) + 1;
-        var next = index < choices.Count ? choices[index] : null;
-        string choice = next == null ? "" : Token(lobby,next,infoPanel);
+        if (choices.Count == 0) { Show("Put two CPU lords on the same team to choose a leader."); return; }
+        var automatic = AutoLeader(lobby,infoPanel,choices);
+        int index;
+        if (current == Disabled) index = -1; // Return to automatic after the off setting.
+        else {
+            int previous = choices.FindIndex(m => Token(lobby,m,infoPanel) == current);
+            index = previous + 1;
+        }
+        var next = index >= 0 && index < choices.Count ? choices[index] : null;
+        string choice = index < 0 ? Automatic : next == null ? Disabled : Token(lobby,next,infoPanel);
         if (local) localChoice=choice;
-        else if (!SteamMatchmaking.SetLobbyData(lobby.id,LobbyKey,choice.Length==0 ? "off" : choice)) {
+        else if (!SteamMatchmaking.SetLobbyData(lobby.id,LobbyKey,choice)) {
             Show("Steam could not save the team leader. Press F7 to try again."); return;
         }
-        Show(next == null ? (choices.Count == 0 ? "Put at least two CPU lords on the same team, then press F7." : "Team leader off. All lords use native AI.")
-            : "Team leader: " + Name(lobby,next,infoPanel) + " (slot " + lobby.getThisPlayerFromSteamID(next.id.m_SteamID)
-            + "). This lord uses the Captain controller. F7 cycles.");
+        if (choice == Disabled) Show("Team leader off. F7 restores automatic selection.");
+        else if (choice == Automatic) Show(automatic == null ? "Automatic leadership requires two allied custom lords."
+            : "Automatic team leader: " + Name(lobby,automatic,infoPanel));
+        else Show("Team leader: " + Name(lobby,next,infoPanel) + " (slot " + lobby.getThisPlayerFromSteamID(next.id.m_SteamID) + ").");
     }
 
     internal static Platform_Multiplayer.MPLobbyMember Selected(Platform_Multiplayer.MPLobby lobby, FRONT_Multiplayer localPanel = null)
@@ -72,8 +97,11 @@ internal static class TeamLeaderPicker
         string choice;
         if (!ReferenceEquals(localPanel,null)) choice = ReferenceEquals(lastLobby,lobby) ? localChoice : "";
         else choice = SteamManager.Initialized ? SteamMatchmaking.GetLobbyData(lobby.id,LobbyKey) : "";
-        if (String.IsNullOrEmpty(choice) || choice == "off") return null;
-        return Options(lobby).FirstOrDefault(m => Token(lobby,m,localPanel) == choice);
+        if (choice == Disabled) return null;
+        var options = Options(lobby);
+        var chosen = String.IsNullOrEmpty(choice) || choice == Automatic ? null
+            : options.FirstOrDefault(m => Token(lobby,m,localPanel) == choice);
+        return chosen ?? AutoLeader(lobby,localPanel,options);
     }
 
     internal static string Display(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.MPLobbyMember chosen, FRONT_Multiplayer panel)

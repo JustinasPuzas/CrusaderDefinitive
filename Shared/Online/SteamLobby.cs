@@ -29,13 +29,46 @@ namespace Crusader.Online
                 if (String.IsNullOrEmpty(CustomLord)) CustomLord = EncodedCustomLord;
             }
 
-            internal static string EncodedLord(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.MPLobbyMember member, int seat)
+            private static string EncodedSeatData(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.MPLobbyMember member, int seat)
             {
                 if (!member.SkirmishMember || seat < 2 || seat > 8) return null;
                 string[] encoded = { lobby.AIVDataPlayer2, lobby.AIVDataPlayer3, lobby.AIVDataPlayer4,
                     lobby.AIVDataPlayer5, lobby.AIVDataPlayer6, lobby.AIVDataPlayer7, lobby.AIVDataPlayer8 };
-                string[] fields = (encoded[seat - 2] ?? "").Split(':');
-                return fields.Length >= 5 ? fields[4] : null;
+                return encoded[seat - 2];
+            }
+
+            // Skip the first three small fields. The profile, portrait and castle payloads
+            // can be large, so the lobby checks only copy the name when they need it.
+            private static int ProfileStart(string data)
+            {
+                if (String.IsNullOrEmpty(data)) return -1;
+                int start = 0;
+                for (int field = 0; field < 3; field++) {
+                    int end = data.IndexOf(':', start);
+                    if (end < 0) return -1;
+                    start = end + 1;
+                }
+                return start;
+            }
+
+            internal static bool HasCustomProfile(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.MPLobbyMember member, int seat)
+            {
+                string data = EncodedSeatData(lobby, member, seat);
+                int start = ProfileStart(data);
+                // The game encodes a built-in lord with "X" even if its castle is custom.
+                return start >= 0 && data.IndexOf(':', start) - start > 1;
+            }
+
+            internal static string EncodedLord(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.MPLobbyMember member, int seat)
+            {
+                string data = EncodedSeatData(lobby, member, seat);
+                int start = ProfileStart(data);
+                if (start < 0) return null;
+                int profileEnd = data.IndexOf(':', start);
+                if (profileEnd < 0) return null;
+                int nameStart = profileEnd + 1;
+                int nameEnd = data.IndexOf(':', nameStart);
+                return nameEnd < 0 ? data.Substring(nameStart) : data.Substring(nameStart, nameEnd-nameStart);
             }
 
             internal static bool MatchesCustomLord(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.MPLobbyMember member, int seat, string name)

@@ -18,7 +18,7 @@ using E=EngineInterface;
 // separately: Steam otherwise attributes every host packet to the host's seat.
 internal static class SteamCaptain
 {
-    internal const string Version="1.6.0.0", Capability="captain_player_v16", MatchKey="captain_match_v16";
+    internal const string Version="1.7.0.0", Capability="captain_player_v17", MatchKey="captain_match_v17";
     internal static bool Configured {get {return session!=null;}}
     internal static string Mode {get {var m=session; return m==null ? "Steam match" : m.Mode;}}
     internal static volatile bool Active;
@@ -75,7 +75,7 @@ internal static class SteamCaptain
     {
         var explicitSeats=snapshot.Members.Where(IsMarker).Select(member=>member.Seat).ToArray();
         if(explicitSeats.Length!=0) return explicitSeats;
-        var elected=TeamLeaderPicker.Selected(lobby);
+        var elected=lobby.isHost ? TeamLeaderPicker.Selected(lobby) : null;
         return elected==null ? new int[0] : new[]{lobby.getThisPlayerFromSteamID(elected.id.m_SteamID)};
     }
     internal static bool HostReady(Platform_Multiplayer mp)
@@ -83,7 +83,12 @@ internal static class SteamCaptain
         var lobby=mp.GetActiveLobby();
         if(lobby==null || !lobby.isHost) return true;
         var markers=Markers(SteamLobby.Capture(lobby),lobby);
-        if(markers.Length==0) return true;
+        if(markers.Length==0) {
+            // The same Steam lobby may be reused with a different set of lords.
+            if(String.IsNullOrEmpty(SteamMatchmaking.GetLobbyData(lobby.id,MatchKey)) ||
+                SteamMatchmaking.SetLobbyData(lobby.id,MatchKey,"off")) return true;
+            Notice("Steam could not clear the previous team leader. Start again."); return false;
+        }
         if(markers.Length!=1) {Notice("Choose one Captain for this match.");return false;}
         var captain=lobby.GetLobbyMemberFromThis_PlayerID(markers[0]);
         int team=lobby.getTeam(captain);
@@ -98,7 +103,8 @@ internal static class SteamCaptain
         var missing=lobby.members.FirstOrDefault(m=>!m.SkirmishMember && !m.IsSelf() &&
             SteamMatchmaking.GetLobbyMemberData(lobby.id,m.id,Capability)!=Version);
         if(missing!=null) {Notice(missing.Name+" needs a compatible Captain Duel enabled before starting.");return false;}
-        if(!SteamMatchmaking.SetLobbyData(lobby.id,MatchKey,Guid.NewGuid().ToString("N"))) {
+        string decision=SteamUser.GetSteamID().m_SteamID + "/" + markers[0] + "/" + team + "/" + Guid.NewGuid().ToString("N");
+        if(!SteamMatchmaking.SetLobbyData(lobby.id,MatchKey,decision)) {
             Notice("Steam could not publish the Captain match settings. Start again.");return false;
         }
         CaptainDuelPlugin.Notice="";
@@ -110,12 +116,25 @@ internal static class SteamCaptain
         var lobby=mp.GetActiveLobby();
         if(lobby==null || map==null || coopTrailID!=0) return;
         var snapshot=SteamLobby.Capture(lobby);
-        int[] markers=Markers(snapshot,lobby);
-        if(markers.Length==0) return;
+        // HostReady elects once. Guests follow the published seat, even when their
+        // custom-lord UI data has not finished loading.
+        string decision=SteamMatchmaking.GetLobbyData(lobby.id,MatchKey);
+        if(decision=="off") return;
+        if(String.IsNullOrEmpty(decision)) {
+            var owner=SteamMatchmaking.GetLobbyOwner(lobby.id);
+            if(SteamMatchmaking.GetLobbyMemberData(lobby.id,owner,Capability)!=Version ||
+                (!snapshot.Members.Any(IsMarker) && TeamLeaderPicker.Selected(lobby)==null)) return;
+            throw new InvalidDataException("Steam has not received the host's team leader yet. Start the match again.");
+        }
+        int captain,team;
+        ulong hostId;
         Guid id;
-        if(markers.Length!=1 || !Guid.TryParseExact(SteamMatchmaking.GetLobbyData(lobby.id,MatchKey),"N",out id))
-            throw new InvalidDataException("Missing matching Captain lobby setup. Recreate the lobby with Captain Duel enabled.");
-        int captain=markers[0];
+        string[] fields=decision.Split('/');
+        if(fields.Length!=4 || !ulong.TryParse(fields[0],out hostId) ||
+            hostId!=SteamMatchmaking.GetLobbyOwner(lobby.id).m_SteamID || !int.TryParse(fields[1],out captain) ||
+            !int.TryParse(fields[2],out team) || !Guid.TryParseExact(fields[3],"N",out id) ||
+            !snapshot.Members.Any(m=>m.IsComputer && m.Seat==captain && m.Team==team))
+            throw new InvalidDataException("The team leader's lobby seat changed. Start the match again.");
         var members=snapshot.Members.Where(m=>m.IsSteamPeer).ToDictionary(m=>m.Seat,m=>m.Id);
         int host=snapshot.HostSeat, local=snapshot.LocalSeat;
         if(!members.ContainsKey(host) || !members.ContainsKey(local) || members.Keys.Any(k=>k<=0 || k>8) || members.ContainsKey(captain))

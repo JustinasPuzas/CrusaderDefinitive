@@ -16,8 +16,8 @@ using UnityEngine;
 using CrusaderDE;
 using E=EngineInterface;
 
-[assembly: AssemblyFileVersion("1.6.0.0")]
-[BepInPlugin("local.captain.duel","Captain Duel","1.6.0")]
+[assembly: AssemblyFileVersion("1.7.0.0")]
+[BepInPlugin("local.captain.duel","Captain Duel","1.7.0")]
 public sealed class CaptainDuelPlugin : BaseUnityPlugin
 {
     internal const string Marker = "The Captain - Local Duel";
@@ -145,6 +145,7 @@ internal static class ChooseDuel
                 String.Equals(__instance.AIVs[slot-1].lordName,CaptainDuelPlugin.Marker,StringComparison.OrdinalIgnoreCase));
         }).ToList();
         if(bots.Count==0) {
+            if(FRONT_Multiplayer.spectatorMode) return true;
             var elected=TeamLeaderPicker.Selected(__instance.currentLobby,__instance);
             if(elected==null) return true;
             bots.Add(elected);
