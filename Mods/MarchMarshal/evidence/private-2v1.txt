@@ -1,0 +1,2 @@
+seat=1 frames=30000 clock=29981 hash=E52DD01A granaries=1,2,3 peaceEnd=24001 marshalRecruits=68 marshalArmy=79 marshalIncome=8109 marshalFood=634
+seat=3 frames=30000 clock=29981 hash=E52DD01A granaries=1,2,3 peaceEnd=24001 marshalRecruits=68 marshalArmy=79 marshalIncome=8109 marshalFood=634

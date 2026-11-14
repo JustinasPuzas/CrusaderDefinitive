@@ -28,6 +28,28 @@ class LoaderTest(unittest.TestCase):
         guard.start()
         self.addCleanup(guard.stop)
 
+    def test_marshal_controller_receipt_and_native_lord_are_independent(self):
+        mods, _ = library()
+        controller, = [m for m in mods if m.title == "March Marshal Controller"]
+        lord, = [m for m in mods if m.title == "The March Marshal"]
+        self.assertEqual(controller.key, "import-bb568e9446a3d8df")
+        live, parked = self.install.paths(controller, controller.units[0])
+        self.assertEqual(live, self.game / "BepInEx/plugins/CML-March Marshal Controller")
+        # Recreate an existing import receipt so a loader upgrade recognizes both payloads.
+        live.mkdir(parents=True)
+        with zipfile.ZipFile(controller.source) as archive:
+            for name in ("MarchMarshal.dll", "MarchMarshalPeer.exe"):
+                (live / name).write_bytes(archive.read(name))
+        receipt = self.install.receipt(controller, 0)
+        receipt.parent.mkdir(parents=True)
+        receipt.touch()
+        self.assertEqual(self.install.status(controller), "Enabled")
+        self.assertEqual(self.install.status(lord), "Available")
+        self.install.change(lord, True)
+        self.install.change(controller, False)
+        self.assertTrue((parked / "MarchMarshalPeer.exe").is_file())
+        self.assertEqual(self.install.status(lord), "Enabled")
+
     def test_existing_lords_restore_edits_and_ignore_other_lords(self):
         self.install.change(self.lords, True)
         live, parked = self.install.paths(self.lords, self.lords.units[0])
