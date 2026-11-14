@@ -38,7 +38,7 @@ outer_margin=30
 # team.2.leader=4
 ```
 
-Select `local`, `luna`, `terra` or `both`. In both mode, routine strategy goes to Luna and terrain, expansion and urgent transitions can go to Terra. The controller handles immediate input, placement and defense. You can set both enemy teams to Luna or choose a different mode per team. Seat numbers are the engine's one-based player slots. `shared_distance` accepts 20–96 tiles along either map axis. `outer_margin` accepts 18–48 tiles as the preferred starting distance for an outer wall. Terrain and existing settlements affect the final route.
+Select `local`, `luna`, `terra` or `both`. In both mode, routine strategy goes to Luna and terrain, expansion and urgent transitions can go to Terra. The controller handles immediate input, placement and defense. You can set both enemy teams to Luna or choose a different mode per team. Seat numbers are the engine's one-based player slots. `shared_distance` accepts 20â€“96 tiles along either map axis. `outer_margin` accepts 18â€“48 tiles as the preferred starting distance for an outer wall. Terrain and existing settlements affect the final route.
 
 ## Adding a future Frontier lord
 
@@ -53,10 +53,10 @@ The standard release covers fresh skirmishes. Resuming saved Steam matches and c
 
 - **Normal game launcher.** With one human, all five routes reached a playable map. The Salt Widow started in Custom Skirmish, the Copper Rider in Steam Skirmish, the Orchard Keeper in Steam Extreme, and the Bellfounder in Co-op and Co-op Extreme.
 - **Close Encounters, private Co-op Extreme.** One human started with Saladin and the Bellfounder. The Bellfounder connected on seat 3 and applied a live Luna decision. The game and the player controller agreed on the battlefield through frame 1,200.
-- **Two model decisions on Border Patrol.** In separate native runs the Salt Widow had 52 residents, 52 gold, eight wood and zero stone. Luna and Terra both chose an economy milestone. Each decision reached the controller and the town added two woodcutters during the next 1,000 ticks. Terra’s explanation overstated the proximity of the enemy. The tactical controller still uses measured game distances.
-- **Four allies, 10 minutes of peace.** The Bellfounder surveyed a shared enclosure with the Orchard Keeper at update 100. The Orchard Keeper adopted the plan at 120. At 13,500 the Bellfounder’s assigned section included 113 of his wall tiles and two from his ally. He sent his neighbor five blocks of stone at 15,700. All four waited to recruit until the truce expired. At update 40,000 their settlements had 129, 128, 90 and 103 buildings in roster order.
+- **Two model decisions on Border Patrol.** In separate native runs the Salt Widow had 52 residents, 52 gold, eight wood and zero stone. Luna and Terra both chose an economy milestone. Each decision reached the controller and the town added two woodcutters during the next 1,000 ticks. Terraâ€™s explanation overstated the proximity of the enemy. The tactical controller still uses measured game distances.
+- **Four allies, 10 minutes of peace.** The Bellfounder surveyed a shared enclosure with the Orchard Keeper at update 100. The Orchard Keeper adopted the plan at 120. At 13,500 the Bellfounderâ€™s assigned section included 113 of his wall tiles and two from his ally. He sent his neighbor five blocks of stone at 15,700. All four waited to recruit until the truce expired. At update 40,000 their settlements had 129, 128, 90 and 103 buildings in roster order.
 - **Four allies, short peace.** The original Salt Widow exhausted her timber and filled her housing. After the housing fix she hired 27 troops with the prebuilt option off and 23 with it on by update 16,000. Across four team/starting-castle combinations the human observer and four controller replicas passed 1,104 battlefield comparisons.
-- **Long-peace development on Border Patrol.** Each lord reserved an outer route before its workshops filled the keep approaches. All four completed a first perimeter. By update 85,000 there were 157–170 buildings and 46–49 physical wall tiles at least 25 tiles from the keep in the four development runs.
+- **Long-peace development on Border Patrol.** Each lord reserved an outer route before its workshops filled the keep approaches. All four completed a first perimeter. By update 85,000 there were 157â€“170 buildings and 46â€“49 physical wall tiles at least 25 tiles from the keep in the four development runs.
 
 ## Reproducing match checks
 
