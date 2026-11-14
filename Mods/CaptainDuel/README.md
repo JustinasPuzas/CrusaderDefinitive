@@ -1,61 +1,68 @@
-# Play against the Captain
+# Frontier Lords
 
-## Regular Steam multiplayer lobby
+Enable **Frontier Lords** in the Crusader Mod Loader. Launch Stronghold Crusader Definitive Edition normally from Steam. Choose a fresh **Custom Skirmish**, **Multiplayer Skirmish**, **Extreme**, **Co-op** or **Co-op Extreme**. Add any of the four named custom lords to enemy CPU slots. You can play alone or invite a friend to a private lobby. Give each human and lord a start position and ready up. Every human PC needs the same Frontier release. Selecting the lords starts the controllers automatically. The match overlay shows the mode and how many Frontier controllers are active.
 
-Enable **Captain Duel** in the Crusader Mod Loader on the host and every guest PC, then launch Crusader normally. In a fresh multiplayer skirmish, invite your friend through Steam. Add **The Captain - Local Duel** from the custom lord picker, set the teams and start the match. The Captain can occupy an AI slot alongside other lords. Choose one Captain and give him at least one opponent. The **Steam match · The Captain** indicator confirms that the controller is active.
+## The four custom opponents
 
-The host runs the player controller and starts the configured Terra adviser automatically. Guests receive the Captain’s orders over Steam. Only the host needs a signed-in Codex installation for Terra. The Captain plays locally if the host has no adviser configured. The Steam route uses the selected skirmish map and ordinary lobby settings. Start a fresh match after leaving or losing a connection. This release supports fresh skirmishes. Saved-game resume and co-op campaign trails use separate game paths.
+| Lord | Specialty |
+| --- | --- |
+| The Salt Widow | Invests in armour production and recruits crossbows and pikemen when the right equipment is in stock. |
+| The Copper Rider | Favors horse archers. A rider in contact with melee troops can lead its squad back to a reachable tile with more room. |
+| The Bellfounder | Expands quarries and pairs crossbow defense with sappers for a breach. |
+| The Orchard Keeper | Uses more late-game farm and bakery capacity and favors a ranged guard. He can send surplus food while retaining a reserve for his own population. |
 
-When the Captain has CPU teammates, he checks their farms, mines, workshops and barracks to choose supply partners. He keeps food for his own peasants, can forge metal armour when he has a mine and an allied barracks lacks an armourer, and uses the in-game ally commands to offer supplies or request goods. After peace ends he can dispatch a relief force, call for help at his own keep and invite surviving allies to attack the same target. Native lords choose how to answer. This works with any same-team CPU lord alongside the Captain. Put any two or more custom CPU lords on the same team and start the match. The custom lord in the lowest numbered slot leads automatically, using the Captain’s strategy and castle building. The other lords keep their castles and armies. Existing and future custom lord profiles qualify. One team can use the controller per match. If several teams qualify, the team with the most custom lords leads, with the lowest eligible seat breaking ties. An explicitly added Captain takes precedence. F7 still cycles through manual choices, off and automatic. In private Steam skirmishes the host publishes the choice to all players.
+Every Frontier opponent owns its settlement, pays for buildings and units, reads threats and can take part in relief and joint attacks. The engine's troop restrictions, peacetime, placement rules and available resources apply. During peace it builds, trades, stocks supplies and prepares defenses. After peace it starts recruiting and can assemble siege groups of up to 500 troops per lord. The cap is a maximum per wave. Actual dispatch size depends on available units, reserves and the target.
 
-## Co-op and Co-op Extreme
+Prebuilt castles remains a game setting. The engine applies authored AI castle files to ordinary CPU seats. Each Frontier seat is registered as a player and develops its physical fortifications through construction orders. Its picker portrait and castle asset identify the lord. Its live layout adapts to the map.
 
-Launch the normal game and create a private **Multiplayer → Co-op** or **Co-op Extreme** skirmish. Choose a map with at least four starts for two humans and two enemy lords. Invite your friend, add **The Captain - Local Duel** and **The March Marshal** or another lord to the enemy side, then ready up and click the pointing hand at the bottom right. The in-game indicator shows **Co-op · The Captain** or **Co-op Extreme · The Captain**. You can also start with just the host and the Captain.
+## Teams, relief and long peace
 
-The Captain tries to enclose nearby allied CPU keeps together. On **Close-Knit Lords 2v2**, put the Captain and March Marshal at the two close starts on the same bank. Set peacetime if you want to watch construction before the first attack.
+Each distinct enemy team elects a leader. A lord explicitly linked to Luna or both models takes precedence. An explicit Terra link takes precedence over an unlinked seat. Within a tie, a configured eligible leader wins, then the lowest seat. A free-for-all lord leads its own party. The team leader publishes its strategic priority and enemy target. Each lord protects its own keep and decides how much it can afford to send.
 
-The survey includes allies within 64 tiles on each map axis and keeps a courtyard around each keep. It checks the route from the proposed entrance to each settlement, reuses standing allied walls and counts impassable river, sea and cliff tiles as part of the boundary. Fords need a defended approach. The Captain buys or produces stone for the missing sections, adds lookout towers where there is room, and tries to reconnect the wall around later obstructions. He keeps a home guard and can reinforce a threatened tower. With distant starts or no viable shared route, he builds his individual defenses.
+Lords with surplus goods can supply food, building materials and equipment. A smith with iron can produce armour for an ally. A defender sizes relief against its field army, incoming pressure and home reserve. It can leave a guard and continue supplying an ally during repairs. Camps on opposing teams have independent plans and model sessions.
 
-The adaptive March Marshal builds from his own economy. Lords running the game’s native AI follow their castle blueprints. Their existing walls, gates and towers can contribute to the shared perimeter. The Captain pays for his additions.
+The planners survey a shared courtyard when every keep in the nearby group fits the configured distance. One member publishes a blueprint. Each builder receives the section nearest its own keep, including the access needed for its assigned tower. The survey tests gates and paths to the keeps, scores sites near ford approaches, and can reuse friendly walls, impassable banks and cliffs. A walkable ford stays an entrance to defend. Distant settlements plan their own perimeter. Lords reserve space before development crowds an approach. A healthy, growing economy can fund up to three outer stages, widening all sides or extending one district where geometry permits. Another ring requires a viable route and completion of the preceding enclosure.
 
-For two humans against four custom lords, place the elected leader and one teammate at close starts on the enemy team. Put each of the other two more than 64 tiles away from both nearby keeps on at least one axis. All four can still trade and support each other. Both human players command their own settlements.
+## Optional host settings
 
-The leader builds his side first while the native ally builds its own castle blueprint. Where the two castles meet, the leader counts the ally’s walls, gates and towers toward the perimeter and pays for the missing sections from his own settlement. If stone runs low and a lord inside the enclosure has a quarry, the leader can ask that lord for five blocks through the game’s ally menu. The native lord decides whether to send them. This works with prebuilt castles on or off. The amount each lord contributes depends on its blueprint and the terrain.
+The defaults work without a keypress or a pre-created adviser chat. The host reads `%LOCALAPPDATA%/CrusaderCaptain/frontier-teams.ini` before the match and supplies those rules to all its Frontier helpers. An authenticated Codex CLI on the host provides model advice. Each leader continues using its local controller between replies and when the adviser is unavailable. Guests receive game orders.
 
-After peace ends, the leader sizes reinforcements to his own field army and the force attacking an allied CPU keep. He reserves at least eight field fighters or a third of his field army, whichever is larger, and keeps his tower guards on duty. An approaching enemy increases the home reserve. If the reserve is away, he rallies it before sending fresh help. A direct attack on his keep can recall the whole detachment. When the attackers leave, a smaller force guards the ally while it rebuilds. The leader checks the walls, gates and towers seen near that keep before the fight and releases the troops after the defenses are back and the area has stayed quiet. During relief he offers surplus stone, wood and food through the ordinary game commands, and skips that ally when inviting lords on a siege. His available soldiers, stocks and treasury determine how much help he can give.
+```ini
+default=both
+shared_distance=64
+outer_margin=30
+# Example overrides. Remove the initial # for the settings you want.
+# team.2=luna
+# team.3=local
+# seat.4=luna
+# team.2.leader=4
+```
 
-## Private match with a friend
+Select `local`, `luna`, `terra` or `both`. In both mode, routine strategy goes to Luna and terrain, expansion and urgent transitions can go to Terra. The controller handles immediate input, placement and defense. You can set both enemy teams to Luna or choose a different mode per team. Seat numbers are the engine's one-based player slots. `shared_distance` accepts 20�96 tiles along either map axis. `outer_margin` accepts 18�48 tiles as the preferred starting distance for an outer wall. Terrain and existing settlements affect the final route.
 
-Both players need the same mod and the Windows 2.8.2 game. On your friend's computer, extract the mod ZIP into a folder, exit Crusader and run **Install Captain Duel.cmd**. Launch Crusader normally on each PC and open **Private Captain 2v1** on the main menu (F8).
+## Adding a future Frontier lord
 
-1. The host selects **Host private match** (F9) and shares the 12-character invite code and their reachable IPv4 address. F7 copies the code.
-2. The ally enters that address and code, then selects **Join as ally** (F10). Click a field or use Tab to switch fields. Ctrl+V or **Paste in field** replaces the selected field.
-3. On connection, Border Patrol loads on both PCs. The host and ally command separate settlements on one team. The host's PC runs the Captain and relays player orders.
+1. Add the lord definition, castle asset, portrait and illustrated description under `CustomLords/<lord name>/`.
+2. Register the same name and a specialty in `Shared/Game/FrontierLords.cs` and add the player-facing description in `ModLoader/packages.py`.
+3. Give the lord personality-specific priorities as needed. Selecting a registered lord already supplies its seat controller, team election, adviser, peacetime economy, reinforcement and shared wall planning.
+4. Run both test suites and add the new opponent to a native multiplayer fixture. Verify its own building and troop counters and its behavior in a team before release.
 
-Use the host's LAN address on the same home network, or its reachable VPN address if you're on different networks. The session uses direct TCP on port **37282**. If the connection times out, check that the host is waiting and that the host firewall permits inbound game traffic on that port from the friend's address. The game checks the invite code and map before admitting the ally. The socket is unencrypted, so use a trusted LAN or encrypted private VPN.
+The standard release covers fresh skirmishes. Resuming saved Steam matches and campaign trails use separate game paths. The optional historical Six Keeps 1600 scenario carries its own fixed opponent roster. The installer backs up retired project profiles when enabling Frontier. Firefly's stock roster is independent.
 
-This version starts a fresh three-player match on Border Patrol with a fixed starting setup. Leaving or losing a connection ends the team session. It has no mid-match joining or saved-game resume. You can start another match from the main menu.
+## Match briefs from this release
 
-## One-on-one duel
+- **Close Encounters, private Co-op Extreme.** One human started with Saladin and the Bellfounder. The Bellfounder connected on seat 3 and applied a live Luna decision. The game and the player controller agreed on the battlefield through frame 1,200.
+- **Two model decisions on Border Patrol.** In separate native runs the Salt Widow had 52 residents, 52 gold, eight wood and zero stone. Luna and Terra both chose an economy milestone. Each decision reached the controller and the town added two woodcutters during the next 1,000 ticks. Terra�s explanation overstated the proximity of the enemy. The tactical controller still uses measured game distances.
+- **Four allies, 10 minutes of peace.** The Bellfounder surveyed a shared enclosure with the Orchard Keeper at update 100. The Orchard Keeper adopted the plan at 120. At 13,500 the Bellfounder�s assigned section included 113 of his wall tiles and two from his ally. He sent his neighbor five blocks of stone at 15,700. All four waited to recruit until the truce expired. At update 40,000 their settlements had 129, 128, 90 and 103 buildings in roster order.
+- **Four allies, short peace.** The original Salt Widow exhausted her timber and filled her housing. After the housing fix she hired 27 troops with the prebuilt option off and 23 with it on by update 16,000. Across four team/starting-castle combinations the human observer and four controller replicas passed 1,104 battlefield comparisons.
+- **Long-peace development on Border Patrol.** Each lord reserved an outer route before its workshops filled the keep approaches. All four completed a first perimeter. By update 85,000 there were 157�170 buildings and 46�49 physical wall tiles at least 25 tiles from the keep in the four development runs.
 
-Launch **Stronghold Crusader: Definitive Edition** normally. Open **Custom Skirmish** and choose a skirmish map such as **Border Patrol**. Add **The Captain - Local Duel** through the custom lord picker. You can also add ordinary or custom lords and choose teams. Start the match. **Local duel · The Captain** in the upper-left corner confirms the controller connected.
+## Reproducing match checks
 
-You command your settlement with the ordinary game controls. The Captain plays the second seat from a separate process on your PC. His player-controlled seat builds from the starting keep even when the game grants prebuilt castles to CPU lords. He chooses the position and width of a fortified front from the terrain, leaves space for the gate, and pays for stone, towers and walls. He recruits against the opposing army, sends mounted archers away from close melee troops, raids exposed production and can launch a late assault of up to 500 soldiers while keeping a home guard.
+```powershell
+py -3 -B -m unittest discover -s Tests -v
+py -3 -B -m unittest discover -s ModLoader -v
+py -3 -B Tests/FrontierMatchProbe.py --ticks 16000
+```
 
-This version supports fresh local duels on the Windows 2.8.2 build. Game Options uses multiplayer timing and play continues behind the menu. To start over, quit the mission and start a new Custom Skirmish. Resuming a saved duel with the controller is unsupported.
-
-## Play with the Terra adviser
-
-This host already has a strategy chat configured. Selecting the Captain starts the adviser in the background when the match begins. It exits when the controller stops. To watch the decisions in a console, open **Start Terra Adviser.cmd** before the game instead.
-
-The wrapper sends a small tactical map, unit counts, threats near the keep and the Captain’s economy to Codex. Positions and unit types come from the simulation. Each reply chooses a posture and a recruiting focus. The controller keeps moving while Terra thinks and checks the match and age of each reply before applying it. The wrapper waits at least 60 seconds between calls. Calls count towards the signed-in account’s Codex usage.
-
-To configure Terra on another host, run `py -3 Mods/PlayerSkirmish/adviser.py --chat YOUR-CHAT-UUID` once from the extracted folder. Use the ID from a dedicated Codex chat. If the desktop app holds that chat open for writing, the wrapper forks it, prints the live chat ID and remembers the fork for subsequent turns. Configuration and the latest state for each advised match live under `%LOCALAPPDATA%\CrusaderCaptain\adviser`.
-
-## Installation
-
-The mod installs into the game’s BepInEx plugins folder and adds the selectable opponent to your local CustomLords folder. On this PC, once installed, just start the game. To reinstall, exit the game and run **Install Captain Duel.cmd** from the project folder. The installer verifies the game build and the BepInEx archive, then compiles the plugin and the helper against your installed game. It requires Python 3.8 or later and the Windows .NET Framework 4 compiler.
-
-To remove it, exit the game and run **Remove Captain Duel.cmd**. The uninstaller keeps files that predated installation, modified files and the loader if other plugins need it.
-
-The game log is in `BepInEx/LogOutput.log` inside the installation folder. A team session records `Private team match started on human seat` and periodic checks of the battlefield. The one-on-one duel records `Exact Captain connected on local seat 2`. [BepInEx release](https://github.com/BepInEx/BepInEx/releases/tag/v5.4.23.4)
+The native probe starts a human observer and four real Frontier helper processes on a six-start map. It checks shared state, separate settlements, recruitment before and after peace, and the prebuilt setting on an ordinary CPU. A second physical Steam client is a separate end-to-end check.

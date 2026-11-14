@@ -57,6 +57,11 @@ internal sealed class SkirmishRoster
         return entries.Where(e=>e.Type<=Kind.Cpu && e.Seat!=Captain &&
             (teams[Captain]==0 || teams[Captain]!=e.Team)).Select(e=>e.Seat).ToArray();
     }
+    internal int TeamOf(int seat) {return teams[seat];}
+    internal int[] FrontierParty() {
+        int team=teams[Captain];
+        return Controllers.Where(s=>s==Captain || team>0 && teams[s]==team).ToArray();
+    }
     internal int[] PlayerSeats()
     {
         return entries.Where(e=>e.Type==Kind.Human || e.Type==Kind.Captain).Select(e=>e.Seat).OrderBy(s=>s).ToArray();

@@ -1,0 +1,222 @@
+"""Bounded team advice, isolated sessions and replies from asynchronous inference."""
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import uuid
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+spec = importlib.util.spec_from_file_location("frontier_adviser", ROOT / "Mods/PlayerSkirmish/adviser.py")
+adviser = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(adviser)
+
+
+def observation(team=1, mode="both", tick=100):
+    return dict(match=uuid.uuid4().hex, team=team, seat=team+2, leader=True, adviser=mode,
+                frontier="The Salt Widow", tick=tick, appliedTick=-1, posture="balanced", focus="balanced",
+                milestone="automatic", growthStage=0, threatenedKeeps=[], peaceTicksRemaining=20000,
+                terrain=["."*64]*64, mapLeft=0, mapTop=0, tileStep=8,
+                buildings=[[team+2, 40, 100, 100], [1, 40, 300, 300]], units=[], walls=[])
+
+
+class FrontierAdviserTest(unittest.TestCase):
+    def test_both_routes_events_to_terra_and_routine_to_luna(self):
+        state = observation()
+        schedule = adviser.FrontierSchedule("both")
+        self.assertEqual(schedule.choose(state, 0), "luna")
+        schedule.record("luna", state, 0, True)
+        state.update(tick=1500, threatenedKeeps=[3])
+        self.assertIsNone(schedule.choose(state, 44))
+        self.assertEqual(schedule.choose(state, 45), "terra")
+        schedule.record("terra", state, 45, True)
+        state.update(tick=3000, peaceTicksRemaining=0)
+        self.assertIsNone(schedule.choose(state, 134))
+        self.assertEqual(schedule.choose(state, 135), "terra")
+        schedule.record("terra", state, 135, True)
+        state.update(tick=4500, growthStage=1)
+        self.assertEqual(schedule.choose(state, 225), "terra")
+        schedule.record("terra", state, 225, True)
+        state.update(tick=11700)
+        self.assertIsNone(schedule.choose(state, 404))
+        self.assertEqual(schedule.choose(state, 405), "luna")
+        # A paused match cannot keep generating decisions from the same observation.
+        schedule.record("luna", state, 405, True)
+        self.assertIsNone(schedule.choose(state, 1000))
+
+    def test_modes_and_offline_backoff(self):
+        for mode in ("local", "luna", "terra", "both"):
+            with self.subTest(mode=mode):
+                state = observation(mode=mode)
+                schedule = adviser.FrontierSchedule(mode)
+                expected = None if mode == "local" else "terra" if mode == "terra" else "luna"
+                self.assertEqual(schedule.choose(state, 0), expected)
+                state["leader"] = False
+                self.assertIsNone(schedule.choose(state, 1000))
+        state = observation(mode="terra")
+        schedule = adviser.FrontierSchedule("terra")
+        schedule.record("terra", state, 0, False)
+        state.update(tick=8500, threatenedKeeps=[3])
+        self.assertIsNone(schedule.choose(state, 119))
+        self.assertEqual(schedule.choose(state, 120), "terra")
+
+    def test_replies_need_current_match_team_seat_mode_and_phase(self):
+        original = observation()
+        current = deepcopy(original)
+        self.assertTrue(adviser.current_frontier_reply(original, current, time.time()))
+        mutations = [dict(match=uuid.uuid4().hex), dict(team=2), dict(seat=4), dict(adviser="local"),
+                     dict(leader=False), dict(tick=99), dict(tick=24101), dict(appliedTick=100),
+                     dict(peaceTicksRemaining=0)]
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                current = dict(original, **mutation)
+                self.assertFalse(adviser.current_frontier_reply(original, current, time.time()))
+        self.assertFalse(adviser.current_frontier_reply(original, original, time.time()-61))
+
+    def test_parallel_team_relays_and_model_sessions_are_isolated(self):
+        barrier = threading.Barrier(2)
+        commands = []
+        commands_lock = threading.Lock()
+
+        def inference(command, message, folder, stop):
+            barrier.wait(timeout=5)
+            with commands_lock:
+                commands.append((command, message, folder))
+            plan = dict(posture="fortify", focus="ranged", milestone="outer_wall", reason="Quarries can fund expansion")
+            Path(command[command.index("-o")+1]).write_text(json.dumps(plan), encoding="utf-8")
+            session = str(uuid.uuid4())
+            event = json.dumps(dict(type="thread.started", thread_id=session))
+            return subprocess.CompletedProcess(command, 0, event, "")
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(adviser, "run_codex", inference):
+            folder1, folder2 = Path(temp)/"team-1", Path(temp)/"team-2"
+            folder1.mkdir()
+            folder2.mkdir()
+            state1, state2 = observation(1, "luna"), observation(2, "terra")
+            for folder, state in ((folder1, state1), (folder2, state2)):
+                (folder/"state.json").write_text(json.dumps(state))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = [pool.submit(adviser.relay_frontier, "codex.exe", source, state, folder, threading.Event())
+                           for source, state, folder in (("luna", state1, folder1), ("terra", state2, folder2))]
+                self.assertTrue(all(result.result(timeout=10) for result in pending))
+            plan1 = json.loads((folder1/"plan.json").read_text())
+            plan2 = json.loads((folder2/"plan.json").read_text())
+            self.assertEqual((plan1["team"], plan1["source"], plan1["match"]), (1, "luna", state1["match"]))
+            self.assertEqual((plan2["team"], plan2["source"], plan2["match"]), (2, "terra", state2["match"]))
+            luna_session = (folder1/"luna-session.txt").read_text()
+            terra_session = (folder2/"terra-session.txt").read_text()
+            self.assertNotEqual(luna_session, terra_session)
+            self.assertFalse((folder1/"terra-session.txt").exists())
+            self.assertFalse((folder2/"luna-session.txt").exists())
+            barrier = threading.Barrier(1)
+            state1["tick"] = 1000
+            (folder1/"state.json").write_text(json.dumps(state1))
+            adviser.relay_frontier("codex.exe", "luna", state1, folder1, threading.Event())
+            self.assertIn("resume", commands[-1][0])
+            self.assertLess(commands[-1][0].index("resume"), commands[-1][0].index("-i"))
+            self.assertIn(luna_session, commands[-1][0])
+            self.assertIn("gpt-6-luna", commands[-1][0])
+            self.assertNotIn(terra_session, commands[-1][0])
+
+    def test_parallel_workers_do_not_use_a_global_lock(self):
+        barrier = threading.Barrier(2)
+
+        def relay(exe, source, state, folder, stop):
+            barrier.wait(timeout=5)
+            self.assertTrue((folder/"listening").is_file())
+            return True
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(adviser, "ROOT", Path(temp)), \
+                mock.patch.object(adviser, "watch_parent"), mock.patch.object(adviser, "relay_frontier", relay):
+            states = [observation(1, "luna"), observation(2, "terra")]
+            for state in states:
+                folder = Path(temp)/state["match"]/("team-"+str(state["team"]))
+                folder.mkdir(parents=True)
+                (folder/"state.json").write_text(json.dumps(state))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = [pool.submit(adviser.run_frontier, "codex.exe", state["match"], state["team"],
+                                       state["adviser"], 123, True) for state in states]
+                for result in pending:
+                    result.result(timeout=10)
+            self.assertEqual(len(list(Path(temp).glob("*/team-*/wrapper.lock"))), 2)
+            self.assertFalse(list(Path(temp).rglob("listening")))
+            adviser.run_frontier("codex.exe", uuid.uuid4().hex, 3, "local", 123)
+            self.assertFalse((Path(temp)/"wrapper.lock").exists())
+
+    def test_follower_invalid_or_outdated_decisions_do_not_publish(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            state = observation(mode="luna")
+            (folder/"state.json").write_text(json.dumps(state))
+            state["leader"] = False
+            with self.assertRaises(ValueError), mock.patch.object(adviser, "run_codex") as inference:
+                adviser.relay_frontier("codex.exe", "luna", state, folder, threading.Event())
+            inference.assert_not_called()
+            state["leader"] = True
+
+            def inference(command, message, folder, stop):
+                # The engine progresses into war during the model request.
+                current = dict(state, tick=5000, peaceTicksRemaining=0)
+                (folder/"state.json").write_text(json.dumps(current))
+                answer = dict(posture="balanced", focus="balanced", milestone="economy", reason="Build farms")
+                Path(command[command.index("-o")+1]).write_text(json.dumps(answer))
+                return subprocess.CompletedProcess(command, 0, "", "")
+            with mock.patch.object(adviser, "run_codex", inference):
+                self.assertFalse(adviser.relay_frontier("codex.exe", "luna", state, folder, threading.Event()))
+            self.assertFalse((folder/"plan.json").exists())
+
+    def test_match_shutdown_cancels_inflight_cli(self):
+        stop = threading.Event()
+        timer = threading.Timer(.1, stop.set)
+        timer.start()
+        try:
+            started = time.monotonic()
+            with tempfile.TemporaryDirectory() as temp, self.assertRaises(RuntimeError):
+                adviser.run_codex([sys.executable, "-c", "import time; time.sleep(20)"], "", Path(temp), stop)
+            self.assertLess(time.monotonic()-started, 5)
+        finally:
+            timer.cancel()
+
+    def test_controller_validates_and_replays_team_advice(self):
+        from Shared.game import GAME_NAME, MANAGED, api_sources, find_game, framework_dir
+        data = find_game() / (GAME_NAME+"_Data")
+        if not (data/"Managed/Assembly-CSharp.dll").is_file():
+            self.skipTest("Crusader DE game assemblies are unavailable")
+        framework = framework_dir()
+        refs = [framework/"System.Web.Extensions.dll"] + [data/"Managed"/(name+".dll") for name in MANAGED]
+        sources = api_sources(online=True)
+        sources += [path for path in (ROOT/"Mods/PlayerSkirmish").glob("*.cs") if path.name != "Match.cs"]
+        sources.append(Path(__file__).with_name("FrontierAdviceProbe.cs"))
+        with tempfile.TemporaryDirectory(prefix="frontier-advice-probe-") as temp:
+            folder = Path(temp)
+            exe = folder/"FrontierAdviceProbe.exe"
+            # Exercise the real C# process launch without spending inference on a regression test.
+            (folder/"adviser.py").write_text('''import argparse, os
+from pathlib import Path
+p=argparse.ArgumentParser()
+p.add_argument('--match'); p.add_argument('--parent'); p.add_argument('--frontier',action='store_true')
+p.add_argument('--team'); p.add_argument('--mode')
+a=p.parse_args()
+folder=Path(os.environ['CAPTAIN_ADVISER_DIR'])/a.match/('team-'+a.team)
+folder.mkdir(parents=True,exist_ok=True)
+with (folder/'started.txt').open('a') as marker:
+    marker.write(a.mode+'\\n')
+''', encoding="utf-8")
+            subprocess.run([str(framework/"csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:"+str(exe)]
+                           + ["/r:"+str(ref) for ref in refs] + [str(source) for source in sources], check=True)
+            subprocess.run([str(exe), str(data)], cwd=folder, check=True, timeout=20,
+                           env=dict(os.environ, CAPTAIN_ADVISER_DIR=str(folder/"advice")))
+
+
+if __name__ == "__main__":
+    unittest.main()

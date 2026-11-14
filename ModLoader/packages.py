@@ -15,13 +15,15 @@ LIBRARY = ROOT / "Mods"
 PLUGIN_ROOT = "BepInEx/plugins/"
 CAPTAIN = "The Captain - Local Duel"
 FRONTIER_LORDS = {
-    "The Salt Widow": "Armourers, crossbowmen and pikemen defend the Salt Exchange.",
-    "The Copper Rider": "Horse archers raid from the Bridle Courts, with swordsmen and foot archers in reserve.",
-    "The Bellfounder": "Two engineers' guilds equip Bronze Court for sieges under crossbow cover.",
-    "The Orchard Keeper": "The orchards, mills and bakeries of Citrus Court feed a large ranged garrison.",
+    "The Salt Widow": "Her own controller builds an armoured garrison and fields crossbowmen and pikemen.",
+    "The Copper Rider": "His own controller grows a raiding economy and fields horse archers with a home guard.",
+    "The Bellfounder": "His controller expands stone production, fields crossbowmen and recruits sappers to breach fortifications.",
+    "The Orchard Keeper": "His own controller grows a food economy and recruits a ranged army.",
 }
 MARSHAL_CONTROLLER = "March Marshal Controller.zip"
 MARSHAL_LORD = "The March Marshal"
+RETIRED_LORDS = {CAPTAIN, MARSHAL_LORD, "The Iron Warden", "The Kestrel", "The Sapper",
+                 "Twinwall Sapper", "Twinwall Marshal"}
 LORD_EXTENSIONS = {".lordjson", ".aivjson", ".png"}
 BAD_NAME = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 
@@ -49,7 +51,6 @@ class Mod:
 
     page: Path = None  # Directory containing index.html, or the source ZIP with modpage/index.html.
     roster: tuple = ()
-    companion: Path = None  # Plugin archive installed together with its picker profile.
 
     @property
     def plugin(self):
@@ -171,28 +172,19 @@ def package(path, *, hard_lords=False):
 
 
 def frontier_lords(root):
+    from manager import captain
     members = [lord_folder(root / name) for name in FRONTIER_LORDS]
-    units = tuple(replace(member.units[0], owner=member.key) for member in members)
-    units += (Unit("game", PLUGIN_ROOT + "FrontierDefences", ("FrontierDefences.dll", "CastleSurvey.exe")),)
+    units = tuple(replace(member.units[0], owner=member.key) for member in members) + (
+        Unit("game", PLUGIN_ROOT + "CaptainDuel", captain.PLUGIN_FILES, owner="captain"),)
     return Mod("frontier-lords", "Frontier Lords", "Custom lords",
-               "Four native AI opponents: the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper.",
-               "Choose Frontier Lords on the same team in Custom Skirmish or a Steam lobby. Nearby allies check the terrain "
-               "and build a shared courtyard when both wings and gates fit. Other starts use each lord’s own castle.",
+               "Four custom opponents, each running their own strategy in a player controller.",
+               "Enable the pack, then choose Frontier Lords for CPU seats in Custom Skirmish or a Steam lobby. "
+               "Their controller starts automatically.",
                units, root, roster=tuple(member.source for member in members))
 
 
 def builtins():
-    from manager import captain
     return [
-        Mod("captain", "Captain Duel", "Game plugin",
-            "Add the Captain's strategy controller to a Steam multiplayer lobby or local skirmish.",
-            "Put two or more custom CPU lords on one team in Custom Skirmish or a private Steam lobby. They automatically elect a leader. "
-            "You can also add The Captain - Local Duel directly. "
-            "Invite your friend through Steam. In a private Co-op or Co-op Extreme skirmish, put the Captain on the enemy side. "
-            "Choose a map with four starts for two humans, the Captain and an allied lord. "
-            "The host runs the Captain and can use their configured Terra adviser.",
-            (Unit("game", PLUGIN_ROOT + "CaptainDuel", captain.PLUGIN_FILES),
-             Unit("lords", CAPTAIN, tuple(captain.lord_files()))), page=folder_page(ROOT / "Mods/CaptainDuel/modpage")),
         Mod("terrain", "Large Terrain Editor", "Experimental editor plugin",
             "Paint a 1600-tile terrain project through the game's 800-tile editor window. "
             "The prototype supports grass and dirt brushes.",
@@ -217,14 +209,6 @@ def builtins():
     ]
 
 
-def adaptive_marshal(lord, controller):
-    return replace(lord, description="An adaptive opponent who builds, trades and raises an army from his own settlement.",
-                   use="Choose The March Marshal for an AI seat in Custom Skirmish or a private lobby. "
-                       "He starts automatically and you keep your settlement. F5 also opens his dedicated LAN 2v1.",
-                   units=(replace(controller.units[0], owner=controller.key), replace(lord.units[0], owner=lord.key)),
-                   companion=controller.source)
-
-
 def check_overlap(mod, others):
     targets = {(u.area, u.name.casefold()) for u in mod.units}
     for other in others:
@@ -238,8 +222,6 @@ def library(folder=LIBRARY, lords_folder=None):
     if lords_folder is None:
         lords_folder = ROOT / "CustomLords"
     roster_names = set()
-    marshal_archive = folder / MARSHAL_CONTROLLER
-    bundled_marshal = False
     if all((lords_folder / name).is_dir() for name in FRONTIER_LORDS):
         try:
             mods.append(frontier_lords(lords_folder))
@@ -247,22 +229,17 @@ def library(folder=LIBRARY, lords_folder=None):
         except (OSError, ValueError) as exc:
             issues.append("Frontier Lords: " + str(exc))
     for path in sorted(lords_folder.iterdir()):
-        if not path.is_dir() or path.name in {CAPTAIN, "Hard Lords"} or path.name in roster_names or not any(path.glob("*.lordjson")):
+        if not path.is_dir() or path.name in RETIRED_LORDS | {"Hard Lords"} or path.name in roster_names or not any(path.glob("*.lordjson")):
             continue
         try:
             mod = lord_folder(path)
-            if path.name == MARSHAL_LORD and marshal_archive.is_file():
-                controller = package(marshal_archive)
-                if set(controller.units[0].files) == {"MarchMarshal.dll", "MarchMarshalPeer.exe"}:
-                    mod = adaptive_marshal(mod, controller)
-                    bundled_marshal = True
             check_overlap(mod, mods)
             mods.append(mod)
         except (OSError, ValueError, zipfile.BadZipFile) as exc:
             issues.append(path.name + ": " + str(exc))
     if folder.is_dir():
         for path in sorted(folder.iterdir()):
-            if bundled_marshal and path == marshal_archive:
+            if path.name == MARSHAL_CONTROLLER:
                 continue
             if path.suffix.lower() not in {".dll", ".zip"} or not path.is_file():
                 continue

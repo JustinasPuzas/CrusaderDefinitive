@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using E = EngineInterface;
 
@@ -29,6 +30,88 @@ namespace Crusader.Game
         private static int Distance(int x,int y,int a,int b) {return Math.Max(Math.Abs(x-a),Math.Abs(y-b));}
         private TeamEnclosure(List<Building> keeps) {Keeps=keeps;}
         public bool Reserved(int x,int y) {return reserved.Contains(Key(x,y));}
+
+        // Preserve the surveyed roads and the tower's assigned builder when another
+        // helper adopts a plan. Re-surveying after construction can change both.
+        public string Export()
+        {
+            using(var stream=new MemoryStream()) {
+                using(var output=new BinaryWriter(stream)) {
+                    output.Write(1);
+                    output.Write(boundary.L); output.Write(boundary.R);
+                    output.Write(boundary.T); output.Write(boundary.B);
+                    output.Write(NaturalTiles); output.Write(ExistingWallTiles);
+                    output.Write(Keeps.Count);
+                    foreach(var keep in Keeps.OrderBy(k=>k.Owner)) {
+                        output.Write(keep.Owner); output.Write(keep.X); output.Write(keep.Y);
+                    }
+                    output.Write(Sites.Count);
+                    foreach(var site in Sites) {
+                        output.Write(site.X); output.Write(site.Y); output.Write(site.Mapper);
+                        output.Write(site.EndX); output.Write(site.EndY);
+                        output.Write(site.KeepPost); output.Write(site.TowerAccess);
+                        output.Write(site.ForTower==null ? -1 : Sites.IndexOf(site.ForTower));
+                    }
+                    output.Write(reserved.Count);
+                    foreach(int cell in reserved.OrderBy(p=>p)) output.Write(cell);
+                    output.Flush();
+                    return Convert.ToBase64String(stream.ToArray());
+                }
+            }
+        }
+
+        public static TeamEnclosure Import(string text,List<Building> keeps)
+        {
+            if(text==null || text.Length>4000000) throw new InvalidDataException("Invalid enclosure data.");
+            using(var stream=new MemoryStream(Convert.FromBase64String(text)))
+            using(var input=new BinaryReader(stream)) {
+                if(input.ReadInt32()!=1) throw new InvalidDataException("Unknown enclosure format.");
+                var result=new TeamEnclosure(keeps.OrderBy(k=>k.Owner).ToList());
+                result.boundary=new Bounds{L=input.ReadInt32(),R=input.ReadInt32(),T=input.ReadInt32(),B=input.ReadInt32()};
+                var b=result.boundary;
+                if(b.L<0 || b.T<0 || b.R>=Width || b.B>=Width || b.L>=b.R || b.T>=b.B)
+                    throw new InvalidDataException("Invalid enclosure bounds.");
+                result.NaturalTiles=input.ReadInt32(); result.ExistingWallTiles=input.ReadInt32();
+                if(input.ReadInt32()!=result.Keeps.Count) throw new InvalidDataException("Enclosure members changed.");
+                foreach(var keep in result.Keeps)
+                    if(input.ReadInt32()!=keep.Owner || input.ReadInt32()!=keep.X || input.ReadInt32()!=keep.Y)
+                        throw new InvalidDataException("Enclosure keep changed.");
+                int count=input.ReadInt32();
+                if(count<1 || count>20000) throw new InvalidDataException("Invalid enclosure sites.");
+                var anchors=new int[count];
+                for(int i=0;i<count;i++) {
+                    var site=new Site{X=input.ReadInt32(),Y=input.ReadInt32(),Mapper=input.ReadInt32(),
+                        EndX=input.ReadInt32(),EndY=input.ReadInt32(),KeepPost=input.ReadBoolean(),TowerAccess=input.ReadBoolean()};
+                    anchors[i]=input.ReadInt32();
+                    if(!GameWorld.ContainsCoordinate(site.X,site.Y) || anchors[i]<-1 || anchors[i]>=count ||
+                        !new[]{25,27,110,144,145}.Contains(site.Mapper))
+                        throw new InvalidDataException("Invalid enclosure site.");
+                    result.Sites.Add(site);
+                }
+                for(int i=0;i<count;i++) if(anchors[i]>=0) result.Sites[i].ForTower=result.Sites[anchors[i]];
+                int reservations=input.ReadInt32();
+                if(reservations<0 || reservations>Width*Width) throw new InvalidDataException("Invalid enclosure roads.");
+                for(int i=0;i<reservations;i++) {
+                    int cell=input.ReadInt32();
+                    if(cell<0 || cell>=Width*Width) throw new InvalidDataException("Invalid enclosure road.");
+                    result.reserved.Add(cell);
+                }
+                if(stream.Position!=stream.Length) throw new InvalidDataException("Trailing enclosure data.");
+                return result;
+            }
+        }
+
+        public bool IsClosed(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+        {
+            var survey=new Survey(read,buildings,Keeps);
+            foreach(var site in Sites.Where(p=>!p.TowerAccess && (p.Mapper==25 || p.Mapper==144 || p.Mapper==145))) {
+                if(site.Mapper==25) {
+                    var tile=survey.Tile(site.X,site.Y);
+                    if(!NaturalBarrier(tile) && !survey.Friendly(tile)) return false;
+                } else if(!survey.Forts.Values.Any(f=>Gate(f.Type) && Distance(f.X,f.Y,site.X,site.Y)<=3)) return false;
+            }
+            return Sites.Any(p=>p.Mapper==144 || p.Mapper==145);
+        }
         // Only pass seats which actually run a wall-building controller. A native CPU
         // contributes its existing castle but cannot consume a player build order.
         public IEnumerable<Site> WorkFor(int seat, IEnumerable<int> activeBuilders)
@@ -98,8 +181,7 @@ namespace Crusader.Game
             IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
         {
             var nearby=alliedKeeps.Where(b=>b.Owner!=home.Owner && Distance(home.X,home.Y,b.X,b.Y)<=64)
-                .OrderBy(b=>Distance(home.X,home.Y,b.X,b.Y)).ThenBy(b=>b.Owner).ToList();
-            // Bound the span across the whole cluster, not just each pair of neighbours.
+                .OrderBy(b=>Distance(home.X,home.Y,b.X,b.Y)).ThenBy(b=>b.Owner);
             var keeps=new List<Building>{home};
             foreach(var keep in nearby)
                 if(keeps.All(k=>Distance(k.X,k.Y,keep.X,keep.Y)<=96)) keeps.Add(keep);
@@ -109,6 +191,20 @@ namespace Crusader.Game
                 keeps.RemoveAt(keeps.Count-1);
             }
             return null;
+        }
+
+        public static List<Building> Cluster(Building home,IEnumerable<Building> alliedKeeps,int radius)
+        {
+            // Partition in stable seat order so two helpers agree on overlapping pairs.
+            var remaining=alliedKeeps.Where(k=>k.Owner!=home.Owner).Concat(new[]{home}).OrderBy(k=>k.Owner).ToList();
+            while(remaining.Count>0) {
+                var group=new List<Building>{remaining[0]};
+                foreach(var k in remaining.Skip(1))
+                    if(group.All(a=>Distance(a.X,a.Y,k.X,k.Y)<=radius)) group.Add(k);
+                if(group.Any(k=>k.Owner==home.Owner)) return group;
+                remaining.RemoveAll(k=>group.Contains(k));
+            }
+            throw new ArgumentException("Home keep missing");
         }
 
         private struct Bounds
@@ -129,8 +225,52 @@ namespace Crusader.Game
 
         private static TeamEnclosure ForGroup(List<Building> keeps,Building enemy,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
         {
-            var s=new Survey(read,buildings,keeps);
             var min=new Bounds{L=keeps.Min(b=>b.X)-12,R=keeps.Max(b=>b.X)+12,T=keeps.Min(b=>b.Y)-12,B=keeps.Max(b=>b.Y)+12};
+            return Around(keeps,enemy,buildings,read,min,false);
+        }
+
+        // Grow beyond the last curtain on all sides. Refuse a site that would put
+        // another settlement inside the perimeter or block the route to our gate.
+        public static TeamEnclosure Outer(List<Building> keeps,Building enemy,IList<Building> buildings,
+            Func<int,int,E.LogicDebugInfo> read,TeamEnclosure previous,int radius)
+        {
+            if(keeps.Count==0 || enemy==null) return null;
+            var min=new Bounds{L=keeps.Min(k=>k.X)-radius,R=keeps.Max(k=>k.X)+radius,
+                T=keeps.Min(k=>k.Y)-radius,B=keeps.Max(k=>k.Y)+radius};
+            if(previous!=null) {
+                var old=previous.boundary;
+                // A repaired curtain may extend beyond its original rectangle.
+                old.L=Math.Min(old.L,previous.Sites.Min(p=>p.X)); old.R=Math.Max(old.R,previous.Sites.Max(p=>p.X));
+                old.T=Math.Min(old.T,previous.Sites.Min(p=>p.Y)); old.B=Math.Max(old.B,previous.Sites.Max(p=>p.Y));
+                min.L=Math.Min(min.L,old.L-7); min.R=Math.Max(min.R,old.R+7);
+                min.T=Math.Min(min.T,old.T-7); min.B=Math.Max(min.B,old.B+7);
+            }
+            var ring=Around(keeps,enemy,buildings,read,min,true);
+            if(ring!=null) return ring;
+            // A whole square may run into farms, fords or the build boundary. Try growing
+            // one district at a time, keeping the earlier curtain inside the new outline.
+            var core=previous!=null ? previous.boundary : new Bounds{L=keeps.Min(k=>k.X)-13,
+                R=keeps.Max(k=>k.X)+13,T=keeps.Min(k=>k.Y)-13,B=keeps.Max(k=>k.Y)+13};
+            if(previous!=null) {
+                core.L=Math.Min(core.L,previous.Sites.Min(p=>p.X)); core.R=Math.Max(core.R,previous.Sites.Max(p=>p.X));
+                core.T=Math.Min(core.T,previous.Sites.Min(p=>p.Y)); core.B=Math.Max(core.B,previous.Sites.Max(p=>p.Y));
+            }
+            TeamEnclosure best=null;
+            for(int side=0;side<4;side++) {
+                var district=core;
+                if(side==0)district.L-=radius-10; else if(side==1)district.R+=radius-10;
+                else if(side==2)district.T-=radius-10; else district.B+=radius-10;
+                var candidate=Around(keeps,enemy,buildings,read,district,true);
+                if(candidate!=null && (best==null || candidate.Sites.Count-candidate.ExistingWallTiles <
+                    best.Sites.Count-best.ExistingWallTiles)) best=candidate;
+            }
+            return best;
+        }
+
+        private static TeamEnclosure Around(List<Building> keeps,Building enemy,IList<Building> buildings,
+            Func<int,int,E.LogicDebugInfo> read,Bounds min,bool outer)
+        {
+            var s=new Survey(read,buildings,keeps);
             // A future courtyard needs a little room around the keep even with no prebuilt castle.
             var box=min;
             for(;;) {
@@ -154,6 +294,8 @@ namespace Crusader.Game
                 }
                 box=best;
             }
+            if(outer && buildings.Any(k=>k.Type>=40 && k.Type<=44 && !s.Owners.Contains(k.Owner) &&
+                k.X>=box.L-5 && k.X<=box.R+5 && k.Y>=box.T-5 && k.Y<=box.B+5)) return null;
             var plan=new TeamEnclosure(keeps);
             return plan.CompletePlan(box,s,enemy) ? plan : null;
         }

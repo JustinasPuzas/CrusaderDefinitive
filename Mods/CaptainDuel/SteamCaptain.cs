@@ -18,8 +18,8 @@ using E=EngineInterface;
 // separately: Steam otherwise attributes every host packet to the host's seat.
 internal static class SteamCaptain
 {
-    // Both the standalone Marshal and Captain builds use this peer protocol version.
-    internal const string Version="1.8.0.0", Capability="adaptive_lords_v18", MatchKey="adaptive_match_v18";
+    // Peers must agree on the Frontier-only picker and roster rules.
+    internal const string Version="2.0.1.0", Capability="frontier_lords_v2", MatchKey="frontier_match_v2";
     internal static bool Configured {get {return session!=null;}}
     internal static string Mode {get {var m=session; return m==null ? "Steam match" : m.Mode;}}
     internal static volatile bool Active;
@@ -83,7 +83,7 @@ internal static class SteamCaptain
             // The same Steam lobby may be reused with a different set of lords.
             if(String.IsNullOrEmpty(SteamMatchmaking.GetLobbyData(lobby.id,MatchKey)) ||
                 SteamMatchmaking.SetLobbyData(lobby.id,MatchKey,"off")) return true;
-            Notice("Steam could not clear the previous team leader. Start again."); return false;
+            Notice("Steam could not clear the previous Frontier roster. Start again."); return false;
         }
         foreach(var seat in selected.Keys) {
             var lord=lobby.GetLobbyMemberFromThis_PlayerID(seat);
@@ -117,7 +117,7 @@ internal static class SteamCaptain
         var lobby=mp.GetActiveLobby();
         if(lobby==null || map==null || coopTrailID!=0) return;
         var snapshot=SteamLobby.Capture(lobby);
-        // HostReady elects once. Guests follow the published seat, even when their
+        // HostReady publishes the roster. Guests use those seats, even when their
         // custom-lord UI data has not finished loading.
         string decision=SteamMatchmaking.GetLobbyData(lobby.id,MatchKey);
         if(decision=="off") return;
@@ -125,7 +125,7 @@ internal static class SteamCaptain
             var owner=SteamMatchmaking.GetLobbyOwner(lobby.id);
             if(!Supports(SteamMatchmaking.GetLobbyMemberData(lobby.id,owner,Capability),false,false) ||
                 PickerSeats.Select(lobby).Count==0) return;
-            throw new InvalidDataException("Steam has not received the host's team leader yet. Start the match again.");
+            throw new InvalidDataException("Steam has not received the host's Frontier roster yet. Start the match again.");
         }
         ulong hostId;
         Guid id;
@@ -141,13 +141,14 @@ internal static class SteamCaptain
                 !snapshot.Members.Any(m=>m.IsComputer && m.Seat==seat && m.Team==team))
                 throw new InvalidDataException("The AI seat assignments changed. Start the match again.");
             string name=System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(parts[2]));
+            if(!Crusader.Game.FrontierLords.Names.Contains(name)) throw new InvalidDataException("Unknown Frontier lord.");
             selected.Add(seat,name);
         }
         var members=snapshot.Members.Where(m=>m.IsSteamPeer).ToDictionary(m=>m.Seat,m=>m.Id);
         int host=snapshot.HostSeat, local=snapshot.LocalSeat;
         if(!members.ContainsKey(host) || !members.ContainsKey(local) || members.Keys.Any(k=>k<=0 || k>8) || selected.Keys.Any(members.ContainsKey))
             throw new InvalidDataException("Steam lobby seat assignments changed.");
-        string mode=lobby.gameTypeCoop=="1" ? (settings.extreme_troops!=0 ? "Co-op Extreme" : "Co-op") : "Steam match";
+        string mode=lobby.gameTypeCoop=="1" ? (settings.extreme_troops!=0 ? "Co-op Extreme" : "Co-op") : (settings.extreme_troops!=0 ? "Steam Extreme" : "Steam Skirmish");
         var target=new Match {Host=host,Local=local,Mode=mode,
             Seats=members.Keys.Concat(selected.Keys).OrderBy(x=>x).ToArray(),
             Wire=new SteamOrders(id,members,local,host)};
@@ -237,7 +238,7 @@ internal static class SteamCaptain
 [HarmonyPatch(typeof(FRONT_Multiplayer),"Update")]
 internal static class SteamCaptainLobbyPlay
 {
-    private static void Prefix(FRONT_Multiplayer __instance) { if(CaptainDuelPlugin.CaptainInstalled) TeamLeaderPicker.InputLobby(__instance); }
+
 
     internal static int CountForStart(Platform_Multiplayer.MPLobby lobby)
     {

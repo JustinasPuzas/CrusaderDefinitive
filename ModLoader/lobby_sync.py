@@ -93,7 +93,7 @@ def describe(install, folder=LIBRARY):
             if not path.exists():
                 continue
             if (install.unit_state(mod, unit) != "Enabled" and
-                    not (mod.key == "captain" and install.status(mod) == "Update available")):
+                    not (mod.key == "frontier-lords" and install.status(mod) == "Update available")):
                 raise ValueError("Resolve the incomplete or conflicting mod before hosting: " + mod.title)
             files = list(unit.files)
             if area == "lords":
@@ -208,8 +208,28 @@ def validate_manifest(raw):
     return manifest
 
 
-def snapshot(install):
+def snapshot(install, stage=None, completed=None):
     location = child(install.game, SYNC)
+    if stage is None:
+        _snapshot(install, location)
+        return
+    # Prepare all offers before touching any live files. The caller rolls
+    # these moves back together with the roster if a replacement fails.
+    pending = stage / "new"
+    _snapshot(install, pending)
+    location.mkdir(parents=True, exist_ok=True)
+    for name in ("out.zip", "offer.txt", "wide.zip", "wide-offer.txt", "wide-maps.txt"):
+        active, replacement = location / name, pending / name
+        if active.exists():
+            backup = stage / name
+            active.rename(backup)
+            completed.append((active, backup))
+        if replacement.exists():
+            replacement.rename(active)
+            completed.append((replacement, active))
+
+
+def _snapshot(install, location):
     location.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=location) as tmp:
         pending = Path(tmp) / "out.zip"

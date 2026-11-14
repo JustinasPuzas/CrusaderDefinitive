@@ -23,6 +23,11 @@ internal static unsafe class GameApiProbe
         if (!SetDllDirectory(Path.Combine(data, "Plugins", "x86_64"))) throw new IOException("Missing native DLL directory.");
         CheckOrders();
         CheckTeamEnclosure();
+        var rules=new FrontierLords.Rules("default=local\nseat.4=luna\nseat.6=both\nteam.2.leader=2");
+        Require(rules.Leader(2,new[]{2,4})==4 && rules.Leader(3,new[]{5,6})==6 &&
+            rules.Adviser(2,4)=="luna" && rules.Adviser(3,6)=="both","Independent explicitly model-linked party leaders failed.");
+        Require(rules.Leader(4,new[]{8,7})==7 && rules.Adviser(4,7)=="local" &&
+            rules.Leader(0,new[]{8})==8,"Local or free-for-all leader selection failed.");
         CheckSimulation(data, args[1], args[2]);
         Captain.CheckAllyRelief();
     }

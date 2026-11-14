@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Crusader.Game;
 using E = EngineInterface;
@@ -19,15 +20,128 @@ public sealed unsafe partial class Captain
     private Site drawing;
     private int drawPhase;
     private int frontX, frontY;
+    private string wallPlanPath, wallRevision;
+    private int wallPlanStage;
+    private readonly Dictionary<int,string> wallRequests=new Dictionary<int,string>();
     private static bool WallOrBuilding(E.LogicDebugInfo cell)
     { return cell.structure_layer!=0 || StandingWall(cell); }
     private static bool StandingWall(E.LogicDebugInfo cell)
-    { return cell.wall_gfx_layer!=0 && cell.height_layer>cell.default_height_layer; }
+    { return TeamEnclosure.Wall(cell); }
+
+    private string FrontierWallPath(List<Building> group)
+    {
+        return councilFile==null ? null : councilFile+".walls-"+String.Join("-",group.OrderBy(k=>k.Owner).Select(k=>k.Owner));
+    }
+
+    private bool ReadFrontierWall(string path,List<Building> group,out int stage,out string revision,out TeamEnclosure plan)
+    {
+        stage=0; revision=null; plan=null;
+        if(path==null || !File.Exists(path)) return false;
+        string[] parts=File.ReadAllText(path).Split('\n');
+        Guid id;
+        if(parts.Length!=3 || !int.TryParse(parts[0],out stage) || stage<0 || stage>3 || !Guid.TryParse(parts[1],out id))
+            throw new InvalidDataException("Invalid Frontier enclosure publication.");
+        revision=parts[1];
+        plan=TeamEnclosure.Import(parts[2],group);
+        return true;
+    }
+
+    private void PublishFrontierWall()
+    {
+        wallRevision=Guid.NewGuid().ToString("N");
+        Publish(wallPlanPath,wallPlanStage+"\n"+wallRevision+"\n"+shared.Export());
+    }
+
+    private TeamEnclosure FrontierWallPlan(List<Building> group,Building opponent,List<Building> buildings,
+        TeamEnclosure previous,int radius,int stage)
+    {
+        string path=FrontierWallPath(group);
+        if(path==null || group.Count==1)
+            return previous!=null && !previous.IsClosed(buildings,Terrain) ? null :
+                TeamEnclosure.Outer(group,opponent,buildings,Terrain,previous,radius);
+        try {
+            int existingStage; string revision; TeamEnclosure plan;
+            bool published=ReadFrontierWall(path,group,out existingStage,out revision,out plan);
+            if(published && existingStage>=stage) {
+                if(existingStage!=stage) return null;
+                wallPlanPath=path; wallPlanStage=stage; wallRevision=revision;
+                return plan;
+            }
+            if(seat!=group.Min(k=>k.Owner) || published && existingStage+1!=stage ||
+                previous!=null && !previous.IsClosed(buildings,Terrain)) return null;
+            plan=TeamEnclosure.Outer(group,opponent,buildings,Terrain,previous,radius);
+            if(plan==null) return null;
+            string nextRevision=Guid.NewGuid().ToString("N");
+            Publish(path,stage+"\n"+nextRevision+"\n"+plan.Export());
+            wallPlanPath=path; wallPlanStage=stage; wallRevision=nextRevision;
+            return plan;
+        } catch(IOException) {return null;}
+        catch(FormatException) {return null;}
+    }
+
+    private void SyncFrontierWalls(int tick,List<Building> buildings)
+    {
+        if(frontierName==null || councilFile==null || tick%60!=0 || drawing!=null) return;
+        var keeps=buildings.Where(k=>k.Type>=40 && k.Type<=44 && frontierBuilders.Contains(k.Owner));
+        var group=TeamEnclosure.Cluster(home,keeps,sharedDistance);
+        if(group.Count<2) return;
+        string path=FrontierWallPath(group);
+        try {
+            int stage; string revision; TeamEnclosure plan;
+            if(!ReadFrontierWall(path,group,out stage,out revision,out plan) || stage<ringStage) return;
+            if(wallPlanPath!=path || wallRevision!=revision) {
+                bool next=shared==null || stage>ringStage || wallPlanPath!=path;
+                if(next && shared!=null) previousPerimeters.Add(shared);
+                shared=plan; wallPlanPath=path; wallPlanStage=stage; wallRevision=revision;
+                ringStage=stage;
+                if(next || curtain==null) curtain=CurtainWork().Select(LocalSite).ToList();
+                else RefreshCurtain();
+                enclosed=false;
+                Log(tick,"Adopted team enclosure "+stage+" for seats "+String.Join(",",group.Select(k=>k.Owner))+".");
+            }
+            if(seat!=group.Min(k=>k.Owner)) return;
+            foreach(int member in group.Select(k=>k.Owner).Where(owner=>owner!=seat)) {
+                string requestPath=path+".request-"+member;
+                if(!File.Exists(requestPath)) continue;
+                string request=File.ReadAllText(requestPath),seen;
+                if(wallRequests.TryGetValue(member,out seen) && seen==request) continue;
+                wallRequests[member]=request;
+                string[] parts=request.Split('|'); int x,y;
+                if(parts.Length!=4 || parts[0]!=wallRevision || !int.TryParse(parts[1],out x) || !int.TryParse(parts[2],out y)) continue;
+                if(shared.TryBypass(x,y,buildings,Terrain)) {
+                    PublishFrontierWall(); RefreshCurtain();
+                    Log(tick,"Updated team wall around obstruction reported by seat "+member+".");
+                }
+            }
+        } catch(IOException) { }
+        catch(FormatException) { }
+    }
+
+    private bool BypassCurtain(int x,int y,List<Building> buildings)
+    {
+        if(frontierName==null || wallPlanPath==null || shared.Keeps.Count<2)
+            return shared.TryBypass(x,y,buildings,Terrain);
+        try {
+            if(seat!=shared.Keeps.Min(k=>k.Owner)) {
+                Publish(wallPlanPath+".request-"+seat,wallRevision+"|"+x+"|"+y+"|"+Guid.NewGuid().ToString("N"));
+                return false;
+            }
+            if(!shared.TryBypass(x,y,buildings,Terrain)) return false;
+            PublishFrontierWall();
+            return true;
+        } catch(IOException) {return false;}
+    }
 
     private bool TrySharedCurtain(int tick,List<Building> buildings,E.PlayStateReturnData* hud)
     {
         var keeps=AlliedKeeps(buildings,hud);
-        shared=TeamEnclosure.Plan(home,keeps,enemy,buildings,Terrain);
+        if(frontierName!=null) {
+            var group=TeamEnclosure.Cluster(home,keeps.Where(k=>frontierBuilders.Contains(k.Owner)),sharedDistance);
+            if(group.Count<2) return false;
+            var opponent=buildings.Where(b=>b.Type>=40 && b.Type<=44 && Opposes(b.Owner))
+                .OrderBy(b=>group.Min(k=>Math.Max(Math.Abs(k.X-b.X),Math.Abs(k.Y-b.Y)))).ThenBy(b=>b.Owner).FirstOrDefault();
+            shared=FrontierWallPlan(group,opponent,buildings,null,12,0);
+        } else shared=TeamEnclosure.Plan(home,keeps,enemy,buildings,Terrain);
         if(shared==null) return false;
         curtain=CurtainWork().Select(LocalSite).ToList();
         Log(tick,"Team enclosure for seats "+String.Join(", ",shared.Keeps.Select(k=>k.Owner))+
@@ -40,7 +154,7 @@ public sealed unsafe partial class Captain
 
     private IEnumerable<TeamEnclosure.Site> CurtainWork()
     {
-        var work=shared.WorkFor(seat,new[]{seat});
+        var work=shared.WorkFor(seat,frontierBuilders ?? new[]{seat});
         // Build our side first. Let native allies work through their own AIVs
         // before we check their side for gaps. Gates and tower access keep priority.
         return work.OrderBy(s=>s.Mapper==25 && !s.TowerAccess && shared.Keeps.Any(k=>
@@ -104,7 +218,7 @@ public sealed unsafe partial class Captain
     }
     private bool Reserved(int x,int y)
     {
-        return (shared!=null && shared.Reserved(x,y)) ||
+        return (previousPerimeters.Any(p=>p.Reserved(x,y)) || shared!=null && shared.Reserved(x,y)) ||
             curtain.Any(s=>Math.Abs(s.X-x)<=3 && Math.Abs(s.Y-y)<=3);
     }
     private bool BuildCurtain(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings)
@@ -133,7 +247,7 @@ public sealed unsafe partial class Captain
             }
             site.Confirmed=false;
             if(shared!=null && wall && !site.TowerAccess && tick>=nextBypass && (site.Tries>=4 || tile.structure_layer!=0 || tile.path_connection_layer<=0)) {
-                if(shared.TryBypass(site.X,site.Y,buildings,Terrain)) {
+                if(BypassCurtain(site.X,site.Y,buildings)) {
                     Log(tick,"Linking the wall around blocked tile "+site.X+","+site.Y+".");
                     RefreshCurtain();
                     nextBypass=tick+180;
@@ -158,7 +272,7 @@ public sealed unsafe partial class Captain
             site.Next=tick+(shared!=null && site.Tries>=3 ? 1800 : 360);
             return true;
         }
-        bool complete=shared!=null && curtain.Where(s=>s.Mapper!=110 && s.Mapper!=27 && !s.TowerAccess).All(s=>s.Confirmed);
+        bool complete=shared!=null && shared.IsClosed(buildings,Terrain);
         if(complete && !enclosed) {
             var contributions=new Dictionary<int,int>();
             foreach(var wallSite in curtain.Where(p=>p.Mapper==25 && !p.TowerAccess)) {
@@ -174,7 +288,7 @@ public sealed unsafe partial class Captain
                     complete=false;
                 }
             }
-            if(complete) Log(tick,"Team enclosure complete around "+shared.Keeps.Count+" keeps. Standing perimeter tiles by seat: "+
+            if(complete) Log(tick,"Assigned perimeter complete around "+shared.Keeps.Count+" keeps. Standing perimeter tiles by seat: "+
                 String.Join(", ",contributions.OrderBy(pair=>pair.Key).Select(pair=>pair.Key+"="+pair.Value))+".");
         }
         enclosed=complete;

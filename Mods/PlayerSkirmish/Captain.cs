@@ -23,14 +23,14 @@ public sealed unsafe partial class Captain
     private Building home, enemy;
     private bool hasEconomy, openStart;
     private bool BuildForRush {get {return openStart && peaceMinutes==0;}}
-    private bool StockCrossbows { get { return prebuilt && peaceMinutes>0 && opponents.Count==1; } }
+    private bool StockCrossbows { get { return specialty==FrontierLords.Specialty.Armour || specialty==FrontierLords.Specialty.Siege || prebuilt && peaceMinutes>0 && opponents.Count==1; } }
     private static readonly Plan[] weapons={
         new Plan("armoury", 1, 18),new Plan("barracks", 1, 22),new Plan("fletcher", 6, 30)
     };
     private Soldier openTarget;
     private string mapName="Border Patrol";
     private bool prebuilt=true;
-    internal void ConfigureArena(string map,bool built) {mapName=map;prebuilt=built;openStart=!built && peaceMinutes==0;}
+    internal void ConfigureArena(string map,bool built) {mapName=map;prebuilt=built;openStart=frontierName==null && !built && peaceMinutes==0;}
     private static readonly Plan[] openingPlans={
         new Plan("granary", 1, 12),new Plan("market", 1, 18),
         new Plan("post", 1, 20),new Plan("stockade", 1, 22),
@@ -127,6 +127,8 @@ public sealed unsafe partial class Captain
     {
         var buildPlans=BuildForRush ? openingPlans : StockCrossbows ? armedPlans : plans;
         if (forgingForTeam) buildPlans = buildPlans.Where(p => p.Type != 11).Concat(new[]{teamArmoury,teamArmourer}).ToArray();
+        if(specialty==FrontierLords.Specialty.Armour && !forgingForTeam)
+            buildPlans=buildPlans.Concat(new[]{teamArmourer}).ToArray();
         foreach (var p in buildPlans)
         {
             int total = own.Count(b => b.Type == p.Type);
@@ -134,27 +136,31 @@ public sealed unsafe partial class Captain
                 Log(tick, "Built " + p.Name + " (" + total + ")");
             counts[p.Type] = total;
         }
+        SyncFrontierWalls(tick,buildings);
+        ReserveOuter(tick,buildings);
         if(shared==null && alliedLords.Count>0 && tick>=nextSharedSurvey && tick<=12000) {
             nextSharedSurvey=tick+2400;
             TrySharedCurtain(tick,buildings,hud);
         }
         if(curtain==null) ChooseLayout(tick);
+        GrowFrontier(tick,hud,own,buildings);
+        bool crowded=frontierName!=null && hud->housing_cap-hud->population<5 && hud->peasants_available_for_troops<3;
         bool buildCastle=shared!=null ? tick>=1200 && (peaceActive || threatCount<8) :
             !BuildForRush && tick>=12000 && hud->resources[4]>=10;
-        if(buildCastle && BuildCurtain(tick,hud,own,buildings)) return;
-        var priorities = buildPlans.Where(p => Count(counts,p.Type) < p.Goal)
+        if(buildCastle && !crowded && BuildCurtain(tick,hud,own,buildings)) return;
+        var priorities = buildPlans.Where(p => Count(counts,p.Type) < p.Goal + ExtraCapacity(p))
             .Where(p=>p.Type!=66 || peaceMinutes>0 && tick>9000 && hud->gold>550)
             .Where(p=>p.Type!=4 || Count(counts,20)>0)
             .Where(p=>p.Type!=17 || Count(counts,34)>0 || hud->resources[16]>3)
             .Where(p=>p.Type!=34 || Count(counts,30)>0)
             .Where(p => p.Type != 1 || hud->housing_cap - hud->population < 12)
-            .OrderBy(p => Count(counts,p.Type) == 0 && (p.Type==19 || p.Type==26 || p.Type==8) ? 0 : 1)
+            .OrderBy(p => crowded && p.Type==1 ? -2 : crowded && p.Type==10 && hud->resources[2]<6 ? -1 : Count(counts,p.Type) == 0 && (p.Type==19 || p.Type==26 || p.Type==8) ? 0 : 1)
             .ThenBy(p => Count(lastTrial,p.Type) + Count(counts,p.Type) * 32);
         foreach (var p in priorities)
         {
-            if (hud->resources[2] < 5 && p.Type != 19) continue;
+            if (hud->resources[2] < 5 && p.Type != 19 && (frontierName==null || p.Type!=10)) continue;
             int attempt = Count(trials,p.Type);
-            int radius = Math.Min(p.Radius, 12 + attempt / 3);
+            int radius = Math.Min(p.Radius + growthStage*10, 12 + attempt / 3);
             int x = home.X + placement.Next(-radius, radius + 1);
             int y = home.Y + placement.Next(-radius, radius + 1);
             lastTrial[p.Type] = tick;
@@ -173,7 +179,7 @@ public sealed unsafe partial class Captain
                 x=quarry.X+placement.Next(-6,12); y=quarry.Y+placement.Next(-6,12);
             }
             if(!ResourceSite(p,attempt,ref x,ref y)) continue;
-            if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y)) continue;
+            if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y)) continue;
             var ground=Terrain(x,y);
             if (ground.structure_layer!=0 || (p.Type==32 && ground.town_oasis==0)) continue;
             playerOrders.Build(p.Building, x, y);
@@ -186,7 +192,8 @@ public sealed unsafe partial class Captain
         int wood=hud->resources[2],gold=hud->gold;
         // Each stockpile pad holds one kind of material. Clear unused trade
         // goods so newly purchased stone and construction timber can arrive.
-        if(shared!=null && !enclosed && (hud->resources[4]<10 || wood<5)) {
+        bool timberShortage=frontierName!=null && wood<16 && hud->housing_cap-hud->population<6;
+        if((shared!=null && !enclosed || growthStage>0 || timberShortage) && (hud->resources[4]<10 || wood<16)) {
             if(hud->resources[(int)Goods.STORED_RAW_HOPS]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
             if(hud->resources[(int)Goods.STORED_PITCH_RAW]>0) playerOrders.Sell(Goods.STORED_PITCH_RAW);
         }
@@ -199,16 +206,20 @@ public sealed unsafe partial class Captain
         if(StockCrossbows && Count(counts,11)>0) {
             int crossbows=hud->resources[18], leather=hud->resources[23];
             if(hud->resources[17]>=5) playerOrders.Sell(Goods.STORED_BOWS);
+            if(specialty==FrontierLords.Specialty.Armour && hud->resources[24]>0 && hud->resources[20]<5 && gold>300) playerOrders.Buy(Goods.STORED_PIKES);
             if(gold>850 && crossbows<45 && leather>=crossbows) playerOrders.Buy(Goods.STORED_CROSSBOWS);
             if(gold>850 && leather<45 && hud->resources[23]<hud->resources[18]) playerOrders.Buy(Goods.STORED_LEATHER_ARMOUR);
         }
         if(hud->resources[6]>=(forgingForTeam ? 20 : 5))playerOrders.Sell(Goods.STORED_IRON_INGOTS);
         bool supportingRepairs=allyDefenses.Values.Any(ally=>ally.Helping);
         int stoneReserve=supportingRepairs ? 50 : shared!=null && !enclosed ? 25 : openStart?15:4;
-        if(hud->resources[4]>stoneReserve)playerOrders.Sell(Goods.STORED_STONE_BLOCKS);
+        if(frontierName!=null && (shared!=null && !enclosed || growthStage>0)) stoneReserve=Math.Max(stoneReserve,80);
+        if(growthStage>0 && hud->resources[4]<16 && gold>300 && tick%150==0) playerOrders.Buy(Goods.STORED_STONE_BLOCKS);
+        else if(hud->resources[4]>stoneReserve)playerOrders.Sell(Goods.STORED_STONE_BLOCKS);
         else if(supportingRepairs && hud->resources[4]<40 && gold>700 && hud->total_food>=25 && tick%300==0)
             playerOrders.Buy(Goods.STORED_STONE_BLOCKS);
-        if(wood>(supportingRepairs?55:openStart || tick<8000?40:22))playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
+        if(timberShortage && gold>70) playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
+        else if(wood>(supportingRepairs?55:openStart || tick<8000?40:22))playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
         else if(wood<(openStart?18:20) && gold>(openStart?(tick<16500?2200:290):(tick<8000?220:320)))playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
         if(hud->resources[10]>(openStart?45:70))playerOrders.Sell(Goods.STORED_FOOD_BREAD);
         if(hud->resources[13]>(openStart?30:50))playerOrders.Sell(Goods.STORED_FOOD_FRUIT);
@@ -235,7 +246,7 @@ public sealed unsafe partial class Captain
     {
         if(peaceActive && hud->game_time>=peaceEndClock) {
             peaceActive=false;
-            openStart=!prebuilt;
+            openStart=frontierName==null && !prebuilt;
             peaceEndTick=tick;
             if(home!=null) Review(tick,hud,board.Buildings().Where(b=>b.Owner==seat).ToList(),board.Army(),"Peace ended");
         }
@@ -257,7 +268,7 @@ public sealed unsafe partial class Captain
             home=own.FirstOrDefault(b=>b.Type>=40 && b.Type<=44);
             if(home==null) return;
             enemy=buildings.Where(b=>Opposes(b.Owner) && hud->lord_alive[b.Owner-1]!=0 && b.Type>=40 && b.Type<=44)
-                .OrderBy(b=>Math.Max(Math.Abs(b.X-home.X),Math.Abs(b.Y-home.Y))).FirstOrDefault();
+                .OrderByDescending(b=>b.Owner==frontierTarget).ThenBy(b=>Math.Max(Math.Abs(b.X-home.X),Math.Abs(b.Y-home.Y))).ThenBy(b=>b.Owner).FirstOrDefault();
             if(enemy==null) return;
             if(first) Log(tick, "Keep locations " + home.X + "," + home.Y + " and " + enemy.X + "," + enemy.Y);
         }
@@ -267,7 +278,7 @@ public sealed unsafe partial class Captain
         if(closeKeep>0) return;
         if (tick % 50 == 0) {
             var figures=board.Army(true);
-            if(openStart) openTarget=figures.Where(u=>Opposes(u.Owner) && u.Type==55).OrderBy(u=>u.Owner).FirstOrDefault();
+            if(openStart) openTarget=figures.Where(u=>Opposes(u.Owner) && u.Type==55).OrderByDescending(u=>u.Owner==frontierTarget).ThenBy(u=>u.Owner).FirstOrDefault();
             enemyLord=figures.FirstOrDefault(u=>u.Owner==enemy.Owner && u.Type==55);
             var troops=figures.Where(u=>u.Type!=55).ToList();
             if(tick>=nextReview) {
@@ -275,7 +286,8 @@ public sealed unsafe partial class Captain
                 nextReview=tick+6000;
             }
             ReadArmies(troops);
-            WarRoom(tick,hud,buildings,troops);
+            if(frontierName==null || frontierLeader) WarRoom(tick,hud,buildings,troops);
+            ShareFrontierPlan(tick);
             Tactics(tick,troops,buildings,hud);
         }
         if(!peaceActive) Recruit(tick, hud);
