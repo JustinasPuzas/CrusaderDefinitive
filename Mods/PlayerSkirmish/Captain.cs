@@ -20,7 +20,62 @@ public sealed unsafe partial class Captain
     private readonly Dictionary<int, int> lastTrial = new Dictionary<int, int>();
     private readonly Dictionary<int, int> counts = new Dictionary<int, int>();
     private Building home, enemy;
-    private bool hasEconomy;
+    private bool hasEconomy, openStart;
+    private bool BuildForRush {get {return openStart && peaceMinutes==0;}}
+    private bool StockCrossbows { get { return prebuilt && peaceMinutes>0 && opponents.Count==1; } }
+    private static readonly Plan[] weapons={
+        new Plan(81,11,"armoury",1,18),new Plan(87,9,"barracks",1,22),new Plan(50,12,"fletcher",6,30)
+    };
+    private Soldier openTarget;
+    private string mapName="Border Patrol";
+    private bool prebuilt=true;
+    internal void ConfigureArena(string map,bool built) {mapName=map;prebuilt=built;openStart=!built && peaceMinutes==0;}
+    private static readonly Plan[] openingPlans={
+        new Plan(80,19,"granary",1,12),new Plan(77,26,"market",1,18),
+        new Plan(86,8,"mercenary post",1,20),new Plan((int)Enums.eMappers.MAPPER_BEDOUIN_STOCKADE,108,"stockade",1,22),
+        new Plan(51,3,"woodcutter",15,50),new Plan(54,1,"hovel",15,38),new Plan(72,32,"orchard",12,65),
+        new Plan(90,5,"iron mine",12,90),new Plan(78,7,"hunter",5,35)
+    };
+    private int peaceMinutes, peaceEndClock, peaceEndTick, nextReview;
+    private bool peaceActive;
+    internal bool SawPeaceTimer {get; private set;}
+    private readonly List<object> reviews=new List<object>();
+
+    internal void SetPeaceMinutes(int minutes)
+    {
+        peaceMinutes=minutes;
+        peaceActive=minutes>0;
+        peaceEndClock=minutes==0 ? 0 : minutes*60*40+1;
+    }
+
+    internal void ReadPeaceTimer(short* render,int count,int length,int clock)
+    {
+        if(SawPeaceTimer) return;
+        // GameMap.processTestMap uses 21 shorts per record, with -1 marking the end.
+        int capacity=Math.Min(count>0 ? count : length/21,length/21);
+        for(int j=0;j<capacity;j++) {
+            short* record=render+j*21;
+            if(record[0]<0) break;
+            if(record[0]!=14 || record[3]!=(int)Enums.eOnScreenText.OST_PEACETIMER) continue;
+            int remaining=record[11]+10000*record[12];
+            peaceEndClock=clock+remaining;
+            SawPeaceTimer=true;
+            return;
+        }
+    }
+
+    private void Review(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Soldier> army,string stage)
+    {
+        var fighters=army.Where(u=>u.Owner==seat && u.Type!=30 && u.Type!=31 && u.Type!=32 && u.Type!=60).ToList();
+        int guards=fighters.Count(u=>u.Distance(home.X,home.Y)<=12);
+        reviews.Add(new {tick,stage,clock=hud->game_time,population=hud->population,housing=hud->housing_cap,
+            gold=hud->gold,food=hud->total_food,tax=hud->tax_rate,wood=hud->resources[2],iron=hud->resources[6],
+            ironMines=own.Count(b=>b.Type==5),bakeries=own.Count(b=>b.Type==17),
+            fieldArmy=fighters.Count,keepGuard=guards,ownBuildings=own.Count,
+            troopMix=fighters.GroupBy(u=>u.Type).ToDictionary(g=>g.Key.ToString(),g=>g.Count())});
+        if(stage=="Peace ended") Log(tick,"Peace ended with "+fighters.Count+" fighting troops, "+guards+" near the keep, "+
+            hud->gold+" gold and "+hud->total_food+" food.");
+    }
     private int nextTax, proposedTax, closeKeep;
     private int lastSummary, highestArmy;
     private readonly Random placement = new Random(438);
@@ -30,8 +85,9 @@ public sealed unsafe partial class Captain
         new Plan(51,3,"woodcutter",12,43),new Plan(54,1,"hovel",24,40),new Plan(72,32,"orchard",10,68),
         new Plan(90,5,"iron mine",12,100),new Plan(56,20,"quarry",6,95),new Plan(55,4,"ox tether",8,40),
         new Plan(75,17,"bakery",18,34),new Plan(70,30,"wheat",8,85),new Plan(74,34,"mill",2,25),
-        new Plan(78,7,"hunter",3,48),new Plan(52,10,"stockpile",12,24)
+        new Plan(160,66,"garden",10,40),new Plan(78,7,"hunter",3,48),new Plan(52,10,"stockpile",12,24)
     };
+    private static readonly Plan[] armedPlans=plans.TakeWhile(p=>p.Type!=66).Concat(weapons).Concat(plans.SkipWhile(p=>p.Type!=66)).ToArray();
     private sealed class Plan
     {
         public readonly int Mapper, Type, Goal, Radius;
@@ -75,7 +131,8 @@ public sealed unsafe partial class Captain
     }
     private void Build(int tick, E.PlayStateReturnData* hud, List<Building> own)
     {
-        foreach (var p in plans)
+        var buildPlans=BuildForRush ? openingPlans : StockCrossbows ? armedPlans : plans;
+        foreach (var p in buildPlans)
         {
             int total = own.Count(b => b.Type == p.Type);
             if (total > Count(counts, p.Type))
@@ -83,8 +140,9 @@ public sealed unsafe partial class Captain
             counts[p.Type] = total;
         }
         if(curtain==null) ChooseLayout(tick);
-        if(tick>=12000 && hud->resources[4]>=10 && BuildCurtain(tick,hud,own)) return;
-        var priorities = plans.Where(p => Count(counts,p.Type) < p.Goal)
+        if(!BuildForRush && tick>=12000 && hud->resources[4]>=10 && BuildCurtain(tick,hud,own)) return;
+        var priorities = buildPlans.Where(p => Count(counts,p.Type) < p.Goal)
+            .Where(p=>p.Type!=66 || peaceMinutes>0 && tick>9000 && hud->gold>550)
             .Where(p=>p.Type!=4 || Count(counts,20)>0)
             .Where(p=>p.Type!=17 || Count(counts,34)>0 || hud->resources[16]>3)
             .Where(p=>p.Type!=34 || Count(counts,30)>0)
@@ -126,17 +184,33 @@ public sealed unsafe partial class Captain
     {
         if (Count(counts,26) == 0) return;
         int wood=hud->resources[2],gold=hud->gold;
+        if(BuildForRush && tick>7000 && tick<28000 && opponents.Count>=3 && gold<130) {
+            if(hud->resources[4]>=5) Command(Action.SellGoods,0,4);
+            if(wood>4) Command(Action.SellGoods,0,2);
+            for(int good=17;good<=24;good++) if(hud->resources[good]>=5) Command(Action.SellGoods,0,good);
+            if(hud->resources[10]>=30) Command(Action.SellGoods,0,10);
+        }
+        if(StockCrossbows && Count(counts,11)>0) {
+            int crossbows=hud->resources[18], leather=hud->resources[23];
+            if(hud->resources[17]>=5) Command(Action.SellGoods,0,17);
+            if(gold>850 && crossbows<45 && leather>=crossbows) Command(Action.BuyGoods,0,18);
+            if(gold>850 && leather<45 && hud->resources[23]<hud->resources[18]) Command(Action.BuyGoods,0,23);
+        }
         if(hud->resources[6]>=5)Command(Action.SellGoods,0,6);
-        if(hud->resources[4]>=5)Command(Action.SellGoods,0,4);
-        if(wood>(tick<8000?40:22))Command(Action.SellGoods,0,2);
-        else if(wood<20 && gold>(tick<8000?220:320))Command(Action.BuyGoods,0,2);
-        if(hud->resources[10]>70)Command(Action.SellGoods,0,10);
-        if(hud->resources[13]>50)Command(Action.SellGoods,0,13);
+        if(hud->resources[4]>(openStart?15:4))Command(Action.SellGoods,0,4);
+        if(wood>(openStart || tick<8000?40:22))Command(Action.SellGoods,0,2);
+        else if(wood<(openStart?18:20) && gold>(openStart?(tick<16500?2200:290):(tick<8000?220:320)))Command(Action.BuyGoods,0,2);
+        if(hud->resources[10]>(openStart?45:70))Command(Action.SellGoods,0,10);
+        if(hud->resources[13]>(openStart?30:50))Command(Action.SellGoods,0,13);
         if(Count(counts,17)>0 && hud->resources[16]<3 && gold>80)Command(Action.BuyGoods,0,16);
-        if(hud->total_food<18 && gold>=32)Command(Action.BuyGoods,0,10);
-        if(hud->resources[11]<3 && gold>135)Command(Action.BuyGoods,0,11);
-        if(hud->resources[12]<3 && gold>220)Command(Action.BuyGoods,0,12);
+        if(hud->total_food<(openStart?24:18) && gold>(openStart?35:31))Command(Action.BuyGoods,0,10);
+        if(hud->resources[11]<(openStart?4:3) && gold>(openStart?750:135))Command(Action.BuyGoods,0,11);
+        if(!openStart && hud->resources[12]<3 && gold>220)Command(Action.BuyGoods,0,12);
         int tax=hud->popularity<62?3:hud->popularity>=82?10:6;
+        if(peaceMinutes>0 && peaceEndClock-hud->game_time<6500 && (gold>200 || hud->popularity<78))
+            tax=StockCrossbows && !peaceActive && tick-peaceEndTick>=8500
+                ? (hud->popularity<65 ? 3 : hud->popularity>=83 ? 10 : 6) : 1;
+        if(BuildForRush) tax=hud->popularity<65 ? 3 : hud->popularity>=83 ? 11 : 5;
         if (hud->tax_rate!=tax && tick>=nextTax && orderPhase==0 && drawing==null) {
             Command(Action.SelectBuildingType,home.Type,0);
             E.DLL_SetAppMode((int)Enums.AppModes.APP_MODE_IN_BUILDING,(int)Enums.InBuildingModes.INSIDE_KEEP);
@@ -150,6 +224,12 @@ public sealed unsafe partial class Captain
     }
     public void Step(int tick, E.PlayStateReturnData* hud, Battlefield board, int* selected)
     {
+        if(peaceActive && hud->game_time>=peaceEndClock) {
+            peaceActive=false;
+            openStart=!prebuilt;
+            peaceEndTick=tick;
+            if(home!=null) Review(tick,hud,board.Buildings().Where(b=>b.Owner==seat).ToList(),board.Army(),"Peace ended");
+        }
         if(closeKeep>0) {
             if(tick==closeKeep-4) Command(Action.SetTaxRate,home.Id,proposedTax);
             if(tick>=closeKeep) {
@@ -177,13 +257,18 @@ public sealed unsafe partial class Captain
         if(closeKeep>0) return;
         if (tick % 50 == 0) {
             var figures=board.Army(true);
+            if(openStart) openTarget=figures.Where(u=>Opposes(u.Owner) && u.Type==55).OrderBy(u=>u.Owner).FirstOrDefault();
             enemyLord=figures.FirstOrDefault(u=>u.Owner==enemy.Owner && u.Type==55);
             var troops=figures.Where(u=>u.Type!=55).ToList();
+            if(tick>=nextReview) {
+                Review(tick,hud,own,troops,peaceActive ? "Build-up" : "At war");
+                nextReview=tick+6000;
+            }
             ReadArmies(troops);
             WarRoom(tick,hud,buildings,troops);
             Tactics(tick,troops,buildings);
         }
-        Recruit(tick, hud);
+        if(!peaceActive) Recruit(tick, hud);
         int army = ObserveArmy(hud);
         if (tick - lastSummary >= 5000) {
             Log(tick, String.Format("Population {0}/{1}, food {2}, gold {3}, army {4}, popularity {5}", hud->population,hud->housing_cap,hud->total_food,hud->gold,army,hud->popularity));
@@ -234,7 +319,7 @@ public sealed unsafe partial class Captain
         }
         Log(tick,String.Format("{0}. Troops recruited {1} vs {2}. Buildings lost {3} vs {4}.",outcome,score->troops_produced[seat],enemyRecruits,score->buildings_lost[seat],enemyLosses));
         if (path.Length > 0) File.WriteAllText(path, new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new {
-            map="Border Patrol", seed,tick,outcome,scores,advicePlans,goldPerSeat,prebuilt=true,economyEstablished=hasEconomy, siegeSeen, siegeRepelled, counterOrdered, counterArrived,
+            map=mapName, seed,tick,outcome,scores,advicePlans,goldPerSeat,prebuilt,peaceMinutes,peaceEndTick,reviews,economyEstablished=hasEconomy, siegeSeen, siegeRepelled, counterOrdered, counterArrived,
             captainRecruited=score->troops_produced[1], wardenRecruited=score->troops_produced[2], peakArmy=highestArmy,
             captainBuildingsLost=score->buildings_lost[1], wardenBuildingsLost=score->buildings_lost[2],
             foodProduced=score->food_produced[1], woodProduced=score->wood_produced[1], ironProduced=score->iron_produced[1],

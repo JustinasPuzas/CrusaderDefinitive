@@ -27,7 +27,7 @@ public sealed unsafe partial class Captain
             using (var self=System.Diagnostics.Process.GetCurrentProcess())
             using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo {
                 FileName="py.exe", Arguments="-3 -B \""+script+"\" --match "+matchId+" --parent "+self.Id,
-                WorkingDirectory=AppDomain.CurrentDomain.BaseDirectory, UseShellExecute=false, CreateNoWindow=true
+                WorkingDirectory=adviserRoot, UseShellExecute=false, CreateNoWindow=true
             })) {}
         } catch(System.ComponentModel.Win32Exception ex) {
             Console.Error.WriteLine("Terra auto-start unavailable: "+ex.Message);
@@ -104,7 +104,10 @@ public sealed unsafe partial class Captain
             if (terrainRows==null) SampleMap(buildings);
             var combatants = troops.Where(u=>u.Owner==seat || Opposes(u.Owner)).ToList();
             var snapshot = new {
-                version=1, match=matchId, tick, seat, checkpoint=checkpoints, phase=Phase(tick), posture, focus,
+                version=1, match=matchId, tick, seat, checkpoint=checkpoints, phase=peaceActive?"peacetime build-up":Phase(tick), posture, focus,
+                peaceMinutes, peaceTicksRemaining=Math.Max(0,peaceEndClock-hud->game_time),
+                sincePeaceEnded=peaceEndTick>0 ? tick-peaceEndTick : 0,
+                ironMines=Count(counts,5), bakeries=Count(counts,17), peasantsAvailable=hud->peasants_available_for_troops,
                 appliedTick=adviceTick, gold=hud->gold, food=hud->total_food, wood=hud->resources[2], stone=hud->resources[4],
                 population=hud->population, housing=hud->housing_cap, home=new[]{home.X,home.Y},
                 nearKeep=combatants.Count(u=>Opposes(u.Owner) && u.Distance(home.X,home.Y)<=75),

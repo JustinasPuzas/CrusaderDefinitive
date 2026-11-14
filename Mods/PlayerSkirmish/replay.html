@@ -32,7 +32,9 @@ const names=new Map(players.map(p=>[p.seat,p.name]));
 const title='The Captain vs '+players.slice(1).map(p=>p.name.replace(/^The /,'')).join(', ');
 document.title=title+' · Battle replay';
 document.querySelector('h1').textContent=title;
-document.querySelector('header p').textContent=match.map+' · Seed '+match.seed+' · '+match.outcome;
+document.querySelector('header p').textContent=[match.map,'Seed '+match.seed,
+  match.prebuilt===false?'Castles built from scratch':'Prebuilt AI castles',
+  (match.peaceMinutes||0)+' min peace',match.outcome].join(' · ');
 const legend=document.querySelector('.legend');
 legend.querySelectorAll('.side1,.side2').forEach(label=>label.remove());
 for(const p of players.slice().reverse()){
@@ -59,7 +61,7 @@ function draw(){
   }
   ctx.globalAlpha=.9;
   for(const [owner,type,x,y] of f.troops){
-    ctx.fillStyle=sides[owner];ctx.beginPath();ctx.arc(X(x),Y(y),type===39||type===40?2.7:1.65,0,2*Math.PI);ctx.fill();
+    ctx.fillStyle=sides[owner];ctx.beginPath();ctx.arc(X(x),Y(y),(type===39||type===40)?2.7:1.65,0,2*Math.PI);ctx.fill();
   }
   ctx.globalAlpha=1;
   for(const [owner,type,x,y] of f.buildings) if(type>=40 && type<=44){
@@ -68,7 +70,9 @@ function draw(){
     const label=(names.get(owner)||'').replace(/^The /,'')+'’s keep';ctx.strokeText(label,X(x),Y(y)-11);ctx.fillStyle='#fff0d1';ctx.fillText(label,X(x),Y(y)-11);
   }
   document.querySelector('#clock').textContent='Tick '+f.tick.toLocaleString()+' / '+match.tick.toLocaleString();
-  document.querySelector('#stats').textContent='Captain · Population '+f.population+'  ·  Food '+f.food+'  ·  Gold '+f.gold+'  ·  Troops '+f.troops.filter(u=>u[0]===1).length;
+  document.querySelector('#stats').textContent='Captain · Population '+f.population+'  ·  Food '+f.food+'  ·  Gold '+f.gold+'  ·  Army on map '+f.troops.filter(u=>u[0]===1).length;
+  const review=(match.reviews||[]).filter(r=>r.tick<=f.tick).pop();
+  if(review) document.querySelector('#stats').textContent+='  ·  Mines '+review.ironMines+'  ·  Bakeries '+review.bakeries;
   const feed=document.querySelector('#feed');feed.replaceChildren();
   const logged=events.filter(e=>e.tick<=f.tick && !/game selected|advanced at least|^Population|^Deploy fire ballista/.test(e.message)).slice(-5).reverse();
   const latest=(match.advicePlans||[]).filter(p=>p.tick<=f.tick).pop();
@@ -82,6 +86,7 @@ function start(){stop();if(position===frames.length-1)go(0);play.textContent='Pa
 play.onclick=()=>timer?stop():start();scrub.oninput=()=>{stop();go(Number(scrub.value))};rate.onchange=()=>{if(timer)start()};
 const milestones=[{tick:1,message:'Opening'}];
 for(const plan of match.advicePlans||[]) milestones.push({tick:plan.tick,message:'Terra · '+plan.posture+' / '+plan.focus});
+for(const e of events) if(e.message.startsWith('Peace ended')) milestones.push(e);
 for(const e of events) if(/eliminated|confirmed moving toward its retreat tile/.test(e.message)) milestones.push(e);
 for(const key of ['Economy established','First siege cleared','Counterattack: ordering','Counterattack reached','March to crossing: ordering','Exploit crossing: ordering','Strike keep: ordering']){
   const e=events.find(e=>e.message.startsWith(key));if(e)milestones.push(e);

@@ -46,14 +46,27 @@ public sealed unsafe partial class Captain
 
     private void Recruit(int tick, E.PlayStateReturnData* hud)
     {
+        if(openStart) {
+            if(Count(counts,8)>0 && hud->peasants_available_for_troops>0 && hud->gold>=60) Command(Action.MakeTroop,1,Assassin);
+            return;
+        }
         if(Count(counts,8)==0 || hud->peasants_available_for_troops<(tick<5000 ? 6 : 1)) return;
         int reserve=tick<6000 ? 450 : hud->total_food<15 ? 75 : 20;
+        if(StockCrossbows && Count(counts,9)>0 && hud->resources[18]>0 && hud->resources[23]>0 && hud->gold>30 && tick%40!=0) {
+            Command(Action.MakeTroop,1,(int)Enums.eChimps.CHIMP_TYPE_XBOWMAN);
+            return;
+        }
         int available=hud->gold-reserve;
         if(available<12) return;
-        int guard=Math.Min(34,8+threatCount);
+        int guard=peaceMinutes>0 ? Math.Min(48,12+threatCount) : Math.Min(34,8+threatCount);
         if(posture=="fortify" && threatCount>=8) guard+=4;
         if(ownMix[0]<guard && tick%40==0) {
             Command(Action.MakeTroop,1,Sling);
+            return;
+        }
+        if(peaceEndTick>0 && opponents.Count>1 && ownMix[1]<55 && available>=75 &&
+            (tick-peaceEndTick<8000 || threatCount>10)) {
+            Command(Action.MakeTroop,1,Bow);
             return;
         }
         if(available<60 || Count(counts,108)==0) return;
@@ -105,6 +118,7 @@ public sealed unsafe partial class Captain
 
     private void Maneuver(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings)
     {
+        if(peaceActive) return;
         if (!measuredKite && trackedRider!=0) {
             var rider=ours.FirstOrDefault(u=>u.Serial==trackedRider);
             if (rider!=null && kiteDistance-rider.Distance(retreatX,retreatY)>=3) {
@@ -113,6 +127,17 @@ public sealed unsafe partial class Captain
             }
         }
         if (orderPhase!=0 || drawing!=null || ours.Count==0) return;
+        if(openStart && openTarget!=null) {
+            if(tick<nextAssault) return;
+            var party=ours.Where(u=>u.Type==Assassin).Take(500).ToList();
+            if(party.Count==0 || !committed && party.Count<(peaceEndTick>0 ? 42 : 18)) return;
+            committed=true;
+            var reinforcements=party.Where(u=>u.Distance(openTarget.X,openTarget.Y)>24).ToList();
+            if(reinforcements.Count>=6 && reinforcements.Count<party.Count) party=reinforcements;
+            Order(tick,"Keep strike on seat "+openTarget.Owner,party,openTarget.X,openTarget.Y,new[]{openTarget.Id});
+            nextAssault=tick+1000;
+            return;
+        }
         if(enemyLord==null) return;
         if(tick>=nextGarrison) {
             var guards=ours.Where(u=>(u.Type==Sling || u.Type==Bow || u.Type==23) && u.Distance(home.X+3,home.Y+3)>5).ToList();
@@ -122,17 +147,21 @@ public sealed unsafe partial class Captain
                 return;
             }
         }
+        if(peaceEndTick>0 && opponents.Count>1 && tick-peaceEndTick<8000) return;
         if(tick<nextAssault) { Riders(tick,ours,foes); return; }
         if(assaultSeat!=enemy.Owner) {
             assaultSeat=enemy.Owner; firstBarrierDistance=0; committed=false; charging.Clear();
         }
         var force=ours.Where(u=>u.Type==Sapper || u.Type==Assassin || u.Type==24 || u.Type==85).Take(500).ToList();
         int threshold=posture=="assault" ? 36 : posture=="fortify" && threatCount>=8 ? 46 : 42;
+        if(peaceEndTick>0 && opponents.Count>1) threshold=78;
         if(force.Count==0 || (!committed && force.Count<threshold)) { Riders(tick,ours,foes); return; }
         committed=true;
         var gate=buildings.Where(b=>b.Owner==enemy.Owner && ((b.Type>=45 && b.Type<=48)||(b.Type>=127 && b.Type<=134)))
             .OrderBy(b=>Math.Abs(b.X-home.X)+Math.Abs(b.Y-home.Y)).FirstOrDefault();
-        if(gate==null || force.Any(u=>u.Distance(enemyLord.X,enemyLord.Y)<12)) {
+        bool atKeep=peaceMinutes>0 ? force.Count(u=>u.Distance(enemyLord.X,enemyLord.Y)<8)>=4
+            : force.Any(u=>u.Distance(enemyLord.X,enemyLord.Y)<12);
+        if(gate==null || atKeep) {
             Order(tick,"Strike keep",force,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
             nextAssault=tick+200;
             return;

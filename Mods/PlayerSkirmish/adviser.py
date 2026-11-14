@@ -72,11 +72,16 @@ def packet(state):
         seats.setdefault(owner,Counter())[NAMES.get(kind,"unit "+str(kind))] += 1
     fields = ("match","tick","seat","phase","posture","focus","gold","food","wood","stone","population","housing","nearKeep")
     data = {k:state[k] for k in fields}
+    for key in ("peaceMinutes","peaceTicksRemaining","sincePeaceEnded","ironMines","bakeries","peasantsAvailable"):
+        if key in state:
+            data[key] = state[key]
     data["armiesBySeat"] = seats
     data["keeps"] = [b for b in state["buildings"] if 40 <= b[1] <= 44]
     return ("Advise the Captain in Stronghold Crusader from this single current observation. Examine the attached tactical map. "
             "Blue is your seat. Opponents, in seat order, are red, magenta and orange when present. Bright dots are troops, darker squares are buildings, "
             "yellow outlines mark keeps. Green is oasis influence, gray-brown is higher ground, dark ground is disconnected. "
+            "During peace this seat can build and trade. Recruitment and military orders unlock at the end. "
+            "peaceTicksRemaining and sincePeaceEnded use 2,400 ticks per game minute. "
             "nearKeep counts enemies within 75 tiles. Choose one strategic posture and recruitment focus from the schema, "
             "with one short reason grounded in this frame. The local controller handles movement, budget and emergencies. "
             "Use only the packet and map. Return JSON only.\n"+json.dumps(data,separators=(",",":")))
@@ -217,7 +222,8 @@ def main():
                                         print("Captain applied the plan.",flush=True)
                                         return
                                 raise RuntimeError("Plan published, game acknowledgement timed out.")
-                            stop.wait(60)
+                            if not state.get("checkpoint"):
+                                stop.wait(60)
                     except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
                         print(str(error),flush=True)
                         if args.once:

@@ -1,4 +1,4 @@
-"""Run a local skirmish against the Iron Warden with the installed DE engine."""
+"""Run the Captain against one to three allied lords with the installed DE engine."""
 import argparse
 import hashlib
 import os
@@ -22,11 +22,16 @@ def main():
                         help="Face the Iron Warden, then add the Kestrel and the Sapper as his allies")
     parser.add_argument("--terra", action="store_true", help="Wait for live Terra advice at strategic checkpoints")
     parser.add_argument("--war-chest",action="store_true",help="Use the equal 10,000-gold starting preset for every seat")
+    parser.add_argument("--peace-minutes",type=int,default=0,metavar="0..60",help="Minutes on the native multiplayer peace timer (0 to 60)")
+    parser.add_argument("--map",choices=("Border Patrol","Crater Lake"),default="Border Patrol")
+    parser.add_argument("--build-from-scratch",action="store_true",help="Have enemy lords construct their castles during the match")
     parser.add_argument("--report", type=Path, help="Save the match events and final score as JSON")
     parser.add_argument("--replay", type=Path, help="Save a self-contained, playable HTML battle map")
     parser.add_argument("--open-replay", action="store_true", help="Open the saved replay in the default browser")
     parser.add_argument("--interactive", action="store_true", help="Pause the simulation for player commands in the terminal")
     args = parser.parse_args()
+    if not 0<=args.peace_minutes<=60:
+        parser.error("Peacetime must be between 0 and 60 game minutes.")
     if args.ticks < 1 or not -2147483648 <= args.seed <= 2147483647 or args.ticks > 2147483646:
         parser.error("Use a positive 32-bit tick limit and a signed 32-bit seed.")
     if args.open_replay and not args.replay:
@@ -60,7 +65,8 @@ def main():
         log = work / "match.json"
         run = subprocess.run([str(exe), str(data), str(work), str(args.ticks), str(args.seed),
                               str(log) if args.report or args.replay else "", str(bool(args.replay)), str(args.interactive),
-                              str(args.opponents),str(args.terra),str(args.war_chest)], cwd=work)
+                              str(args.opponents),str(args.terra),str(args.war_chest),str(args.peace_minutes),
+                              args.map,str(not args.build_from_scratch)], cwd=work)
         if run.returncode:
             return run.returncode
         if args.report:

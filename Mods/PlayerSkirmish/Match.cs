@@ -29,25 +29,27 @@ public static class Program
     private static int Start(string[] args)
     {
         return Match.Run(args[0], args[1], int.Parse(args[2]), int.Parse(args[3]), args[4], bool.Parse(args[5]), bool.Parse(args[6]),
-            args.Length>7 ? int.Parse(args[7]) : 1,args.Length>8 && bool.Parse(args[8]),args.Length>9 && bool.Parse(args[9]));
+            args.Length>7 ? int.Parse(args[7]) : 1,args.Length>8 && bool.Parse(args[8]),args.Length>9 && bool.Parse(args[9]),
+            args.Length>10 ? int.Parse(args[10]) : 0,args.Length>11 ? args[11] : "Border Patrol",args.Length<=12 || bool.Parse(args[12]));
     }
 }
 
 public static unsafe class Match
 {
     public static readonly string[] Lords={"The Captain","The Iron Warden","The Kestrel","The Sapper"};
-    public static int Run(string data, string work, int limit, int seed, string report, bool capture, bool interactive,int rivals,bool terra,bool warChest)
+    public static int Run(string data, string work, int limit, int seed, string report, bool capture, bool interactive,int rivals,bool terra,bool warChest,int peaceMinutes,string mapName,bool prebuilt)
     {
         string assets = Path.Combine(data, "StreamingAssets");
-        string map = Path.Combine(assets, "Maps", "Border Patrol.map");
+        string map = Path.Combine(assets, "Maps", mapName+".map");
         if (!File.Exists(map)) throw new FileNotFoundException(map);
         E.sendPath(assets, Path.Combine(work, "auto.sav"), work);
         var setup = E.initMultiplayerGame(true, new byte[0]);
         setup.advanced_skirmish_options = 1;
-        setup.advopt_pre_build = 1;
+        setup.advopt_pre_build = prebuilt ? 1 : 0;
         setup.advopt_enemy_hps = 1;
         setup.starting_goods_level = warChest ? 3 : 1;
         setup.fairness = 3;
+        setup.peacetime = peaceMinutes;
         setup.autosave = 0;
         setup.starting_gamespeed = 40;
         for (int i = 0; i < 8; i++) setup.start_keep_location_order[i] = i <= rivals ? i : -10;
@@ -72,12 +74,15 @@ public static unsafe class Match
         {
             E.DLL_LoadMapToPlay(-1, p, path.Length, (byte*)&loaded, false, n, name.Length, false, -1, 0, false);
         }
-        if (loaded.mapSize != 400 || loaded.computer_register0 != 0 || loaded.computer_register1 != 31 ||
+        if (loaded.mapSize <= 0 || loaded.computer_register0 != 0 || loaded.computer_register1 != 31 ||
             (rivals>=2 && loaded.computer_register2!=32) || (rivals==3 && loaded.computer_register3!=33))
-            throw new InvalidDataException("Expected a local human seat and a custom AI on Border Patrol.");
+            throw new InvalidDataException("Map did not register the expected player and custom AI seats.");
         E.StartMultiplayerGame(false);
         E.DLL_SetMPRandSeed(seed);
         var captain = new Captain(1,"Warden",false,Enumerable.Range(2,rivals).ToArray());
+        captain.SetMapBounds(loaded.mapSize);
+        captain.SetPeaceMinutes(peaceMinutes);
+        captain.ConfigureArena(mapName,prebuilt);
         if(terra) captain.EnableCheckpoints();
         bool stopped = false;
         var board = new Battlefield();
@@ -86,7 +91,7 @@ public static unsafe class Match
         var state = new byte[Math.Max(Marshal.SizeOf(typeof(E.PlayStateReturnData)), 2000000)];
         var chores = new byte[1000000];
         var selection = new int[20000];
-        Console.WriteLine("Border Patrol | The Captain vs "+String.Join(", ",Lords.Skip(1).Take(rivals))+" (prebuilt, allied) | seed " + seed);
+        Console.WriteLine(mapName+" | The Captain vs "+String.Join(", ",Lords.Skip(1).Take(rivals))+" (allied, prebuilt "+prebuilt+") | seed " + seed);
         E.multiplayer_stats_export score = new E.multiplayer_stats_export();
         int tick = 0;
         fixed (short* t = tiles) fixed (byte* r = radar, d = state, c = chores) fixed (int* selected = selection)
@@ -94,9 +99,12 @@ public static unsafe class Match
             E.PlayStateReturnData* hud = (E.PlayStateReturnData*)d;
             for (tick = 1; tick <= limit; tick++)
             {
-                E.DLL_RunTick(t, r, false, captain.MouseX, captain.MouseY, false, false, false, d, false, false, false, false, false, false, false, false,
-                    0, 0, 32, 32, 128, 128, 1, 1, false, false, 400, 400, c, selected, false, 24000, -32767, Math.Max(0,captain.MouseX-10),Math.Max(32,captain.MouseX+10),
+                int renderCount=E.DLL_RunTick(t, r, false, captain.MouseX, captain.MouseY, false, false, false, d, false, false, false, false, false, false, false, false,
+                    0, 0, 32, 32, 128, 128, 1, 1, false, false, 400, 400, c, selected, false, prebuilt?24000:-32767,prebuilt?-32767:32000, Math.Max(0,captain.MouseX-10),Math.Max(32,captain.MouseX+10),
                     Math.Max(0,captain.MouseY-10),Math.Max(32,captain.MouseY+10));
+                if(peaceMinutes>0 && tick<=100) captain.ReadPeaceTimer(t,renderCount,tiles.Length,hud->game_time);
+                if(peaceMinutes>0 && tick==110 && !captain.SawPeaceTimer)
+                    throw new InvalidDataException("The engine did not report the requested peace timer.");
                 if(tick==110 && board.Buildings().Where(b=>b.Type>=40 && b.Type<=44).Select(b=>b.Owner)
                     .Distinct().Count()!=rivals+1) throw new InvalidDataException("Missing starting keeps.");
                 if (capture && (tick == 1 || tick % Math.Max(300, limit / 550) == 0))

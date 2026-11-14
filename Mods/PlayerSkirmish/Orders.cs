@@ -45,7 +45,7 @@ public sealed unsafe partial class Captain
                 MouseX = orderX; MouseY = orderY;
             } else if (phase == 5 || phase == 6) {
                 if (phase == 5) {
-                    Command(Enums.GameActionCommand.Troops_ChangeStance,-1,289);
+                    if(!openStart) Command(Enums.GameActionCommand.Troops_ChangeStance,-1,289);
                     previousConfirmed = 0;
                     for (int i=0; i<hud->numSelectedChimps; i++) {
                         uint serial;
