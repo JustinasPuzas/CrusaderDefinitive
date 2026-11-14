@@ -59,6 +59,23 @@ public sealed unsafe partial class Captain
             if (amount > 0 && tick - Count(lastGift,ally) >= 1200) { Gift(tick,ally,good,amount); return; }
         }
 
+        foreach(var keep in rotation) {
+            AllyDefenses defense;
+            if(!allyDefenses.TryGetValue(keep.Owner,out defense) || !defense.Helping ||
+                tick-Count(lastGift,keep.Owner)<1200) continue;
+            var food=Enumerable.Range(10,4).OrderByDescending(g=>Spare(hud,g)).First();
+            int[] goods={(int)Goods.STORED_STONE_BLOCKS,(int)Goods.STORED_WOOD_PLANKS,food};
+            for(int i=0;i<goods.Length;i++) {
+                int index=(defense.AidTurn+i)%goods.Length, good=goods[index];
+                if(Food(good) && !buildings.Any(b=>b.Owner==keep.Owner && b.Type==19)) continue;
+                int amount=Math.Min(15,Spare(hud,good));
+                if(amount<5) continue;
+                Gift(tick,keep.Owner,good,amount);
+                defense.AidTurn=(index+1)%goods.Length;
+                return;
+            }
+        }
+
         foreach (var keep in rotation) {
             int ally = keep.Owner;
             if (tick - Count(lastGift,ally) < 2400) continue;
@@ -78,6 +95,16 @@ public sealed unsafe partial class Captain
 
         if (tick < nextRequest) return;
         int wanted = hud->total_food < 22 ? 10 : 0;
+        if (wanted==0 && shared!=null && !enclosed && hud->resources[(int)Goods.STORED_STONE_BLOCKS]<10) {
+            // The quarry is observable. Its owner decides whether it has stone to spare.
+            var partner=allies.Where(k=>!NeedsRelief(k.Owner) && shared.Keeps.Any(s=>s.Owner==k.Owner) &&
+                buildings.Any(b=>b.Owner==k.Owner && b.Type==(int)Enums.eStructs.STRUCT_QUARRY))
+                .OrderBy(k=>Math.Max(Math.Abs(k.X-home.X),Math.Abs(k.Y-home.Y))).ThenBy(k=>k.Owner).FirstOrDefault();
+            if(partner!=null) {
+                RequestGoods(tick,partner.Owner,(int)Goods.STORED_STONE_BLOCKS);
+                return;
+            }
+        }
         if (wanted == 0 && buildings.Any(b => b.Owner == seat && b.Type == 9) &&
             buildings.Any(b => b.Owner == seat && b.Type == 11) && hud->resources[24] < 5) wanted = 24;
         if (wanted == 0) return;
@@ -85,11 +112,17 @@ public sealed unsafe partial class Captain
         int supplier = 0, bestOutput = -1;
         foreach (var keep in allies) {
             int ally = keep.Owner;
+            if(NeedsRelief(ally)) continue;
             if (!buildings.Any(b => b.Owner == ally && b.Type == (wanted == 10 ? 17 : 15))) continue;
             int output = wanted == 10 ? score.food_produced[ally] : score.iron_produced[ally];
             if (output > bestOutput) { bestOutput = output; supplier = ally; }
         }
         if (supplier == 0) return;
+        RequestGoods(tick,supplier,wanted);
+    }
+
+    private void RequestGoods(int tick,int supplier,int wanted)
+    {
         E.DLL_GameAction((int)Enums.GameActionCommand.Ally_RequestGoods,supplier,wanted,5);
         nextRequest = tick + 4800;
         Log(tick,"Requested 5 " + ((Goods)wanted) + " from allied seat " + supplier);
@@ -102,38 +135,55 @@ public sealed unsafe partial class Captain
 
     private bool TeamRelief(int tick, List<Soldier> ours, List<Soldier> foes, List<Building> keeps)
     {
-        if (keeps.Count == 0) return false;
-        if (threatCount >= 8) {
-            if (tick >= nextDefend) {
-                var nearest = keeps.OrderBy(k => Math.Max(Math.Abs(k.X-home.X),Math.Abs(k.Y-home.Y))).First();
-                E.DLL_GameAction((int)Enums.GameActionCommand.Ally_Orders,11,nearest.Owner,0);
-                nextDefend = tick + 1800;
-                Log(tick,"Called allied seat " + nearest.Owner + " to defend the keep");
-            }
-            reliefParty.Clear();
-            return false;
+        var field=ours.Where(u=>FieldFighter(u) && !towerWatch.Contains(u.Serial)).ToList();
+        var living=new HashSet<uint>(field.Select(u=>u.Serial));
+        reliefParty.IntersectWith(living);
+        if(!keeps.Any(k=>k.Owner==reliefSeat && NeedsRelief(k.Owner))) {
+            reliefParty.Clear(); reliefSeat=0;
         }
-        if (tick < reliefUntil) return false;
-        reliefParty.Clear();
-        var threat = keeps.Select(k => new {Keep=k, Attackers=foes.Where(u => u.Distance(k.X,k.Y) <= 50).ToList()})
-            .Where(x => x.Attackers.Count >= 6 || x.Attackers.Count >= 3 && x.Attackers.Any(u => Siege(u.Type)))
-            .OrderByDescending(x => x.Attackers.Count).ThenBy(x => x.Keep.Owner).FirstOrDefault();
+        if (keeps.Count == 0) return false;
+        if (threatCount >= 8 && foes.Count(u=>u.Distance(home.X,home.Y)<=35 && (FieldFighter(u)||Siege(u.Type)))>=6) {
+            if (tick >= nextDefend) {
+                var nearest = keeps.Where(k=>!NeedsRelief(k.Owner)).OrderBy(k =>
+                    Math.Max(Math.Abs(k.X-home.X),Math.Abs(k.Y-home.Y))).FirstOrDefault();
+                nextDefend = tick + 1800;
+                if(nearest!=null) {
+                    E.DLL_GameAction((int)Enums.GameActionCommand.Ally_Orders,11,nearest.Owner,0);
+                    Log(tick,"Called allied seat " + nearest.Owner + " to defend the keep");
+                }
+            }
+            var recalled=field.Where(u=>reliefParty.Contains(u.Serial)).ToList();
+            reliefParty.Clear(); reliefSeat=0;
+            if(recalled.Count==0) return false;
+            var closest=foes.Where(u=>FieldFighter(u)||Siege(u.Type)).OrderBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).First();
+            Order(tick,"Recall relief to defend home",recalled,closest.X,closest.Y,new[]{closest.Id});
+            return true;
+        }
+        if (reliefSeat!=0 && tick < reliefUntil) return false;
+        var threat = keeps.Where(k=>NeedsRelief(k.Owner)).Select(k => new {Keep=k,
+            Attackers=foes.Where(u => u.Distance(k.X,k.Y) <= 50 && (FieldFighter(u)||Siege(u.Type))).ToList()})
+            .OrderByDescending(x => AttackOnKeep(x.Attackers)).ThenByDescending(x=>x.Keep.Owner==reliefSeat)
+            .ThenByDescending(x=>x.Attackers.Count).ThenBy(x=>x.Keep.Owner).FirstOrDefault();
         if (threat == null) return false;
-        var field = ours.Where(u => FieldFighter(u) && !towerWatch.Contains(u.Serial)).ToList();
         var guard = new HashSet<uint>(field.OrderBy(u => u.Distance(home.X,home.Y)).ThenBy(u => u.Serial)
             .Take(Math.Max(8,field.Count/3)).Select(u => u.Serial));
-        var force = field.Where(u => !guard.Contains(u.Serial)).OrderBy(u => u.Distance(threat.Keep.X,threat.Keep.Y))
-            .ThenBy(u => u.Serial).Take(Math.Min(30, threat.Attackers.Count+4)).ToList();
-        if (force.Count < 5) return false;
-        var target = threat.Attackers.OrderBy(u => u.Distance(threat.Keep.X,threat.Keep.Y)).ThenBy(u => u.Serial).First();
+        var force = field.Where(u => !guard.Contains(u.Serial)).OrderByDescending(u=>threat.Keep.Owner==reliefSeat && reliefParty.Contains(u.Serial))
+            .ThenBy(u => u.Distance(threat.Keep.X,threat.Keep.Y)).ThenBy(u => u.Serial)
+            .Take(Math.Min(30,Math.Max(8,threat.Attackers.Count+4))).ToList();
+        reliefParty.Clear();
+        if (force.Count < 5) { reliefSeat=0; return false; }
+        reliefSeat=threat.Keep.Owner;
         reliefParty.UnionWith(force.Select(u => u.Serial));
-        reliefUntil = tick + 1600;
+        reliefUntil=tick+600;
+        if(threat.Attackers.Count==0) return GuardAlly(tick,threat.Keep,force);
+        var target = threat.Attackers.OrderBy(u => u.Distance(threat.Keep.X,threat.Keep.Y)).ThenBy(u => u.Serial).First();
         Order(tick,"Reinforce allied seat " + threat.Keep.Owner,force,target.X,target.Y,new[]{target.Id});
         return true;
     }
 
     private void InviteSiege(int tick, int target, List<Building> keeps, E.PlayStateReturnData* hud)
     {
+        keeps=keeps.Where(k=>!NeedsRelief(k.Owner)).ToList();
         if (keeps.Count == 0 || tick < nextJointAttack || !Opposes(target)) return;
         int index = opponents.Where(s => hud->lord_alive[s-1] != 0).OrderBy(s => s).ToList().IndexOf(target);
         if (index < 0 || index >= 6) return;

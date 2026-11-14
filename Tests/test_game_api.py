@@ -40,6 +40,8 @@ class GameApiTest(unittest.TestCase):
             exe = work / "GameApiProbe.exe"
             refs = [fw / "System.Web.Extensions.dll"] + [data / "Managed" / (n + ".dll") for n in MANAGED]
             sources = api_sources(offline=True, online=True) + [Path(__file__).with_name("GameApiProbe.cs")]
+            sources += [path for path in (ROOT / "Mods/PlayerSkirmish").glob("*.cs") if path.name != "Match.cs"]
+            sources.append(Path(__file__).with_name("AllyReliefProbe.cs"))
             subprocess.run([str(fw / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
                            + ["/r:" + str(p) for p in refs] + [str(p) for p in sources], check=True)
             subprocess.run([str(exe), str(data), str(work), str(ROOT / "CustomLords/Hard Lords/The Iron Warden")],

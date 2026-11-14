@@ -80,6 +80,8 @@ public sealed unsafe partial class Captain
             counterArrived = true;
             Log(tick,"Counterattack reached the " + rivalName + "'s castle approaches.");
         }
-        Maneuver(tick,ours,troops.Where(u=>Opposes(u.Owner)).ToList(),buildings,hud);
+        var foes=troops.Where(u=>Opposes(u.Owner)).ToList();
+        SurveyAllies(tick,buildings,foes,hud);
+        Maneuver(tick,ours,foes,buildings,hud);
     }
 }
