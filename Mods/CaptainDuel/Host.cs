@@ -16,10 +16,21 @@ using UnityEngine;
 using CrusaderDE;
 using E=EngineInterface;
 
-[assembly: AssemblyFileVersion("1.7.1.0")]
-[BepInPlugin("local.captain.duel","Captain Duel","1.7.1")]
+#if !MARSHAL_PICKER
+[assembly: AssemblyFileVersion("1.8.0.0")]
+[BepInPlugin("local.captain.duel","Captain Duel","1.8.0")]
 public sealed class CaptainDuelPlugin : BaseUnityPlugin
+#else
+internal static class CaptainDuelPlugin
+#endif
 {
+    internal const string MarshalName="The March Marshal";
+    internal static bool MarshalInstalled {
+        get { return BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey("local.crusader.marchmarshal"); }
+    }
+    internal static bool CaptainInstalled {
+        get { return BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey("local.captain.duel"); }
+    }
     internal const string Marker = "The Captain - Local Duel";
     internal static ManualLogSource DuelLog;
     internal static volatile bool Starting, Running;
@@ -29,27 +40,42 @@ public sealed class CaptainDuelPlugin : BaseUnityPlugin
     internal static string PeerPath;
     internal static string HumanName, MapTitle, LeaderName="The Captain";
     internal static int Speed;
-    internal static DuelWire Wire;
+    internal static Dictionary<int,DuelWire> Wires=new Dictionary<int,DuelWire>();
     internal static SkirmishRoster Roster;
-    private static Process peer;
+    private static readonly List<Process> processes=new List<Process>();
 
+#if !MARSHAL_PICKER
     private void Awake()
     {
-        DuelLog=Logger;
+        Initialize(Logger,Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location),"CaptainPeer.exe"));
+    }
+#endif
+
+    internal static void Initialize(ManualLogSource logger,string peerPath)
+    {
+        DuelLog=logger;
         Data=Application.dataPath;
-        PeerPath=Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location),"CaptainPeer.exe");
+        PeerPath=peerPath;
         using(var stream=File.OpenRead(Path.Combine(Data,"Plugins/x86_64/CrusaderDE.dll")))
         using(var sha=SHA256.Create())
         {
             if (!String.Equals(BitConverter.ToString(sha.ComputeHash(stream)).Replace("-",""),Crusader.Game.GameBuild.NativeSha256,StringComparison.OrdinalIgnoreCase))
-            { Notice="Captain Duel needs Crusader DE 2.8.2."; Logger.LogWarning(Notice); return; }
+            { Notice="Captain Duel needs Crusader DE 2.8.2."; logger.LogWarning(Notice); return; }
         }
         var patches=new Harmony("local.captain.duel");
-        patches.PatchAll(typeof(CaptainDuelPlugin).Assembly);
-        Logger.LogInfo("Captain Duel ready.");
+        foreach(var type in typeof(CaptainDuelPlugin).Assembly.GetTypes())
+            if(type.Namespace!= "MarchMarshal" && Attribute.IsDefined(type,typeof(HarmonyPatch)))
+                patches.CreateClassProcessor(type).Patch();
+        logger.LogInfo("Skirmish controller seats ready.");
     }
 
     internal static void StartPeer(int seed,bool steam=false)
+    {
+        foreach(int seat in Roster.Controllers) StartSeat(seed,seat,steam || Roster.Controllers.Count()>1);
+        if(!steam) E.DLL_StartMultiplayerGameSynced();
+        Running=!steam; Starting=false; SeedPending=false; DuelFrame.Reset();
+    }
+    private static void StartSeat(int seed,int seat,bool batch)
     {
         var listener=new TcpListener(IPAddress.Loopback,0);
         listener.Start(1);
@@ -57,15 +83,17 @@ public sealed class CaptainDuelPlugin : BaseUnityPlugin
         {
             string key=Guid.NewGuid().ToString("N");
             int port=((IPEndPoint)listener.LocalEndpoint).Port;
-            peer=Process.Start(new ProcessStartInfo {
-                FileName=PeerPath,Arguments="\""+Data+"\" "+port+" "+key+(steam?" steam":""),
+            var peer=Process.Start(new ProcessStartInfo {
+                FileName=PeerPath,Arguments="\""+Data+"\" "+port+" "+key+(batch?" steam":" duel"),
                 UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(PeerPath)
             });
+            processes.Add(peer);
             var pending=listener.BeginAcceptTcpClient(null,null);
             using (var wait=pending.AsyncWaitHandle) {
                 if(!wait.WaitOne(7000))throw new TimeoutException("Captain process did not connect.");
             }
-            Wire=new DuelWire(listener.EndAcceptTcpClient(pending));
+            var Wire=new DuelWire(listener.EndAcceptTcpClient(pending));
+            Wires.Add(seat,Wire);
             Wire.Timeout(12000);
             if(Wire.Input.ReadString()!=key) throw new InvalidDataException("Unexpected local peer.");
             Wire.Output.Write(Map);
@@ -75,15 +103,10 @@ public sealed class CaptainDuelPlugin : BaseUnityPlugin
             Wire.Output.Write(Speed);
             Wire.WriteBlock(Setup);
             Wire.WriteBlock(Restart);
-            Roster.Write(Wire);
+            Roster.Write(Wire,seat,MarshalInstalled && Roster.NameOf(seat)==MarshalName);
             Wire.Output.Flush();
             if(Wire.Input.ReadInt32()<=0) throw new InvalidDataException("Captain could not load the selected map.");
-            if(!steam) E.DLL_StartMultiplayerGameSynced();
-            Running=!steam;
-            Starting=false;
-            SeedPending=false;
-            DuelFrame.Reset();
-            DuelLog.LogInfo("Exact Captain connected on local seat "+Roster.Captain+": "+Map);
+            DuelLog.LogInfo(Roster.NameOf(seat)+" connected on AI seat "+seat+": "+Map);
         }
         finally { listener.Stop(); }
     }
@@ -92,18 +115,19 @@ public sealed class CaptainDuelPlugin : BaseUnityPlugin
         SteamCaptain.Close();
         LeaderName="The Captain";
         Running=false; Starting=false; SeedPending=false;
-        var wire=Wire; Wire=null;
-        if(wire!=null) wire.Dispose();
-        var process=peer; peer=null;
-        if(process!=null) {
+        var oldWires=Wires;
+        Wires=new Dictionary<int,DuelWire>();
+        foreach(var wire in oldWires.Values) wire.Dispose();
+        foreach(var process in processes) {
             try { if(!process.HasExited && !process.WaitForExit(250)) process.Kill(); }
             catch(InvalidOperationException) { }
             finally { process.Dispose(); }
         }
+        processes.Clear();
     }
     internal static void Fail(Exception e)
     {
-        Notice="Captain disconnected. Return to the main menu and start a new duel.";
+        Notice="AI seat disconnected. Return to the main menu and start a new skirmish.";
         DuelLog.LogError(e);
         Stop();
     }
@@ -118,15 +142,19 @@ public sealed class DuelOverlay : MonoBehaviour
         if (CaptainDuelPlugin.Notice.Length>0) {
             if(GUI.Button(new Rect(12,12,Math.Min(Screen.width-24,700),52),CaptainDuelPlugin.Notice+"   [Dismiss]"))
                 CaptainDuelPlugin.Notice="";
-        } else if(SteamCaptain.Active) GUI.Box(new Rect(12,12,200,26),SteamCaptain.Mode+" · "+CaptainDuelPlugin.LeaderName);
-        else if(CaptainDuelPlugin.Running) GUI.Box(new Rect(12,12,190,26),"Local duel · "+CaptainDuelPlugin.LeaderName);
+        } else if(SteamCaptain.Active && !CaptainDuelPlugin.Roster.HasMarshal) GUI.Box(new Rect(12,12,200,26),SteamCaptain.Mode+" · "+CaptainDuelPlugin.LeaderName);
+        else if(CaptainDuelPlugin.Running && !CaptainDuelPlugin.Roster.HasMarshal) GUI.Box(new Rect(12,12,190,26),"Local duel · "+CaptainDuelPlugin.LeaderName);
     }
 }
 
 [HarmonyPatch(typeof(FatControler),"OnApplicationQuit")]
 internal static class QuitDuel
 {
-    private static void Prefix() { TeamGame.Stop(); CaptainDuelPlugin.Stop(); }
+    private static void Prefix() {
+#if !MARSHAL_PICKER
+        TeamGame.Stop();
+#endif
+        CaptainDuelPlugin.Stop(); }
 }
 
 [HarmonyPatch(typeof(FRONT_Multiplayer),"StartSkirmishGame")]
@@ -138,37 +166,28 @@ internal static class ChooseDuel
         if(!FRONT_Multiplayer.skirmishGame || FRONT_Multiplayer.coopGame || __instance.trailMakerMode || __instance.currentLobby==null)
             return true;
         var list=__instance.currentLobby.members;
-        var bots=list.Where(m=>{
-            int slot=__instance.currentLobby.getThisPlayerFromSteamID(m.id.m_SteamID);
-            return String.Equals(m.customLordName,CaptainDuelPlugin.Marker,StringComparison.OrdinalIgnoreCase) ||
-                (!m.SkirmishHumanMember && slot>0 && slot<=__instance.AIVs.Length && __instance.AIVs[slot-1]!=null &&
-                String.Equals(__instance.AIVs[slot-1].lordName,CaptainDuelPlugin.Marker,StringComparison.OrdinalIgnoreCase));
-        }).ToList();
-        if(bots.Count==0) {
-            if(FRONT_Multiplayer.spectatorMode) return true;
-            var elected=TeamLeaderPicker.Selected(__instance.currentLobby,__instance);
-            if(elected==null) return true;
-            bots.Add(elected);
-            CaptainDuelPlugin.LeaderName=TeamLeaderPicker.Display(__instance.currentLobby,elected,__instance);
-        }
+        SortedDictionary<int,string> selected;
+        try { selected=PickerSeats.Select(__instance.currentLobby,__instance); }
+        catch(InvalidDataException e) { CaptainDuelPlugin.Notice=e.Message; return false; }
+        if(selected.Count==0 || FRONT_Multiplayer.spectatorMode) return true;
         if(FatControler.instance.GetComponent<DuelOverlay>()==null)
             FatControler.instance.gameObject.AddComponent<DuelOverlay>();
         var human=list.FirstOrDefault(m=>m.SkirmishHumanMember);
-        var bot=bots[0];
-        int botTeam=__instance.currentLobby.getTeam(bot);
-        if(bots.Count!=1 || list.Count(m=>m.SkirmishHumanMember)!=1 || FRONT_Multiplayer.spectatorMode ||
-            !list.Any(m=>m!=bot && (botTeam==0 || botTeam!=__instance.currentLobby.getTeam(m))))
-        {
-            CaptainDuelPlugin.Notice="Use one human, one Captain, and at least one opponent for the Captain.";
+        if(human==null || list.Count(m=>m.SkirmishHumanMember)!=1 ||
+            selected.Keys.Any(s=>{
+                var m=__instance.currentLobby.GetLobbyMemberFromThis_PlayerID(s);
+                int team=__instance.currentLobby.getTeam(m);
+                return !list.Any(other=>other!=m && (team==0 || __instance.currentLobby.getTeam(other)!=team));
+            })) {
+            CaptainDuelPlugin.Notice="Choose one human settlement and an opponent for each adaptive lord.";
             return false;
         }
         CaptainDuelPlugin.Starting=true;
         CaptainDuelPlugin.HumanName=human.Name;
-        CaptainDuelPlugin.Roster=new SkirmishRoster(__instance.currentLobby.getThisPlayerFromSteamID(human.id.m_SteamID),
-            __instance.currentLobby.getThisPlayerFromSteamID(bot.id.m_SteamID),CaptainDuelPlugin.LeaderName);
+        CaptainDuelPlugin.Roster=PickerSeats.Roster(__instance.currentLobby.getThisPlayerFromSteamID(human.id.m_SteamID),selected);
         CaptainDuelPlugin.Notice="";
         CaptainDuelPlugin.MapTitle=null;
-        CaptainDuelPlugin.DuelLog.LogInfo("Preparing Captain Duel.");
+        CaptainDuelPlugin.DuelLog.LogInfo("Preparing adaptive AI seats: "+CaptainDuelPlugin.LeaderName);
         return true;
     }
 }
@@ -211,7 +230,7 @@ internal static class DuelCastle
 {
     private static bool Prefix(int AILord,int ID,short[] data,int custom) {
         if(!CaptainDuelPlugin.Starting) return true;
-        if(AILord+1==CaptainDuelPlugin.Roster.Captain) return false;
+        if(CaptainDuelPlugin.Roster.Controls(AILord+1)) return false;
         CaptainDuelPlugin.Roster.Castle(AILord,ID,data,custom);
         return true;
     }
@@ -221,7 +240,7 @@ internal static class DuelLord
 {
     private static bool Prefix(int playerID,ref E.AILordConfigTransferData lordData) {
         if(!CaptainDuelPlugin.Starting) return true;
-        if(playerID==CaptainDuelPlugin.Roster.Captain) return false;
+        if(CaptainDuelPlugin.Roster.Controls(playerID)) return false;
         CaptainDuelPlugin.Roster.Lord(playerID,lordData);
         return true;
     }
@@ -238,8 +257,8 @@ internal static class DuelSeat
     {
         if(!CaptainDuelPlugin.Starting) return true;
         CaptainDuelPlugin.Roster.Player(playerID,team,AILord,subType);
-        if(playerID!=CaptainDuelPlugin.Roster.Captain) return true;
-        E.RegisterMPPlayer(playerID,CaptainDuelPlugin.LeaderName,team,false,-1);
+        if(!CaptainDuelPlugin.Roster.Controls(playerID)) return true;
+        E.RegisterMPPlayer(playerID,CaptainDuelPlugin.Roster.NameOf(playerID),team,false,-1);
         return false;
     }
 }
@@ -247,7 +266,7 @@ internal static class DuelSeat
 internal static class DuelHumanSeat
 {
     private static void Prefix(int playerID,string name,int team,int lordType) {
-        if(CaptainDuelPlugin.Starting && playerID!=CaptainDuelPlugin.Roster.Captain)
+        if(CaptainDuelPlugin.Starting && !CaptainDuelPlugin.Roster.Controls(playerID))
             CaptainDuelPlugin.Roster.HumanPlayer(playerID,name,team,lordType);
     }
 }
@@ -288,7 +307,10 @@ internal static class DuelTick
     internal static bool NativePause;
     private static bool CapturePause(bool paused)
     {
-        NativePause=SteamCaptain.Pause(TeamGame.Pause(paused));
+        #if !MARSHAL_PICKER
+        paused=TeamGame.Pause(paused);
+#endif
+        NativePause=SteamCaptain.Pause(paused);
         return NativePause;
     }
     private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
@@ -303,7 +325,11 @@ internal static class DuelTick
             var op=ops[i];
             yield return op;
             if(i==skipIndex) {
+                #if MARSHAL_PICKER
+                yield return new CodeInstruction(OpCodes.Call,AccessTools.Method(typeof(SteamCaptain),"FrameSkip"));
+#else
                 yield return new CodeInstruction(OpCodes.Call,AccessTools.Method(typeof(TeamGame),"FrameSkip"));
+#endif
                 skips++;
             }
             if(op.Calls(getter)) {
@@ -317,7 +343,11 @@ internal static class DuelTick
     }
     private static void Prefix(bool mpFrameSkip)
     {
-        if(CaptainDuelPlugin.Running || TeamGame.Active || SteamCaptain.Configured) CaptainDuelPlugin.Skip=mpFrameSkip;
+        if(CaptainDuelPlugin.Running || SteamCaptain.Configured
+#if !MARSHAL_PICKER
+            || TeamGame.Active
+#endif
+        ) CaptainDuelPlugin.Skip=mpFrameSkip;
     }
 }
 [HarmonyPatch(typeof(MemoryBuffers),"returnBuffer")]
@@ -328,15 +358,25 @@ internal static class DuelFrame
     private static void Prefix(MemoryBuffers.MemBuffer buf)
     {
         if(SteamCaptain.Configured && buf.beingFilled && buf.gameState!=null) { SteamCaptain.FinishFrame(buf); return; }
+#if !MARSHAL_PICKER
         if(TeamGame.Active && buf.beingFilled && buf.gameState!=null) {
             try {TeamGame.FinishFrame(buf);} catch(Exception ex){TeamGame.Fail(ex);}
             return;
         }
+#endif
         if(!CaptainDuelPlugin.Running || !buf.beingFilled || buf.gameState==null)return;
-        var wire=CaptainDuelPlugin.Wire;
+        var roster=CaptainDuelPlugin.Roster;
+        var wires=CaptainDuelPlugin.Wires;
         try {
             Updates++;
             bool audit=Updates==200 || Updates%600==0;
+            if(wires.Count>1) {
+                byte flags=(byte)((DuelTick.NativePause?1:0)|(CaptainDuelPlugin.Skip?2:0)|(audit?4:0));
+                var report=TeamFrames.Make(buf.gameState.game_time,flags,buf.MPChores,new Battlefield());
+                LobbyFrames.Host(roster.Human,roster.PlayerSeats(),wires,report,flags,null,null);
+                return;
+            }
+            var wire=wires[roster.Captain];
             wire.Output.Write((byte)((DuelTick.NativePause?1:0)|(CaptainDuelPlugin.Skip?2:0)|(audit?4:0)));
             wire.SendOrders(buf.MPChores,CaptainDuelPlugin.Roster.Captain);
             wire.Output.Flush();
@@ -357,12 +397,12 @@ internal static class DuelFrame
                 uint local=DuelState.Fingerprint(board);
                 if(local!=stamp) throw new InvalidDataException("Battlefield mismatch at time "+clock+
                     " (host "+local.ToString("X8")+", peer "+stamp.ToString("X8")+").");
-                if(Updates<=1200 || Updates%6000==0) CaptainDuelPlugin.DuelLog.LogInfo("Synchronized updates: "+Updates+". Captain owns "+
+                if(Updates<=1200 || Updates%6000==0) CaptainDuelPlugin.DuelLog.LogInfo("Synchronized updates: "+Updates+". "+roster.NameOf(roster.Captain)+" owns "+
                     board.Buildings().Count(b=>b.Owner==CaptainDuelPlugin.Roster.Captain)+" buildings and "+
                     board.Army().Count(u=>u.Owner==CaptainDuelPlugin.Roster.Captain)+" military units.");
             }
         } catch(Exception e) {
-            if(CaptainDuelPlugin.Running && System.Object.ReferenceEquals(wire,CaptainDuelPlugin.Wire))
+            if(CaptainDuelPlugin.Running && System.Object.ReferenceEquals(roster,CaptainDuelPlugin.Roster))
                 CaptainDuelPlugin.Fail(e);
         }
     }
@@ -372,8 +412,10 @@ internal static class LeaveDuel
 {
     private static void Prefix(Enums.SceneIDS sceneNo)
     {
+#if !MARSHAL_PICKER
         if(TeamGame.Seat!=0 && FatControler.currentScene==Enums.SceneIDS.ActualMainGame && sceneNo!=Enums.SceneIDS.ActualMainGame)
             TeamGame.Stop();
+#endif
         if(((CaptainDuelPlugin.Running || SteamCaptain.Configured) && FatControler.currentScene==Enums.SceneIDS.ActualMainGame &&
             sceneNo!=Enums.SceneIDS.ActualMainGame) || (SteamCaptain.Configured && sceneNo==Enums.SceneIDS.FrontEnd))
             CaptainDuelPlugin.Stop();

@@ -44,6 +44,7 @@ def build():
     loader = [p for p in files_in("ModLoader", {".cs", ".py", ".md"})
               if not p.name.startswith("test_") and p.name != "build_releases.py"]
     loader += [p for p in (ROOT / "ModLoader/web").rglob("*") if p.is_file()]
+    captain += [ROOT / "Mods/MarchMarshal" / name for name in ("Marshal.cs", "PeaceClock.cs")]
     with Release():
         loader.append(BUNDLE)
     shared = files_in("Shared", {".cs", ".py", ".zip", ".md"})

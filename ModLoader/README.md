@@ -7,8 +7,7 @@ Close Crusader before changing mods. Select a mod, click **Enable mod** or **Dis
 | Project | Where to use it |
 | --- | --- |
 | Captain Duel | In a Steam multiplayer lobby or Custom Skirmish, choose **The Captain - Local Duel** from the custom lord picker. The host runs his strategy controller and can use their configured Terra adviser. |
-| March Marshal Controller | Enable on both PCs and press F5 on the main menu for a private LAN/VPN 2v1. F6 toggles control of your own human seat in a regular private Steam skirmish. |
-| The March Marshal | Enable this native custom lord and choose it for an AI seat. The game runs its castle and army preferences. |
+| The March Marshal | Pick him for an AI seat in Custom Skirmish or a regular private lobby. His adaptive strategy starts automatically and you keep your settlement. The same loader entry supplies the F5 LAN 2v1 and optional F6 player-seat takeover. |
 | Frontier Lords | In **Lords**, enable all four native opponents with one switch. **View guide** lets you explore the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper individually. |
 | Large Terrain Editor | Open a saved 800 map in the editor and press F8 for the experimental terrain tools. |
 | Skirmish Map Generator | Choose a layout and an optional seed under **Generate map**, then open the saved map in Custom Skirmish or Multiplayer. |
@@ -73,4 +72,4 @@ The host shares active BepInEx plugin payloads and custom lord files. The guest'
 
 For a match against the Captain, enable **Captain Duel** in the host's loader. If it shows **Update available**, click **Update and enable Captain** before launching. In a fresh multiplayer skirmish, use the custom lord picker to add one **The Captain - Local Duel** to an AI seat and give him at least one opponent. Start once your friend has rejoined with matching mods. **Steam match · The Captain** confirms the controller is active. The host runs the configured Terra adviser. Guests receive the Captain's orders through Steam.
 
-For a private **Co-op** or **Co-op Extreme** skirmish, leave both human seats available and put the Captain on the enemy side. To give him a native ally, enable **The March Marshal** and choose a map with at least four starting positions. [Captain co-op setup](../Mods/CaptainDuel/README.md#co-op-and-co-op-extreme)
+For a private **Co-op** or **Co-op Extreme** skirmish, leave both human seats available and put the Captain on the enemy side. To give him the adaptive Marshal as an ally, choose **The March Marshal** and choose a map with at least four starting positions. [Captain co-op setup](../Mods/CaptainDuel/README.md#co-op-and-co-op-extreme)

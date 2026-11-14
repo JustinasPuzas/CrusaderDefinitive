@@ -6,11 +6,14 @@ using Crusader.Game;
 using UnityEngine;
 using E = EngineInterface;
 
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
+
 namespace MarchMarshal
 {
     // A volunteer's ordinary player seat runs the controller. This gives it a
     // native sender identity in Steam, in Captain Duel and in private LAN games.
-    [BepInPlugin("local.crusader.marchmarshal","March Marshal","1.1.0")]
+    [BepInPlugin("local.crusader.marchmarshal","March Marshal","1.2.0")]
+    [BepInDependency("local.captain.duel", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class MarshalPlugin : BaseUnityPlugin
     {
         private static volatile bool enabledForSeat;
@@ -27,7 +30,12 @@ namespace MarchMarshal
         private void Awake()
         {
             Log=Logger;
-            new Harmony("local.crusader.marchmarshal").PatchAll(typeof(MarshalPlugin).Assembly);
+            var patches=new Harmony("local.crusader.marchmarshal");
+            foreach(var type in typeof(MarshalPlugin).Assembly.GetTypes())
+                if(type.Namespace=="MarchMarshal" && Attribute.IsDefined(type,typeof(HarmonyPatch)))
+                    patches.CreateClassProcessor(type).Patch();
+            if(!CaptainDuelPlugin.CaptainInstalled)
+                CaptainDuelPlugin.Initialize(Logger,System.IO.Path.Combine(System.IO.Path.GetDirectoryName(typeof(MarshalPlugin).Assembly.Location),"MarchMarshalPeer.exe"));
         }
 
         [HarmonyPatch(typeof(E),"initMultiplayerGame")]

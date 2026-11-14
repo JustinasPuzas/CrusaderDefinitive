@@ -19,12 +19,26 @@ namespace MarchMarshal
                     return File.Exists(path)?Assembly.LoadFrom(path):null;
                 };
                 if(!SetDllDirectory(Path.Combine(args[0],"Plugins","x86_64")))throw new IOException("Cannot locate game engine.");
+                if(args.Length==4) {
+                    if(args[3]!="steam" && args[3]!="duel")throw new InvalidDataException("Unknown skirmish mode.");
+                    return RunPicker(args);
+                }
                 using(var host=Link.Connect("127.0.0.1",int.Parse(args[1]))) {
                     host.W.Write(Convert.FromBase64String(args[2]));host.W.Flush();
                     Play(args[0],host);
                 }
                 return 0;
             } catch(EndOfStreamException){return 0;} catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int RunPicker(string[] args) {
+            using(var socket=new System.Net.Sockets.TcpClient("127.0.0.1",int.Parse(args[1])))
+            using(var wire=new DuelWire(socket)) {
+                wire.Output.Write(args[2]); wire.Output.Flush();
+                PeerMatch.Run(args[0],wire,args[3]=="steam");
+            }
+            return 0;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]

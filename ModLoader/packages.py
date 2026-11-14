@@ -49,6 +49,7 @@ class Mod:
 
     page: Path = None  # Directory containing index.html, or the source ZIP with modpage/index.html.
     roster: tuple = ()
+    companion: Path = None  # Plugin archive installed together with its picker profile.
 
     @property
     def plugin(self):
@@ -92,7 +93,7 @@ def lord_folder(folder, *, hard_lords=False):
         usage = "Choose this lord for a CPU seat in Custom Skirmish or a private lobby. Put allied lords on the same team. Open the guide for the portrait and play style."
     if folder.name == MARSHAL_LORD and not hard_lords:
         description = "The native AI lord with the March Gate castle and the Marshal's army preferences."
-        usage = "In Custom Skirmish or a regular private lobby, choose The March Marshal for an AI seat. For adaptive play with F5 or F6, enable March Marshal Controller."
+        usage = "In Custom Skirmish or a private lobby, choose The March Marshal for an AI seat to play against the native March Gate profile."
     return Mod(key, folder.name, "Custom lords", description, usage, tuple(units), folder, page=page)
 
 
@@ -186,7 +187,7 @@ def builtins():
             "Put two or more custom CPU lords on one team in Custom Skirmish or a private Steam lobby. They automatically elect a leader. "
             "You can also add The Captain - Local Duel directly. "
             "Invite your friend through Steam. In a private Co-op or Co-op Extreme skirmish, put the Captain on the enemy side. "
-            "Choose a map with four starts for two humans, the Captain and a native lord ally such as The March Marshal. "
+            "Choose a map with four starts for two humans, the Captain and an allied lord. "
             "The host runs the Captain and can use their configured Terra adviser.",
             (Unit("game", PLUGIN_ROOT + "CaptainDuel", captain.PLUGIN_FILES),
              Unit("lords", CAPTAIN, tuple(captain.lord_files()))), page=folder_page(ROOT / "Mods/CaptainDuel/modpage")),
@@ -214,6 +215,14 @@ def builtins():
     ]
 
 
+def adaptive_marshal(lord, controller):
+    return replace(lord, description="An adaptive opponent who builds, trades and raises an army from his own settlement.",
+                   use="Choose The March Marshal for an AI seat in Custom Skirmish or a private lobby. "
+                       "He starts automatically and you keep your settlement. F5 also opens his dedicated LAN 2v1.",
+                   units=(replace(controller.units[0], owner=controller.key), replace(lord.units[0], owner=lord.key)),
+                   companion=controller.source)
+
+
 def check_overlap(mod, others):
     targets = {(u.area, u.name.casefold()) for u in mod.units}
     for other in others:
@@ -227,6 +236,8 @@ def library(folder=LIBRARY, lords_folder=None):
     if lords_folder is None:
         lords_folder = ROOT / "CustomLords"
     roster_names = set()
+    marshal_archive = folder / MARSHAL_CONTROLLER
+    bundled_marshal = False
     if all((lords_folder / name).is_dir() for name in FRONTIER_LORDS):
         try:
             mods.append(frontier_lords(lords_folder))
@@ -238,12 +249,19 @@ def library(folder=LIBRARY, lords_folder=None):
             continue
         try:
             mod = lord_folder(path)
+            if path.name == MARSHAL_LORD and marshal_archive.is_file():
+                controller = package(marshal_archive)
+                if set(controller.units[0].files) == {"MarchMarshal.dll", "MarchMarshalPeer.exe"}:
+                    mod = adaptive_marshal(mod, controller)
+                    bundled_marshal = True
             check_overlap(mod, mods)
             mods.append(mod)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
             issues.append(path.name + ": " + str(exc))
     if folder.is_dir():
         for path in sorted(folder.iterdir()):
+            if bundled_marshal and path == marshal_archive:
+                continue
             if path.suffix.lower() not in {".dll", ".zip"} or not path.is_file():
                 continue
             try:

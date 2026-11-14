@@ -109,7 +109,11 @@ namespace MarchMarshal
     [HarmonyPatch(typeof(MemoryBuffers),"getFreeBuffer")]
     internal static class PrivateBegin
     {
-        private static void Postfix(bool writing,MemoryBuffers.MemBuffer __result){if(writing && __result!=null)PrivateGame.Begin();}
+        private static void Postfix(bool writing,MemoryBuffers.MemBuffer __result){
+            if(!writing || __result==null) return;
+            if(!CaptainDuelPlugin.CaptainInstalled && SteamCaptain.Configured) SteamCaptain.BeginFrame();
+            PrivateGame.Begin();
+        }
     }
     [HarmonyPatch(typeof(E),"run")]
     internal static class PrivateTick

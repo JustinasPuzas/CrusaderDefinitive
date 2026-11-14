@@ -61,7 +61,7 @@ function badge(mod) {
   return mark;
 }
 function actionLabel(mod) {
-  if (mod.status === "Update available") return "Update and enable Captain";
+  if (mod.status === "Update available") return mod.key === "captain" ? "Update and enable Captain" : "Update and enable";
   if (mod.status === "Mixed") return "Enable all parts";
   return labels[mod.action];
 }
