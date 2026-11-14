@@ -15,6 +15,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     private IDisposable sections;
 #endif
     private readonly int[,] starts;
+    private bool checkApproaches;
     internal int LocalSeat = 1;
     internal bool Cooperative;
     internal int StartX(int seat) { return starts[seat-1,0]; }
@@ -52,9 +53,10 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
             if(phase=="write") match.Write();
 #if WIDE_RUNTIME
             else if(phase=="opening") { match.Start(); match.CheckOpening(); }
+            else if(phase=="approaches") match.CheckApproaches();
 #endif
             else if(phase=="order") match.VerifyEditorOrders();
-            else if(phase=="march" || phase=="native" || phase=="keeps") match.March(phase);
+            else if(phase=="march" || phase=="native" || phase=="keeps" || phase=="crossing") match.March(phase);
             else if(phase=="resume" || phase=="reload-keeps") match.Resume(phase=="reload-keeps");
             else throw new ArgumentException("Unknown match phase");
             return 0;
@@ -126,6 +128,18 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         // actions beyond the stock row table until lookup is demonstrably wide.
         if(width>800 && Offset(900,399)==Offset(100,400))
             throw new InvalidDataException("1600 blocked before keep placement: (900,399) aliases (100,400).");
+#if WIDE_RUNTIME
+        if(File.Exists(Path.Combine(dir,"summit.txt")))
+        {
+            var terrainSections=(WideMapSections)sections;
+            foreach(string line in File.ReadLines(Path.Combine(dir,"summit.txt"))) {
+                var cell=line.Split(' ').Select(int.Parse).ToArray();
+                if(cell.Length!=3 || !Inside(cell[0],cell[1]) || cell[2]<1 || cell[2]>32)
+                    throw new InvalidDataException("Invalid hill terrain.");
+                terrainSections.SetGroundHeight(Offset(cell[0],cell[1]),(byte)cell[2]);
+            }
+        }
+#endif
         string terrain=Path.Combine(dir,"terrain.txt");
         if(File.Exists(terrain))
         {
@@ -238,12 +252,16 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
             E.DLL_GetLayerDebug(s[1],s[2],(byte*)&tile);
             bool present;
             switch(s[0]) {
+                case 24: present=tile.default_height_layer==s[3]; break;
+                case 40: case 41: case 42: case 43:
+                    present=(tile.logic_layer&0x1000)!=0 && tile.organism_layer>0; break;
                 case 14: present=(tile.logic_layer&0x100000)!=0; break;
                 case 15: present=(tile.logic_layer&0x200000)!=0; break;
+                case 17: present=(tile.logic_layer&0x20000000)!=0; break;
                 case 18: present=(tile.logic2_layer&2)!=0; break;
                 default: present=ResourceTile(s[1],s[2],s[0]); break;
             }
-            if(!present) throw new IOException("Missing landscape tile "+row+" flags "+tile.logic_layer.ToString("X")+"/"+tile.logic2_layer.ToString("X"));
+            if(!present) throw new IOException("Missing landscape tile "+row+" flags "+tile.logic_layer.ToString("X")+"/"+tile.logic2_layer.ToString("X")+" height "+tile.height_layer+"/"+tile.default_height_layer);
             if(s[0]==14) continue;
             // Mineral outcrops are solid. Check for a reachable approach at their edge.
             bool access=false;
@@ -271,6 +289,10 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         E.RegisterMPPlayer(1,"Host",1,LocalSeat==1,-1);
         for(int i=2;i<=6;i++)
         {
+            if(checkApproaches) {
+                E.RegisterMPPlayer(i,"Route check "+i,i<=2?1:2,false,-1);
+                continue;
+            }
             if(i==2 && Cooperative) {
                 E.RegisterMPPlayer(2,"Ally",1,LocalSeat==2,-1);
                 continue;
@@ -325,7 +347,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         if(File.Exists(Path.Combine(dir,"lords.txt"))) {
             int[] roster={d.computer_register0,d.computer_register1,d.computer_register2,d.computer_register3,d.computer_register4,d.computer_register5};
             for(int i=0;i<6;i++)
-                if(roster[i]!=(i==0 || (Cooperative && i==1)?0:30+i))
+                if(roster[i]!=(checkApproaches || i==0 || (Cooperative && i==1)?0:30+i))
                     throw new InvalidDataException("Unexpected lord at seat "+(i+1));
         }
 #endif
@@ -491,19 +513,51 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         finally { if(File.Exists(tmp)) File.Delete(tmp); }
     }
 #endif
+#if WIDE_RUNTIME
+    private void CheckApproaches()
+    {
+        var board=new Battlefield();
+        // Isolate route geometry from enemy attacks. Co-op and opening checks
+        // exercise these same starts separately with all four custom opponents.
+        checkApproaches=true;
+        Start();
+        var force=board.Army().Where(u=>u.Owner==1 && u.Type==(int)Enums.eChimps.CHIMP_TYPE_ARCHER)
+            .OrderBy(u=>u.Id).Take(4).ToArray();
+        if(force.Length!=4) throw new IOException("Missing archers for the approach check.");
+        var ids=force.ToDictionary(u=>u.Id,u=>u.Serial);
+        foreach(string row in File.ReadAllLines(Path.Combine(dir,"approaches.txt")))
+        {
+            int[] xy=row.Split(' ').Select(int.Parse).ToArray();
+            if(xy.Length!=2 || !Inside(xy[0],xy[1])) throw new IOException("Invalid route waypoint.");
+            WidePathProbe.MoveGroup(force,xy[0],xy[1]);
+            bool arrived=false;
+            for(int tick=0;tick<9000;tick++) {
+                Tick();
+                if(tick%20!=0) continue;
+                force=board.Army().Where(u=>ids.ContainsKey(u.Id) && u.Serial==ids[u.Id]).OrderBy(u=>u.Id).ToArray();
+                if(force.Length!=4) throw new IOException("Lost an archer on the approach.");
+                if(force.All(u=>u.Distance(xy[0],xy[1])<=7)) { arrived=true; break; }
+            }
+            if(!arrived) throw new IOException("Squad could not reach "+row+"; positions "+string.Join(" ",force.Select(u=>u.X+","+u.Y)));
+            Console.WriteLine("Four original archers reached approach "+row);
+        }
+    }
+#endif
     private void March(string phase)
     {
+        checkApproaches=phase=="crossing";
         Start(phase=="keeps");
         if(phase=="keeps") { Save("six-keeps.sav",false); return; }
         var board=new Battlefield();
-        var force=board.Army().Where(u=>u.Owner==1 && u.X<mid).OrderBy(u=>u.Id).Take(4).ToArray();
+        var force=board.Army().Where(u=>u.Owner==1 && u.Type==(int)Enums.eChimps.CHIMP_TYPE_ARCHER && u.X<mid)
+            .OrderBy(u=>u.Id).Take(4).ToArray();
         if(force.Length<2) throw new InvalidDataException("Need at least two player-owned field soldiers west of the boundary; found "+force.Length+".");
         int[] ids=force.Select(u=>u.Id).ToArray();
         int tx=mid+16, ty=starts[0,1]+20;
         Console.WriteLine("Ground order: {0} soldiers from {1} to ({2},{3}); boundary x={4}.",
             ids.Length,string.Join(" ",force.Select(u=>"("+u.X+","+u.Y+")")),tx,ty,mid);
 #if WIDE_RUNTIME
-        if(phase=="native") WidePathProbe.MoveGroup(force,tx,ty);
+        if(phase=="native" || checkApproaches) WidePathProbe.MoveGroup(force,tx,ty);
         else
 #endif
         GroundOrder(ids,tx,ty);

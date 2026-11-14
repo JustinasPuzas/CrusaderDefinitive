@@ -4,9 +4,11 @@ Paint a 1600- or 3200-wide terrain project through a movable 800-wide native edi
 
 ## Play Six Keeps Crossing
 
+**Thornwatch Marches** (seed 91) gives the host marsh causeways and the allied keep a raised summit. Trees grow individually and in small stands among stone, scrub and shrubs. The four opponents occupy wooded approaches or rocky spurs. Choose it in **Landscape** or select **Thornwatch Marches 1600** in a Steam lobby.
+
 **Reedwater Fords** has three shallow crossings and groves along the river bends. **Caravan Wells** follows a road between farmable oases with iron at the northern stop and quarry stone at the southern stop. The generator lays down the landscape, reserves routes, places frontier resources and then builds the starting economies. Each allied player in a 2v4 receives two home districts.
 
-In the mod loader, choose a **Landscape** in the **Skirmish Map Generator** for a stock 800 map, or in **Six Keeps Crossing** to play one of the 1600 scenarios. To roll a new wide layout, run `py -3 -B Mods/LargeMaps/play_wide.py --landscape caravan --size 1600 --seed 73` and change the seed. Use `reedwater` for the river map. The direct co-op invite carries the landscape and seed. The Steam package includes both published scenarios with separate saves.
+In the mod loader, choose a **Landscape** in the **Skirmish Map Generator** for a stock 800 map, or in **Six Keeps Crossing** to play one of the 1600 scenarios. To roll a new wide layout, run `py -3 -B Mods/LargeMaps/play_wide.py --landscape thornwatch --size 1600 --seed 91` and change the seed. The direct co-op invite carries the landscape and seed. Each published Steam scenario has its own saves.
 
 Double-click **Play Six Keeps 1600.cmd** in the project root. Select your four blue archers with **Select army** or drag a rectangle around them. Right-click just beyond the dotted x=800 line to send them across. The starting archers are at x=775–778. **Home** returns to the garrison, **Whole map** shows the six keeps, the wheel zooms and middle-drag pans. **Save** writes the match. Relaunch the same size and seed and choose **Yes** to continue.
 

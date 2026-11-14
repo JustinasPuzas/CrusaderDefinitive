@@ -12,6 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, find_game, framework_dir
 
 
+def wide_environment():
+    # The precompiled .NET Framework System.Drawing image can load inside the
+    # wide engine's terrain address range. JIT this child process's assemblies.
+    return {**os.environ, "COMPLUS_ZapDisable": "1"}
+
+
 def compile_engine(data, work, expanded=False, navigation=False, window=False, width=1600, cache=None):
     here = Path(__file__).resolve().parent
     sources = ["EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs",

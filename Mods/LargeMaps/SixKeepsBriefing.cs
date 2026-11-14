@@ -35,6 +35,10 @@ public sealed class SixKeepsBriefing : BaseUnityPlugin
                 __result = "Defeat the four enemy lords. The northern well has iron, and the southern well has quarry stone.\n\n" +
                     "The last caravan came in after dark. The camels carried empty water jars and enough iron to shoe " +
                     "every horse in your keep. Their driver will show you the well if you can keep the road open.";
+            if (String.Equals(title, "Thornwatch Marches 1600", StringComparison.OrdinalIgnoreCase))
+                __result = "Hold the marsh crossings and bring your ally down from the hill. Defeat the four enemy lords.\n\n" +
+                    "The hill watch used to light one fire for a traveller and two for a caravan. " +
+                    "Last night it burned four. At first light your ferryman came up from the reeds carrying four broken arrows.";
         }
     }
 }

@@ -85,6 +85,15 @@ internal sealed unsafe class WideMapSections : IDisposable
     internal int Stride(int index) { return Layers[index, 3]; }
     internal byte* Buffer(int index) { return (byte*)addresses[index]; }
 
+    internal void SetGroundHeight(int offset, byte height)
+    {
+        if(offset<0 || offset>=Cells) throw new ArgumentOutOfRangeException("offset");
+        // DE full-width counterparts of physical height (1005) and default
+        // terrain height (1045). Both are packed byte-per-tile map data.
+        for(int i=0;i<Count;i++)
+            if(Id(i)==3005 || Id(i)==3045) Buffer(i)[offset]=height;
+    }
+
     // Call only with no engine tick or concurrent reader running. Bind all
     // descriptors atomically from the single-threaded harness's perspective.
     // A runtime patch can supply its own layer address by stock layer RVA. It

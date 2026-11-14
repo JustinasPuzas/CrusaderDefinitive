@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from probe import compile_engine
+from probe import compile_engine, wide_environment
 from Shared.catalog import custom_lords
 from Shared.game import GAME_NAME, find_game
 from Mods.LargeMaps.landscapes import LANDSCAPES, battlefield
@@ -98,6 +98,14 @@ def write_plan(work, seed, width, landscape):
     rows("keeps.txt", starts)
     rows("terrain.txt", ground + home)
     rows("home-terrain.txt", home)
+    if landscape=="thornwatch":
+        from Mods.LargeMaps.thornwatch import summit
+        hx,hy=starts[1]
+        rows("summit.txt", summit(hx,hy))
+        witnesses.extend((24,hx+dx,hy+dy,height) for dx,dy,height in
+                         [(0,0,24),(12,16,24),(0,30,12),(64,0,8)])
+        x,y=starts[0]
+        rows("approaches.txt", [(x+141,y+12), (x+12,y+16)])
     rows("witnesses.txt", witnesses)
     (work / "seed.txt").write_text(str(seed), encoding="ascii")
     (work / "landscape.txt").write_text(LANDSCAPES[landscape], encoding="ascii")
@@ -136,7 +144,8 @@ def play(args):
         (work / "save-path.txt").write_text(str(saved_game), encoding="utf-8")
         (work / "map-target.txt").write_text(str(map_file), encoding="utf-8")
         def run(mode, timeout=None):
-            subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=timeout)
+            subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=timeout,
+                           env=wide_environment())
         if peer and peer[0] == 2:
             pass  # The host transfers the actual map, including editor changes.
         elif not map_file.exists():
