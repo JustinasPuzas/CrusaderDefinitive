@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, find_game, framework_dir
 
 
-def compile_engine(data, work, expanded=False, navigation=False, window=False, width=1600):
+def compile_engine(data, work, expanded=False, navigation=False, window=False, width=1600, cache=None):
     here = Path(__file__).resolve().parent
     sources = ["EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs",
                "NativeWidthProbe.cs", "WideSaveProbe.cs", "WideMapSections.cs", "WideMatchProbe.cs"]
@@ -29,11 +29,32 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
             args.append("/define:WIDE3200")
         sources.extend(["WideRuntime.cs", "WidePathProbe.cs", "GroundOrderProbe.cs", "ResourceBrushProbe.cs"])
     if window:
-        args.extend(["/define:WIDE_PLAY", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll"])
-        sources.append("WidePlay.cs")
+        args.extend(["/define:WIDE_PLAY", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll",
+                     "/r:System.Web.Extensions.dll"])
+        sources.extend(["WidePlay.cs", "WideCoop.cs", "CoopCheckpoint.cs"])
     args.extend("/r:" + str(data / "Managed" / (name + ".dll")) for name in MANAGED)
     args.extend(str(here / name) for name in sources)
-    subprocess.run(args + [str(p) for p in api_sources()], check=True)
+    shared_sources = api_sources(offline=window, online=window)
+    if cache is not None:
+        # Give Windows a reusable executable path for each build that hosts LAN games.
+        key = hashlib.sha256(f"{width}/{expanded}/{navigation}/{window}".encode())
+        for file in [Path(__file__), *(here / name for name in sources), *shared_sources,
+                     *(data / "Managed" / (name + ".dll") for name in MANAGED)]:
+            key.update(hashlib.sha256(file.read_bytes()).digest())
+        cached = cache / key.hexdigest()[:24] / "SixKeeps.exe"
+        if cached.is_file():
+            return cached
+    subprocess.run(args + [str(p) for p in shared_sources], check=True)
+    if cache is not None:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cached.parent) as stage:
+            candidate = Path(stage) / cached.name
+            shutil.copyfile(exe, candidate)
+            try:
+                candidate.rename(cached)
+            except FileExistsError:
+                pass  # Another player on this PC published the same build first.
+        return cached
     return exe
 
 

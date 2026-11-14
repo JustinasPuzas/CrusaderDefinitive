@@ -7,7 +7,7 @@ const illustrations = {
   "hard-lords": ["lords", "crown", "Custom lords", "Face the Iron Warden, the Kestrel, and the Sapper in Custom Skirmish."],
   terrain: ["terrain", "map", "Editor plugin", "Paint grass and dirt across a 1,600-tile terrain project in the map editor."],
   "map-generator": ["terrain", "map", "Standalone tool", "Generate a seeded skirmish map for two, four, or six players."],
-  "six-keeps": ["terrain", "flag", "Standalone tool", "Play a 2v4 skirmish across a 1,600-tile battlefield."],
+  "six-keeps": ["terrain", "flag", "Standalone tool", "Play solo or with a friend against four custom lords."],
   skirmish: ["skirmish", "flag", "Standalone tool", "Pit the Captain against the Iron Warden and watch the battle replay."],
 };
 const labels = {"play-wide":"Play 1600 map", generate:"Generate map",enable:"Enable mod", disable:"Disable mod", run:"Run skirmish", locations:"Show file locations", folder:"Choose game folder"};
@@ -250,6 +250,10 @@ function openDetails(key,locations) {
   }
   if (mod.action==="generate") pad.append(generatorOptions());
   pad.append(actionButton(mod,"gold"));
+  if (mod.action==="play-wide") {
+    for (const [mode,label] of [["host","Host co-op"],["join","Join co-op"]])
+      pad.append(button(label,"secondary",()=>perform("play-wide",mod.key,{mode})));
+  }
   if (!mod.page) body.append(image);
   body.append(pad);
 }

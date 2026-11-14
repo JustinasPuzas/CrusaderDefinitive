@@ -6,7 +6,15 @@ Paint a 1600- or 3200-wide terrain project through a movable 800-wide native edi
 
 Double-click **Play Six Keeps 1600.cmd** in the project root. Select your four blue archers with **Select army** or drag a rectangle around them. Right-click just beyond the dotted x=800 line to send them across. The starting archers are at x=775–778. **Home** returns to the garrison, **Whole map** shows the six keeps, the wheel zooms and middle-drag pans. **Save** writes the match. Relaunch the same size and seed and choose **Yes** to continue.
 
-The launcher requires Windows, Python 3 and the installed DE 2.8.2 game. It opens a separate tactical view and runs the installed simulation in a private process. Each seed has a player and one Rat against four Rats. Keep positions and oasis shape vary with the seed. Each defender receives two home resource districts and each opposing seat gets one. The generator compares the teams' resources after reopening the native map. This measures starting supplies. Competitive balance and full-length AI behavior are still unverified.
+The launcher requires Windows, Python 3 and the installed DE 2.8.2 game. The Iron Warden, Kestrel, Sapper and March Marshal use the project's custom lord profiles and castle layouts. A fresh solo game gives you the Captain's profile as your ally. Keep positions and oasis shape vary with the seed. Each defender receives two home resource districts and each opposing seat gets one. The generator compares the teams' resources after reopening the native map.
+
+### Play with a friend
+
+Both players need the same release and game version. Open **Host Six Keeps Co-op.cmd** and send the printed invite to your friend on the same LAN. They open **Join Six Keeps Co-op.cmd** and paste it. The mod loader also has **Host co-op** and **Join co-op** in the Six Keeps details. The host sends the map, including edits, to the ally. Each player gets their own keep, four archers and their own construction and recruitment controls. Use **Home** to return to your keep. Use **Save** to checkpoint both seats. To resume, host the same size and seed, choose to continue and send the new invite to the same ally.
+
+Hosting defaults to 1600. To host 3200, run `& ".\Host Six Keeps Co-op.cmd" --size 3200` in PowerShell. Add `--seed 17` to use a different layout. The invite contains the size and seed. This mode uses direct TCP on port 37842. Use `--bind` with the host's LAN or private VPN address to choose a network interface. Steam matchmaking uses a separate game mode.
+
+Each co-op checkpoint contains the starting map and that player's command history alongside a native save. When you resume, both clients replay to the checkpoint and compare their restored soldiers and buildings before opening the tactical windows. Longer matches take longer to restore.
 
 The mod loader's **Six Keeps Crossing → Play 1600 map** opens the same window. **Edit Six Keeps 1600.cmd** opens the full-width map for that seed. Choose Oasis, Tree, Quarry stone or Iron and drag on the ground. **Save map** reopens the edited map in a second process to check its six keeps before replacing it. The previous file is saved as `six-keeps.map.bak`. Start a new match to play your edited map. A saved match carries its own terrain.**Play Six Keeps 3200.cmd** launches the 3200 version. Add `--seed 17` on the command line to choose another layout. To edit 3200, run `py -3 -B Mods/LargeMaps/play_wide.py --size 3200 --edit`.The opening test places a hovel and granary, advances the native simulation for 10,000 ticks and requires positive population and food, all five AI settlements to have expanded, and all six keeps to survive. Full-match AI behavior and competitive balance remain unverified.
 From the project root:
@@ -16,7 +24,7 @@ py -3 -B Mods/LargeMaps/play_wide.py --size 1600 --seed 42
 py -3 -B Mods/LargeMaps/play_wide.py --size 3200 --seed 42
 ```
 
-Maps and saves are kept under `%LOCALAPPDATA%/Crusader Mod Loader/Six Keeps Crossing/<size>/<seed>/`. Use the matching launcher for these native files. The Steam skirmish picker, Unity renderer, network multiplayer and F8 project export use different paths.
+Maps and saves are kept under `%LOCALAPPDATA%/Crusader Mod Loader/Six Keeps Crossing/<size>/<seed>/`. Co-op checkpoints are kept separately under `co-op-host` and `co-op-ally`. Use the matching launcher for these native files. To repeat the two-client test, run `py -3 -B Mods/LargeMaps/check_coop.py --size 1600` or use `--size 3200`.
 
 ## Update from 0.1.2
 

@@ -1,15 +1,52 @@
-"""Play Six Keeps Crossing using the installed DE simulation and a 1600-tile tactical view."""
+"""Play Six Keeps Crossing solo or in two-player co-op on 1600 and 3200 maps."""
 import argparse
+import ipaddress
 import os
 from pathlib import Path
 import random
+import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 
 from probe import compile_engine
+from Shared.catalog import custom_lords
 from Shared.game import GAME_NAME, find_game
+
+
+def prepare_lords(work):
+    available = {lord.profile.stem: lord for lord in custom_lords()}
+    lines = []
+    for name in ("The Captain - Local Duel", "The Iron Warden", "The Kestrel", "The Sapper", "The March Marshal"):
+        lord = available.get(name)
+        if not lord or not lord.castles:
+            raise ValueError("Missing the profile or castle for " + name)
+        lines.append(f"{lord.profile}\t{lord.castles[0]}\n")
+    (work / "lords.txt").write_text("".join(lines), encoding="utf-8")
+
+
+def connection(args):
+    if args.join:
+        invite = input("Paste your friend's invite: ") if args.join is True else args.join
+        try:
+            host, port, size, seed, key = invite.strip().split("/")
+            port, args.size, args.seed = int(port), int(size), int(seed)
+        except ValueError:
+            raise ValueError("Paste the full invite printed by the host.") from None
+        if not host or args.size not in (1600, 3200) or not 1 <= port <= 65535:
+            raise ValueError("Invalid co-op invite.")
+        if len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
+            raise ValueError("Invalid co-op invite key.")
+        return 2, host, port, key
+    if args.host:
+        if not 1 <= args.port <= 65535:
+            raise ValueError("Choose a TCP port between 1 and 65535.")
+        bind = ipaddress.IPv4Address(args.bind)
+        address = socket.gethostbyname(socket.gethostname()) if bind.is_unspecified else str(bind)
+        return 1, address, args.port, secrets.token_hex(16)
+    return None
 
 
 def sites(seed, width):
@@ -46,6 +83,7 @@ def terrain(seed, width):
 
 
 def play(args):
+    peer = connection(args)
     if not 0 <= args.seed < 2**31:
         raise ValueError("Choose a seed between 0 and 2147483647.")
     data = (args.game or find_game()).resolve() / (GAME_NAME + "_Data")
@@ -54,15 +92,23 @@ def play(args):
     folder.mkdir(parents=True, exist_ok=True)
     map_file = folder / "six-keeps.map"
     saved_game = folder / "six-keeps.sav"
+    session_folder = folder
+    if peer:
+        session_folder = folder / ("co-op-host" if peer[0] == 1 else "co-op-ally")
+        session_folder.mkdir(exist_ok=True)
+        saved_game = session_folder / "six-keeps.sav"
     import msvcrt
-    with (folder / "session.lock").open("a+b") as lock, tempfile.TemporaryDirectory(dir=folder) as tmp:
+    with (session_folder / "session.lock").open("a+b") as lock, tempfile.TemporaryDirectory(dir=session_folder) as tmp:
         lock.seek(0)
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as ex:
             raise RuntimeError("This seed is already open in another window.") from ex
         work = Path(tmp)
-        exe = compile_engine(data, work, expanded=True, navigation=True, window=True, width=args.size)
+        cache = Path(os.environ["LOCALAPPDATA"]) / "Crusader Mod Loader" / "Six Keeps Runtime"
+        exe = compile_engine(data, work, expanded=True, navigation=True, window=True, width=args.size,
+                             cache=cache if peer else None)
+        prepare_lords(work)
         (work / "seed.txt").write_text(str(args.seed), encoding="ascii")
         (work / "keeps.txt").write_text("".join(f"{x} {y}\n" for x, y in sites(args.seed,args.size)), encoding="ascii")
         (work / "terrain.txt").write_text("".join(" ".join(map(str, stroke)) + "\n"
@@ -71,14 +117,34 @@ def play(args):
         (work / "map-target.txt").write_text(str(map_file), encoding="utf-8")
         def run(mode, timeout=None):
             subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=timeout)
-        if not map_file.exists():
+        if peer and peer[0] == 2:
+            pass  # The host transfers the actual map, including editor changes.
+        elif not map_file.exists():
             run(f"match-{args.size}-write", 180)
             run(f"match-{args.size}-keeps", 180)
             shutil.copyfile(work / "six-keeps.map", work / "publish.map")
-            (work / "publish.map").rename(map_file)
+            try:
+                (work / "publish.map").rename(map_file)
+            except FileExistsError:
+                shutil.copyfile(map_file, work / "six-keeps.map")
         else:
             shutil.copyfile(map_file, work / map_file.name)
-        if args.prepare:
+        if peer:
+            seat, host, port, key = peer
+            resume = args.resume
+            if seat == 1:
+                checkpoint = Path(str(saved_game) + ".checkpoint")
+                if checkpoint.exists() and not args.coop_check and not resume and sys.stdin.isatty():
+                    resume = input("Continue your co-op checkpoint? [Y/n] ").strip().lower() != "n"
+                if resume and not checkpoint.exists():
+                    raise ValueError("There is no co-op checkpoint for this map.")
+                if not resume:
+                    run("coop-map", 180)
+                print(f"Invite: {host}/{port}/{args.size}/{args.seed}/{key}", flush=True)
+            mode = "resume" if resume else "new"
+            (work / "coop.txt").write_text(f"{seat}\n{host}\n{port}\n{key}\n{mode}\n{args.bind}\n", encoding="ascii")
+            run("coop-check" if args.coop_check else "coop")
+        elif args.prepare:
             print("Ready:", map_file)
         elif args.edit_check:
             run("edit-check",180)
@@ -112,6 +178,12 @@ if __name__ == "__main__":
     checks.add_argument("--opening", action="store_true", help="Inspect the opening economy after 10000 ticks")
     checks.add_argument("--edit", action="store_true", help="Open the full-width terrain editor for this seed")
     checks.add_argument("--edit-check", action="store_true", help="Paint and reload a tile across the center line")
+    checks.add_argument("--host", action="store_true", help="Host a private two-player co-op game")
+    checks.add_argument("--join", nargs="?", const=True, metavar="INVITE", help="Join a friend using a co-op invite")
+    parser.add_argument("--port", type=int, default=37842)
+    parser.add_argument("--bind", default="0.0.0.0", help="Host on a particular IPv4 interface, e.g. your LAN or VPN address")
+    parser.add_argument("--resume", action="store_true", help="Host from the last paired checkpoint")
+    parser.add_argument("--coop-check", action="store_true", help=argparse.SUPPRESS)
     try:
         play(parser.parse_args())
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:

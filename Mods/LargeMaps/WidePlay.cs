@@ -14,7 +14,7 @@ internal sealed class WidePlay : Form
 {
     private readonly WideMatchProbe game;
     private readonly Battlefield world = new Battlefield();
-    private readonly PlayerOrders orders = new PlayerOrders(1);
+    private readonly string[] names = new string[7];
     private readonly Timer clock = new Timer { Interval=40 };
     private readonly Board board = new Board();
     private readonly Label status = new Label { AutoSize=true, Padding=new Padding(8,9,0,0) };
@@ -31,6 +31,7 @@ internal sealed class WidePlay : Form
     private bool selecting, panning;
     private readonly bool editing;
     private bool painting, dirty;
+    private bool waitingForSave;
     private int brush=19, brushSize=3;
     private Point lastPaint;
     private Point? target;
@@ -57,28 +58,33 @@ internal sealed class WidePlay : Form
             if(choice==DialogResult.Cancel) return 0;
             resume=choice==DialogResult.Yes;
         }
-        var game=editing?WideMatchProbe.OpenEditor(work):WideMatchProbe.OpenMatch(work,resume?saveFile:null);
-        if(mode=="edit-verify")
+        using(var link=mode.StartsWith("coop",StringComparison.Ordinal)?WideCoop.Connect(work):null)
         {
-            VerifyEditTiles();
-            return 0;
-        }
-        using(var window=new WidePlay(game,saveFile,editing))
-        {
-            if(mode=="edit-check")
+            var game=link!=null?WideMatchProbe.OpenCoop(work,link):
+                editing?WideMatchProbe.OpenEditor(work):WideMatchProbe.OpenMatch(work,resume?saveFile:null);
+            if(mode=="edit-verify")
             {
-                int[] tools={19,41,12,16};
-                for(int i=0;i<tools.Length;i++) {
-                    window.brush=tools[i]; window.PaintAt(new Point(Center+126+i*15,Center+12));
-                }
-                window.brush=19; window.PaintAt(new Point(Center+16,Center+24));
-                window.PaintLine(new Point(Center+44,Center+24));
                 VerifyEditTiles();
-                window.SaveEdits();
                 return 0;
             }
-            if(mode=="window-check") return window.VerifyWindow();
-            Application.Run(window);
+            using(var window=new WidePlay(game,saveFile,editing))
+            {
+                if(mode=="coop-check") return window.VerifyCoop(link.Resumed);
+                if(mode=="edit-check")
+                {
+                    int[] tools={19,41,12,16};
+                    for(int i=0;i<tools.Length;i++) {
+                        window.brush=tools[i]; window.PaintAt(new Point(Center+126+i*15,Center+12));
+                    }
+                    window.brush=19; window.PaintAt(new Point(Center+16,Center+24));
+                    window.PaintLine(new Point(Center+44,Center+24));
+                    VerifyEditTiles();
+                    window.SaveEdits();
+                    return 0;
+                }
+                if(mode=="window-check") return window.VerifyWindow();
+                Application.Run(window);
+            }
         }
         return 0;
     }
@@ -95,8 +101,10 @@ internal sealed class WidePlay : Form
     private WidePlay(WideMatchProbe session,string savePath,bool editor)
     {
         game=session; saveFile=savePath; editing=editor;
+        for(int seat=1;seat<=6;seat++) names[seat]=game.LordName(seat);
         cx=Center+31; cy=Center;
         Text="Six Keeps Crossing   ·   "+MapSize+"   ·   2 vs 4";
+        if(game.Cooperative) { Text+="   ·   Player "+game.LocalSeat; Home(); }
         ClientSize=new Size(1080,720); MinimumSize=new Size(740,500);
         StartPosition=FormStartPosition.CenterScreen;
         var tools=new ToolStrip { GripStyle=ToolStripGripStyle.Hidden };
@@ -105,8 +113,9 @@ internal sealed class WidePlay : Form
         var pace=new ToolStripButton("3×");
         pace.Click+=delegate { speed=speed==1?3:speed==3?10:1; pace.Text=speed+"×"; };
         tools.Items.Add(pace);
+        if(game.Cooperative) { pause.Visible=false; pace.Visible=false; }
         tools.Items.Add("Select army",null,delegate { SelectArmy(); });
-        tools.Items.Add("Home",null,delegate { cx=Center-5; cy=Center-13; scale=6; board.Invalidate(); });
+        tools.Items.Add("Home",null,delegate { Home(); board.Invalidate(); });
         tools.Items.Add("Whole map",null,delegate {
             cx=cy=Center-.5f; scale=(float)Math.Min(board.Width,board.Height)/(MapSize+50); board.Invalidate(); });
         var construction=new ToolStripDropDownButton("Build");
@@ -118,9 +127,10 @@ internal sealed class WidePlay : Form
         }
         tools.Items.Add(construction);
         tools.Items.Add("Recruit archer",null,delegate {
-            orders.Recruit(Enums.eChimps.CHIMP_TYPE_ARCHER,1);
+            game.RecruitArcher();
             status.Text="Requested an archer at your barracks."; });
         tools.Items.Add("Save",null,delegate {
+            if(game.Cooperative) { game.Link.WantSave=true; status.Text="Saving both players' checkpoint…"; return; }
             try { game.SaveMatch(saveFile); status.Text="Saved at "+DateTime.Now.ToShortTimeString(); }
             catch(IOException ex) { status.Text=ex.Message; } });
         tools.Items.Add(economy);
@@ -160,7 +170,7 @@ internal sealed class WidePlay : Form
         KeyPreview=true;
         KeyDown+=delegate(object s,KeyEventArgs e) {
             if(e.KeyCode==Keys.Escape) { build=null; selected.Clear(); Message(); board.Invalidate(); }
-            if(e.KeyCode==Keys.Space && !editing) pause.PerformClick();
+            if(e.KeyCode==Keys.Space && !editing && !game.Cooperative) pause.PerformClick();
         };
         board.Paint+=PaintBoard;
         board.MouseDown+=delegate(object s,MouseEventArgs e) {
@@ -184,11 +194,28 @@ internal sealed class WidePlay : Form
         };
         terrain=ReadTerrain();
         RefreshWorld(); Message();
+        if(game.Cooperative) game.Link.SaveAt=delegate(int tick) {
+            game.SaveCheckpoint(saveFile,tick);
+            waitingForSave=true;
+        };
         clock.Tick+=delegate {
-            for(int i=0;i<speed;i++) game.Advance();
-            RefreshWorld(); board.Invalidate();
+            try {
+                for(int i=0;i<speed;i++) game.Advance();
+                if(waitingForSave && game.Link.SavedTogether) {
+                    waitingForSave=false;
+                    status.Text="Both players saved at "+DateTime.Now.ToShortTimeString();
+                }
+                RefreshWorld(); board.Invalidate();
+            } catch(IOException ex) {
+                if(!game.Cooperative) throw;
+                clock.Stop(); tools.Enabled=false; board.Enabled=false;
+                status.Text="Co-op ended. "+ex.Message;
+            }
         };
         Shown+=delegate { if(!editing) clock.Start(); board.Focus(); };
+    }
+    private void Home() {
+        cx=game.StartX(game.LocalSeat)+15; cy=game.StartY(game.LocalSeat)+13; scale=6;
     }
     private void RefreshWorld()
     {
@@ -226,7 +253,7 @@ internal sealed class WidePlay : Form
     private void SelectArmy()
     {
         build=null; selected.Clear();
-        foreach(var unit in soldiers.Where(u=>u.Owner==1)) selected[unit.Id]=unit.Serial;
+        foreach(var unit in soldiers.Where(u=>u.Owner==game.LocalSeat)) selected[unit.Id]=unit.Serial;
         status.Text=selected.Count+" soldiers selected. Right-click a destination."; board.Invalidate();
     }
     private Point Screen(int x,int y) { return new Point((int)Math.Round((x-cx)*scale+board.Width*.5f),(int)Math.Round((y-cy)*scale+board.Height*.5f)); }
@@ -262,7 +289,7 @@ internal sealed class WidePlay : Form
             var area=Box(down,location);
             if(area.Width<5 && area.Height<5) area.Inflate(6,6);
             selected.Clear();
-            foreach(var u in soldiers.Where(u=>u.Owner==1 && area.Contains(Screen(u.X,u.Y)))) selected[u.Id]=u.Serial;
+            foreach(var u in soldiers.Where(u=>u.Owner==game.LocalSeat && area.Contains(Screen(u.X,u.Y)))) selected[u.Id]=u.Serial;
             status.Text=selected.Count+" soldiers selected.";
         }
         selecting=panning=false; board.Capture=false; board.Invalidate();
@@ -315,7 +342,8 @@ internal sealed class WidePlay : Form
                 g.FillRectangle(brush,p.X-r,p.Y-r,2*r+1,2*r+1);
             if(keep) {
                 g.DrawRectangle(Pens.Black,p.X-r,p.Y-r,2*r+1,2*r+1);
-                g.DrawString("Keep "+structure.Owner,Font,Brushes.Black,p.X+9,p.Y-8);
+                string label=structure.Owner>=1 && structure.Owner<=6?names[structure.Owner]:"Keep";
+                g.DrawString(label,Font,Brushes.Black,p.X+9,p.Y-8);
             }
         }
         foreach(var unit in soldiers)
@@ -354,6 +382,78 @@ internal sealed class WidePlay : Form
             }
         }
         throw new IOException("Window march did not arrive.");
+    }
+    private int VerifyCoop(bool resumed)
+    {
+        CreateControl(); PerformLayout();
+        int seat=game.LocalSeat;
+        var initial=world.Buildings();
+        var army=world.Army();
+        var group=army.Where(u=>u.Owner==seat).ToArray();
+        string soldiersFile=saveFile+".test-squad";
+        if(resumed) {
+            game.VerifyCoopKeeps();
+            var tracked=new List<Soldier>();
+            foreach(string line in File.ReadAllLines(soldiersFile)) {
+                string[] fields=line.Split(' ');
+                var soldier=group.SingleOrDefault(u=>u.Id==int.Parse(fields[0]) && u.Serial==uint.Parse(fields[1]) &&
+                        u.Distance(int.Parse(fields[2]),int.Parse(fields[3]))<=3);
+                if(soldier==null)
+                    throw new IOException("Co-op resume lost a tracked soldier at seat "+seat);
+                tracked.Add(soldier);
+            }
+            if(!initial.Any(b=>b.Owner==2 && b.Type==(int)BuildOption.Find("hovel").Structure))
+                throw new IOException("Co-op resume lost the ally's settlement.");
+            int x=tracked[0].X+23, y=tracked[0].Y+8, clockBefore=game.Economy().Clock;
+            game.GroundOrder(tracked.Select(u=>u.Id).ToArray(),x,y);
+            bool moved=false;
+            for(int i=0;i<1400;i++) {
+                game.Advance();
+                if(i%20==0 && world.Army().Count(u=>tracked.Any(a=>a.Serial==u.Serial && a.Id==u.Id) && u.Distance(x,y)<=7)==4)
+                    moved=true;
+            }
+            if(!moved || game.Economy().Clock<=clockBefore) throw new IOException("The reconnected human seat could not march. Clock "+clockBefore+"/"+game.Economy().Clock+
+                " positions "+string.Join(" ",world.Army().Where(u=>tracked.Any(a=>a.Id==u.Id)).Select(u=>u.X+","+u.Y)));
+            Console.WriteLine("Seat "+seat+" resumed and marched its same four archers under a new order.");
+            return 0;
+        }
+        if(group.Length!=4) throw new IOException("Expected four human archers at seat "+seat+", found "+group.Length);
+        int tx=seat==1?Center+16:game.StartX(2)+38, ty=game.StartY(seat)+20;
+        SelectArmy();
+        if(selected.Count!=4) throw new IOException("The tactical window selected the wrong army.");
+        // Each player's right-click runs while the other player's window is idle.
+        const int delay=30;
+        if(seat==2) for(int i=0;i<delay;i++) game.Advance();
+        Release(MouseButtons.Right,Screen(tx,ty));
+        if(seat==1) for(int i=0;i<delay;i++) game.Advance();
+        bool arrived=false;
+        for(int i=0;i<2200;i++) {
+            game.Advance();
+            if(i%10==0) {
+                var tracked=world.Army().Where(u=>group.Any(a=>a.Id==u.Id && a.Serial==u.Serial)).ToArray();
+                if(tracked.Length==4 && tracked.All(u=>u.Distance(tx,ty)<=8)) arrived=true;
+            }
+        }
+        if(!arrived) throw new IOException("Seat "+seat+" did not reach ("+tx+","+ty+") clock "+game.Economy().Clock+
+            " positions "+string.Join(" ",world.Army().Where(u=>u.Owner==seat).Select(u=>u.X+","+u.Y)));
+        build=BuildOption.Find("hovel");
+        Release(MouseButtons.Left,Screen(game.StartX(seat)-20,game.StartY(seat)+38));
+        for(int i=0;i<10000;i++) game.Advance();
+        var final=world.Buildings();
+        foreach(int player in new[]{1,2})
+            if(!final.Any(b=>b.Owner==player && b.Type==(int)BuildOption.Find("hovel").Structure && !initial.Any(s=>s.Id==b.Id)))
+                throw new IOException("Missing player "+player+"'s construction.");
+        for(int ai=3;ai<=6;ai++)
+            if(final.Count(b=>b.Owner==ai)<=initial.Count(b=>b.Owner==ai))
+                throw new IOException("Custom lord "+ai+" failed to expand.");
+        game.VerifyCoopKeeps();
+        if(seat==1) game.Link.WantSave=true;
+        for(int i=0;i<16;i++) game.Advance();
+        var surviving=world.Army().Where(u=>group.Any(g=>g.Id==u.Id && g.Serial==u.Serial)).ToArray();
+        if(surviving.Length!=4) throw new IOException("The starting squad did not survive to the checkpoint.");
+        File.WriteAllLines(soldiersFile,surviving.Select(u=>u.Id+" "+u.Serial+" "+u.X+" "+u.Y));
+        Console.WriteLine("Seat "+seat+": both human squads moved, both built, four custom opponents expanded. Checkpoint saved.");
+        return 0;
     }
     protected override void Dispose(bool disposing)
     {

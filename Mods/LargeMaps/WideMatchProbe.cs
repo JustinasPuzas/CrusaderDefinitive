@@ -15,6 +15,17 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     private IDisposable sections;
 #endif
     private readonly int[,] starts;
+    internal int LocalSeat = 1;
+    internal bool Cooperative;
+    internal int StartX(int seat) { return starts[seat-1,0]; }
+    internal int StartY(int seat) { return starts[seat-1,1]; }
+    internal string LordName(int seat)
+    {
+        if(seat==1) return Cooperative?"Host":"Player";
+        if(seat==2 && Cooperative) return "Ally";
+        string path=Path.Combine(dir,"lords.txt");
+        return File.Exists(path)?Path.GetFileNameWithoutExtension(File.ReadAllLines(path)[seat-2].Split('\t')[0]):"Rat";
+    }
     private WideMatchProbe(string dir, int width)
     {
         this.dir=dir; this.width=width; mid=width/2;
@@ -80,6 +91,14 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         return info;
     }
     private byte[] PathBytes(string filename) {return Encoding.Unicode.GetBytes(Path.Combine(dir,filename));}
+    private E.LoadMapReturnData LoadMultiplayer(string file)
+    {
+        byte[] path=PathBytes(file), name=Encoding.Unicode.GetBytes(Path.GetFileName(file));
+        var d=new E.LoadMapReturnData();
+        fixed(byte* p=path,n=name) E.DLL_LoadMapToPlay(-1,p,path.Length,(byte*)&d,false,n,name.Length,false,-1,0,false);
+        if(d.errorCode!=1 || d.mapSize!=width) throw new IOException("Multiplayer map load failed.");
+        return d;
+    }
     private void Save(string filename,bool map)
     {
         byte[] path=PathBytes(filename);
@@ -175,14 +194,28 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     }
     private void Register()
     {
-        var setup=E.initMultiplayerGame(true,new byte[0]);
+        var setup=E.initMultiplayerGame(!Cooperative,new byte[0]);
         for(int i=0;i<8;i++) setup.start_keep_location_order[i]=i<6?i:-10;
         setup.advanced_skirmish_options=1; setup.starting_goods_level=3;
         setup.fairness=3; setup.autosave=0; setup.advopt_pre_build=0;
-        E.setMultiplayerStartingData(setup); E.InitAIVLoading();
-        E.RegisterMPPlayer(1,"Player",1,true,-1);
+        if(Cooperative) setup.starting_gamespeed=40;
+        E.setMultiplayerStartingData(setup);
+        if(Cooperative) E.GameAction(Enums.GameActionCommand.MPConfig,40,0);
+        E.InitAIVLoading();
+        E.RegisterMPPlayer(1,"Host",1,LocalSeat==1,-1);
         for(int i=2;i<=6;i++)
         {
+            if(i==2 && Cooperative) {
+                E.RegisterMPPlayer(2,"Ally",1,LocalSeat==2,-1);
+                continue;
+            }
+#if WIDE_PLAY
+            if(File.Exists(Path.Combine(dir,"lords.txt"))) {
+                string[] assets=File.ReadAllLines(Path.Combine(dir,"lords.txt"))[i-2].Split('\t');
+                Crusader.Offline.CustomLord.Register(i,30+i-2,i<=2?1:2,assets[0],assets[1]);
+                continue;
+            }
+#endif
             E.RegisterSkirmishUser(i,0,0,i<=2?1:2);
             AIVLoader.UploadDefaultAIV(0,i,false,false);
         }
@@ -214,15 +247,28 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         Init(160); Load("six-keeps.map",true);
         if(verifyResources) CheckResources();
         Register();
-        byte[] path=PathBytes("six-keeps.map"), name=Encoding.Unicode.GetBytes("six-keeps.map");
-        E.LoadMapReturnData d=new E.LoadMapReturnData();
-        fixed(byte* p=path,n=name) E.DLL_LoadMapToPlay(-1,p,path.Length,(byte*)&d,false,n,name.Length,false,-1,0,false);
-        if(d.errorCode!=1 || d.mapSize!=width || d.multiplayerMap!=1) throw new IOException("Skirmish launch failed.");
-        E.StartMultiplayerGame(false); E.DLL_SetMPRandSeed(Seed());
+        if(Cooperative) E.DLL_SetMPRandSeed(Seed());
+        var d=LoadMultiplayer("six-keeps.map");
+        if(d.multiplayerMap!=1) throw new IOException("Skirmish launch failed.");
+        if(!Cooperative || LocalSeat==1) E.StartMultiplayerGame(false);
+        E.DLL_SetMPRandSeed(Seed());
+        if(Cooperative) E.DLL_StartMultiplayerGameSynced();
         Console.WriteLine("Loaded lord registrations: {0}, {1}, {2}, {3}, {4}, {5}.",
             d.computer_register0,d.computer_register1,d.computer_register2,d.computer_register3,d.computer_register4,d.computer_register5);
+#if WIDE_PLAY
+        if(File.Exists(Path.Combine(dir,"lords.txt"))) {
+            int[] roster={d.computer_register0,d.computer_register1,d.computer_register2,d.computer_register3,d.computer_register4,d.computer_register5};
+            for(int i=0;i<6;i++)
+                if(roster[i]!=(i==0 || (Cooperative && i==1)?0:30+i))
+                    throw new InvalidDataException("Unexpected lord at seat "+(i+1));
+        }
+#endif
+        if(d.playerID!=LocalSeat) throw new InvalidDataException("The engine opened a different human seat.");
 #if WIDE_RUNTIME
         if(width>800) WidePathProbe.RebuildNavigation();
+#endif
+#if WIDE_PLAY
+        Link=pendingLink;
 #endif
         for(int i=0;i<110;i++) Tick();
         CheckKeeps("Skirmish after reopening the map");
@@ -243,6 +289,37 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         return match;
     }
     internal void Advance() { Tick(); }
+#if WIDE_PLAY
+    private WideCoop pendingLink;
+    internal static WideMatchProbe OpenCoop(string work,WideCoop link)
+    {
+        var match=new WideMatchProbe(work,WideRuntime.Width) { LocalSeat=link.Seat, Cooperative=true };
+        match.pendingLink=link;
+        match.Start();
+        link.Checkpoint.Replay(match,link);
+        return match;
+    }
+    internal void SaveCheckpoint(string save,int frame)
+    {
+        uint state=WideCoop.Fingerprint();
+        SaveMatch(save);
+        Link.Checkpoint.Write(save+".checkpoint",Path.Combine(dir,"six-keeps.map"),Link.CheckpointId(frame),frame,state);
+    }
+    internal void VerifyCoopKeeps() { CheckKeeps("Co-op battlefield"); }
+    internal void RecruitArcher()
+    {
+        if(Link!=null) Link.Checkpoint.Record(Link.Frame,"recruit",new[]{1});
+        new Crusader.Game.PlayerOrders(LocalSeat).Recruit(Enums.eChimps.CHIMP_TYPE_ARCHER,1);
+    }
+    internal static void PrepareCoopMap(string work)
+    {
+        var match=OpenEditor(work);
+        E.DLL_SetEditorPlayer(2);
+        if(!new Battlefield().Army().Any(u=>u.Owner==2))
+            for(int i=0;i<4;i++) match.Stamp((int)Enums.eMappers.MAPPER_PEOPLE_ARCHERS,match.StartX(2)+10+i,match.StartY(2)+16,2);
+        match.Save("coop.map",true);
+    }
+#endif
     internal static WideMatchProbe OpenEditor(string work)
     {
         var editor=new WideMatchProbe(work,WideRuntime.Width);
@@ -293,10 +370,19 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         if(!Inside(x,y)) return false;
         var board=new Battlefield();
         var existing=new HashSet<int>(board.Buildings().Select(b=>b.Id));
+#if WIDE_PLAY
+        if(Link!=null) {
+            Link.Checkpoint.Record(Link.Frame,"build",new[]{(int)building.Mapper,x,y});
+            Link.InCommand=true;
+        }
+#endif
         E.DLL_StartMapAction((int)building.Mapper);
-        E.DLL_MapAction((int)building.Mapper,x,y,0,1,true,false,1);
+        E.DLL_MapAction((int)building.Mapper,x,y,0,LocalSeat,true,false,1);
         for(int i=0;i<4;i++) Tick();
-        return board.Buildings().Any(b=>b.Owner==1 && b.Type==(int)building.Structure && !existing.Contains(b.Id) &&
+#if WIDE_PLAY
+        if(Link!=null) Link.InCommand=false;
+#endif
+        return board.Buildings().Any(b=>b.Owner==LocalSeat && b.Type==(int)building.Structure && !existing.Contains(b.Id) &&
             Math.Abs(b.X-x)<=8 && Math.Abs(b.Y-y)<=8);
     }
     internal void CheckOpening()
@@ -383,6 +469,13 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     internal void GroundOrder(int[] ids,int tx,int ty)
     {
         if(ids.Length==0 || !Inside(tx,ty)) throw new ArgumentException("Invalid squad or destination.");
+#if WIDE_PLAY
+        if(Link!=null) {
+            Link.Checkpoint.Record(Link.Frame,"move",new[]{tx,ty}.Concat(ids).ToArray());
+            Link.InCommand=true;
+        }
+        try {
+#endif
         fixed(int* group=ids)
         {
             E.DLL_GameAction((int)Enums.GameActionCommand.CloseTroopsPanel,0,0,0);
@@ -395,6 +488,9 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
             E.DLL_TroopSelection(0,false,true,0,null,false,false,0,null,220,220,false,0,null); TickAt(tx,ty);
             E.DLL_TroopSelection(0,false,false,0,null,false,false,0,null,220,220,false,0,null);
         }
+#if WIDE_PLAY
+        } finally { if(Link!=null) Link.InCommand=false; }
+#endif
     }
     private void Resume(bool checkKeepsOnly)
     {
