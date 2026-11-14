@@ -10,6 +10,7 @@ using E=EngineInterface;
 internal sealed class SkirmishRoster
 {
     internal int Human, Captain;
+    private readonly string leaderName;
     private readonly int[] teams = new int[9];
     private readonly List<Entry> entries = new List<Entry>();
     private enum Kind : byte { Human, Captain, Cpu, Castle, Lord }
@@ -20,7 +21,7 @@ internal sealed class SkirmishRoster
         internal byte[] Payload;
         internal string Name;
     }
-    internal SkirmishRoster(int human,int captain) { Human=human; Captain=captain; }
+    internal SkirmishRoster(int human,int captain,string leaderName="The Captain") { Human=human; Captain=captain; this.leaderName=leaderName; }
     internal void Player(int seat,int team,int type,int subtype)
     {
         var kind=seat==Captain ? Kind.Captain : seat==Human ? Kind.Human : Kind.Cpu;
@@ -58,7 +59,7 @@ internal sealed class SkirmishRoster
     }
     internal void Write(DuelWire wire)
     {
-        wire.Output.Write(Human); wire.Output.Write(Captain); wire.Output.Write(entries.Count);
+        wire.Output.Write(Human); wire.Output.Write(Captain); wire.Output.Write(leaderName); wire.Output.Write(entries.Count);
         foreach(var entry in entries) {
             wire.Output.Write((byte)entry.Type); wire.Output.Write(entry.Seat);
             wire.Output.Write(entry.A); wire.Output.Write(entry.B); wire.Output.Write(entry.Team);
@@ -68,10 +69,12 @@ internal sealed class SkirmishRoster
     }
     internal static SkirmishRoster ReadAndApply(DuelWire wire,string humanName)
     {
-        int human=wire.Input.ReadInt32(), captain=wire.Input.ReadInt32(), count=wire.Input.ReadInt32();
+        int human=wire.Input.ReadInt32(), captain=wire.Input.ReadInt32();
+        string leader=wire.Input.ReadString();
+        int count=wire.Input.ReadInt32();
         if(human<1 || human>8 || captain<1 || captain>8 || human==captain || count<2 || count>512)
             throw new InvalidDataException("Invalid skirmish roster.");
-        var roster=new SkirmishRoster(human,captain);
+        var roster=new SkirmishRoster(human,captain,leader);
         for(int i=0;i<count;i++) {
             var kind=(Kind)wire.Input.ReadByte();
             int seat=wire.Input.ReadInt32(), a=wire.Input.ReadInt32(), b=wire.Input.ReadInt32(), team=wire.Input.ReadInt32();
@@ -86,7 +89,7 @@ internal sealed class SkirmishRoster
                 } else {
                     roster.Player(seat,team,a,b);
                     if(kind==Kind.Cpu) E.RegisterSkirmishUser(seat,a,b,team);
-                    else E.RegisterMPPlayer(seat,"The Captain",team,true,-1);
+                    else E.RegisterMPPlayer(seat,leader,team,true,-1);
                 }
                 break;
             case Kind.Castle:
