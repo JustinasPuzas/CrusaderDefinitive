@@ -18,7 +18,7 @@ def build():
     marshal = LIBRARY / MARSHAL_CONTROLLER
     captain = files_in("Mods/CaptainDuel", {".cs", ".py", ".md"})
     skirmish = files_in("Mods/PlayerSkirmish", {".cs", ".py", ".md", ".html"})
-    terrain = files_in("Mods/LargeMaps", {".cs", ".py", ".md"})
+    terrain = files_in("Mods/LargeMaps", {".cs", ".py", ".md", ".ps1", ".cmd"})
     loader = [p for p in files_in("ModLoader", {".cs", ".py", ".md"})
               if not p.name.startswith("test_") and p.name != "build_releases.py"]
     loader += [p for p in (ROOT / "ModLoader/web").rglob("*") if p.is_file()]

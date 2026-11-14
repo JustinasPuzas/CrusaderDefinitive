@@ -109,10 +109,10 @@ def layout(preset, seed):
     return strokes
 
 
-def generate(game, maps, preset, seed):
+def generate(game, maps, preset, seed, *, title=None):
     if preset not in PRESETS or not 0 <= seed <= 2147483647:
         raise ValueError("Choose a listed layout and a seed between 0 and 2147483647.")
-    title = f"{PRESETS[preset]} {preset} - {seed}"
+    title = title or f"{PRESETS[preset]} {preset} - {seed}"
     maps = Path(maps).resolve()
     target = maps / (title + ".map")
     if target.exists():

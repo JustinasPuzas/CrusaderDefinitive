@@ -31,11 +31,13 @@ internal sealed class WideCoop : IDisposable
     private readonly BinaryWriter writer;
     private const int Protocol=0x534B4301, MapLimit=128*1024*1024;
 
-    private WideCoop(TcpClient socket,int seat)
+    private WideCoop(TcpClient socket,int seat,bool steam)
     {
         Seat=seat; this.socket=socket;
         socket.NoDelay=true; socket.ReceiveTimeout=120000; socket.SendTimeout=30000;
-        reader=new BinaryReader(socket.GetStream()); writer=new BinaryWriter(socket.GetStream());
+        var stream=socket.GetStream();
+        reader=new BinaryReader(stream);
+        writer=new BinaryWriter(steam ? (Stream)new BufferedStream(stream,32768) : stream);
     }
     private static byte[] Hash(string file)
     {
@@ -66,7 +68,17 @@ internal sealed class WideCoop : IDisposable
         int seat=int.Parse(config[0]), port=int.Parse(config[2]);
         byte[] key=Encoding.ASCII.GetBytes(config[3]);
         TcpClient socket;
-        if(seat==1)
+        bool steam=config.Length==7 && config[6]=="steam";
+        if(steam)
+        {
+            // Both children connect only to their own game's Steam bridge.
+            socket=new TcpClient();
+            try {
+                socket.Connect(IPAddress.Loopback,port);
+                socket.GetStream().Write(Encoding.ASCII.GetBytes(config[5]),0,32);
+            } catch { socket.Close(); throw; }
+        }
+        else if(seat==1)
         {
             var listener=new TcpListener(IPAddress.Parse(config[5]),port);
             listener.Start(1);
@@ -74,7 +86,7 @@ internal sealed class WideCoop : IDisposable
             finally { listener.Stop(); }
         }
         else { socket=new TcpClient(); try { socket.Connect(config[1],port); } catch { socket.Close(); throw; } }
-        var link=new WideCoop(socket,seat);
+        var link=new WideCoop(socket,seat,steam);
         try
         {
             var w=link.writer; var r=link.reader;
@@ -103,7 +115,12 @@ internal sealed class WideCoop : IDisposable
                 w.Write(id); w.Flush();
                 if(!link.ReadBytes(64).SequenceEqual(id)) throw new IOException("Players have different saved checkpoints.");
             }
-            link.TransferFile(Path.Combine(work,"coop.map"),Path.Combine(work,"six-keeps.map"));
+            if(steam) {
+                string map=Path.Combine(work,"coop.map");
+                w.Write(Hash(map)); w.Flush();
+                if(!link.ReadBytes(32).SequenceEqual(Hash(map))) throw new IOException("The two Steam maps differ.");
+                File.Copy(map,Path.Combine(work,"six-keeps.map"),true);
+            } else link.TransferFile(Path.Combine(work,"coop.map"),Path.Combine(work,"six-keeps.map"));
             // Distinguishes fresh sessions on the same seed which reach the same tick.
             byte[] sessionId=seat==1?Guid.NewGuid().ToByteArray():link.ReadBytes(16);
             if(seat==1) { w.Write(sessionId); w.Flush(); }
