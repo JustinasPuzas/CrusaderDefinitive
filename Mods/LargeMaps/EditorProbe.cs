@@ -44,6 +44,10 @@ internal static class EditorProbe
         if(mode=="coop" || mode=="coop-check") return WidePlay.Open(work,mode);
         if(mode=="validate-edit") { WideMatchProbe.ValidateEditor(work); return 0; }
         if(mode=="opening") { WideMatchProbe.OpenMatch(work,null).CheckOpening(); return 0; }
+        if(mode=="resume-check") {
+            WideMatchProbe.OpenMatch(work,File.ReadAllText(Path.Combine(work,"save-path.txt")).Trim()).CheckResumedSimulation();
+            return 0;
+        }
         if(mode=="play" || mode=="continue" || mode=="window-check" || mode=="edit" || mode=="edit-check" || mode=="edit-verify")
             return WidePlay.Open(work,mode);
 #endif

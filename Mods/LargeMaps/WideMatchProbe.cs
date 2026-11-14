@@ -280,8 +280,9 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         if(savedGame==null) match.Start();
         else
         {
-            match.Init(160);
-            match.Register();
+            // Initialize the map and its custom lords before restoring saved state.
+            // Registering the lords alone can fail on a later simulation tick.
+            match.Start();
             match.Load(savedGame,false);
             WidePathProbe.RebuildNavigation();
             match.Tick();
@@ -384,6 +385,14 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
 #endif
         return board.Buildings().Any(b=>b.Owner==LocalSeat && b.Type==(int)building.Structure && !existing.Contains(b.Id) &&
             Math.Abs(b.X-x)<=8 && Math.Abs(b.Y-y)<=8);
+    }
+    internal void CheckResumedSimulation()
+    {
+        var before=Economy().Clock;
+        for(int i=0;i<3000;i++) Tick();
+        if(Economy().Clock<=before) throw new IOException("The resumed simulation clock did not advance.");
+        CheckKeeps("After 3000 resumed ticks");
+        Console.WriteLine("Resumed game clock advanced from {0} to {1}.",before,Economy().Clock);
     }
     internal void CheckOpening()
     {

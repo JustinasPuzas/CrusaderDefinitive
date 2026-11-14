@@ -11,7 +11,7 @@ using HarmonyLib;
 using Steamworks;
 using UnityEngine;
 
-[BepInPlugin("local.crusader.sixkeepssteam", "Six Keeps Steam Co-op", "1.1.0")]
+[BepInPlugin("local.crusader.sixkeepssteam", "Six Keeps Steam Co-op", "1.1.1")]
 public sealed class SteamWideLobby : BaseUnityPlugin
 {
     void Awake()
