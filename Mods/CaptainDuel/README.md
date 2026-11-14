@@ -18,6 +18,12 @@ The survey includes allies within 64 tiles on each map axis and keeps a courtyar
 
 The adaptive March Marshal builds from his own economy. Lords running the game’s native AI follow their castle blueprints. Their existing walls, gates and towers can contribute to the shared perimeter. The Captain pays for his additions.
 
+For two humans against four custom lords, place the elected leader and one teammate at close starts on the enemy team. Put each of the other two more than 64 tiles away from both nearby keeps on at least one axis. All four can still trade and support each other. Both human players command their own settlements.
+
+The leader builds his side first while the native ally builds its own castle blueprint. Where the two castles meet, the leader counts the ally’s walls, gates and towers toward the perimeter and pays for the missing sections from his own settlement. If stone runs low and a lord inside the enclosure has a quarry, the leader can ask that lord for five blocks through the game’s ally menu. The native lord decides whether to send them. This works with prebuilt castles on or off. The amount each lord contributes depends on its blueprint and the terrain.
+
+After peace ends, the leader can send up to 30 of his own troops to an allied CPU keep under attack. He keeps a home guard and can recall the detachment if his own keep is in danger. When the attackers leave, the detachment guards the ally while it rebuilds. The leader checks the walls, gates and towers seen near that keep before the fight and releases the troops after the defenses are back and the area has stayed quiet. During relief he offers surplus stone, wood and food through the ordinary game commands, and skips that ally when inviting lords on a siege. His available soldiers, stocks and treasury determine how much help he can give.
+
 ## Private match with a friend
 
 Both players need the same mod and the Windows 2.8.2 game. On your friend's computer, extract the mod ZIP into a folder, exit Crusader and run **Install Captain Duel.cmd**. Launch Crusader normally on each PC and open **Private Captain 2v1** on the main menu (F8).

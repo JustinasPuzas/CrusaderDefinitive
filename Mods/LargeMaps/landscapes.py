@@ -12,6 +12,9 @@ RIVER, FORD, DIRT, SAND, SCRUB = 14, 15, 18, 11, 341
 
 def battlefield(style, seed, width, starts, defenders):
     """Return editor stamps and witness tiles to verify in the saved map."""
+    if style == "twinwall":
+        from Mods.LargeMaps.twinwall import march
+        return march(seed, width, starts)
     if style == "thornwatch":
         from Mods.LargeMaps.thornwatch import marches
         return marches(seed, width, starts)

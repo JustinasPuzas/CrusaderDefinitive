@@ -11,11 +11,13 @@ using Steamworks;
 using UnityEngine;
 using CrusaderDE;
 
-[BepInPlugin("local.crusader.lobbysync", "Crusader Lobby Sync", "1.1.0")]
+[BepInPlugin("local.crusader.lobbysync", "Crusader Lobby Sync", "1.2.0")]
 public sealed class CrusaderLobbySync : BaseUnityPlugin
 {
     internal static string Folder;
     internal static string LocalHash, Summary;
+    internal static string WideHash;
+    internal static readonly HashSet<string> Maps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     static Harmony hooks;
 
     void Awake()
@@ -24,9 +26,37 @@ public sealed class CrusaderLobbySync : BaseUnityPlugin
         string[] offer = File.ReadAllLines(Path.Combine(Folder, "offer.txt"));
         LocalHash = offer[0];
         Summary = offer[1];
+        string wide = Path.Combine(Folder, "wide-offer.txt");
+        WideHash = File.Exists(wide) ? File.ReadAllText(wide).Trim() : "";
+        string maps = Path.Combine(Folder, "wide-maps.txt");
+        if (File.Exists(maps)) foreach (string name in File.ReadAllLines(maps)) Maps.Add(name);
         hooks = new Harmony("local.crusader.lobbysync");
         hooks.PatchAll(typeof(CrusaderLobbySync).Assembly);
         Logger.LogInfo("Lobby sync ready for " + Summary);
+    }
+}
+
+[HarmonyPatch(typeof(FRONT_Multiplayer), "Update")]
+internal static class LobbyMapSelection
+{
+    internal static Platform_Multiplayer.MPLobby Front;
+    static FileHeader header;
+
+    static void Postfix(FRONT_Multiplayer __instance, FileHeader ___selectedMPHeader)
+    {
+        Front = __instance.currentLobby;
+        header = ___selectedMPHeader;
+    }
+
+    internal static string Selected(Platform_Multiplayer.MPLobby lobby)
+    {
+        foreach (string file in new[] { lobby.mapFileName, lobby.mapName,
+                Front != null && Front.id == lobby.id && header != null ? header.fileName : null }) {
+            if (String.IsNullOrEmpty(file)) continue;
+            string name = Path.GetFileNameWithoutExtension(file);
+            if (CrusaderLobbySync.Maps.Contains(name)) return name;
+        }
+        return "";
     }
 }
 
@@ -97,7 +127,8 @@ public sealed class LobbyTransfer : MonoBehaviour
     int total;
     float warningUntil;
     const string MemberKey = "cml_loaded_v1";
-    static string Local { get { return CrusaderLobbySync.LocalHash; } }
+    string scenario = "", published = "", wireOffer = "", memberHash = null;
+    string Local { get { return scenario.Length == 0 ? CrusaderLobbySync.LocalHash : CrusaderLobbySync.WideHash; } }
     static string Folder { get { return CrusaderLobbySync.Folder; } }
 
     void Awake() { Instance = this; }
@@ -132,33 +163,58 @@ public sealed class LobbyTransfer : MonoBehaviour
         } catch (Exception e) { Fail(e); }
     }
 
+    static Platform_Multiplayer.MPLobby ActiveLobby(Platform_Multiplayer mp)
+    {
+        if (mp == null || FatControler.currentScene != Enums.SceneIDS.FrontEnd) return null;
+        var active = mp.GetActiveLobby();
+        if (active != null && active.id.IsValid()) return active;
+        var front = LobbyMapSelection.Front;
+        if (front == null || !front.id.IsValid()) return null;
+        for (int i = 0; i < SteamMatchmaking.GetNumLobbyMembers(front.id); ++i)
+            if (SteamMatchmaking.GetLobbyMemberByIndex(front.id, i) == SteamUser.GetSteamID()) return front;
+        return null;
+    }
+
     void PollLobby()
     {
         var mp = Platform_Multiplayer.Instance;
-        var active = mp == null ? null : mp.GetActiveLobby();
+        var active = ActiveLobby(mp);
         var id = active == null ? new CSteamID(0) : active.id;
         var leader = active == null ? new CSteamID(0) : SteamMatchmaking.GetLobbyOwner(id);
         bool hosting = active != null && active.isHost && leader == SteamUser.GetSteamID();
         if (id != lobby || leader != owner || hosting != host) {
             StopTransfer();
             lobby = id; owner = leader; offered = ""; note = ""; cancelled = false; autoPending = false;
+            scenario = ""; published = ""; wireOffer = ""; memberHash = null;
             host = hosting;
-            if (active != null) SteamMatchmaking.SetLobbyMemberData(id, MemberKey, Local);
-            if (host) {
+        }
+        if (active == null) return;
+        if (host) {
+            scenario = LobbyMapSelection.Selected(active);
+            string offer = scenario.Length == 0 ? Local : "w2:" + Local + ":" + scenario;
+            if (offer != published) {
+                StopTransfer();
                 SteamMatchmaking.SetLobbyData(id, SummaryKey, CrusaderLobbySync.Summary);
-                SteamMatchmaking.SetLobbyData(id, OfferKey, Local);
+                if (SteamMatchmaking.SetLobbyData(id, OfferKey, offer)) published = offer;
             }
         }
-        if (active == null || host) return;
-        string value = SteamMatchmaking.GetLobbyData(id, OfferKey);
-        if (value != offered) {
+        string value = host ? published : SteamMatchmaking.GetLobbyData(id, OfferKey);
+        if (!host && value != wireOffer) {
             StopTransfer();
-            offered = Hash.IsMatch(value) ? value : "";
+            wireOffer = value;
+            string[] fields = value.Split(':');
+            scenario = fields.Length == 3 && fields[0] == "w2" ? fields[2] : "";
+            string signature = scenario.Length > 0 ? fields[1] : value;
+            offered = Hash.IsMatch(signature) ? signature : "";
             description = SteamMatchmaking.GetLobbyData(id, SummaryKey);
             cancelled = false;
             note = "";
             autoPending = Mismatch();
             if (autoPending) mp.SetMemberReadyState(false);
+        }
+        if (memberHash != Local) {
+            SteamMatchmaking.SetLobbyMemberData(id, MemberKey, Local);
+            memberHash = Local;
         }
         if (autoPending && CurrentOffer()) {
             autoPending = false;
@@ -166,7 +222,7 @@ public sealed class LobbyTransfer : MonoBehaviour
         }
     }
 
-    bool Mismatch() { return !host && offered.Length == 64 && offered != Local; }
+    bool Mismatch() { return !host && (scenario.Length > 0 && offered.Length == 0 || offered.Length == 64 && offered != Local); }
     string TrustFile()
     {
         return Path.Combine(Folder, "trusted-" + SteamUser.GetSteamID().m_SteamID + "-" + owner.m_SteamID + ".txt");
@@ -175,10 +231,10 @@ public sealed class LobbyTransfer : MonoBehaviour
     bool CurrentOffer()
     {
         var mp = Platform_Multiplayer.Instance;
-        var active = mp == null ? null : mp.GetActiveLobby();
-        return !restarting && Mismatch() && FatControler.currentScene == Enums.SceneIDS.FrontEnd
+        var active = ActiveLobby(mp);
+        return !restarting && offered.Length == 64 && Mismatch() && FatControler.currentScene == Enums.SceneIDS.FrontEnd
             && active != null && active.id == lobby && SteamMatchmaking.GetLobbyOwner(lobby) == owner
-            && SteamMatchmaking.GetLobbyData(lobby, OfferKey) == offered;
+            && SteamMatchmaking.GetLobbyData(lobby, OfferKey) == wireOffer;
     }
     internal bool CanReady()
     {
@@ -192,13 +248,14 @@ public sealed class LobbyTransfer : MonoBehaviour
     {
         PollLobby();
         if (!host || lobby.m_SteamID == 0) return true;
+        if (scenario.Length != 0 && Local.Length == 0) return false;
         int members = SteamMatchmaking.GetNumLobbyMembers(lobby);
         for (int i = 0; i < members; ++i) {
             var peer = SteamMatchmaking.GetLobbyMemberByIndex(lobby, i);
             if (peer == SteamUser.GetSteamID()) continue;
             string loaded = SteamMatchmaking.GetLobbyMemberData(lobby, peer, MemberKey);
             // Preserve ordinary play with friends who haven't installed the loader.
-            if (loaded.Length != 0 && loaded != Local) {
+            if ((scenario.Length != 0 || loaded.Length != 0) && loaded != Local) {
                 warningUntil = Time.realtimeSinceStartup + 6;
                 return false;
             }
@@ -266,7 +323,7 @@ public sealed class LobbyTransfer : MonoBehaviour
 
     void Serve(CSteamID peer, int offset)
     {
-        if (sending == null) sending = File.OpenRead(Path.Combine(Folder, "out.zip"));
+        if (sending == null) sending = File.OpenRead(Path.Combine(Folder, scenario.Length == 0 ? "out.zip" : "wide.zip"));
         int size = checked((int)sending.Length);
         if (size > Limit || offset < 0 || offset >= size || offset % Block != 0) return;
         int length = Math.Min(Block, size - offset);
@@ -319,15 +376,19 @@ public sealed class LobbyTransfer : MonoBehaviour
 
     void OnGUI()
     {
+        if (host && scenario.Length != 0 && Local.Length == 0)
+            GUI.Box(new Rect(12, 45, 530, 52), "Close Crusader, then choose Host 1600 through Steam in the loader.");
         if (host && Time.realtimeSinceStartup < warningUntil)
             GUI.Box(new Rect(12, 45, 395, 40), "Waiting for your friend to sync mods and rejoin.");
         if (!Mismatch() || cancelled || restarting || FatControler.currentScene != Enums.SceneIDS.FrontEnd) return;
         GUILayout.BeginArea(new Rect(Math.Max(8, (Screen.width - 440) / 2), 35, 440, 235), GUI.skin.box);
-        GUILayout.Label("Lobby mods · " + SteamFriends.GetFriendPersonaName(owner));
+        GUILayout.Label((scenario.Length == 0 ? "Lobby mods" : scenario) + " · " + SteamFriends.GetFriendPersonaName(owner));
         GUILayout.Label(description);
-        if (download == null) {
+        if (scenario.Length > 0 && offered.Length == 0) {
+            GUILayout.Label("Waiting for the host to enable the 1600 scenario in their loader.");
+        } else if (download == null) {
             GUILayout.Label(note.Length == 0 ? "Syncing runs this host's plugins on your PC. Crusader will restart and rejoin." : note);
-            if (GUILayout.Button("Sync once")) { try { Begin(); } catch (Exception e) { Fail(e); } }
+            if (GUILayout.Button(scenario.Length == 0 ? "Sync once" : "Install scenario and rejoin")) { try { Begin(); } catch (Exception e) { Fail(e); } }
             if (GUILayout.Button("Always sync with this host")) {
                 try {
                     if (CurrentOffer()) { File.WriteAllText(TrustFile(), ""); Begin(); }

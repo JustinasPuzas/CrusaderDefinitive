@@ -24,12 +24,12 @@ public sealed unsafe partial class Captain
     private static bool StandingWall(E.LogicDebugInfo cell)
     { return cell.wall_gfx_layer!=0 && cell.height_layer>cell.default_height_layer; }
 
-    private bool TrySharedCurtain(int tick,List<Building> buildings)
+    private bool TrySharedCurtain(int tick,List<Building> buildings,E.PlayStateReturnData* hud)
     {
-        var keeps=buildings.Where(b=>alliedLords.Contains(b.Owner) && b.Type>=40 && b.Type<=44);
+        var keeps=AlliedKeeps(buildings,hud);
         shared=TeamEnclosure.Plan(home,keeps,enemy,buildings,Terrain);
         if(shared==null) return false;
-        curtain=shared.WorkFor(seat,new[]{seat}).Select(LocalSite).ToList();
+        curtain=CurtainWork().Select(LocalSite).ToList();
         Log(tick,"Team enclosure for seats "+String.Join(", ",shared.Keeps.Select(k=>k.Owner))+
             " with "+shared.NaturalTiles+" terrain tiles, "+shared.ExistingWallTiles+
             " allied fortification tiles and "+curtain.Count(s=>s.Mapper==110)+" tower sites.");
@@ -38,10 +38,20 @@ public sealed unsafe partial class Captain
     private static Site LocalSite(TeamEnclosure.Site p)
     {return new Site{X=p.X,Y=p.Y,EndX=p.EndX,EndY=p.EndY,Mapper=p.Mapper,TowerAccess=p.TowerAccess};}
 
+    private IEnumerable<TeamEnclosure.Site> CurtainWork()
+    {
+        var work=shared.WorkFor(seat,new[]{seat});
+        // Build our side first. Let native allies work through their own AIVs
+        // before we check their side for gaps. Gates and tower access keep priority.
+        return work.OrderBy(s=>s.Mapper==25 && !s.TowerAccess && shared.Keeps.Any(k=>
+            k.Owner!=seat && Math.Max(Math.Abs(s.X-k.X),Math.Abs(s.Y-k.Y)) <
+                Math.Max(Math.Abs(s.X-home.X),Math.Abs(s.Y-home.Y))));
+    }
+
     private void RefreshCurtain()
     {
         var existing=curtain.ToDictionary(s=>Tuple.Create(s.X,s.Y,s.Mapper));
-        curtain=shared.WorkFor(seat,new[]{seat}).Select(p=>{
+        curtain=CurtainWork().Select(p=>{
             Site s;
             return existing.TryGetValue(Tuple.Create(p.X,p.Y,p.Mapper),out s)?s:LocalSite(p);
         }).ToList();
@@ -100,8 +110,8 @@ public sealed unsafe partial class Captain
     private bool BuildCurtain(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings)
     {
         if (tick<600 || tick%60!=0 || Count(counts,26)==0) return false;
-        var friendlyForts=shared==null ? null : new HashSet<int>(buildings.Where(b=>shared.Keeps.Any(k=>k.Owner==b.Owner) &&
-            (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))).Select(b=>b.Id));
+        var friendlyForts=shared==null ? null : buildings.Where(b=>shared.Keeps.Any(k=>k.Owner==b.Owner) &&
+            (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))).ToDictionary(b=>b.Id,b=>b.Owner);
         if(shared!=null && !enclosed && tick%6000==0) {
             var pending=curtain.Where(s=>s.Mapper==25 && !s.Confirmed).ToList();
             if(pending.Count>0) Log(tick,"Team walls awaiting construction: "+pending.Count+", stone "+hud->resources[4]+
@@ -113,7 +123,7 @@ public sealed unsafe partial class Captain
             bool wall=mapper==25;
             var tile=Terrain(site.X,site.Y);
             bool exists=mapper==27 ? shared!=null && TeamEnclosure.Stair(tile) : wall ? (shared==null ? StandingWall(tile) :
-                StandingWall(tile) && shared.Keeps.Any(k=>k.Owner==tile.wall_owner_layer+1) || friendlyForts.Contains(tile.structure_layer)) :
+                StandingWall(tile) && shared.Keeps.Any(k=>k.Owner==tile.wall_owner_layer+1) || friendlyForts.ContainsKey(tile.structure_layer)) :
                 own.Any(b=>(mapper==110 ? b.Type==74 : TeamEnclosure.Gate(b.Type)) &&
                     Math.Abs(b.X-site.X)<=3 && Math.Abs(b.Y-site.Y)<=3);
             if (exists) {
@@ -149,7 +159,24 @@ public sealed unsafe partial class Captain
             return true;
         }
         bool complete=shared!=null && curtain.Where(s=>s.Mapper!=110 && s.Mapper!=27 && !s.TowerAccess).All(s=>s.Confirmed);
-        if(complete && !enclosed) Log(tick,"Team enclosure complete around "+shared.Keeps.Count+" keeps.");
+        if(complete && !enclosed) {
+            var contributions=new Dictionary<int,int>();
+            foreach(var wallSite in curtain.Where(p=>p.Mapper==25 && !p.TowerAccess)) {
+                var tile=Terrain(wallSite.X,wallSite.Y);
+                int owner;
+                if(!friendlyForts.TryGetValue(tile.structure_layer,out owner) && StandingWall(tile))
+                    owner=tile.wall_owner_layer+1;
+                if(owner!=0 && shared.Keeps.Any(k=>k.Owner==owner))
+                    contributions[owner]=Count(contributions,owner)+1;
+                else {
+                    wallSite.Confirmed=false;
+                    wallSite.Next=tick;
+                    complete=false;
+                }
+            }
+            if(complete) Log(tick,"Team enclosure complete around "+shared.Keeps.Count+" keeps. Standing perimeter tiles by seat: "+
+                String.Join(", ",contributions.OrderBy(pair=>pair.Key).Select(pair=>pair.Key+"="+pair.Value))+".");
+        }
         enclosed=complete;
         return false;
     }

@@ -59,6 +59,10 @@ Optional browser messages connect the page to its surroundings.
 
 ## Play together through Steam
 
+For a 1600 co-op map, both players extract the same **Crusader Mod Loader - Steam.zip** on Windows with Crusader DE 2.8.2. The host opens **Six Keeps Crossing → View guide → Host 1600 through Steam**. This enables the four published battlefields and their enemy lords and launches Crusader. The guest uses **Launch Crusader** in their loader, which adds the lobby map previews before the invite.
+
+Create a private **Multiplayer → Co-op** lobby, select a 1600 user map, and invite the guest. On a fresh setup the guest clicks **Install scenario and rejoin**. The loader activates its bundled battle runtime, maps, and four lords, applies the host's other enabled lobby mods, then restarts Crusader. Keep the lobby open and wait for the guest to rejoin and ready up. Send a fresh invite if Steam refuses re-entry. Choose Iron Warden, Kestrel, Sapper, and March Marshal on the opposing side before starting. Map previews stay in the picker after the session. Exiting restores the guest's original mods and any replaced map.
+
 1. Give your friend **Crusader Mod Loader - Steam.zip** from the release folder. Extract the entire ZIP into a writable folder and open **Crusader Mod Loader.cmd**. Both PCs need Windows Python 3.8 or later with Tk, the .NET Framework 4 x64 compiler, and the same Steam game build.
 2. Choose the host's mods, then use **Launch Crusader** in the loader on **both PCs**. Launching prepares the Steam sync plugin and the list of active files for that run. The friend's library can start empty of enabled mods.
 3. Create a regular **Multiplayer** lobby and invite your friend through Steam. Leave the lobby open while they rejoin. If both setups match, your friend can ready up straight away.

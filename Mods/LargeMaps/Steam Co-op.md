@@ -1,6 +1,6 @@
 # Six Keeps Crossing 1600
 
-Both players need Stronghold Crusader Definitive Edition 2.8.2 on Windows and a separate signed-in Steam account. Extract the same Six Keeps Steam ZIP on each PC. Close the game and double-click **Install Six Keeps.cmd** once.
+Both players need Stronghold Crusader Definitive Edition 2.8.2 on Windows and separate signed-in Steam accounts. Extract the same **Crusader Mod Loader - Steam.zip** on each PC. The host opens **Six Keeps Crossing → View guide → Host 1600 through Steam**. The guest uses **Launch Crusader**. When invited, the guest can choose **Install scenario and rejoin** in the lobby. Keep the lobby open while they restart. With the standalone Six Keeps Steam ZIP, both players can instead run **Install Six Keeps.cmd** once with the game closed and launch through Steam.
 
 1. Start Crusader from Steam. In **Multiplayer**, host a private **Co-op** lobby. Choose **Six Keeps Crossing 1600**, **Reedwater Fords 1600**, **Caravan Wells 1600**, or **Thornwatch Marches 1600** from the user maps. The stock picker shows an 800-wide preview. The tactical battlefield is 1600 wide.
 2. Use the lobby's **Invite** button to invite your friend. In the custom lord picker, add **The Iron Warden**, **The Kestrel**, **The Sapper**, and **The March Marshal** to the opposing side. Each human has their own keep and four archers.

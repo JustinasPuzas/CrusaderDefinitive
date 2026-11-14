@@ -4,6 +4,8 @@ Paint a 1600- or 3200-wide terrain project through a movable 800-wide native edi
 
 ## Play Six Keeps Crossing
 
+For a shared enemy castle in the ordinary Steam game, see [Twinwall March](Twinwall%20March.md). This separate **800-wide** map uses two native castle blueprints. Build its verified package with `py -3 -B Mods/LargeMaps/twinwall_build.py "dist/Twinwall March.zip"`. The experimental 1600 version is kept out of the picker until `--check-wide` confirms real walls beside the keeps.
+
 **Thornwatch Marches** (seed 91) gives the host marsh causeways and the allied keep a raised summit. Trees grow individually and in small stands among stone, scrub and shrubs. The four opponents occupy wooded approaches or rocky spurs. Choose it in **Landscape** or select **Thornwatch Marches 1600** in a Steam lobby.
 
 **Reedwater Fords** has three shallow crossings and groves along the river bends. **Caravan Wells** follows a road between farmable oases with iron at the northern stop and quarry stone at the southern stop. The generator lays down the landscape, reserves routes, places frontier resources and then builds the starting economies. Each allied player in a 2v4 receives two home districts.
@@ -16,11 +18,11 @@ The launcher requires Windows, Python 3 and the installed DE 2.8.2 game. The Iro
 
 ### Play with a friend
 
-For private Steam invites on the 1600 map, install the **Six Keeps Steam 1600** package on both PCs and follow [the Steam lobby instructions](Steam%20Co-op.md). The same tactical battlefield also supports direct LAN play.
+For private Steam invites, share **Crusader Mod Loader - Steam.zip**. Choose **Host 1600 through Steam** in the Six Keeps guide. Your friend can install the scenario from the lobby after launching with the same loader. The same tactical battlefield also supports direct LAN play. [Steam lobby instructions](Steam%20Co-op.md)
 
 To build the shareable Steam package from this checkout, run `py -3 -B Mods/LargeMaps/steam_build.py "dist/Six Keeps Steam 1600.zip"` with the supported game installed. Share one copy of that ZIP with both players so their assets and runtime hashes match.
 
-Both players need the same release and game version. Open **Host Six Keeps Co-op.cmd** and send the printed invite to your friend on the same LAN. They open **Join Six Keeps Co-op.cmd** and paste it. The mod loader also has **Host co-op** and **Join co-op** in the Six Keeps details. The host sends the map, including edits, to the ally. Each player gets their own keep, four archers and their own construction and recruitment controls. Use **Home** to return to your keep. Use **Save** to checkpoint both seats. To resume, host the same size and seed, choose to continue and send the new invite to the same ally.
+Both players need the same release and game version. Open **Host Six Keeps Co-op.cmd** and send the printed invite to your friend on the same LAN. They open **Join Six Keeps Co-op.cmd** and paste it. The mod loader also has **Host LAN co-op** and **Join LAN co-op** in the Six Keeps details. The host sends the map, including edits, to the ally. Each player gets their own keep, four archers and their own construction and recruitment controls. Use **Home** to return to your keep. Use **Save** to checkpoint both seats. To resume, host the same size and seed, choose to continue and send the new invite to the same ally.
 
 Hosting defaults to 1600. To host 3200, run `& ".\Host Six Keeps Co-op.cmd" --size 3200` in PowerShell. Add `--seed 17` to use a different layout. The invite contains the size and seed. This mode uses direct TCP on port 37842. Use `--bind` with the host's LAN or private VPN address to choose a network interface. Steam matchmaking uses a separate game mode.
 

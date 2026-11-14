@@ -158,6 +158,12 @@ class LibraryWindow:
         if name == "play-wide":
             python = Path(sys.executable).with_name("python.exe")
             mode = body.get("mode", "solo")
+            if mode == "steam-host":
+                from steam_scenarios import Release
+                with Release() as release:
+                    release.enable_host(self.install)
+                self.install.launch()
+                return {"message": "Crusader launched. Host a Steam Co-op lobby and select a 1600 user map."}
             if mode not in ("solo", "host", "join"):
                 raise ValueError("Unknown Six Keeps play mode.")
             extra = [] if mode == "solo" else ["--" + mode]

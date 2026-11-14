@@ -1,6 +1,7 @@
 """Complete a Steam lobby download after Unity releases its plugin assemblies."""
 import argparse
 import ctypes
+import json
 from pathlib import Path
 import re
 import sys
@@ -49,11 +50,12 @@ def main():
         apply_pack(install, archive, args.hash)
         try:
             prepare(install)
-            signature = (install.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0]
-            if signature != args.hash:
-                raise ValueError("The installed mods differ from the host's offer.")
             record = session_file(install)
             session = record.read_bytes()
+            offer = "wide-offer.txt" if json.loads(session).get("scenario") else "offer.txt"
+            signature = (install.game / SYNC / offer).read_text(encoding="utf-8").splitlines()[0]
+            if signature != args.hash:
+                raise ValueError("The installed mods differ from the host's offer.")
             folder = install.game / SYNC
             started = folder / "rejoin-process.txt"
             started.unlink(missing_ok=True)

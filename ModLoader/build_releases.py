@@ -6,6 +6,7 @@ import zipfile
 
 from html import escape
 from packages import FRONTIER_LORDS, LIBRARY, MARSHAL_CONTROLLER, ROOT, folder_page, library
+from steam_scenarios import BUNDLE, Release
 from Shared.game import api_sources
 
 
@@ -44,6 +45,8 @@ def build():
               if not p.name.startswith("test_") and p.name != "build_releases.py"]
     loader += [p for p in (ROOT / "ModLoader/web").rglob("*") if p.is_file()]
     captain += [ROOT / "Mods/MarchMarshal" / name for name in ("Marshal.cs", "PeaceClock.cs")]
+    with Release():
+        loader.append(BUNDLE)
     shared = files_in("Shared", {".cs", ".py", ".zip", ".md"})
     lords = files_in("CustomLords", {".lordjson", ".aivjson", ".png"})
     page_dirs = [page for mod in library()[0] for page in

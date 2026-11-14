@@ -300,7 +300,7 @@ function openDetails(key,locations) {
   }
   pad.append(actionButton(mod,"gold"));
   if (mod.action==="play-wide") {
-    for (const [mode,label] of [["host","Host co-op"],["join","Join co-op"]])
+    for (const [mode,label] of [["steam-host","Host 1600 through Steam"],["host","Host LAN co-op"],["join","Join LAN co-op"]])
       pad.append(button(label,"secondary",()=>perform("play-wide",mod.key,{mode,landscape:pad.querySelector("[name=landscape]").value})));
   }
   if (!page) body.append(image);

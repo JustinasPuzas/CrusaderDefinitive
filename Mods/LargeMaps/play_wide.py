@@ -17,14 +17,18 @@ from Shared.game import GAME_NAME, find_game
 from Mods.LargeMaps.landscapes import LANDSCAPES, battlefield
 
 
-def prepare_lords(work):
+def prepare_lords(work, landscape="classic"):
     available = {lord.profile.stem: lord for lord in custom_lords()}
     lines = []
     for name in ("The Captain - Local Duel", "The Iron Warden", "The Kestrel", "The Sapper", "The March Marshal"):
         lord = available.get(name)
         if not lord or not lord.castles:
             raise ValueError("Missing the profile or castle for " + name)
-        lines.append(f"{lord.profile}\t{lord.castles[0]}\n")
+        castle = lord.castles[0]
+        if landscape == "twinwall" and name in ("The Sapper", "The March Marshal"):
+            from Mods.LargeMaps.twinwall import write_wing
+            castle = write_wing(work, castle, name == "The Sapper")
+        lines.append(f"{lord.profile}\t{castle}\n")
     (work / "lords.txt").write_text("".join(lines), encoding="utf-8")
 
 
@@ -55,7 +59,7 @@ def connection(args):
     return None
 
 
-def sites(seed, width):
+def sites(seed, width, landscape="classic"):
     rng = random.Random(seed)
     spread = rng.randint(270, 325)
     front = rng.randint(890, 960)
@@ -64,7 +68,12 @@ def sites(seed, width):
     points=[(765, 774), (rng.randint(415, 470), rng.randint(860, 950)), (front, 800-spread),
             (front, 800+spread), (rear, 665), (rear, 935)]
     mid=width//2
-    return [(mid-35, mid-26)] + [(mid+(x-800)*width//1600, mid+(y-800)*width//1600) for x,y in points[1:]]
+    starts = [(mid-35, mid-26)] + [(mid+(x-800)*width//1600, mid+(y-800)*width//1600) for x,y in points[1:]]
+    if landscape == "twinwall":
+        # The two authored wings meet at a fixed distance in native tiles at every width.
+        bx = starts[4][0]
+        starts[4:] = [(bx, mid-16), (bx, mid+16)]
+    return starts
 
 
 def terrain(seed, width, landscape="classic"):
@@ -74,9 +83,9 @@ def terrain(seed, width, landscape="classic"):
     for y in range(-8, 9):
         half = int((1 - (y / 9) ** 2) ** .5 * 12) + rng.randrange(-1, 2)
         patch.extend((x, y) for x in range(-half, half + 1))
-    for seat, (cx, cy) in enumerate(sites(seed, width)):
+    for seat, (cx, cy) in enumerate(sites(seed, width, landscape)):
         side = -1 if seat < 2 else 1
-        for dy in ([-34, 34] if seat < 2 else [34]):
+        for dy in ([-34, 34] if seat < 2 else [-34] if landscape == "twinwall" and seat == 4 else [34]):
             for x, y in patch:
                 yield 19, cx + side * 29 + x, cy + dy + y, 1
             for x in range(-7,8,3):
@@ -90,7 +99,7 @@ def terrain(seed, width, landscape="classic"):
 
 
 def write_plan(work, seed, width, landscape):
-    starts = sites(seed, width)
+    starts = sites(seed, width, landscape)
     home = list(terrain(seed, width, landscape))
     ground, witnesses = ([], []) if landscape == "classic" else battlefield(landscape, seed, width, starts, 2)
     def rows(name, values):
@@ -108,7 +117,7 @@ def write_plan(work, seed, width, landscape):
         rows("approaches.txt", [(x+141,y+12), (x+12,y+16)])
     rows("witnesses.txt", witnesses)
     (work / "seed.txt").write_text(str(seed), encoding="ascii")
-    (work / "landscape.txt").write_text(LANDSCAPES[landscape], encoding="ascii")
+    (work / "landscape.txt").write_text("Twinwall March" if landscape=="twinwall" else LANDSCAPES[landscape], encoding="ascii")
 
 
 def play(args):
@@ -139,7 +148,7 @@ def play(args):
         cache = Path(os.environ["LOCALAPPDATA"]) / "Crusader Mod Loader" / "Six Keeps Runtime"
         exe = compile_engine(data, work, expanded=True, navigation=True, window=True, width=args.size,
                              cache=cache if peer else None)
-        prepare_lords(work)
+        prepare_lords(work, args.landscape)
         write_plan(work, args.seed, args.size, args.landscape)
         (work / "save-path.txt").write_text(str(saved_game), encoding="utf-8")
         (work / "map-target.txt").write_text(str(map_file), encoding="utf-8")
