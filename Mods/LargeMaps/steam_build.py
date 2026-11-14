@@ -68,22 +68,30 @@ def build(game, stage):
 def finish_package(data, stage):
     plugin = stage / "game/BepInEx/plugins/SixKeepsSteam"
     compile_plugin(data, stage / "game/BepInEx/core", plugin / "SixKeepsSteam.dll")
-    files = sorted(p for p in plugin.rglob("*") if p.is_file() and p.name != "release.txt")
+    # The briefing is local UI text and does not affect compatibility between players.
+    files = sorted(p for p in plugin.rglob("*") if p.is_file() and p.name not in ("release.txt", "SixKeepsBriefing.dll"))
     release = hashlib.sha256(b"".join(hashlib.sha256(p.read_bytes()).digest() for p in files)).hexdigest()
     (plugin / "release.txt").write_text(release, encoding="ascii")
+    add_briefing(data, stage)
     for name in ["Install Six Keeps.cmd", "Install Six Keeps.ps1", "Steam Co-op.md"]:
         shutil.copyfile(HERE / name, stage / name)
     (stage / "manifest.json").write_text(json.dumps({p.relative_to(stage).as_posix():hashlib.sha256(p.read_bytes()).hexdigest()
         for sub in ["game","profile"] for p in (stage/sub).rglob("*") if p.is_file()},indent=2),encoding="ascii")
 
 
-def compile_plugin(data, core, output):
+def add_briefing(data, stage):
+    folder = stage / "game/BepInEx/plugins/SixKeepsSteam"
+    compile_plugin(data, stage / "game/BepInEx/core", folder / "SixKeepsBriefing.dll", [HERE/"SixKeepsBriefing.cs"])
+
+
+def compile_plugin(data, core, output, sources=None):
     refs = [core / "BepInEx.dll", core / "0Harmony.dll"]
     refs += [data / "Managed" / (s+".dll") for s in ["Assembly-CSharp","UnityEngine",
         "UnityEngine.CoreModule","UnityEngine.IMGUIModule","UnityEngine.InputLegacyModule","Noesis.NoesisGUI","com.rlabrecque.steamworks.net"]]
     subprocess.run([str(framework_dir()/"csc.exe"),"/nologo","/target:library","/optimize+","/out:"+str(output)] +
                    ["/r:"+str(r) for r in refs] +
-                   [str(HERE/"SteamWideLobby.cs"), str(HERE/"SteamWideBridge.cs"), str(ROOT/"Shared/Online/SteamLobby.cs")],check=True)
+                   [str(p) for p in (sources or [HERE/"SteamWideLobby.cs", HERE/"SteamWideBridge.cs",
+                                                 ROOT/"Shared/Online/SteamLobby.cs"])],check=True)
 
 
 if __name__ == "__main__":
