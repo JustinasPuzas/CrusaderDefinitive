@@ -1,13 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Crusader.Game;
 using E = EngineInterface;
 
 public sealed unsafe partial class Captain
 {
-    private int orderPhase, orderX, orderY, lastOrder;
-    private int[] orderUnits = new int[0];
-    private int[] targetUnits = new int[0];
+    private int orderX, orderY, lastOrder;
+    private TroopOrder activeOrder;
+    private int orderPhase { get { return activeOrder == null ? 0 : activeOrder.NextPhase; } }
     private bool siegeSeen, siegeRepelled, counterOrdered, counterArrived;
     private int lastThreat, peakThreat, previousConfirmed;
     private string orderName;
@@ -20,47 +21,36 @@ public sealed unsafe partial class Captain
     private void Order(int tick, string name, IEnumerable<Soldier> troops, int x, int y, int[] targets)
     {
         var force = troops.ToList();
-        orderUnits = force.Select(u => u.Id).OrderBy(id => id).ToArray();
-        if (orderUnits.Length == 0) return;
-        orderX = x; orderY = y; orderName = name; targetUnits = targets;
-        orderPhase = 1;
+        if (force.Count == 0) return;
+        activeOrder = new TroopOrder(seat, force, x, y, targets);
+        orderX = x; orderY = y; orderName = name;
         orderSerials = force.ToDictionary(u => u.Id, u => u.Serial);
         startDistances = force.ToDictionary(u => u.Serial, u => u.Distance(x,y));
         observations = 0;
         lastOrder = tick;
-        Log(tick, name + ": ordering " + orderUnits.Length + " troops to " + x + "," + y);
+        Log(tick, name + ": ordering " + force.Count + " troops to " + x + "," + y);
     }
     private void AdvanceOrder(int tick, E.PlayStateReturnData* hud, int* selected)
     {
-        // Same box-select / release and right-click transitions as the human UI.
-        fixed (int* group = orderUnits) fixed (int* targets = targetUnits)
-        {
-            int phase = orderPhase++;
-            if (phase == 1) {
-                E.DLL_TroopSelection(1, false, false, 0, null, false, false, 0,null,10,10,false,orderUnits.Length,group);
-            } else if (phase == 2 || phase == 3) {
-                E.DLL_TroopSelection(phase, false,false,orderUnits.Length,group,true,phase == 2,0,null,200,200,false,0,null);
-                MouseX = orderX; MouseY = orderY;
-            } else if (phase == 5 || phase == 6) {
-                if (phase == 5) {
-                    previousConfirmed = 0;
-                    for (int i=0; i<hud->numSelectedChimps; i++) {
-                        uint serial;
-                        if (!orderSerials.TryGetValue(selected[2*i],out serial)) continue;
-                        previousConfirmed++;
-                        if (orderName == "Counterattack") expeditionMembers.Add(serial);
-                    }
-                }
-                E.DLL_TroopSelection(0,phase==5,phase==6,0,null,false,false,targetUnits.Length,targets,220,220,false,0,null);
-            } else if (phase == 8) {
-                Log(tick, orderName + ": game selected " + previousConfirmed + " troops");
-                if (orderName == "Counterattack" && previousConfirmed > 0) {
-                    counterOrdered = true;
-                    dispatched = previousConfirmed;
-                }
-                MouseX = MouseY = -1;
-                orderPhase = 0;
+        if (activeOrder.NextPhase == 5) {
+            previousConfirmed = 0;
+            for (int i = 0; i < hud->numSelectedChimps; i++) {
+                uint serial;
+                if (!orderSerials.TryGetValue(selected[2*i], out serial)) continue;
+                previousConfirmed++;
+                if (orderName == "Counterattack") expeditionMembers.Add(serial);
             }
+        }
+        activeOrder.Advance();
+        MouseX = activeOrder.MouseX;
+        MouseY = activeOrder.MouseY;
+        if (activeOrder.Complete) {
+            Log(tick, orderName + ": game selected " + previousConfirmed + " troops");
+            if (orderName == "Counterattack" && previousConfirmed > 0) {
+                counterOrdered = true;
+                dispatched = previousConfirmed;
+            }
+            activeOrder = null;
         }
     }
     private void Tactics(int tick, List<Soldier> troops, List<Building> buildings)

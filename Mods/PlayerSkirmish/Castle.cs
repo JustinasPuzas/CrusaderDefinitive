@@ -88,7 +88,7 @@ public sealed unsafe partial class Captain
             int cost=wall?1:10;
             if(hud->resources[4]<cost) {
                 if(hud->gold>(threatCount>=8?220:140) && tick%180==0) {
-                    Command(Enums.GameActionCommand.BuyGoods,0,4);
+                    playerOrders.Buy(Enums.Goods.STORED_STONE_BLOCKS);
                     return true;
                 }
                 continue;

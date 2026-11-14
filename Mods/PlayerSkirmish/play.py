@@ -9,7 +9,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
-from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, find_game, framework_dir
+from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, find_game, framework_dir
 
 
 def main():
@@ -41,7 +41,7 @@ def main():
         refs = [framework / "System.Web.Extensions.dll"]
         refs += [data / "Managed" / (name + ".dll") for name in MANAGED]
         cmd = [str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/optimize+", "/out:" + str(exe)]
-        subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(ROOT / "Shared/Battlefield.cs")] + [str(p) for p in sorted(HERE.glob("*.cs"))], check=True)
+        subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(p) for p in api_sources(offline=True)] + [str(p) for p in sorted(HERE.glob("*.cs"))], check=True)
         for name in ["The Iron Warden.lordjson", "Iron Gate.aivjson"]:
             (work / name).write_bytes((ROOT / "CustomLords/Hard Lords/The Iron Warden" / name).read_bytes())
         log = work / "match.json"

@@ -4,7 +4,8 @@ using System.Linq;
 using System.Collections.Generic;
 using System.Web.Script.Serialization;
 using E = EngineInterface;
-using Action = Enums.GameActionCommand;
+using Crusader.Game;
+using Goods = Enums.Goods;
 
 public sealed unsafe partial class Captain
 {
@@ -24,22 +25,23 @@ public sealed unsafe partial class Captain
     private int lastSummary, highestArmy;
     private readonly Random placement = new Random(438);
     private static readonly Plan[] plans = {
-        new Plan(80, 19, "granary", 1, 12), new Plan(77, 26, "market", 1, 18),
-        new Plan(86, 8, "mercenary post", 1, 20), new Plan(51, 3, "woodcutter", 8, 34),
-        new Plan(54, 1, "hovel", 8, 24), new Plan(72, 32, "orchard", 8, 55),
-        new Plan(90, 5, "iron mine", 5, 65), new Plan(78, 7, "hunter", 4, 35),
-        new Plan(56, 20, "quarry", 2, 65), new Plan(55, 4, "ox tether", 3, 28)
+        new Plan("granary", 1, 12), new Plan("market", 1, 18), new Plan("post", 1, 20),
+        new Plan("woodcutter", 8, 34), new Plan("hovel", 8, 24), new Plan("orchard", 8, 55),
+        new Plan("iron", 5, 65), new Plan("hunter", 4, 35), new Plan("quarry", 2, 65), new Plan("ox", 3, 28)
     };
     private sealed class Plan
     {
-        public readonly int Mapper, Type, Goal, Radius;
+        public readonly BuildOption Building;
+        public readonly int Type, Goal, Radius;
         public readonly string Name;
-        public Plan(int mapper, int type, string name, int goal, int radius)
-        { Mapper = mapper; Type = type; Name = name; Goal = goal; Radius = radius; }
-    }
-    private static void Command(Action action, int arg, int value)
-    {
-        E.DLL_GameAction((int)action, arg, value, 0);
+        public Plan(string key, int goal, int radius)
+        {
+            Building = BuildOption.Find(key);
+            Type = (int)Building.Structure;
+            Goal = goal;
+            Radius = radius;
+            Name = Building.DisplayName;
+        }
     }
     private void Log(int tick, string message)
     {
@@ -75,26 +77,25 @@ public sealed unsafe partial class Captain
             int y = home.Y + placement.Next(-radius, radius + 1);
             lastTrial[p.Type] = tick;
             trials[p.Type] = attempt + 1;
-            if (Reserved(x,y)) continue;
+            if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y)) continue;
             var ground=Terrain(x,y);
             if (ground.structure_layer!=0 || (p.Type==32 && ground.town_oasis==0)) continue;
-            E.DLL_StartMapAction(p.Mapper);
-            E.DLL_MapAction(p.Mapper, x, y, 0, seat, true, false, 1);
+            playerOrders.Build(p.Building, x, y);
             return;
         }
     }
     private void Economy(int tick, E.PlayStateReturnData* hud)
     {
         if (Count(counts,26) == 0) return;
-        if (hud->resources[6] >= 5) Command(Action.SellGoods, 0, 6);
-        if (hud->resources[4] > 15) Command(Action.SellGoods, 0, 4);
-        if (hud->resources[2] > 40) Command(Action.SellGoods, 0, 2);
-        else if (hud->resources[2] < 20 && hud->gold > 220 && tick < 28000) Command(Action.BuyGoods, 0, 2);
-        if (hud->total_food < 24 && hud->gold > 35) Command(Action.BuyGoods, 0, 10);
+        if (hud->resources[6] >= 5) playerOrders.Sell(Goods.STORED_IRON_INGOTS);
+        if (hud->resources[4] > 15) playerOrders.Sell(Goods.STORED_STONE_BLOCKS);
+        if (hud->resources[2] > 40) playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
+        else if (hud->resources[2] < 20 && hud->gold > 220 && tick < 28000) playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
+        if (hud->total_food < 24 && hud->gold > 35) playerOrders.Buy(Goods.STORED_FOOD_BREAD);
         // Buy a second food type before raising taxes. Lower taxes if people start leaving.
-        if (hud->resources[11] < 4 && hud->gold > 180) Command(Action.BuyGoods, 0, 11);
+        if (hud->resources[11] < 4 && hud->gold > 180) playerOrders.Buy(Goods.STORED_FOOD_CHEESE);
         int tax = hud->popularity < 65 ? 3 : hud->popularity > 85 ? 9 : 6;
-        if (hud->tax_rate != tax) Command(Action.SetTaxRate, home.Id, tax);
+        if (hud->tax_rate != tax) playerOrders.SetTax(home, tax);
         if (!hasEconomy && hud->population >= 15 && Count(counts,3) >= 2 && hud->total_food > 0)
         {
             hasEconomy = true;

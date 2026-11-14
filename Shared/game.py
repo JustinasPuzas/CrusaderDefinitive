@@ -32,3 +32,16 @@ def default_profile():
 
 def framework_dir():
     return Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319"
+
+
+def api_sources(*, offline=False, online=False, steam=False):
+    """C# sources to compile into a Windows x64 mod or its simulation helper."""
+    shared = ROOT / "Shared"
+    sources = [shared / "Battlefield.cs", *sorted((shared / "Game").glob("*.cs"))]
+    if offline:
+        sources.extend(sorted((shared / "Offline").glob("*.cs")))
+    if online:
+        sources.append(shared / "Online/OrderBatch.cs")
+    if steam:
+        sources.append(shared / "Online/SteamLobby.cs")
+    return sources

@@ -32,7 +32,6 @@ public sealed class CaptainDuelPlugin : BaseUnityPlugin
     internal static DuelWire Wire;
     internal static SkirmishRoster Roster;
     private static Process peer;
-    private const string NativeHash="fbcb93195fc7efca9bdac5204852efdd76f9818f59a6711750d77c9cef2831e2";
 
     private void Awake()
     {
@@ -42,7 +41,7 @@ public sealed class CaptainDuelPlugin : BaseUnityPlugin
         using(var stream=File.OpenRead(Path.Combine(Data,"Plugins/x86_64/CrusaderDE.dll")))
         using(var sha=SHA256.Create())
         {
-            if (!String.Equals(BitConverter.ToString(sha.ComputeHash(stream)).Replace("-",""),NativeHash,StringComparison.OrdinalIgnoreCase))
+            if (!String.Equals(BitConverter.ToString(sha.ComputeHash(stream)).Replace("-",""),Crusader.Game.GameBuild.NativeSha256,StringComparison.OrdinalIgnoreCase))
             { Notice="Captain Duel needs Crusader DE 2.8.2."; Logger.LogWarning(Notice); return; }
         }
         var patches=new Harmony("local.captain.duel");

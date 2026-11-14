@@ -12,7 +12,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[1]))
-from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, default_profile, find_game, framework_dir
+from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, default_profile, find_game, framework_dir
 from Shared.bepinex import get_loader
 
 PLUGIN = Path("BepInEx/plugins/CaptainDuel")
@@ -59,8 +59,8 @@ def build(data, files, stage):
     extra = [managed / (n + ".dll") for n in ["UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule", "com.rlabrecque.steamworks.net"]]
     captain = [ROOT / "Mods/PlayerSkirmish" / (n + ".cs") for n in ["Captain", "Commands", "Orders", "Strategy", "Castle", "WarRoom"]]
     for name, refs, sources, options in [
-        ("CaptainDuel.dll", game_refs + extra + libs, [HERE / n for n in ["Host.cs", "TeamGame.cs", "TeamMenu.cs", "PrivateLobby.cs", "SteamCaptain.cs", "SteamOrders.cs"]] + [ROOT / "Shared/Battlefield.cs"], ["/target:library"]),
-        ("CaptainPeer.exe", game_refs + [fw / "System.Web.Extensions.dll"], [HERE / "Peer.cs", ROOT / "Shared/Battlefield.cs"] + captain, []),
+        ("CaptainDuel.dll", game_refs + extra + libs, [HERE / n for n in ["Host.cs", "TeamGame.cs", "TeamMenu.cs", "PrivateLobby.cs", "SteamCaptain.cs", "SteamOrders.cs"]] + api_sources(online=True, steam=True), ["/target:library"]),
+        ("CaptainPeer.exe", game_refs + [fw / "System.Web.Extensions.dll"], [HERE / "Peer.cs"] + api_sources(online=True) + captain, []),
     ]:
         output = stage / name
         command = [str(fw / "csc.exe"), "/nologo", "/unsafe", "/optimize+", "/platform:x64", "/out:" + str(output)]
