@@ -12,7 +12,8 @@ let preset = "2v4";
 let landscape = "classic";
 const features = {
   reedwater: {name:"Reedwater Fords",summary:"Three shallow crossings link the banks. Look for farmland and timber along the river bends."},
-  caravan: {name:"Caravan Wells",summary:"Follow the road to the two oases. The northern stop has iron and the southern stop has quarry stone."}
+  caravan: {name:"Caravan Wells",summary:"Follow the road to the two oases. The northern stop has iron and the southern stop has quarry stone."},
+  thornwatch: {name:"Thornwatch Marches",summary:"Keep 1 holds the marsh causeways. Keep 2 stands on a flat hilltop. Scattered trees and scrub fill the open country."}
 };
 
 function draw() {
@@ -20,7 +21,7 @@ function draw() {
   const detail = features[landscape] || layout;
   document.querySelector("#title").textContent = detail.name;
   document.querySelector("#summary").textContent = detail.summary;
-  document.querySelector("#feature").textContent = landscape==="caravan"?"Show deposits":"Show crossings";
+  document.querySelector("#feature").textContent = landscape==="thornwatch"?"Show defenses":landscape==="caravan"?"Show deposits":"Show crossings";
   document.querySelector("#first").textContent = layout.sides[0];
   document.querySelector("#second").textContent = layout.sides[1];
   pen.clearRect(0,0,420,340);
@@ -36,7 +37,20 @@ function draw() {
   for(let i=-800;i<=1600;i+=60) {
     pen.beginPath();pen.moveTo(i,0);pen.lineTo(i+800,800);pen.moveTo(i,0);pen.lineTo(i-800,800);pen.stroke();
   }
-  if (landscape==="caravan") {
+  if (landscape==="thornwatch") {
+    if (crossings.checked) {
+      const [mx,my]=layout.seats[0], [hx,hy]=layout.seats[1];
+      for(const offset of [0,Math.PI]) {
+        pen.beginPath();pen.ellipse(mx,my,92,67,0,.29+offset,2.85+offset);
+        pen.strokeStyle="#829164";pen.lineWidth=22;pen.stroke();
+        pen.strokeStyle="#628983";pen.lineWidth=8;pen.stroke();
+      }
+      for(const r of [54,41,30]) {
+        pen.beginPath();pen.ellipse(hx,hy,r,r*.74,0,0,Math.PI*2);
+        pen.lineWidth=4;pen.strokeStyle="#c5ac82";pen.stroke();
+      }
+    }
+  } else if (landscape==="caravan") {
     pen.beginPath();pen.moveTo(120,440);pen.quadraticCurveTo(260,380,380,290);
     pen.quadraticCurveTo(354,400,374,513);pen.quadraticCurveTo(520,490,670,402);
     pen.lineWidth=14;pen.strokeStyle="#b4936f";pen.stroke();

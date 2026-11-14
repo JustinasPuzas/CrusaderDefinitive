@@ -119,6 +119,14 @@ internal sealed unsafe class SkirmishMap : NativeMapSession
             if (E.DLL_LoadSaveGame(p, filename.Length, (byte*)&data, true) <= 0 || data.mapSize != Width)
                 throw new InvalidDataException("The editor could not reopen the generated map.");
         CheckTerrain();
+        foreach(int[] plateau in plan.Where(p=>p[0]==24)) {
+            E.LogicDebugInfo summit=new E.LogicDebugInfo(), plain=new E.LogicDebugInfo();
+            E.DLL_GetLayerDebug(plateau[1],plateau[2],(byte*)&summit);
+            E.DLL_GetLayerDebug(plateau[1]+64,plateau[2],(byte*)&plain);
+            if(summit.default_height_layer<=plain.default_height_layer)
+                throw new InvalidDataException("The saved castle platform is level with the outer road.");
+            Console.WriteLine("Saved castle platform height {0}, outer road {1}.",summit.default_height_layer,plain.default_height_layer);
+        }
         var setup = E.initMultiplayerGame(true, new byte[0]);
         setup.advanced_skirmish_options = 1;
         setup.starting_goods_level = 1;
@@ -163,7 +171,9 @@ internal sealed unsafe class SkirmishMap : NativeMapSession
                 E.DLL_GetLayerDebug(x, y, (byte*)&info);
                 int f = info.logic_layer;
                 Tile t = 0;
-                if ((f & 0x8000) != 0 && (f & (0x10 | 0x20 | 0x80 | 0x400 | 0x1000 | 0x20000 | 0x80000 | 0x100000)) == 0)
+                bool elevated = info.default_height_layer>8 && info.path_connection_layer>0 && info.path_linkage_layer!=0;
+                int blocked = 0x10 | 0x20 | 0x80 | 0x1000 | 0x20000 | 0x80000 | 0x100000;
+                if (((f & 0x8000) != 0 && (f & 0x400)==0 || elevated) && (f & blocked)==0)
                     t |= Tile.Open;
                 if ((info.logic2_layer & 16) != 0 && (t & Tile.Open) != 0) t |= Tile.Farm;
                 if ((f & 0x1000) != 0) t |= Tile.Wood;

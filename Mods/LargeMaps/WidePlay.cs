@@ -304,12 +304,18 @@ internal sealed class WidePlay : Form
         int flags=tile.logic_layer;
         if((flags&0x200000)!=0) return 0x85adaa;
         if((flags&0x100000)!=0) return 0x487d88;
-        if((flags&0x1000)!=0) return 0x49683e;
+        if((flags&0x20000000)!=0) return 0x798b69;
+        if((flags&0x1000)!=0) return (tile.organism_layer%3==0)?0x405e39:0x49683e;
+        if(tile.organism_layer>0 && (flags&0xa0000)==0) return 0x82885e;
         if((flags&0x20000)!=0) return 0xa19986;
         if((flags&0x80000)!=0) return 0x715758;
         if((tile.logic2_layer&16)!=0) return 0x9daa67;
         if((tile.logic2_layer&128)!=0) return 0xb7b18a;
         if((tile.logic2_layer&64)!=0) return 0xe6c997;
+        if(tile.default_height_layer>0) {
+            int h=Math.Min(tile.default_height_layer,24);
+            return ((214-h/2)<<16) | ((193-h/2)<<8) | (141-h/3);
+        }
         return (tile.logic2_layer&2)!=0?0xb4936f:0xd9c79e;
     }
     private unsafe Bitmap ReadTerrain()
@@ -429,6 +435,8 @@ internal sealed class WidePlay : Form
         }
         if(group.Length!=4) throw new IOException("Expected four human archers at seat "+seat+", found "+group.Length);
         int tx=seat==1?Center+16:game.StartX(2)+38, ty=game.StartY(seat)+20;
+        bool hillside=seat==2 && Text.StartsWith("Thornwatch Marches",StringComparison.Ordinal);
+        if(hillside) tx=game.StartX(2)+64;
         SelectArmy();
         if(selected.Count!=4) throw new IOException("The tactical window selected the wrong army.");
         // Each player's right-click runs while the other player's window is idle.
@@ -446,6 +454,7 @@ internal sealed class WidePlay : Form
         }
         if(!arrived) throw new IOException("Seat "+seat+" did not reach ("+tx+","+ty+") clock "+game.Economy().Clock+
             " positions "+string.Join(" ",world.Army().Where(u=>u.Owner==seat).Select(u=>u.X+","+u.Y)));
+        if(hillside) VerifyHillRoad(game.StartX(2),game.StartY(2),tx,ty);
         build=BuildOption.Find("hovel");
         Release(MouseButtons.Left,Screen(game.StartX(seat)-20,game.StartY(seat)+38));
         for(int i=0;i<10000;i++) game.Advance();
@@ -464,6 +473,15 @@ internal sealed class WidePlay : Form
         File.WriteAllLines(soldiersFile,surviving.Select(u=>u.Id+" "+u.Serial+" "+u.X+" "+u.Y));
         Console.WriteLine("Seat "+seat+": both human squads moved, both built, four custom opponents expanded. Checkpoint saved.");
         return 0;
+    }
+    private static unsafe void VerifyHillRoad(int x,int y,int roadX,int roadY)
+    {
+        E.LogicDebugInfo summit=new E.LogicDebugInfo(), road=new E.LogicDebugInfo();
+        E.DLL_GetLayerDebug(x,y,(byte*)&summit);
+        E.DLL_GetLayerDebug(roadX,roadY,(byte*)&road);
+        if(summit.default_height_layer!=24 || road.default_height_layer>=summit.default_height_layer)
+            throw new IOException("The allied squad's route did not descend from its summit.");
+        Console.WriteLine("Allied archers descended from height {0} to the road at {1}.",summit.default_height_layer,road.default_height_layer);
     }
     protected override void Dispose(bool disposing)
     {

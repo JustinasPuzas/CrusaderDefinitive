@@ -315,6 +315,7 @@ public sealed class SixKeepsLobbyUI : MonoBehaviour
             var launch = new ProcessStartInfo(Path.Combine(assets,"SixKeeps.exe"),
                     Q(Application.dataPath) + " " + Q(work) + " " + mode);
             launch.WorkingDirectory = work; launch.UseShellExecute = false; launch.CreateNoWindow = true;
+            launch.EnvironmentVariables["COMPLUS_ZapDisable"] = "1";
             launch.RedirectStandardOutput = true; launch.RedirectStandardError = true;
             var process = new Process { StartInfo = launch };
             object gate = new object();

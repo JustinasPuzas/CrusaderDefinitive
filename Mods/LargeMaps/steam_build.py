@@ -11,7 +11,7 @@ import zipfile
 
 from play_wide import prepare_lords, write_plan
 from Mods.LargeMaps.landscapes import LANDSCAPES, STEAM_SCENARIOS
-from probe import compile_engine
+from probe import compile_engine, wide_environment
 from generate import generate
 from Shared.catalog import custom_lords
 from Shared.game import GAME_NAME, ROOT, find_game, framework_dir, NATIVE_SHA256
@@ -39,7 +39,8 @@ def build(game, stage, previous=None):
         exe = compile_engine(data, work, expanded=True, navigation=True, window=True)
         prepare_lords(work)
         def run(mode):
-            subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=240)
+            subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=240,
+                           env=wide_environment())
         shutil.copyfile(exe, plugin / "SixKeeps.exe")
         shutil.copyfile(work / "wide-runtime.bin", plugin / "wide-runtime.bin")
         markers = stage / "profile/Maps"
@@ -48,20 +49,26 @@ def build(game, stage, previous=None):
             title = TITLE if style=="classic" else LANDSCAPES[style] + " 1600"
             dest = plugin if style=="classic" else plugin / "maps" / style
             dest.mkdir(parents=True, exist_ok=True)
-            if previous and style=="classic":
-                # Native save headers vary with time. Preserve the shipped map bytes
-                # for existing installations and paired checkpoints when upgrading.
+            marker = markers / (title+".map")
+            if previous:
+                # Rebuilding a native map changes its bytes and invalidates an
+                # existing paired checkpoint. Reuse each previously shipped seed.
                 with zipfile.ZipFile(previous) as archive:
-                    for name in ("coop.map","keeps.txt","seed.txt"):
-                        (dest/name).write_bytes(archive.read((dest/name).relative_to(stage).as_posix()))
-                    marker = markers / (title+".map")
-                    marker.write_bytes(archive.read(marker.relative_to(stage).as_posix()))
-                continue
+                    seed_path=(dest/"seed.txt").relative_to(stage).as_posix()
+                    if seed_path in archive.namelist() and int(archive.read(seed_path))==seed:
+                        files = [dest/name for name in ("coop.map","keeps.txt","seed.txt")]
+                        if style!="classic":
+                            files.append(dest/"landscape.txt")
+                        for file in [marker,*files]:
+                            file.write_bytes(archive.read(file.relative_to(stage).as_posix()))
+                        continue
             write_plan(work, seed, 1600, style)
             run("match-1600-write")
             run("match-1600-keeps")
+            if style=="thornwatch":
+                run("match-1600-approaches")
             if style!="classic":
-                run("match-1600-native")
+                run("match-1600-crossing" if style=="thornwatch" else "match-1600-native")
                 run("match-1600-resume")
             run("coop-map")
             for name in ["coop.map", "seed.txt", "keeps.txt", "landscape.txt"]:
@@ -117,7 +124,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--game", type=Path)
-    parser.add_argument("--previous", type=Path, help="Published package whose original map and marker should be retained")
+    parser.add_argument("--previous", type=Path, help="Retain existing scenarios and lobby markers from this release")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="six-keeps-release-") as folder:
         stage = Path(folder)

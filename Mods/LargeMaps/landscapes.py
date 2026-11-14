@@ -3,14 +3,18 @@ import math
 import random
 
 
-LANDSCAPES = {"classic": "Classic", "reedwater": "Reedwater Fords", "caravan": "Caravan Wells"}
-STEAM_SCENARIOS = {"reedwater": 17, "caravan": 73}
+LANDSCAPES = {"classic": "Classic", "reedwater": "Reedwater Fords", "caravan": "Caravan Wells",
+              "thornwatch": "Thornwatch Marches"}
+STEAM_SCENARIOS = {"reedwater": 17, "caravan": 73, "thornwatch": 91}
 GRASS, WOOD, STONE, IRON = 19, 41, 12, 16
 RIVER, FORD, DIRT, SAND, SCRUB = 14, 15, 18, 11, 341
 
 
 def battlefield(style, seed, width, starts, defenders):
     """Return editor stamps and witness tiles to verify in the saved map."""
+    if style == "thornwatch":
+        from Mods.LargeMaps.thornwatch import marches
+        return marches(seed, width, starts)
     if style not in ("reedwater", "caravan"):
         raise ValueError("Choose a listed landscape.")
     form = random.Random(f"{style}/{seed}/ground")
