@@ -59,7 +59,7 @@ def build(data, files, stage):
     extra = [managed / (n + ".dll") for n in ["UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule", "com.rlabrecque.steamworks.net"]]
     captain = [ROOT / "Mods/PlayerSkirmish" / (n + ".cs") for n in ["Captain", "Commands", "Orders", "Strategy", "Castle", "WarRoom", "Allies"]]
     for name, refs, sources, options in [
-        ("CaptainDuel.dll", game_refs + extra + libs, [HERE / n for n in ["Host.cs", "TeamGame.cs", "TeamMenu.cs", "PrivateLobby.cs", "SteamCaptain.cs", "SteamOrders.cs"]] + api_sources(online=True, steam=True), ["/target:library"]),
+        ("CaptainDuel.dll", game_refs + extra + libs, [HERE / n for n in ["Host.cs", "TeamGame.cs", "TeamMenu.cs", "TeamLeaderPicker.cs", "PrivateLobby.cs", "SteamCaptain.cs", "SteamOrders.cs"]] + api_sources(online=True, steam=True), ["/target:library"]),
         ("CaptainPeer.exe", game_refs + [fw / "System.Web.Extensions.dll"], [HERE / "Peer.cs"] + api_sources(online=True) + captain, []),
     ]:
         output = stage / name

@@ -27,7 +27,7 @@ public sealed class CaptainDuelPlugin : BaseUnityPlugin
     internal static string Map, Data, Notice = "";
     internal static bool Skip, SeedPending;
     internal static string PeerPath;
-    internal static string HumanName, MapTitle;
+    internal static string HumanName, MapTitle, LeaderName="The Captain";
     internal static int Speed;
     internal static DuelWire Wire;
     internal static SkirmishRoster Roster;
@@ -90,6 +90,7 @@ public sealed class CaptainDuelPlugin : BaseUnityPlugin
     internal static void Stop()
     {
         SteamCaptain.Close();
+        LeaderName="The Captain";
         Running=false; Starting=false; SeedPending=false;
         var wire=Wire; Wire=null;
         if(wire!=null) wire.Dispose();
@@ -117,8 +118,8 @@ public sealed class DuelOverlay : MonoBehaviour
         if (CaptainDuelPlugin.Notice.Length>0) {
             if(GUI.Button(new Rect(12,12,Math.Min(Screen.width-24,700),52),CaptainDuelPlugin.Notice+"   [Dismiss]"))
                 CaptainDuelPlugin.Notice="";
-        } else if(SteamCaptain.Active) GUI.Box(new Rect(12,12,200,26),SteamCaptain.Mode+" · The Captain");
-        else if(CaptainDuelPlugin.Running) GUI.Box(new Rect(12,12,190,26),"Local duel · The Captain");
+        } else if(SteamCaptain.Active) GUI.Box(new Rect(12,12,200,26),SteamCaptain.Mode+" · "+CaptainDuelPlugin.LeaderName);
+        else if(CaptainDuelPlugin.Running) GUI.Box(new Rect(12,12,190,26),"Local duel · "+CaptainDuelPlugin.LeaderName);
     }
 }
 
@@ -143,7 +144,12 @@ internal static class ChooseDuel
                 (!m.SkirmishHumanMember && slot>0 && slot<=__instance.AIVs.Length && __instance.AIVs[slot-1]!=null &&
                 String.Equals(__instance.AIVs[slot-1].lordName,CaptainDuelPlugin.Marker,StringComparison.OrdinalIgnoreCase));
         }).ToList();
-        if(bots.Count==0) return true;
+        if(bots.Count==0) {
+            var elected=TeamLeaderPicker.Selected(__instance.currentLobby,__instance);
+            if(elected==null) return true;
+            bots.Add(elected);
+            CaptainDuelPlugin.LeaderName=TeamLeaderPicker.Display(__instance.currentLobby,elected,__instance);
+        }
         if(FatControler.instance.GetComponent<DuelOverlay>()==null)
             FatControler.instance.gameObject.AddComponent<DuelOverlay>();
         var human=list.FirstOrDefault(m=>m.SkirmishHumanMember);
@@ -158,7 +164,7 @@ internal static class ChooseDuel
         CaptainDuelPlugin.Starting=true;
         CaptainDuelPlugin.HumanName=human.Name;
         CaptainDuelPlugin.Roster=new SkirmishRoster(__instance.currentLobby.getThisPlayerFromSteamID(human.id.m_SteamID),
-            __instance.currentLobby.getThisPlayerFromSteamID(bot.id.m_SteamID));
+            __instance.currentLobby.getThisPlayerFromSteamID(bot.id.m_SteamID),CaptainDuelPlugin.LeaderName);
         CaptainDuelPlugin.Notice="";
         CaptainDuelPlugin.MapTitle=null;
         CaptainDuelPlugin.DuelLog.LogInfo("Preparing Captain Duel.");
@@ -232,7 +238,7 @@ internal static class DuelSeat
         if(!CaptainDuelPlugin.Starting) return true;
         CaptainDuelPlugin.Roster.Player(playerID,team,AILord,subType);
         if(playerID!=CaptainDuelPlugin.Roster.Captain) return true;
-        E.RegisterMPPlayer(playerID,"The Captain",team,false,-1);
+        E.RegisterMPPlayer(playerID,CaptainDuelPlugin.LeaderName,team,false,-1);
         return false;
     }
 }

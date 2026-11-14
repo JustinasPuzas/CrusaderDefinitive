@@ -29,7 +29,7 @@ namespace Crusader.Online
                 if (String.IsNullOrEmpty(CustomLord)) CustomLord = EncodedCustomLord;
             }
 
-            private static string EncodedLord(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.MPLobbyMember member, int seat)
+            internal static string EncodedLord(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.MPLobbyMember member, int seat)
             {
                 if (!member.SkirmishMember || seat < 2 || seat > 8) return null;
                 string[] encoded = { lobby.AIVDataPlayer2, lobby.AIVDataPlayer3, lobby.AIVDataPlayer4,

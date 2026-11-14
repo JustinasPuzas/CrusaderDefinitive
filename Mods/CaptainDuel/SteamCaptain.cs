@@ -18,7 +18,7 @@ using E=EngineInterface;
 // separately: Steam otherwise attributes every host packet to the host's seat.
 internal static class SteamCaptain
 {
-    internal const string Version="1.4.0.0", Capability="captain_player_v14", MatchKey="captain_match_v14";
+    internal const string Version="1.6.0.0", Capability="captain_player_v16", MatchKey="captain_match_v16";
     internal static bool Configured {get {return session!=null;}}
     internal static string Mode {get {var m=session; return m==null ? "Steam match" : m.Mode;}}
     internal static volatile bool Active;
@@ -71,15 +71,18 @@ internal static class SteamCaptain
              String.Equals(member.EncodedCustomLord,CaptainDuelPlugin.Marker,StringComparison.OrdinalIgnoreCase));
     }
 
-    private static int[] Markers(SteamLobby lobby)
+    private static int[] Markers(SteamLobby snapshot,Platform_Multiplayer.MPLobby lobby)
     {
-        return lobby.Members.Where(IsMarker).Select(member=>member.Seat).ToArray();
+        var explicitSeats=snapshot.Members.Where(IsMarker).Select(member=>member.Seat).ToArray();
+        if(explicitSeats.Length!=0) return explicitSeats;
+        var elected=TeamLeaderPicker.Selected(lobby);
+        return elected==null ? new int[0] : new[]{lobby.getThisPlayerFromSteamID(elected.id.m_SteamID)};
     }
     internal static bool HostReady(Platform_Multiplayer mp)
     {
         var lobby=mp.GetActiveLobby();
         if(lobby==null || !lobby.isHost) return true;
-        var markers=Markers(SteamLobby.Capture(lobby));
+        var markers=Markers(SteamLobby.Capture(lobby),lobby);
         if(markers.Length==0) return true;
         if(markers.Length!=1) {Notice("Choose one Captain for this match.");return false;}
         var captain=lobby.GetLobbyMemberFromThis_PlayerID(markers[0]);
@@ -107,7 +110,7 @@ internal static class SteamCaptain
         var lobby=mp.GetActiveLobby();
         if(lobby==null || map==null || coopTrailID!=0) return;
         var snapshot=SteamLobby.Capture(lobby);
-        int[] markers=Markers(snapshot);
+        int[] markers=Markers(snapshot,lobby);
         if(markers.Length==0) return;
         Guid id;
         if(markers.Length!=1 || !Guid.TryParseExact(SteamMatchmaking.GetLobbyData(lobby.id,MatchKey),"N",out id))
@@ -121,7 +124,10 @@ internal static class SteamCaptain
         var target=new Match {Host=host,Local=local,Captain=captain,Mode=mode,
             Seats=members.Keys.Concat(new[]{captain}).OrderBy(x=>x).ToArray(),
             Wire=new SteamOrders(id,members,local,host)};
-        CaptainDuelPlugin.Roster=new SkirmishRoster(host,captain);
+        var selected=snapshot.Members.Single(m=>m.Seat==captain);
+        if(!IsMarker(selected))
+            CaptainDuelPlugin.LeaderName=TeamLeaderPicker.Display(lobby,lobby.GetLobbyMemberFromThis_PlayerID(captain),null);
+        CaptainDuelPlugin.Roster=new SkirmishRoster(host,captain,CaptainDuelPlugin.LeaderName);
         CaptainDuelPlugin.HumanName=lobby.GetLobbyMemberFromThis_PlayerID(host).Name;
         CaptainDuelPlugin.MapTitle=map.display_filename;
         CaptainDuelPlugin.Starting=true;
@@ -207,6 +213,8 @@ internal static class SteamCaptain
 [HarmonyPatch(typeof(FRONT_Multiplayer),"Update")]
 internal static class SteamCaptainLobbyPlay
 {
+    private static void Prefix(FRONT_Multiplayer __instance) { TeamLeaderPicker.InputLobby(__instance); }
+
     internal static int CountForStart(Platform_Multiplayer.MPLobby lobby)
     {
         int count=lobby.CountAIPlayers();
@@ -224,7 +232,7 @@ internal static class SteamCaptainLobbyPlay
             if(seat>=1 && seat<=8 && SteamLobby.Member.MatchesCustomLord(lobby,member,seat,CaptainDuelPlugin.Marker))
                 captains++;
         }
-        return captains==1;
+        return captains==1 || captains==0 && TeamLeaderPicker.Selected(lobby)!=null;
     }
 
     internal static int InviteCapacity(Platform_Multiplayer.MPLobby lobby,FileHeader map)
