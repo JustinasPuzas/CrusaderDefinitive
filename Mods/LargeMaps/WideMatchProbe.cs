@@ -78,6 +78,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
             else if(phase=="opening") { match.Start(); match.CheckOpening(); }
             else if(phase=="approaches") match.CheckApproaches();
 #endif
+            else if(phase=="wall-drag") match.CheckWallDrag();
             else if(phase=="order") match.VerifyEditorOrders();
             else if(phase=="march" || phase=="native" || phase=="keeps" || phase=="crossing") match.March(phase);
             else if(phase=="resume" || phase=="reload-keeps") match.Resume(phase=="reload-keeps");
@@ -85,6 +86,47 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
             return 0;
         }
         catch(Exception e) {Console.Error.WriteLine(e.Message); return 1;}
+    }
+    private void CheckWallDrag()
+    {
+        Init(160);
+        Load("six-keeps.map",true);
+        int x=StartX(5)+15, y=StartY(5)-18;
+        E.DLL_SetEditorPlayer(5);
+        TickAt(x,y);
+        E.DLL_StartMapAction(25);
+        for(int phase=0;phase<4;phase++) {
+            int tip=phase<2 ? x : x+5;
+            E.DLL_MapAction(25,tip,y,0,5,false,true,phase);
+            TickAt(tip,y);
+        }
+        TickAt(x,y);
+        for(int i=-1;i<=6;i++) {
+            var tile=new E.LogicDebugInfo();
+            E.DLL_GetLayerDebug(x+i,y,(byte*)&tile);
+            bool wall=Crusader.Game.TeamEnclosure.Wall(tile);
+            if(i==-1 || i==6) {
+                if(wall) throw new IOException("Wall drag extended beyond its endpoints.");
+                continue;
+            }
+            int links=i==0 ? 0x04 : i==5 ? 0x40 : 0x44;
+            if(!wall || tile.structure_layer!=0 || tile.wall_owner_layer!=4 || (tile.logic_layer&0x100)==0 ||
+               tile.height_layer-tile.default_height_layer!=90 || tile.path_linkage_layer!=links)
+                throw new IOException("Unexpected wall at ("+(x+i)+","+y+"), owner "+tile.wall_owner_layer+
+                    ", height "+tile.height_layer+"/"+tile.default_height_layer+", links "+tile.path_linkage_layer+
+                    ", flags "+tile.logic_layer+", sprite "+tile.wall_gfx_layer+".");
+        }
+        // A ground tile next to the middle of the drag cannot enter the curtain,
+        // even diagonally. The wall tops remain connected east/west.
+        var north=new E.LogicDebugInfo(); var south=new E.LogicDebugInfo();
+        E.DLL_GetLayerDebug(x+2,y-1,(byte*)&north);
+        E.DLL_GetLayerDebug(x+2,y+1,(byte*)&south);
+        if((north.path_linkage_layer&0x38)!=0 || (south.path_linkage_layer&0x83)!=0 ||
+           (north.path_linkage_layer&0x44)!=0x44 || (south.path_linkage_layer&0x44)!=0x44)
+            throw new IOException("Unexpected ground links north/south of the wall: "+
+                north.path_linkage_layer.ToString("X")+"/"+south.path_linkage_layer.ToString("X")+".");
+        Console.WriteLine("Six seat-5 walls at ("+x+","+y+"): wall links 04/44/44/44/44/40, adjacent ground "+
+            north.path_linkage_layer.ToString("X")+"/"+south.path_linkage_layer.ToString("X")+".");
     }
     private void VerifyEditorOrders()
     {
