@@ -201,7 +201,8 @@ def builtins():
             page=folder_page(ROOT / "Mods/PlayerSkirmish/modpage")),
         Mod("six-keeps", "Six Keeps Crossing", "Standalone tool",
             "Play a seeded 2v4 against the Iron Warden, Kestrel, Sapper and March Marshal in a separate tactical window.",
-            "Host co-op and give your LAN invite to a friend. They can choose Join co-op and paste it. "
+            "Choose Host 1600 through Steam, pick a 1600 user map in a private Co-op lobby and invite a friend. "
+            "Your friend uses Launch Crusader in the same loader and can install the scenario when they join. "
             "Each player can build and command their own army. Use Save for a shared checkpoint.",
             page=folder_page(ROOT / "Mods/LargeMaps/six-keeps/modpage")),
         Mod("map-generator", "Skirmish Map Generator", "Standalone tool",

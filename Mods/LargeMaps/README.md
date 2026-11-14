@@ -18,11 +18,11 @@ The launcher requires Windows, Python 3 and the installed DE 2.8.2 game. The Iro
 
 ### Play with a friend
 
-For private Steam invites on the 1600 map, install the **Six Keeps Steam 1600** package on both PCs and follow [the Steam lobby instructions](Steam%20Co-op.md). The same tactical battlefield also supports direct LAN play.
+For private Steam invites, share **Crusader Mod Loader - Steam.zip**. Choose **Host 1600 through Steam** in the Six Keeps guide. Your friend can install the scenario from the lobby after launching with the same loader. The same tactical battlefield also supports direct LAN play. [Steam lobby instructions](Steam%20Co-op.md)
 
 To build the shareable Steam package from this checkout, run `py -3 -B Mods/LargeMaps/steam_build.py "dist/Six Keeps Steam 1600.zip"` with the supported game installed. Share one copy of that ZIP with both players so their assets and runtime hashes match.
 
-Both players need the same release and game version. Open **Host Six Keeps Co-op.cmd** and send the printed invite to your friend on the same LAN. They open **Join Six Keeps Co-op.cmd** and paste it. The mod loader also has **Host co-op** and **Join co-op** in the Six Keeps details. The host sends the map, including edits, to the ally. Each player gets their own keep, four archers and their own construction and recruitment controls. Use **Home** to return to your keep. Use **Save** to checkpoint both seats. To resume, host the same size and seed, choose to continue and send the new invite to the same ally.
+Both players need the same release and game version. Open **Host Six Keeps Co-op.cmd** and send the printed invite to your friend on the same LAN. They open **Join Six Keeps Co-op.cmd** and paste it. The mod loader also has **Host LAN co-op** and **Join LAN co-op** in the Six Keeps details. The host sends the map, including edits, to the ally. Each player gets their own keep, four archers and their own construction and recruitment controls. Use **Home** to return to your keep. Use **Save** to checkpoint both seats. To resume, host the same size and seed, choose to continue and send the new invite to the same ally.
 
 Hosting defaults to 1600. To host 3200, run `& ".\Host Six Keeps Co-op.cmd" --size 3200` in PowerShell. Add `--seed 17` to use a different layout. The invite contains the size and seed. This mode uses direct TCP on port 37842. Use `--bind` with the host's LAN or private VPN address to choose a network interface. Steam matchmaking uses a separate game mode.
 

@@ -13,7 +13,8 @@ import uuid
 import zipfile
 
 from manager import DATA, GAME_EXE, STORE, check_game, exclusive, require_closed, runtime_files
-from Shared.game import framework_dir
+from Shared.game import NATIVE_SHA256, framework_dir
+import steam_scenarios as scenarios
 from packages import LIBRARY, ROOT, LORD_EXTENSIONS, library, safe_parts
 
 
@@ -52,12 +53,15 @@ def build_id(install):
 
 
 def local_roots(install):
-    return {"plugins": install.game / "BepInEx/plugins", "lords": install.profile / "CustomLords"}
+    return {"plugins": install.game / "BepInEx/plugins", "lords": install.profile / "CustomLords",
+            "maps": install.profile / "Maps"}
 
 
 def valid_name(area, name):
-    if area not in ("plugins", "lords") or len(safe_parts(name)) != 1 or name.casefold() == BRIDGE.casefold():
+    if area not in ("plugins", "lords", "maps") or len(safe_parts(name)) != 1 or name.casefold() == BRIDGE.casefold():
         raise ValueError("Invalid lobby mod destination.")
+    if area == "maps" and not name.lower().endswith(".map"):
+        raise ValueError("Invalid scenario map.")
 
 
 def child(root, name):
@@ -98,7 +102,8 @@ def describe(install, folder=LIBRARY):
                 files = [p.relative_to(path).as_posix() for p in path.rglob("*") if p.is_file()
                          and p.name.casefold() != "captain-install.json"]
             active.append((area, name, path, files))
-    for area, root in roots.items():
+    for area in ("plugins", "lords"):
+        root = roots[area]
         if not root.is_dir():
             continue
         for path in root.iterdir():
@@ -116,12 +121,15 @@ def describe(install, folder=LIBRARY):
     return sorted(active, key=lambda item: (item[0], item[1].casefold()))
 
 
-def write_pack(install, target, folder=LIBRARY):
+def write_pack(install, target, folder=LIBRARY, scenario=None):
     units = []
     objects = set()
     total = count = 0
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
         for area, name, base, files in describe(install, folder):
+            if (area == "maps" or (area == "plugins" and name.casefold() == scenarios.PLUGIN.casefold())
+                    or (scenario and (area, name.casefold()) in scenario.unit_keys)):
+                continue
             valid_name(area, name)
             checked(base)
             entries = {}
@@ -143,6 +151,8 @@ def write_pack(install, target, folder=LIBRARY):
                     objects.add(signature)
             units.append({"area": area, "name": name, "files": entries})
         manifest = {"version": 1, "build": build_id(install), "units": units}
+        if scenario:
+            manifest.update(version=2, scenario=scenarios.RELEASE)
         raw = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
         validate_manifest(raw)
         archive.writestr("manifest.json", raw)
@@ -156,15 +166,22 @@ def validate_manifest(raw):
         raise ValueError("Lobby manifest is too large.")
     manifest = json.loads(raw)
     sha = re.compile("[0-9a-f]{64}")
-    if (not isinstance(manifest, dict) or manifest.get("version") != 1 or
+    if (not isinstance(manifest, dict) or manifest.get("version") not in (1, 2) or
         not isinstance(manifest.get("build"), str) or not sha.fullmatch(manifest["build"]) or
         not isinstance(manifest.get("units"), list) or len(manifest["units"]) > MAX_UNITS):
         raise ValueError("Unsupported lobby pack.")
+    if manifest["version"] == 2:
+        if manifest.get("scenario") != scenarios.RELEASE or manifest["build"] != NATIVE_SHA256:
+            raise ValueError("Install the same Steam loader release as the host for this 1600 scenario.")
+    elif "scenario" in manifest:
+        raise ValueError("Unsupported lobby scenario.")
     seen = set()
     count = 0
     for unit in manifest["units"]:
         area, name, files = unit["area"], unit["name"], unit["files"]
         valid_name(area, name)
+        if area == "maps" or (area == "plugins" and name.casefold() == scenarios.PLUGIN.casefold()):
+            raise ValueError("Six Keeps files must come from the local Steam loader release.")
         key = (area, name.casefold())
         if key in seen or not isinstance(files, dict) or not files:
             raise ValueError("Invalid or duplicate lobby mod.")
@@ -202,6 +219,21 @@ def snapshot(install):
         title = ", ".join(names) if names else "No gameplay mods"
         title = "".join(c if c.isprintable() else " " for c in title)[:220]
         atomic(location / "offer.txt", (signature + "\n" + title).encode())
+        wide = location / "wide-offer.txt"
+        supported = build_id(install) == NATIVE_SHA256
+        if supported:
+            with scenarios.Release() as release:
+                # All clients know the preview names, including an unprepared guest.
+                atomic(location / "wide-maps.txt", "\n".join(Path(n).stem for n in release.markers).encode())
+                if release.ready(install):
+                    signature, _ = write_pack(install, pending, scenario=release)
+                    os.replace(pending, location / "wide.zip")
+                    atomic(wide, signature.encode())
+                    return
+        wide.unlink(missing_ok=True)
+        (location / "wide.zip").unlink(missing_ok=True)
+        if not supported:
+            (location / "wide-maps.txt").unlink(missing_ok=True)
 
 
 def session_file(install):
@@ -222,6 +254,8 @@ def unit_paths(install, unit, token):
     live = child(local_roots(install)[area], name)
     store = install.game if area == "plugins" else install.profile
     base = child(store, SYNC / "sessions" / token)
+    if area == "maps":
+        base = child(base, "maps")
     return live, child(base / "before", name), child(base / "after", name), child(base / "new", name)
 
 
@@ -287,6 +321,19 @@ def apply_pack(install, archive_path, expected):
             hashes = [h for u in wanted.values() for h in u["files"].values()]
             if set(index) != {"manifest.json"} | {"files/" + h for h in hashes} or sum(index["files/" + h].file_size for h in hashes) > LIMIT:
                 raise ValueError("Invalid lobby archive contents or size.")
+            official = {}
+            if manifest.get("scenario"):
+                with scenarios.Release() as release:
+                    for unit in release.unit_manifests():
+                        key = (unit["area"], unit["name"].casefold())
+                        if key in wanted:
+                            raise ValueError("Lobby data overlaps the bundled Six Keeps release.")
+                        wanted[key] = unit
+                    for name, (_, h) in release.markers.items():
+                        wanted["maps", name.casefold()] = {"area": "maps", "name": name, "files": {"": h}}
+                    for files in [*release.units.values(), release.markers]:
+                        for member, h in files.values():
+                            official[h] = release.archive.read(member)
             token = uuid.uuid4().hex
             dirs = set()
             try:
@@ -294,7 +341,7 @@ def apply_pack(install, archive_path, expected):
                     _, _, _, pending = unit_paths(install, u, token)
                     dirs.add(pending.parent.parent)
                     for relative, h in u["files"].items():
-                        data = z.read("files/" + h)
+                        data = official[h] if h in official else z.read("files/" + h)
                         if digest(data) != h:
                             raise ValueError("Damaged lobby file: " + (relative or u["name"]))
                         dest = pending / relative if relative else pending
@@ -303,17 +350,20 @@ def apply_pack(install, archive_path, expected):
                 # A second lobby always builds on the player's own setup.
                 restore_locked(install)
                 local = {(a, n.casefold()): n for a, n, _, _ in describe(install)}
+                if not official:
+                    local.pop(("plugins", scenarios.PLUGIN.casefold()), None)
                 changes = []
                 for key in sorted(set(local) | set(wanted)):
                     u = wanted.get(key)
                     name = u["name"] if u else local[key]
                     unit = {"area": key[0], "name": name}
                     live, _, _, _ = unit_paths(install, unit, token)
-                    if live.exists() and key not in local:
+                    if live.exists() and key not in local and key[0] != "maps":
                         raise ValueError("A local file or folder already uses " + str(live))
                     unit["original"] = live.exists()
                     changes.append(unit)
-                atomic(session_file(install), json.dumps({"token": token, "changes": changes, "units": manifest["units"]}).encode())
+                atomic(session_file(install), json.dumps({"token": token, "changes": changes, "units": list(wanted.values()),
+                                                         "scenario": manifest.get("scenario")}).encode())
                 try:
                     for unit in changes:
                         live, before, _, new = unit_paths(install, unit, token)
@@ -368,4 +418,7 @@ def prepare(install):
                 atomic(marker, (fingerprint + digest(blob)).encode())
             # Paths are local configuration. No path from the network is executed.
             atomic(state / "helper.txt", (sys.executable + "\n" + str(ROOT / "ModLoader/lobby_helper.py")).encode())
+            if build_id(install) == NATIVE_SHA256:
+                with scenarios.Release() as release:
+                    release.add_markers(install)
             snapshot(install)

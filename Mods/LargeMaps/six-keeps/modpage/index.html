@@ -42,8 +42,8 @@
   <script>
     const roles = {
       solo: ["You", "The Captain", document.querySelector("#instructions").textContent],
-      host: ["You", "Your friend", "Choose Host co-op and send the invite to your friend on the same LAN. Save creates a checkpoint for both keeps."],
-      guest: ["Your friend", "You", "Choose Join co-op and paste your friend's invite. Use Home to find your own keep and its four archers."]
+      host: ["You", "Your friend", "Choose Host 1600 through Steam, create a private Co-op lobby, pick a 1600 user map and invite your friend. Wait for them to rejoin and ready up. For a LAN game, choose Host LAN co-op."],
+      guest: ["Your friend", "You", "Use Launch Crusader in the same Steam loader, accept the Steam invite, then choose Install scenario and rejoin if prompted. For a LAN game, choose Join LAN co-op and paste your friend's invite."]
     };
     document.querySelector("fieldset").addEventListener("change", event => {
       const [first, second, instructions] = roles[event.target.value];

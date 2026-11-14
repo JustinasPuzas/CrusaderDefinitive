@@ -8,6 +8,7 @@ from unittest import mock
 import zipfile
 
 import lobby_helper
+import steam_scenarios
 from lobby_sync import BRIDGE, SYNC, apply_pack, describe, prepare, restore, session_file, snapshot, validate_manifest, write_pack
 from manager import DATA, GAME_EXE, Installation, captain, file_version, find_game
 from packages import builtins
@@ -88,6 +89,67 @@ class LobbySyncTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 validate_manifest(json.dumps({"version": 1, "build": "0"*64, "units": [
                     {"area": area, "name": name, "files": {f: "1"*64}}]}).encode())
+
+    def test_wide_invite_from_empty_guest_then_restore(self):
+        real = find_game() / DATA / "Plugins/x86_64/CrusaderDE.dll"
+        if not real.is_file():
+            self.skipTest("Supported native game unavailable")
+        for peer in [self.host, self.guest]:
+            shutil.copyfile(real, peer.game / DATA / "Plugins/x86_64/CrusaderDE.dll")
+        extra = self.put(self.guest.game / "BepInEx/plugins/Guest.dll", b"solo")
+        map_name = "Six Keeps Crossing 1600.map"
+        original = self.put(self.guest.profile / "Maps" / map_name, b"my local version")
+        self.put(self.host.game / "BepInEx/plugins/Enabled.dll", b"host")
+        with steam_scenarios.Release() as release:
+            release.add_markers(self.guest)
+            self.assertEqual(original.read_bytes(), b"my local version")
+            self.assertFalse(release.ready(self.guest))
+            release.enable_host(self.host)
+            snapshot(self.host)
+            state = self.host.game / SYNC
+            sig = (state / "wide-offer.txt").read_text()
+            self.assertNotEqual((state / "offer.txt").read_text().splitlines()[0], sig)
+            with zipfile.ZipFile(state / "wide.zip") as z:
+                manifest = json.loads(z.read("manifest.json"))
+                self.assertEqual(manifest["scenario"], steam_scenarios.RELEASE)
+                self.assertEqual([u["name"] for u in manifest["units"]], ["Enabled.dll"])
+                self.assertEqual(len(z.namelist()), 2)
+            with zipfile.ZipFile(state / "out.zip") as z:
+                normal = json.loads(z.read("manifest.json"))
+                self.assertNotIn("scenario", normal)
+                self.assertNotIn(steam_scenarios.PLUGIN, [u["name"] for u in normal["units"]])
+            guest_state = self.guest.game / SYNC
+            guest_state.mkdir(parents=True, exist_ok=True)
+            incoming = guest_state / ("7"*32 + ".zip")
+            shutil.copyfile(state / "wide.zip", incoming)
+            args = SimpleNamespace(hash=sig, pid=100, lobby=81, game=self.guest.game, file=incoming.name)
+            def start(uri):
+                self.assertEqual(uri, "steam://rungameid/3024040")
+                self.assertEqual((guest_state / "rejoin.txt").read_text(), "81")
+                self.assertEqual((guest_state / "wide-offer.txt").read_text(), sig)
+                self.assertTrue(release.ready(self.guest))
+                self.assertFalse(extra.exists())
+                (guest_state / "rejoin-process.txt").write_text("81 101")
+
+            with mock.patch("argparse.ArgumentParser.parse_args", return_value=args), \
+                    mock.patch.object(lobby_helper, "Installation", return_value=self.guest), \
+                    mock.patch.object(lobby_helper, "wait_for_game"), mock.patch.object(lobby_helper, "require_closed"), \
+                    mock.patch.object(lobby_helper, "prepare", side_effect=snapshot), mock.patch("os.startfile", side_effect=start):
+                lobby_helper.main()
+            self.assertFalse(release.ready(self.guest))
+            self.assertFalse((guest_state / "wide-offer.txt").exists())
+            self.assertEqual(original.read_bytes(), b"my local version")
+            self.assertEqual(extra.read_bytes(), b"solo")
+
+    def test_reject_foreign_scenario_before_changing_guest(self):
+        from lobby_sync import digest
+        from Shared.game import NATIVE_SHA256
+        raw = json.dumps(dict(version=2, scenario="another release", build=NATIVE_SHA256, units=[])).encode()
+        with zipfile.ZipFile(self.file, "w") as z:
+            z.writestr("manifest.json", raw)
+        with self.assertRaisesRegex(ValueError, "same Steam loader release"):
+            apply_pack(self.guest, self.file, digest(raw))
+        self.assertFalse(session_file(self.guest).exists())
 
     def test_restart_handoff_restores_only_after_the_steam_game_exits(self):
         remote = self.put(self.host.game / "BepInEx/plugins/LobbyExample.dll", b"host file")
