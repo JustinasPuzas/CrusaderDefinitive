@@ -7,10 +7,12 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from app import LibraryWindow, LocalServer
-from manager import DATA, GAME_EXE, Installation
+from manager import DATA, GAME_EXE, Installation, import_mod
+from packages import library, lord_folder, package
 
 
 class WebLibraryTests(unittest.TestCase):
@@ -84,6 +86,54 @@ class WebLibraryTests(unittest.TestCase):
             self.assertEqual((status, payload), (200, {"map": str(target), "report": "Verified"}))
             generate.assert_called_once_with(self.install.game, target.parent, "2v4", 147)
         self.assertEqual(self.action("generate", key="map-generator", preset="2v4", seed="-7")[0], 400)
+
+    def test_mod_page_fallback_and_directory_boundaries(self):
+        base = self.server.prefix
+        entries = {m["key"]: m for m in self.request("GET", base + "api/state")[1]["mods"]}
+        self.assertIsNone(entries["skirmish"]["page"])
+        page = base + entries["map-generator"]["page"]
+        self.assertIn(b"<canvas", self.request("GET", page)[1])
+        self.assertIn(b"draw()", self.request("GET", page.replace("index.html", "briefing.js"))[1])
+        for route in ("%2e%2e/generate.py", "%2fWindows", "no-such.css", "%2e%2e%5cgenerate.py"):
+            self.assertEqual(self.request("GET", page.replace("index.html", route))[0], 404)
+
+    def test_imported_page_assets_are_served_separately_from_installed_files(self):
+        source = self.root / "Siege.zip"
+        with zipfile.ZipFile(source, "w") as z:
+            z.writestr("BepInEx/plugins/Siege.dll", b"plugin")
+            z.writestr("modpage/index.html", '<script src="assets/show me.js"></script>')
+            z.writestr("modpage/assets/show me.js", b"document.title='Siege';")
+        library_dir = self.root / "mods"
+        key = import_mod(source, library_dir)
+        source.unlink()
+        mods, issues = library(library_dir)
+        self.assertEqual(issues, [])
+        mod = next(m for m in mods if m.key == key)
+        self.assertEqual(mod.units[0].files, ("Siege.dll",))
+        with patch("app.library", return_value=(mods, [])):
+            payload = self.request("GET", self.server.prefix + "api/state")[1]
+        url = self.server.prefix + next(m["page"] for m in payload["mods"] if m["key"] == key)
+        self.assertIn(b"<script", self.request("GET", url)[1])
+        self.assertEqual(self.request("GET", url.replace("index.html", "assets/show%20me.js")),
+                         (200, b"document.title='Siege';"))
+        self.assertEqual(self.request("GET", url.replace("index.html", "../BepInEx/plugins/Siege.dll"))[0], 404)
+
+    def test_zip_and_editable_lord_packs_exclude_their_page(self):
+        pack = self.root / "Lords.zip"
+        with zipfile.ZipFile(pack, "w") as z:
+            z.writestr("Wolf/Wolf.lordjson", "{}")
+            z.writestr("modpage/index.html", "<h1>Wolf</h1>")
+        mod = package(pack)
+        self.assertEqual(mod.page, pack)
+        with patch("manager.require_closed"):
+            self.install.change(mod, True)
+        live, _ = self.install.paths(mod, mod.units[0])
+        self.assertEqual([p.name for p in live.rglob("*")], ["Wolf.lordjson"])
+        with zipfile.ZipFile(pack) as z:
+            z.extractall(self.root / "editable")
+        mod = lord_folder(self.root / "editable", hard_lords=True)
+        self.assertEqual(mod.page, self.root / "editable/modpage")
+        self.assertEqual([u.name for u in mod.units], ["Wolf"])
 
     def test_picker_and_folder_recovery(self):
         with patch("app.pick", return_value=""):

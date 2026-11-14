@@ -12,14 +12,17 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 import webbrowser
+import zipfile
 
 from manager import Installation, check_game, find_game, import_mod
 from lobby_sync import restore, session_file
-from packages import ROOT, library
+from packages import ROOT, library, safe_parts
 from Mods.LargeMaps.generate import PRESETS, generate
 
+LOADER_POLICY = ("default-src 'self'; object-src 'none'; base-uri 'none'; "
+                 "frame-ancestors 'none'; form-action 'none'")
 WEB = Path(__file__).resolve().parent / "web"
 ACTIONS = {
     "Enabled": "disable", "Disabled": "enable", "Available": "enable", "Ready": "run",
@@ -61,6 +64,7 @@ class LibraryWindow:
     def __init__(self, install):
         self.install = install
         self.lock = threading.Lock()
+        self.pages = {}
 
     def state(self):
         mods, issues = library()
@@ -70,14 +74,19 @@ class LibraryWindow:
         except ValueError:
             valid = False
         entries = []
+        pages = {}
         for mod in mods:
             try:
                 status = self.install.status(mod) if valid else "Select game"
             except (OSError, ValueError) as exc:
                 status = "Conflict"
                 issues.append(str(exc))
-            entries.append(dict(key=mod.key, title=mod.title, kind=mod.kind, description=mod.description,
+            if mod.page:
+                pages[mod.key] = mod.page
+            page_url = "pages/" + quote(mod.key, safe="") + "/index.html" if mod.page else None
+            entries.append(dict(page=page_url, key=mod.key, title=mod.title, kind=mod.kind, description=mod.description,
                                 use=mod.use, status=status, action=mod_action(mod, status)))
+        self.pages = pages
         return dict(presets=PRESETS, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
                     canRestore=valid and session_file(self.install).is_file())
 
@@ -179,25 +188,60 @@ class Handler(BaseHTTPRequestHandler):
             return path[len(self.server.prefix):]
         return None
 
-    def reply(self, status, mime, data):
+    def reply(self, status, mime, data, policy=LOADER_POLICY, page_asset=False):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        self.send_header("Content-Security-Policy", policy)
+        if page_asset:
+            # Sandboxed scripts have opaque origins. Allow fonts, modules and local asset fetches.
+            self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(data)
 
     def json(self, payload, status=200):
         self.reply(status, "application/json; charset=utf-8", json.dumps(payload).encode())
 
+    def mod_page(self, route):
+        key, slash, encoded = route[len("pages/"):].partition("/")
+        source = self.server.window.pages.get(key)
+        if not slash or source is None:
+            return self.json({"error": "Unknown mod page."}, 404)
+        try:
+            asset = unquote(encoded, errors="strict")
+            parts = safe_parts(asset)
+            if source.suffix.lower() == ".zip" and source.is_file():
+                with zipfile.ZipFile(source) as archive:
+                    info = archive.getinfo("modpage/" + asset)
+                    if info.file_size > 256 * 1024 * 1024:
+                        raise ValueError("Page asset is too large.")
+                    data = archive.read(info)
+            else:
+                path = source.joinpath(*parts)
+                if path.resolve() != path.absolute() or not path.is_file():
+                    raise FileNotFoundError(asset)
+                data = path.read_bytes()
+        except (OSError, KeyError, ValueError, RuntimeError, zipfile.BadZipFile):
+            return self.json({"error": "Mod page asset not found."}, 404)
+        origin = self.server.origin
+        assets = self.server.url + "pages/" + key + "/"
+        policy = (f"sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' {assets}; "
+                  f"style-src 'unsafe-inline' {assets}; img-src data: blob: {assets}; font-src data: {assets}; "
+                  f"media-src blob: {assets}; connect-src {assets}; frame-ancestors {origin}; "
+                  "base-uri 'none'; form-action 'none'")
+        mime = mimetypes.guess_type(asset)[0] or "application/octet-stream"
+        self.reply(200, mime, data, policy, page_asset=True)
+
     def do_GET(self):
         route = self.relative_path()
         if route is None:
             return self.json({"error": "Unknown window."}, 404)
         with self.server.connected():
+            if route.startswith("pages/"):
+                return self.mod_page(route)
             if route == "api/live":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

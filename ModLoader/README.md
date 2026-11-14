@@ -32,6 +32,30 @@ The manager recognizes the built-in mods by their existing game and profile loca
 
 The launcher uses Windows Python 3, with Tk for native file pickers. Fonts and artwork are bundled for offline use. The two built-in game plugins require Crusader DE 2.8.2 and the .NET Framework 4 x64 compiler for a fresh build. The loader verifies the bundled BepInEx 5.4.23.4 runtime before installing it.
 
+## Author an interactive mod page
+
+Add `modpage/index.html` at the root of your mod ZIP alongside the DLL, the `BepInEx/plugins/` directory, or the lord folders. Reference your own JavaScript, CSS, images, fonts and other assets with relative paths. Use those exact lowercase names for the directory and entry point. To distribute a bare DLL with a page, put both in one ZIP.
+
+```text
+My Siege Mod.zip
+├── Siege.dll
+└── modpage/
+    ├── index.html
+    ├── guide.js
+    └── images/
+        └── siege.png
+```
+
+Import the ZIP and click its card title to open the page, even while the mod is disabled. An editable custom lord uses the same `modpage/` directory beside its `.lordjson`. The Hard Lords pack has one shared page at `CustomLords/Hard Lords/modpage/`. Built-in mods keep their pages in their own source directories. The generator's [interactive starting-position guide](../Mods/LargeMaps/map-generator/modpage/index.html) includes a canvas diagram, layout changes and a checkbox.
+
+The loader displays the page in a sandboxed frame. Inline scripts and styles, relative scripts, and reads of packaged assets work offline. The loader owns the install, launch and generate controls. Pages stay in the local mod library. For a friend to see an imported page, share the original mod ZIP with them.
+
+Optional browser messages connect the page to its surroundings.
+
+- The loader sends `{type: "crusader:context", key, status, preset}` on page load. The generator also receives it when its layout changes. Check `event.source === parent` in your message handler.
+- Send `parent.postMessage({type: "crusader:resize", height: 320}, "*")` to adjust the frame height. The loader accepts 120–800 pixels and the page can scroll for longer content.
+- A page can send `{type: "crusader:close"}` to dismiss its own dialog, for example when Escape is pressed inside the frame.
+
 ## Play together through Steam
 
 1. Give your friend **Crusader Mod Loader - Steam.zip** from the release folder. Extract the entire ZIP into a writable folder and open **Crusader Mod Loader.cmd**. Both PCs need Windows Python 3.8 or later with Tk, the .NET Framework 4 x64 compiler, and the same Steam game build.

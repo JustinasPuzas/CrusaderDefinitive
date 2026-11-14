@@ -37,6 +37,8 @@ class Mod:
     source: Path = None
     members: tuple = ()  # (unit index, relative output, ZIP member)
 
+    page: Path = None  # Directory containing index.html, or the source ZIP with modpage/index.html.
+
     @property
     def plugin(self):
         return any(unit.area == "game" for unit in self.units)
@@ -52,9 +54,15 @@ def safe_parts(name):
     return parts
 
 
+def folder_page(folder):
+    entry = folder / "index.html"
+    return folder if entry.is_file() and entry.resolve() == entry.absolute() else None
+
+
 def lord_folder(folder, *, hard_lords=False):
     """Use editable lord assets directly in the same shape as an imported ZIP."""
-    folders = sorted(p for p in folder.iterdir() if p.is_dir()) if hard_lords else [folder]
+    page = folder_page(folder / "modpage")
+    folders = sorted(p for p in folder.iterdir() if p.is_dir() and p != page) if hard_lords else [folder]
     units = []
     for lord in folders:
         safe_parts(lord.name)
@@ -67,7 +75,7 @@ def lord_folder(folder, *, hard_lords=False):
         raise ValueError("No custom lords found in " + str(folder))
     key = "hard-lords" if hard_lords else "source-lord-" + hashlib.sha256(folder.name.casefold().encode()).hexdigest()[:16]
     return Mod(key, folder.name, "Custom lords", "Adds " + ", ".join(u.name for u in units) + " to the custom lord picker.",
-               "Open Custom Skirmish and pick a lord for an opponent's seat.", tuple(units), folder)
+               "Open Custom Skirmish and pick a lord for an opponent's seat.", tuple(units), folder, page=page)
 
 
 def package(path, *, hard_lords=False):
@@ -91,6 +99,9 @@ def package(path, *, hard_lords=False):
             raise ValueError("The ZIP is empty or contains duplicate filenames.")
         for entry in entries:
             safe_parts(entry.orig_filename)
+    page = path if "modpage/index.html" in names else None
+    if page:
+        names = [name for name in names if not name.startswith("modpage/")]
     if any(name.lower().endswith(".lordjson") for name in names):
         folders = {}
         members = []
@@ -111,7 +122,7 @@ def package(path, *, hard_lords=False):
         return Mod("hard-lords" if hard_lords else key, title, "Custom lords",
                    "Adds " + ", ".join(folders) + " to the custom lord picker.",
                    "Open Custom Skirmish and pick a lord for an opponent's seat.",
-                   tuple(units), path, tuple(members))
+                   tuple(units), path, tuple(members), page=page)
     # Only the contents of the plugin tree are installed. Full installers and
     # Doorstop/runtime packages require a different installation procedure.
     prefix = PLUGIN_ROOT.lower()
@@ -130,7 +141,7 @@ def package(path, *, hard_lords=False):
         raise ValueError("No plugin DLL or custom lord was found in this ZIP.")
     return Mod(key, title, "BepInEx plugin", "Installs the plugin and its bundled files together.",
                "Enable the plugin and start Crusader. Its controls depend on the mod.",
-               (Unit("game", destination, files),), path, members)
+               (Unit("game", destination, files),), path, members, page=page)
 
 
 def builtins():
@@ -141,21 +152,23 @@ def builtins():
             "In Multiplayer, host a lobby and use the custom lord picker to add The Captain - Local Duel to an AI seat. "
             "Invite your friend through Steam. The host runs the Captain and can use their configured Terra adviser.",
             (Unit("game", PLUGIN_ROOT + "CaptainDuel", captain.PLUGIN_FILES),
-             Unit("lords", CAPTAIN, tuple(captain.lord_files())))),
+             Unit("lords", CAPTAIN, tuple(captain.lord_files()))), page=folder_page(ROOT / "Mods/CaptainDuel/modpage")),
         lord_folder(ROOT / "CustomLords/Hard Lords", hard_lords=True),
         Mod("terrain", "Large Terrain Editor", "Experimental editor plugin",
             "Paint a 1600-tile terrain project through the game's 800-tile editor window. "
             "The prototype supports grass and dirt brushes.",
             "Open a saved 800 map in the editor and press F8. Save the terrain as a .clterrain project.",
-            (Unit("game", PLUGIN_ROOT + "LargeTerrainEditor.dll"),)),
+            (Unit("game", PLUGIN_ROOT + "LargeTerrainEditor.dll"),), page=folder_page(ROOT / "Mods/LargeMaps/modpage")),
         Mod("skirmish", "Warden Skirmish", "Standalone tool",
             "Simulate the Captain against the Iron Warden with the installed game engine.",
-            "Run the skirmish to generate Latest skirmish.html and open the battle replay in your browser."),
+            "Run the skirmish to generate Latest skirmish.html and open the battle replay in your browser.",
+            page=folder_page(ROOT / "Mods/PlayerSkirmish/modpage")),
         Mod("map-generator", "Skirmish Map Generator", "Standalone tool",
             "Generate an 800-wide battlefield with mirrored starts for 1v1 or 2v2, or give two defenders "
             "a second economy each against four attackers.",
             "Find the saved map by name in Custom Skirmish or Multiplayer. Use map positions 1–2 against "
-            "3–6 for 2v4, or 1–2 against 3–4 for 2v2. Set alliances and starting goods in the lobby.")
+            "3–6 for 2v4, or 1–2 against 3–4 for 2v2. Set alliances and starting goods in the lobby.",
+            page=folder_page(ROOT / "Mods/LargeMaps/map-generator/modpage"))
     ]
 
 

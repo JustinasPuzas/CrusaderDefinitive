@@ -163,6 +163,7 @@ function present(type,title) {
     lastFocus = document.activeElement;
     dialog.showModal();
   }
+  dialog.classList.remove("has-page");
   activeDialog = type;
   $("#dialog-status").hidden = true;
   dialog.setAttribute("aria-label",title);
@@ -182,6 +183,7 @@ function generatorOptions() {
     select.append(option);
   }
   select.value = "2v4";
+  select.addEventListener("change", sendPageContext);
   layout.append(select);
   const seedLabel = el("label","","Seed");
   const input = el("input");
@@ -198,6 +200,31 @@ function generatorOptions() {
   };
   return form;
 }
+function sendPageContext() {
+  const frame = dialog.querySelector(".mod-page");
+  const mod = state.mods.find(entry => entry.key === activeDialog);
+  if (!frame?.contentWindow || !mod) return;
+  const preset = dialog.querySelector("[name=preset]")?.value;
+  frame.contentWindow.postMessage({type:"crusader:context", key:mod.key, status:mod.status, preset}, "*");
+}
+window.addEventListener("message", event => {
+  const frame = dialog.querySelector(".mod-page");
+  if (!dialog.open || !frame || event.source !== frame.contentWindow || event.origin !== "null") return;
+  if (event.data?.type === "crusader:close") dialog.close();
+  if (event.data?.type === "crusader:resize" && Number.isFinite(event.data.height)) {
+    frame.height = Math.min(800, Math.max(120, Math.ceil(event.data.height)));
+  }
+});
+function embeddedPage(mod) {
+  const frame = el("iframe","mod-page");
+  frame.title = mod.title + " interactive guide";
+  frame.setAttribute("sandbox","allow-scripts");
+  frame.referrerPolicy = "no-referrer";
+  frame.height = 350;
+  frame.addEventListener("load",sendPageContext);
+  frame.src = mod.page;
+  return frame;
+}
 function openDetails(key,locations) {
   const mod = state.mods.find(m=>m.key===key);
   if (!mod) return;
@@ -205,8 +232,16 @@ function openDetails(key,locations) {
   const image = asset(mod);
   image.className = "dialog-art";
   const pad = el("div","dialog-pad");
-  pad.append(metadata(mod),el("h2","",mod.title),badge(mod),el("p","",mod.description),
-             el("h3","","How to use"),el("p","",mod.use));
+  pad.append(metadata(mod),el("h2","",mod.title),badge(mod));
+  if (mod.page) {
+    dialog.classList.add("has-page");
+    pad.append(embeddedPage(mod));
+    const instructions = el("details","mod-instructions");
+    instructions.append(el("summary","","How to use"),el("p","",mod.description),el("p","",mod.use));
+    pad.append(instructions);
+  } else {
+    pad.append(el("p","",mod.description),el("h3","","How to use"),el("p","",mod.use));
+  }
   if (locations) {
     pad.append(el("h3","","File locations"),el("p","","Check for missing files or duplicate active and disabled copies."));
     if (!locations.length) pad.append(el("p","","No existing managed files were found."));
@@ -214,7 +249,8 @@ function openDetails(key,locations) {
   }
   if (mod.action==="generate") pad.append(generatorOptions());
   pad.append(actionButton(mod,"gold"));
-  body.append(image,pad);
+  if (!mod.page) body.append(image);
+  body.append(pad);
 }
 function openSettings() {
   if (!state) return;
@@ -270,6 +306,7 @@ async function perform(action,key,options={}) {
     const form=$("#generator-options");
     form.elements.preset.value=options.preset;
     form.elements.seed.value=options.seed;
+    sendPageContext();
   }
   showToast(error || result.message,Boolean(error));
 }
@@ -294,6 +331,8 @@ $("#settings").onclick=openSettings;
 $(".dialog-x").onclick=()=>dialog.close();
 dialog.onclick=e=>{if(e.target===dialog) {const b=dialog.getBoundingClientRect();if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom) dialog.close();}};
 dialog.onclose=()=>{
+  if (dialog.open) return;
+  $("#dialog-body").replaceChildren();
   activeDialog=null;
   if (lastFocus && lastFocus.isConnected) lastFocus.focus();
   else if (lastFocus?.dataset.key) Array.from(cards.querySelectorAll(".details-link")).find(b=>b.dataset.key===lastFocus.dataset.key)?.focus();

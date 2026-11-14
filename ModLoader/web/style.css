@@ -119,3 +119,10 @@ dialog::backdrop{background:#0c100ed4}
 .generator-options{display:grid;grid-template-columns:1.8fr 1fr;gap:12px;margin:15px 0}
 .generator-options label{display:grid;gap:5px;font-size:14px;color:var(--muted)}
 .generator-options select,.generator-options input{font:inherit;background:#191c18;color:var(--cream);border:1px solid #545644;padding:7px 8px;border-radius:4px;min-width:0;width:100%}
+
+dialog.has-page{width:min(700px,calc(100vw - 30px))}
+.has-page .dialog-pad>h2{margin-right:34px}
+.mod-page{display:block;width:100%;margin:15px 0;border:0;outline:1px solid #535442;border-radius:5px;background:#20241d}
+.mod-instructions{margin:14px 0;color:var(--muted)}
+.mod-instructions summary{width:fit-content;cursor:pointer;font-weight:600;color:var(--gold)}
+@media(max-width:480px){.has-page .dialog-pad{padding:16px}.has-page .dialog-pad>h2{font-size:22px}}

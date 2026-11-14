@@ -4,13 +4,14 @@ import os
 import tempfile
 import zipfile
 
-from packages import ROOT
+from packages import ROOT, library
 from Shared.game import api_sources
 
 
 def files_in(folder, suffixes):
     return sorted(path for path in (ROOT / folder).rglob("*")
-                  if path.is_file() and path.suffix.lower() in suffixes and "__pycache__" not in path.parts)
+                  if path.is_file() and path.suffix.lower() in suffixes and "__pycache__" not in path.parts
+                  and "modpage" not in path.relative_to(ROOT / folder).parts)
 
 
 def build():
@@ -22,6 +23,8 @@ def build():
     loader += [p for p in (ROOT / "ModLoader/web").rglob("*") if p.is_file()]
     shared = files_in("Shared", {".cs", ".py", ".zip", ".md"})
     lords = files_in("CustomLords", {".lordjson", ".aivjson", ".png"})
+    pages = [p for mod in library()[0] if mod.page and mod.page.is_dir()
+             for p in mod.page.rglob("*") if p.is_file() and p.resolve() == p.absolute()]
     play = [ROOT / "Start Terra Adviser.cmd", ROOT / "Play Skirmish.cmd"]
     core = api_sources(offline=True) + [ROOT / "Shared/game.py", ROOT / "Shared/catalog.py", ROOT / "Shared/README.md"]
     release = ROOT / "dist"
@@ -39,12 +42,12 @@ def build():
     with tempfile.TemporaryDirectory(dir=release) as temp:
         stage = Path(temp)
         hard = ROOT / "CustomLords/Hard Lords"
-        archive(stage, "Hard Lords.zip", [p for p in lords if hard in p.parents], hard)
+        archive(stage, "Hard Lords.zip", [p for p in lords + pages if hard in p.parents], hard)
         archive(stage, "Captain player tool.zip", play + skirmish + core + [p for p in lords if hard in p.parents])
         controller = [p for p in skirmish if p.suffix in {".cs", ".py"}]
         archive(stage, "Captain Private Multiplayer.zip", captain + controller + shared + lords +
                 [ROOT / "Start Terra Adviser.cmd", ROOT / "Install Captain Duel.cmd", ROOT / "Remove Captain Duel.cmd"])
-        archive(stage, "Crusader Mod Loader - Steam.zip", play + loader + captain + terrain + shared + lords +
+        archive(stage, "Crusader Mod Loader - Steam.zip", play + loader + captain + terrain + shared + lords + pages +
                 [p for p in skirmish if p.name != "Warden skirmish.html"] + [ROOT / "Crusader Mod Loader.cmd"])
         for path in sorted(stage.iterdir()):
             os.replace(path, release / path.name)
