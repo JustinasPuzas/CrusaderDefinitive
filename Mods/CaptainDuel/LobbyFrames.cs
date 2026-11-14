@@ -41,21 +41,21 @@ internal static class LobbyFrames
             for(int i=0;i<seats.Length;i++) if(seats[i]!=local) OrderBatch.Apply(orders[i],seats[i],local);
         }
     }
-    internal static void Host(int host,int captain,int[] seats,DuelWire bot,TeamFrames.Report own,byte flags,
+    internal static void Host(int host,int[] seats,IDictionary<int,DuelWire> controllers,TeamFrames.Report own,byte flags,
                               Send send,Receive receive)
     {
-        int[] guests=seats.Where(s=>s!=host && s!=captain).ToArray();
-        bot.Output.Write(flags); bot.Output.Flush();
+        int[] guests=seats.Where(s=>s!=host && !controllers.ContainsKey(s)).ToArray();
+        foreach(var bot in controllers.Values) { bot.Output.Write(flags); bot.Output.Flush(); }
         foreach(int s in guests) send(s,Begin,new[]{flags});
         using(var m=new MemoryStream()) using(var w=new BinaryWriter(m)) {
             foreach(int s in seats) {
-                var report=s==host ? own : ReadReport(s==captain ? bot.ReadBlock() : receive(s,Report));
+                var report=s==host ? own : ReadReport(controllers.ContainsKey(s) ? controllers[s].ReadBlock() : receive(s,Report));
                 if((flags&TeamFrames.Audit)!=0 && (report.Clock!=own.Clock || report.Hash!=own.Hash))
                     throw new InvalidDataException("Steam battlefields diverged at tick "+own.Clock+" on seat "+s+".");
                 w.Write((byte)s); w.Write(report.Orders.Length); w.Write(report.Orders);
             }
             var batch=m.ToArray();
-            bot.WriteBlock(batch); bot.Output.Flush();
+            foreach(var bot in controllers.Values) { bot.WriteBlock(batch); bot.Output.Flush(); }
             foreach(int s in guests) send(s,Orders,batch);
             ApplyBatch(batch,host,seats);
         }

@@ -10,7 +10,14 @@ using E=EngineInterface;
 internal sealed class SkirmishRoster
 {
     internal int Human, Captain;
-    private readonly string leaderName;
+    internal readonly string LeaderName;
+    internal readonly bool AdaptiveMarshal;
+    private readonly SortedDictionary<int,string> controllers = new SortedDictionary<int,string>();
+    internal bool HasMarshal { get { return controllers.ContainsValue("The March Marshal"); } }
+    internal IEnumerable<int> Controllers { get { return controllers.Keys; } }
+    internal bool Controls(int seat) { return controllers.ContainsKey(seat); }
+    internal string NameOf(int seat) { return controllers[seat]; }
+    internal void AddController(int seat,string name) { controllers[seat]=name; }
     private readonly int[] teams = new int[9];
     private readonly List<Entry> entries = new List<Entry>();
     private enum Kind : byte { Human, Captain, Cpu, Castle, Lord }
@@ -21,10 +28,12 @@ internal sealed class SkirmishRoster
         internal byte[] Payload;
         internal string Name;
     }
-    internal SkirmishRoster(int human,int captain,string leaderName="The Captain") { Human=human; Captain=captain; this.leaderName=leaderName; }
+    internal SkirmishRoster(int human,int captain,string leaderName="The Captain",bool adaptiveMarshal=false) {
+        Human=human; Captain=captain; LeaderName=leaderName; AdaptiveMarshal=adaptiveMarshal; AddController(captain,leaderName);
+    }
     internal void Player(int seat,int team,int type,int subtype)
     {
-        var kind=seat==Captain ? Kind.Captain : seat==Human ? Kind.Human : Kind.Cpu;
+        var kind=Controls(seat) ? Kind.Captain : seat==Human ? Kind.Human : Kind.Cpu;
         entries.Add(new Entry {Type=kind,Seat=seat,A=type,B=subtype,Team=team});
         teams[seat]=team;
     }
@@ -54,16 +63,17 @@ internal sealed class SkirmishRoster
     }
     internal int[] AlliedCpuSeats()
     {
-        return entries.Where(e=>e.Type==Kind.Cpu && e.Team!=0 && e.Team==teams[Captain])
+        return entries.Where(e=>(e.Type==Kind.Cpu || e.Type==Kind.Captain && e.Seat!=Captain) && e.Team!=0 && e.Team==teams[Captain])
             .Select(e=>e.Seat).ToArray();
     }
-    internal void Write(DuelWire wire)
+    internal void Write(DuelWire wire,int localSeat,bool marshal)
     {
-        wire.Output.Write(Human); wire.Output.Write(Captain); wire.Output.Write(leaderName); wire.Output.Write(entries.Count);
+        wire.Output.Write(Human); wire.Output.Write(localSeat); wire.Output.Write(NameOf(localSeat)); wire.Output.Write(marshal); wire.Output.Write(entries.Count);
         foreach(var entry in entries) {
             wire.Output.Write((byte)entry.Type); wire.Output.Write(entry.Seat);
             wire.Output.Write(entry.A); wire.Output.Write(entry.B); wire.Output.Write(entry.Team);
             if(entry.Type==Kind.Human) wire.Output.Write(entry.Name??"");
+            if(entry.Type==Kind.Captain) wire.Output.Write(NameOf(entry.Seat));
             if(entry.Payload!=null) wire.WriteBlock(entry.Payload);
         }
     }
@@ -71,10 +81,11 @@ internal sealed class SkirmishRoster
     {
         int human=wire.Input.ReadInt32(), captain=wire.Input.ReadInt32();
         string leader=wire.Input.ReadString();
+        bool marshal=wire.Input.ReadBoolean();
         int count=wire.Input.ReadInt32();
         if(human<1 || human>8 || captain<1 || captain>8 || human==captain || count<2 || count>512)
             throw new InvalidDataException("Invalid skirmish roster.");
-        var roster=new SkirmishRoster(human,captain,leader);
+        var roster=new SkirmishRoster(human,captain,leader,marshal);
         for(int i=0;i<count;i++) {
             var kind=(Kind)wire.Input.ReadByte();
             int seat=wire.Input.ReadInt32(), a=wire.Input.ReadInt32(), b=wire.Input.ReadInt32(), team=wire.Input.ReadInt32();
@@ -87,9 +98,10 @@ internal sealed class SkirmishRoster
                     roster.HumanPlayer(seat,name,team,a);
                     E.RegisterMPPlayer(seat,name,team,false,a);
                 } else {
+                    if(kind==Kind.Captain) roster.AddController(seat,wire.Input.ReadString());
                     roster.Player(seat,team,a,b);
                     if(kind==Kind.Cpu) E.RegisterSkirmishUser(seat,a,b,team);
-                    else E.RegisterMPPlayer(seat,leader,team,true,-1);
+                    else E.RegisterMPPlayer(seat,roster.NameOf(seat),team,seat==captain,-1);
                 }
                 break;
             case Kind.Castle:

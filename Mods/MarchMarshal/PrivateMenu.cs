@@ -76,6 +76,7 @@ namespace MarchMarshal
         private void Cancel(){if(lobby!=null)lobby.Dispose();lobby=null;}
         private void OnDestroy(){Cancel();}
         private void Update() {
+            if(!CaptainDuelPlugin.CaptainInstalled) SteamCaptain.Update();
             var failure=PrivateGame.TakeError();
             if(failure!=null){message=failure;open=true;}
             if(!Front()){if(lobby!=null)Cancel();return;}

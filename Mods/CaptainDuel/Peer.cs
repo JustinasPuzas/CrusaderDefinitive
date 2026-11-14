@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using Crusader.Game;
 using E=EngineInterface;
 
+#if !MARSHAL_PICKER
 internal static class PeerMain
 {
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
@@ -44,8 +45,10 @@ internal static class PeerMain
     }
 }
 
+#endif
 internal static unsafe class PeerMatch
 {
+#if !MARSHAL_PICKER
     internal static void Team(string data,DuelWire wire)
     {
         var dir=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),"captain-team-"+Guid.NewGuid().ToString("N")));
@@ -59,6 +62,7 @@ internal static unsafe class PeerMatch
             Play(wire,true);
         } finally {dir.Delete(true);}
     }
+#endif
     internal static void Run(string data,DuelWire wire,bool steam)
     {
         string map = wire.Input.ReadString();
@@ -101,11 +105,22 @@ internal static unsafe class PeerMatch
     }
     private static void Play(DuelWire wire,bool team=false,SkirmishRoster roster=null,bool steam=false,int peaceMinutes=0,string mapTitle="Border Patrol",bool prebuilt=true)
     {
-        var bot=team ? new Captain(2,"player",true) :
+        bool marshal=!team && roster.AdaptiveMarshal;
+        var adaptive=marshal ? new MarchMarshal.Marshal(roster.Captain,roster.AlliedCpuSeats()) : null;
+        var timer=new MarchMarshal.PeaceClock(peaceMinutes>0);
+        var stocks=new int[25];
+        var teams=new short[9];
+#if !MARSHAL_PICKER
+        var bot=marshal ? null : team ? new Captain(2,"player",true) :
             new Captain(roster.Captain,"opponent",false,roster.Opponents(),roster.AlliedCpuSeats());
-        bot.SetPeaceMinutes(peaceMinutes);
-        bot.ConfigureArena(mapTitle,prebuilt);
-        bot.StartConfiguredAdviser();
+        if(bot!=null) {
+            bot.SetPeaceMinutes(peaceMinutes);
+            bot.ConfigureArena(mapTitle,prebuilt);
+            bot.StartConfiguredAdviser();
+        }
+#else
+        if(!marshal) throw new InvalidDataException("Expected a March Marshal AI seat.");
+#endif
         var seats=steam ? roster.PlayerSeats() : null;
         var board=new Battlefield();
         var tiles=new short[14700000];
@@ -113,7 +128,10 @@ internal static unsafe class PeerMatch
         var state=new byte[Math.Max(2000000,Marshal.SizeOf(typeof(E.PlayStateReturnData)))];
         var orders=new byte[1000000];
         var selection=new int[20000];
-        int lastClock=-1, steps=0;
+        int lastClock=-1;
+#if !MARSHAL_PICKER
+        int steps=0;
+#endif
         fixed(short* t=tiles) fixed(byte* r=radar,d=state,c=orders) fixed(int* selected=selection)
         {
             for(;;)
@@ -121,14 +139,22 @@ internal static unsafe class PeerMatch
                 byte flags;
                 try { flags=wire.Input.ReadByte(); } catch(EndOfStreamException){ return; }
                 if(flags==255) return;
-                int renderCount=E.DLL_RunTick(t,r,false,bot.MouseX,bot.MouseY,false,false,false,d,(flags&1)!=0,false,false,false,false,false,false,false,
+                int mx=-1,my=-1;
+                if(marshal) {mx=adaptive.MouseX;my=adaptive.MouseY;}
+#if !MARSHAL_PICKER
+                else {mx=bot.MouseX;my=bot.MouseY;}
+#endif
+                int renderCount=E.DLL_RunTick(t,r,false,mx,my,false,false,false,d,(flags&1)!=0,false,false,false,false,false,false,false,
                     0,0,32,32,128,128,1,1,false,false,400,400,c,selected,(flags&2)!=0,prebuilt?24000:-32767,prebuilt?-32767:32000,
-                    Math.Max(0,bot.MouseX-10),Math.Max(32,bot.MouseX+10),Math.Max(0,bot.MouseY-10),Math.Max(32,bot.MouseY+10));
+                    Math.Max(0,mx-10),Math.Max(32,mx+10),Math.Max(0,my-10),Math.Max(32,my+10));
                 var hud=(E.PlayStateReturnData*)d;
+                if(marshal) timer.Read(tiles,renderCount);
+#if !MARSHAL_PICKER
                 int remaining;
-                if (peaceMinutes > 0 && !bot.SawPeaceTimer && steps <= 100 &&
+                if (bot!=null && peaceMinutes > 0 && !bot.SawPeaceTimer && steps <= 100 &&
                     GameWorld.TryReadPeaceTimer(tiles, renderCount, out remaining))
                     bot.ObservePeaceTimer(hud->game_time, remaining);
+#endif
                 if(steam) {
                     LobbyFrames.Helper(wire,roster.Captain,seats,TeamFrames.Make(hud->game_time,flags,orders,board));
                 } else if(team) {
@@ -143,7 +169,15 @@ internal static unsafe class PeerMatch
                 if(hud->game_time!=lastClock && (flags&1)==0)
                 {
                     lastClock=hud->game_time;
-                    bot.Step(++steps,hud,board,selected);
+                    if(marshal) {
+                        for(int i=0;i<stocks.Length;i++) stocks[i]=hud->resources[i];
+                        for(int i=1;i<teams.Length;i++) teams[i]=hud->teams[i-1];
+                        adaptive.Step(lastClock,hud->gold,hud->total_food,hud->population,hud->housing_cap,
+                            hud->peasants_available_for_troops,hud->popularity,hud->tax_rate,stocks,teams,timer.Active,board);
+                    }
+#if !MARSHAL_PICKER
+                    else bot.Step(++steps,hud,board,selected);
+#endif
                 }
             }
         }

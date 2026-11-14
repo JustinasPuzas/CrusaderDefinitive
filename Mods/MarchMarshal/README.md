@@ -2,19 +2,27 @@
 
 The Marshal builds a trading town behind a gatehouse, two flanking towers and a stone curtain. During peacetime he sells iron and surplus goods, sets taxes through the keep and stocks food. At the end of the game's countdown he hires a field army, retains a home guard and sends the rest toward the opposing keep. Each recruitment decision counts the troops still alive. A missile-heavy enemy draws assassins, swordsmen and mounted archers. Armour calls for crossbows and leather armour. Siege engines increase the share of mobile hunters.
 
+## Pick him as an opponent
+
+Choose **The March Marshal** for an AI seat in a fresh Custom Skirmish or regular private lobby. The loader entry installs his profile and adaptive controller together. At match start the host runs his strategy on the selected seat. You keep your settlement and can build and command troops normally. The Marshal uses the lobby map, teams, starting supplies and peacetime. Each friend in a private lobby needs the packages for the adaptive lords in that match.
+
 ## Play with a friend
 
-1. Enable **March Marshal Controller** in the Crusader Mod Loader on both Windows PCs. The friend release includes it. Use Stronghold Crusader DE 2.8.2.
+1. Enable **The March Marshal** in the Crusader Mod Loader on both Windows PCs. The friend release includes it. Use Stronghold Crusader DE 2.8.2.
 2. Launch the game on both PCs. On the main menu open **Private March Marshal 2v1** with **F5**. One player hosts and shares the invite code and their reachable LAN or VPN IPv4 address.
 3. The second player enters the address and code and selects **Join as ally**. Each friend commands a settlement. The host runs the Marshal in a third native simulation. The match uses **Border Patrol**, normal starting supplies, ten minutes of game peacetime and TCP port **37283**. A fresh invite starts a new match.
 
 [Private match menu](evidence/private-menu.jpg)
 
-In a regular private Steam skirmish, **F6** hands the local human settlement to the adaptive controller. Press it again to take over. This mode uses the lobby's map, teams and peace setting and consumes one human seat. To play it against the exact Captain, enable Captain Duel, add its custom lord on the opposing team and hand one human seat to the Marshal. The F5 match gives both friends their own settlements.
+In a regular private Steam skirmish, **F6** hands the local human settlement to the adaptive controller. Press it again to take over. This mode uses the lobby's map, teams and peace setting and consumes one human seat. To play alongside or against the Captain, enable Captain Duel and put both lords in their own AI seats. Choose their teams in the lobby. The F5 match gives both friends their own settlements.
 
-**The March Marshal** is a separate native custom lord. Enable the editable lord entry in the loader to add its castle and static army preferences to the regular picker. The standalone lord ZIP is for installations without that entry. This variant uses the game's built-in AI, with a castle adapted from the Kestrel's Falcon Roost and a lord definition adapted from the Sapper. The F5 and F6 modes use the adaptive controller and require only the controller ZIP.
+The standalone lord ZIP contains the native March Gate blueprint and army preferences for a game using only custom lord files. The adaptive player builds its own fortifications. In a regular match it can plan a shared enclosure around nearby allied CPU keeps.
 
-In a regular lobby, the F6 Marshal can plan a common enclosure with nearby same-team CPU keeps. He uses the same terrain survey as the Captain and supplies the additional construction from his settlement. The native March Marshal in the picker contributes its existing castle to a nearby Captain's plan.
+## Picker verification
+
+In a windowed Custom Skirmish on Border Patrol, a human on seat 1 selected The March Marshal for seat 2. The actual game picker started his helper. Changing taxes at the human keep left the Marshal in command of his own economy. By game clock 3,500 the Marshal had recruited 13 troops. With Captain Duel enabled, the human again changed taxes on seat 1, the Marshal recruited 16 troops on seat 2 by clock 3,500, and the Captain ran on seat 3. Both tests used an isolated profile with an offline Steam identity. [Three-seat picker](evidence/picker-roster.png)
+
+The reproducible picker probe runs the shipped helper for 8,500 frames with the human building a granary. It repeats the test with the Captain on seat 3. In one run the human recruited zero, the Marshal recruited 19 and the Captain recruited 32. All three simulations agreed across 18 audits.
 
 ## Recorded matches
 
@@ -52,6 +60,7 @@ Run these commands from this checkout's root with Python 3 and the Windows x64 .
 
 ~~~powershell
 py -3 -B Mods/MarchMarshal/marshal.py package
+py -3 -B Mods/MarchMarshal/marshal.py picker-probe
 py -3 -B Mods/MarchMarshal/marshal.py private-probe
 py -3 -B Mods/MarchMarshal/marshal.py lord-probe --report marshal-picker.json
 py -3 -B Mods/MarchMarshal/marshal.py siege-drill --report marshal-siege.json

@@ -36,9 +36,13 @@ def package(args, data, work):
     refs.extend(data / "Managed" / (n + ".dll") for n in ("UnityEngine", "UnityEngine.InputLegacyModule", "UnityEngine.IMGUIModule", "com.rlabrecque.steamworks.net"))
     dest = work / "MarchMarshal.dll"
     common = api_sources(online=True) + [HERE / n for n in ("Marshal.cs", "PeaceClock.cs", "PrivateMatch.cs")]
-    compile_game(data, common + [HERE / n for n in ("MarshalPlugin.cs", "PrivateGame.cs", "PrivateMenu.cs")], dest, refs, True)
+    transport = ROOT / "Mods/CaptainDuel"
+    common += [transport / n for n in ("DuelWire.cs", "DuelState.cs", "SkirmishRoster.cs", "TeamMatch.cs", "LobbyFrames.cs")]
+    host = [transport / n for n in ("Host.cs", "SteamCaptain.cs", "SteamOrders.cs", "TeamLeaderPicker.cs", "PickerSeats.cs")]
+    compile_game(data, common + host + [ROOT / "Shared/Online/SteamLobby.cs"] +
+                 [HERE / n for n in ("MarshalPlugin.cs", "PrivateGame.cs", "PrivateMenu.cs")], dest, refs, True, ["MARSHAL_PICKER"])
     peer = work / "MarchMarshalPeer.exe"
-    compile_game(data, common + [HERE / "MarshalPeer.cs"], peer, [])
+    compile_game(data, common + [HERE / "MarshalPeer.cs", transport / "Peer.cs"], peer, [], defines=["MARSHAL_PICKER"])
     args.output.mkdir(parents=True, exist_ok=True)
     for pack, entries in [
         ("March Marshal Controller", [(dest, "MarchMarshal.dll"), (peer, "MarchMarshalPeer.exe")]),
@@ -119,6 +123,24 @@ def lord_probe(args, data, work):
     subprocess.run([str(exe), str(data), str(lord), str(args.report.resolve()), "siege" if siege else "picker"], cwd=work, check=True)
 
 
+def picker_probe(args, data, work):
+    from Mods.CaptainDuel import setup as captain
+    from Shared.bepinex import get_loader
+    transport = ROOT / "Mods/CaptainDuel"
+    sources = api_sources(online=True) + [transport / name for name in
+        ("DuelWire.cs", "DuelState.cs", "SkirmishRoster.cs", "TeamMatch.cs", "LobbyFrames.cs")]
+    exe = work / "PickerProbe.exe"
+    compile_game(data, sources + [HERE / "PickerProbe.cs"], exe, [])
+    marshal_peer = work / "MarchMarshalPeer.exe"
+    with ZipFile(args.package) as package:
+        marshal_peer.write_bytes(package.read(marshal_peer.name))
+    command = [str(exe), str(data), str(marshal_peer)]
+    subprocess.run(command, cwd=work, check=True)
+    files = dict(get_loader(None))
+    captain.build(data, files, work)
+    subprocess.run(command + [str(work / "CaptainPeer.exe")], cwd=work, check=True)
+
+
 def private_probe(args, data, work):
     with ZipFile(args.package) as archive:
         peer = work / "MarchMarshalPeer.exe"
@@ -141,6 +163,8 @@ def main():
     lord.add_argument("--report", type=Path, required=True)
     siege = sub.add_parser("siege-drill", help="Exercise the adaptive controller against the prebuilt Iron Warden")
     siege.add_argument("--report", type=Path, required=True)
+    picker = sub.add_parser("picker-probe", help="Verify separate human, Marshal and Captain seats with the packaged helpers")
+    picker.add_argument("--package", type=Path, default=ROOT / "dist/MarchMarshal/March Marshal Controller.zip")
     verify = sub.add_parser("private-probe", help="Exercise the packaged Marshal helper with two local native allies")
     verify.add_argument("--package", type=Path, default=ROOT / "dist/MarchMarshal/March Marshal Controller.zip")
     match = sub.add_parser("duel")
@@ -158,7 +182,7 @@ def main():
         p.error("This controller requires Stronghold Crusader DE 2.8.2.")
     with tempfile.TemporaryDirectory(prefix="march-marshal-") as tmp:
         {"duel": duel, "private-probe": private_probe, "package": package, "lord-probe": lord_probe,
-         "siege-drill": lord_probe}[args.mode](args, data, Path(tmp))
+         "siege-drill": lord_probe, "picker-probe": picker_probe}[args.mode](args, data, Path(tmp))
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ def build():
     loader = [p for p in files_in("ModLoader", {".cs", ".py", ".md"})
               if not p.name.startswith("test_") and p.name != "build_releases.py"]
     loader += [p for p in (ROOT / "ModLoader/web").rglob("*") if p.is_file()]
+    captain += [ROOT / "Mods/MarchMarshal" / name for name in ("Marshal.cs", "PeaceClock.cs")]
     shared = files_in("Shared", {".cs", ".py", ".zip", ".md"})
     lords = files_in("CustomLords", {".lordjson", ".aivjson", ".png"})
     page_dirs = [page for mod in library()[0] for page in

@@ -29,27 +29,41 @@ class LoaderTest(unittest.TestCase):
         guard.start()
         self.addCleanup(guard.stop)
 
-    def test_marshal_controller_receipt_and_native_lord_are_independent(self):
-        mods, _ = library()
-        controller, = [m for m in mods if m.title == "March Marshal Controller"]
+    def test_marshal_picker_adopts_the_existing_lord_and_installs_its_controller(self):
+        mods, issues = library()
+        self.assertFalse(issues)
         lord, = [m for m in mods if m.title == "The March Marshal"]
-        self.assertEqual(controller.key, "import-bb568e9446a3d8df")
-        live, parked = self.install.paths(controller, controller.units[0])
-        self.assertEqual(live, self.game / "BepInEx/plugins/CML-March Marshal Controller")
-        # Recreate an existing import receipt so a loader upgrade recognizes both payloads.
-        live.mkdir(parents=True)
-        with zipfile.ZipFile(controller.source) as archive:
-            for name in ("MarchMarshal.dll", "MarchMarshalPeer.exe"):
-                (live / name).write_bytes(archive.read(name))
-        receipt = self.install.receipt(controller, 0)
-        receipt.parent.mkdir(parents=True)
-        receipt.touch()
-        self.assertEqual(self.install.status(controller), "Enabled")
-        self.assertEqual(self.install.status(lord), "Available")
+        self.assertFalse(any(m.title == "March Marshal Controller" for m in mods))
+        self.assertEqual(lord.units[0].owner, "import-bb568e9446a3d8df")
+        profile = lord_folder(lord.source)
+        self.install.change(profile, True)
+        live_lord, _ = self.install.paths(profile, profile.units[0])
+        castle = live_lord / "March Gate.aivjson"
+        castle.write_bytes(b"my castle")
+        self.assertEqual(self.install.status(lord), "Mixed")
+        data = find_game() / DATA / "Plugins/x86_64/CrusaderDE.dll"
+        native = self.game / DATA / "Plugins/x86_64/CrusaderDE.dll"
+        native.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(data, native)
         self.install.change(lord, True)
-        self.install.change(controller, False)
-        self.assertTrue((parked / "MarchMarshalPeer.exe").is_file())
         self.assertEqual(self.install.status(lord), "Enabled")
+        live, parked = self.install.paths(lord, lord.units[0])
+        with zipfile.ZipFile(lord.companion) as archive:
+            for name in ("MarchMarshal.dll", "MarchMarshalPeer.exe"):
+                self.assertEqual((live / name).read_bytes(), archive.read(name))
+        self.assertEqual(castle.read_bytes(), b"my castle")
+        self.install.change(lord, False)
+        self.assertTrue((parked / "MarchMarshalPeer.exe").is_file())
+        self.assertEqual(self.install.status(lord), "Disabled")
+        (parked / "MarchMarshal.dll").write_bytes(b"old controller")
+        self.assertEqual(self.install.status(lord), "Update available")
+        self.install.change(lord, True)
+        self.assertEqual(self.install.status(lord), "Enabled")
+        with zipfile.ZipFile(lord.companion) as archive:
+            self.assertEqual((live / "MarchMarshal.dll").read_bytes(), archive.read("MarchMarshal.dll"))
+        backup, = (self.game / ".crusader-mod-loader/marshal-upgrades").rglob("MarchMarshal.dll")
+        self.assertEqual(backup.read_bytes(), b"old controller")
+        self.assertEqual(castle.read_bytes(), b"my castle")
 
     def test_frontier_pack_keeps_legacy_files_receipts_and_guides(self):
         mods, issues = library()

@@ -26,12 +26,14 @@ internal static class TeamLeaderPicker
 
     private static bool Cpu(Platform_Multiplayer.MPLobbyMember m) { return m.SkirmishMember && !m.SkirmishHumanMember; }
 
-    private static List<Platform_Multiplayer.MPLobbyMember> Options(Platform_Multiplayer.MPLobby lobby)
+    private static List<Platform_Multiplayer.MPLobbyMember> Options(Platform_Multiplayer.MPLobby lobby, FRONT_Multiplayer panel)
     {
         return lobby.members.Where(m => Cpu(m) && lobby.getThisPlayerFromSteamID(m.id.m_SteamID) >= 1 && lobby.getTeam(m) > 0 &&
             lobby.members.Any(a => a != m && Cpu(a) && lobby.getTeam(a) == lobby.getTeam(m)) &&
             lobby.members.Any(a => lobby.getTeam(a) != lobby.getTeam(m)) &&
             (lobby.gameTypeCoop != "1" || !lobby.members.Any(a => !Cpu(a) && lobby.getTeam(a) == lobby.getTeam(m))))
+            .Where(m => !CaptainDuelPlugin.MarshalInstalled ||
+                !String.Equals(Name(lobby,m,panel),CaptainDuelPlugin.MarshalName,StringComparison.OrdinalIgnoreCase))
             .OrderBy(m => lobby.getThisPlayerFromSteamID(m.id.m_SteamID)).ToList();
     }
 
@@ -52,8 +54,13 @@ internal static class TeamLeaderPicker
             return Crusader.Online.SteamLobby.Member.HasCustomProfile(lobby,member,seat);
         });
         // Options are in seat order. Stable grouping also resolves tied team sizes.
-        return custom.GroupBy(lobby.getTeam).Where(team => team.Count() >= 2)
-            .OrderByDescending(team => team.Count()).Select(team => team.First()).FirstOrDefault();
+        var marshalTeams=CaptainDuelPlugin.MarshalInstalled
+            ? lobby.members.Where(m=>Cpu(m) && String.Equals(Name(lobby,m,panel),CaptainDuelPlugin.MarshalName,StringComparison.OrdinalIgnoreCase))
+                .Select(lobby.getTeam).ToList()
+            : new List<int>();
+        return custom.GroupBy(lobby.getTeam)
+            .Select(team=>new {Leader=team.First(), Count=team.Count()+marshalTeams.Count(t=>t==team.Key)})
+            .Where(team=>team.Count>=2).OrderByDescending(team=>team.Count).Select(team=>team.Leader).FirstOrDefault();
     }
 
     internal static void InputLobby(FRONT_Multiplayer panel)
@@ -64,8 +71,8 @@ internal static class TeamLeaderPicker
         bool local = FRONT_Multiplayer.skirmishGame && !FRONT_Multiplayer.coopGame;
         if (!local && (!lobby.isHost || !SteamManager.Initialized)) return;
         if (!ReferenceEquals(lastLobby,lobby)) { lastLobby=lobby; localChoice=""; }
-        var choices = Options(lobby);
         var infoPanel = local ? panel : null;
+        var choices = Options(lobby,infoPanel);
         if (lobby.members.Any(m => Cpu(m) && (String.Equals(Name(lobby,m,infoPanel),CaptainDuelPlugin.Marker,StringComparison.OrdinalIgnoreCase)
             || Crusader.Online.SteamLobby.Member.MatchesCustomLord(lobby,m,lobby.getThisPlayerFromSteamID(m.id.m_SteamID),CaptainDuelPlugin.Marker)))) {
             Show("The Captain is already leading his team."); return;
@@ -98,7 +105,7 @@ internal static class TeamLeaderPicker
         if (!ReferenceEquals(localPanel,null)) choice = ReferenceEquals(lastLobby,lobby) ? localChoice : "";
         else choice = SteamManager.Initialized ? SteamMatchmaking.GetLobbyData(lobby.id,LobbyKey) : "";
         if (choice == Disabled) return null;
-        var options = Options(lobby);
+        var options = Options(lobby,localPanel);
         var chosen = String.IsNullOrEmpty(choice) || choice == Automatic ? null
             : options.FirstOrDefault(m => Token(lobby,m,localPanel) == choice);
         return chosen ?? AutoLeader(lobby,localPanel,options);
