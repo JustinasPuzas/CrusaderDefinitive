@@ -163,7 +163,9 @@ def builtins():
         Mod("captain", "Captain Duel", "Game plugin",
             "Add the Captain's strategy controller to a Steam multiplayer lobby or local skirmish.",
             "In Multiplayer, host a lobby and use the custom lord picker to add The Captain - Local Duel to an AI seat. "
-            "Invite your friend through Steam. The host runs the Captain and can use their configured Terra adviser.",
+            "Invite your friend through Steam. In a private Co-op or Co-op Extreme skirmish, put the Captain on the enemy side. "
+            "Choose a map with four starts for two humans, the Captain and a native lord ally such as The March Marshal. "
+            "The host runs the Captain and can use their configured Terra adviser.",
             (Unit("game", PLUGIN_ROOT + "CaptainDuel", captain.PLUGIN_FILES),
              Unit("lords", CAPTAIN, tuple(captain.lord_files()))), page=folder_page(ROOT / "Mods/CaptainDuel/modpage")),
         lord_folder(ROOT / "CustomLords/Hard Lords", hard_lords=True),
