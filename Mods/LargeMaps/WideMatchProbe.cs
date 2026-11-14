@@ -51,6 +51,26 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         {
             var match=new WideMatchProbe(dir,width);
             if(phase=="write") match.Write();
+            else if(phase=="castle") {
+                match.Start();
+                for(int tick=0;tick<6000;tick++) match.Tick();
+                match.CheckTwinwall(); match.Save("castle.sav",false);
+            }
+            else if(phase=="castle-load") {
+                match.Start(); match.Load("castle.sav",false);
+                match.Tick(); match.CheckTwinwall();
+            }
+#if WIDE_PLAY
+            else if(phase=="castle-peer") {
+                using(var link=WideCoop.Connect(dir,width)) {
+                    match.LocalSeat=link.Seat; match.Cooperative=true; match.pendingLink=link;
+                    match.Start();
+                    for(int tick=0;tick<6000;tick++) match.Tick();
+                    match.CheckTwinwall();
+                    Console.WriteLine("Local multiplayer seat "+link.Seat+" passed.");
+                }
+            }
+#endif
 #if WIDE_RUNTIME
             else if(phase=="opening") { match.Start(); match.CheckOpening(); }
             else if(phase=="approaches") match.CheckApproaches();
@@ -323,6 +343,73 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     {
         string file=Path.Combine(dir,"seed.txt");
         return File.Exists(file) ? int.Parse(File.ReadAllText(file)) : 42;
+    }
+    private void CheckTwinwall()
+    {
+        CheckKeeps("Castle check");
+        var forts=new Battlefield().Buildings().Where(b=>Crusader.Game.TeamEnclosure.Gate(b.Type) ||
+            Crusader.Game.TeamEnclosure.Tower(b.Type)).ToDictionary(b=>b.Id);
+        var walls=new Dictionary<int,int>(); var gates=new HashSet<int>();
+        var closed=new Dictionary<int,int>();
+        for(int seat=3;seat<=6;seat++)
+            for(int y=StartY(seat)-48;y<=StartY(seat)+48;y++)
+                for(int x=StartX(seat)-48;x<=StartX(seat)+48;x++) {
+                    int k=y*width+x;
+                    E.LogicDebugInfo t=new E.LogicDebugInfo(); E.DLL_GetLayerDebug(x,y,(byte*)&t);
+                    Building fort;
+                    if(forts.TryGetValue(t.structure_layer,out fort)) {
+                        closed[k]=fort.Owner;
+                        if(Crusader.Game.TeamEnclosure.Gate(fort.Type)) gates.Add(k);
+                    }
+                    else if(t.structure_layer==0 && Crusader.Game.TeamEnclosure.Wall(t)) {
+                        walls[k]=closed[k]=t.wall_owner_layer+1;
+                    }
+                }
+        int l=StartX(5)-26,r=StartX(5)+27,t0=StartY(5)-27,b0=StartY(6)+30;
+        var rim=new HashSet<int>();
+        for(int x=l;x<=r;x++) {rim.Add(t0*width+x);rim.Add(b0*width+x);}
+        for(int y=t0;y<=b0;y++) {rim.Add(y*width+l);rim.Add(y*width+r);}
+        int[] counts=new[]{5,6}.Select(s=>rim.Count(k=>walls.ContainsKey(k) && walls[k]==s)).ToArray();
+        int holes=rim.Count(k=>!closed.ContainsKey(k) || (closed[k]!=5 && closed[k]!=6));
+        if(holes>0 || counts.Min()<90 || new[]{5,6}.Any(s=>!rim.Any(k=>gates.Contains(k) && closed[k]==s)))
+            throw new IOException("Incomplete twin castle: "+holes+" open perimeter tiles; wall contributions "+string.Join("/",counts)+".");
+        // Both entrances must connect inside a single courtyard. Exclude ordinary
+        // raised buildings as well as curtain walls, and stop at the closed gates.
+        var seen=new HashSet<int>(); var pending=new Queue<int>();
+        int start=(StartY(5)+12)*width+StartX(5), end=(StartY(6)+12)*width+StartX(6);
+        pending.Enqueue(start); seen.Add(start);
+        while(pending.Count>0) {
+            int k=pending.Dequeue();
+            foreach(int step in new[]{1,-1,width,-width}) {
+                int n=k+step,x=n%width,y=n/width;
+                if(x<=l||x>=r||y<=t0||y>=b0||closed.ContainsKey(n)||seen.Contains(n)) continue;
+                E.LogicDebugInfo t=new E.LogicDebugInfo(); E.DLL_GetLayerDebug(x,y,(byte*)&t);
+                if(t.structure_layer!=0 || t.path_connection_layer<=0) continue;
+                seen.Add(n);pending.Enqueue(n);
+            }
+        }
+        if(!seen.Contains(end) || !rim.Where(gates.Contains).GroupBy(k=>closed[k]).All(g=>g.Any(
+                k=>Enumerable.Range(1,7).Any(delta=>seen.Contains(k-delta)))))
+            throw new IOException("Keeps and gates do not share a walkable courtyard.");
+        foreach(int seat in new[]{3,4}) {
+            int sx=StartX(seat),sy=StartY(seat);
+            var q=new Queue<int>(); var interior=new HashSet<int>();
+            q.Enqueue((sy+8)*width+sx); interior.Add(q.Peek());
+            while(q.Count>0) {
+                int k=q.Dequeue();
+                if(Math.Max(Math.Abs(k%width-sx),Math.Abs(k/width-sy))>=46)
+                    throw new IOException("Independent castle "+seat+" has an open curtain.");
+                foreach(int step in new[]{1,-1,width,-width}) {
+                    int n=k+step,owner;
+                    if(closed.TryGetValue(n,out owner) && owner==seat || !interior.Add(n)) continue;
+                    q.Enqueue(n);
+                }
+            }
+            if(interior.Count<2 || walls.Count(p=>p.Value==seat)<50 || !gates.Any(k=>closed[k]==seat))
+                throw new IOException("Missing independent fortifications at castle "+seat);
+        }
+        Console.WriteLine("Twinwall: closed shared perimeter, "+counts[0]+" Sapper and "+counts[1]+
+            " Marshal wall tiles, both gates accessible; seats 3 and 4 separately enclosed.");
     }
     internal bool Inside(int x,int y)
     {

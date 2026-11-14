@@ -62,7 +62,7 @@ internal sealed class WideCoop : IDisposable
             File.WriteAllBytes(dest,ReadBytes(count));
         }
     }
-    internal static WideCoop Connect(string work)
+    internal static WideCoop Connect(string work,int width=WideRuntime.Width)
     {
         var config=File.ReadAllLines(Path.Combine(work,"coop.txt"));
         int seat=int.Parse(config[0]), port=int.Parse(config[2]);
@@ -93,13 +93,13 @@ internal sealed class WideCoop : IDisposable
             if(seat==2) { w.Write(Protocol); w.Write(key); w.Flush(); }
             else if(r.ReadInt32()!=Protocol || !link.ReadBytes(key.Length).SequenceEqual(key))
                 throw new InvalidDataException("The co-op invite did not match.");
-            w.Write(Protocol); w.Write(WideRuntime.Width);
+            w.Write(Protocol); w.Write(width);
             w.Write(int.Parse(File.ReadAllText(Path.Combine(work,"seed.txt"))));
             w.Write(Hash(Path.Combine(work,"wide-runtime.bin")));
             foreach(string line in File.ReadAllLines(Path.Combine(work,"lords.txt")))
                 foreach(string asset in line.Split('\t')) w.Write(Hash(asset));
             w.Flush();
-            if(r.ReadInt32()!=Protocol || r.ReadInt32()!=WideRuntime.Width ||
+            if(r.ReadInt32()!=Protocol || r.ReadInt32()!=width ||
                r.ReadInt32()!=int.Parse(File.ReadAllText(Path.Combine(work,"seed.txt"))) ||
                !link.ReadBytes(32).SequenceEqual(Hash(Path.Combine(work,"wide-runtime.bin"))))
                 throw new IOException("The two players must use the same map size, seed and engine version.");
