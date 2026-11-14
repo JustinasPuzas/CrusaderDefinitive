@@ -1,6 +1,6 @@
 # Crusader Mod Loader
 
-Double-click **Crusader Mod Loader.cmd** in the project folder. The loader finds the Steam installation of Stronghold Crusader Definitive Edition. Use **Game folder…** to choose a different installation.
+Double-click **Crusader Mod Loader.cmd** or your desktop shortcut. The library opens in its own Edge or Chrome window, with a fallback to your default browser. Its web server runs on this PC and closes after the last window disconnects. The loader finds your Steam installation. Use **Settings → Choose game folder…** to select a different one.
 
 Close Crusader before changing mods. Select a mod, click **Enable mod** or **Disable mod**, then click **Launch Crusader**. The library shows which files are enabled for the next launch. The game records plugin startup in `BepInEx/LogOutput.log`.
 
@@ -9,11 +9,20 @@ Close Crusader before changing mods. Select a mod, click **Enable mod** or **Dis
 | Captain Duel | In a Steam multiplayer lobby or Custom Skirmish, choose **The Captain - Local Duel** from the custom lord picker. The host runs his strategy controller and can use their configured Terra adviser. |
 | Hard Lords | Choose **The Iron Warden**, **The Kestrel** or **The Sapper** in the custom lord picker. |
 | Large Terrain Editor | Open a saved 800 map in the editor and press F8 for the experimental terrain tools. |
+| Skirmish Map Generator | Choose a layout and an optional seed under **Generate map**, then open the saved map in Custom Skirmish or Multiplayer. |
 | Warden Skirmish | Click **Run skirmish** to run the separate simulator and view the resulting battle replay. |
+
+## Playing generated maps
+
+**Twin Oases** (1v1) and **Four Crowns** (2v2) mirror the opposing starts. **Six Lords Crossing** (2v4) gives each defender two home resource districts and a third dry crossing for counterattacks. In the lobby, put positions 1 and 2 together against positions 3–6 for 2v4, or against positions 3 and 4 for 2v2. Choose the lords, alliances and starting goods there.
+
+The seed controls the layout, including resource patches, river bends and crossing widths. Each 800-wide map is saved in your Crusader user Maps folder after the generator reopens it, checks walking routes and home supplies on the saved terrain, and starts a skirmish with all intended keeps. Leave the seed empty for another map. Generated files open in the ordinary map editor. For multiplayer, share the same finished `.map` file with the other players. Full-match difficulty depends on the chosen lords and lobby settings.
+
+From the project folder, `py -3 -B Mods/LargeMaps/generate.py --preset 2v4 --seed 42` creates the same layout as the loader. Add `--maps "path to folder"` for a separate output directory.
 
 ## Adding your own mods
 
-Use **Import mod…** to copy a package into the project's `Mods` folder. You can also place packages in that folder and click **Refresh**. Select the imported entry and click **Enable mod**.
+Use **Import mod** to copy a package into the project's `Mods` folder. You can also place packages in that folder and click **Refresh**. Select the imported entry and click **Enable mod**.
 
 - **Single plugin** — a compiled BepInEx 5 plugin DLL for the Windows Mono edition of Crusader DE.
 - **Plugin with assets or dependencies** — zip the DLL with its supporting files, keeping their relative paths. A ZIP with a `BepInEx/plugins/` tree also works. Use a plugin-only package when your mod has a separate installer.
@@ -21,7 +30,7 @@ Use **Import mod…** to copy a package into the project's `Mods` folder. You ca
 
 The manager recognizes the built-in mods by their existing game and profile locations. Disabling parks the selected plugin or lord folders in `.crusader-mod-loader/disabled` on the same drive. Enabling restores those exact files, including local edits. Shared BepInEx files stay installed for other plugins. **Show file locations** identifies incomplete installs and name collisions.
 
-The launcher uses Windows Python 3 with Tk. The two built-in game plugins require Crusader DE 2.8.2 and the .NET Framework 4 x64 compiler for a fresh build. The loader verifies the bundled BepInEx 5.4.23.4 runtime before installing it.
+The launcher uses Windows Python 3, with Tk for native file pickers. Fonts and artwork are bundled for offline use. The two built-in game plugins require Crusader DE 2.8.2 and the .NET Framework 4 x64 compiler for a fresh build. The loader verifies the bundled BepInEx 5.4.23.4 runtime before installing it.
 
 ## Play together through Steam
 

@@ -1,0 +1,121 @@
+@font-face{font-family:Cinzel;src:url("assets/cinzel.ttf") format("truetype");font-weight:400 900;font-display:swap}
+@font-face{font-family:Barlow;src:url("assets/barlow.ttf") format("truetype");font-weight:400;font-display:swap}
+@font-face{font-family:Barlow;src:url("assets/barlow-semibold.ttf") format("truetype");font-weight:600 800;font-display:swap}
+:root{color-scheme:dark;--base:#171917;--panel:#20221f;--rail:#1c1e1b;--line:#3a3c34;--gold:#d5b57a;--cream:#eee9dd;--muted:#b4b5a8;--dark:#151610;--sidebar:204px;font:16px/1.45 Barlow,"Segoe UI",sans-serif;color:var(--cream);background:var(--base)}
+*{box-sizing:border-box}
+body{margin:0;min-width:280px}
+button,input{font:inherit}
+button{color:inherit;cursor:pointer}
+button:disabled{cursor:wait;opacity:.55}
+button:focus-visible,input:focus-visible{outline:2px solid #e7c88b;outline-offset:3px}
+button{transition:background .16s,border-color .16s,color .16s,box-shadow .16s}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0;pointer-events:none}
+.symbols{display:none}
+[hidden]{display:none!important}
+.sidebar{width:var(--sidebar);position:fixed;inset:0 auto 0 0;background:linear-gradient(157deg,#252821 0%,var(--rail) 45%);border-right:1px solid #383a30;display:flex;flex-direction:column;padding:30px 14px 17px;z-index:2}
+.brand{padding:0 4px 30px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line)}
+.brand img{width:39px;height:auto}
+.brand strong{font:600 22px/1.2 Cinzel,Georgia,serif;letter-spacing:-.6px;color:#eee4ce}
+.brand span{display:block;color:#c0a77a;font:600 10px/1.5 Barlow,sans-serif;letter-spacing:3.35px;text-transform:uppercase;margin-top:2px}
+.nav-heading{margin:29px 12px 12px;text-transform:uppercase;color:#a6a797;letter-spacing:1.8px;font-weight:600;font-size:10px}
+nav{display:grid;gap:4px}
+.nav-item{display:flex;align-items:center;gap:12px;width:100%;border:1px solid transparent;border-radius:5px;background:none;padding:10px 11px;text-align:left;color:#bbbcb0;font-size:15px;font-weight:600;min-height:41px}
+.nav-item svg{width:17px;height:17px}
+.nav-item b{margin-left:auto;font-size:12px;font-weight:600;color:#a6a799}
+.nav-item.selected{background:#34352b;color:#ebcf95;border-color:#4a4838;box-shadow:inset 2px 0 #c9a467}
+.nav-item.selected b{color:#d4bb8a}
+.nav-item:hover{background:#30332b;color:#f0e5cc}
+.side-bottom{margin-top:auto}
+.local-status{margin:15px 4px 0;padding:17px 8px 0;border-top:1px solid var(--line);display:flex;align-items:center;gap:9px;font-size:13px;color:#b4b7a9}
+.dot{width:7px;height:7px;display:inline-block;flex:none;border-radius:50%;background:#9a9a87}
+.dot.ok,.game-tag.ok .dot{background:#9cbd89;box-shadow:0 0 0 3px #8da7751a}
+main{margin-left:var(--sidebar);max-width:1840px;padding:26px clamp(22px,2.6vw,52px) 36px}
+.hero{position:relative;isolation:isolate;overflow:hidden;min-height:232px;display:flex;align-items:center;border:1px solid #696047;border-radius:8px;background:#373128 url("assets/stronghold.jpg") center 48%/cover no-repeat;box-shadow:0 5px 25px #08090738}
+.hero::before{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,rgba(13,19,15,.9) 0%,rgba(22,23,16,.65) 22%,rgba(22,22,15,.12) 55%,transparent 76%),linear-gradient(0deg,#191a146b,transparent 38%)}
+.hero-frame{position:absolute;inset:7px;pointer-events:none;border:1px solid #dac39635;border-radius:3px}
+.hero-content{padding:24px 35px 25px}
+.hero-kicker{margin:0 0 2px;color:#e0c593;font:600 11px/16px Barlow,sans-serif;letter-spacing:.28em;text-transform:uppercase;display:flex;align-items:center;gap:10px}
+.hero-kicker span{width:23px;height:1px;background:#d8b674}
+h1{font:500 clamp(42px,5vw,79px)/1.05 Cinzel,Georgia,serif;letter-spacing:-.045em;margin:0 0 3px;color:#f5edda;text-shadow:0 1px 10px #171a11a6}
+.edition{margin:0 0 20px;color:#e1ceaa;font:500 13px/1.3 Cinzel,Georgia,serif;letter-spacing:.21em}
+.launch,.gold,.secondary,.icon-button,.card-action{display:inline-flex;align-items:center;justify-content:center;gap:9px;border-radius:4px;min-height:36px;font-weight:600}
+.launch,.gold{background:linear-gradient(#e0c490,#ceb07c);border:1px solid #ebd5a5;color:#252219;padding:9px 16px;box-shadow:0 2px 5px #0003;font-size:15px}
+.launch svg{height:14px;width:14px}
+.launch:hover,.gold:hover{background:#f2dab0;border-color:#f8e5bf}
+.game-tag{position:absolute;bottom:18px;right:20px;padding:4px 10px;display:flex;align-items:center;gap:7px;color:#eee9d8;background:#21271ed6;border:1px solid #aca98a5e;border-radius:20px;font-size:12px}
+.workspace{margin-top:30px}
+.heading-row,.heading-group,.heading-actions,.toolbar,.filters,.search,.card-meta,.library-foot{display:flex;align-items:center}
+.heading-row,.toolbar{justify-content:space-between;gap:14px}
+.heading-group{gap:13px}
+h2,h3,p{overflow-wrap:anywhere}
+h2{font:500 clamp(26px,2.65vw,42px)/1.15 Cinzel,Georgia,serif;letter-spacing:-.045em;margin:0}
+.total{color:#b8b8a9;font-size:13px;white-space:nowrap;border-left:1px solid #4b4d42;padding-left:13px}
+.heading-actions{gap:8px}
+.secondary,.icon-button,.card-action{border:1px solid #46483e;background:#272a24;color:#e8e4d7;font-size:14px}
+.secondary{padding:6px 13px}.secondary svg{width:15px;height:15px;color:#d7c59e}
+.icon-button{height:36px;width:36px;padding:0;color:#c0c1b4}
+.icon-button svg{width:16px;height:16px}
+.secondary:hover,.icon-button:hover,.card-action:hover{color:#f2daa7;border-color:#807353;background:#35362b}
+.toolbar{margin:18px 0 17px;min-height:34px}
+.filters{gap:4px;flex-wrap:wrap}
+.filters button{background:transparent;border:1px solid transparent;color:var(--muted);font-size:14px;font-weight:600;border-radius:4px;padding:5px 11px}
+.filters button[aria-pressed=true]{color:#e2c995;border-color:#554d37;background:#353329}
+.filters button:hover{color:#f0dfbd;background:#2a2c25}
+.search{padding:0 10px;gap:8px;height:33px;border:1px solid #3f4238;border-radius:4px;background:#1d1f1b;width:180px;flex:none}
+.search svg{width:14px;height:14px;color:#a5a799}
+.search input{width:100%;min-width:0;border:none;background:none;color:var(--cream);font-size:14px;outline:none}
+.search:focus-within{border-color:#ba9c68}.search input:focus-visible{outline:none}.search input::placeholder{color:#a5a799}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.card{position:relative;min-width:0;display:flex;flex-direction:column;border:1px solid #42443a;border-radius:7px;overflow:hidden;background:linear-gradient(145deg,#262822,#20221e);transition:border-color .18s,box-shadow .18s}
+.card:hover,.card:focus-within{border-color:#776b50;box-shadow:0 4px 15px #1113}
+.card-art{position:relative;aspect-ratio:1.7;flex-shrink:0;overflow:hidden;border-bottom:1px solid #4a483c;background:#393729}
+.card-art img{width:100%;height:100%;object-fit:cover;display:block}
+.card-art::after{content:"";position:absolute;inset:0;background:linear-gradient(0deg,#12150e5c,transparent 45%)}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:3px 7px;border-radius:4px;border:1px solid #96948166;background:#23241fe8;color:#e1dfd0;font:600 11px/1.35 Barlow,sans-serif;letter-spacing:.02em}
+.card-art .badge{position:absolute;left:10px;bottom:9px;z-index:1}
+.badge i{width:6px;height:6px;background:#aaa99b;border-radius:50%}
+.badge.enabled{border-color:#9bb88077;background:#243023e8;color:#d0e6bc}.badge.enabled i{background:#a8c38b}
+.badge.ready{color:#eed6a0;background:#352e20ef;border-color:#bc9c6177}.badge.ready i{background:#dbc084}
+.badge.problem{color:#f0c0a3}.badge.problem i{background:#de976a}
+.card-info{padding:14px 13px 12px;display:flex;flex-direction:column;flex:1}
+.card-meta{gap:6px;color:#c5ad7e;letter-spacing:.1em;text-transform:uppercase;font-size:10px;font-weight:600;line-height:14px}
+.card-meta svg{width:13px;height:13px}
+.card h3{font:500 clamp(17px,1.4vw,23px)/1.25 Cinzel,Georgia,serif;letter-spacing:-.045em;margin:7px 0;color:#f0ebdc}
+.details-link{font:inherit;letter-spacing:inherit;color:inherit;background:none;border:0;padding:0;text-align:left}
+.details-link::after{content:"";position:absolute;inset:0;z-index:1}
+.card-info>p{margin:0 0 17px;font-size:14px;color:#c2c2b5;line-height:1.43}
+.card-footer{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:5px;border-top:1px solid var(--line);padding-top:10px}
+.card-action{position:relative;z-index:2;background:#2c2f27;min-height:30px;font-size:13px;padding:3px 9px;border-color:#494c40}
+.card-action svg{width:13px;height:13px}
+.card-hint{width:16px;height:16px;color:#b09970;margin-right:3px}
+.library-foot{gap:9px;margin:27px 0 0;opacity:.7}
+.rule{height:1px;background:linear-gradient(90deg,transparent,#55523d);flex:1}.rule:last-child{transform:rotate(180deg)}
+.diamond{width:5px;height:5px;transform:rotate(45deg);background:#9c8558}
+.empty,.notice{border:1px solid #514b37;background:#2a2b23;color:#d9d3bb;padding:13px 16px;border-radius:5px;font-size:15px}
+.empty{text-align:center;color:var(--muted);padding:34px 12px}
+.notice{margin:14px 0 0;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.toast{position:fixed;z-index:10;bottom:22px;left:calc(50% + var(--sidebar)/2);transform:translateX(-50%);border:1px solid #71654b;border-radius:5px;background:#2b3028;box-shadow:0 5px 28px #0009;color:#f0e6cf;padding:11px 18px;max-width:min(500px,85vw);width:max-content;font-size:15px}
+dialog{border:1px solid #615b46;border-radius:8px;background:#23251f;color:var(--cream);width:min(470px,calc(100vw - 30px));max-height:88vh;overflow:auto;padding:0;box-shadow:0 24px 90px #0009}
+dialog::backdrop{background:#0c100ed4}
+.dialog-x{position:absolute;top:12px;right:12px;z-index:1;background:#1e221ded;border-color:#bcb08a66}
+.dialog-art{width:100%;height:155px;object-fit:cover;display:block;border-bottom:1px solid var(--line)}
+.dialog-pad{padding:24px}
+.dialog-pad h2{font-size:27px;margin:7px 20px 10px 0}
+.dialog-pad p{margin:8px 0 18px;color:#c4c5b8}
+.dialog-pad h3,.setting-label{display:block;font-size:13px;font-family:Barlow,sans-serif;color:#e1c79b;font-weight:600;margin:18px 0 4px}
+.dialog-pad .path{font:13px/1.6 Consolas,monospace;word-break:break-word;background:#191c18;border:1px solid var(--line);border-radius:4px;padding:10px}
+.dialog-pad .badge{margin-bottom:3px}
+.dialog-pad .gold,.dialog-pad .secondary{margin-top:3px}
+@media(min-width:1550px){:root{--sidebar:225px}.hero{min-height:285px}.workspace{margin-top:38px}.card-info{padding:19px}.cards{gap:19px}.card-info>p{font-size:16px}.toolbar{margin:20px 0}}
+@media(max-width:1180px){:root{--sidebar:174px}.sidebar{padding-inline:10px}.brand{gap:7px}.brand img{width:33px}.brand strong{font-size:20px}.brand span{font-size:9px}.cards{gap:10px}.card-info{padding:12px 10px}.hero{min-height:210px}.card h3{font-size:18px}.card-info>p{font-size:13px}.nav-item{gap:9px}}
+@media(max-width:1030px){.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.card-art{aspect-ratio:2.35}.card-info{padding:14px}.card h3{font-size:21px}.card-info>p{font-size:14px}.card-art img{object-position:center 40%}.card-footer{padding-top:10px}}
+@media(max-width:820px){:root{--sidebar:65px}.sidebar{padding-inline:8px}.brand{justify-content:center;padding:0 0 20px}.brand div,.nav-heading,.nav-item span,.nav-item b,.local-status span{display:none}.brand img{width:36px}.sidebar nav{margin-top:19px}.nav-item{justify-content:center;padding:11px 0}.local-status{justify-content:center}.workspace{margin-top:23px}.hero-content{padding:22px 27px}}
+@media(max-width:600px){:root{--sidebar:0px}.sidebar{position:static;width:100%;max-height:none;display:flex;flex-direction:row;align-items:center;gap:7px;padding:8px 12px;border-right:0;border-bottom:1px solid var(--line)}.brand{padding:0 10px 0 0;border:0}.brand img{width:29px}.sidebar nav{display:flex;gap:3px;margin:0}.nav-item{width:auto;min-height:34px;padding:6px 8px}.nav-item svg{height:15px;width:15px}.sidebar nav .nav-item span{display:inline;font-size:12px}.side-bottom{margin:0 0 0 auto}.local-status{display:none}.hero{min-height:187px}.hero-content{padding:20px}.game-tag{bottom:12px;right:12px;font-size:10px;padding:3px 7px}.hero-kicker{font-size:10px}.edition{margin-bottom:16px;font-size:11px}main{padding:14px 15px 28px}.toolbar{flex-wrap:wrap;gap:9px}.search{width:100%}.heading-group{gap:7px}.total{font-size:12px;padding-left:8px}.heading-actions{gap:5px}.secondary{padding:5px 9px}.filters button{padding:4px 9px}.cards{gap:10px}.card h3{font-size:17px}.card-info{padding:10px}.card-info>p{font-size:13px}.toast{left:50%}}
+@media(max-width:420px){.sidebar{gap:2px;padding-inline:7px}.nav-item{padding:6px}.brand{padding-right:4px}.sidebar nav .nav-item svg{display:none}.cards{grid-template-columns:1fr}.card-art{aspect-ratio:2.55}.card-info{padding:14px}.card h3{font-size:21px}.card-info>p{font-size:14px}.game-tag{display:none}.heading-actions .secondary{font-size:13px}.total{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+
+.dialog-status{margin:0 24px 20px;border-left:2px solid var(--gold);padding:4px 10px;color:#eee3c7;font-size:14px}
+
+.generator-options{display:grid;grid-template-columns:1.8fr 1fr;gap:12px;margin:15px 0}
+.generator-options label{display:grid;gap:5px;font-size:14px;color:var(--muted)}
+.generator-options select,.generator-options input{font:inherit;background:#191c18;color:var(--cream);border:1px solid #545644;padding:7px 8px;border-radius:4px;min-width:0;width:100%}

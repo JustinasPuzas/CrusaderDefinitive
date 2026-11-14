@@ -1,265 +1,294 @@
-"""Windows desktop library for the local Crusader projects."""
+"""Serve the Crusader mod library in a local desktop web window."""
 import argparse
+from contextlib import contextmanager
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
 from pathlib import Path
-import queue
+import secrets
 import subprocess
 import sys
 import threading
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+import time
+from urllib.parse import urlsplit
+import webbrowser
 
 from manager import Installation, check_game, find_game, import_mod
 from lobby_sync import restore, session_file
 from packages import ROOT, library
+from Mods.LargeMaps.generate import PRESETS, generate
+
+WEB = Path(__file__).resolve().parent / "web"
+ACTIONS = {
+    "Enabled": "disable", "Disabled": "enable", "Available": "enable", "Ready": "run",
+    "Mixed": "enable", "Update available": "enable", "Incomplete": "locations",
+    "Conflict": "locations", "Select game": "folder",
+}
 
 
-class Loader:
-    def __init__(self, window, game):
-        self.window = window
-        self.install = Installation(game)
-        self.busy = False
-        self.results = queue.Queue()
-        self.mods = {}
-        self.states = {}
-        self.path_text = tk.StringVar()
-        self.notice = tk.StringVar()
-        window.title("Crusader Mod Loader")
-        window.geometry("900x530")
-        window.minsize(760, 480)
-        window.configure(bg="#f5f1e8")
-        window.protocol("WM_DELETE_WINDOW", self.close)
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10))
-        style.configure("TButton", padding=(12, 7))
-        style.configure("Action.TButton", foreground="white", background="#285344", bordercolor="#285344")
-        style.map("Action.TButton", background=[("disabled", "#8a928b"), ("active", "#346b54")])
-        style.configure("Treeview", rowheight=38, background="#fffdf8", fieldbackground="#fffdf8",
-                        foreground="#273c32", borderwidth=0)
-        style.map("Treeview", background=[("selected", "#dae5da")], foreground=[("selected", "#163b2c")])
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), padding=6)
+def mod_action(mod, status):
+    if mod.key == "map-generator" and status == "Ready":
+        return "generate"
+    return ACTIONS[status]
 
-        header = tk.Frame(window, bg="#203e33", padx=22, pady=14)
-        header.pack(fill="x")
-        tk.Label(header, text="Crusader Mod Loader", font=("Georgia", 21), bg="#203e33", fg="#fffaf0").pack(side="left")
-        self.launch_button = ttk.Button(header, text="Launch Crusader", command=self.launch)
-        self.launch_button.pack(side="right")
-        location = tk.Frame(window, bg="#eee9de", padx=22, pady=7)
-        location.pack(fill="x")
-        self.browse_button = ttk.Button(location, text="Game folder…", command=self.browse)
-        self.browse_button.pack(side="right")
-        tk.Label(location, textvariable=self.path_text, fg="#394c41", bg="#eee9de",
-                 anchor="w", font=("Segoe UI", 9), wraplength=590, justify="left").pack(side="left", fill="x", expand=True)
 
-        tk.Label(window, textvariable=self.notice, bg="#e6e5d9", fg="#314237", anchor="w",
-                 justify="left", wraplength=735, padx=22, pady=8).pack(side="bottom", fill="x")
-        body = tk.Frame(window, bg="#f5f1e8", padx=22, pady=16)
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=1, uniform="panels")
-        body.columnconfigure(1, weight=1, uniform="panels")
-        body.rowconfigure(0, weight=1)
-        left = tk.Frame(body, bg="#f5f1e8")
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-        list_frame = tk.Frame(left)
-        self.tree = ttk.Treeview(list_frame, columns=("status",), selectmode="browse", height=5)
-        self.tree.heading("#0", text="Mod library", anchor="w")
-        self.tree.heading("status", text="Status", anchor="w")
-        self.tree.column("#0", width=182, minwidth=135)
-        self.tree.column("status", width=124, minwidth=100, stretch=False)
-        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", lambda _: self.show_mod())
-        actions = tk.Frame(left, bg="#f5f1e8")
-        actions.pack(side="bottom", fill="x", pady=(10, 0))
-        list_frame.pack(fill="both", expand=True)
-        self.import_button = ttk.Button(actions, text="Import mod…", command=self.choose_import)
-        self.import_button.pack(side="left")
-        self.refresh_button = ttk.Button(actions, text="Refresh", command=self.refresh)
-        self.refresh_button.pack(side="left", padx=6)
-        self.restore_button = ttk.Button(actions, text="Restore my mods", command=self.restore_mods)
+def native_picker(kind):
+    # Tk owns its main thread in a short-lived process, including when the server runs via pythonw.
+    import tkinter as tk
+    from tkinter import filedialog
+    window = tk.Tk()
+    window.withdraw()
+    window.attributes("-topmost", True)
+    try:
+        if kind == "folder":
+            return filedialog.askdirectory(parent=window, title="Choose your Crusader Definitive Edition installation")
+        return filedialog.askopenfilename(parent=window, title="Import a Crusader mod",
+                                          filetypes=[("Mod packages", "*.dll *.zip"), ("All files", "*.*")])
+    finally:
+        window.destroy()
 
-        detail = tk.Frame(body, bg="#fffdf8", padx=16, pady=14, highlightbackground="#d7d4c7", highlightthickness=1)
-        detail.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        self.action = ttk.Button(detail, style="Action.TButton", command=self.apply)
-        self.action.pack(side="bottom", anchor="w", pady=(8, 0))
-        self.kind = tk.Label(detail, bg="#fffdf8", fg="#476251", font=("Segoe UI", 9, "bold"))
-        self.title = tk.Label(detail, bg="#fffdf8", fg="#233a2f", font=("Georgia", 18))
-        self.kind.pack(anchor="w")
-        self.title.pack(anchor="w", pady=(4, 7))
-        self.copy = tk.Text(detail, bg="#fffdf8", fg="#25372c", font=("Segoe UI", 10),
-                            wrap="word", borderwidth=0, highlightthickness=0, height=3, width=10)
-        self.copy.tag_configure("use", foreground="#455449", spacing1=8)
-        copy_scroll = ttk.Scrollbar(detail, command=self.copy.yview)
-        self.copy.configure(yscrollcommand=copy_scroll.set)
-        copy_scroll.pack(side="right", fill="y")
-        self.copy.pack(fill="both", expand=True)
-        detail.bind("<Configure>", lambda event: self.title.configure(wraplength=max(160, event.width - 38)))
-        self.controls = [self.browse_button, self.import_button, self.refresh_button, self.launch_button, self.restore_button]
-        self.refresh()
 
-    def close(self):
-        if self.busy:
-            self.notice.set("Finishing the current operation…")
-        else:
-            self.window.destroy()
+def pick(kind):
+    python = Path(sys.executable).with_name("python.exe")
+    proc = subprocess.run([str(python), "-B", str(Path(__file__).resolve()), "--pick", kind],
+                          capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    return json.loads(proc.stdout)
 
-    def selected(self):
-        selection = self.tree.selection()
-        return self.mods.get(selection[0]) if selection else None
 
-    def refresh(self, key=None, message=None):
-        selected = self.selected()
-        key = key or (selected.key if selected else None)
+class LibraryWindow:
+    def __init__(self, install):
+        self.install = install
+        self.lock = threading.Lock()
+
+    def state(self):
         mods, issues = library()
-        self.mods = {m.key: m for m in mods}
-        self.tree.delete(*self.tree.get_children())
-        self.states.clear()
-        self.path_text.set(str(self.install.game))
         try:
             check_game(self.install.game)
             valid = True
         except ValueError:
             valid = False
+        entries = []
         for mod in mods:
             try:
                 status = self.install.status(mod) if valid else "Select game"
-            except (ValueError, OSError) as exc:
+            except (OSError, ValueError) as exc:
                 status = "Conflict"
                 issues.append(str(exc))
-            self.states[mod.key] = status
-            self.tree.insert("", "end", iid=mod.key, text=mod.title, values=(status,))
-        self.tree.selection_set(key if key in self.mods else mods[0].key)
-        self.tree.see(self.tree.selection()[0])
-        self.launch_button.configure(state="normal" if valid else "disabled")
-        if valid and session_file(self.install).is_file():
-            self.restore_button.pack(side="left")
-        else:
-            self.restore_button.pack_forget()
-        self.notice.set(message or ("Close Crusader before changing enabled mods." if valid
-                                    else "Choose your Crusader Definitive Edition game folder."))
-        if issues:
-            self.notice.set(self.notice.get() + "   •   " + " | ".join(issues))
-        self.show_mod()
+            entries.append(dict(key=mod.key, title=mod.title, kind=mod.kind, description=mod.description,
+                                use=mod.use, status=status, action=mod_action(mod, status)))
+        return dict(presets=PRESETS, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
+                    canRestore=valid and session_file(self.install).is_file())
 
-    def show_mod(self):
-        mod = self.selected()
-        if not mod:
-            return
-        status = self.states[mod.key]
-        self.title.configure(text=mod.title)
-        self.kind.configure(text=mod.kind)
-        self.copy.configure(state="normal")
-        self.copy.delete("1.0", "end")
-        self.copy.insert("end", mod.description + "\n")
-        self.copy.insert("end", mod.use, "use")
-        self.copy.configure(state="disabled")
-        self.copy.yview_moveto(0)
-        label = {"Enabled": "Disable mod", "Disabled": "Enable mod", "Available": "Enable mod",
-                 "Ready": "Run skirmish", "Mixed": "Enable all parts", "Incomplete": "Show file locations",
-                 "Conflict": "Show file locations", "Select game": "Choose game folder…",
-                 "Update available": "Update and enable Captain"}[status]
-        self.action.configure(text=label, state="disabled" if self.busy else "normal")
-
-    def background(self, message, task):
-        self.busy = True
-        for button in self.controls + [self.action]:
-            button.configure(state="disabled")
-        self.notice.set(message)
-
-        def work():
-            try:
-                self.results.put((task(), None))
-            except Exception as exc:
-                self.results.put((None, str(exc)))
-
-        threading.Thread(target=work, daemon=True).start()
-        self.window.after(80, self.finish)
-
-    def finish(self):
-        try:
-            result, error = self.results.get_nowait()
-        except queue.Empty:
-            self.window.after(80, self.finish)
-            return
-        self.busy = False
-        for button in self.controls:
-            button.configure(state="normal")
-        if error:
-            self.refresh(message="Operation stopped.")
-            messagebox.showerror("Crusader Mod Loader", error, parent=self.window)
-        else:
-            self.refresh(*result)
-
-    def browse(self):
-        folder = filedialog.askdirectory(title="Choose the Crusader Definitive Edition installation")
-        if folder:
-            try:
-                check_game(Path(folder))
-            except ValueError as exc:
-                messagebox.showerror("Game folder", str(exc))
-                return
-            self.install = Installation(folder, self.install.profile)
-            self.refresh()
-
-    def choose_import(self):
-        source = filedialog.askopenfilename(title="Import a Crusader mod",
-                                            filetypes=[("Mod packages", "*.dll *.zip"), ("All files", "*.*")])
-        if source:
-            self.background("Importing mod…", lambda: (import_mod(source), "Imported. Select Enable mod to use it."))
-
-    def apply(self):
-        mod = self.selected()
-        status = self.states[mod.key]
-        if status == "Select game":
-            self.browse()
-            return
-        if status in {"Incomplete", "Conflict"}:
-            try:
-                paths = [str(p) for unit in mod.units for p in self.install.paths(mod, unit) if p.exists()]
-            except (OSError, ValueError) as exc:
-                messagebox.showerror("Mod location", str(exc))
-                return
-            messagebox.showinfo(status + " installation", "Check for missing files, an existing unmanaged copy, "
-                                "or duplicate active and disabled copies.\n\n" +
-                                "\n".join(paths))
-            return
-        if status == "Ready":
-            def skirmish():
-                interpreter = Path(sys.executable).with_name("python.exe")
-                replay = ROOT / "Latest skirmish.html"
-                subprocess.run([str(interpreter), str(ROOT / "Mods/PlayerSkirmish/play.py"), "--game", str(self.install.game),
-                                "--replay", str(replay), "--open-replay"], check=True,
-                               creationflags=subprocess.CREATE_NEW_CONSOLE)
-                return mod.key, "Skirmish complete. The replay is saved in Latest skirmish.html."
-            self.background("Running the Warden skirmish…", skirmish)
-            return
-        enable = status != "Enabled"
-
-        def change():
-            self.install.change(mod, enable)
-            return mod.key, mod.title + (" enabled for the next launch." if enable else " disabled.")
-
-        self.background(("Enabling " if enable else "Disabling ") + mod.title + "…", change)
-
-    def launch(self):
-        def start():
+    def action(self, body):
+        name = body.get("action")
+        if name == "folder":
+            path = body.get("path") or pick("folder")
+            if not path:
+                return {}
+            game = Path(path).resolve()
+            check_game(game)
+            self.install = Installation(game, self.install.profile)
+            return {"message": "Game folder updated."}
+        if name == "import":
+            path = pick("import")
+            if not path:
+                return {}
+            return {"key": import_mod(path), "message": "Mod imported into your library."}
+        if name == "launch":
+            check_game(self.install.game)
             self.install.launch()
-            return None, "Steam lobby sync is ready. Open Multiplayer to host or join your friend."
-        self.background("Preparing Steam lobby sync and launching Crusader…", start)
-
-    def restore_mods(self):
-        def reset():
+            return {"message": "Crusader launched. Open Multiplayer to host or join a Steam lobby."}
+        if name == "restore":
             restore(self.install)
-            return None, "Your original mods are restored."
-        self.background("Restoring your mods…", reset)
+            return {"message": "Your original mods are restored."}
+        mods, _ = library()
+        mod = next((item for item in mods if item.key == body.get("key")), None)
+        if mod is None:
+            raise ValueError("This mod is no longer in the library. Refresh the library.")
+        check_game(self.install.game)
+        try:
+            status = self.install.status(mod)
+        except (OSError, ValueError):
+            status = "Conflict"
+        if name != mod_action(mod, status):
+            raise ValueError("This mod's status has changed. Refresh the library and try again.")
+        if name == "locations":
+            paths = [str(p) for unit in mod.units for p in self.install.paths(mod, unit) if p.exists()]
+            return {"locations": paths}
+        if name == "generate":
+            seed = body.get("seed", "")
+            if not isinstance(seed, str) or (seed and (not seed.isascii() or not seed.isdigit() or len(seed) > 10)):
+                raise ValueError("Enter a seed from 0 to 2147483647 or leave it blank.")
+            target, report = generate(self.install.game, self.install.profile / "Maps", body.get("preset"),
+                                      int(seed) if seed else secrets.randbelow(2**31))
+            return {"map": str(target), "report": report}
+        if name == "run":
+            replay = ROOT / "Latest skirmish.html"
+            python = Path(sys.executable).with_name("python.exe")
+            subprocess.run([str(python), str(ROOT / "Mods/PlayerSkirmish/play.py"), "--game", str(self.install.game),
+                            "--replay", str(replay), "--open-replay"], check=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+            return {"message": "Skirmish complete. Your battle replay is open."}
+        self.install.change(mod, name == "enable")
+        return {"message": mod.title + (" enabled." if name == "enable" else " disabled.")}
+
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, window):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.window = window
+        self.host_port = "127.0.0.1:" + str(self.server_port)
+        self.origin = "http://" + self.host_port
+        self.prefix = "/" + secrets.token_urlsafe(24) + "/"
+        self.url = self.origin + self.prefix
+        self.lock = threading.Lock()
+        self.connections = 0
+        self.last_seen = time.monotonic()
+
+    @contextmanager
+    def connected(self):
+        with self.lock:
+            self.connections += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.connections -= 1
+                self.last_seen = time.monotonic()
+
+    def serve_window(self):
+        self.timeout = 1
+        while True:
+            self.handle_request()
+            with self.lock:
+                if self.connections == 0 and time.monotonic() - self.last_seen > 60:
+                    return
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def relative_path(self):
+        path = urlsplit(self.path).path
+        if self.headers.get("Host") == self.server.host_port and path.startswith(self.server.prefix):
+            return path[len(self.server.prefix):]
+        return None
+
+    def reply(self, status, mime, data):
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def json(self, payload, status=200):
+        self.reply(status, "application/json; charset=utf-8", json.dumps(payload).encode())
+
+    def do_GET(self):
+        route = self.relative_path()
+        if route is None:
+            return self.json({"error": "Unknown window."}, 404)
+        with self.server.connected():
+            if route == "api/live":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    while True:
+                        self.wfile.write(b": connected\n\n")
+                        self.wfile.flush()
+                        time.sleep(4)
+                except OSError:
+                    pass
+                return
+            if route == "api/state":
+                try:
+                    with self.server.window.lock:
+                        return self.json(self.server.window.state())
+                except Exception as exc:
+                    return self.json({"error": str(exc)}, 500)
+            path = WEB / (route or "index.html")
+            if WEB not in path.resolve().parents or not path.is_file() or "\\" in route:
+                return self.json({"error": "File not found."}, 404)
+            mime = "font/ttf" if path.suffix == ".ttf" else mimetypes.guess_type(path.name)[0]
+            self.reply(200, mime or "application/octet-stream", path.read_bytes())
+
+    def do_POST(self):
+        if self.relative_path() != "api/action" or self.headers.get("Origin") != self.server.origin:
+            return self.json({"error": "Unknown window."}, 403)
+        if self.headers.get_content_type() != "application/json":
+            return self.json({"error": "Expected JSON."}, 415)
+        with self.server.connected():
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 32768:
+                    raise ValueError("Invalid request size.")
+                body = json.loads(self.rfile.read(size))
+                if not isinstance(body, dict):
+                    raise ValueError("Expected an action.")
+            except (ValueError, UnicodeError) as exc:
+                return self.json({"error": str(exc)}, 400)
+            window = self.server.window
+            if not window.lock.acquire(blocking=False):
+                return self.json({"error": "An operation is already running."}, HTTPStatus.CONFLICT)
+            try:
+                result = window.action(body)
+                self.json(result)
+            except Exception as exc:
+                self.json({"error": str(exc)}, 400)
+            finally:
+                window.lock.release()
+
+
+def open_window(url):
+    candidates = [("ProgramFiles(x86)", "Microsoft/Edge/Application/msedge.exe"),
+                  ("ProgramFiles", "Microsoft/Edge/Application/msedge.exe"),
+                  ("ProgramFiles", "Google/Chrome/Application/chrome.exe"),
+                  ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe")]
+    for variable, relative in candidates:
+        base = os.environ.get(variable)
+        if base and (Path(base) / relative).is_file():
+            try:
+                subprocess.Popen([str(Path(base) / relative), "--app=" + url, "--window-size=1320,880"])
+                return
+            except OSError:
+                continue
+    if not webbrowser.open(url):
+        raise OSError("Windows could not open a browser. Set a default browser, then reopen the loader.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--game", type=Path, help="Crusader Definitive Edition installation folder")
+    parser.add_argument("--no-browser", action="store_true", help="Print the local URL without opening a window")
+    parser.add_argument("--pick", choices=["folder", "import"], help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.pick:
+        print(json.dumps(native_picker(args.pick)))
+        return
+    with LocalServer(LibraryWindow(Installation(args.game or find_game()))) as server:
+        if args.no_browser:
+            print(server.url, flush=True)
+        else:
+            open_window(server.url)
+        server.serve_window()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--game", type=Path, help="Crusader Definitive Edition installation folder")
-    args = parser.parse_args()
-    root = tk.Tk()
-    Loader(root, args.game or find_game())
-    root.mainloop()
+    try:
+        main()
+    except Exception as error:
+        if sys.stderr is not None:
+            raise
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, str(error), "Crusader Mod Loader", 16)

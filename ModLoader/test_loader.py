@@ -21,7 +21,8 @@ class LoaderTest(unittest.TestCase):
         (managed / "Assembly-CSharp.dll").touch()
         (self.game / GAME_EXE).touch()
         self.install = Installation(self.game, self.root / "profile")
-        self.captain, self.lords, self.terrain, _ = builtins()
+        mods = {mod.key: mod for mod in builtins()}
+        self.captain, self.lords, self.terrain = (mods[key] for key in ("captain", "hard-lords", "terrain"))
         # The live process check is tested separately. All writes use the fake install.
         guard = mock.patch("manager.require_closed")
         guard.start()

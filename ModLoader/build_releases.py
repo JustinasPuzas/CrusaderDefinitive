@@ -18,6 +18,7 @@ def build():
     terrain = files_in("Mods/LargeMaps", {".cs", ".py", ".md"})
     loader = [p for p in files_in("ModLoader", {".cs", ".py", ".md"})
               if not p.name.startswith("test_") and p.name != "build_releases.py"]
+    loader += [p for p in (ROOT / "ModLoader/web").rglob("*") if p.is_file()]
     shared = files_in("Shared", {".cs", ".py", ".zip"})
     lords = files_in("CustomLords", {".lordjson", ".aivjson", ".png"})
     play = [ROOT / "Start Terra Adviser.cmd", ROOT / "Play Skirmish.cmd"]

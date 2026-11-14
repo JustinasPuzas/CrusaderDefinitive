@@ -150,7 +150,12 @@ def builtins():
             (Unit("game", PLUGIN_ROOT + "LargeTerrainEditor.dll"),)),
         Mod("skirmish", "Warden Skirmish", "Standalone tool",
             "Simulate the Captain against the Iron Warden with the installed game engine.",
-            "Run the skirmish to generate Latest skirmish.html and open the battle replay in your browser.")
+            "Run the skirmish to generate Latest skirmish.html and open the battle replay in your browser."),
+        Mod("map-generator", "Skirmish Map Generator", "Standalone tool",
+            "Generate an 800-wide battlefield with mirrored starts for 1v1 or 2v2, or give two defenders "
+            "a second economy each against four attackers.",
+            "Find the saved map by name in Custom Skirmish or Multiplayer. Use map positions 1–2 against "
+            "3–6 for 2v4, or 1–2 against 3–4 for 2v2. Set alliances and starting goods in the lobby.")
     ]
 
 
