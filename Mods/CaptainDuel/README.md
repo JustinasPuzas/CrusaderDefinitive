@@ -6,6 +6,12 @@ Enable **Captain Duel** in the Crusader Mod Loader on the host and every guest P
 
 The host runs the player controller and starts the configured Terra adviser automatically. Guests receive the Captain’s orders over Steam. Only the host needs a signed-in Codex installation for Terra. The Captain plays locally if the host has no adviser configured. The Steam route uses the selected skirmish map and ordinary lobby settings. Start a fresh match after leaving or losing a connection. This release supports fresh skirmishes. Saved-game resume and co-op campaign trails use separate game paths.
 
+## Co-op and Co-op Extreme
+
+Launch the normal game and create a private **Multiplayer → Co-op** or **Co-op Extreme** skirmish. Choose a map with at least four starts for two humans and two enemy lords. Invite your friend, add **The Captain - Local Duel** and a native lord such as **The March Marshal** to the enemy side, then ready up and click the pointing hand at the bottom right. The in-game indicator shows **Co-op · The Captain** or **Co-op Extreme · The Captain**. You can also start with just the host and the Captain.
+
+The Captain surveys allied CPU keeps within 64 tiles on each map axis. Where the terrain allows it, he reserves a wall around both keeps, buys or produces the stone, and builds the entrance first. The native lord keeps its own castle, troops and economy. With distant starts or an obstructed perimeter, the Captain builds his usual individual defenses. Peace time gives him a chance to finish the outer walls before fighting starts.
+
 ## Private match with a friend
 
 Both players need the same mod and the Windows 2.8.2 game. On your friend's computer, extract the mod ZIP into a folder, exit Crusader and run **Install Captain Duel.cmd**. Launch Crusader normally on each PC and open **Private Captain 2v1** on the main menu (F8).

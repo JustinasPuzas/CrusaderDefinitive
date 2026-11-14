@@ -101,7 +101,8 @@ internal static unsafe class PeerMatch
     }
     private static void Play(DuelWire wire,bool team=false,SkirmishRoster roster=null,bool steam=false,int peaceMinutes=0,string mapTitle="Border Patrol",bool prebuilt=true)
     {
-        var bot=team ? new Captain(2,"player",true) : new Captain(roster.Captain,"opponent",false,roster.Opponents());
+        var bot=team ? new Captain(2,"player",true) :
+            new Captain(roster.Captain,"opponent",false,roster.Opponents(),roster.AlliedCpuSeats());
         bot.SetPeaceMinutes(peaceMinutes);
         bot.ConfigureArena(mapTitle,prebuilt);
         bot.StartConfiguredAdviser();

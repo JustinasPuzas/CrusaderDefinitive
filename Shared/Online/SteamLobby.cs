@@ -25,14 +25,23 @@ namespace Crusader.Online
                 IsSteamPeer = !member.SkirmishMember;
                 IsComputer = member.SkirmishMember && !member.SkirmishHumanMember;
                 CustomLord = member.customLordName;
-                if (member.SkirmishMember && Seat >= 2 && Seat <= 8)
-                {
-                    string[] encoded = { lobby.AIVDataPlayer2, lobby.AIVDataPlayer3, lobby.AIVDataPlayer4,
-                        lobby.AIVDataPlayer5, lobby.AIVDataPlayer6, lobby.AIVDataPlayer7, lobby.AIVDataPlayer8 };
-                    string[] fields = (encoded[Seat - 2] ?? "").Split(':');
-                    if (fields.Length >= 5) EncodedCustomLord = fields[4];
-                    if (String.IsNullOrEmpty(CustomLord)) CustomLord = EncodedCustomLord;
-                }
+                EncodedCustomLord = EncodedLord(lobby, member, Seat);
+                if (String.IsNullOrEmpty(CustomLord)) CustomLord = EncodedCustomLord;
+            }
+
+            private static string EncodedLord(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.MPLobbyMember member, int seat)
+            {
+                if (!member.SkirmishMember || seat < 2 || seat > 8) return null;
+                string[] encoded = { lobby.AIVDataPlayer2, lobby.AIVDataPlayer3, lobby.AIVDataPlayer4,
+                    lobby.AIVDataPlayer5, lobby.AIVDataPlayer6, lobby.AIVDataPlayer7, lobby.AIVDataPlayer8 };
+                string[] fields = (encoded[seat - 2] ?? "").Split(':');
+                return fields.Length >= 5 ? fields[4] : null;
+            }
+
+            internal static bool MatchesCustomLord(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.MPLobbyMember member, int seat, string name)
+            {
+                return String.Equals(member.customLordName, name, StringComparison.OrdinalIgnoreCase) ||
+                    String.Equals(EncodedLord(lobby, member, seat), name, StringComparison.OrdinalIgnoreCase);
             }
         }
 
