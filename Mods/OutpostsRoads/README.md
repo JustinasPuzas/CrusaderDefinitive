@@ -37,11 +37,25 @@ To test **route preference**, lay out two equal-length passable routes to the sa
 
 ## Native experiment order
 
-1. First, use a stock-size private Custom Skirmish fixture with one neutral, flat, dry site outside the home footprint, two matching clear hovel pads and an unobstructed lane. Log both keeps' locations, exact pad and footprint, seat, frame, before/after resources and any resulting building ID, type and owner. With the same seed and a fresh start for each seat, check a paid near-home hovel as a control, and try a paid tower and paid hovel at the forward site. The answer needed is whether normal construction reaches the site and whether the other seat can already build there. A successful placement only proves that fixture and distance. A rejected placement needs a matched closer pad or a narrower placement diagnosis. This is the first risk because the exclusive district can add restrictions, but cannot override native placement.
+1. Run the [forward-pad fixture](#run-the-forward-pad-fixture) in the private native queue. The answer needed is whether normal construction reaches the site and whether the other seat can already build there. A successful placement only proves that fixture and distance. A rejected placement needs a matched closer pad or a narrower placement diagnosis. This is the first risk because the exclusive district can add restrictions, but cannot override native placement.
 2. If the forward pads work, port and connect the minimum claim rules to a single opt-in private mode. Confirm denied claims do not send a paid order, destruction revokes rights, and a nearby service worker can take the dry route. Then repeat on a frozen 1600 scenario, ideally with the site beyond the shared API's 800-coordinate guard, followed by a two-client save/reload and replay check.
 3. Run separate road-choice and travel-speed tests. Only after those results consider route assistance or a speed bonus. A no-speed prototype can still compare how road visibility, contested hauling and a guard post affect play.
 
 Route new native work through **Copper Rider siege match trials**, with frozen input identities and a private result log.
+
+### Run the forward-pad fixture
+
+From the repository root, compile against the installed Windows x64 DE 2.8.2 assemblies using Python 3.11 or later. The command without `--run` creates no game process.
+
+```powershell
+python -B Mods/OutpostsRoads/native_fixture.py (Join-Path $env:TEMP 'forward-pad-build-01')
+```
+
+The native runner uses a fresh output path and adds `--run`. The runner writes the one 800-wide flat test map and opens two fresh matches serially, each with seed 615 and a different local human seat. Both keeps are surveyed after load, near x=344 and x=456. The same hovel (400,409) and tower (400,389) pads are tested from both seats. The hovel goes first on each fresh map to test access before any tower is at the site. Both structure types get matched near-home controls.
+
+Each order gets a clear-pad survey, an idle resource observation and before/after snapshots for gold, wood and stone. The native result includes the new building ID, owner, type, origin, and the tile footprint read from the structure layer. A quiet failed order counts as a rejection at the tested pad only if the matched near-home placement succeeded, the pad survey passed, resources covered the matched cost, no nearby troops were present, and no resources were withdrawn. Border cases are reported as inconclusive. The additional forward orchard and near-home granary test for the same native farmer serial at the orchard, at intermediate tiles, and at the granary approach within 8,000 ticks. The trace establishes a route when it completes. Its positions alone cannot establish a cargo delivery.
+
+Keep `build.json`, `forward-pad.map`, both raw `seat-N/seat-N.json` files, native logs, and `result.json`. The result records map and log hashes and the script checks that the inputs and executable stayed fixed. The native editor helper is linked only in the fixture and writes to the experiment directory. Game adapter, road rules and art are excluded from this baseline.
 
 ## Art concepts
 
