@@ -122,6 +122,30 @@ def layout(preset, seed, landscape="classic"):
     return strokes
 
 
+def compile_mapper(game, work):
+    """Build the existing Windows native map writer/verifier in a private folder."""
+    data = Path(game).resolve() / (GAME_NAME + "_Data")
+    native = data / "Plugins/x86_64/CrusaderDE.dll"
+    if hashlib.sha256(native.read_bytes()).hexdigest() != NATIVE_SHA256:
+        raise ValueError("Map generation requires Windows Crusader DE 2.8.2.")
+    exe = work / "SkirmishMap.exe"
+    args = [str(framework_dir() / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
+    args += ["/r:" + str(data / "Managed" / (ref + ".dll")) for ref in MANAGED]
+    args += [str(HERE / f) for f in ("SkirmishMap.cs", "NativeMapSession.cs")]
+    args.extend(str(path) for path in api_sources())
+    run_mapper(args, work)
+    return exe, data
+
+
+def run_mapper(args, work):
+    proc = subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=180,
+                          creationflags=subprocess.CREATE_NO_WINDOW)
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or
+                           f"Native map process exited with code {proc.returncode}.")
+    return proc.stdout.strip()
+
+
 def generate(game, maps, preset, seed, *, title=None, landscape="classic"):
     if preset not in PRESETS or not 0 <= seed <= 2147483647:
         raise ValueError("Choose a listed layout and a seed between 0 and 2147483647.")
@@ -133,10 +157,6 @@ def generate(game, maps, preset, seed, *, title=None, landscape="classic"):
     target = maps / (title + ".map")
     if target.exists():
         raise FileExistsError("This seed already exists. Choose another seed or move " + str(target))
-    data = Path(game).resolve() / (GAME_NAME + "_Data")
-    native = data / "Plugins/x86_64/CrusaderDE.dll"
-    if hashlib.sha256(native.read_bytes()).hexdigest() != NATIVE_SHA256:
-        raise ValueError("Map generation requires Windows Crusader DE 2.8.2.")
     strokes = layout(preset, seed, landscape)
     maps.mkdir(parents=True, exist_ok=True)
     # Publish only after a second process has started the saved map as a skirmish.
@@ -145,23 +165,10 @@ def generate(game, maps, preset, seed, *, title=None, landscape="classic"):
         work = Path(folder)
         plan = work / "plan.txt"
         plan.write_text("\n".join(" ".join(map(str, stroke)) for stroke in strokes), encoding="ascii")
-        compiler = framework_dir() / "csc.exe"
-        exe = work / "SkirmishMap.exe"
-        compile_args = [str(compiler), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
-        compile_args += ["/r:" + str(data / "Managed" / (ref + ".dll")) for ref in MANAGED]
-        compile_args += [str(HERE / f) for f in ("SkirmishMap.cs", "NativeMapSession.cs")]
-        compile_args.extend(str(path) for path in api_sources())
-        def run(args):
-            proc = subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=180,
-                                  creationflags=subprocess.CREATE_NO_WINDOW)
-            if proc.returncode:
-                raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or
-                                   f"Native map process exited with code {proc.returncode}.")
-            return proc.stdout.strip()
-        run(compile_args)
+        exe, data = compile_mapper(game, work)
         args = [str(exe), str(data), title, str(seed), preset]
-        run(args + ["write"])
-        report = run(args + ["verify"])
+        run_mapper(args + ["write"], work)
+        report = run_mapper(args + ["verify"], work)
         (work / target.name).rename(target)
     return target, report
 

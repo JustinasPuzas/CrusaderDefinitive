@@ -46,6 +46,7 @@ internal sealed unsafe class SkirmishMap : NativeMapSession
     private const int Width = 800;
     private readonly string title, path;
     private readonly int seed, defenders;
+    private readonly bool terrainAudit;
     private readonly int[][] plan, keeps;
 
     internal SkirmishMap(string title, int seed, string preset)
@@ -53,7 +54,8 @@ internal sealed unsafe class SkirmishMap : NativeMapSession
         this.title = title;
         this.seed = seed;
         path = Path.GetFullPath(title + ".map");
-        defenders = preset == "1v1" ? 1 : 2;
+        terrainAudit = preset == "candidate-3v5" || preset == "candidate-2v4";
+        defenders = preset == "candidate-3v5" ? 3 : preset == "1v1" ? 1 : 2;
         plan = File.ReadAllLines("plan.txt").Select(line => line.Split(' ').Select(int.Parse).ToArray()).ToArray();
         keeps = plan.Where(p => p[0] == 60).ToArray();
     }
@@ -118,7 +120,11 @@ internal sealed unsafe class SkirmishMap : NativeMapSession
         fixed (byte* p = filename)
             if (E.DLL_LoadSaveGame(p, filename.Length, (byte*)&data, true) <= 0 || data.mapSize != Width)
                 throw new InvalidDataException("The editor could not reopen the generated map.");
-        CheckTerrain();
+        var terrain = ReadTerrain();
+        if (terrainAudit)
+            File.WriteAllBytes("terrain.bin", terrain.Select(tile => (byte)tile).ToArray());
+        else
+            CheckTerrain(terrain);
         foreach(int[] plateau in plan.Where(p=>p[0]==24)) {
             E.LogicDebugInfo summit=new E.LogicDebugInfo(), plain=new E.LogicDebugInfo();
             E.DLL_GetLayerDebug(plateau[1],plateau[2],(byte*)&summit);
@@ -137,7 +143,12 @@ internal sealed unsafe class SkirmishMap : NativeMapSession
         E.InitAIVLoading();
         E.RegisterMPPlayer(1, "Map check", 1, true, -1);
         for (int seat = 2; seat <= keeps.Length; seat++)
-            E.RegisterSkirmishUser(seat, 0, 0, seat <= defenders ? 1 : 2);
+        {
+            if (terrainAudit && seat <= defenders)
+                E.RegisterMPPlayer(seat, "Allied peer " + seat, 1, false, -1);
+            else
+                E.RegisterSkirmishUser(seat, 0, 0, seat <= defenders ? 1 : 2);
+        }
         byte[] name = Encoding.Unicode.GetBytes(Path.GetFileName(path));
         fixed (byte* p = filename, n = name)
             E.DLL_LoadMapToPlay(-1, p, filename.Length, (byte*)&data, false, n, name.Length, false, -1, 0, false);
@@ -151,15 +162,28 @@ internal sealed unsafe class SkirmishMap : NativeMapSession
             if (!live.Any(b => b.Owner == keep[4] && Math.Abs(b.X - keep[1]) <= 5 && Math.Abs(b.Y - keep[2]) <= 5))
                 throw new InvalidDataException("Missing starting keep for seat " + keep[4]);
         Console.WriteLine("Verified in skirmish: " + keeps.Length + " occupied starting keeps.");
+        if (terrainAudit)
+        {
+            if (live.Count != keeps.Length)
+                throw new InvalidDataException("Unexpected extra starting keep.");
+            Console.WriteLine("Registered " + defenders + " human seats and " + (keeps.Length - defenders)
+                + " AI seats. Only seat 1 is locally controlled by this fixture.");
+            foreach (int[] keep in keeps)
+            {
+                var building = live.Single(b => b.Owner == keep[4]);
+                Console.WriteLine("Seat " + building.Owner + " keep " + building.X + " " + building.Y);
+            }
+        }
     }
 
-    [Flags] private enum Tile : byte { Open = 1, Farm = 2, Wood = 4, Stone = 8, Iron = 16 }
+    [Flags] private enum Tile : byte
+    {
+        Open = 1, Farm = 2, Wood = 4, Stone = 8, Iron = 16, River = 32, Ford = 64, Inside = 128
+    }
     private static readonly Tile[] Resources = { Tile.Farm, Tile.Wood, Tile.Stone, Tile.Iron };
     private static readonly int[] Steps = { -Width, Width, -1, 1 };
 
-    // Read the actual saved terrain. The walk graph is conservative: even an ore
-    // tile counts as an obstacle. Resource distances end at a walkable neighbour.
-    private void CheckTerrain()
+    private Tile[] ReadTerrain()
     {
         Tile[] tiles = new Tile[Width * Width];
         for (int y = 2; y < Width - 2; y++)
@@ -170,7 +194,7 @@ internal sealed unsafe class SkirmishMap : NativeMapSession
                 E.LogicDebugInfo info = new E.LogicDebugInfo();
                 E.DLL_GetLayerDebug(x, y, (byte*)&info);
                 int f = info.logic_layer;
-                Tile t = 0;
+                Tile t = Tile.Inside;
                 bool elevated = info.default_height_layer>8 && info.path_connection_layer>0 && info.path_linkage_layer!=0;
                 int blocked = 0x10 | 0x20 | 0x80 | 0x1000 | 0x20000 | 0x80000 | 0x100000;
                 if (((f & 0x8000) != 0 && (f & 0x400)==0 || elevated) && (f & blocked)==0)
@@ -179,9 +203,18 @@ internal sealed unsafe class SkirmishMap : NativeMapSession
                 if ((f & 0x1000) != 0) t |= Tile.Wood;
                 if ((f & 0x20000) != 0) t |= Tile.Stone;
                 if ((f & 0x80000) != 0) t |= Tile.Iron;
+                if ((f & 0x100000) != 0) t |= Tile.River;
+                if ((f & 0x200000) != 0) t |= Tile.Ford;
                 tiles[y * Width + x] = t;
             }
         }
+        return tiles;
+    }
+
+    // The walk graph is conservative: even an ore tile counts as an obstacle.
+    // Resource distances end at a walkable neighbour.
+    private void CheckTerrain(Tile[] tiles)
+    {
         int[] homes = keeps.Select(k => (k[2] + 12) * Width + k[1]).ToArray();
         int[][] distances = new int[keeps.Length][];
         int[][] amounts = new int[keeps.Length][];
