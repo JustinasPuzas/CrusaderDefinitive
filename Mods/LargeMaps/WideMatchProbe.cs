@@ -7,7 +7,7 @@ using E = EngineInterface;
 
 // Certification scenario, always in disposable processes. There is deliberately
 // no fallback to moving units by rewriting their coordinates or using a lord.
-internal sealed unsafe class WideMatchProbe : NativeMapSession
+internal sealed unsafe partial class WideMatchProbe : NativeMapSession
 {
     private readonly int width, mid;
     private readonly string dir;
@@ -55,6 +55,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         {
             var match=new WideMatchProbe(dir,width);
             if(phase=="write") match.Write();
+            else if(phase=="placement") match.CheckPlacementFootprints();
             else if(phase=="castle") {
                 match.Start();
                 for(int tick=0;tick<6000;tick++) match.Tick();

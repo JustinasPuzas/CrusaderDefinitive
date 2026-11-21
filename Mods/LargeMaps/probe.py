@@ -21,7 +21,8 @@ def wide_environment():
 def compile_engine(data, work, expanded=False, navigation=False, window=False, width=1600, cache=None):
     here = Path(__file__).resolve().parent
     sources = ["EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs",
-               "NativeWidthProbe.cs", "WideSaveProbe.cs", "WideMapSections.cs", "WideMatchProbe.cs"]
+               "NativeWidthProbe.cs", "WideSaveProbe.cs", "WideMapSections.cs", "WideMatchProbe.cs",
+               "PlacementFootprintProbe.cs"]
     exe = work / "EditorProbe.exe"
     args = [str(framework_dir() / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
     if expanded:
