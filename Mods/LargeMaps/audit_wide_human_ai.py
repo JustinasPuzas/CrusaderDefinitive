@@ -11,7 +11,7 @@ import sys
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Mods.LargeMaps.audit_human_ai import audit, points, OPEN, INSIDE, FARM, WOOD, STONE, IRON, RIVER, FORD
+from Mods.LargeMaps.audit_human_ai import audit, flood, points, OPEN, INSIDE, FARM, WOOD, STONE, IRON, RIVER, FORD
 from Mods.LargeMaps.terrain_detail import ROCKS, SHRUBS
 from Mods.LargeMaps.validate_human_ai import digest
 from Mods.LargeMaps.wide_human_ai import CANDIDATES, BASIN, WIDTH
@@ -136,6 +136,44 @@ def reproducible_compare(before, after, old_result, new_result, meta):
                 a is None or b is None or abs(a - b) > max(4, a // 50)
                 for a, b in zip(before_walks, after_walks)):
             new_result["failures"].append(f"Scenery materially changed the quantity or route to {name}.")
+
+
+def co_op_test_waypoints(folder, layers, meta):
+    """Give both LAN clients matching rounds of ordinary player movement orders."""
+    terrain, links = layers["terrain"], layers["links"]
+    paths = []
+    for (x, y), (_, crossing_y, _) in zip(meta["keeps"][:2], meta["lanes"][:2]):
+        start = (y + 16) * WIDTH + x + 10
+        goal = crossing_y * WIDTH + 877
+        distance = flood(terrain, start, width=WIDTH, links=links)
+        if distance[goal] < 1:
+            raise ValueError("No native route for a Crownstone LAN test squad.")
+        path = [goal]
+        while path[-1] != start:
+            cell = path[-1]
+            previous = next((cell - offset for offset, bit in
+                             ((-WIDTH, 1), (WIDTH, 16), (-1, 64), (1, 4))
+                             if distance[cell - offset] == distance[cell] - 1 and links[cell - offset] & bit), None)
+            if previous is None:
+                raise ValueError("Cannot trace Crownstone's native LAN route.")
+            path.append(previous)
+        paths.append(path[::-1])
+    turns = (max(map(len, paths)) + 40) // 41
+    rows = []
+    for turn in range(1, turns + 1):
+        row = []
+        for path in paths:
+            point = round((len(path) - 1) * turn / turns)
+            for shift in (0, -1, 1, -2, 2, -3, 3):
+                if 0 <= point + shift < len(path):
+                    cell = path[point + shift]
+                    if all(terrain[cell + step] & OPEN for step in range(4)):
+                        row.extend((cell % WIDTH, cell // WIDTH))
+                        break
+            else:
+                raise ValueError("No archer formation space for one of the LAN test legs.")
+        rows.append(" ".join(map(str, row)))
+    (folder / "test-coop-waypoints.txt").write_text("\n".join(rows) + "\n", encoding="ascii")
 
 
 def png(path, size, rows):
@@ -269,6 +307,8 @@ def review(root):
             result["native_terrain_sha256"] = digest(stage / "terrain.bin")
             if variant == "detail":
                 reproducible_compare(inputs["base"], layers, results["base"], result, meta)
+                if c == BASIN and not result["failures"]:
+                    co_op_test_waypoints(stage, layers, meta)
             marks = [(x, y, i < meta["humans"]) for i, (x, y) in enumerate(meta["keeps"])]
             ore = [(name, x, y, rx, ry) for name, _, x, y, rx, ry in meta["contested"]]
             graphic(stage / "overview.svg", layers, (0, 0, WIDTH, WIDTH), marks, witnesses,

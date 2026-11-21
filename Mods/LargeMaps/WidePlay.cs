@@ -537,27 +537,29 @@ internal sealed class WidePlay : Form
             return 0;
         }
         if(group.Length!=4) throw new IOException("Expected four human archers at seat "+seat+", found "+group.Length);
-        int tx=seat==1?Center+16:game.StartX(2)+38, ty=game.StartY(seat)+20;
-        bool hillside=seat==2 && Text.StartsWith("Thornwatch Marches",StringComparison.Ordinal);
-        if(hillside) tx=game.StartX(2)+64;
-        SelectArmy();
-        if(selected.Count!=4) throw new IOException("The tactical window selected the wrong army.");
-        // Each player's right-click runs while the other player's window is idle.
-        const int delay=30;
-        if(seat==2) for(int i=0;i<delay;i++) game.Advance();
-        Release(MouseButtons.Right,Screen(tx,ty));
-        if(seat==1) for(int i=0;i<delay;i++) game.Advance();
-        bool arrived=false;
-        for(int i=0;i<2200;i++) {
-            game.Advance();
-            if(i%10==0) {
-                var tracked=world.Army().Where(u=>group.Any(a=>a.Id==u.Id && a.Serial==u.Serial)).ToArray();
-                if(tracked.Length==4 && tracked.All(u=>u.Distance(tx,ty)<=8)) arrived=true;
+        string checkedRoute=Path.Combine(game.WorkDirectory,"test-coop-waypoints.txt");
+        if(File.Exists(checkedRoute))
+        {
+            // The new large estates begin farther from the seam. Check the same
+            // native player order in several legs, the way players march a force
+            // around a large map's bends and resource fields.
+            foreach(string row in File.ReadLines(checkedRoute))
+            {
+                int[] fields=row.Split(' ').Select(int.Parse).ToArray();
+                if(fields.Length!=4) throw new IOException("Invalid co-op route waypoint.");
+                int offset=(seat-1)*2;
+                VerifyCoopMarch(group,fields[offset],fields[offset+1],650);
             }
+            Console.WriteLine("Seat "+seat+" traversed its staged route to the far side.");
         }
-        if(!arrived) throw new IOException("Seat "+seat+" did not reach ("+tx+","+ty+") clock "+game.Economy().Clock+
-            " positions "+string.Join(" ",world.Army().Where(u=>u.Owner==seat).Select(u=>u.X+","+u.Y)));
-        if(hillside) VerifyHillRoad(game.StartX(2),game.StartY(2),tx,ty);
+        else
+        {
+            int tx=seat==1?Center+16:game.StartX(2)+38, ty=game.StartY(seat)+20;
+            bool hillside=seat==2 && Text.StartsWith("Thornwatch Marches",StringComparison.Ordinal);
+            if(hillside) tx=game.StartX(2)+64;
+            VerifyCoopMarch(group,tx,ty,2200);
+            if(hillside) VerifyHillRoad(game.StartX(2),game.StartY(2),tx,ty);
+        }
         build=BuildOption.Find("hovel");
         Release(MouseButtons.Left,Screen(game.StartX(seat)-20,game.StartY(seat)+38));
         for(int i=0;i<10000;i++) game.Advance();
@@ -576,6 +578,27 @@ internal sealed class WidePlay : Form
         File.WriteAllLines(soldiersFile,surviving.Select(u=>u.Id+" "+u.Serial+" "+u.X+" "+u.Y));
         Console.WriteLine("Seat "+seat+": both human squads moved, both built, four custom opponents expanded. Checkpoint saved.");
         return 0;
+    }
+    private void VerifyCoopMarch(Soldier[] group,int tx,int ty,int ticks)
+    {
+        int seat=game.LocalSeat;
+        SelectArmy();
+        if(selected.Count!=4) throw new IOException("The tactical window selected the wrong army.");
+        // Each player's right-click runs while the other player's window is idle.
+        const int delay=30;
+        if(seat==2) for(int i=0;i<delay;i++) game.Advance();
+        Release(MouseButtons.Right,Screen(tx,ty));
+        if(seat==1) for(int i=0;i<delay;i++) game.Advance();
+        bool arrived=false;
+        for(int i=0;i<ticks;i++)
+        {
+            game.Advance();
+            if(i%10!=0) continue;
+            var tracked=world.Army().Where(u=>group.Any(a=>a.Id==u.Id && a.Serial==u.Serial)).ToArray();
+            if(tracked.Length==4 && tracked.All(u=>u.Distance(tx,ty)<=8)) arrived=true;
+        }
+        if(!arrived) throw new IOException("Seat "+seat+" did not reach ("+tx+","+ty+") clock "+game.Economy().Clock+
+            " positions "+string.Join(" ",world.Army().Where(u=>u.Owner==seat).Select(u=>u.X+","+u.Y)));
     }
     private static unsafe void VerifyHillRoad(int x,int y,int roadX,int roadY)
     {

@@ -188,6 +188,8 @@ def play(args):
         else:
             for name in ("keeps.txt", "seed.txt", "landscape.txt"):
                 shutil.copyfile(candidate / name, work / name)
+            if args.coop_check:
+                shutil.copyfile(candidate / "test-coop-waypoints.txt", work / "test-coop-waypoints.txt")
         (work / "save-path.txt").write_text(str(saved_game), encoding="utf-8")
         (work / "map-target.txt").write_text(str(map_file), encoding="utf-8")
         def run(mode, timeout=None):
