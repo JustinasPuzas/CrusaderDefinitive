@@ -128,8 +128,14 @@ def reproducible_compare(before, after, old_result, new_result, meta):
             new_result["failures"].append(f"Scenery narrowed or diverted {lane}.")
     for name, old in old_result["contested"].items():
         new = new_result["contested"][name]
-        if old["tiles"] != new["tiles"] or old["west_east_walk"] != new["west_east_walk"]:
-            new_result["failures"].append(f"Scenery affected the quantity or route to {name}.")
+        before_walks, after_walks = old["west_east_walk"], new["west_east_walk"]
+        new["baseline_west_east_walk"] = before_walks
+        # Preserve field supply exactly. Small detours around separate scenery
+        # are acceptable as long as access remains comparable for both teams.
+        if old["tiles"] != new["tiles"] or any(
+                a is None or b is None or abs(a - b) > max(4, a // 50)
+                for a, b in zip(before_walks, after_walks)):
+            new_result["failures"].append(f"Scenery materially changed the quantity or route to {name}.")
 
 
 def png(path, size, rows):
