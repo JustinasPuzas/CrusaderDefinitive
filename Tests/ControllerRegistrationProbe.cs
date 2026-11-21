@@ -81,7 +81,19 @@ internal static class ControllerRegistrationProbe
             File.WriteAllBytes(file,sample);
             File.WriteAllLines(allowlist,new[]{"# locally enabled",row});
             Check(read().Manifest==registry.Manifest,"Whitespace/comment normalization changed the digest.");
-            Console.WriteLine("PASS: empty opt-in, seat and manifest round-trip, duplicate ID/name and reserved names, missing files/peers, API and byte hash mismatch, fixed DLL path.");
+            var production=Assembly.LoadFrom(args[3]);
+            // The helper is the entry assembly in a match. Resolve its API to
+            // the same assembly here where the data probe is the entry point.
+            AppDomain.CurrentDomain.AssemblyResolve+=(sender,e)=>e.Name==production.FullName?production:null;
+            const BindingFlags members=BindingFlags.Static | BindingFlags.NonPublic;
+            var registryType=production.GetType("ControllerRegistry",true);
+            var live=registryType.GetMethod("Read",members).Invoke(null,new object[]{helper,new string[0]});
+            var approved=registryType.GetMethod("ForProfile",BindingFlags.Instance | BindingFlags.NonPublic)
+                .Invoke(live,new object[]{Name});
+            var loaded=production.GetType("LiveController",true).GetMethod("Load",members).Invoke(null,new[]{approved});
+            Check(production.GetType("Crusader.Controllers.ILiveController",true).IsInstanceOfType(loaded),
+                "The independently compiled sample did not bind to the production helper contract.");
+            Console.WriteLine("PASS: empty opt-in, seat and manifest round-trip, duplicate ID/name and reserved names, missing files/peers, API and byte hash mismatch, fixed DLL path, production assembly load.");
             return 0;
         }
         catch(Exception error) {Console.Error.WriteLine(error);return 1;}

@@ -50,7 +50,8 @@ def main():
     probe = output / "ControllerRegistrationProbe.exe"
     compile_to(probe, [ROOT / "Tests/ControllerRegistrationProbe.cs", registry])
     with tempfile.TemporaryDirectory(prefix="controller-registry-") as folder:
-        subprocess.run([str(probe), str(sample), folder, str(data)], check=True, timeout=30)
+        subprocess.run([str(probe), str(sample), folder, str(data), str(helper / "CaptainPeer.exe")],
+                       check=True, timeout=30)
 
     native = output / "LiveControllerNative.exe"
     compile_to(native, api_sources(online=True) + [ROOT / "Tests/LiveControllerNative.cs", registry] +
