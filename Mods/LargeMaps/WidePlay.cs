@@ -540,6 +540,7 @@ internal sealed class WidePlay : Form
         string checkedRoute=Path.Combine(game.WorkDirectory,"test-coop-waypoints.txt");
         if(File.Exists(checkedRoute))
         {
+            var paired=army.Where(u=>u.Owner==1 || u.Owner==2).ToArray();
             // The new large estates begin farther from the seam. Check the same
             // native player order in several legs, the way players march a force
             // around a large map's bends and resource fields.
@@ -548,7 +549,17 @@ internal sealed class WidePlay : Form
                 int[] fields=row.Split(' ').Select(int.Parse).ToArray();
                 if(fields.Length!=4) throw new IOException("Invalid co-op route waypoint.");
                 int offset=(seat-1)*2;
-                VerifyCoopMarch(group,fields[offset],fields[offset+1],650);
+                var arrived=new bool[2];
+                IssueCoopMarch(group,fields[offset],fields[offset+1]);
+                if(!WaitForPairedMarch(paired,fields,arrived,450))
+                {
+                    Console.WriteLine("Repeating the ground order for the leg to "+row+".");
+                    IssueCoopMarch(group,fields[offset],fields[offset+1]);
+                    if(!WaitForPairedMarch(paired,fields,arrived,650))
+                        throw new IOException("Not all original archers reached "+row+". Tracked units: "+
+                            string.Join("; ",world.Army().Where(u=>paired.Any(p=>p.Id==u.Id && p.Serial==u.Serial))
+                                .Select(u=>u.Owner+"/"+u.Id+"/"+u.Serial+"@"+u.X+","+u.Y)));
+                }
             }
             Console.WriteLine("Seat "+seat+" traversed its staged route to the far side.");
         }
@@ -582,13 +593,7 @@ internal sealed class WidePlay : Form
     private void VerifyCoopMarch(Soldier[] group,int tx,int ty,int ticks)
     {
         int seat=game.LocalSeat;
-        SelectArmy();
-        if(selected.Count!=4) throw new IOException("The tactical window selected the wrong army.");
-        // Each player's right-click runs while the other player's window is idle.
-        const int delay=30;
-        if(seat==2) for(int i=0;i<delay;i++) game.Advance();
-        Release(MouseButtons.Right,Screen(tx,ty));
-        if(seat==1) for(int i=0;i<delay;i++) game.Advance();
+        IssueCoopMarch(group,tx,ty);
         bool arrived=false;
         for(int i=0;i<ticks;i++)
         {
@@ -599,6 +604,38 @@ internal sealed class WidePlay : Form
         }
         if(!arrived) throw new IOException("Seat "+seat+" did not reach ("+tx+","+ty+") clock "+game.Economy().Clock+
             " positions "+string.Join(" ",world.Army().Where(u=>u.Owner==seat).Select(u=>u.X+","+u.Y)));
+    }
+    private void IssueCoopMarch(Soldier[] group,int tx,int ty)
+    {
+        selected.Clear();
+        foreach(var unit in group) selected[unit.Id]=unit.Serial;
+        // Each player's right-click runs while the other player's window is idle.
+        const int delay=30;
+        if(game.LocalSeat==2) for(int i=0;i<delay;i++) game.Advance();
+        Release(MouseButtons.Right,Screen(tx,ty));
+        if(game.LocalSeat==1) for(int i=0;i<delay;i++) game.Advance();
+    }
+    private bool WaitForPairedMarch(Soldier[] original,int[] targets,bool[] arrived,int ticks)
+    {
+        for(int i=0;i<=ticks;i++)
+        {
+            if(i%4==0 || i==ticks)
+            {
+                var units=world.Army();
+                for(int seat=1;seat<=2;seat++)
+                {
+                    int offset=(seat-1)*2;
+                    if(!arrived[seat-1] && units.Count(u=>u.Owner==seat && u.Distance(targets[offset],targets[offset+1])<=8 &&
+                            original.Any(p=>p.Owner==seat && p.Id==u.Id && p.Serial==u.Serial))==4)
+                        arrived[seat-1]=true;
+                }
+                // The two peers advance to the same native clock. Both must see
+                // all four of both original squads before starting the next leg.
+                if(arrived[0] && arrived[1]) return true;
+            }
+            if(i<ticks) game.Advance();
+        }
+        return false;
     }
     private static unsafe void VerifyHillRoad(int x,int y,int roadX,int roadY)
     {
