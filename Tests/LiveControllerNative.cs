@@ -43,25 +43,42 @@ internal static class LiveControllerNative
         return listener.EndAcceptTcpClient(pending);
     }
 
-    private static Process Launch(string exe,string data,int port,string argument,string work)
+    private static Process Launch(string exe,string data,int port,string argument,string work,string role,string logRoot)
     {
-        return Process.Start(new ProcessStartInfo {
-            FileName=exe,Arguments="\""+data+"\" "+port+" "+argument,
-            UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=work
-        });
+        var process=new Process {
+            StartInfo=new ProcessStartInfo {
+                FileName=exe,Arguments="\""+data+"\" "+port+" "+argument,
+                UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=work,
+                RedirectStandardOutput=true,RedirectStandardError=true
+            }
+        };
+        string stdout=Path.Combine(logRoot,role+".out.log"),stderr=Path.Combine(logRoot,role+".err.log");
+        File.WriteAllText(stdout,"");
+        File.WriteAllText(stderr,"");
+        process.OutputDataReceived+=(sender,e)=>{if(e.Data!=null) File.AppendAllText(stdout,e.Data+Environment.NewLine);};
+        process.ErrorDataReceived+=(sender,e)=>{if(e.Data!=null) File.AppendAllText(stderr,e.Data+Environment.NewLine);};
+        process.Start();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+        return process;
     }
 
-    private static void Stop(Process replica)
+    private static bool Stop(Process replica,string role)
     {
-        if(replica==null) return;
-        using(replica) {
+        if(replica==null) return true;
+        try {
             if(!replica.WaitForExit(5000)) {
                 replica.Kill();
-                replica.WaitForExit();
-                throw new TimeoutException("A fixture replica did not stop.");
+                Console.Error.WriteLine(role+" did not stop within five seconds.");
+                return false;
             }
-            if(replica.ExitCode!=0) throw new InvalidDataException("A fixture replica exited "+replica.ExitCode+".");
+            replica.WaitForExit(); // Drain redirected output before returning.
+            if(replica.ExitCode==0) return true;
+            Console.Error.WriteLine(role+" exited "+replica.ExitCode+". See "+role+".err.log.");
+            return false;
         }
+        catch(Exception error) {Console.Error.WriteLine(role+" cleanup failed: "+error.Message);return false;}
+        finally {replica.Dispose();}
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -80,6 +97,7 @@ internal static class LiveControllerNative
         Process peer=null,guest=null;
         DuelWire peerWire=null,guestWire=null;
         TcpListener listener=null;
+        bool finished=false;
         try {
             E.sendPath(Path.Combine(data,"StreamingAssets"),Path.Combine(work,"auto.sav"),work);
             GameBuild.RequireSupportedModule();
@@ -107,7 +125,7 @@ internal static class LiveControllerNative
                 listener=new TcpListener(IPAddress.Loopback,0);
                 listener.Start(2);
                 int port=((IPEndPoint)listener.LocalEndpoint).Port;
-                guest=Launch(typeof(LiveControllerNative).Assembly.Location,data,port,"\""+args[3]+"\"",guestWork.FullName);
+                guest=Launch(typeof(LiveControllerNative).Assembly.Location,data,port,"\""+args[3]+"\"",guestWork.FullName,"guest",work);
                 guestWire=new DuelWire(Accept(listener));
                 guestWire.Timeout(12000);
                 registry.RequireManifest(guestWire.Input.ReadString());
@@ -116,7 +134,7 @@ internal static class LiveControllerNative
                 if(!guestWire.Input.ReadBoolean()) throw new InvalidDataException("Guest rejected live controller bindings.");
 
                 string token=Guid.NewGuid().ToString("N");
-                peer=Launch(helper,data,port,token+" live-batch",Path.GetDirectoryName(helper));
+                peer=Launch(helper,data,port,token+" live-batch",Path.GetDirectoryName(helper),"controller",work);
                 peerWire=new DuelWire(Accept(listener));
                 peerWire.Timeout(12000);
                 if(peerWire.Input.ReadString()!=token || peerWire.Input.ReadInt32()!=ControllerRegistry.Protocol)
@@ -155,13 +173,14 @@ internal static class LiveControllerNative
                 peerWire.Output.Write((byte)255);
                 peerWire.Output.Flush();
             }
+            finished=true;
         }
         finally {
             if(listener!=null) listener.Stop();
             if(peerWire!=null) peerWire.Dispose();
             if(guestWire!=null) guestWire.Dispose();
-            try {Stop(peer);}
-            finally {Stop(guest);}
+            bool replicasClean=Stop(peer,"controller") & Stop(guest,"guest");
+            if(finished && !replicasClean) throw new InvalidDataException("A native fixture replica ended with an error.");
         }
         return 0;
     }
