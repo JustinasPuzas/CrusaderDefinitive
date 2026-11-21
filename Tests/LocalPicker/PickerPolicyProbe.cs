@@ -33,7 +33,7 @@ internal static class Platform_Multiplayer
         internal readonly Id id = new Id();
         internal bool SkirmishMember = true, SkirmishHumanMember, CustomProfile;
         internal int Team;
-        internal string CustomName;
+        internal string customLordName;
     }
 
     internal sealed class Id { internal ulong m_SteamID; }
@@ -56,7 +56,7 @@ namespace Crusader.Online
         internal static class Member
         {
             internal static bool MatchesCustomLord(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.Member member,
-                int seat, string name) { return member.CustomName == name; }
+                int seat, string name) { return member.customLordName == name; }
             internal static bool HasCustomProfile(Platform_Multiplayer.MPLobby lobby, Platform_Multiplayer.Member member,
                 int seat) { return member.CustomProfile; }
         }
@@ -77,7 +77,7 @@ internal static class PickerPolicyProbe
         var reserved = Crusader.Game.FrontierLords.Names;
         var lobby = new Platform_Multiplayer.MPLobby();
         var human = new Platform_Multiplayer.Member { SkirmishHumanMember = true, Team = 1 };
-        var cpu = new Platform_Multiplayer.Member { Team = 2 };
+        var cpu = new Platform_Multiplayer.Member { Team = 2, customLordName = RushKeeper };
         human.id.m_SteamID = 1;
         cpu.id.m_SteamID = 2;
         lobby.members.Add(human);
@@ -106,15 +106,14 @@ internal static class PickerPolicyProbe
 
         aiv.builtInLord = true;
         aiv.lordName = "The Rat";
-        cpu.CustomName = RushKeeper;
         cpu.CustomProfile = true;
         Check(PickerSeats.Select(lobby, panel).Count == 0, "Stale lobby metadata captured a built-in seat.");
         aiv.builtInLord = false;
-        aiv.lordName = "The Copper Rider";
+        aiv.lordName = cpu.customLordName = "The Copper Rider";
         selected = PickerSeats.Select(lobby, panel);
         Check(selected[2] == "The Copper Rider" && PickerSeats.Roster(1, selected).Live.Count == 0,
             "The existing Frontier binding was changed.");
-        aiv.lordName = "The Red Jackal";
+        aiv.lordName = cpu.customLordName = "The Red Jackal";
         selected = PickerSeats.Select(lobby, panel);
         Check(selected[2] == "The Red Jackal" && PickerSeats.Roster(1, selected).Live.Count == 0,
             "The existing Vanguard binding was changed.");

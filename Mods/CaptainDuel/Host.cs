@@ -258,7 +258,8 @@ internal static class ChooseDuel
         if(FatControler.instance.GetComponent<DuelOverlay>()==null)
             FatControler.instance.gameObject.AddComponent<DuelOverlay>();
         var human=list.FirstOrDefault(m=>m.SkirmishHumanMember);
-        if(human==null || list.Count(m=>m.SkirmishHumanMember)!=1 ||
+        int humanSeat=human==null ? -1 : __instance.currentLobby.getThisPlayerFromSteamID(human.id.m_SteamID);
+        if(humanSeat<1 || humanSeat>8 || selected.ContainsKey(humanSeat) || list.Count(m=>m.SkirmishHumanMember)!=1 ||
             selected.Keys.Any(s=>{
                 var m=__instance.currentLobby.GetLobbyMemberFromThis_PlayerID(s);
                 int team=__instance.currentLobby.getTeam(m);
@@ -269,7 +270,7 @@ internal static class ChooseDuel
         }
         CaptainDuelPlugin.Starting=true;
         CaptainDuelPlugin.HumanName=human.Name;
-        CaptainDuelPlugin.Roster=PickerSeats.Roster(__instance.currentLobby.getThisPlayerFromSteamID(human.id.m_SteamID),selected);
+        CaptainDuelPlugin.Roster=PickerSeats.Roster(humanSeat,selected);
         CaptainDuelPlugin.Notice="";
         CaptainDuelPlugin.MapTitle=null;
         CaptainDuelPlugin.DuelLog.LogInfo("Preparing adaptive AI seats: "+CaptainDuelPlugin.LeaderName);

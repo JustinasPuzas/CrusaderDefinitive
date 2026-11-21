@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Crusader.Online;
 using CrusaderDE;
@@ -17,20 +18,25 @@ internal static class PickerSeats
         foreach(var member in lobby.members.Where(m=>m.SkirmishMember && !m.SkirmishHumanMember)) {
             int seat=lobby.getThisPlayerFromSteamID(member.id.m_SteamID),team=lobby.getTeam(member);
             if(seat<1 || seat>8) continue;
+            bool local=!ReferenceEquals(panel,null);
+            var aiv=local && panel.AIVs!=null && seat<=panel.AIVs.Length ? panel.AIVs[seat-1] : null;
+            if(local && (aiv==null || aiv.builtInLord)) continue;
             foreach(string lord in pickerNames) {
-                bool local=!ReferenceEquals(panel,null) && panel.AIVs!=null && seat<=panel.AIVs.Length &&
-                    panel.AIVs[seat-1]!=null && !panel.AIVs[seat-1].builtInLord &&
-                    String.Equals(panel.AIVs[seat-1].lordName,lord,StringComparison.OrdinalIgnoreCase);
-                if(!local && !SteamLobby.Member.MatchesCustomLord(lobby,member,seat,lord)) continue;
+                if(local) {
+                    if(!String.Equals(aiv.lordName,lord,StringComparison.OrdinalIgnoreCase)) continue;
+                    if(!String.Equals(member.customLordName,lord,StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("The local chooser and lobby disagree for AI seat "+seat+". Select the lord again.");
+                } else if(!SteamLobby.Member.MatchesCustomLord(lobby,member,seat,lord)) continue;
 #if LIVE_CONTROLLERS
                 if(!Crusader.Game.FrontierLords.Names.Contains(lord)) {
-                    if(!local && (!ReferenceEquals(panel,null) && panel.AIVs!=null && seat<=panel.AIVs.Length &&
-                        panel.AIVs[seat-1]!=null || !SteamLobby.Member.HasCustomProfile(lobby,member,seat))) continue;
+                    if(!local && !SteamLobby.Member.HasCustomProfile(lobby,member,seat)) continue;
                     CaptainDuelPlugin.Registry.ForProfile(lord);
                 }
 #endif
+                if(local && lobby.members.Count(m=>lobby.getThisPlayerFromSteamID(m.id.m_SteamID)==seat)!=1)
+                    throw new InvalidDataException("AI seat "+seat+" is assigned to more than one lobby member. Select the lord again.");
                 if(team>0 && humans.Any(h=>lobby.getTeam(h)==team))
-                    throw new System.IO.InvalidDataException("Place "+lord+" on an enemy team to start this match.");
+                    throw new InvalidDataException("Place "+lord+" on an enemy team to start this match.");
                 selected.Add(seat,lord);
                 break;
             }
