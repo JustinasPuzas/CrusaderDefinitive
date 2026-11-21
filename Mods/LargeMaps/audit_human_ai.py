@@ -17,7 +17,6 @@ from Mods.LargeMaps.human_ai_layouts import CANDIDATES
 WIDTH = 800
 OPEN, FARM, WOOD, STONE, IRON, RIVER, FORD, INSIDE = (1 << i for i in range(8))
 RESOURCES = {"farm": FARM, "wood": WOOD, "stone": STONE, "iron": IRON}
-NEIGHBORS = (-WIDTH, -1, 1, WIDTH)
 PAINT = {11: OPEN, 12: STONE, 14: RIVER, 16: IRON, 18: OPEN, 19: OPEN | FARM, 41: WOOD, 341: OPEN}
 COLORS = {0: (37, 42, 42), INSIDE: (180, 151, 107), OPEN: (224, 192, 142),
           FARM: (118, 148, 84), WOOD: (54, 88, 55), STONE: (153, 149, 140),
