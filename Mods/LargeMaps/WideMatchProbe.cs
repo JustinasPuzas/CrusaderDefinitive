@@ -7,7 +7,7 @@ using E = EngineInterface;
 
 // Certification scenario, always in disposable processes. There is deliberately
 // no fallback to moving units by rewriting their coordinates or using a lord.
-internal sealed unsafe class WideMatchProbe : NativeMapSession
+internal sealed unsafe partial class WideMatchProbe : NativeMapSession
 {
     private readonly int width, mid;
     private readonly string dir;
@@ -15,6 +15,8 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     private IDisposable sections;
 #endif
     private readonly int[,] starts;
+    private readonly int reviewHumans;
+    private int SeatCount { get { return starts.GetLength(0); } }
     internal readonly bool Twinwall;
     internal string WorkDirectory { get { return dir; } }
     private bool checkApproaches;
@@ -29,9 +31,10 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         string path=Path.Combine(dir,"lords.txt");
         return File.Exists(path)?Path.GetFileNameWithoutExtension(File.ReadAllLines(path)[seat-2].Split('\t')[0]):"Rat";
     }
-    private WideMatchProbe(string dir, int width)
+    private WideMatchProbe(string dir, int width, int reviewHumans=0)
     {
         this.dir=dir; this.width=width; mid=width/2;
+        this.reviewHumans=reviewHumans;
         string landscape=Path.Combine(dir,"landscape.txt");
         Twinwall=File.Exists(landscape) && File.ReadAllText(landscape).Trim()=="Twinwall March";
         starts=new int[,] {{mid-35,mid-26},{mid-125,mid+95},{mid+75,mid-115},
@@ -40,8 +43,10 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         if(File.Exists(sites))
         {
             var lines=File.ReadAllLines(sites);
-            if(lines.Length!=6) throw new InvalidDataException("Expected six starting sites.");
-            for(int i=0;i<6;i++)
+            int expected=reviewHumans==3 ? 8 : 6;
+            if(lines.Length!=expected) throw new InvalidDataException("Expected " + expected + " starting sites.");
+            starts=new int[expected,2];
+            for(int i=0;i<expected;i++)
             {
                 var fields=lines[i].Split(' ').Select(int.Parse).ToArray();
                 if(fields.Length!=2 || !Inside(fields[0],fields[1])) throw new InvalidDataException("Invalid keep site.");
@@ -53,6 +58,10 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     {
         try
         {
+#if WIDE_RUNTIME
+            if(phase.StartsWith("review-",StringComparison.Ordinal))
+                return RunLandscapeReview(dir,width,phase);
+#endif
             var match=new WideMatchProbe(dir,width);
             if(phase=="write") match.Write();
             else if(phase=="castle") {
@@ -243,7 +252,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
             }
             Tick();
         }
-        for(int i=0;i<6;i++)
+        for(int i=0;i<SeatCount;i++)
         {
             E.DLL_SetEditorPlayer(i+1); Stamp(60,starts[i,0],starts[i,1],i+1);
             if(width>800) Console.WriteLine("Editor submitted seat {0} at ({1},{2}).",i+1,starts[i,0],starts[i,1]);
@@ -251,6 +260,18 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         if(width>800) CheckKeeps("Editor placement");
         E.DLL_SetEditorPlayer(1);
         for(int n=0;n<4;n++) Stamp((int)Enums.eMappers.MAPPER_PEOPLE_ARCHERS,starts[0,0]+10+n,starts[0,1]+16,1);
+        if(reviewHumans>0)
+        {
+            for(int seat=2;seat<=reviewHumans;seat++)
+            {
+                E.DLL_SetEditorPlayer(seat);
+                for(int n=0;n<4;n++)
+                    Stamp((int)Enums.eMappers.MAPPER_PEOPLE_ARCHERS,StartX(seat)+10+n,StartY(seat)+16,seat);
+            }
+            E.DLL_SetEditorPlayer(1);
+            byte[] title=Encoding.UTF8.GetBytes(File.ReadAllText(Path.Combine(dir,"landscape.txt")).Trim());
+            fixed(byte* text=title) E.DLL_SetUTF8MapName(text,title.Length,text,title.Length);
+        }
         if(width>800) Console.WriteLine("Military before save: "+string.Join(" ",new Battlefield().Army(true).Select(u=>u.Owner+"/"+u.Type+"@"+u.X+","+u.Y)));
         Save("six-keeps.map",true);
     }
@@ -368,7 +389,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     private void Register()
     {
         var setup=E.initMultiplayerGame(!Cooperative,new byte[0]);
-        for(int i=0;i<8;i++) setup.start_keep_location_order[i]=i<6?i:-10;
+        for(int i=0;i<8;i++) setup.start_keep_location_order[i]=i<SeatCount?i:-10;
         setup.advanced_skirmish_options=1; setup.starting_goods_level=3;
         setup.fairness=3; setup.autosave=0; setup.advopt_pre_build=0;
         if(Cooperative) setup.starting_gamespeed=40;
@@ -376,10 +397,18 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         if(Cooperative) E.GameAction(Enums.GameActionCommand.MPConfig,40,0);
         E.InitAIVLoading();
         E.RegisterMPPlayer(1,"Host",1,LocalSeat==1,-1);
-        for(int i=2;i<=6;i++)
+        int teamOne = reviewHumans>0 ? reviewHumans : 2;
+        for(int i=2;i<=SeatCount;i++)
         {
             if(checkApproaches) {
-                E.RegisterMPPlayer(i,"Route check "+i,i<=2?1:2,false,-1);
+                E.RegisterMPPlayer(i,"Route check "+i,i<=teamOne?1:2,false,-1);
+                continue;
+            }
+            if(reviewHumans>0){
+                if(i<=reviewHumans)
+                    E.RegisterMPPlayer(i,"Allied peer "+i,1,LocalSeat==i,-1);
+                else
+                    E.RegisterSkirmishUser(i,0,0,2);
                 continue;
             }
             if(i==2 && Cooperative) {
@@ -406,11 +435,12 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     {
         var keeps=new Battlefield().Buildings().Where(b=>b.Type>=40 && b.Type<=44).ToList();
         int n=0;
-        for(int seat=1;seat<=6;seat++)
+        for(int seat=1;seat<=SeatCount;seat++)
             if(keeps.Count(b=>b.Owner==seat && Math.Abs(b.X-starts[seat-1,0])<=5 &&
                 Math.Abs(b.Y-starts[seat-1,1])<=5)==1) n++;
-        Console.WriteLine("{0}: {1}/6 occupied keeps at the requested world coordinates.",when,n);
-        if(n!=6) throw new InvalidDataException("Missing or misplaced keep. Live seats: "+string.Join("; ",
+        Console.WriteLine("{0}: {1}/{2} occupied keeps at the requested world coordinates.",when,n,SeatCount);
+        if(n!=SeatCount || (reviewHumans>0 && keeps.Count!=SeatCount))
+            throw new InvalidDataException("Missing or misplaced keep. Live seats: "+string.Join("; ",
             keeps.Select(b=>b.Owner+"@"+b.X+","+b.Y)));
     }
     private int Seed()
