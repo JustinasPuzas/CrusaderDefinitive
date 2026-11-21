@@ -64,8 +64,15 @@ internal sealed unsafe partial class WideMatchProbe
             if(count<4) throw new InvalidDataException("Fewer than four archers for human seat "+seat+".");
         }
         if(before) File.WriteAllLines(path,roster);
-        else if(!roster.SequenceEqual(File.ReadAllLines(path)))
-            throw new InvalidDataException("Native save changed the starting archer identities.");
+        else
+        {
+            string[] initial=File.ReadAllLines(path);
+            string[] missing=initial.Except(roster).ToArray();
+            if(missing.Length!=0)
+                throw new InvalidDataException("Missing original seat/archer ID/serial records: "+string.Join("; ",missing));
+            Console.WriteLine("All {0} original starting archers survived. {1} more present after advancing the restored clock.",
+                initial.Length,roster.Length-initial.Length);
+        }
     }
 
     private void ReviewRoutes()
@@ -88,7 +95,7 @@ internal sealed unsafe partial class WideMatchProbe
             foreach(int waypoint in ReviewLeg(dry,links,start,goal))
             {
                 int x=waypoint%width,y=waypoint/width;
-                WidePathProbe.MoveGroup(force,x,y);
+                GroundOrder(force.Select(u=>u.Id).ToArray(),x,y);
                 bool visited=false;
                 for(int tick=0;tick<2800;tick++)
                 {

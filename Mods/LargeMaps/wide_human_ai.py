@@ -17,7 +17,7 @@ THREE = Candidate("Three Standards Pass 1600", 63185, 3,
                   "Coppices and reeds follow a broad river. Each allied keep covers a different "
                   "crossing, with sheltered reinforcement roads behind the banks.")
 BASIN = Candidate("Crownstone Basin 1600", 42064, 2,
-                  ((391, 639, -1, -1), (416, 928, -1, 1),
+                  ((391, 639, -1, -1), (428, 786, -1, 1),
                    (1208, 549, -1, -1), (1262, 697, 1, 1),
                    (1260, 928, 1, -1), (1207, 1098, -1, -1)),
                   (("North saddle", 620, 30), ("Basin Road", 802, 31), ("South wash", 985, 30)),

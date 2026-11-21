@@ -55,8 +55,10 @@ def scene_witnesses(path):
                     reason = "missing prop"
             elif tool in SHRUBS:
                 category = "shrubs"
-                if organism == 0 or flags & 0x1000:
+                if organism == 0:
                     reason = "missing shrub"
+                elif flags & 0x1000:
+                    counts["shrubs_with_wood"] += 1
             elif tool in range(40, 44):
                 category = "trees"
                 if organism == 0 or not flags & 0x1000:
@@ -112,6 +114,8 @@ def reproducible_compare(before, after, old_result, new_result, meta):
         for area in meta["estates"] for i in points(*area, width=WIDTH))
     new_result["scenery_delta"] = changes
     new_result["protected_estate_tile_changes"] = protected_changes
+    new_result["native_surface_changes"] = sum(a != b for a, b in zip(before["surface"], after["surface"]))
+    new_result["native_elevation_changes"] = sum(a != b for a, b in zip(before["height"], after["height"]))
     if protected_changes:
         new_result["failures"].append(f"{protected_changes} protected estate tiles changed under scenery.")
     for index, (old, new) in enumerate(zip(old_result["resources"], new_result["resources"]), 1):
@@ -211,9 +215,13 @@ def card(meta, report, slug, native):
                         f"clearance is {min(r['estate_gaps'], default=0)} tiles before the tower footprint allowance.</li>"
                         for name, r in report["contested"].items())
     apps = report.get("scenery", {})
-    decor = (f"{report['scenery_delta']['trees']} extra tree tiles, "
-             f"{apps.get('rocks_saved', 0)} decorative rocks, {apps.get('shrubs_saved', 0)} shrubs, "
-             f"and {apps.get('hills_saved', 0)} confirmed hill crests.")
+    decor = (f"{report['scenery_delta']['trees']} extra harvestable vegetation tiles, "
+             f"{apps.get('shrubs_saved', 0)} visible shrub stamps "
+             f"({apps.get('shrubs_with_wood', 0)} carry the native wood flag), "
+             f"and {apps.get('hills_saved', 0)} confirmed hill crests. "
+             f"Saved surface detail changed on {report['native_surface_changes']:,} tiles. "
+             f"{apps.get('rocks_saved', 0)} of {apps.get('rocks_painted', 0)} standalone rock stamps "
+             "were confirmed by the terrain or organism layers.")
     issues = "".join(f"<li>{escape(issue)}</li>" for issue in report["failures"])
     crops = "".join(f'<h3>{escape(label)}</h3><div class="pair">'
                     f'<object data="{slug}/base/crop-{index}.svg" aria-label="{escape(label)} before"></object>'
