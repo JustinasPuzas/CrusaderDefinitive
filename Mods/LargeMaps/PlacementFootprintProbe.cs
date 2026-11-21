@@ -63,7 +63,17 @@ internal sealed unsafe partial class WideMatchProbe
             int panned=E.DLL_MapAction(mapper,x,y,0,1,true,true,0);
             TickAt(x,y,x+8,y-6);
             var pannedTiles=PlacementTiles(x,y);
-            if(Enumerable.Range(0,before.Length).Any(i=>before[i].Structure!=pannedTiles[i].Structure))
+            int alternate=(int)(build.Name=="granary" ? Enums.eMappers.MAPPER_HOVEL : Enums.eMappers.MAPPER_GRANARY);
+            E.DLL_StartMapAction(alternate);
+            int afterOther=E.DLL_MapAction(mapper,x,y,0,1,true,true,0);
+            TickAt(x,y,x,y);
+            var otherSelection=PlacementTiles(x,y);
+            E.DLL_StartMapAction(mapper);
+            int restored=E.DLL_MapAction(mapper,x,y,0,1,true,true,0);
+            TickAt(x,y,x,y);
+            var restoredTiles=PlacementTiles(x,y);
+            if(new[]{immediate,drawn,pannedTiles,otherSelection,restoredTiles}.Any(
+                sample=>Enumerable.Range(0,before.Length).Any(i=>before[i].Structure!=sample[i].Structure)))
                 throw new InvalidDataException("A preview call changed native structure occupancy.");
             int placed=E.DLL_MapAction(mapper,x,y,0,1,true,false,1);
             for(int tick=0;tick<4;tick++) TickAt(x,y,x,y);
@@ -78,13 +88,16 @@ internal sealed unsafe partial class WideMatchProbe
             if(newTiles.Length==0) continue;
             var ids=String.Join(",",newTiles.Select(i=>end[i].Structure).Distinct());
             Console.WriteLine("{0}: width {1}, mapper {2}, native size {3}, cursor ({4},{5}), built IDs {6}, new tiles {7}, " +
-                "preview sprites immediate/after tick/pan {8}/{9}/{10}, attempts {11}.", name,width,mapper,
+                "preview sprites immediately/tick/pan/alternate/restored {8}/{9}/{10}/{11}/{12}, attempts {13}.", name,width,mapper,
                 E.DLL_GetMapperSize(mapper),x,y,ids,newTiles.Length,PreviewCount(before,immediate),
-                PreviewCount(before,drawn),PreviewCount(before,pannedTiles),attempted);
+                PreviewCount(before,drawn),PreviewCount(before,pannedTiles),PreviewCount(before,otherSelection),
+                PreviewCount(before,restoredTiles),attempted);
             WritePlacement(report,name,mapper,"before",x,y,x,y,0,before);
             WritePlacement(report,name,mapper,"hover-immediate",x,y,x,y,hover,immediate);
             WritePlacement(report,name,mapper,"hover-after-tick",x,y,x,y,hover,drawn);
             WritePlacement(report,name,mapper,"hover-after-pan",x,y,x+8,y-6,panned,pannedTiles);
+            WritePlacement(report,name,mapper,"hover-after-alternate-mapper",x,y,x,y,afterOther,otherSelection);
+            WritePlacement(report,name,mapper,"hover-after-restoring-mapper",x,y,x,y,restored,restoredTiles);
             WritePlacement(report,name,mapper,"placed",x,y,x,y,placed,end);
             return true;
         }
