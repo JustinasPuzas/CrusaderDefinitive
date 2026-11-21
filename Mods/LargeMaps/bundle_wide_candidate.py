@@ -68,6 +68,9 @@ opens Host LAN co-op.cmd and shares the printed invite with the ally.
 The ally runs Join LAN co-op.cmd and enters that invite.
 The LAN session and tactical saves are independent of the Steam lobby.
 
+March armies in short orders along the marked roads. The wide runtime
+is more reliable over successive short orders than a single map-wide click.
+
 The four opposing player starts use the existing wide custom roster.
 The audit, seat logs and native route evidence are in Battlefield.
 """)
