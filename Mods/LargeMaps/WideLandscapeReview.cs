@@ -1,5 +1,6 @@
 #if WIDE_RUNTIME
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using E = EngineInterface;
@@ -28,6 +29,7 @@ internal sealed unsafe partial class WideMatchProbe
             case "review-seats":
                 Console.WriteLine("Attempting {0} human registrations and {1} AI registrations.",humans,match.SeatCount-humans);
                 match.Start();
+                match.WriteKeepEvidence(true);
                 match.Save("seat-check.sav",false);
                 break;
             case "review-reload":
@@ -36,10 +38,10 @@ internal sealed unsafe partial class WideMatchProbe
                 WidePathProbe.RebuildNavigation();
                 for(int tick=0;tick<120;tick++) match.Tick();
                 match.CheckKeeps("Match save reload");
-                match.WriteKeepEvidence();
+                match.WriteKeepEvidence(false);
                 break;
             case "review-routes":
-                match.CheckApproaches();
+                match.ReviewRoutes();
                 break;
             default:
                 throw new InvalidDataException("Unknown landscape review phase.");
@@ -47,16 +49,99 @@ internal sealed unsafe partial class WideMatchProbe
         return 0;
     }
 
-    private void WriteKeepEvidence()
+    private void WriteKeepEvidence(bool before)
     {
         foreach(var b in new Battlefield().Buildings().Where(x=>x.Type>=40 && x.Type<=44).OrderBy(x=>x.Owner))
             Console.WriteLine("Seat {0} keep {1} {2}.",b.Owner,b.X,b.Y);
-        var soldiers=new Battlefield().Army();
+        var soldiers=new Battlefield().Army().Where(u=>u.Owner<=reviewHumans &&
+            u.Type==(int)Enums.eChimps.CHIMP_TYPE_ARCHER).OrderBy(u=>u.Id).ToArray();
+        string[] roster=soldiers.Select(u=>u.Owner+" "+u.Id+" "+u.Serial).ToArray();
+        string path=Path.Combine(dir,"seat-check-archers.txt");
         for(int seat=1;seat<=reviewHumans;seat++)
         {
-            int count=soldiers.Count(u=>u.Owner==seat && u.Type==(int)Enums.eChimps.CHIMP_TYPE_ARCHER);
-            if(count!=4) throw new InvalidDataException("Missing initial archers for human seat "+seat+".");
+            int count=soldiers.Count(u=>u.Owner==seat);
+            Console.WriteLine("Human seat {0}: {1} ready archers.",seat,count);
+            if(count<4) throw new InvalidDataException("Fewer than four archers for human seat "+seat+".");
         }
+        if(before) File.WriteAllLines(path,roster);
+        else if(!roster.SequenceEqual(File.ReadAllLines(path)))
+            throw new InvalidDataException("Native save changed the starting archer identities.");
+    }
+
+    private void ReviewRoutes()
+    {
+        checkApproaches=true;
+        Start();
+        var board=new Battlefield();
+        var force=board.Army().Where(u=>u.Owner==1 && u.Type==(int)Enums.eChimps.CHIMP_TYPE_ARCHER)
+            .OrderBy(u=>u.Id).Take(4).ToArray();
+        if(force.Length!=4) throw new InvalidDataException("Missing archer squad for the wide route test.");
+        var identities=force.ToDictionary(u=>u.Id,u=>u.Serial);
+        string[] routes=File.ReadAllLines(Path.Combine(dir,"approaches.txt"));
+        var dry=File.ReadAllBytes(Path.Combine(dir,"terrain.bin"));
+        var links=File.ReadAllBytes(Path.Combine(dir,"links.bin"));
+        foreach(string route in routes)
+        {
+            int[] aim=route.Split(' ').Select(int.Parse).ToArray();
+            int goal=aim[1]*width+aim[0];
+            int start=force[0].Y*width+force[0].X;
+            foreach(int waypoint in ReviewLeg(dry,links,start,goal))
+            {
+                int x=waypoint%width,y=waypoint/width;
+                WidePathProbe.MoveGroup(force,x,y);
+                bool visited=false;
+                for(int tick=0;tick<2800;tick++)
+                {
+                    Tick();
+                    if(tick%16!=0) continue;
+                    force=board.Army().Where(u=>identities.ContainsKey(u.Id) && identities[u.Id]==u.Serial)
+                        .OrderBy(u=>u.Id).ToArray();
+                    if(force.Length!=4) throw new IOException("Lost a tracked archer.");
+                    if(force.All(u=>u.Distance(x,y)<=7)) { visited=true; break; }
+                }
+                if(!visited) throw new IOException("Squad stopped before "+x+" "+y+
+                    " on the route to "+route+" at "+string.Join(" ",force.Select(u=>u.X+","+u.Y)));
+            }
+            Console.WriteLine("Four original archers reached route waypoint "+route+".");
+        }
+    }
+
+    private IEnumerable<int> ReviewLeg(byte[] dry,byte[] links,int start,int goal)
+    {
+        var predecessor=new int[dry.Length];
+        var open=new Queue<int>();
+        int[] offsets={-width,width,-1,1}, masks={1,16,64,4};
+        open.Enqueue(start);
+        predecessor[start]=start+1;
+        while(open.Count>0 && predecessor[goal]==0)
+        {
+            int cell=open.Dequeue();
+            for(int d=0;d<4;d++)
+            {
+                int next=cell+offsets[d];
+                if((links[cell]&masks[d])==0 || (dry[next]&1)==0 || predecessor[next]!=0) continue;
+                predecessor[next]=cell+1;
+                open.Enqueue(next);
+            }
+        }
+        if(predecessor[goal]==0) throw new IOException("Native navigation has no route to "+goal%width+" "+goal/width+".");
+        var path=new List<int>();
+        for(int cell=goal;cell!=start;cell=predecessor[cell]-1) path.Add(cell);
+        path.Reverse();
+        for(int pos=0;pos<path.Count-1;)
+        {
+            int next=Math.Min(pos+55,path.Count-1);
+            while(next>pos && !FormationSpace(dry,path[next])) next--;
+            if(next==pos) throw new IOException("No space to reform the squad on its march.");
+            yield return path[next];
+            pos=next;
+        }
+    }
+
+    private static bool FormationSpace(byte[] dry,int cell)
+    {
+        for(int i=0;i<4;i++) if((dry[cell+i]&1)==0) return false;
+        return true;
     }
 
     private void ExportLandscape()

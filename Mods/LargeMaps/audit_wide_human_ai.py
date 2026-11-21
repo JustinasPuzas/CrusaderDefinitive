@@ -165,7 +165,8 @@ def graphic(path, layers, region, keep_marks, witnesses, routes=(), estate_boxes
     left, top, right, bottom = region
     image = path.with_suffix(".png")
     native_preview(image, layers, region)
-    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{left} {top} {right-left} {bottom-top}" '
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{right-left}" height="{bottom-top}" '
+           f'viewBox="{left} {top} {right-left} {bottom-top}" '
            'role="img" aria-label="Terrain readback diagram">',
            f'<image href="data:image/png;base64,{base64.b64encode(image.read_bytes()).decode("ascii")}" '
            f'x="{left}" y="{top}" width="{right-left}" height="{bottom-top}"/>']

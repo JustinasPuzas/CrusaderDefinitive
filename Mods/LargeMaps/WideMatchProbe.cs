@@ -226,6 +226,7 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
         // actions beyond the stock row table until lookup is demonstrably wide.
         if(width>800 && Offset(900,399)==Offset(100,400))
             throw new InvalidDataException("1600 blocked before keep placement: (900,399) aliases (100,400).");
+        if(reviewHumans>0) PlaceStartingKeeps();
 #if WIDE_RUNTIME
         if(File.Exists(Path.Combine(dir,"summit.txt")))
         {
@@ -252,11 +253,7 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
             }
             Tick();
         }
-        for(int i=0;i<SeatCount;i++)
-        {
-            E.DLL_SetEditorPlayer(i+1); Stamp(60,starts[i,0],starts[i,1],i+1);
-            if(width>800) Console.WriteLine("Editor submitted seat {0} at ({1},{2}).",i+1,starts[i,0],starts[i,1]);
-        }
+        if(reviewHumans==0) PlaceStartingKeeps();
         if(width>800) CheckKeeps("Editor placement");
         E.DLL_SetEditorPlayer(1);
         for(int n=0;n<4;n++) Stamp((int)Enums.eMappers.MAPPER_PEOPLE_ARCHERS,starts[0,0]+10+n,starts[0,1]+16,1);
@@ -274,6 +271,18 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
         }
         if(width>800) Console.WriteLine("Military before save: "+string.Join(" ",new Battlefield().Army(true).Select(u=>u.Owner+"/"+u.Type+"@"+u.X+","+u.Y)));
         Save("six-keeps.map",true);
+    }
+    private void PlaceStartingKeeps()
+    {
+        for(int seat=1;seat<=SeatCount;seat++)
+        {
+            int x=StartX(seat),y=StartY(seat);
+            if(reviewHumans>0) Console.WriteLine("Placing seat {0} at ({1},{2}).",seat,x,y);
+            E.DLL_SetEditorPlayer(seat);
+            Stamp(60,x,y,seat);
+            if(width>800) Console.WriteLine("Editor submitted seat {0} at ({1},{2}).",seat,x,y);
+        }
+        E.DLL_SetEditorPlayer(1);
     }
     private void CheckResources()
     {
