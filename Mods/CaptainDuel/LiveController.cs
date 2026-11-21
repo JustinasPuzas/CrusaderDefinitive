@@ -74,7 +74,7 @@ internal sealed class LiveController
         var request=controller.Decide(new Crusader.Controllers.ControllerFrame(orders.LocalSeat,mapSize,new PlayerEconomy(hud),board));
         if(request==null) return;
         var building=BuildOption.Find(request.Building);
-        if(building==null || request.X<0 || request.Y<0 || request.X>=mapSize || request.Y>=mapSize)
+        if(building==null || !GameWorld.ContainsCoordinate(request.X,request.Y))
             return;
         orders.Build(building,request.X,request.Y);
     }
