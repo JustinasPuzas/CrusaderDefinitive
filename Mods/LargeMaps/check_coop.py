@@ -9,9 +9,11 @@ import tempfile
 from landscapes import WIDE_LANDSCAPES
 
 
-def check(size, folder, resume, landscape, seed):
+def check(size, folder, resume, landscape, seed, candidate=None):
     runner = [sys.executable, "-B", str(Path(__file__).with_name("play_wide.py")), "--coop-check",
               "--output", str(folder)]
+    if candidate is not None:
+        runner.extend(("--candidate", str(candidate)))
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
@@ -49,10 +51,11 @@ if __name__ == "__main__":
     parser.add_argument("--landscape", choices=WIDE_LANDSCAPES, default="classic")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, help="Retain the test checkpoints in a dedicated directory")
+    parser.add_argument("--candidate", type=Path, help="Test a reviewed six-seat wide battlefield")
     parser.add_argument("--resume-only", action="store_true", help="Test a retained checkpoint")
     args = parser.parse_args()
     if args.resume_only and not args.output:
         parser.error("--resume-only needs --output")
     with tempfile.TemporaryDirectory(prefix="six-keeps-coop-") as tmp:
         for resume in ((True,) if args.resume_only else (False, True)):
-            check(args.size, args.output or Path(tmp), resume, args.landscape, args.seed)
+            check(args.size, args.output or Path(tmp), resume, args.landscape, args.seed, args.candidate)

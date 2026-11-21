@@ -1,6 +1,8 @@
 """Play Six Keeps Crossing solo or in two-player co-op on 1600 and 3200 maps."""
 import argparse
+import hashlib
 import ipaddress
+import json
 import os
 from pathlib import Path
 import random
@@ -127,13 +129,36 @@ def write_plan(work, seed, width, landscape):
 
 
 def play(args):
+    candidate = getattr(args, "candidate", None)
+    if candidate is not None:
+        candidate = candidate.resolve()
+        meta = json.loads((candidate / "plan.json").read_text(encoding="utf-8"))
+        report = json.loads((candidate / "native.json").read_text(encoding="utf-8"))
+        if meta["width"] != 1600 or meta["humans"] != 2 or len(meta["keeps"]) != 6:
+            raise ValueError("This launcher supports wide candidates with two allied and four opposing starts.")
+        if any(mark in meta["title"] for mark in "/\\:") or report["phase_codes"].get("terrain") != 0:
+            raise ValueError("Expected a candidate that passed native terrain reopen.")
+        keeps = [list(map(int, line.split())) for line in (candidate / "keeps.txt").read_text().splitlines()]
+        if keeps != meta["keeps"] or int((candidate / "seed.txt").read_text()) != meta["seed"]:
+            raise ValueError("Candidate start markers or seed differ from the reviewed plan.")
+        source_map = candidate / (meta["title"] + ".map")
+        if hashlib.sha256(source_map.read_bytes()).hexdigest() != report["map_sha256"]:
+            raise ValueError("The candidate map differs from the verified native file.")
+        if args.edit or args.edit_check or args.check or args.opening:
+            raise ValueError("Choose solo play, host, join, or prepare for a reviewed candidate.")
+        args.size, args.seed = meta["width"], meta["seed"]
     peer = connection(args)
+    if candidate is not None and (args.size != meta["width"] or args.seed != meta["seed"]
+                                  or args.landscape != "classic"):
+        raise ValueError("The co-op invite is for a different battlefield.")
     if args.landscape=="twinwall" and args.size!=1600:
         raise ValueError("Choose size 1600 for Twinwall March.")
     if not 0 <= args.seed < 2**31:
         raise ValueError("Choose a seed between 0 and 2147483647.")
     data = (args.game or find_game()).resolve() / (GAME_NAME + "_Data")
     folder = args.output or Path(os.environ["LOCALAPPDATA"]) / "Crusader Mod Loader" / "Six Keeps Crossing"
+    if candidate is not None:
+        folder = folder / "Reviewed Maps" / source_map.stem
     folder = folder.absolute() / str(args.size) / str(args.seed)
     if args.landscape != "classic":
         folder /= args.landscape
@@ -153,11 +178,16 @@ def play(args):
         except OSError as ex:
             raise RuntimeError("This seed is already open in another window.") from ex
         work = Path(tmp)
-        cache = Path(os.environ["LOCALAPPDATA"]) / "Crusader Mod Loader" / "Six Keeps Runtime"
+        cache = (folder / "Runtime" if candidate is not None else
+                 Path(os.environ["LOCALAPPDATA"]) / "Crusader Mod Loader" / "Six Keeps Runtime")
         exe = compile_engine(data, work, expanded=True, navigation=True, window=True, width=args.size,
                              cache=cache if peer else None)
         prepare_lords(work, args.landscape, args.size)
-        write_plan(work, args.seed, args.size, args.landscape)
+        if candidate is None:
+            write_plan(work, args.seed, args.size, args.landscape)
+        else:
+            for name in ("keeps.txt", "seed.txt", "landscape.txt"):
+                shutil.copyfile(candidate / name, work / name)
         (work / "save-path.txt").write_text(str(saved_game), encoding="utf-8")
         (work / "map-target.txt").write_text(str(map_file), encoding="utf-8")
         def run(mode, timeout=None):
@@ -165,6 +195,8 @@ def play(args):
                            env=wide_environment())
         if peer and peer[0] == 2:
             pass  # The host transfers the actual map, including editor changes.
+        elif candidate is not None:
+            shutil.copyfile(source_map, work / "six-keeps.map")
         elif not map_file.exists():
             run(f"match-{args.size}-write", 180)
             run(f"match-{args.size}-keeps", 180)
@@ -192,7 +224,7 @@ def play(args):
             (work / "coop.txt").write_text(f"{seat}\n{host}\n{port}\n{key}\n{mode}\n{args.bind}\n", encoding="ascii")
             run("coop-check" if args.coop_check else "coop")
         elif args.prepare:
-            print("Ready:", map_file)
+            print("Ready:", source_map if candidate is not None else map_file)
         elif args.edit_check:
             run("edit-check",180)
             shutil.copyfile(map_file, work / map_file.name)
@@ -220,6 +252,7 @@ if __name__ == "__main__":
     parser.add_argument("--size", type=int, choices=[1600,3200], default=1600)
     parser.add_argument("--game", type=Path)
     parser.add_argument("--output", type=Path, help="Map and save directory")
+    parser.add_argument("--candidate", type=Path, help="A verified 1600 six-seat candidate directory.")
     checks=parser.add_mutually_exclusive_group()
     checks.add_argument("--prepare", action="store_true", help="Generate and validate this map without opening the window")
     checks.add_argument("--check", action="store_true", help="Exercise the tactical window controls in a new output directory")

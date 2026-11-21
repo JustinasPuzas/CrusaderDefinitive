@@ -1,5 +1,6 @@
 """Audit movement and resources and render an overview of both map candidates."""
 import argparse
+from array import array
 from collections import deque
 from html import escape
 import json
@@ -43,53 +44,57 @@ def planned_terrain(path):
     return tiles
 
 
-def points(left, top, right, bottom):
-    return (y * WIDTH + x for y in range(top, bottom + 1) for x in range(left, right + 1))
+def points(left, top, right, bottom, *, width=WIDTH):
+    return (y * width + x for y in range(top, bottom + 1) for x in range(left, right + 1))
 
 
-def flood(tiles, origin, limit=(1, 1, WIDTH - 2, WIDTH - 2)):
-    left, top, right, bottom = limit
-    distance = [-1] * len(tiles)
+def flood(tiles, origin, limit=None, *, width=WIDTH, links=None):
+    left, top, right, bottom = limit or (1, 1, width - 2, width - 2)
+    distance = array("i", [-1]) * len(tiles)
     if not tiles[origin] & OPEN:
         return distance
     distance[origin] = 0
     queue = deque([origin])
+    steps_with_links = ((-width, 1), (width, 16), (-1, 64), (1, 4))
     while queue:
         index = queue.popleft()
         steps = distance[index] + 1
-        for offset in NEIGHBORS:
+        permitted = links[index] if links else 255
+        for offset, mask in steps_with_links:
+            if not permitted & mask:
+                continue
             next_index = index + offset
             if distance[next_index] >= 0 or not tiles[next_index] & OPEN:
                 continue
-            y, x = divmod(next_index, WIDTH)
-            if left <= x <= right and top <= y <= bottom:
+            y, x = divmod(next_index, width)
+            if limit is None or (left <= x <= right and top <= y <= bottom):
                 distance[next_index] = steps
                 queue.append(next_index)
     return distance
 
 
-def resource_access(tiles, flag, region, distance, x_min=None, side=None):
+def resource_access(tiles, flag, region, distance, x_min=None, side=None, *, width=WIDTH):
     count = 0
     best = None
     for index in region:
         if not tiles[index] & flag:
             continue
         count += 1
-        for offset in NEIGHBORS:
+        for offset in (-width, width, -1, 1):
             neighbor = index + offset
             walk = distance[neighbor]
-            if walk >= 0 and (side is None or side * (neighbor % WIDTH - x_min) >= 0):
+            if walk >= 0 and (side is None or side * (neighbor % width - x_min) >= 0):
                 best = walk if best is None else min(best, walk)
     return {"tiles": count, "walk": best}
 
 
-def home_regions(deposits):
+def home_regions(deposits, *, width=WIDTH):
     # Brush margins can touch. Assign any shared sample to the closest deposit
     # center so it contributes to only one starting economy.
     claims = {name: {} for name in RESOURCES}
     for seat, name, x, y, rx, ry in deposits:
-        for index in points(x - rx, y - ry, x + rx, y + ry):
-            cost = (x - index % WIDTH) ** 2 + (y - index // WIDTH) ** 2
+        for index in points(x - rx, y - ry, x + rx, y + ry, width=width):
+            cost = (x - index % width) ** 2 + (y - index // width) ** 2
             previous = claims[name].get(index)
             if previous is None or (cost, seat) < previous:
                 claims[name][index] = (cost, seat)
@@ -100,29 +105,29 @@ def home_regions(deposits):
     return regions
 
 
-def crossing(tiles, left, right, middle, half):
+def crossing(tiles, left, right, middle, half, *, width=WIDTH, links=None):
     top, bottom = middle - half, middle + half
-    start = middle * WIDTH + left
+    start = middle * width + left
     if not tiles[start] & OPEN:
-        start = next((y * WIDTH + left for y in range(top, bottom + 1)
-                      if tiles[y * WIDTH + left] & OPEN), start)
+        start = next((y * width + left for y in range(top, bottom + 1)
+                      if tiles[y * width + left] & OPEN), start)
     bounds = (left, top, right, bottom)
-    distances = flood(tiles, start, bounds)
-    destinations = [i for i in points(right, top, right, bottom) if distances[i] >= 0]
+    distances = flood(tiles, start, bounds, width=width, links=links)
+    destinations = [i for i in points(right, top, right, bottom, width=width) if distances[i] >= 0]
     # Measure the width of the continuous dry corridor across every column.
-    width = bottom - top + 1
+    clearance = bottom - top + 1
     for x in range(left, right + 1):
         longest = current = 0
-        for index in points(x, top, x, bottom):
+        for index in points(x, top, x, bottom, width=width):
             current = current + 1 if distances[index] >= 0 else 0
             longest = max(longest, current)
-        width = min(width, longest)
-    return {"left": [left, start // WIDTH], "right": [right, middle],
+        clearance = min(clearance, longest)
+    return {"left": [left, start // width], "right": [right, middle],
             "crossing_walk": min((distances[i] for i in destinations), default=None),
-            "minimum_width": width}
+            "minimum_width": clearance}
 
 
-def audit(meta, tiles):
+def audit(meta, tiles, links=None):
     failures = []
 
     def require(condition, message):
@@ -131,37 +136,43 @@ def audit(meta, tiles):
 
     seat_count = len(meta["keeps"])
     humans = meta["humans"]
-    homes = [(y + 12) * WIDTH + x for x, y in meta["keeps"]]
+    width = meta["width"]
+    wide = width > WIDTH
+    homes = [(y + 12) * width + x for x, y in meta["keeps"]]
     routes = {}
     resources = [{} for _ in homes]
-    distances = [flood(tiles, origin) for origin in homes]
-    regions = home_regions(meta["home_resources"])
+    distances = [flood(tiles, origin, width=width, links=links) for origin in homes]
+    regions = home_regions(meta["home_resources"], width=width)
     for seat, name, x, y, _, _ in meta["home_resources"]:
-        result = resource_access(tiles, RESOURCES[name], regions[seat, name], distances[seat - 1])
+        result = resource_access(tiles, RESOURCES[name], regions[seat, name], distances[seat - 1], width=width)
         result["center"] = [x, y]
         resources[seat - 1][name] = result
         minimum = {"farm": 400, "wood": 28, "iron": 95, "stone": 95}[name]
-        require(result["tiles"] >= minimum and result["walk"] is not None and result["walk"] <= 105,
+        require(result["tiles"] >= minimum and result["walk"] is not None and result["walk"] <= (125 if wide else 105),
                 f"Slot {seat} lacks nearby {name} ({result['tiles']} tiles, walk {result['walk']}).")
 
     for seat, (x, y) in enumerate(meta["keeps"], 1):
         walk = distances[seat - 1]
         require(all(walk[i] >= 0 for i in homes), f"Slot {seat} cannot reach every keep from its courtyard.")
-        pad = sum(bool(tiles[i] & OPEN) for i in points(x - 31, y - 31, x + 31, y + 31)
-                  if max(abs(i % WIDTH - x), abs(i // WIDTH - y)) > 10)
-        require(pad >= 3100, f"Slot {seat} has limited clear castle and economy ground ({pad} tiles).")
+        radius = 45 if wide else 31
+        pad = sum(bool(tiles[i] & OPEN) for i in points(x - radius, y - radius, x + radius, y + radius, width=width)
+                  if max(abs(i % width - x), abs(i // width - y)) > 10)
+        require(pad >= (7300 if wide else 3100), f"Slot {seat} has limited clear castle and economy ground ({pad} tiles).")
         resources[seat - 1]["workspace"] = pad
 
     for name, y, half in meta["lanes"]:
-        lane = crossing(tiles, 314, 485, y, half)
+        left, right = (623, 977) if wide else (314, 485)
+        lane = crossing(tiles, left, right, y, half, width=width, links=links)
         require(lane["crossing_walk"] is not None and lane["minimum_width"] >= 15,
                 f"{name} lacks a continuous crossing 15 tiles wide.")
         routes[name] = lane
 
     reinforcements = []
     for seat in range(humans - 1):
-        distance = flood(tiles, homes[seat], (1, 1, 345, WIDTH - 2))[homes[seat + 1]]
-        require(0 < distance <= 205, "The allied west road does not adequately connect neighboring human keeps.")
+        west = 610 if wide else 345
+        distance = flood(tiles, homes[seat], (1, 1, west, width - 2), width=width, links=links)[homes[seat + 1]]
+        require(0 < distance <= (375 if wide else 205),
+                "The allied west road does not adequately connect neighboring human keeps.")
         reinforcements.append(distance)
     teams = []
     for group in (resources[:humans], resources[humans:]):
@@ -188,11 +199,13 @@ def audit(meta, tiles):
         bounds = (x - rx - 6, y - ry - 6, x + rx + 6, y + ry + 6)
         reaches = []
         for edge, side, group in ((x - 8, -1, distances[:humans]), (x + 8, 1, distances[humans:])):
-            access = [resource_access(tiles, RESOURCES[name], points(*bounds), d, edge, side) for d in group]
+            access = [resource_access(tiles, RESOURCES[name], points(*bounds, width=width), d, edge, side, width=width)
+                      for d in group]
             reaches.append(min((r["walk"] for r in access if r["walk"] is not None), default=None))
         count = access[0]["tiles"]
         require(count > sum(t[name]["tiles"] for t in teams), f"{label} is smaller than combined local {name}.")
-        require(None not in reaches and max(reaches) <= 240 and abs(reaches[0] - reaches[1]) <= 51,
+        require(None not in reaches and max(reaches) <= (490 if wide else 240)
+                and abs(reaches[0] - reaches[1]) <= (85 if wide else 51),
                 f"{label} does not have comparable west/east reach ({reaches}).")
         field[label] = {"tiles": count, "west_east_walk": reaches, "center": [x, y]}
     return {"routes": routes, "reinforcements": reinforcements, "resources": resources,
