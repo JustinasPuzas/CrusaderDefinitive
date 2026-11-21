@@ -19,7 +19,7 @@ THREE = Candidate("Three Standards Pass 1600", 63185, 3,
 BASIN = Candidate("Crownstone Basin 1600", 42064, 2,
                   ((391, 639, -1, -1), (416, 928, -1, 1),
                    (1208, 549, -1, -1), (1262, 697, 1, 1),
-                   (1260, 928, 1, -1), (1207, 1098, -1, 1)),
+                   (1260, 928, 1, -1), (1207, 1098, -1, -1)),
                   (("North saddle", 620, 30), ("Basin Road", 802, 31), ("South wash", 985, 30)),
                   "Broken sandstone shelves frame a broad dry basin. Iron and stone lie "
                   "on opposite sides of the basin road, beyond the starting estates.")
