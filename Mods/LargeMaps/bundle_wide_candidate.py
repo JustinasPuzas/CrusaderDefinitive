@@ -13,6 +13,7 @@ from Mods.LargeMaps.validate_human_ai import digest
 HERE = Path(__file__).resolve().parent
 RUNTIME_FILES = (
     "play_wide.py", "probe.py", "geometry.py", "wide_path.py", "wide_runtime.py", "wide_walls.py",
+    "wide_ground_order.py",
     "landscapes.py", "thornwatch.py", "twinwall.py", "EditorProbe.cs", "EditorRoundTrip.cs",
     "TerrainDocument.cs", "NativeMapSession.cs", "NativeWidthProbe.cs", "WideSaveProbe.cs",
     "WideMapSections.cs", "WideMatchProbe.cs", "WideRuntime.cs", "WideWallSprites.cs",
