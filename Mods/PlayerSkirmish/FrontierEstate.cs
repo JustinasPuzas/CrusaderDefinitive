@@ -85,25 +85,37 @@ public sealed unsafe partial class Captain
 
     private static bool OrchardGround(E.LogicDebugInfo tile)
     {
+        return OrchardLevelGround(tile) && !EstateTree(tile);
+    }
+
+    private static bool OrchardLevelGround(E.LogicDebugInfo tile)
+    {
         return tile.structure_layer==0 && tile.path_connection_layer>0 && tile.path_linkage_layer>0 &&
             tile.height_layer==tile.default_height_layer && !TeamEnclosure.Wall(tile) &&
-            (tile.logic_layer&(PlannedMoatFlag|MoatFlag))==0 && !EstateTree(tile);
+            (tile.logic_layer&(PlannedMoatFlag|MoatFlag))==0;
     }
 
     private static bool OrchardFootprintClear(int x,int y,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved)
     {
         // Mapper 72's observed building origin is five tiles northwest of the
         // cursor. Check both the occupied 3x3 and the fertile cursor area used by the paid control.
-        return OrchardSquareClear(x-OrchardOriginOffset,y-OrchardOriginOffset,OrchardWidth,read,reserved) &&
+        // A paid orchard occupied one otherwise clear tree-marked perimeter tile.
+        // Allow that pattern only in the native footprint, with placement still confirmed by ownership.
+        return OrchardSquareClear(x-OrchardOriginOffset,y-OrchardOriginOffset,OrchardWidth,read,reserved,allowEdgeTree:true) &&
             OrchardSquareClear(x-2,y-2,5,read,reserved);
     }
 
-    private static bool OrchardSquareClear(int x,int y,int size,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved)
+    private static bool OrchardSquareClear(int x,int y,int size,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved,
+        bool allowEdgeTree=false)
     {
         for(int px=x;px<x+size;px++)for(int py=y;py<y+size;py++) {
             if(!GameWorld.ContainsCoordinate(px,py) || reserved(px,py))return false;
             var tile=read(px,py);
-            if(!OrchardGround(tile) || tile.town_oasis<=0 || tile.occupancy_layer!=0)return false;
+            if(!OrchardLevelGround(tile) || tile.town_oasis<=0 || tile.occupancy_layer!=0)return false;
+            if(EstateTree(tile)) {
+                if(!allowEdgeTree || px>x && px<x+size-1 && py>y && py<y+size-1)return false;
+                allowEdgeTree=false;
+            }
         }
         return true;
     }

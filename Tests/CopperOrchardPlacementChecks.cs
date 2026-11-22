@@ -15,7 +15,7 @@ internal static class CopperOrchardPlacementChecks
             return File.Exists(path) ? Assembly.LoadFrom(path) : null;
         };
         Run();
-        Console.WriteLine("PASS: rejected native cursors, paid orchard footprint, reserve, dry detour, timeout rotation and delayed readback.");
+        Console.WriteLine("PASS: native cursors, paid orchard footprint edge case, reserve, dry detour, timeout rotation and delayed readback.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -30,7 +30,10 @@ public sealed unsafe partial class Captain
         var secondCliff=new E.LogicDebugInfo { town_oasis=3, logic_layer=128, height_layer=130, default_height_layer=130 };
         var fertile=new E.LogicDebugInfo { town_oasis=25, height_layer=8, default_height_layer=8,
             path_connection_layer=1, path_linkage_layer=255 };
+        var stand=new Dictionary<int,E.LogicDebugInfo>();
         Func<int,int,E.LogicDebugInfo> terrain=(x,y)=>{
+            E.LogicDebugInfo cell;
+            if(stand.TryGetValue(OrchardCell(x,y),out cell))return cell;
             if(x==607 && y==451)return firstCliff;
             if(x==611 && y==453)return secondCliff;
             return fertile;
@@ -41,6 +44,36 @@ public sealed unsafe partial class Captain
         CheckOrchard(OrchardFootprintClear(597,439,terrain,unreserved),"accept funded orchard geometry");
         CheckOrchard(!OrchardFootprintClear(597,439,terrain,(x,y)=>x==592 && y==434),"honor reservation at actual origin");
         CheckOrchard(!OrchardFootprintClear(4,4,terrain,unreserved),"reject a footprint outside the map");
+        var marked=fertile;
+        marked.town_oasis=19;
+        marked.logic_layer=0x9000;
+        // Native tile fields from the paid footprint. The observer did not read
+        // the organism index, so exercise both outcomes of the existing tree test.
+        stand[OrchardCell(592,435)]=marked;
+        CheckOrchard(OrchardFootprintClear(597,439,terrain,unreserved),"accept the paid edge with a flag alone");
+        marked.organism_layer=1;
+        stand[OrchardCell(592,435)]=marked;
+        CheckOrchard(OrchardFootprintClear(597,439,terrain,unreserved),"admit one clear tree-marked edge tile to native placement");
+        CheckOrchard(!OrchardFootprintClear(597,439,terrain,(x,y)=>x==592 && y==435),"a tree exception cannot bypass a reservation");
+        var occupied=marked;
+        occupied.occupancy_layer=1;
+        stand[OrchardCell(592,435)]=occupied;
+        CheckOrchard(!OrchardFootprintClear(597,439,terrain,unreserved),"a tree exception cannot bypass occupancy");
+        var unlinked=marked;
+        unlinked.path_linkage_layer=0;
+        stand[OrchardCell(592,435)]=unlinked;
+        CheckOrchard(!OrchardFootprintClear(597,439,terrain,unreserved),"a tree exception still requires dry linked ground");
+        stand[OrchardCell(592,435)]=marked;
+        stand[OrchardCell(594,435)]=marked;
+        CheckOrchard(!OrchardFootprintClear(597,439,terrain,unreserved),"keep the single-edge-tile bound");
+        stand.Clear();
+        stand[OrchardCell(593,435)]=marked;
+        CheckOrchard(!OrchardFootprintClear(597,439,terrain,unreserved),"keep the interior tree guard");
+        stand.Clear();
+        stand[OrchardCell(598,439)]=marked;
+        CheckOrchard(!OrchardFootprintClear(597,439,terrain,unreserved),"keep the 5x5 cursor-area tree guard");
+        CheckOrchard(!OrchardGround(marked),"keep the cursor and dry route tree guards");
+        stand.Clear();
         var exits=new HashSet<int>(OrchardExits(597,439,terrain));
         CheckOrchard(exits.Count==12 && exits.Contains(OrchardCell(595,435)) && !exits.Contains(OrchardCell(597,439)),
             "use the perimeter of the occupied footprint");
