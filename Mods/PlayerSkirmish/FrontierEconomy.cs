@@ -71,17 +71,52 @@ public sealed unsafe partial class Captain
         // Establish the first export chain before imposing the expansion budget.
         // Workers arrive over time, so a temporarily empty peasant pool cannot
         // prevent the settlement from constructing its first productive industry.
-        if(plan.Type==20 && Count(counts,20)<2)return hud->gold>60 && hud->resources[2]>=10;
+        if(plan.Type==20 && hud->resources[2]<20)return false;
+        if(plan.Type==20 && Count(counts,20)<2)return hud->gold>60;
         if(plan.Type==4 && Count(counts,4)<2*Count(counts,20))return hud->gold>20 && hud->resources[2]>=5;
         return hud->total_food>=20 && hud->gold>(plan.Type==20?300:100) &&
             hud->peasants_available_for_troops>=(plan.Type==20?3:1);
     }
 
-    private bool FrontierMineralSite(Plan plan,List<int> cells,ref int x,ref int y)
+    private StoneHaulSurvey SurveyStoneHaul(List<Building> buildings)
+    {
+        var stores=buildings.Where(b=>b.Owner==seat && b.Type==10).ToList();
+        var gates=new HashSet<int>(buildings.Where(b=>TeamEnclosure.Gate(b.Type) &&
+            (b.Owner==seat || alliedLords.Contains(b.Owner)) && !closedWorkerGates.ContainsKey(b.Id)).Select(b=>b.Id));
+        return new StoneHaulSurvey(mineralTerrain,
+            (x,y)=>Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y),stores,gates);
+    }
+
+    private static int StoneSiteKey(int type,int x,int y)
+    {
+        return (type*GameWorld.NativeWidth+x)*GameWorld.NativeWidth+y;
+    }
+
+    private bool StoneHaulCandidate(Plan plan,List<Building> own,List<Building> buildings,int x,int y)
+    {
+        string reason;
+        return Count(stoneSiteTries,StoneSiteKey(plan.Type,x,y))<2 &&
+            LayerPlacement(plan,buildings,ref x,ref y) &&
+            EstatePlacement(plan,own,buildings,x,y,mineralTerrain(x,y),out reason);
+    }
+
+    private bool FrontierMineralSite(Plan plan,List<int> cells,List<Building> buildings,ref int x,ref int y)
     {
         int tick=Count(lastTrial,plan.Type);
         if(tick<Count(mineralRetryAfter,plan.Type))return false;
-        int half=plan.Type==5?2:3;
+        if(plan.Type==20) {
+            var own=buildings.Where(b=>b.Owner==seat).ToList();
+            var survey=SurveyStoneHaul(buildings);
+            foreach(int cell in cells) {
+                int px=cell/GameWorld.NativeWidth,py=cell%GameWorld.NativeWidth;
+                if(!StoneHaulCandidate(plan,own,buildings,px,py) || !survey.Quarry(px,py))continue;
+                x=px;y=py;
+                return true;
+            }
+            mineralRetryAfter[plan.Type]=tick+1200;
+            return false;
+        }
+        const int half=2;
         foreach(int cell in cells) {
             int key=plan.Type*640000+cell;
             if(Count(stoneSiteTries,key)>=2)continue;
@@ -144,12 +179,13 @@ public sealed unsafe partial class Captain
         return false;
     }
 
-    private bool FrontierOxSite(List<Building> own,ref int x,ref int y)
+    private bool FrontierOxSite(Plan plan,List<Building> own,List<Building> buildings,ref int x,ref int y)
     {
         var service=QuarryOxService(own);
         var quarries=own.Where(b=>b.Type==20)
             .Select(b=>new {site=b,served=Count(service,b.Id),need=QuarryOxNeed(b,own)})
             .Where(b=>b.served<b.need).OrderBy(b=>(double)b.served/b.need).ThenBy(b=>b.site.Id).ToList();
+        var survey=SurveyStoneHaul(buildings);
         foreach(var quarry in quarries)
         for(int radius=4;radius<=13;radius++)for(int dx=-radius;dx<=radius;dx++)for(int dy=-radius;dy<=radius;dy++) {
             if(Math.Abs(dx)!=radius && Math.Abs(dy)!=radius)continue;
@@ -158,12 +194,7 @@ public sealed unsafe partial class Captain
                 reservedOuter!=null && reservedOuter.Reserved(px,py))continue;
             var nearest=own.Where(b=>b.Type==20).OrderBy(b=>SupportDistance(px,py,b.X,b.Y)).ThenBy(b=>b.Id).First();
             if(nearest.Id!=quarry.site.Id)continue;
-            bool clear=true;
-            for(int ox=-1;ox<=0;ox++)for(int oy=-1;oy<=0;oy++) {
-                var ground=mineralTerrain(px+ox,py+oy);
-                if(ground.structure_layer!=0 || ground.path_connection_layer<=0 || TeamEnclosure.Wall(ground))clear=false;
-            }
-            if(!clear)continue;
+            if(!StoneHaulCandidate(plan,own,buildings,px,py) || !survey.Tether(px,py,quarry.site))continue;
             x=px;y=py;return true;
         }
         return false;
