@@ -13,8 +13,8 @@ public sealed unsafe partial class Captain
     private List<int> estateTimberTrees;
     private int nextEstateTimberSurvey;
     private readonly TimberImport timberImport = new TimberImport();
-    private const int OrchardOriginOffset = 5, OrchardWidth = 3, OrchardSiteBackoff = 1200;
-    private readonly Dictionary<int,int> deferredOrchards = new Dictionary<int,int>();
+    private const int OrchardOriginOffset = 5, OrchardWidth = 3;
+    private readonly Dictionary<int,int> orchardTimeouts = new Dictionary<int,int>();
     private static readonly int[][] OrchardSteps = {
         new[]{0,-1,1,16}, new[]{1,0,4,64}, new[]{0,1,16,1}, new[]{-1,0,64,4}
     };
@@ -23,15 +23,32 @@ public sealed unsafe partial class Captain
 
     private static int OrchardCell(int x,int y) { return x * GameWorld.NativeWidth + y; }
 
-    private bool FindCopperOrchardSite(Plan plan,int clock,List<Building> own,List<Building> world,
+    private static int OrchardLastTimeout(Dictionary<int,int> timeouts,int cell)
+    {
+        int when;
+        return timeouts.TryGetValue(cell,out when) ? when : -1;
+    }
+
+    private static void AddOrchardExit(Dictionary<int,int> exits,int exit,int cell,
+        Dictionary<int,int> timeouts,Func<int,int,E.LogicDebugInfo> read)
+    {
+        int previous;
+        if(exits.TryGetValue(exit,out previous)) {
+            int currentTimeout=OrchardLastTimeout(timeouts,cell), previousTimeout=OrchardLastTimeout(timeouts,previous);
+            if(currentTimeout>previousTimeout || currentTimeout==previousTimeout &&
+                read(cell/GameWorld.NativeWidth,cell%GameWorld.NativeWidth).town_oasis<=
+                read(previous/GameWorld.NativeWidth,previous%GameWorld.NativeWidth).town_oasis)return;
+        }
+        exits[exit]=cell;
+    }
+
+    private bool FindCopperOrchardSite(Plan plan,List<Building> own,List<Building> world,
         out int x,out int y,out string reason)
     {
         x=y=0;
         reason=null;
         var granaries=own.Where(b=>b.Type==19).ToList();
         if(granaries.Count==0)return false;
-        foreach(int cell in deferredOrchards.Where(p=>p.Value<=clock).Select(p=>p.Key).ToArray())
-            deferredOrchards.Remove(cell);
         Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py);
         var tiles=new Dictionary<int,E.LogicDebugInfo>();
         Func<int,int,E.LogicDebugInfo> read=(px,py)=>{
@@ -45,27 +62,24 @@ public sealed unsafe partial class Captain
             for(int py=Math.Max(0,home.Y-plan.Radius);py<=Math.Min(GameWorld.NativeWidth-1,home.Y+plan.Radius);py++) {
                 int cell=OrchardCell(px,py), lx=px, ly=py;
                 var tile=read(px,py);
-                if(tile.town_oasis<=0 || !OrchardGround(tile) || deferredOrchards.ContainsKey(cell) ||
+                if(tile.town_oasis<=0 || !OrchardGround(tile) ||
                     !OrchardFootprintClear(px,py,read,reserved) || !LayerPlacement(plan,world,ref lx,ref ly))continue;
                 int ox=px-OrchardOriginOffset, oy=py-OrchardOriginOffset;
                 string estateReason;
                 if(FrontierMineralReserved(plan.Type,px,py) || FrontierMineralReserved(plan.Type,ox+1,oy+1) ||
                     !LayerPlacement(plan,world,ref ox,ref oy) || !EstatePlacement(plan,own,world,px,py,tile,out estateReason))continue;
-                foreach(int exit in OrchardExits(px,py,read)) {
-                    int previous;
-                    if(!exits.TryGetValue(exit,out previous) || tile.town_oasis>read(previous/GameWorld.NativeWidth,previous%GameWorld.NativeWidth).town_oasis)
-                        exits[exit]=cell;
-                }
+                foreach(int exit in OrchardExits(px,py,read))AddOrchardExit(exits,exit,cell,orchardTimeouts,read);
             }
         }
         int distance;
         // Search the native ground links once, from the granary. The verified
         // Crater Lake delivery crosses a ridge via a detour outside the build estate.
-        int site=FindLinkedOrchard(home.X,home.Y,plan.Radius+90,granaries,exits,read,out distance);
+        int site=FindLinkedOrchard(home.X,home.Y,plan.Radius+90,granaries,exits,orchardTimeouts,read,out distance);
         if(site<0)return false;
         x=site/GameWorld.NativeWidth;
         y=site%GameWorld.NativeWidth;
         reason="fertile clear orchard footprint with a linked granary approach of "+distance+" ground steps";
+        if(orchardTimeouts.ContainsKey(site))reason+=", oldest timeout among eligible cursors";
         return true;
     }
 
@@ -105,7 +119,7 @@ public sealed unsafe partial class Captain
     }
 
     private static int FindLinkedOrchard(int x,int y,int radius,List<Building> granaries,Dictionary<int,int> exits,
-        Func<int,int,E.LogicDebugInfo> read,out int distance)
+        Dictionary<int,int> timeouts,Func<int,int,E.LogicDebugInfo> read,out int distance)
     {
         distance=0;
         if(exits.Count==0)return -1;
@@ -126,19 +140,27 @@ public sealed unsafe partial class Captain
                 }
             }
         }
+        // Keep timeouts in this estate's finite search area. A timer shared with
+        // the estate retry can make the nearest refused cursor win indefinitely.
+        int fallback=-1, fallbackDistance=0, oldest=int.MaxValue;
         while(queue.Count>0) {
             int current=queue.Dequeue(), site;
-            distance=reached[current];
-            if(exits.TryGetValue(current,out site))return site;
+            int steps=reached[current];
+            if(exits.TryGetValue(current,out site)) {
+                int last=OrchardLastTimeout(timeouts,site);
+                if(last<0) { distance=steps; return site; }
+                if(last<oldest) { fallback=site; fallbackDistance=steps; oldest=last; }
+            }
             int px=current/GameWorld.NativeWidth, py=current%GameWorld.NativeWidth;
             var tile=read(px,py);
             foreach(var step in OrchardSteps) {
                 int nx=px+step[0], ny=py+step[1];
                 if((tile.path_linkage_layer&step[2])!=0 && GameWorld.ContainsCoordinate(nx,ny) &&
-                    (read(nx,ny).path_linkage_layer&step[3])!=0)add(nx,ny,distance+1);
+                    (read(nx,ny).path_linkage_layer&step[3])!=0)add(nx,ny,steps+1);
             }
         }
-        return -1;
+        distance=fallbackDistance;
+        return fallback;
     }
 
     private bool TryTimberImport(int tick, E.PlayStateReturnData* hud)

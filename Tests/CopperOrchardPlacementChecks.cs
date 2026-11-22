@@ -15,7 +15,7 @@ internal static class CopperOrchardPlacementChecks
             return File.Exists(path) ? Assembly.LoadFrom(path) : null;
         };
         Run();
-        Console.WriteLine("PASS: rejected native cursors, paid orchard footprint, reserve, dry detour and delayed readback.");
+        Console.WriteLine("PASS: rejected native cursors, paid orchard footprint, reserve, dry detour, timeout rotation and delayed readback.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -59,14 +59,45 @@ public sealed unsafe partial class Captain
             return routes.TryGetValue(OrchardCell(x,y),out tile) ? tile : new E.LogicDebugInfo();
         };
         var stores=new List<Building>{granary};
+        var timeouts=new Dictionary<int,int>();
         int distance;
-        CheckOrchard(FindLinkedOrchard(30,50,12,stores,candidates,read,out distance)==18 && distance==28,
+        CheckOrchard(FindLinkedOrchard(30,50,12,stores,candidates,timeouts,read,out distance)==18 && distance==28,
             "follow the dry detour to the reachable alternative");
-        CheckOrchard(FindLinkedOrchard(30,50,9,stores,candidates,read,out distance)<0,"honor the route bound");
+        CheckOrchard(FindLinkedOrchard(30,50,9,stores,candidates,timeouts,read,out distance)<0,"honor the route bound");
         var oneWay=fertile;
         oneWay.path_linkage_layer=4;
         routes[OrchardCell(37,40)]=oneWay;
-        CheckOrchard(FindLinkedOrchard(30,50,12,stores,candidates,read,out distance)<0,"require reciprocal links");
+        CheckOrchard(FindLinkedOrchard(30,50,12,stores,candidates,timeouts,read,out distance)<0,"require reciprocal links");
+
+        // Replay the native rejection order on a synthetic linked strip. The
+        // furthest candidate uses the cursor from the paid native control.
+        int[] cursors={OrchardCell(622,392),OrchardCell(617,387),OrchardCell(622,393),
+            OrchardCell(621,392),OrchardCell(597,439)};
+        int[] nativeTimeouts={451,611,841,1231};
+        candidates.Clear();
+        for(int i=0;i<cursors.Length;i++)candidates[OrchardCell(31,49-i)]=cursors[i];
+        for(int i=0;i<nativeTimeouts.Length;i++) {
+            CheckOrchard(FindLinkedOrchard(30,50,12,stores,candidates,timeouts,read,out distance)==cursors[i],
+                "follow the native order until the first repeat");
+            timeouts[cursors[i]]=nativeTimeouts[i];
+        }
+        var retry=new Crusader.Game.EstateRetry();
+        foreach(int timeout in nativeTimeouts)retry.Fail(timeout);
+        CheckOrchard(retry.Next==1831 && FindLinkedOrchard(30,50,12,stores,candidates,timeouts,read,out distance)==cursors[4],
+            "continue to the paid control cursor at the first historical repeat");
+        retry.Fail(1911);
+        CheckOrchard(retry.Next==3111 && FindLinkedOrchard(30,50,12,stores,candidates,timeouts,read,out distance)==cursors[4],
+            "keep untried sites ahead when the estate retry reaches its cap");
+        int sharedExit=OrchardCell(31,49);
+        AddOrchardExit(candidates,sharedExit,cursors[4],timeouts,terrain);
+        CheckOrchard(candidates[sharedExit]==cursors[4],"a timed-out cursor cannot hide an untried shared exit");
+        candidates[sharedExit]=cursors[0];
+        timeouts[cursors[4]]=1911;
+        CheckOrchard(FindLinkedOrchard(30,50,12,stores,candidates,timeouts,read,out distance)==cursors[0],
+            "retry the oldest cursor after exhausting eligible alternatives");
+        timeouts[cursors[0]]=3191;
+        CheckOrchard(FindLinkedOrchard(30,50,12,stores,candidates,timeouts,read,out distance)==cursors[1],
+            "rotate again when the oldest candidate times out at the cap");
 
         var request=new SettlementRequest {
             CopperOrchard=true, RawStatus=-1, X=597, Y=439, Existing=new HashSet<uint>{5}

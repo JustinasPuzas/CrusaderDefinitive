@@ -45,7 +45,7 @@ public sealed unsafe partial class Captain
                 if (request.InitialRecruit)
                     DeferInitialRecruitSite(type,request.X,request.Y,hud->game_time);
                 if (request.CopperOrchard)
-                    deferredOrchards[OrchardCell(request.X,request.Y)] = hud->game_time + OrchardSiteBackoff;
+                    orchardTimeouts[OrchardCell(request.X,request.Y)] = hud->game_time;
                 EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +
                     (request.InitialRecruit || request.CopperOrchard ? " after raw status " + request.RawStatus : ""));
             } else {

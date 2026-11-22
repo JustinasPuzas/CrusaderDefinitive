@@ -231,7 +231,7 @@ public sealed unsafe partial class Captain
             }
             if (CopperOrchardPlacement(p.Type)) {
                 string why;
-                if (!FindCopperOrchardSite(p,hud->game_time,own,buildings,out x,out y,out why)) {
+                if (!FindCopperOrchardSite(p,own,buildings,out x,out y,out why)) {
                     EstateBuildMiss(p,tick,hud,"no clear fertile orchard site linked to an owned granary");
                     continue;
                 }
