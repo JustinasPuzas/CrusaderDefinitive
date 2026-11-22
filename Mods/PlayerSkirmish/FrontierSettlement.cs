@@ -19,9 +19,16 @@ public sealed unsafe partial class Captain
 
     private sealed class SettlementRequest
     {
-        public int X, Y, Expires;
+        public int X, Y, Expires, RawStatus;
         public string Name;
+        public bool InitialRecruit;
         public HashSet<uint> Existing;
+
+        public bool Matches(Building building, int type)
+        {
+            return building.Type == type && !Existing.Contains(building.Serial) &&
+                Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 4;
+        }
     }
 
     private void SurveyFrontierSettlement(int tick, E.PlayStateReturnData* hud, Battlefield board, List<Building> own)
@@ -30,16 +37,19 @@ public sealed unsafe partial class Captain
         foreach (int type in settlementRequests.Keys.ToArray()) {
             SettlementRequest request;
             if (!settlementRequests.TryGetValue(type, out request)) continue;
-            var built = own.FirstOrDefault(b => b.Type == type && !request.Existing.Contains(b.Serial) &&
-                Math.Max(Math.Abs(b.X - request.X), Math.Abs(b.Y - request.Y)) <= 4);
+            var built = own.FirstOrDefault(b => request.Matches(b,type));
             if (built == null && hud->game_time < request.Expires) continue;
             settlementRequests.Remove(type);
             if (built == null) {
-                EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed");
+                if (request.InitialRecruit)
+                    DeferInitialRecruitSite(type,request.X,request.Y,hud->game_time);
+                EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +
+                    (request.InitialRecruit ? " after raw status " + request.RawStatus : ""));
             } else {
                 estateRetries.Remove(type);
                 Log(tick,"Estate seat "+seat+" observed "+request.Name+" at native "+hud->game_time+
-                    " for "+request.X+","+request.Y+" as structure "+built.Id+" serial "+built.Serial+".");
+                    " for "+request.X+","+request.Y+" as structure "+built.Id+" serial "+built.Serial+
+                    (request.InitialRecruit ? ", submitted raw status " + request.RawStatus : "") + ".");
             }
         }
         if (hud->game_time >= nextWildlifeSurvey) {
@@ -75,10 +85,11 @@ public sealed unsafe partial class Captain
     }
 
     private bool TryFrontierSettlementBuild(Plan plan, int tick, E.PlayStateReturnData* hud, List<Building> own,
-        Battlefield board, int x, int y, string why)
+        Battlefield board, int x, int y, string why, bool initialRecruit = false)
     {
         // The human build menu calls the same managed availability check.
         bool permitted = E.IsMapperAvailable((int)plan.Building.Mapper);
+        var recruitTrace = TraceCopperRecruitPlacement(plan,hud,own,board,x,y,permitted);
         if (plan.Type == Hovel) {
             hovelAvailable = permitted;
         } else if (plan.Type == Hunter) {
@@ -97,14 +108,17 @@ public sealed unsafe partial class Captain
 
         var existing = new HashSet<uint>(own.Where(b => b.Type == plan.Type).Select(b => b.Serial));
         int status = playerOrders.RequestBuild(plan.Building, x, y);
+        TraceCopperRecruitResponse(recruitTrace, status);
         LogEstateOrder(tick,hud,plan.Name,(int)plan.Building.Mapper,x,y,why+
             ", native mapper allowed, raw status "+status+", population "+hud->population+"/"+hud->housing_cap);
-        if (status < 0) {
+        // The synchronized call can return -1 before a paid building enters the owned table.
+        if (status < 0 && !initialRecruit) {
             EstateBuildMiss(plan,tick,hud,"native placement response "+status);
             return true;
         }
         settlementRequests[plan.Type] = new SettlementRequest {
-            X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing, Name = plan.Name
+            X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing, Name = plan.Name,
+            InitialRecruit = initialRecruit, RawStatus = status
         };
         ReserveWorkplace(plan, hud->game_time);
         return true;

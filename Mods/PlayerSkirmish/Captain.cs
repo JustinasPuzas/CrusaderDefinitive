@@ -180,6 +180,7 @@ public sealed unsafe partial class Captain
         if(!needsGranary && !crowded && (buildCastle && estateReady || closeWorkforceThreat>=7) &&
             BuildCurtain(tick,hud,own,buildings,!estateReady)) return;
         if(estateReady && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;
+        bool needsInitialRecruitSite = CopperNeedsInitialRecruitSite(own);
         var priorities = buildPlans.Where(p => Count(counts,p.Type) < FrontierSupplyGoal(p,p.Goal+ExtraCapacity(p)))
             .Where(p=>EstateBuildReady(p,hud) && WorkforceMayBuild(p,hud) && FrontierBuildAllowed(p,hud) && StoneIndustryAffordable(p,hud) && (p.Type!=24 || tick>=8000 && (hud->gold>750 || own.Any(b=>SupportsBallista(b)) && hud->gold>350)))
             .Where(p=>p.Type!=66 || peaceMinutes>0 && tick>9000 && hud->gold>550)
@@ -194,6 +195,8 @@ public sealed unsafe partial class Captain
             .ThenBy(p => Count(lastTrial,p.Type) + Count(counts,p.Type) * 32);
         foreach (var p in priorities)
         {
+            bool initialRecruit = needsInitialRecruitSite && InitialRecruitStructure(p.Type);
+            if (initialRecruit && settlementRequests.Values.Any(request => request.InitialRecruit)) continue;
             if(frontierName!=null && p.Type==9) {
                 // The barracks costs 15 stone and takes no timber.
                 if(hud->resources[4]<15)continue;
@@ -207,6 +210,16 @@ public sealed unsafe partial class Captain
             int y = home.Y + placement.Next(-radius, radius + 1);
             lastTrial[p.Type] = tick;
             trials[p.Type] = attempt + 1;
+            if (initialRecruit) {
+                var site = FindInitialRecruitSite(p,hud->game_time,radius,own,buildings);
+                if (site == null) {
+                    EstateBuildMiss(p,tick,hud,"no clear initial recruiting footprint with dry keep access");
+                    continue;
+                }
+                if (TryFrontierSettlementBuild(p,tick,hud,own,board,site.X,site.Y,site.Reason +
+                    ", initial recruiting 5x5, obstructed rim tiles " + site.RimObstructions,true)) return;
+                continue;
+            }
             if (p.Type==10) {
                 var piles=own.Where(z=>z.Type==10).ToList();
                 if(piles.Count==0) continue;
@@ -323,6 +336,7 @@ public sealed unsafe partial class Captain
     }
     public void Step(int tick, E.PlayStateReturnData* hud, Battlefield board, int* selected)
     {
+        ObserveCopperRecruitPlacement(hud,board);
         if(frontierName!=null)ObserveReplayEconomy(hud);
         if(peaceActive && hud->game_time>=peaceEndClock) {
             peaceActive=false;
