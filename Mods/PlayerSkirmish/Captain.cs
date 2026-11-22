@@ -229,6 +229,15 @@ public sealed unsafe partial class Captain
                     ", initial recruiting 5x5, obstructed rim tiles " + site.RimObstructions,true)) return;
                 continue;
             }
+            if (CopperOrchardPlacement(p.Type)) {
+                string why;
+                if (!FindCopperOrchardSite(p,hud->game_time,own,buildings,out x,out y,out why)) {
+                    EstateBuildMiss(p,tick,hud,"no clear fertile orchard site linked to an owned granary");
+                    continue;
+                }
+                if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
+                continue;
+            }
             if (p.Type==10) {
                 var piles=own.Where(z=>z.Type==10).ToList();
                 if(piles.Count==0) continue;
