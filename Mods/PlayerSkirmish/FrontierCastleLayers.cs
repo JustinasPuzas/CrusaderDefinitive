@@ -167,7 +167,13 @@ public sealed unsafe partial class Captain {
         int retry;
         if(region!=null && (layerServiceAttempts.Any(a=>a.Name==plan.Building.Name) ||
             candidateAllowed==null && layerPlacementRetryAfter.TryGetValue(plan.Building.Name,out retry) && layerPlacementTick<retry))return false;
-        if(region==null) {int px=x,py=y;return !layerCapacity.Values.SelectMany(s=>s).Any(s=>Math.Abs(s.X-px)<7 && Math.Abs(s.Y-py)<7);}
+        if(region==null) {
+            var capacity = layerCapacity.Values.SelectMany(s=>s).ToArray();
+            int px=x,py=y;
+            bool free = !capacity.Any(s=>Math.Abs(s.X-px)<7 && Math.Abs(s.Y-py)<7);
+            if (plan.Type != Hovel || free) return free;
+            return FindLayerHousingSite(capacity,ref x,ref y);
+        }
         if(plan.Building.Name=="stockpile") {int px=x,py=y;return region.ContainsInterior(x,y,4) && !LayerSlots(region,buildings,1).Any(p=>p.Purpose!="stockpile" && Math.Abs(p.X-px)<7 && Math.Abs(p.Y-py)<7);}
         var promises=LayerSlots(InnerLayer,buildings,1);
         var candidates=new List<TeamEnclosure.CapacitySite>();
@@ -189,6 +195,34 @@ public sealed unsafe partial class Captain {
         // every ten ticks while other economy jobs could make useful progress.
         layerPlacementRetryAfter[plan.Building.Name]=layerPlacementTick+600;
         return false;
+    }
+    private bool FindLayerHousingSite(TeamEnclosure.CapacitySite[] protectedPads, ref int x, ref int y) {
+        // Housing remains useful before the estate can reinforce the curtain.
+        // Try nearby ordinary land without taking a promised service pad.
+        var available = new List<int[]>();
+        for (int radius=8;radius<=36;radius+=4) {
+            for (int dx=-radius;dx<=radius;dx+=4) {
+                for (int dy=-radius;dy<=radius;dy+=4) {
+                    if (Math.Max(Math.Abs(dx),Math.Abs(dy))!=radius) continue;
+                    int px=home.X+dx,py=home.Y+dy;
+                    if (protectedPads.Any(p=>Math.Abs(p.X-px)<7 && Math.Abs(p.Y-py)<7)) continue;
+                    string reason;
+                    if (!CastleServicePolicy.ClearCursor(px,py,Terrain,
+                        (tx,ty)=>Reserved(tx,ty) || reservedOuter!=null && reservedOuter.Reserved(tx,ty),
+                        out reason) || !EstateApproach(px,py,home.X,home.Y)) continue;
+                    available.Add(new[]{px,py});
+                    if (available.Count==4) {
+                        var best=available[Count(trials,Hovel)%available.Count];
+                        x=best[0];y=best[1];
+                        return true;
+                    }
+                }
+            }
+        }
+        if (available.Count==0) return false;
+        var choice=available[Count(trials,Hovel)%available.Count];
+        x=choice[0];y=choice[1];
+        return true;
     }
     private void RecordCastleLayers(int tick,List<Building> buildings) {
         if(!recordMatch || tick%600!=0)return;
