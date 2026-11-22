@@ -1,7 +1,27 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
 using E=EngineInterface;
+
+// Host, helper and installer all consume this package version.
+internal static class CaptainRelease
+{
+    internal const string PackageVersion = "2.4.4";
+    internal const string FileVersion = PackageVersion + ".0";
+
+    internal static void RequireMatchingHelper(string path)
+    {
+        if (!File.Exists(path))
+            throw new FileNotFoundException("Frontier Lords could not find CaptainPeer.exe. Reinstall the complete " +
+                PackageVersion + " pack.", path);
+        var file = FileVersionInfo.GetVersionInfo(path);
+        var version = new Version(file.FileMajorPart, file.FileMinorPart, file.FileBuildPart, file.FilePrivatePart);
+        if (version != new Version(FileVersion))
+            throw new InvalidDataException("Frontier Lords " + FileVersion + " requires the matching CaptainPeer.exe. " +
+                "Found " + version + ". Reinstall the complete pack.");
+    }
+}
 
 internal sealed class DuelWire : IDisposable
 {

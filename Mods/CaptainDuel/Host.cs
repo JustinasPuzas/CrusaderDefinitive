@@ -17,8 +17,8 @@ using CrusaderDE;
 using E=EngineInterface;
 
 #if !MARSHAL_PICKER
-[assembly: AssemblyFileVersion("2.0.2.0")]
-[BepInPlugin("local.captain.duel","Frontier Lords","2.0.2")]
+[assembly: AssemblyFileVersion(CaptainRelease.FileVersion)]
+[BepInPlugin("local.captain.duel","Frontier Lords",CaptainRelease.PackageVersion)]
 public sealed class CaptainDuelPlugin : BaseUnityPlugin
 #else
 internal static class CaptainDuelPlugin
@@ -71,13 +71,15 @@ internal static class CaptainDuelPlugin
 
     internal static void StartPeer(int seed,bool steam=false)
     {
-        string session=Guid.NewGuid().ToString("N");
+        string session=steam && !String.IsNullOrEmpty(SteamCaptain.RecordingMatchId) ? SteamCaptain.RecordingMatchId : Guid.NewGuid().ToString("N");
         string rules=Crusader.Game.FrontierLords.ReadRules();
-        foreach(int seat in Roster.Controllers) StartSeat(seed,seat,steam || Roster.Controllers.Count()>1,session,rules);
+        if(!steam && Roster.Controllers.Count()>1) CaptainRelease.RequireMatchingHelper(PeerPath);
+        foreach(int seat in Roster.Controllers) StartSeat(seed,seat,steam,session,rules);
         if(!steam) E.DLL_StartMultiplayerGameSynced();
         Running=!steam; Starting=false; SeedPending=false; DuelFrame.Reset();
+        if(!steam) LocalAutosave.Start();
     }
-    private static void StartSeat(int seed,int seat,bool batch,string session,string rules)
+    private static void StartSeat(int seed,int seat,bool onlineMatch,string session,string rules)
     {
         var listener=new TcpListener(IPAddress.Loopback,0);
         listener.Start(1);
@@ -85,11 +87,15 @@ internal static class CaptainDuelPlugin
         {
             string key=Guid.NewGuid().ToString("N");
             int port=((IPEndPoint)listener.LocalEndpoint).Port;
+            bool batch=onlineMatch || Roster.Controllers.Count()>1;
             var launch=new ProcessStartInfo {
                 FileName=PeerPath,Arguments="\""+Data+"\" "+port+" "+key+(batch?" steam":" duel"),
                 UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(PeerPath)
             };
             launch.EnvironmentVariables["FRONTIER_SESSION"]=session;
+            launch.EnvironmentVariables["FRONTIER_REPLAY_MASTER"]=Roster.Controllers
+                .Where(s=>Crusader.Game.FrontierLords.Names.Contains(Roster.NameOf(s))).DefaultIfEmpty(seat).Min().ToString();
+            launch.EnvironmentVariables["FRONTIER_ONLINE_MATCH"]=onlineMatch ? "1" : "0";
             launch.EnvironmentVariables["FRONTIER_TEAM_RULES"]=rules;
             var peer=Process.Start(launch);
             processes.Add(peer);
@@ -118,6 +124,7 @@ internal static class CaptainDuelPlugin
     internal static void Stop()
     {
         SteamCaptain.Close();
+        LocalAutosave.Stop();
         LeaderName="The Captain";
         Running=false; Starting=false; SeedPending=false;
         var oldWires=Wires;
@@ -136,12 +143,19 @@ internal static class CaptainDuelPlugin
         DuelLog.LogError(e);
         Stop();
     }
+    internal static void FailStartup(Exception e)
+    {
+        Notice="Frontier Lords could not start. "+e.Message;
+        DuelLog.LogError("Frontier Lords startup failed before the match began: "+e);
+        Stop();
+    }
 }
 
 // Crusader disposes the loader's startup GameObject. Keep the overlay on the
 // game's own persistent controller and the Harmony hooks alive until process exit.
 public sealed class DuelOverlay : MonoBehaviour
 {
+    private void Update() { LocalAutosave.Update(); }
     private void OnGUI()
     {
         if (CaptainDuelPlugin.Notice.Length>0) {
@@ -150,7 +164,7 @@ public sealed class DuelOverlay : MonoBehaviour
         } else if((SteamCaptain.Active || CaptainDuelPlugin.Running) && !CaptainDuelPlugin.Roster.HasMarshal) {
             int count=CaptainDuelPlugin.Roster.Controllers.Count();
             string mode=SteamCaptain.Active ? SteamCaptain.Mode : "Custom Skirmish";
-            GUI.Box(new Rect((Screen.width-270)/2,5,270,26),mode+" · "+count+(count==1 ? " Frontier lord" : " Frontier lords"));
+            GUI.Box(new Rect((Screen.width-270)/2,5,270,26),mode+" Â· "+count+(count==1 ? " Frontier lord" : " Frontier lords"));
         }
     }
 }
@@ -219,11 +233,17 @@ internal static class DuelInit
 [HarmonyPatch(typeof(E),"setMultiplayerStartingData")]
 internal static class DuelSettings
 {
-    private static void Prefix(E.MultiplayerSetupData setupData)
+    private static void Prefix(ref E.MultiplayerSetupData setupData)
     {
         if(!CaptainDuelPlugin.Starting)return;
         CaptainDuelPlugin.Speed=setupData.starting_gamespeed;
         var transfer=E.setMPSetup(setupData);
+        if(!SteamCaptain.Configured && CaptainDuelPlugin.Roster!=null && CaptainDuelPlugin.Roster.Controllers.Count()>1 &&
+           LocalAutosave.Configure(setupData.autosave,ConfigSettings.GetMpAutoSavePath())) {
+            transfer.autosave=0;
+            // Clone the native settings, leaving the lobby's selected interval intact.
+            setupData=E.getMPSetup(transfer);
+        }
         int size=Marshal.SizeOf(typeof(E.MultiplayerSetupTransferData));
         var buffer=Marshal.AllocHGlobal(size);
         try {
@@ -310,7 +330,7 @@ internal static class DuelSeed
         if(SteamCaptain.Configured) return;
         if(!CaptainDuelPlugin.SeedPending)return;
         try { CaptainDuelPlugin.StartPeer(seed); }
-        catch(Exception e) { CaptainDuelPlugin.Fail(e); }
+        catch(Exception e) { CaptainDuelPlugin.FailStartup(e); }
     }
 }
 [HarmonyPatch(typeof(E),"run")]
@@ -381,11 +401,17 @@ internal static class DuelFrame
         var wires=CaptainDuelPlugin.Wires;
         try {
             Updates++;
-            bool audit=Updates==200 || Updates%600==0;
+            bool audit=Updates==200 || Updates%600==0 || LocalAutosave.NeedsAudit;
             if(wires.Count>1) {
                 byte flags=(byte)((DuelTick.NativePause?1:0)|(CaptainDuelPlugin.Skip?2:0)|(audit?4:0));
+                int scoreClock=checked((int)Crusader.Game.GameWorld.ReadScore().game_time);
+                if(Updates<=20 || scoreClock!=buf.gameState.game_time)
+                    CaptainDuelPlugin.DuelLog.LogInfo("Host clock readback hud="+buf.gameState.game_time+", score="+scoreClock+", paused="+DuelTick.NativePause+", skip="+CaptainDuelPlugin.Skip);
+                if(scoreClock!=buf.gameState.game_time) throw new InvalidDataException("Host score/HUD clocks differ: "+scoreClock+"/"+buf.gameState.game_time+".");
                 var report=TeamFrames.Make(buf.gameState.game_time,flags,buf.MPChores,new Battlefield());
-                LobbyFrames.Host(roster.Human,roster.PlayerSeats(),wires,report,flags,null,null);
+                LobbyFrames.Host(roster.Human,roster.PlayerSeats(),wires,report,flags,null,null,true,delegate {
+                    if((flags&TeamFrames.Audit)!=0) LocalAutosave.SaveValidated(report.Clock,report.Hash);
+                });
                 return;
             }
             var wire=wires[roster.Captain];

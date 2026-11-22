@@ -84,7 +84,7 @@ namespace Crusader.Game
                         EndX=input.ReadInt32(),EndY=input.ReadInt32(),KeepPost=input.ReadBoolean(),TowerAccess=input.ReadBoolean()};
                     anchors[i]=input.ReadInt32();
                     if(!GameWorld.ContainsCoordinate(site.X,site.Y) || anchors[i]<-1 || anchors[i]>=count ||
-                        !new[]{25,27,110,144,145}.Contains(site.Mapper))
+                        !new[]{25,27,110,113,144,145}.Contains(site.Mapper))
                         throw new InvalidDataException("Invalid enclosure site.");
                     result.Sites.Add(site);
                 }
@@ -232,7 +232,7 @@ namespace Crusader.Game
         // Grow beyond the last curtain on all sides. Refuse a site that would put
         // another settlement inside the perimeter or block the route to our gate.
         public static TeamEnclosure Outer(List<Building> keeps,Building enemy,IList<Building> buildings,
-            Func<int,int,E.LogicDebugInfo> read,TeamEnclosure previous,int radius)
+            Func<int,int,E.LogicDebugInfo> read,TeamEnclosure previous,int radius,bool artillery=false,bool workerGates=false)
         {
             if(keeps.Count==0 || enemy==null) return null;
             var min=new Bounds{L=keeps.Min(k=>k.X)-radius,R=keeps.Max(k=>k.X)+radius,
@@ -245,7 +245,7 @@ namespace Crusader.Game
                 min.L=Math.Min(min.L,old.L-7); min.R=Math.Max(min.R,old.R+7);
                 min.T=Math.Min(min.T,old.T-7); min.B=Math.Max(min.B,old.B+7);
             }
-            var ring=Around(keeps,enemy,buildings,read,min,true);
+            var ring=Around(keeps,enemy,buildings,read,min,true,artillery,workerGates);
             if(ring!=null) return ring;
             // A whole square may run into farms, fords or the build boundary. Try growing
             // one district at a time, keeping the earlier curtain inside the new outline.
@@ -260,7 +260,7 @@ namespace Crusader.Game
                 var district=core;
                 if(side==0)district.L-=radius-10; else if(side==1)district.R+=radius-10;
                 else if(side==2)district.T-=radius-10; else district.B+=radius-10;
-                var candidate=Around(keeps,enemy,buildings,read,district,true);
+                var candidate=Around(keeps,enemy,buildings,read,district,true,artillery,workerGates);
                 if(candidate!=null && (best==null || candidate.Sites.Count-candidate.ExistingWallTiles <
                     best.Sites.Count-best.ExistingWallTiles)) best=candidate;
             }
@@ -268,7 +268,7 @@ namespace Crusader.Game
         }
 
         private static TeamEnclosure Around(List<Building> keeps,Building enemy,IList<Building> buildings,
-            Func<int,int,E.LogicDebugInfo> read,Bounds min,bool outer)
+            Func<int,int,E.LogicDebugInfo> read,Bounds min,bool outer,bool artillery=false,bool workerGates=false)
         {
             var s=new Survey(read,buildings,keeps);
             // A future courtyard needs a little room around the keep even with no prebuilt castle.
@@ -297,7 +297,7 @@ namespace Crusader.Game
             if(outer && buildings.Any(k=>k.Type>=40 && k.Type<=44 && !s.Owners.Contains(k.Owner) &&
                 k.X>=box.L-5 && k.X<=box.R+5 && k.Y>=box.T-5 && k.Y<=box.B+5)) return null;
             var plan=new TeamEnclosure(keeps);
-            return plan.CompletePlan(box,s,enemy) ? plan : null;
+            return plan.CompletePlan(box,s,enemy,artillery,workerGates,buildings) ? plan : null;
         }
         private static int Cost(Bounds b,Survey s)
         {
@@ -309,7 +309,92 @@ namespace Crusader.Game
             }
             return cost;
         }
-        private bool CompletePlan(Bounds b,Survey s,Building enemy)
+
+        // Refresh an unbuilt survey after farms and mines reveal their work routes.
+        // Keep the existing boundary so the reserved castle area remains stable.
+        public TeamEnclosure WithWorkerGates(Building enemy,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+        {
+            var survey=new Survey(read,buildings,Keeps);
+            if(boundary.Outline().Any(p=>!survey.Edge(p/Width,p%Width)))return this;
+            var result=new TeamEnclosure(Keeps);
+            // A constrained Frontier survey may fit only small lookouts. Keep
+            // its projecting candidate when worker roads trigger a re-survey.
+            bool artillery=Sites.Any(site=>site.Mapper==113 || site.Mapper==110 && !site.KeepPost &&
+                (site.X<boundary.L || site.X>boundary.R || site.Y<boundary.T || site.Y>boundary.B));
+            return result.CompletePlan(boundary,survey,enemy,artillery,true,buildings) ? result : this;
+        }
+
+        private static int GateSide(Bounds b,int x,int y)
+        {return x==b.L ? 0 : x==b.R ? 1 : y==b.T ? 2 : 3;}
+
+        public void GateDirection(Site gate,out int dx,out int dy)
+        {
+            dx=gate.Mapper==145 ? gate.X==boundary.L?-1:1 : 0;
+            dy=gate.Mapper==144 ? gate.Y==boundary.T?-1:1 : 0;
+        }
+
+        private void AddWorkerGates(Bounds b,Survey survey,Building enemy,IList<Building> buildings,
+            List<KeyValuePair<int,int>> candidates)
+        {
+            var workplaces=buildings.Where(p=>survey.Owners.Contains(p.Owner) &&
+                new[]{3,5,20,30,32,34}.Contains(p.Type)).OrderBy(p=>p.Owner).ThenBy(p=>p.Id).ToList();
+            for(int side=0;side<4;side++) {
+                if(Sites.Any(g=>GateSide(b,g.X,g.Y)==side))continue;
+                var destinations=workplaces.Where(p=>side==0?p.X<b.L:side==1?p.X>b.R:side==2?p.Y<b.T:p.Y>b.B).ToList();
+                if(destinations.Count==0)continue;
+                var choices=candidates.Where(c=>GateSide(b,c.Key/Width,c.Key%Width)==side)
+                    .OrderBy(c=>destinations.Min(p=>Math.Abs(c.Key/Width-p.X)+Math.Abs(c.Key%Width-p.Y)))
+                    .ThenByDescending(c=>Distance(c.Key/Width,c.Key%Width,enemy.X,enemy.Y)).ThenBy(c=>c.Key).Take(8);
+                foreach(var choice in choices)
+                    if(AddWorkerGate(b,survey,choice.Key,destinations))break;
+            }
+            if(Sites.Count>=2)return;
+            // A second usable way out protects a settlement whose workplaces are
+            // still inside the first ring. Prefer the side away from the enemy.
+            foreach(var choice in candidates.Where(c=>GateSide(b,c.Key/Width,c.Key%Width)!=GateSide(b,Sites[0].X,Sites[0].Y))
+                .OrderByDescending(c=>Distance(c.Key/Width,c.Key%Width,enemy.X,enemy.Y)).ThenBy(c=>c.Key).Take(16))
+                if(AddWorkerGate(b,survey,choice.Key,null))break;
+        }
+
+        private bool AddWorkerGate(Bounds b,Survey survey,int cell,List<Building> destinations)
+        {
+            int x=cell/Width,y=cell%Width;
+            if(Sites.Any(g=>Distance(x,y,g.X,g.Y)<16))return false;
+            int nx=x==b.L?-1:x==b.R?1:0,ny=y==b.T?-1:y==b.B?1:0;
+            var saved=new HashSet<int>(reserved);
+            if(!Approaches(b,survey,Key(x-nx,y-ny),new HashSet<int>(),true) ||
+                destinations!=null && !WorkplaceApproach(b,survey,x+8*nx,y+8*ny,destinations)) {
+                reserved.Clear();reserved.UnionWith(saved);return false;
+            }
+            Sites.Add(new Site{X=x,Y=y,Mapper=nx!=0?145:144});
+            for(int i=-10;i<=10;i++)Reserve(x+i*nx,y+i*ny,3);
+            return true;
+        }
+
+        private bool WorkplaceApproach(Bounds b,Survey survey,int x,int y,List<Building> destinations)
+        {
+            int start=Key(x,y),left=Math.Max(1,b.L-100),right=Math.Min(Width-2,b.R+100),
+                top=Math.Max(1,b.T-100),bottom=Math.Min(Width-2,b.B+100);
+            var previous=new Dictionary<int,int>{{start,-1}};var queue=new Queue<int>();queue.Enqueue(start);
+            while(queue.Count>0 && previous.Count<=45000) {
+                int cell=queue.Dequeue(),cx=cell/Width,cy=cell%Width;
+                if(cx<left || cx>right || cy<top || cy>bottom || cx>=b.L && cx<=b.R && cy>=b.T && cy<=b.B)continue;
+                var tile=survey.Tile(cx,cy);
+                if(tile.path_connection_layer<=0 || Wall(tile) || (tile.logic_layer&0x1000)!=0)continue;
+                Building fort;
+                if(tile.structure_layer!=0 && (!survey.Forts.TryGetValue(tile.structure_layer,out fort) || !Gate(fort.Type)))continue;
+                if(destinations.Any(p=>Distance(cx,cy,p.X,p.Y)<=7)) {
+                    for(int point=cell;point!=-1;point=previous[point])Reserve(point/Width,point%Width,2);
+                    return true;
+                }
+                foreach(int offset in Neighbours) {
+                    int next=cell+offset;
+                    if(!previous.ContainsKey(next)) {previous.Add(next,cell);queue.Enqueue(next);}
+                }
+            }
+            return false;
+        }
+        private bool CompletePlan(Bounds b,Survey s,Building enemy,bool artillery,bool workerGates,IList<Building> buildings)
         {
             boundary=b;
             var line=b.Outline().ToArray();
@@ -334,22 +419,24 @@ namespace Crusader.Game
                 int x=candidate.Key/Width,y=candidate.Key%Width;
                 int inside=Key(x+(x==b.L?1:x==b.R?-1:0),y+(y==b.T?1:y==b.B?-1:0));
                 if(disconnected.Contains(inside)) continue;
-                if(Approaches(b,s,inside,disconnected)) {gate=candidate.Key;break;}
+                if(Approaches(b,s,inside,disconnected,workerGates)) {gate=candidate.Key;break;}
                 reserved.Clear();
             }
             if(gate<0)return false;
             int gx=gate/Width,gy=gate%Width,dx=gx==b.L?1:gx==b.R?-1:0,dy=gy==b.T?1:gy==b.B?-1:0;
             Sites.Add(new Site{X=gx,Y=gy,Mapper=dx!=0?145:144});
             for(int i=-6;i<=6;i++) Reserve(gx+i*dx,gy+i*dy,3);
+            if(workerGates) AddWorkerGates(b,s,enemy,buildings,gates);
             var anchors=new List<int>();var walls=new List<Site>();
             foreach(int p in line) {
                 int x=p/Width,y=p%Width;var t=s.Tile(x,y);
                 if(NaturalBarrier(t)){NaturalTiles++;anchors.Add(p);continue;}
                 if(s.Friendly(t)) ExistingWallTiles++;
                 // Keep existing friendly structures in the work list so a breach can be repaired.
-                if(p!=gate) walls.Add(new Site{X=x,Y=y,Mapper=25});
+                if(!Sites.Any(site=>site.X==x && site.Y==y && (site.Mapper==144 || site.Mapper==145)))
+                    walls.Add(new Site{X=x,Y=y,Mapper=25});
             }
-            PlaceTowers(b,s,enemy,anchors);
+            PlaceTowers(b,s,enemy,anchors,artillery,artillery && workerGates);
             foreach(var keep in Keeps) {
                 if(s.Forts.Values.Any(f=>f.Owner==keep.Owner && Tower(f.Type) && Distance(f.X,f.Y,keep.X,keep.Y)<=24))continue;
                 // Leave the first ring of build space around the keep for food, storage and housing.
@@ -361,14 +448,14 @@ namespace Crusader.Game
                 var post=candidates.FirstOrDefault();
                 if(post!=null) Sites.Add(post);
             }
-            foreach(var post in Sites.Where(p=>p.Mapper==110).ToArray())
+            foreach(var post in Sites.Where(p=>p.Mapper==110 || p.Mapper==113).ToArray())
                 if(!AddTowerAccess(post,b,s)) Sites.Remove(post);
             Sites.AddRange(walls.Where(w=>!Sites.Any(p=>p.X==w.X && p.Y==w.Y)));
             foreach(var site in Sites) Reserve(site.X,site.Y,3);
             return true;
         }
 
-        private bool Approaches(Bounds b,Survey s,int start,HashSet<int> disconnected)
+        private bool Approaches(Bounds b,Survey s,int start,HashSet<int> disconnected,bool reachKeep=false)
         {
             var prev=new Dictionary<int,int>{{start,-1}};var q=new Queue<int>();q.Enqueue(start);
             var unreached=new HashSet<int>(Keeps.Select(k=>k.Owner));
@@ -379,9 +466,9 @@ namespace Crusader.Game
                 Building fort; s.Forts.TryGetValue(t.structure_layer,out fort);
                 foreach(var k in Keeps) {
                     if(!unreached.Contains(k.Owner))continue;
-                    bool arrived=t.structure_layer==k.Id || fort!=null && Gate(fort.Type) && fort.Owner==k.Owner ||
+                    bool arrived=t.structure_layer==k.Id || !reachKeep && fort!=null && Gate(fort.Type) && fort.Owner==k.Owner ||
                         t.structure_layer==0 && !Wall(t) && (Distance(x,y,k.X,k.Y)<=5 ||
-                        s.Forts.Values.Any(g=>Gate(g.Type)&&g.Owner==k.Owner && Distance(x,y,g.X+3,g.Y+3)<=5));
+                        !reachKeep && s.Forts.Values.Any(g=>Gate(g.Type)&&g.Owner==k.Owner && Distance(x,y,g.X+3,g.Y+3)<=5));
                     if(!arrived) continue;
                     unreached.Remove(k.Owner);
                     for(int cell=p;cell!=-1;cell=prev[cell]) {
@@ -391,6 +478,7 @@ namespace Crusader.Game
                 }
                 if(unreached.Count==0) return true;
                 if(Wall(t)) continue;
+                if(reachKeep && t.structure_layer!=0 && (fort==null || !Gate(fort.Type)))continue;
                 foreach(int offset in Neighbours) {
                     int next=p+offset;
                     if(prev.ContainsKey(next))continue;
@@ -401,14 +489,18 @@ namespace Crusader.Game
             return false;
         }
         private void Reserve(int x,int y,int r)
-        {for(int i=-r;i<=r;i++)for(int j=-r;j<=r;j++)reserved.Add(Key(x+i,y+j));}
+        {
+            for(int i=-r;i<=r;i++)for(int j=-r;j<=r;j++)
+                if(GameWorld.ContainsCoordinate(x+i,y+j))reserved.Add(Key(x+i,y+j));
+        }
 
         private bool AddTowerAccess(Site post,Bounds b,Survey survey)
         {
             foreach(int direction in Neighbours) {
                 int dx=Math.Abs(direction)==Width?Math.Sign(direction):0,dy=dx==0?direction:0;
+                int edge=post.Mapper==113 ? dx<0 || dy<0 ? 4 : 3 : 2;
                 bool clear=true;
-                for(int i=2;i<=9 && clear;i++) {
+                for(int i=edge;i<=edge+7 && clear;i++) {
                     int x=post.X+dx*i,y=post.Y+dy*i;
                     clear=x>b.L && x<b.R && y>b.T && y<b.B && !Reserved(x,y) && survey.Open(x,y) &&
                         Sites.All(p=>p==post || Distance(x,y,p.X,p.Y)>3);
@@ -416,10 +508,10 @@ namespace Crusader.Game
                 if(!clear) continue;
                 // A turret door opens onto an adjacent high wall. The stair tool
                 // drags down from the next tile to the ground landing.
-                Sites.Add(new Site{X=post.X+2*dx,Y=post.Y+2*dy,Mapper=25,TowerAccess=true,ForTower=post});
-                Sites.Add(new Site{X=post.X+3*dx,Y=post.Y+3*dy,Mapper=27,
-                    EndX=post.X+8*dx,EndY=post.Y+8*dy,ForTower=post});
-                for(int i=2;i<=9;i++) Reserve(post.X+dx*i,post.Y+dy*i,2);
+                Sites.Add(new Site{X=post.X+edge*dx,Y=post.Y+edge*dy,Mapper=25,TowerAccess=true,ForTower=post});
+                Sites.Add(new Site{X=post.X+(edge+1)*dx,Y=post.Y+(edge+1)*dy,Mapper=27,
+                    EndX=post.X+(edge+6)*dx,EndY=post.Y+(edge+6)*dy,ForTower=post});
+                for(int i=edge;i<=edge+7;i++) Reserve(post.X+dx*i,post.Y+dy*i,2);
                 return true;
             }
             return false;
@@ -453,7 +545,7 @@ namespace Crusader.Game
                     if(sign<0 && bypass.Any(p=>Keeps.Any(k=>Distance(p/Width,p%Width,k.X,k.Y)<=9)))continue;
                     if(bypass.Any(p=>!GameWorld.ContainsCoordinate(p/Width,p%Width) || !survey.Edge(p/Width,p%Width))) continue;
                     // Do not draw across the outer approach of our gate or into an existing bypass.
-                    if(bypass.Any(p=>Distance(Sites[0].X,Sites[0].Y,p/Width,p%Width)<6) ||
+                    if(bypass.Any(p=>Sites.Any(g=>(g.Mapper==144 || g.Mapper==145) && Distance(g.X,g.Y,p/Width,p%Width)<6)) ||
                         bypass.Any(p=>original.Contains(p) && p!=Key(x-left*dy,y-left*dx) && p!=Key(x+right*dy,y+right*dx)))continue;
                     ReplaceWalls(replaced,bypass,original,survey);
                     return true;
@@ -491,21 +583,25 @@ namespace Crusader.Game
                 for(int i=-d;i<=b;i++)path.Add(Key(cx-d*ix,cy+i*iy));
                 for(int i=-d;i<=0;i++) {path.Add(Key(cx+a*ix,cy+i*iy)); path.Add(Key(cx+i*ix,cy+b*iy));}
                 if(path.Any(p=> !s.Edge(p/Width,p%Width) || (p!=start && p!=end && original.Contains(p)) ||
-                    Distance(p/Width,p%Width,Sites[0].X,Sites[0].Y)<6))continue;
+                    Sites.Any(g=>(g.Mapper==144 || g.Mapper==145) && Distance(p/Width,p%Width,g.X,g.Y)<6)))continue;
                 ReplaceWalls(replaced,path,original,s);return true;
             }
             return false;
         }
 
-        private void PlaceTowers(Bounds b,Survey s,Building enemy,List<int> anchors)
+        private void PlaceTowers(Bounds b,Survey s,Building enemy,List<int> anchors,bool artillery,bool projecting)
         {
             var options=new List<Tuple<int,int,int>>();
             foreach(int p in b.Outline()) {
                 int x=p/Width,y=p%Width,dx=x==b.L?1:x==b.R?-1:0,dy=y==b.T?1:y==b.B?-1:0;
                 if(dx!=0 && dy!=0) continue;
-                // The tower stands behind the wall, clear of the gate's walk lane.
-                int tx=x+dx*4,ty=y+dy*4;
-                if(Distance(x,y,Sites[0].X,Sites[0].Y)<8 || Reserved(tx,ty) || !s.Footprint(tx,ty,2)) continue;
+                // Only Frontier's artillery/worker-gate candidate projects its
+                // towers. The footprint still crosses the curtain, and inward
+                // access starts on the courtyard side of that same wall.
+                int inset=projecting?-1:4;
+                int tx=x+dx*inset,ty=y+dy*inset;
+                if(Sites.Any(g=>(g.Mapper==144 || g.Mapper==145) && Distance(x,y,g.X,g.Y)<8) ||
+                    Reserved(tx,ty) || !s.Footprint(tx,ty,2)) continue;
                 if(Reserved(tx+2,ty+2)||Reserved(tx-2,ty-2))continue;
                 int natural=anchors.Count==0?30:anchors.Min(a=>Distance(x,y,a/Width,a%Width));
                 if(NaturalBarrier(s.Tile(x,y)))continue;
@@ -522,8 +618,13 @@ namespace Crusader.Game
             }
             foreach(var post in options.OrderBy(t=>t.Item1).ThenBy(t=>t.Item2).ThenBy(t=>t.Item3)) {
                 if(Sites.Any(g=>Distance(post.Item2,post.Item3,g.X,g.Y)<16))continue;
-                Sites.Add(new Site{X=post.Item2,Y=post.Item3,Mapper=110});
-                if(Sites.Count==3)break;
+                // Put a lookout on the exposed approach first. A separate flanking
+                // site can carry the square tower without displacing the gate road.
+                bool square=artillery && Sites.Any(site=>site.Mapper==110) && Sites.All(site=>site.Mapper!=113) &&
+                    s.Footprint(post.Item2,post.Item3,3) &&
+                    !Enumerable.Range(-3,6).Any(dx=>Enumerable.Range(-3,6).Any(dy=>Reserved(post.Item2+dx,post.Item3+dy)));
+                Sites.Add(new Site{X=post.Item2,Y=post.Item3,Mapper=square?113:110});
+                if(Sites.Count(site=>site.Mapper==110 || site.Mapper==113)>=(artillery?3:2))break;
             }
         }
     }

@@ -4,7 +4,8 @@ using Crusader.Game;
 
 public sealed class Building
 {
-    public int Id, Owner, Type, X, Y, Health;
+    public int Id, Owner, Type, X, Y, Health, MaxHealth;
+    public uint Serial;
 }
 
 public sealed class Soldier
@@ -34,9 +35,89 @@ public sealed unsafe class Battlefield
             byte* b = buildings + slot * 812;
             if (*(short*)(b + 0xd0) != 2) continue;
             result.Add(new Building { Id = slot, Type = *(ushort*)(b + 0xd2), Owner = *(ushort*)(b + 0xd6),
-                X = *(ushort*)(b + 0xee), Y = *(ushort*)(b + 0xf0), Health = *(short*)(b + 0x10c) });
+                X = *(ushort*)(b + 0xee), Y = *(ushort*)(b + 0xf0), Health = *(short*)(b + 0x10c),
+                MaxHealth=*(ushort*)(b+0x10e),Serial=*(uint*)(b+0xd8) });
         }
         return result;
+    }
+    // A sleeping industry can release workers. Keep unknown rows distinct from
+    // an awake workplace with genuine vacancies.
+    public void ReadWorkplace(Building site,out int sleep,out int assigned,out int required)
+    {
+        byte* b=buildings+site.Id*812;
+        required=*(short*)(b+0x198);
+        assigned=*(short*)(b+0x19a);
+        if(required<0 || assigned<0 || assigned>required) {
+            sleep=assigned=required=-1;
+            return;
+        }
+        int flag=b[0x296];
+        sleep=required>0 && (flag==0 || flag==1) ? flag : -1;
+    }
+
+    public Dictionary<int,int[]> WorkplaceStaff(IList<Building> sites,Dictionary<uint,int> employer)
+    {
+        var result=new Dictionary<int,int[]>();
+        foreach(var site in sites) {
+            byte* b=buildings+site.Id*812;
+            int sleep,assigned,required;
+            ReadWorkplace(site,out sleep,out assigned,out required);
+            result[site.Id]=new[]{sleep,assigned,required};
+            for(int i=0;i<Math.Min(required,4);i++) {
+                int id=*(ushort*)(b+0x19e+2*i);
+                if(id<=0 || id>=10000)continue;
+                byte* u=units+id*0x490;
+                uint serial=*(uint*)(b+0x1a8+4*i);
+                if(serial!=0 && *(uint*)(u+0x94)==serial && *(short*)(u+0x88)==2 && u[0x92]==site.Owner)employer[serial]=site.Id;
+            }
+        }
+        return result;
+    }
+
+    public List<long[]> WorkerRecords(Dictionary<uint,int> employers)
+    {
+        var workers=new List<long[]>();
+        for(int id=1;id<10000;id++) {
+            byte* u=units+id*0x490;
+            int owner=u[0x92];
+            if(owner<1 || owner>8 || *(short*)(u+0x88)!=2 || *(ushort*)(u+0x29c)==1)continue;
+            int type=*(ushort*)(u+0x8a);
+            uint serial=*(uint*)(u+0x94);
+            int workplace;
+            bool employed=employers.TryGetValue(serial,out workplace);
+            if(type==51 || type==52)continue; // Dogs and livestock use companion slots in some workplaces.
+            if(!employed && !(type==1 || type>=3 && type<=21 && type!=5 || type==33 || type==34 || type==36 || type==53))continue;
+            workers.Add(new long[]{owner,type,*(ushort*)(u+0xc0),*(ushort*)(u+0xc2),serial,workplace,0,*(ushort*)(u+0x2bc),*(ushort*)(u+0x384),*(ushort*)(u+0x334),*(uint*)(u+0x364)});
+        }
+        return workers;
+    }
+
+    // The army census omits farmers, carriers and other civilians. Check live
+    // unit positions before issuing a player order that can close on a worker.
+    internal int CountLivingDeerNear(int x, int y, int radius)
+    {
+        int count = 0;
+        for (int id = 1; id < 10000; id++) {
+            byte* unit = units + id * 0x490;
+            if (*(short*)(unit + 0x88) != 2 || *(ushort*)(unit + 0x29c) == 1 ||
+                *(ushort*)(unit + 0x8a) != (int)Enums.eChimps.CHIMP_TYPE_DEER) continue;
+            int deerX = *(ushort*)(unit + 0xc0), deerY = *(ushort*)(unit + 0xc2);
+            if (Math.Max(Math.Abs(deerX - x), Math.Abs(deerY - y)) <= radius) count++;
+        }
+        return count;
+    }
+
+    public bool GateOccupied(Building gate)
+    {
+        for(int id=1;id<10000;id++) {
+            byte* unit=units+id*0x490;
+            if(*(short*)(unit+0x88)!=2 || *(ushort*)(unit+0x29c)==1)continue;
+            int x=*(ushort*)(unit+0xc0),y=*(ushort*)(unit+0xc2);
+            if(x<gate.X-1 || x>gate.X+7 || y<gate.Y-1 || y>gate.Y+7)continue;
+            EngineInterface.LogicDebugInfo ground;
+            if(GameWorld.TryReadTile(x,y,out ground) && ground.structure_layer==gate.Id)return true;
+        }
+        return false;
     }
     public List<Soldier> Army(bool includeLords=false)
     {
@@ -46,7 +127,7 @@ public sealed unsafe class Battlefield
             byte* u = units + id * 0x490;
             if (*(short*)(u + 0x88) != 2 || *(ushort*)(u + 0x29c) == 1) continue;
             int type = *(ushort*)(u + 0x8a);
-            if (!((includeLords && type==55) || (type >= 22 && type <= 32) || type == 37 || (type >= 39 && type <= 40) ||
+            if (!((includeLords && type==55) || (type >= 22 && type <= 32) || type == 37 || (type >= 39 && type <= 41) ||
                   (type >= 58 && type <= 61) || (type >= 70 && type <= 85))) continue;
             result.Add(new Soldier { Id=id, Serial=*(uint*)(u+0x94), Owner=u[0x92], Type=type,
                 X=*(ushort*)(u + 0xc0), Y=*(ushort*)(u + 0xc2),Elevation=*(short*)(u+0xb6),

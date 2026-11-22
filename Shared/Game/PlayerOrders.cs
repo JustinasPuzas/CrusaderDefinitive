@@ -24,6 +24,7 @@ namespace Crusader.Game
         // The placement tool ID and the resulting battlefield structure ID differ.
         public static readonly IList<BuildOption> Catalog = Array.AsReadOnly(new[] {
             new BuildOption("granary", Mapper.MAPPER_GRANARY, Structure.STRUCT_GRANARY),
+            new BuildOption("inn", Mapper.MAPPER_INN, Structure.STRUCT_INN),
             new BuildOption("market", Mapper.MAPPER_TRADEPOST, Structure.STRUCT_TRADEPOST),
             new BuildOption("post", Mapper.MAPPER_BARRACKS_WOOD, Structure.STRUCT_BARRACKS_WOOD, "mercenary post"),
             new BuildOption("hovel", Mapper.MAPPER_HOVEL, Structure.STRUCT_HOVEL),
@@ -34,6 +35,7 @@ namespace Crusader.Game
             new BuildOption("quarry", Mapper.MAPPER_QUARRY, Structure.STRUCT_QUARRY),
             new BuildOption("ox", Mapper.MAPPER_OXENBASE, Structure.STRUCT_OXEN_BASE, "ox tether"),
             new BuildOption("armoury", Mapper.MAPPER_ARMOURY, Structure.STRUCT_ARMOURY),
+            new BuildOption("engineers", Mapper.MAPPER_ENGINEERS_GUILD, Structure.STRUCT_ENGINEERS_GUILD),
             new BuildOption("barracks", Mapper.MAPPER_BARRACKS_STONE, Structure.STRUCT_BARRACKS_STONE),
             new BuildOption("tower", Mapper.MAPPER_TOWER1, Structure.STRUCT_TOWER1),
             new BuildOption("stockade", Mapper.MAPPER_BEDOUIN_STOCKADE, Structure.STRUCT_BEDOUIN_STOCKADE),
@@ -42,6 +44,8 @@ namespace Crusader.Game
             new BuildOption("fletcher", Mapper.MAPPER_FLETCHER, Structure.STRUCT_FLETCHERS_WORKSHOP),
             new BuildOption("bakery", Mapper.MAPPER_BAKER, Structure.STRUCT_BAKERS_WORKSHOP),
             new BuildOption("wheat", Mapper.MAPPER_WHEATFARM, Structure.STRUCT_WHEATFARM),
+            new BuildOption("dairy", Mapper.MAPPER_CATTLEFARM, Structure.STRUCT_CATTLEFARM),
+            new BuildOption("tanner", Mapper.MAPPER_TANNER, Structure.STRUCT_TANNERS_WORKSHOP),
             new BuildOption("mill", Mapper.MAPPER_MILL, Structure.STRUCT_MILL),
             new BuildOption("stockpile", Mapper.MAPPER_STORES, Structure.STRUCT_GOODS_YARD)
         });
@@ -57,6 +61,8 @@ namespace Crusader.Game
     public sealed class PlayerOrders
     {
         public readonly int LocalSeat;
+        // Optional passive observer. Native commands are submitted exactly once.
+        internal Action<Enums.Goods,bool> TradeSubmitted;
 
         public PlayerOrders(int localSeat)
         {
@@ -67,10 +73,15 @@ namespace Crusader.Game
 
         public void Build(BuildOption building, int x, int y)
         {
+            RequestBuild(building, x, y);
+        }
+
+        internal int RequestBuild(BuildOption building, int x, int y)
+        {
             if (building == null) throw new ArgumentNullException("building");
             if (!GameWorld.ContainsCoordinate(x, y)) throw new ArgumentOutOfRangeException("coordinates");
             E.DLL_StartMapAction((int)building.Mapper);
-            E.DLL_MapAction((int)building.Mapper, x, y, 0, LocalSeat, true, false, 1);
+            return E.DLL_MapAction((int)building.Mapper, x, y, 0, LocalSeat, true, false, 1);
         }
 
         public void Recruit(Enums.eChimps troop, int count)
@@ -86,10 +97,19 @@ namespace Crusader.Game
         public void Buy(Enums.Goods goods) { Trade(Enums.GameActionCommand.BuyGoods, goods); }
         public void Sell(Enums.Goods goods) { Trade(Enums.GameActionCommand.SellGoods, goods); }
 
-        private static void Trade(Enums.GameActionCommand action, Enums.Goods goods)
+        public void SetGateOpen(Building gate,bool open)
+        {
+            if(gate==null || gate.Owner!=LocalSeat || !TeamEnclosure.Gate(gate.Type) || gate.Id<1 || gate.Id>=4000)
+                throw new ArgumentException("Expected a gatehouse owned by the local seat.","gate");
+            var state=open?Enums.GameActionValues.OPEN_GATE:Enums.GameActionValues.CLOSE_GATE;
+            E.DLL_GameAction((int)Enums.GameActionCommand.GateHouseState,gate.Id,(int)state,0);
+        }
+
+        private void Trade(Enums.GameActionCommand action, Enums.Goods goods)
         {
             if ((int)goods <= 0 || (int)goods >= (int)Enums.Goods.Count) throw new ArgumentOutOfRangeException("goods");
             E.DLL_GameAction((int)action, 0, (int)goods, 0);
+            if (TradeSubmitted != null) TradeSubmitted(goods, action == Enums.GameActionCommand.BuyGoods);
         }
 
         private void CheckKeep(Building keep)

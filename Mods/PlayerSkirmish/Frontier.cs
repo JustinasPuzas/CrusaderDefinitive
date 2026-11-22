@@ -14,6 +14,7 @@ public sealed unsafe partial class Captain
     private int[] frontierBuilders;
     private int frontierTarget, nextOuterReserve=500;
     private TeamEnclosure reservedOuter;
+    private List<Site> firstCurtain;
     private string councilFile, lastDirective;
     private readonly List<TeamEnclosure> previousPerimeters=new List<TeamEnclosure>();
 
@@ -78,7 +79,28 @@ public sealed unsafe partial class Captain
         var cluster=TeamEnclosure.Cluster(home,allies,sharedDistance);
         if(cluster.Count!=1) return;
         for(int margin=outerMargin; margin>=18 && reservedOuter==null; margin-=4)
-            reservedOuter=TeamEnclosure.Outer(cluster,enemy,buildings,Terrain,null,margin);
+            reservedOuter=TeamEnclosure.Outer(cluster,enemy,buildings,Terrain,null,margin,true,true);
+    }
+
+    // Use the surveyed building line while the truce still leaves time to finish it.
+    // Ordinary expansion has a much larger gold threshold to protect the wartime treasury.
+    private void StartPeaceCurtain(int tick,E.PlayStateReturnData* hud,List<Building> buildings)
+    {
+        if(!peaceActive || peaceMinutes<10 || reservedOuter==null || shared!=null || drawing!=null ||
+            tick<peaceMinutes*800 || hud->resources[4]<35 || hud->total_food<45 || hud->gold<1600 ||
+            Count(counts,26)==0 || Count(counts,19)==0)return;
+        firstCurtain=curtain;
+        shared=ReservedWorkerRing(buildings);reservedOuter=null;ringStage=1;enclosed=false;
+        curtain=CurtainWork().Select(LocalSite).ToList();
+        Log(tick,"Building the surveyed peacetime perimeter with "+curtain.Count(s=>s.Mapper==110 && !s.KeepPost)+
+            " outer lookouts, "+curtain.Count(s=>s.Mapper==113)+" artillery tower sites and "+
+            curtain.Count(s=>s.Mapper==144 || s.Mapper==145)+" gate sites.");
+    }
+
+    private TeamEnclosure ReservedWorkerRing(List<Building> buildings)
+    {
+        var updated=reservedOuter.WithWorkerGates(enemy,buildings,Terrain);
+        return ConflictsWithResourceRoad(updated) ? reservedOuter : updated;
     }
 
     private void GrowFrontier(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings)
@@ -100,10 +122,11 @@ public sealed unsafe partial class Captain
         var cluster=TeamEnclosure.Cluster(home,allied,sharedDistance);
         var enemyKeep=buildings.Where(b=>b.Type>=40 && b.Type<=44 && Opposes(b.Owner))
             .OrderBy(b=>cluster.Min(k=>Math.Max(Math.Abs(k.X-b.X),Math.Abs(k.Y-b.Y)))).ThenBy(b=>b.Owner).FirstOrDefault();
-        var ring=cluster.Count==1 && shared==null && reservedOuter!=null ? reservedOuter :
+        var ring=cluster.Count==1 && shared==null && reservedOuter!=null ? ReservedWorkerRing(buildings) :
             FrontierWallPlan(cluster,enemyKeep,buildings,shared,outerMargin+8*ringStage,ringStage+1);
         if(ring==null) return;
         if(shared!=null) previousPerimeters.Add(shared);
+        else if(firstCurtain==null)firstCurtain=curtain;
         shared=ring; reservedOuter=null; ringStage++; enclosed=false;
         curtain=CurtainWork().Select(LocalSite).ToList();
         Log(tick,frontierName+" planning outer wall "+ringStage+" around seats "+String.Join(",",cluster.Select(k=>k.Owner))

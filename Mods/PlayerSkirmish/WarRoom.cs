@@ -161,9 +161,12 @@ public sealed unsafe partial class Captain
                 version=1, match=matchId, tick, seat, checkpoint=checkpoints, phase=peaceActive?"peacetime build-up":Phase(tick), posture, focus,
                 team=frontierTeam, leader=frontierLeader, adviser=frontierAdviser, frontier=frontierName,
                 milestone=frontierMilestone, growthStage, enclosed, alliedSeats=alliedLords.OrderBy(s=>s).ToArray(), threatenedKeeps, adviceSource,
-                peaceMinutes, peaceTicksRemaining=Math.Max(0,peaceEndClock-hud->game_time),
+                onlineMatch, peaceMinutes, peaceTicksRemaining=Math.Max(0,peaceEndClock-hud->game_time),
                 sincePeaceEnded=peaceEndTick>0 ? tick-peaceEndTick : 0,
-                ironMines=Count(counts,5), bakeries=Count(counts,17), peasantsAvailable=hud->peasants_available_for_troops,
+                ironMines=Count(counts,5), bakeries=Count(counts,17),
+                widenedWallTiles=observedWallCourses.Count,dugMoatTiles=moatWetTiles,
+                resourcePerimeterPlanned=resourcePerimeter!=null,resourcePerimeterClosed=resourceClosed,
+                quarries=Count(counts,20), oxTethers=Count(counts,4), stoneTarget=frontierStoneTarget, peasantsAvailable=hud->peasants_available_for_troops,
                 appliedTick=adviceTick, gold=hud->gold, food=hud->total_food, wood=hud->resources[2], stone=hud->resources[4],
                 population=hud->population, housing=hud->housing_cap, home=new[]{home.X,home.Y},
                 nearKeep=combatants.Count(u=>Opposes(u.Owner) && u.Distance(home.X,home.Y)<=75),
@@ -183,7 +186,7 @@ public sealed unsafe partial class Captain
     internal void EnableCheckpoints() {checkpoints=true;StartConfiguredAdviser();}
     internal void WaitForAdvice(int tick,E.PlayStateReturnData* hud,Battlefield board)
     {
-        if(frontierName!=null) return;
+        if(frontierName!=null && !FrontierAdviserEnabled) return;
         if(home==null || enemy==null) return;
         waitingForPlan=true;
         var timer=System.Diagnostics.Stopwatch.StartNew();

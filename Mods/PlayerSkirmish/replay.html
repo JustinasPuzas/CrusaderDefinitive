@@ -3,99 +3,1154 @@
 <title>The Captain vs the Iron Warden · Battle replay</title>
 <style>
 :root {color-scheme:dark;--paper:#efe7d2;--muted:#bdc3ac;--gold:#f3c174;--green:#263329;--bg:#141e19;--captain:#6cd7be;--warden:#f39474}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--paper);font:16px/1.5 "Segoe UI",sans-serif}main{max-width:1180px;margin:auto;padding:clamp(18px,4vw,55px)}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--paper);font:16px/1.5 "Segoe UI",sans-serif}main{max-width:1180px;margin:auto;padding:clamp(18px,4vw,55px)}
 header{border-bottom:1px solid #465247;margin-bottom:20px;padding-bottom:16px}h1{font:normal clamp(28px,4vw,48px)/1.14 Georgia,serif;margin:0 0 6px}header p,aside p{margin:0;color:var(--muted)}
 .grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(230px,29%);gap:22px}section{min-width:0}canvas{width:100%;height:clamp(240px,42vw,430px);display:block;background:#1d2b24;border:1px solid #465247;border-radius:4px}
 .legend,.controls,.stats{display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap}.legend{margin:8px 0 18px;color:var(--muted);font-size:14px}.side1{color:var(--captain)}.side2{color:var(--warden)}
 .controls{gap:10px}button,select{background:#304238;color:var(--paper);border:1px solid #526153;border-radius:4px;padding:9px 14px;font:inherit;cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--gold)}
-input{accent-color:var(--gold);flex:1;min-width:70px}.tick{font-variant-numeric:tabular-nums;color:var(--gold);margin:14px 0 5px}.stats{color:var(--muted);margin:4px 0 15px}.stats strong{color:var(--paper);font-weight:600}
+input{accent-color:var(--gold);flex:1;min-width:70px}.layers{display:flex;gap:8px 14px;flex-wrap:wrap;align-items:center;font-size:14px;margin:12px 0}.layers label{display:flex;align-items:center;gap:5px}.layers input{flex:none;min-width:auto}.layers button{padding:3px 9px;font-size:14px}.layers select{font-size:14px;padding:5px 8px}.hint{color:var(--muted);font-size:13px;margin:8px 0 14px}.history{max-height:240px;overflow:auto}.history button{border:0;background:transparent;font-size:13px;padding:0;text-align:left}.history button:hover{text-decoration:underline}.site-panel{margin-top:16px;padding:12px;border:1px solid #465247}.site-panel h2{font-size:20px}.site-panel p{font-size:14px;margin:5px 0 8px;color:var(--muted)}.swatch{display:inline-block;width:11px;height:11px;border:1px solid var(--gold);margin-right:5px}.swatch.plan{border-style:dashed}.swatch.built{background:var(--gold)}.swatch.lost{border-color:#b49c91}.goal-table{width:100%;font-size:13px;border-collapse:collapse}.goal-table th,.goal-table td{text-align:left;padding:3px 5px;border-bottom:1px solid #36483c}details{margin-top:16px}summary{cursor:pointer;color:var(--gold)}.tick{font-variant-numeric:tabular-nums;color:var(--gold);margin:14px 0 5px}.stats{color:var(--muted);margin:4px 0 15px}.stats strong{color:var(--paper);font-weight:600}
 aside{border-left:1px solid #465247;padding-left:20px}h2{font:normal 23px Georgia,serif;margin:0 0 12px}ol{list-style:none;padding:0;margin:0}li{margin:0 0 11px;font-size:15px}li small{display:block;color:var(--gold);font-variant-numeric:tabular-nums}#jumps{width:100%;margin:8px 0 16px}
 @media(max-width:720px){.grid{grid-template-columns:1fr}aside{border:0;border-top:1px solid #465247;padding:16px 0 0}.legend{gap:5px 12px}}
+.fort-key{border:1px solid #465247;border-radius:6px;padding:12px}.fort-key summary{font-weight:600}.fort-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:9px;margin-top:12px}.fort-card{margin:0;padding:8px;background:#203128;border:1px solid #3c5142;border-radius:5px;text-align:center;font-size:12px}.fort-card figcaption{line-height:1.35}.illustration{position:relative;min-width:0}.fort-card canvas{height:74px;width:100%;border:0;background:transparent}.illustration img{width:100%;height:110px;object-fit:contain;display:block}.fort-card img{height:74px}.art-note{display:block;color:var(--muted);font-size:11px;margin-top:4px}.site-heading{display:grid;grid-template-columns:130px minmax(0,1fr);gap:14px;align-items:center}.site-heading canvas{height:126px;background:transparent;border:0}.site-heading h3{font-size:19px;line-height:1.25;margin:0 0 8px}.site-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 15px;margin:12px 0}.site-facts div{padding:7px 0;border-bottom:1px solid #3b4b3e;font-size:14px}.site-facts dt{color:var(--muted);font-size:12px}.site-facts dd{margin:0;overflow-wrap:anywhere}.freshness{font-size:13px;color:var(--gold)}.worker-list{font-size:13px;padding-left:17px;max-height:180px;overflow:auto}.worker-list li{font-size:13px;margin:5px 0}.site-timeline{border-top:1px solid #465247;padding-top:12px;margin-top:12px}.site-timeline label{font-size:13px;color:var(--muted)}#site-scrub{width:100%;margin:10px 0}#site-picker{max-width:100%;width:100%;font-size:13px;margin:8px 0}.unsupported{color:#d2ba9f}.site-panel[hidden]{display:none}@media(max-width:420px){.site-heading{grid-template-columns:90px minmax(0,1fr)}.site-facts{grid-template-columns:1fr}.fort-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.layers label{min-width:0;max-width:100%}.layers select{min-width:0;max-width:100%}#worker-search{min-width:0;max-width:100%;width:220px}
+main{max-width:1480px}.import-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;margin:0 auto;padding:12px clamp(18px,4vw,55px);max-width:1480px;border-bottom:1px solid #384a3d}.import-bar input{flex:none;max-width:100%;font:inherit;font-size:13px}.import-bar output,.coverage{color:var(--muted);font-size:13px}#map{touch-action:none;cursor:grab;height:clamp(275px,48vw,580px)}#map:active{cursor:grabbing}.map-help{margin:.4rem 0}.coverage{margin:.5rem 0}#tile-inspector{border-left:3px solid var(--gold);padding:5px 12px;margin:9px 0}#tile-inspector p{margin:.25rem 0}.economy{margin:26px 0;padding-top:20px;border-top:1px solid #536352}.economy canvas{height:190px;cursor:crosshair}.economy h3{font:600 16px "Segoe UI",sans-serif}.ledger-wrap{overflow-x:auto}.ledger-wrap td{vertical-align:top}.economy label,#entity-picker{max-width:100%}.economy select{max-width:100%}.decision-list{max-height:275px;overflow:auto}.decision-list button{text-align:left;font-size:13px;padding:5px 8px}.coverage b{color:var(--paper)}#economy-summary,#graph-caption,#ledger-summary{font-size:14px;color:var(--muted)}#interval-start{max-width:135px}.controls input[type=range]{width:140px}.gap-note{color:#f3c174}
 </style>
+<div class="import-bar"><label for="import-files">Open seat recordings</label><input id="import-files" type="file" multiple accept=".html,.htm,.json"><output id="import-status" role="status"></output></div>
 <main><header><h1>The Captain vs the Iron Warden</h1><p>Border Patrol · Offline skirmish replay</p></header>
+<details class="coverage"><summary>Recording coverage</summary><ul id="coverage-list"></ul></details>
 <div class="grid"><section aria-label="Battle map and replay controls">
-<canvas id="map" role="img" aria-label="Overhead diagram of troops and buildings"></canvas>
-<div class="legend"><span class="side1">● The Captain</span><span class="side2">● The Iron Warden</span><span>Dots are troops. Squares are buildings.</span></div>
-<div class="controls"><button id="play" type="button">Play</button><input id="scrub" type="range" min="0" value="0" step="1" aria-label="Replay position"><select id="rate" aria-label="Playback speed"><option value="350">1×</option><option value="175">2×</option><option value="75">4×</option></select></div>
-<div id="clock" class="tick"></div><div class="stats" id="stats"></div></section>
-<aside><h2>Match events</h2><label for="jumps">Jump to a milestone</label><select id="jumps"></select><ol id="feed"></ol></aside></div></main>
+<canvas id="map" tabindex="0" role="img" aria-label="Overhead diagram of troops and buildings"></canvas>
+<p class="hint map-help">Drag to pan · scroll or use +/− to zoom · click a tile to inspect its occupants. On the focused map, arrows pan, +/− zoom and Enter inspects the centre.</p><div id="map-coverage" class="coverage"></div><div id="tile-inspector" hidden><strong id="tile-name"></strong><p id="tile-state"></p><label>At this tile <select id="entity-picker"></select></label><p id="entity-detail"></p><button id="track-unit" type="button" hidden>Follow unit</button></div>
+<div class="legend"><span class="side1">● The Captain</span><span class="side2">● The Iron Warden</span><span>Dots are ranged troops. Diamonds are infantry. Triangles are siege. Squares mark buildings.</span></div>
+<div class="layers" aria-label="Replay layers">
+<label>Lord <select id="owner"><option value="all">All lords</option></select></label>
+<label><input id="show-plans" type="checkbox" checked>Plans</label>
+<label><input id="show-masonry" type="checkbox" checked>Walls and moat</label>
+<label><input id="show-losses" type="checkbox">Lost sites</label>
+<label><input id="show-orders" type="checkbox" checked>Orders</label>
+<button id="zoom-in" type="button" aria-label="Zoom in">+</button><button id="zoom-out" type="button" aria-label="Zoom out">−</button><button id="fit-map" type="button">Fit map</button>
+</div><div class="legend"><span><i class="swatch plan"></i>Planned</span><span><i class="swatch built"></i>Observed built</span><span><i class="swatch lost"></i>Observed lost</span><span>Arrow = ordered destination</span></div>
+<p id="recording-note" class="hint"></p>
+<div class="controls"><button id="play" type="button">Play</button><button id="prev-observation" type="button" aria-label="Previous movement observation">‹</button><button id="next-observation" type="button" aria-label="Next movement observation">›</button><input id="scrub" type="range" min="0" value="0" step="1" aria-label="Replay position"><select id="rate" aria-label="Playback speed"><option value="350">1×</option><option value="175">2×</option><option value="75">4×</option></select></div>
+<div id="clock" class="tick"></div><div class="stats" id="stats"></div>
+<div id="cursor-meta" class="hint"></div>
+<section class="economy" aria-label="Lord economy"><h2>Lord economy</h2><div class="layers"><label>Lord <select id="econ-seat"></select></label><label>Graph <select id="econ-metric"></select></label></div><p id="economy-summary"></p><canvas id="economy-graph" role="img" aria-label="Economy observations and dated decision markers"></canvas><p id="graph-caption"></p><div id="graph-events" class="layers" aria-label="Events at the selected tick"></div><p id="graph-event-detail" class="hint" aria-live="polite"></p><h3>Interval ledger</h3><div class="layers"><label>From tick <input id="interval-start" type="number" min="0" placeholder="Previous sample"></label><span>through the replay cursor</span></div><p id="ledger-summary"></p><div class="ledger-wrap"><table class="goal-table"><thead><tr><th>Account</th><th>Opening</th><th>Closing</th><th>Net change</th><th>Confirmed movement</th><th>Unclassified</th></tr></thead><tbody id="balances"></tbody></table></div><details><summary>Transactions and requests</summary><ol id="transactions" class="history"></ol></details></section>
+<details id="workforce-panel"><summary>Peasants and workers · browse crowded areas</summary><div class="layers"><label>Show <select id="worker-scope"><option value="free">Peasants / campfire / no workplace</option><option value="all">All recorded workers</option><option value="selected">Selected workplace</option></select></label><label>Find <input id="worker-search" type="search" placeholder="Role, worker or workplace ID" aria-label="Search recorded workers"></label></div><p id="workforce-summary" class="hint"></p><ul id="workforce-list" class="worker-list"></ul></details>
+<details class="fort-key" id="fortification-key" open><summary>Fortification key · what the map symbols mean</summary><p class="hint">Blue filled tiles are observed dug moat. Outlines show plans; a plan does not confirm excavation. Illustrations are schematics or embedded game-manual references, not screenshots of the selected site.</p><div id="fort-grid" class="fort-grid"></div></details>
+<div class="site-panel"><h2>Selected site</h2><label for="site-picker" class="hint">Choose a building, or click any map tile or construction entry.</label><select id="site-picker"><option value="">Select a site</option></select><p id="selection">Click a building, plan or construction entry.</p><div id="site-inspector" hidden><div class="site-heading"><div id="site-art" class="illustration"></div><div><h3 id="site-name"></h3><p id="site-position"></p><p id="site-status"></p></div></div><dl id="site-facts" class="site-facts"></dl><p id="site-freshness" class="freshness"></p><h3>Workers and workplace</h3><p id="worker-summary"></p><p id="worker-activity" class="hint"></p><ul id="worker-list" class="worker-list"></ul></div><div class="site-timeline"><label for="site-scrub">Scrub this site’s history</label><input id="site-scrub" type="range" min="0" value="0" step="1" aria-label="Selected site history position"><div class="controls"><button id="site-previous" type="button">Previous sample</button><button id="site-next" type="button">Next sample</button><span id="site-time" class="hint"></span></div><ol id="site-history" class="history"></ol></div></div>
+<details><summary>Production targets</summary><p class="hint">Current building targets and structures observed at this tick.</p><table class="goal-table"><thead><tr><th>Lord</th><th>Building</th><th>Target</th><th>Observed</th></tr></thead><tbody id="goals"></tbody></table></details></section>
+<aside><h2>Decisions</h2><label class="hint">Filter <select id="decision-seat"><option value="all">All lords</option></select></label><p id="decision-detail" class="hint"></p><ol id="decisions" class="decision-list"></ol><h2>Match events</h2><label for="jumps">Jump to a milestone</label><select id="jumps"></select><ol id="feed"></ol><h2>Construction</h2><ol id="construction-feed" class="history"></ol><h2>Castle layers</h2><p id="castle-layer-note" class="hint"></p><p id="castle-service-note" class="hint"></p><h2>Keep guard at muster</h2><p id="guard-note" class="hint"></p><h2>Formation orders</h2><p id="order-note" class="hint"></p><ol id="order-feed" class="history"></ol></aside></div></main>
 <script id="data" type="application/json">__MATCH_DATA__</script>
 <script>
 'use strict';
-const match=JSON.parse(document.querySelector('#data').textContent);
-const frames=match.frames, events=match.events, canvas=document.querySelector('#map'), ctx=canvas.getContext('2d');
+const byTick=(a,b)=>a.tick-b.tick;
+function atOrBefore(rows,tick,key=row=>row.tick){
+  let lo=0,hi=rows.length;
+  while(lo<hi){const mid=(lo+hi)>>>1;if(key(rows[mid])<=tick)lo=mid+1;else hi=mid;}
+  return lo-1;
+}
+function asNative(record,tick){
+  const anchors=record.clockMap || [],index=atOrBefore(anchors,tick,row=>row[0]);
+  if(!anchors.length)return tick;
+  const [step,native]=anchors[Math.max(0,index)];
+  return native+tick-step;
+}
+function sourceSeat(record){return record.recordingSeat ?? record.scores?.[0]?.seat ?? 1;}
+function recordsIn(payload){
+  const records=Array.isArray(payload?.recordings)?payload.recordings:[payload];
+  if(!records.length || records.some(r=>!r || typeof r!=='object' || !(Array.isArray(r.frames)||r.tactical||r.economy)))throw Error('No supported replay payload found.');
+  return records;
+}
+function prepareReplay(records){
+  const first=records[0],native=records.every(r=>r.schemaVersion>=3),group=records.length>1;
+  if(group){
+    if(records.some(r=>r.map!==first.map))throw Error('The selected recordings name different maps.');
+    if(records.some(r=>r.schemaVersion>=3)!==native)throw Error('Legacy steps and native-clock recordings need separate views.');
+    if(native && (!first.matchId || records.some(r=>r.matchId!==first.matchId)))throw Error('The selected recordings have different or missing match IDs.');
+    if(new Set(records.map(sourceSeat)).size!==records.length)throw Error('Select one recording per seat.');
+  }
+  const clock=(r,t)=>native?asNative(r,t):t;
+  const stamp=(r,row)=>({...row,tick:clock(r,row.tick),seat:row.seat ?? sourceSeat(r)});
+  const mapInfo=records.find(r=>r.mapInfo)?.mapInfo;
+  const worldSeat=records.find(r=>r.battlefieldSeat!=null)?.battlefieldSeat;
+  const worldRecords=native && worldSeat!=null?records.filter(r=>sourceSeat(r)===worldSeat):records;
+  const world=worldRecords.find(r=>r.tactical) || worldRecords[0];
+  const ends=new Map(),starts=new Map(),samples=new Map(),worldFrames=new Map(),people=new Map(),ledger=[],goods={},ledgerKeys=new Set();
+  const privateRanges=new Map(),publicRows=new Map();
+  const match={...first,mapInfo,frames:[],scores:[],tick:0};
+  const history=['events','reviews','advicePlans','formationOrders','guardMusters','castleLayerChanges','castleServiceChanges','majorDecisions'];
+  const tabular=['constructionChanges','masonryChanges','productionGoals'];
+  for(const field of [...history,...tabular])match[field]=[];
+  const seen=new Map(tabular.map(f=>[f,new Set()]));
+  let minimum=Infinity,maximum=-Infinity;
+  for(const r of records){
+    const seat=sourceSeat(r),eco=r.economy || {};
+    for(const p of r.scores || [])if(p.name && (!people.has(p.seat) || p.seat===seat || /^Seat \d+$/.test(people.get(p.seat))))people.set(p.seat,p.name);
+    Object.assign(goods,eco.goods || {});
+    const begin=Math.min(...[r.frames?.[0] && clock(r,r.frames[0].tick),eco.samples?.[0]?.tick,r.tactical?.chunks?.[0]?.tick].filter(Number.isFinite));
+    const end=Math.max(native&&Number.isFinite(r.nativeTick)?r.nativeTick:clock(r,r.tick ?? 0),eco.samples?.at(-1)?.tick ?? 0,r.frames?.length?clock(r,r.frames.at(-1).tick):0);
+    starts.set(seat,Number.isFinite(begin)?begin:0);ends.set(seat,end);minimum=Math.min(minimum,starts.get(seat));maximum=Math.max(maximum,end);
+    for(const field of history)for(const entry of r[field] || [])match[field].push(stamp(r,entry));
+    for(const field of tabular)for(const row of r[field] || []){
+      const item=[clock(r,row[0]),...row.slice(1)],key=item.join('/');
+      if(!seen.get(field).has(key)){seen.get(field).add(key);match[field].push(item);}
+    }
+    const seatSamples=new Map();
+    function addSample(sample){const old=seatSamples.get(sample.tick);seatSamples.set(sample.tick,old?{...old,...sample}:sample);}
+    // Old HUD and review observations have independent cadences. Do not carry
+    // a review's sparse stocks/forecast into every subsequent frame.
+    for(const f of r.frames || []){
+      const tick=native && Number.isFinite(f.nativeTick)?f.nativeTick:clock(r,f.tick),sample={tick,seat};
+      for(const key of ['population','housing','idlePeasants','popularity','taxAmount','food','gold'])if(Number.isFinite(f[key]))sample[key==='idlePeasants'?'idle':key]=f[key];
+      if(!eco.samples?.length && Object.keys(sample).length>2)addSample(sample);
+      if(worldRecords.includes(r) && (Array.isArray(f.troops)||Array.isArray(f.buildings))){
+        const old=worldFrames.get(tick);
+        if(!old || (f.troops?.length||0)>(old.troops?.length||0))worldFrames.set(tick,{...f,tick,sourceSeat:seat});
+      }
+    }
+    for(const review of eco.samples?.length?[]:r.reviews || []){
+      const sample={tick:clock(r,review.tick),seat};
+      for(const key of ['population','housing','popularity','taxAmount','gold','food','wheat','flour','stone','iron','wood','crossbows','leather'])if(Number.isFinite(review[key]))sample[key]=review[key];
+      if(Number.isFinite(review.netPopularity))sample.upcomingPopularity=review.netPopularity/25;
+      if(Number.isFinite(review.tax))sample.taxRate=review.tax;
+      sample.factors={};
+      if(Number.isFinite(review.taxPenalty))sample.factors.tax=review.taxPenalty/25;
+      if(Number.isFinite(review.innBonus))sample.factors.inn=review.innBonus/25;
+      addSample(sample);
+    }
+    for(const p of eco.publicSamples || [])if(Number.isFinite(p.seat) && Number.isFinite(p.tick)){
+      if(!publicRows.has(p.seat))publicRows.set(p.seat,new Map());publicRows.get(p.seat).set(p.tick,p);
+    }
+    privateRanges.set(seat,[starts.get(seat),end]);
+    for(const sample of eco.samples || [])if(sample.seat===seat && Number.isFinite(sample.tick))addSample(sample);
+    samples.set(seat,[...seatSamples.values()].sort(byTick));
+    const localCounts=new Map();
+    for(const entry of eco.ledger || []){
+      const key=JSON.stringify([entry.tick,entry.issuedTick,entry.seat,entry.otherSeat,entry.kind,entry.good,entry.quantity,entry.goldDelta,entry.status]);
+      const ordinal=(localCounts.get(key)||0)+1;localCounts.set(key,ordinal);
+      const id=key+'/'+ordinal;if(!ledgerKeys.has(id)){ledgerKeys.add(id);ledger.push(entry);}
+    }
+  }
+  for(const [seat,table] of publicRows){
+    for(const p of samples.get(seat)||[])table.set(p.tick,{...table.get(p.tick),...p,counters:{...table.get(p.tick)?.counters,...p.counters}});
+    const rows=[...table.values()].sort(byTick);samples.set(seat,rows);
+    starts.set(seat,Math.min(starts.get(seat)??Infinity,rows[0].tick));
+    ends.set(seat,Math.max(ends.get(seat)??0,rows.at(-1).tick));
+    maximum=Math.max(maximum,ends.get(seat));minimum=Math.min(minimum,starts.get(seat));
+  }
+  for(const field of history)match[field].sort(byTick);
+  for(const field of tabular)match[field].sort((a,b)=>a[0]-b[0]);
+  match.frames=[...worldFrames.values()].sort(byTick);
+  // A secondary helper can provide valuable decisions and accounts with no world frames.
+  if(!match.frames.length && (native && (samples.size || world?.tactical?.chunks?.length)))match.frames=[{tick:Number.isFinite(minimum)?minimum:0}];
+  match.scores=[...people].sort((a,b)=>a[0]-b[0]).map(([seat,name])=>({seat,name}));
+  match.tick=maximum;match.workerTypes=Object.assign({},...records.map(r=>r.workerTypes || {}));
+  if(group)match.outcome=records.every(r=>r.outcome===first.outcome)?first.outcome:'Partial seat recordings';
+  const tactical=world?.tactical,terrain=world?.terrain;
+  return {match,native,group,worldSeat,records,ends,starts,privateRanges,samples,goods,ledger:ledger.sort(byTick),tactical,terrain,
+    firstTick:minimum===Infinity?0:minimum,lastTick:maximum,hasWorld:!!world && (worldFrames.size>0 || !!tactical?.chunks?.length),worldEnd:Math.max(0,...worldRecords.map(r=>privateRanges.get(sourceSeat(r))[1]))};
+}
+function readPayload(source){
+  if(source.trimStart().startsWith('{'))return JSON.parse(source);
+  // Extract the inert data element only. Never load or insert imported markup.
+  const tag=/<script\b(?=[^>]*\bid\s*=\s*["']data["'])(?=[^>]*\btype\s*=\s*["']application\/json["'])[^>]*>/i.exec(source);
+  if(!tag)throw Error('Missing replay data element.');
+  const start=tag.index+tag[0].length,end=source.toLowerCase().indexOf('</scr'+'ipt>',start);
+  if(end<0)throw Error('Incomplete replay data element.');
+  return JSON.parse(source.slice(start,end));
+}
+function mountReplay(model){
+const match=model.match;
+const frames=match.frames || [], events=match.events || [], canvas=document.querySelector('#map'), ctx=canvas.getContext('2d');
 const play=document.querySelector('#play'), scrub=document.querySelector('#scrub'), rate=document.querySelector('#rate'), jumps=document.querySelector('#jumps');
-scrub.max=frames.length-1;
-const sides=['','#6cd7be','#f39474','#e8c66b','#be9cee'];
-const players=match.scores || [{seat:1,name:'The Captain'},{seat:2,name:'The Iron Warden'}];
+scrub.min=model.firstTick;scrub.max=model.lastTick;scrub.value=scrub.min;
+const sides=['','#6cd7be','#f39474','#e8c66b','#be9cee','#8fc4ef','#ef99bf','#c5d984','#d4b08b'];
+const recordedSeats=new Set();
+for(const frame of frames)for(const group of [frame.buildings,frame.troops,frame.buildingStates,frame.masonry])for(const row of group || [])recordedSeats.add(row[0]);
+for(const seat of model.samples.keys())if(model.samples.get(seat).length)recordedSeats.add(seat);
+for(const row of match.constructionChanges || [])recordedSeats.add(row[1]);
+for(const row of match.masonryChanges || [])if(row[1]>0)recordedSeats.add(row[1]);
+const players=match.scores.slice();
+for(const seat of recordedSeats)if(!players.some(p=>p.seat===seat))players.push({seat,name:'Seat '+seat});
+if(!players.length)players.push({seat:1,name:'Seat 1'},{seat:2,name:'Seat 2'});
+players.sort((a,b)=>a.seat-b.seat);
+const adviserName=plan=>plan.source?plan.source[0].toUpperCase()+plan.source.slice(1):'Adviser';
 const names=new Map(players.map(p=>[p.seat,p.name]));
-const title='The Captain vs '+players.slice(1).map(p=>p.name.replace(/^The /,'')).join(', ');
+const recordingSeat=match.recordingSeat ?? players[0].seat;
+const title=model.group?'Whole-match replay':match.recordingSeat ? (names.get(recordingSeat) || 'Seat '+recordingSeat)+' · Recorded match' : (players[0].name || 'The Captain')+' vs '+players.slice(1).map(p=>(p.name || 'Seat '+p.seat).replace(/^The /,'')).join(', ');
 document.title=title+' · Battle replay';
 document.querySelector('h1').textContent=title;
-document.querySelector('header p').textContent=[match.map,'Seed '+match.seed,
-  match.prebuilt===false?'Castles built from scratch':'Prebuilt AI castles',
-  (match.peaceMinutes||0)+' min peace',match.outcome].join(' · ');
+document.querySelector('header p').textContent=[match.map,match.seed===undefined?null:'Seed '+match.seed,
+  match.prebuilt===undefined?null:match.prebuilt===false?'Castles built from scratch':'Prebuilt AI castles',
+  (match.peaceMinutes||0)+' min peace',match.outcome].filter(Boolean).join(' · ');
 const legend=document.querySelector('.legend');
 legend.querySelectorAll('.side1,.side2').forEach(label=>label.remove());
 for(const p of players.slice().reverse()){
   const label=document.createElement('span');
-  label.style.color=sides[p.seat];label.textContent='● '+p.name;legend.prepend(label);
+  label.style.color=sides[p.seat];label.textContent='● '+(p.name || 'Seat '+p.seat);legend.prepend(label);
 }
 let position=0,timer=0;
 let x0=Infinity,x1=-Infinity,y0=Infinity,y1=-Infinity;
-for(const f of frames) for(const group of [f.buildings,f.troops]) for(const [, ,x,y] of group){
+for(const f of frames) for(const group of [f.buildings || [],f.troops || [],f.buildingStates || [],f.masonry || []]) for(const [, ,x,y] of group){
   x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);
 }
+for(const row of match.constructionChanges || []){x0=Math.min(x0,row[4],row[6] ?? row[4]);x1=Math.max(x1,row[4],row[6] ?? row[4]);y0=Math.min(y0,row[5],row[7] ?? row[5]);y1=Math.max(y1,row[5],row[7] ?? row[5]);}
+for(const row of match.masonryChanges || []){x0=Math.min(x0,row[3]);x1=Math.max(x1,row[3]);y0=Math.min(y0,row[4]);y1=Math.max(y1,row[4]);}
+if(!Number.isFinite(x0)){x0=0;x1=100;y0=0;y1=100;}
 x0-=10;x1+=10;y0-=14;y1+=10;
-function draw(){
-  const f=frames[position], w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
-  canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);
-  const scale=Math.min((w-26)/(x1-x0),(h-42)/(y1-y0));
-  const X=x=>(w-(x1-x0)*scale)/2+(x-x0)*scale,Y=y=>(h-(y1-y0)*scale)/2+(y-y0)*scale;
+const mapInfo=match.mapInfo,playableRows=new Map((mapInfo?.playableRows || []).map(([y,left,right])=>[y,[left,right]]));
+if(mapInfo && mapInfo.width>0 && mapInfo.height>0){x0=-.5;y0=-.5;x1=mapInfo.width-.5;y1=mapInfo.height-.5;}
+if(playableRows.size){const rows=mapInfo.playableRows;x0=Math.min(...rows.map(r=>r[1]))-.5;x1=Math.max(...rows.map(r=>r[2]))-.5;y0=Math.min(...playableRows.keys())-.5;y1=Math.max(...playableRows.keys())+.5;}
+let cameraX=(x0+x1)/2,cameraY=(y0+y1)/2,view=null,tile=null,drag=null,dragged=false;
+let cursorOverride=null;
+const clockTick=()=>cursorOverride ?? frames[position]?.tick ?? model.firstTick;
+const terrainRows=new Map(),coverageRows=new Map();
+for(const [rows,index] of [[model.terrain?.runs,terrainRows],[model.terrain?.coverage,coverageRows]]){
+  for(const row of rows || []){if(!index.has(row[1]))index.set(row[1],[]);index.get(row[1]).push(row);}
+  for(const list of index.values())list.sort((a,b)=>a[0]-b[0]);
+}
+// A full native row supersedes older revisions. Partial rows overlay their predecessors.
+const terrainStarts=new WeakMap();
+for(const [y,list] of terrainRows){
+  const extent=playableRows.get(y),versions=[];let base=0;
+  for(let i=0;i<list.length;){
+    const first=i,tick=list[i][0],left=list[i][2];let end=left,continuous=true;
+    while(i<list.length && list[i][0]===tick){const row=list[i++];if(row[2]>end)continuous=false;end=Math.max(end,row[3]);}
+    if(extent && continuous && left<=extent[0] && end>=extent[1])base=first;
+    versions.push({tick,base,end:i});
+  }
+  terrainStarts.set(list,versions);
+}
+const terrainColors=['#33483a','#61584c','#445c3d','#6c716a','#655751','#554953','#4d5245','#777563','#376475'];
+function terrainAt(index,x,y,tick){
+  const rows=index.get(y) || [];
+  for(let i=atOrBefore(rows,tick,r=>r[0]);i>=0;i--){const r=rows[i];if(r[2]<=x && x<r[3])return r;}
+  return null;
+}
+function paintLand(tick,X,Y,scale,w,h){
+  const left=cameraX-w/(2*scale)-1,right=cameraX+w/(2*scale)+1;
+  const top=Math.max(0,Math.floor(cameraY-h/(2*scale)-1)),bottom=Math.min(mapInfo?.height??800,Math.ceil(cameraY+h/(2*scale)+1));
+  for(let y=top;y<=bottom;y++){
+    const extent=playableRows.get(y);
+    if(extent){ctx.fillStyle='#26392f';ctx.fillRect(X(extent[0]-.5),Y(y-.5),(extent[1]-extent[0])*scale,scale+.1);}
+    const rows=terrainRows.get(y);if(!rows)continue;
+    const versions=terrainStarts.get(rows),v=versions[atOrBefore(versions,tick)];if(!v)continue;
+    for(let i=v.base;i<v.end;i++){const r=rows[i];if(r[3]<=left || r[2]>=right)continue;
+      ctx.fillStyle=r[4]===-1?'#25332d':terrainColors[r[4]] || '#415348';ctx.fillRect(X(r[2]-.5),Y(y-.5),(r[3]-r[2])*scale,scale+.1);
+      if(r[4]>=0 && r[6]>0){ctx.fillStyle='hsla('+((r[6]*137)%360)+',35%,70%,.38)';ctx.fillRect(X(r[2]-.5),Y(y-.5),(r[3]-r[2])*scale,scale+.1);}
+    }
+  }
+}
+// Cache timestamped identity lookups on demand instead of indexing every unit each redraw.
+const structureFrames=new WeakMap();
+function buildingAt(frame,id){
+  if(!frame || !Array.isArray(frame.buildingStates))return null;
+  let ids=structureFrames.get(frame);if(!ids){ids=new Map();for(const row of frame.buildingStates)if(workplaceId(row[4]))ids.set(row[4],row);structureFrames.set(frame,ids);}
+  return ids.get(id) || null;
+}
+function footprintAt(x,y,tick){
+  const run=terrainAt(terrainRows,x,y,tick),coverage=terrainAt(coverageRows,x,y,tick);
+  if(!run || run[4]===-1 || !(run[6]>0))return null;
+  const id=run[6],survey=Math.max(run[0],coverage?.[0]??-1),i=atOrBefore(frames,survey);
+  const prior=i>=0?frames[i]:null,next=frames[i+1]?.tick<=tick?frames[i+1]:null;
+  const before=buildingAt(prior,id),after=buildingAt(next,id);
+  const exact=prior?.tick===survey && !!before,consistent=before && after && workplaceId(before[10]) && before[10]===after[10] && before[0]===after[0] && before[1]===after[1] && before[2]===after[2] && before[3]===after[3];
+  const row=exact || consistent || (before && !next)?before:null;
+  const site=row?sites.get(siteKey({owner:row[0],kind:row[1],x:row[2],y:row[3],sx:row[2],sy:row[3]})):null;
+  // Loss/replacement at the same origin breaks the link even if the native slot is reused.
+  const changed=site?.changes.some(c=>c.tick>prior.tick && c.tick<=survey && (c.what==='lost' || c.what==='built'));
+  return {id,survey,site:changed?null:site,exact:!!(exact||consistent),identityTick:prior?.tick};
+}
+let unitCache=null;
+function unitsAt(tick){
+  const chunks=model.tactical?.chunks || [],ci=atOrBefore(chunks,tick);
+  const gap=(model.tactical?.gaps || []).find(g=>g.start<=tick && tick<=g.end);
+  if(ci<0 || gap)return {gap};
+  const chunk=chunks[ci],deltas=chunk.samples || [],last=atOrBefore(deltas,tick);
+  if(!unitCache || unitCache.ci!==ci || last<unitCache.last){
+    unitCache={ci,last:-1,units:new Map((chunk.units || []).map(row=>[row[4],row])),rows:null};
+  }
+  for(let i=unitCache.last+1;i<=last;i++){
+    for(const id of deltas[i].removed || [])unitCache.units.delete(id);
+    for(const row of deltas[i].upsert || [])unitCache.units.set(row[4],row);
+    unitCache.rows=null;
+  }
+  unitCache.last=last;unitCache.rows ||= [...unitCache.units.values()];
+  return {rows:unitCache.rows,tick:last>=0?deltas[last].tick:chunk.tick};
+}
+function displayedFrame(){
+  const tick=clockTick(),i=atOrBefore(frames,tick),base=i<0?{}:frames[i];
+  if(tick>model.worldEnd)return {tick,troops:[],worldEnded:true};
+  const tactical=unitsAt(tick);
+  return {...base,tick,sampledTick:model.hasWorld?base.tick:null,unitTick:tactical.tick ?? (Array.isArray(base.troops)?base.tick:null),
+    troops:tactical.rows || base.troops || [],gap:tactical.gap};
+}
+function draw(mapOnly=false){
+  if(!frames.length){document.querySelector('#clock').textContent='No sampled frames in this recording.';play.disabled=true;scrub.disabled=true;document.querySelector('#site-scrub').disabled=true;return;}
+  const f=displayedFrame(), w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
+  if(canvas.width!==Math.round(w*dpr))canvas.width=Math.round(w*dpr);
+  if(canvas.height!==Math.round(h*dpr))canvas.height=Math.round(h*dpr);
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  if(follow && mapOnly!==true){const row=f.troops.find(r=>r[0]===follow.owner && r[4]===follow.id);if(row){tile={x:row[2],y:row[3]};setCamera(tile.x,tile.y);}}
+  const scale=Math.min((w-26)/(x1-x0),(h-42)/(y1-y0))*zoom;
+  view={w,h,scale};
+  const X=x=>w/2+(x-cameraX)*scale,Y=y=>h/2+(y-cameraY)*scale;
   ctx.fillStyle='#1d2b24';ctx.fillRect(0,0,w,h);ctx.strokeStyle='#2d4034';ctx.lineWidth=.6;
-  ctx.beginPath();for(let x=Math.ceil(x0/20)*20;x<=x1;x+=20){ctx.moveTo(X(x),0);ctx.lineTo(X(x),h)}
-  for(let y=Math.ceil(y0/20)*20;y<=y1;y+=20){ctx.moveTo(0,Y(y));ctx.lineTo(w,Y(y))}ctx.stroke();
-  for(const [owner,type,x,y] of f.buildings){
+  paintLand(f.tick,X,Y,scale,w,h);
+  const grid=scale>=8?1:scale>=3?5:20;
+  const startX=Math.max(x0,cameraX-w/(2*scale)),endX=Math.min(x1,cameraX+w/(2*scale));
+  const startY=Math.max(y0,cameraY-h/(2*scale)),endY=Math.min(y1,cameraY+h/(2*scale));
+  ctx.strokeStyle=grid===1?'#657766':'#3b5042';
+  ctx.beginPath();for(let x=Math.ceil((startX+.5)/grid)*grid-.5;x<=endX;x+=grid){ctx.moveTo(X(x),Y(startY));ctx.lineTo(X(x),Y(endY));}
+  for(let y=Math.ceil((startY+.5)/grid)*grid-.5;y<=endY;y+=grid){ctx.moveTo(X(startX),Y(y));ctx.lineTo(X(endX),Y(y));}ctx.stroke();
+  for(const [owner,type,x,y] of f.buildings || []){
+    if(!ownerAllowed(owner))continue;
     const tower=type>=74 && type<=78; const size=tower?7:4;
-    ctx.fillStyle=sides[owner];ctx.globalAlpha=tower?.9:.42;ctx.fillRect(X(x)-size/2,Y(y)-size/2,size,size);
+    ctx.fillStyle=sides[owner];ctx.globalAlpha=tower?.9:.42;
+    if(tower){const side=towerFootprints.get(type);drawFortification(ctx,type,X(x+(side-1)/2),Y(y+(side-1)/2),Math.max(12,Math.min(30,scale*5)),{color:sides[owner]});}
+    else ctx.fillRect(X(x)-size/2,Y(y)-size/2,size,size);
   }
   ctx.globalAlpha=.9;
-  for(const [owner,type,x,y] of f.troops){
-    ctx.fillStyle=sides[owner];ctx.beginPath();ctx.arc(X(x),Y(y),(type===39||type===40)?2.7:1.65,0,2*Math.PI);ctx.fill();
+  for(const [owner,type,x,y] of f.troops || []){
+    if(!ownerAllowed(owner))continue;
+    ctx.fillStyle=sides[owner];ctx.strokeStyle=sides[owner];ctx.lineWidth=1;
+    const px=X(x),py=Y(y);
+    ctx.beginPath();
+    if([39,40,58,59,61,77].includes(type)){
+      ctx.moveTo(px,py-3);ctx.lineTo(px+3,py+2);ctx.lineTo(px-3,py+2);ctx.closePath();
+    } else if([24,25,26,27,28,73,75,78,80,83,84,85].includes(type)){
+      ctx.moveTo(px,py-2.3);ctx.lineTo(px+2.3,py);ctx.lineTo(px,py+2.3);ctx.lineTo(px-2.3,py);ctx.closePath();
+    } else ctx.arc(px,py,type===55?3:1.65,0,2*Math.PI);
+    if(type===55)ctx.stroke();else ctx.fill();
   }
   ctx.globalAlpha=1;
-  for(const [owner,type,x,y] of f.buildings) if(type>=40 && type<=44){
+  for(const [owner,type,x,y] of f.buildings || []) if(ownerAllowed(owner) && type>=40 && type<=44){
     ctx.strokeStyle=sides[owner];ctx.lineWidth=2;ctx.strokeRect(X(x)-5,Y(y)-5,10,10);
     ctx.font='600 12px Segoe UI, sans-serif';ctx.textAlign='center';ctx.lineWidth=4;ctx.strokeStyle='#15231c';
-    const label=(names.get(owner)||'').replace(/^The /,'')+'’s keep';ctx.strokeText(label,X(x),Y(y)-11);ctx.fillStyle='#fff0d1';ctx.fillText(label,X(x),Y(y)-11);
+    const label=w<520 && zoom<2?'#'+owner:(names.get(owner)||'').replace(/^The /,'')+'’s keep';ctx.strokeText(label,X(x),Y(y)-11);ctx.fillStyle='#fff0d1';ctx.fillText(label,X(x),Y(y)-11);
   }
-  document.querySelector('#clock').textContent='Tick '+f.tick.toLocaleString()+' / '+match.tick.toLocaleString();
-  document.querySelector('#stats').textContent='Captain · Population '+f.population+'  ·  Food '+f.food+'  ·  Gold '+f.gold+'  ·  Army on map '+f.troops.filter(u=>u[0]===1).length;
-  const review=(match.reviews||[]).filter(r=>r.tick<=f.tick).pop();
-  if(review) document.querySelector('#stats').textContent+='  ·  Mines '+review.ironMines+'  ·  Bakeries '+review.bakeries;
+  if(!f.worldEnded){drawConstruction(f,X,Y,scale);drawFormationOrders(f,X,Y);}else hitSites=[];
+  if(tile){ctx.strokeStyle='#ffd48e';ctx.lineWidth=2;ctx.strokeRect(X(tile.x-.5),Y(tile.y-.5),scale,scale);}
+  if(mapOnly===true)return;
+  inspectTile(f);updateEconomy(f.tick);updateDecisions(f.tick);updateHistory(f);
+  updateWorkforce(f);
+  const layers=new Map();
+  for(const state of match.castleLayerChanges || [])if(state.tick<=f.tick && ownerAllowed(state.seat) && Number.isFinite(state.planned))layers.set(state.seat+':'+state.tier+':'+state.purpose,state);
+  document.querySelector('#castle-layer-note').textContent=layers.size?[...layers.values()].map(s=>s.purpose+': '+s.standing+'/'+s.planned+' observed sites / '+(s.gap?'physical gap remains':s.functional?'sealed first course / service access observed':s.access?'sealed / access observed':'closure/access unverified')+' / '+(s.reason || '')).join(' | '):'Layer purpose was not recorded in this replay.';
+  const service=(match.castleServiceChanges || []).filter(s=>s.tick<=f.tick && ownerAllowed(s.seat)).at(-1);
+  document.querySelector('#castle-service-note').textContent=service?lordName(service.seat)+' · '+formatTick(service.tick)+' · '+service.name+' · '+service.state+' · '+service.reason:'';
+  document.querySelector('#clock').textContent='Tick '+f.tick.toLocaleString()+' / '+(match.tick ?? frames[frames.length-1].tick).toLocaleString();
+  const subject=ownerFilter.value==='all' ? recordingSeat : Number(ownerFilter.value);
+  const stats=[lordName(subject)];
+  const hudRows=model.samples.get(subject) || [],coverage=model.privateRanges.get(subject);
+  const hud=coverage && coverage[0]<=f.tick && f.tick<=coverage[1]?hudRows[atOrBefore(hudRows,f.tick)]:null;
+  if(hud)for(const [field,label] of [['population','Population'],['housing','Housing'],['idle','Campfire'],['food','Food'],['gold','Gold'],['popularity','Popularity'],['taxAmount','Projected monthly tax']])if(Number.isFinite(hud[field]))stats.push(label+' '+hud[field]);
+  if(Number.isFinite(f.unitTick))stats.push('Sampled units '+(f.troops || []).filter(unit=>unit[0]===subject).length);
+  const review=(match.reviews || []).filter(review=>review.tick<=f.tick && (review.seat===undefined ? subject===recordingSeat : review.seat===subject)).pop();
+  if(review && coverage && f.tick<=coverage[1]){
+    for(const [field,label] of [['ironMines','Iron mines'],['bakeries','Bakeries'],['outerLookouts','Lookouts'],['artilleryTowers','Artillery towers'],['widenedWallTiles','Widened tiles'],['dugMoatTiles','Moat tiles'],['quarries','Quarries'],['oxTethers','Ox tethers']])if(review[field]!==undefined)stats.push(label+' '+review[field]);
+    if(review.resourcePerimeterPlanned)stats.push('Resource perimeter '+(review.resourcePerimeterClosed?'closed':'under construction'));
+    if(review.stone!==undefined)stats.push('Stone '+review.stone+'/'+review.stoneTarget);
+  }
+  document.querySelector('#stats').textContent=stats.join(' · ');
   const feed=document.querySelector('#feed');feed.replaceChildren();
   const logged=events.filter(e=>e.tick<=f.tick && !/game selected|advanced at least|^Population|^Deploy fire ballista/.test(e.message)).slice(-5).reverse();
-  const latest=(match.advicePlans||[]).filter(p=>p.tick<=f.tick).pop();
-  if(latest?.reason) logged.push({tick:latest.tick,message:'Terra: '+latest.reason});
+  const latest=(match.advicePlans||[]).filter(p=>p.tick<=f.tick && ownerAllowed(p.seat)).pop();
+  if(latest?.reason) logged.push({tick:latest.tick,message:adviserName(latest)+' · '+latest.reason});
   if(!logged.length)logged.push({tick:1,message:'Match started.'});
   for(const e of logged){const row=document.createElement('li'),date=document.createElement('small');date.textContent=e.tick.toLocaleString();row.append(date,document.createTextNode(e.message));feed.append(row)}
 }
 function stop(){clearInterval(timer);timer=0;play.textContent='Play'}
-function go(i){position=Math.max(0,Math.min(frames.length-1,i));scrub.value=position;draw()}
-function start(){stop();if(position===frames.length-1)go(0);play.textContent='Pause';timer=setInterval(()=>{go(position+1);if(position===frames.length-1)stop()},Number(rate.value))}
-play.onclick=()=>timer?stop():start();scrub.oninput=()=>{stop();go(Number(scrub.value))};rate.onchange=()=>{if(timer)start()};
+function go(i){if(!frames.length)return;position=Math.max(0,Math.min(frames.length-1,i));cursorOverride=null;scrub.value=clockTick();draw();}
+function start(){stop();if(!frames.length)return;if(clockTick()>=model.lastTick)goTick(model.firstTick);play.textContent='Pause';
+  // A fixed number of native ticks per real second keeps sparse peace and dense fights at the same speed.
+  let anchor=Date.now(),startTick=clockTick();timer=setInterval(()=>{goTick(startTick+Math.floor((Date.now()-anchor)*100/Number(rate.value)));if(clockTick()>=model.lastTick)stop();},80);}
+play.onclick=()=>timer?stop():start();scrub.oninput=()=>{stop();goTick(Number(scrub.value))};rate.onchange=()=>{if(timer)start()};
 const milestones=[{tick:1,message:'Opening'}];
-for(const plan of match.advicePlans||[]) milestones.push({tick:plan.tick,message:'Terra · '+plan.posture+' / '+plan.focus});
-for(const e of events) if(e.message.startsWith('Peace ended')) milestones.push(e);
-for(const e of events) if(/eliminated|confirmed moving toward its retreat tile/.test(e.message)) milestones.push(e);
-for(const key of ['Economy established','First siege cleared','Counterattack: ordering','Counterattack reached','March to crossing: ordering','Exploit crossing: ordering','Strike keep: ordering']){
-  const e=events.find(e=>e.message.startsWith(key));if(e)milestones.push(e);
+for(const plan of match.advicePlans||[]) milestones.push({tick:plan.tick,message:adviserName(plan)+' · '+[plan.posture,plan.focus,plan.milestone].filter(Boolean).join(' / ')});
+const milestonePrefixes=['Building the surveyed peacetime perimeter','Moat excavation confirmed','Moat patch completed','Wall widened to 2','Wall widened to 3','Resource perimeter:','Resource perimeter: physical gated district complete','Economy established','First siege cleared','Counterattack: ordering','Counterattack reached','March to crossing: ordering','Exploit crossing: ordering','Strike keep: ordering','Mustered','Castle defense:','Castle occupy firing tower: ordering','Gate approach:','Gate capture: ordering','Targeted catapult health fell','Two engineers reached','Flank staging','Castle flank siege engine: ordering','Mounted tower ballista confirmed','Crew tower ballista: ordering','Tower ballista target catapult: ordering','Screen battery site: ordering','Regroup siege column: ordering','Raid targeting','Raid target health fell','Escort siege crew: ordering','Cover allied siege seat','Defend working farms and mines: ordering','Bombardment target health fell','Exploit verified breach: ordering'].concat([
+  'Siege battery committed','Native siege piece','Bombardment target removed','Bombardment made no measured damage',
+  'Breach infantry reached','Breach crossing stalled','Castle cross verified breach','Closing besieged worker gate'
+]).sort((a,b)=>b.length-a.length);
+const tacticalEpisodes=new Map(),raidEpochs=new Map(),siegeEpochs=new Map();
+for(const e of events){
+  const message=e.message || '';
+  const raidEnd=message.includes('ending raid on seat'),siegeEnd=/siege cleared/i.test(message);
+  let phase=milestonePrefixes.find(prefix=>message.startsWith(prefix));
+  if(!phase && /siege detected/i.test(message))phase=message.split(/siege detected/i)[0]+'siege detected';
+  if(!phase && raidEnd)phase='Raid ended';
+  if(!phase && /^(raid|breach|siege)\b/i.test(message))phase=message.split(/[:;]|\s+\d/)[0];
+  if(!phase && /^(Peace ended)|eliminated|confirmed moving toward its retreat tile/.test(message))phase=message;
+  if(!phase)continue;
+  const target=(message.match(/(?:enemy seat|on seat|structure|troops to|committed at|target #)\s*\d+(?:,\d+)?/gi)||[]).join('/');
+  const epoch=/raid/i.test(phase)?raidEpochs.get(e.seat):/siege|breach|bombard/i.test(phase)?siegeEpochs.get(e.seat):0;
+  const key=[e.seat,phase,target,epoch||0].join('/'),prev=tacticalEpisodes.get(key);
+  if(!prev || e.tick-prev.last>6000){
+    const marker={...e,count:1,last:e.tick};milestones.push(marker);tacticalEpisodes.set(key,marker);
+  }else{prev.count++;prev.last=e.tick;}
+  if(raidEnd)raidEpochs.set(e.seat,(raidEpochs.get(e.seat)||0)+1);
+  if(siegeEnd)siegeEpochs.set(e.seat,(siegeEpochs.get(e.seat)||0)+1);
 }
-const firstSiege=events.find(e=>e.message.includes('siege detected'));
-if(firstSiege) milestones.push(firstSiege);
 milestones.sort((a,b)=>a.tick-b.tick);
-milestones.push({tick:match.tick,message:'Result · '+match.outcome});
-for(const e of milestones){const opt=document.createElement('option');opt.value=e.tick;opt.textContent=e.tick.toLocaleString()+' · '+e.message.split(': ordering')[0];jumps.append(opt)}
-jumps.onchange=()=>{stop();go(frames.findIndex(f=>f.tick>=Number(jumps.value)))};
+milestones.push({tick:match.tick ?? frames[frames.length-1]?.tick ?? 1,message:'Result · '+(match.outcome || 'Recording ended')});
+jumps.onchange=()=>{stop();goTick(Number(jumps.value))};
+
+const ownerFilter=document.querySelector('#owner');
+for(const player of players){const option=document.createElement('option');option.value=player.seat;option.textContent=player.name || 'Seat '+player.seat;ownerFilter.append(option);}
+const layer=id=>document.querySelector('#show-'+id).checked;
+const ownerAllowed=owner=>ownerFilter.value==='all' || Number(ownerFilter.value)===owner;
+const lordName=owner=>names.get(owner) || 'Seat '+owner;
+const formatTick=tick=>'Tick '+Number(tick).toLocaleString();
+const typeNames=new Map([[7,'Hunter'],[13,'Blacksmith'],[14,'Poleturner'],[49,'Drawbridge'],[50,'Tunnel entrance'],[54,'Siege tent'],[55,'Campground'],[60,'Gatehouse'],[61,'Tower'],[62,'Gallows'],[63,'Stocks'],[64,'Witch hoist'],[65,'Maypole'],[66,'Garden'],[67,'Killing pit'],[68,'Pitch ditch'],[69,'Siege tower'],[70,'Water pot'],[71,'Keep doorway'],[72,'Keep doorway'],[73,'Keep doorway'],[1,'Hovel'],[3,'Woodcutter'],[4,'Ox tether'],[5,'Iron mine'],[8,'Mercenary post'],[9,'Barracks'],[10,'Stockpile'],[11,'Armoury'],[12,'Fletcher'],[15,'Armourer'],[16,'Tanner'],[17,'Bakery'],[19,'Granary'],[20,'Quarry'],[22,'Inn'],[24,'Engineers guild'],[26,'Market'],[30,'Wheat farm'],[32,'Orchard'],[33,'Dairy farm'],[34,'Mill'],[45,'Gatehouse'],[46,'Gatehouse'],[74,'Lookout tower'],[75,'Perimeter tower'],[76,'Defence tower'],[77,'Square tower'],[78,'Round tower'],[79,'Destroyed round tower'],[80,'Catapult tent'],[81,'Trebuchet tent'],[82,'Siege tower tent'],[83,'Ram tent'],[84,'Shield tent'],[85,'Tunnel construction'],[86,'Destroyed lookout'],[87,'Destroyed perimeter tower'],[88,'Destroyed defence tower'],[89,'Destroyed square tower'],[90,'Wall ruins'],[108,'Bedouin stockade'],[-25,'Wall'],[-27,'Stairs'],[-1,'Moat']]);
+const masonryNames=new Map([[-25,'High stone wall'],[-26,'Crenellated wall'],[-27,'Stairs'],[-28,'Low stone wall'],[-1,'Dug moat']]);
+for(const [kind,name] of [[74,'Lookout Tower'],[75,'Perimeter Turret'],[76,'Defense Turret'],[77,'Square Tower'],[78,'Round Tower']])typeNames.set(kind,name);
+const towerFootprints=new Map([[74,3],[75,4],[76,5],[77,6],[78,6]]);
+const kindName=kind=>kind>=40 && kind<=44 ? 'Keep' : kind===-25 ? 'Stone wall · subtype unrecorded' : masonryNames.get(kind) || typeNames.get(kind) || (kind<0?'Unknown masonry kind ':'Structure ')+kind;
+// Stable native IDs from eChimps and eStructs; never substitute the HUD troop-count index.
+const nativeUnits=('|Peasant|Burning man|Woodcutter|Fletcher|Tunneler|Hunter|Quarry mason|Quarry grunt|Quarry ox|Pitchman|Farmer wheat|Farmer hops|Farmer apple|Farmer cattle|Miller|Baker|Brewer|Poleturner|Blacksmith|Armourer|Tanner|Archer|Crossbowman|Spearman|Pikeman|Maceman|Swordsman|Knight|Ladderman|Engineer|Miner1|Miner2|Priest|Healer|Drunkard|Innkeeper|Monk|Archer debug|Catapult|Trebuchet|Mangonel|Trader|Trader horse|Deer|Lion|Rabbit|Camel|Crow|Seagull|Siege tent|Cow|Dog|Fireman|Ghost|Lord|Lady|Jester|Siege tower|Battering ram|Portable shield|Ballista|Chicken|Mother|Child|Juggler|Fireeater|War dog|Burning animal big|Burning animal small|Arab bow|Arab slave|Arab slinger|Arab assassin|Arab horseman|Arab swordsman|Arab grenadier|Arab ballista|Bedouin camel lancer|Bedouin healer|Bedouin eunuch|Bedouin ambusher|Bedouin skirmisher|Bedouin heavy camel|Bedouin sapper|Bedouin demolisher|Goat|Hyena|Crocodile').split('|');
+const nativeBuildings=('|Hovel|Outpost bedouin|Woodcutters hut|Oxen base|Iron mine|Pitch digger|Hunters hut|Barracks wood|Barracks stone|Goods yard|Armoury|Fletchers workshop|Blacksmiths workshop|Poleturners workshop|Armourers workshop|Tanners workshop|Bakers workshop|Brewers workshop|Granary|Quarry|Quarrypile|Inn|Healer|Engineers guild|Tunnellers guild|Tradepost|Well|Oil smelter|Siege tent|Wheatfarm|Hopsfarm|Applefarm|Cattlefarm|Mill|Stables|Church1|Church2|Church3|Ruins|Keep one|Keep two|Keep three|Keep four|Keep five|Gate main|Gate inner|Gate wood|Gate postern|Drawbridge|Tunnel enterance|Paradeground oil|Signpost|Paradeground eng|Siege tent arab ballista|Campground|Paradeground miss|Paradeground lgt|Paradeground hvy|Paradeground tun|Gatehouse|Tower|Gallows|Stocks|Witch hoist|Maypole|Garden|Killing pit|Pitch ditch|Siege tower|Waterpot|Keepdoor left|Keepdoor right|Keepdoor|Tower1|Tower2|Tower3|Tower4|Tower5|Tower5 destroyed|Siege tent catapult|Siege tent trebuchet|Siege tent siege tower|Siege tent battering ram|Siege tent portable shield|Tunnel construction|Tower1 destroyed|Tower2 destroyed|Tower3 destroyed|Tower4 destroyed|Was wall|Cess pit|Burning stake|Gibbet|Dungeon|Rack stretching|Rack flogging|Chopping block|Dunking stool|Dog cage|Statue|Shrine|Bee hive|Dancing bear|Pond|Bear cave|Outpost|Outpost arab|Bedouin stockade').split('|');
+const unitName=type=>suppliedLabel(match.unitTypes,type) || nativeUnits[type] || 'Unit type '+type;
+for(let id=1;id<nativeBuildings.length;id++)if(!typeNames.has(id))typeNames.set(id,nativeBuildings[id]);
+const workerRoles=new Map([[1,'Peasant'],[2,'Burning person'],[3,'Woodcutter'],[4,'Fletcher'],[5,'Tunneler'],[6,'Hunter'],[7,'Quarry mason'],[8,'Quarry labourer'],[9,'Quarry ox'],[10,'Pitch worker'],[11,'Wheat farmer'],[12,'Hops farmer'],[13,'Apple farmer'],[14,'Cattle farmer'],[15,'Miller'],[16,'Baker'],[17,'Brewer'],[18,'Poleturner'],[19,'Blacksmith'],[20,'Armourer'],[21,'Tanner'],[33,'Priest'],[34,'Healer'],[35,'Drunkard'],[36,'Innkeeper'],[37,'Monk'],[42,'Trader'],[43,'Trader horse']]);
+const knownNumber=value=>typeof value==='number' && Number.isFinite(value) && value>=0;
+const workplaceId=value=>knownNumber(value) && value>0;
+const suppliedLabel=(dictionary,key)=>dictionary && Object.hasOwn(dictionary,String(key)) && typeof dictionary[String(key)]==='string' && dictionary[String(key)].trim() ? dictionary[String(key)].trim() : null;
+const workerRole=type=>workerRoles.get(type) || suppliedLabel(match.workerTypes,type)?.replace(/_/g,' ').replace(/\b[a-z]/g,letter=>letter.toUpperCase()) || 'Worker type '+type;
+const workerLabel=state=>knownNumber(state) && state!==0 ? suppliedLabel(match.workerLabels,state) : null;
+const validPng=value=>typeof value==='string' && /^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(value);
+function drawFortification(c,kind,x,y,size,{color='#e4cfa0',planned=false,digging=false,direction=null,unknownSubtype=false}={}){
+  c.save();c.translate(x,y);c.scale(size/100,size/100);c.strokeStyle=color;c.fillStyle=color;c.lineWidth=3;c.setLineDash(planned?[6,5]:[]);
+  const box=(x,y,w,h)=>{if(!planned)c.fillRect(x,y,w,h);c.strokeRect(x,y,w,h);};
+  const crenels=(width,top,count)=>{for(let n=0;n<count;n++)box(-width/2+n*width/count,top,width/count*.56,9);};
+  const window=(x,y)=>{c.fillStyle='#1b2a23';c.fillRect(x,y,5,11);c.fillStyle=color;};
+  if(kind===-1){
+    c.strokeStyle='#75cbf0';c.fillStyle=planned?'#263d43':'#348dbc';box(-42,-22,84,44);
+    c.strokeStyle='#a3e4f5';c.lineWidth=2;
+    if(planned || digging){for(let n=-35;n<35;n+=14){c.beginPath();c.moveTo(n,14);c.lineTo(n+14,-14);c.stroke();}}
+    else for(let n=-10;n<=10;n+=20){c.beginPath();c.moveTo(-30,n);c.bezierCurveTo(-15,n-7,-5,n+7,8,n);c.bezierCurveTo(20,n-7,25,n+6,34,n);c.stroke();}
+  }else if(kind>=74 && kind<=78){
+    if(kind===74){box(-10,-19,20,57);box(-20,-33,40,16);crenels(40,-42,3);window(-2,-10);c.beginPath();c.moveTo(-10,38);c.lineTo(10,14);c.moveTo(10,38);c.lineTo(-10,14);c.stroke();}
+    if(kind===75){box(-20,-24,40,62);crenels(44,-33,4);window(-3,-14);window(-3,11);}
+    if(kind===76){box(-27,-19,54,57);box(-37,12,15,26);box(22,12,15,26);crenels(58,-28,5);window(-15,-7);window(10,-7);}
+    if(kind===77){box(-34,-30,68,68);crenels(72,-39,5);window(-20,-15);window(13,-15);window(-20,12);window(13,12);}
+    if(kind===78){c.beginPath();c.ellipse(0,32,32,10,0,0,Math.PI);c.lineTo(-32,-25);c.ellipse(0,-25,32,11,0,Math.PI,2*Math.PI);c.lineTo(32,32);if(!planned)c.fill();c.stroke();c.beginPath();c.ellipse(0,-25,32,11,0,0,2*Math.PI);c.stroke();crenels(58,-40,5);window(-15,-10);window(11,-10);}
+    c.globalAlpha*=.4;for(let yy=0;yy<=30;yy+=14){c.beginPath();c.moveTo(kind===74?-8:-18,yy);c.lineTo(kind===74?8:18,yy);c.stroke();}
+  }else if(kind===-27){
+    const angle=knownNumber(direction) && direction<=3 ? direction*Math.PI/2 : 0;c.rotate(angle);
+    for(let n=0;n<6;n++)box(-28,-31+n*11,56,11);
+    c.strokeStyle='#15231c';c.fillStyle='#15231c';c.lineWidth=4;
+    if(knownNumber(direction)&&direction<=3){c.setLineDash([]);c.beginPath();c.moveTo(0,28);c.lineTo(0,-25);c.moveTo(-10,-13);c.lineTo(0,-25);c.lineTo(10,-13);c.stroke();}
+    else{c.font='bold 30px Segoe UI';c.textAlign='center';c.fillText('?',0,10);}
+  }else if(kind===-25 && unknownSubtype){box(-42,0,84,38);c.fillStyle='#15231c';c.font='bold 28px Segoe UI';c.textAlign='center';c.fillText('?',0,29);
+  }else if([-25,-26,-28].includes(kind)){
+    const top=kind===-28?10:-24;box(-42,top,84,38-top);
+    for(let yy=top+12;yy<38;yy+=12){c.beginPath();c.moveTo(-42,yy);c.lineTo(42,yy);c.stroke();}
+    for(let xx=-28;xx<40;xx+=25){c.beginPath();c.moveTo(xx,top);c.lineTo(xx,38);c.stroke();}
+    if(kind===-26)crenels(84,-35,5);
+  }else if(kind<0){box(-32,-26,64,64);c.fillStyle='#15231c';c.font='bold 40px Segoe UI';c.textAlign='center';c.fillText('?',0,22);
+  }else{
+    box(-32,-7,64,45);c.beginPath();c.moveTo(-40,-7);c.lineTo(0,-38);c.lineTo(40,-7);c.closePath();if(!planned)c.fill();c.stroke();window(-17,6);window(12,6);c.fillStyle='#1b2a23';c.fillRect(-5,19,12,19);
+  }
+  c.restore();
+}
+function illustrate(container,kind,label,options={}){
+  const cacheKey=JSON.stringify([kind,label,options.planned,options.digging,options.direction,options.unknownSubtype]);
+  if(container.dataset.artKey===cacheKey)return;container.dataset.artKey=cacheKey;
+  container.replaceChildren();
+  const drawing=document.createElement('canvas');drawing.width=180;drawing.height=132;drawing.setAttribute('role','img');drawing.setAttribute('aria-label',label+' · schematic');
+  container.append(drawing);drawFortification(drawing.getContext('2d'),kind,90,66,112,options);
+  const note=document.createElement('small');note.className='art-note';note.textContent='Schematic reference';
+  const source=match.fortificationArt?.[String(kind)];
+  if(validPng(source) && !options.planned && !options.digging){
+    const picture=document.createElement('img');picture.alt='Game manual reference · '+label;picture.src=source;
+    picture.onload=()=>{drawing.hidden=true;note.textContent='Game manual reference · not this observed tile';};
+    picture.onerror=()=>{picture.hidden=true;drawing.hidden=false;note.textContent='Schematic reference · embedded image unavailable';};container.append(picture);
+  }
+  container.append(note);
+}
+function buildFortificationKey(){
+  const grid=document.querySelector('#fort-grid');
+  for(const [kind,label,options] of [[74,'Lookout Tower'],[75,'Perimeter Turret'],[76,'Defense Turret'],[77,'Square Tower'],[78,'Round Tower'],[-28,'Low stone wall'],[-25,'High stone wall'],[-26,'Crenellated wall'],[-27,'Stairs · arrow uphill',{direction:0}],[-1,'Dug moat · observed water'],[-1,'Planned moat · excavation unconfirmed',{planned:true}],[-1,'Excavation · only if explicitly recorded',{planned:true,digging:true}]]){
+    const card=document.createElement('figure');card.className='fort-card';card.dataset.kind=kind;
+    const art=document.createElement('div');art.className='illustration';illustrate(art,kind,label,options);
+    const caption=document.createElement('figcaption');caption.textContent=label;card.append(art,caption);grid.append(card);
+  }
+}
+buildFortificationKey();
+const siteKey=site=>[site.owner,site.kind,site.x,site.y,site.sx,site.sy].join('/');
+const sites=new Map(),changes=[];
+const hasConstruction=Array.isArray(match.constructionChanges) && match.constructionChanges.length>0;
+function addChange(tick,owner,what,kind,x,y,sx=x,sy=y,sampled=false){
+  const entry={tick,owner,what,kind,x,y,sx,sy,sampled};
+  const key=siteKey(entry);
+  if(!sites.has(key))sites.set(key,{...entry,key,changes:[]});
+  sites.get(key).changes.push(entry);changes.push({...entry,key});
+}
+if(hasConstruction){
+  for(const row of match.constructionChanges){
+    if(!Array.isArray(row) || row.length<6)continue;
+    const [tick,owner,what,kind,x,y,sx=x,sy=y]=row;
+    if(['plan','cancel','built','lost'].includes(what))addChange(tick,owner,what,kind,x,y,sx,sy);
+  }
+} else {
+  // Older matches only establish first appearance and absence at each sample.
+  let previous=new Map();
+  for(const frame of frames){
+    const current=new Map((frame.buildings || []).map(([owner,kind,x,y])=>{const site={owner,kind,x,y,sx:x,sy:y};return [siteKey(site),site];}));
+    for(const [key,site] of current)if(!previous.has(key))addChange(frame.tick,site.owner,'built',site.kind,site.x,site.y,site.x,site.y,true);
+    for(const [key,site] of previous)if(!current.has(key))addChange(frame.tick,site.owner,'lost',site.kind,site.x,site.y,site.x,site.y,true);
+    previous=current;
+  }
+}
+// Keep observed state separate from construction events. Unknown fields in an
+// old frame must never turn into zero workers, enabled production, or idle work.
+const masonrySites=new Map();
+const masonryAddress=(owner,x,y)=>[owner,x,y].join('/');
+for(const site of sites.values())if(site.kind<0 && site.x===site.sx && site.y===site.sy)masonrySites.set(masonryAddress(site.owner,site.x,site.y),site);
+function observeMasonry(tick,owner,kind,x,y,height=null,direction=null,typed=false){
+  let site=masonrySites.get(masonryAddress(owner,x,y));
+  if(kind===0){
+    const targets=site?[site]:Array.from(masonrySites.values()).filter(s=>s.x===x && s.y===y && (owner===0 || s.owner===owner));
+    for(const target of targets){if(constructionAt(target,tick).built)addChange(tick,target.owner,'lost',target.kind,x,y,x,y,true);(target.masonrySamples ||= []).push({tick,kind:0,height:null,direction:null,typed:false});}return;
+  }
+  if(!site){const key=siteKey({owner,kind,x,y,sx:x,sy:y});site=sites.get(key);if(!site){addChange(tick,owner,'built',kind,x,y,x,y,true);site=sites.get(key);}masonrySites.set(masonryAddress(owner,x,y),site);}
+  if(!constructionAt(site,tick).built)addChange(tick,owner,'built',site.kind,x,y,x,y,true);
+  (site.masonrySamples ||= []).push({tick,kind,height:knownNumber(height)?height:null,direction:knownNumber(direction)&&direction<=3?direction:null,typed});
+}
+for(const row of (match.masonryChanges || []).slice().sort((a,b)=>a[0]-b[0]))if(Array.isArray(row)&&row.length>=5){
+  const [tick,owner,kind,x,y,height,direction]=row;observeMasonry(tick,owner,kind,x,y,height,direction,row.length>=7);
+}
+let previousMasonry=new Map();
+for(const frame of frames){
+  if(Array.isArray(frame.masonry)){
+    const current=new Map();
+    for(const row of frame.masonry)if(Array.isArray(row)&&row.length>=4){const [owner,kind,x,y,height,direction]=row;current.set(masonryAddress(owner,x,y),row);observeMasonry(frame.tick,owner,kind,x,y,height,direction,row.length>=6);}
+    for(const [key,row] of previousMasonry)if(!current.has(key))observeMasonry(frame.tick,row[0],0,row[2],row[3]);previousMasonry=current;
+  }
+  for(const row of frame.buildingStates || [])if(Array.isArray(row)&&row.length>=5){
+    const [owner,kind,x,y]=row,key=siteKey({owner,kind,x,y,sx:x,sy:y});
+    if(!sites.has(key))addChange(frame.tick,owner,'built',kind,x,y,x,y,true);
+    const site=sites.get(key);(site.buildingSamples ||= []).push({tick:frame.tick,row});
+  }
+  for(const [owner,kind,x,y] of frame.buildings || []){
+    const key=siteKey({owner,kind,x,y,sx:x,sy:y});if(!sites.has(key))addChange(frame.tick,owner,'built',kind,x,y,x,y,true);
+  }
+}
+changes.sort((a,b)=>a.tick-b.tick);
+for(const site of sites.values())site.changes.sort((a,b)=>a.tick-b.tick);
+for(const site of sites.values())for(const field of ['masonrySamples','buildingSamples'])site[field]?.sort((a,b)=>a.tick-b.tick);
+function masonrySampleAt(site,tick){return site.masonrySamples?.filter(sample=>sample.tick<=tick).at(-1) || null;}
+function masonryAt(site,tick){const sample=masonrySampleAt(site,tick);return sample?.kind===0?null:sample;}
+function lastMasonryAt(site,tick){return site.masonrySamples?.filter(sample=>sample.tick<=tick && sample.kind!==0).at(-1) || null;}
+function siteKindAt(site,tick){return masonryAt(site,tick)?.kind ?? lastMasonryAt(site,tick)?.kind ?? site.kind;}
+function siteNameAt(site,tick){const data=masonryAt(site,tick) || lastMasonryAt(site,tick),kind=siteKindAt(site,tick);return kind===-25 && (!data?.typed || data.height===null) ? 'Stone wall · subtype unrecorded' : masonryNames.get(kind) || kindName(kind);}
+function constructionAt(site,tick){
+  const history=site.changes.filter(entry=>entry.tick<=tick);
+  let planned=false,built=false,last=null;
+  for(const entry of history){
+    if(entry.what==='plan')planned=true;
+    if(entry.what==='cancel')planned=false;
+    if(entry.what==='built')built=true;
+    if(entry.what==='lost')built=false;
+    last=entry;
+  }
+  return {planned,built,last,history};
+}
+const formationOrders=(match.formationOrders || []).filter(order=>Array.isArray(order.units)).sort((a,b)=>a.tick-b.tick);
+const productionGoals=match.productionGoals || [];
+const statusText=entry=>entry.what==='plan'?'Plan recorded':entry.what==='cancel'?'Plan cancelled':entry.what==='digging'?'Excavation observed':entry.what==='lost'?(entry.sampled?'First absent in sample':'Loss observed'):(entry.sampled?'First seen in sample':'Built observed');
+document.querySelector('#recording-note').textContent=hasConstruction ? 'Scrub to compare plans and observed construction. Filled blue tiles are dug moat; outlined plans do not prove digging. Select a site for its observed state, workers and history.' : 'Historic recording. Building appearances and absences come from sampled frames. Unrecorded wall subtypes, workplace fields and worker activities are shown as unavailable.';
+document.querySelector('#order-note').textContent=formationOrders.length ? 'Latest order per lord is drawn for 1,800 ticks. Select an order to inspect its starting positions and destination.' : 'Formation orders were not recorded in this match.';
+let selectedSite=null,selectedOrder=null,hitSites=[],zoom=1;
+function goTick(tick){
+  if(!frames.length || !Number.isFinite(tick))return;
+  cursorOverride=Math.max(model.firstTick,Math.min(model.lastTick,tick));
+  position=Math.max(0,atOrBefore(frames,cursorOverride));scrub.value=cursorOverride;draw();
+}
+function drawConstruction(frame,X,Y,scale){
+  hitSites=[];
+  for(const site of sites.values()){
+    if(!ownerAllowed(site.owner) || site.kind<0 && !layer('masonry'))continue;
+    if(X(Math.max(site.x,site.sx)+7)<0 || X(Math.min(site.x,site.sx)-7)>view.w || Y(Math.max(site.y,site.sy)+7)<0 || Y(Math.min(site.y,site.sy)-7)>view.h)continue;
+    const state=constructionAt(site,frame.tick),lost=!state.built && state.history.some(entry=>entry.what==='lost');
+    const planned=state.planned && !state.built && layer('plans');
+    if(!state.built && !planned && !(lost && layer('losses')))continue;
+    const kind=siteKindAt(site,frame.tick),masonry=masonryAt(site,frame.tick);
+    const size=kind<0?Math.max(3,Math.min(18,scale*1.4)):kind>=74 && kind<=78?Math.max(12,Math.min(30,scale*5)):5;
+    const footprint=towerFootprints.get(kind) || 1;
+    const px=X(site.x+(footprint-1)/2),py=Y(site.y+(footprint-1)/2),ex=X(site.sx),ey=Y(site.sy);
+    ctx.strokeStyle=site.kind===-1 && state.built?'#65b6d6':sides[site.owner] || '#e4ddd0';ctx.fillStyle=ctx.strokeStyle;
+    ctx.globalAlpha=lost?.35:state.built?.7:.9;ctx.lineWidth=selectedSite===site.key?2.4:1;
+    ctx.setLineDash(planned?[3,3]:[]);
+    if(site.x!==site.sx || site.y!==site.sy){ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(ex,ey);ctx.stroke();}
+    if(kind<0 || kind>=74 && kind<=78)drawFortification(ctx,kind,px,py,size,{color:sides[site.owner] || '#e4ddd0',planned:!state.built,direction:masonry?.direction,unknownSubtype:kind===-25 && (!masonry?.typed || masonry.height===null)});
+    else if(state.built)ctx.fillRect(px-size/2,py-size/2,size,size);
+    else ctx.strokeRect(px-size/2-1,py-size/2-1,size+2,size+2);
+    if(lost){ctx.beginPath();ctx.moveTo(px-3,py-3);ctx.lineTo(px+3,py+3);ctx.moveTo(px+3,py-3);ctx.lineTo(px-3,py+3);ctx.stroke();}
+    hitSites.push({key:site.key,x:px,y:py,size:Math.max(7,size),left:X(site.x-.5),right:X(site.x+footprint-.5),top:Y(site.y-.5),bottom:Y(site.y+footprint-.5)});
+  }
+  ctx.setLineDash([]);ctx.globalAlpha=1;
+}
+function ordersAt(tick){
+  if(selectedOrder && selectedOrder.tick<=tick && ownerAllowed(selectedOrder.seat))return [selectedOrder];
+  const latest=new Map();
+  for(const order of formationOrders)if(order.tick<=tick && tick-order.tick<=1800 && ownerAllowed(order.seat))latest.set(order.seat,order);
+  return Array.from(latest.values());
+}
+function drawFormationOrders(frame,X,Y){
+  if(!layer('orders'))return;
+  for(const order of ordersAt(frame.tick)){
+    if(!order.units.length)continue;
+    const x=order.units.reduce((sum,unit)=>sum+unit[2],0)/order.units.length;
+    const y=order.units.reduce((sum,unit)=>sum+unit[3],0)/order.units.length;
+    ctx.strokeStyle=sides[order.seat] || '#e4ddd0';ctx.fillStyle=ctx.strokeStyle;ctx.lineWidth=1.4;ctx.globalAlpha=.75;ctx.setLineDash([5,4]);
+    ctx.beginPath();ctx.moveTo(X(x),Y(y));ctx.lineTo(X(order.x),Y(order.y));ctx.stroke();ctx.setLineDash([]);
+    const angle=Math.atan2(Y(order.y)-Y(y),X(order.x)-X(x));
+    ctx.beginPath();ctx.moveTo(X(order.x),Y(order.y));ctx.lineTo(X(order.x)-8*Math.cos(angle-.5),Y(order.y)-8*Math.sin(angle-.5));ctx.lineTo(X(order.x)-8*Math.cos(angle+.5),Y(order.y)-8*Math.sin(angle+.5));ctx.closePath();ctx.fill();
+    const ids=new Set(order.units.map(unit=>unit[0]));
+    for(const unit of order.units)ctx.strokeRect(X(unit[2])-3,Y(unit[3])-3,6,6);
+    const observed=(frame.unitTick>=order.tick ? frame.troops || [] : []).filter(unit=>unit[0]===order.seat && unit.length>4 && ids.has(unit[4]));
+    for(const unit of observed){ctx.beginPath();ctx.arc(X(unit[2]),Y(unit[3]),4,0,2*Math.PI);ctx.stroke();}
+    ctx.font='11px Segoe UI, sans-serif';ctx.textAlign='left';ctx.fillText(order.name+(observed.length?' · '+observed.length+' observed':''),X(order.x)+7,Y(order.y)-6);
+  }
+  ctx.globalAlpha=1;
+}
+function historyButton(text,callback){const row=document.createElement('li'),button=document.createElement('button');button.textContent=text;button.type='button';button.onclick=callback;row.append(button);return row;}
+function fact(list,label,value){const item=document.createElement('div'),term=document.createElement('dt'),detail=document.createElement('dd');term.textContent=label;detail.textContent=value;item.append(term,detail);list.append(item);}
+function siteSnapshot(site,frame){
+  const observation=site.buildingSamples?.filter(sample=>sample.tick<=frame.tick).at(-1) || null;
+  const current=observation?.tick===frame.tick;
+  const row=observation?.row || null;
+  const workerData=current && workplaceId(row?.[4]) && Array.isArray(frame.workerStates);
+  const workers=workerData?frame.workerStates.filter(worker=>worker.length>=7 && worker[0]===site.owner && workplaceId(worker[5]) && worker[5]===row[4]):null;
+  return {row,current,tick:observation?.tick ?? null,workers};
+}
+function describeWorker(worker){
+  const label=workerLabel(worker[6]);
+  return workerRole(worker[1])+' · '+(label || (knownNumber(worker[6])?'raw state '+worker[6]+' (unverified)':'activity unavailable'))+
+    ' · '+worker[2]+', '+worker[3]+' · worker #'+worker[4]+' · '+(workplaceId(worker[5])?'workplace #'+worker[5]:'workplace unavailable')+
+    (knownNumber(worker[7])?' · action '+worker[7]+' (raw)':'')+(knownNumber(worker[8]) && worker[8]>0?' · carrying '+worker[8]+' (recorded quantity)':'');
+}
+function updateWorkforce(frame){
+  const list=document.querySelector('#workforce-list'),summary=document.querySelector('#workforce-summary');list.replaceChildren();
+  if(!Array.isArray(frame.workerStates)){summary.textContent='Individual worker observations were not recorded in this frame. Campfire totals, if recorded, remain in the match statistics.';return;}
+  const scope=document.querySelector('#worker-scope').value || 'free',query=document.querySelector('#worker-search').value.trim().toLowerCase();
+  const selected=sites.get(selectedSite),selectedData=selected?siteSnapshot(selected,frame):null;
+  if(scope==='selected' && !(selected && selectedData?.current && workplaceId(selectedData.row?.[4]))){summary.textContent=selected?'Worker assignments unavailable for the selected site at this frame.':'Select a workplace on the map or in the site selector.';return;}
+  const all=frame.workerStates.filter(worker=>Array.isArray(worker) && worker.length>=7 && ownerAllowed(worker[0]));
+  const shown=all.filter(worker=>{
+    if(scope==='free' && !(worker[1]===1 || !workplaceId(worker[5]) || workerLabel(worker[6])?.toLowerCase().includes('campfire')))return false;
+    if(scope==='selected' && !(selected && selectedData?.current && workplaceId(selectedData.row?.[4]) && worker[0]===selected.owner && worker[5]===selectedData.row[4]))return false;
+    return !query || (lordName(worker[0])+' '+describeWorker(worker)).toLowerCase().includes(query);
+  });
+  summary.textContent=shown.length+' of '+all.length+' recorded people match this view · '+formatTick(frame.sampledTick ?? frame.tick)+'. Missing workplace IDs do not establish unemployment.';
+  if(shown.length>150)summary.textContent+=' Showing the first 150; narrow the search to find someone else.';
+  for(const worker of shown.slice(0,150)){const item=document.createElement('li');item.textContent=lordName(worker[0])+' · '+describeWorker(worker);list.append(item);}
+  if(scope==='selected' && !selected)summary.textContent='Select a workplace on the map or in the site selector.';
+}
+function updateInspector(site,frame){
+  const panel=document.querySelector('#site-inspector');panel.hidden=!site;
+  const timeline=document.querySelector('#site-scrub');timeline.max=Math.max(0,frames.length-1);timeline.value=position;timeline.disabled=!site || !frames.length;
+  document.querySelector('#site-previous').disabled=!site || position===0;document.querySelector('#site-next').disabled=!site || position===frames.length-1;
+  document.querySelector('#site-time').textContent=site?formatTick(frame.tick):'Select a site to view its history.';
+  if(!site)return;
+  const state=constructionAt(site,frame.tick),kind=siteKindAt(site,frame.tick),currentMasonry=masonryAt(site,frame.tick),name=siteNameAt(site,frame.tick);
+  const cleared=masonrySampleAt(site,frame.tick)?.kind===0,masonry=currentMasonry || (cleared?lastMasonryAt(site,frame.tick):null);
+  document.querySelector('#site-name').textContent=name+(cleared?' · last observed subtype':'');
+  document.querySelector('#site-position').textContent=lordName(site.owner)+' · '+site.x+', '+site.y+' · '+(kind<0?'Masonry kind ':'Structure type ')+kind;
+  document.querySelector('#site-status').textContent=state.built?'Observed built':state.planned?'Planned · not confirmed built':state.last?'Absent in this observation':'Not yet observed';
+  illustrate(document.querySelector('#site-art'),kind,name,{planned:!state.built,direction:masonry?.direction,unknownSubtype:kind===-25 && (!masonry?.typed || masonry.height===null)});
+  const facts=document.querySelector('#site-facts');facts.replaceChildren();
+  if(kind<0){
+    const latest=masonrySampleAt(site,frame.tick);
+    fact(facts,'Height above ground'+(cleared?' · last observed':''),masonry?.height!==null && masonry?.height!==undefined ? masonry.height+' native height units':'Unavailable · not recorded');
+    if(kind===-27){fact(facts,'Uphill direction'+(cleared?' · last observed':''),masonry?.direction!==null && masonry?.direction!==undefined ? ['North ↑','East →','South ↓','West ←'][masonry.direction] : 'Unavailable · not recorded');
+      if(site.x!==site.sx || site.y!==site.sy)fact(facts,'Recorded plan extent',site.x+', '+site.y+' to '+site.sx+', '+site.sy+' · uphill direction not inferred');}
+    document.querySelector('#site-freshness').textContent=latest?.kind===0 ? 'Tile cleared at '+formatTick(latest.tick)+' · subtype and height above are the last observed values.' :
+      masonry ? 'Masonry last changed at '+formatTick(masonry.tick)+' · retained observation at '+formatTick(frame.tick) : 'No masonry subtype or height observation was recorded at this tick.';
+    document.querySelector('#worker-summary').textContent='Worker assignments are not available for individual fortification tiles.';
+    document.querySelector('#worker-activity').textContent='Excavation activity is not inferred from a moat plan.';
+    document.querySelector('#worker-list').replaceChildren();return;
+  }
+  const data=siteSnapshot(site,frame),row=data.row;
+  fact(facts,'Workplace ID',workplaceId(row?.[4])?'#'+row[4]:'Unavailable · not recorded');
+  if(workplaceId(row?.[10]))fact(facts,'Building serial','#'+row[10]);
+  const age=data.current?'':' · last recorded';
+  fact(facts,'Health'+age,knownNumber(row?.[5]) ? row[5].toLocaleString()+(knownNumber(row[9]) && row[9]>0?' / '+row[9].toLocaleString()+' ('+Math.round(row[5]/row[9]*100)+'%)':' recorded units'):'Unavailable · not recorded');
+  const disabled=row?.[6];fact(facts,'Workplace status'+age,disabled===true || disabled===1?'Industry sleeping (disabled)':disabled===false || disabled===0?'Industry awake · activity unconfirmed':'Unavailable · not recorded');
+  fact(facts,'Staff assigned / capacity'+age,(knownNumber(row?.[7])?row[7]:'Unknown')+' / '+(knownNumber(row?.[8])?row[8]:'Unknown'));
+  if(row?.[11]===1)fact(facts,'Supplies'+age,'Waiting for resources · shortage recorded');
+  document.querySelector('#site-freshness').textContent=data.tick===null?'Workplace details unavailable · this recording has no supported state for this site.':
+    (data.current?'Observed at ':'Last recorded at ')+formatTick(data.tick)+' · '+(frame.tick-data.tick)+' ticks old'+(!data.current?' · current workplace state unavailable':'');
+  const workers=document.querySelector('#worker-list');workers.replaceChildren();
+  if(data.workers===null){document.querySelector('#worker-summary').textContent='Worker tracking unavailable for this site at this tick.';document.querySelector('#worker-activity').textContent='Older or incomplete data does not establish idle, walking or working counts.';return;}
+  document.querySelector('#worker-summary').textContent=data.workers.length+' linked '+(data.workers.length===1?'worker':'workers')+' observed at '+formatTick(frame.tick)+'. Assigned staffing is separate from observed activity.';
+  const activity=new Map(),unknown=new Map();
+  for(const worker of data.workers){const label=workerLabel(worker[6]);const counts=label?activity:unknown;const key=label || (knownNumber(worker[6])?'Raw state '+worker[6]+' · unverified':'State unavailable');counts.set(key,(counts.get(key)||0)+1);
+    const entry=document.createElement('li');entry.textContent=describeWorker(worker);workers.append(entry);}
+  document.querySelector('#worker-activity').textContent=[...activity,...unknown].map(([label,count])=>label+': '+count).join(' · ') || 'No linked workers observed. Activity counts require verified state labels.';
+}
+function updateHistory(frame){
+  const siteFeed=document.querySelector('#site-history');siteFeed.replaceChildren();
+  const site=sites.get(selectedSite);
+  if(site && ownerAllowed(site.owner)){
+    const state=constructionAt(site,frame.tick);
+    document.querySelector('#selection').textContent=lordName(site.owner)+' · '+siteNameAt(site,frame.tick)+' at '+site.x+','+site.y+' · '+(state.built?'standing in the observation':state.planned?'active plan':state.last?'absent in the observation':'before the first recorded change');
+    const timelineItems=state.history.map(entry=>({tick:entry.tick,text:statusText(entry)}));
+    const samples=(site.buildingSamples || []).filter(sample=>sample.tick<=frame.tick).slice(-12).reverse();
+    for(const sample of samples)timelineItems.push({tick:sample.tick,text:'Workplace observation · staff '+(knownNumber(sample.row[7])?sample.row[7]:'unknown')+' / '+(knownNumber(sample.row[8])?sample.row[8]:'unknown')});
+    for(const sample of (site.masonrySamples || []).filter(sample=>sample.tick<=frame.tick).slice(-12).reverse())timelineItems.push({tick:sample.tick,text:(sample.kind===0?'Tile cleared':siteNameAt(site,sample.tick))+(sample.direction===null?'':' · uphill '+['N','E','S','W'][sample.direction])});
+    for(const item of timelineItems.sort((a,b)=>b.tick-a.tick))siteFeed.append(historyButton(formatTick(item.tick)+' · '+item.text,()=>{stop();goTick(item.tick);}));
+  } else document.querySelector('#selection').textContent='Click a building, plan or construction entry.';
+  updateInspector(site && ownerAllowed(site.owner)?site:null,frame);
+  const picker=document.querySelector('#site-picker'),pickerKey=[ownerFilter.value,sites.size,selectedSite,site?siteNameAt(site,frame.tick):''].join('|');
+  if(picker.dataset.cacheKey!==pickerKey){picker.dataset.cacheKey=pickerKey;picker.replaceChildren();const blank=document.createElement('option');blank.value='';blank.textContent='Select a site';picker.append(blank);
+    for(const choice of Array.from(sites.values()).filter(s=>ownerAllowed(s.owner) && (s.kind>0 || s.key===selectedSite))){const option=document.createElement('option');option.value=choice.key;option.textContent=lordName(choice.owner)+' · '+siteNameAt(choice,frame.tick)+' · '+choice.x+', '+choice.y;picker.append(option);}}
+  picker.value=selectedSite || '';
+  const feed=document.querySelector('#construction-feed');feed.replaceChildren();
+  for(const entry of changes.filter(entry=>entry.tick<=frame.tick && ownerAllowed(entry.owner) && (entry.kind>0 || layer('masonry'))).slice(-7).reverse()){
+    const row=historyButton(formatTick(entry.tick)+' · '+kindName(entry.kind)+' '+entry.x+','+entry.y+' · '+statusText(entry),()=>{selectedSite=entry.key;stop();goTick(entry.tick);});row.style.color=sides[entry.owner];feed.append(row);
+  }
+  if(!feed.childElementCount){const row=document.createElement('li');row.textContent='No construction observations yet.';feed.append(row);}
+  const muster=(match.guardMusters || []).filter(m=>m.tick<=frame.tick && ownerAllowed(m.seat)).slice(-1)[0];
+  const note=document.querySelector('#guard-note');
+  if(muster){
+    const ids=new Set(muster.units.map(u=>u[0]));
+    const observed=(frame.unitTick!==undefined && frame.unitTick<muster.tick?[]:frame.troops || []).filter(u=>u[0]===muster.seat && ids.has(u[4]));
+    const near=observed.filter(u=>Math.max(Math.abs(u[2]-muster.x),Math.abs(u[3]-muster.y))<=30).length;
+    note.textContent=lordName(muster.seat)+' reserved '+ids.size+' at '+formatTick(muster.tick)+'. In this frame: '+near+' within 30 tiles of the keep, '+(observed.length-near)+' farther away, '+(ids.size-observed.length)+' no longer observed.';
+  } else note.textContent=match.guardMusters?'No recorded siege muster yet for the selected lord.':'Individual guard assignments were not recorded in this match.';
+  const orders=document.querySelector('#order-feed');orders.replaceChildren();
+  for(const order of formationOrders.filter(order=>order.tick<=frame.tick && ownerAllowed(order.seat)).slice(-5).reverse())orders.append(historyButton(formatTick(order.tick)+' · '+lordName(order.seat)+' · '+order.name+' · '+order.units.length+' troops',()=>{selectedOrder=order;stop();goTick(order.tick);}));
+  const goals=document.querySelector('#goals');goals.replaceChildren();
+  const targets=new Map();
+  for(const [tick,owner,kind,count] of productionGoals)if(tick<=frame.tick && ownerAllowed(owner))targets.set(owner+'/'+kind,{owner,kind,count});
+  for(const goal of targets.values()){
+    const row=document.createElement('tr');
+    for(const value of [lordName(goal.owner),kindName(goal.kind),goal.count,(frame.buildings || []).filter(building=>building[0]===goal.owner && building[1]===goal.kind).length]){const cell=document.createElement('td');cell.textContent=value;row.append(cell);}goals.append(row);
+  }
+  if(!targets.size){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=4;cell.textContent=productionGoals.length?'No production targets at this tick.':'Production targets were not recorded.';row.append(cell);goals.append(row);}
+}
+const $=id=>document.querySelector('#'+id);
+function setCamera(x,y){cameraX=Math.min(mapInfo?.width-1 || Math.max(799,x1),Math.max(Math.min(0,x0),x));cameraY=Math.min(mapInfo?.height-1 || Math.max(799,y1),Math.max(Math.min(0,y0),y));}
+function zoomAt(factor,px=view?.w/2,py=view?.h/2){
+  if(!view)return;
+  const previous=zoom;zoom=Math.min(128,Math.max(1,zoom*factor));
+  const ratio=1-previous/zoom;
+  setCamera(cameraX+(px-view.w/2)*ratio/view.scale,cameraY+(py-view.h/2)*ratio/view.scale);
+  draw(true);
+}
+canvas.addEventListener('wheel',event=>{event.preventDefault();const b=canvas.getBoundingClientRect();zoomAt(Math.exp(Math.max(-1,Math.min(1,-event.deltaY*.0025))),event.clientX-b.left,event.clientY-b.top);},{passive:false});
+canvas.addEventListener('pointerdown',event=>{if(!view || event.button!==0)return;drag={id:event.pointerId,x:event.clientX,y:event.clientY,cx:cameraX,cy:cameraY};dragged=false;canvas.setPointerCapture(event.pointerId);});
+canvas.addEventListener('pointermove',event=>{if(!drag || event.pointerId!==drag.id)return;
+  const dx=event.clientX-drag.x,dy=event.clientY-drag.y;if(Math.hypot(dx,dy)<3 && !dragged)return;
+  dragged=true;setCamera(drag.cx-dx/view.scale,drag.cy-dy/view.scale);draw(true);
+});
+for(const type of ['pointerup','pointercancel','lostpointercapture'])canvas.addEventListener(type,event=>{if(drag?.id===event.pointerId)drag=null;});
+canvas.addEventListener('click',event=>{
+  if(!view || dragged){dragged=false;return;}
+  const bounds=canvas.getBoundingClientRect(),x=event.clientX-bounds.left,y=event.clientY-bounds.top;
+  tile={x:Math.round(cameraX+(x-view.w/2)/view.scale),y:Math.round(cameraY+(y-view.h/2)/view.scale)};
+  const exact=hitSites.filter(s=>x>=s.left && x<s.right && y>=s.top && y<s.bottom);
+  selectedSite=exact.sort((a,b)=>Math.hypot(a.x-x,a.y-y)-Math.hypot(b.x-x,b.y-y))[0]?.key || null;
+  const occupied=footprintAt(tile.x,tile.y,clockTick());
+  if(occupied?.site && ownerAllowed(occupied.site.owner))selectedSite=occupied.site.key;
+  follow=null;selectedEntity=selectedSite || '';draw();
+});
+const observationTicks=[...new Set([...frames.map(f=>f.tick),...(model.tactical?.chunks||[]).flatMap(c=>[c.tick,...c.samples.map(s=>s.tick)])])].sort((a,b)=>a-b);
+function stepObservation(direction){
+  const t=clockTick(),i=atOrBefore(observationTicks,t,n=>n),next=direction>0?i+1:observationTicks[i]===t?i-1:i;
+  if(next>=0 && next<observationTicks.length){stop();goTick(observationTicks[next]);}
+}
+$('prev-observation').onclick=()=>stepObservation(-1);$('next-observation').onclick=()=>stepObservation(1);
+canvas.addEventListener('keydown',e=>{
+  if(!view)return;const distance=48/view.scale;
+  if(e.key==='ArrowLeft')setCamera(cameraX-distance,cameraY);
+  else if(e.key==='ArrowRight')setCamera(cameraX+distance,cameraY);
+  else if(e.key==='ArrowUp')setCamera(cameraX,cameraY-distance);
+  else if(e.key==='ArrowDown')setCamera(cameraX,cameraY+distance);
+  else if(e.key==='+' || e.key==='=')zoomAt(2);
+  else if(e.key==='-')zoomAt(.5);
+  else if(e.key==='Enter'){tile={x:Math.round(cameraX),y:Math.round(cameraY)};selectedEntity='';draw();}
+  else if(e.key===' '){timer?stop():start();}
+  else return;e.preventDefault();draw(true);
+});
+let selectedEntity='',entityChoices=[],follow=null;
+$('track-unit').onclick=()=>{if(follow){follow=null;}else{const chosen=entityChoices.find(c=>c.key===selectedEntity);if(chosen?.unit?.[4]!=null)follow={owner:chosen.unit[0],id:chosen.unit[4]};}draw();};
+function inspectTile(f){
+  $('tile-inspector').hidden=!tile;
+  const dims=mapInfo?('Loaded map '+mapInfo.loadedSize+' · native '+mapInfo.width+' × '+mapInfo.height):'Map dimensions unrecorded · showing sampled extent';
+  $('map-coverage').textContent=dims+(model.group?(model.native?' · shared native clock':' · manually aligned legacy steps'):'')+
+    (model.hasWorld?'':' · battlefield recording unavailable')+(mapInfo?.footprintSource?' · expected footprint; coverage marks observed tiles':'');
+  $('cursor-meta').textContent=(model.native?'Native clock':'Recorded step')+' · '+(Number.isFinite(f.sampledTick)?'world sample '+formatTick(f.sampledTick):'no world sample')+
+    (Number.isFinite(f.unitTick)?' · unit sample '+formatTick(f.unitTick):'')+(f.gap?' · Tactical detail gap: '+f.gap.reason:'')+(f.worldEnded?' · Battlefield recording ended at '+formatTick(model.worldEnd):'');
+  if(!tile)return;
+  const {x,y}=tile,range=playableRows.get(y),knownOutside=playableRows.size && (!range || x<range[0] || x>=range[1]);
+  const land=terrainAt(terrainRows,x,y,f.tick),coverage=terrainAt(coverageRows,x,y,f.tick);
+  const walls=[...masonrySites.values()].filter(s=>s.x===x && s.y===y).map(s=>masonrySampleAt(s,f.tick)).filter(Boolean).sort((a,b)=>b.tick-a.tick);
+  const wall=walls.find(w=>w.tick===walls[0]?.tick && w.kind!==0) || walls[0];
+  $('tile-name').textContent='Tile '+x+', '+y;
+  const occupied=footprintAt(x,y,f.tick);
+  const wallSite=[...sites.values()].find(s=>s.x===x && s.y===y && s.kind<0 && constructionAt(s,f.tick).built);
+  let state='Wall coverage unknown';
+  if(knownOutside)state='Outside the expected playable footprint';
+  else if(land?.[4]===-1 && land[0]>=(coverage?.[0]??-1) && land[0]>=(wall?.tick??-1))state='Unknown · latest terrain survey could not read this tile';
+  else if(wall?.kind || wallSite)state='Observed '+(wallSite?siteNameAt(wallSite,f.tick):masonryNames.get(wall.kind) || 'masonry');
+  else if(land?.[4]===7)state='Observed masonry';
+  else if(occupied || land?.[4]===6)state='Observed building footprint';
+  else if(land?.[4]===8)state='Observed moat';
+  else if(coverage || wall?.kind===0)state='Observed wall-free at '+formatTick(Math.max(coverage?.[0]??0,wall?.tick??0))+' · passage unverified';
+  $('tile-state').textContent=state+(land && land[4]>=0?' · '+(model.terrain.legend?.[land[4]] || 'terrain '+land[4])+(Number.isFinite(land[5])?' · height '+land[5]:'')+' at '+formatTick(land[0]):'');
+  entityChoices=[];
+  if(occupied && (!occupied.site || ownerAllowed(occupied.site.owner))){
+    const s=occupied.site;
+    entityChoices.push({key:s?.key || 'footprint/'+occupied.id,label:s?siteNameAt(s,f.tick)+' · '+lordName(s.owner):'Building footprint #'+occupied.id,
+      site:s,text:'Native structure #'+occupied.id+' observed on this tile at '+formatTick(occupied.survey)+(s?' · '+kindName(s.kind)+' type '+s.kind+' at '+s.x+', '+s.y+(occupied.exact?' · identity verified':' · identity last sampled at '+formatTick(occupied.identityTick)):' · building identity at this survey unavailable')});
+  }
+  for(const row of f.troops || [])if(row[2]===x && row[3]===y && ownerAllowed(row[0])){
+    const ord=formationOrders.filter(o=>o.seat===row[0] && o.tick<=f.tick && row[4]!=null && o.units.some(u=>u[0]===row[4])).at(-1);
+    entityChoices.push({key:'unit/'+row[0]+'/'+(row[4]??entityChoices.length),unit:row,label:unitName(row[1])+' · '+lordName(row[0]),text:'Native type '+row[1]+(row[4]!=null?' · serial #'+row[4]:' · serial unavailable')+' · '+formatTick(f.unitTick)+(Number.isFinite(row[5])?' · health '+row[5]+(Number.isFinite(row[6])?' / '+row[6]:''):'')+(Number.isFinite(row[7])?' · elevation '+row[7]:'')+(ord?' · '+ord.name+' ordered to '+ord.x+', '+ord.y+' at '+formatTick(ord.tick):'')});
+  }
+  for(const row of f.workerStates || [])if(row[2]===x && row[3]===y && ownerAllowed(row[0]))entityChoices.push({key:'worker/'+row[4],label:workerRole(row[1])+' · '+lordName(row[0]),text:describeWorker(row)+' · '+formatTick(f.sampledTick)});
+  for(const s of sites.values()){
+    const width=towerFootprints.get(s.kind) || 1;if(x<s.x || y<s.y || x>=s.x+width || y>=s.y+width || !ownerAllowed(s.owner))continue;
+    if(occupied?.site?.key===s.key)continue;
+    const st=constructionAt(s,f.tick);if(!st.built && !st.planned && !layer('losses'))continue;
+    entityChoices.push({key:s.key,label:siteNameAt(s,f.tick)+' · '+lordName(s.owner),text:'Native type '+s.kind+' · '+(st.built?'observed built':st.planned?'planned':'historical site')+' · origin '+s.x+', '+s.y+(s.kind>0 && !towerFootprints.has(s.kind) && !occupied?' · footprint extent unrecorded':''),site:s});
+  }
+  for(const order of ordersAt(f.tick)){
+    if(order.x!==x || order.y!==y)continue;
+    const roster=new Set(order.units.map(u=>u[0]));
+    const seen=f.unitTick>=order.tick?(f.troops||[]).filter(u=>u[0]===order.seat && roster.has(u[4])):[];
+    const atDestination=seen.filter(u=>u[2]===x && u[3]===y).length;
+    entityChoices.push({key:'order/'+order.seat+'/'+order.tick,order,label:'Order · '+order.name,text:
+      lordName(order.seat)+' issued '+order.name+' at '+formatTick(order.tick)+' to '+roster.size+' units. '+seen.length+' observed after the order; '+atDestination+' on the target tile.'});
+  }
+  const picker=$('entity-picker');picker.replaceChildren();
+  for(const row of entityChoices)addOption(picker,row.key,row.label);
+  const current=entityChoices.find(c=>c.key===selectedEntity) || entityChoices[0];
+  picker.disabled=!current;picker.value=current?.key || '';selectedEntity=current?.key || '';
+  $('entity-detail').textContent=(current?.text || 'No occupants recorded on this tile at the available sample.')+(follow && !f.troops.some(r=>r[0]===follow.owner && r[4]===follow.id)?' · Followed unit #'+follow.id+' is absent from the available sample.':'');
+  $('track-unit').hidden=!follow && current?.unit?.[4]==null;$('track-unit').textContent=follow?'Stop following #'+follow.id:'Follow unit';
+}
+$('entity-picker').onchange=e=>{selectedEntity=e.target.value;const item=entityChoices.find(c=>c.key===selectedEntity);follow=null;if(item?.site)selectedSite=item.site.key;if(item?.order)selectedOrder=item.order;draw();};
+ownerFilter.onchange=()=>{selectedOrder=null;selectedSite=null;follow=null;draw();};
+document.querySelector('#site-picker').onchange=event=>{selectedSite=event.target.value || null;stop();draw();};
+document.querySelector('#site-scrub').oninput=event=>{stop();go(Number(event.target.value));};
+document.querySelector('#site-previous').onclick=()=>{stop();go(position-1);};
+document.querySelector('#site-next').onclick=()=>{stop();go(position+1);};
+document.querySelector('#worker-scope').onchange=()=>{if(frames.length)updateWorkforce(frames[position]);};
+document.querySelector('#worker-search').oninput=()=>{if(frames.length)updateWorkforce(frames[position]);};
+document.querySelector('#zoom-in').onclick=()=>zoomAt(2);
+document.querySelector('#zoom-out').onclick=()=>zoomAt(.5);
+document.querySelector('#fit-map').onclick=()=>{zoom=1;setCamera((x0+x1)/2,(y0+y1)/2);draw(true);};
+for(const id of ['plans','masonry','losses','orders'])document.querySelector('#show-'+id).onchange=draw;
+
+function addOption(select,value,label){const opt=document.createElement('option');opt.value=value;opt.textContent=label;select.append(opt);}
+const econSeat=$('econ-seat'),econMetric=$('econ-metric'),graph=$('economy-graph'),decisionSeat=$('decision-seat');
+for(const p of players){addOption(econSeat,p.seat,p.name);addOption(decisionSeat,p.seat,p.name);}
+econSeat.value=String(recordingSeat);decisionSeat.value='all';
+const signed=n=>n>0?'+'+n.toLocaleString():n.toLocaleString();
+const humanize=key=>key.replace(/([a-z])([A-Z])/g,'$1 $2').replace(/^./,s=>s.toUpperCase());
+const metrics=new Map(),seriesCache=new Map();
+function metric(key,label,read,rate=false){metrics.set(key,{label,read,rate});}
+for(const [key,label] of Object.entries({gold:'Gold balance',food:'Food stock',popularity:'Current popularity',upcomingPopularity:'Upcoming popularity change',taxRate:'Tax bracket',taxAmount:'Projected monthly tax',rations:'Ration setting',population:'Population',housing:'Housing',idle:'Available peasants',observedGoldIn:'Observed gold inflow',observedGoldOut:'Observed gold outflow',observedFoodIn:'Observed food inflow',observedFoodOut:'Observed food outflow'}))metric(key,label,s=>s[key]);
+metric('foodConsumed','Gross food consumed',s=>s.foodConsumed);
+const counters=['foodProduced','woodProduced','stoneProduced','ironProduced','pitchProduced','weaponsProduced','goldAcquired'];
+for(const key of counters){
+  metric(key,humanize(key)+' · cumulative',s=>s.counters?.[key]);
+  metric(key+'Rate',humanize(key)+' per 1,000 ticks',s=>s.counters?.[key],'ticks');
+  metric(key+'Month',humanize(key)+' per game month',s=>s.counters?.[key],'month');
+}
+const monthCache=new Map();
+function monthBoundaries(seat){
+  if(monthCache.has(seat))return monthCache.get(seat);
+  const boundaries=[];let prev=null;
+  for(const row of model.samples.get(seat)||[]){
+    if(!Number.isInteger(row.year)||!Number.isInteger(row.month))continue;
+    if(prev && (prev.year!==row.year || prev.month!==row.month))boundaries.push(row);
+    prev=row;
+  }
+  monthCache.set(seat,boundaries);return boundaries;
+}
+function monthRates(seat,read){
+  const bounds=monthBoundaries(seat),out=[];
+  for(let i=1;i<bounds.length;i++){
+    const a=bounds[i-1],b=bounds[i],months=(b.year-a.year)*12+b.month-a.month,av=read(a),bv=read(b);
+    if(months===1 && b.tick>a.tick && Number.isFinite(av) && Number.isFinite(bv) && bv>=av)out.push({tick:b.tick,v:bv-av,from:a.tick});
+  }
+  return out;
+}
+const legacyStocks=['wheat','flour','wood','iron','stone','crossbows','leather'];
+const stockMap={2:'wood',4:'stone',6:'iron',9:'wheat',16:'flour',18:'crossbows',23:'leather'};
+for(const [id,name] of Object.entries(model.goods))metric('stock/'+id,'Stock · '+name,s=>s.stocks?.[id] ?? s[stockMap[id]]);
+for(const key of legacyStocks)if(!Object.entries(stockMap).some(([id,k])=>k===key && model.goods[id]))metric('legacy/'+key,'Stock · '+humanize(key),s=>s[key]);
+const factorKeys=new Set();
+for(const rows of model.samples.values())for(const row of rows)for(const key of Object.keys(row.factors||{}))factorKeys.add(key);
+for(const key of factorKeys)metric('factor/'+key,'Popularity · '+humanize(key),s=>s.factors?.[key]);
+function points(seat,key){
+  const cacheKey=seat+'/'+key;if(seriesCache.has(cacheKey))return seriesCache.get(cacheKey);
+  const descriptor=metrics.get(key),result=[];let prev;
+  if(descriptor.rate==='month'){const monthly=monthRates(seat,descriptor.read);seriesCache.set(cacheKey,monthly);return monthly;}
+  for(const row of model.samples.get(seat)||[]){
+    const v=descriptor.read(row);if(!Number.isFinite(v))continue;
+    if(!descriptor.rate)result.push({tick:row.tick,v});
+    else if(prev && row.tick>prev.tick && v>=prev.v)result.push({tick:row.tick,v:(v-prev.v)*1000/(row.tick-prev.tick)});
+    prev={tick:row.tick,v};
+  }
+  seriesCache.set(cacheKey,result);return result;
+}
+function syncMetrics(){
+  const seat=Number(econSeat.value),previous=econMetric.value;econMetric.replaceChildren();
+  const keys=[...metrics.keys()].filter(k=>points(seat,k).length);
+  if(!keys.includes('foodConsumed'))keys.push('foodConsumed');
+  for(const k of keys)addOption(econMetric,k,metrics.get(k).label+(points(seat,k).length?'':' · unrecorded'));
+  econMetric.value=keys.includes(previous)?previous:keys[0];
+}
+function dated(seat,tick){
+  const rows=model.samples.get(seat) || [],i=atOrBefore(rows,tick);
+  for(let j=i;j>=0 && tick<=model.ends.get(seat);j--){const r=rows[j];if(Number.isFinite(r.year) && Number.isFinite(r.month))return 'Year '+r.year+', month '+r.month+' · '+formatTick(tick);}
+  return formatTick(tick);
+}
+const decisions=[],decisionKeys=new Set();
+function addDecision(tick,seat,label,detail='',order=null,category='decision',good=null){
+  if(!Number.isFinite(tick) || !label)return;
+  const key=[tick,seat,label].join('/');if(decisionKeys.has(key))return;decisionKeys.add(key);decisions.push({tick,seat,label,detail,order,category,good});
+}
+for(const p of match.advicePlans)addDecision(p.tick,p.seat,adviserName(p)+' · '+[p.posture,p.focus,p.milestone].filter(Boolean).join(' / '),p.reason);
+for(const e of match.majorDecisions)addDecision(e.tick,e.seat,e.name || e.message,e.reason);
+for(const m of milestones)if(m.seat)addDecision(m.tick,m.seat,m.message,m.count>1?m.count+' reports through '+formatTick(m.last):'');
+const priorOrders=new Map();
+for(const o of formationOrders){const k=o.seat+'/'+o.name;if(!priorOrders.has(k) || o.tick-priorOrders.get(k)>=6000){addDecision(o.tick,o.seat,o.name,o.units.length+' ordered to '+o.x+', '+o.y,o);priorOrders.set(k,o.tick);}}
+for(const s of match.guardMusters)addDecision(s.tick,s.seat,'Guard muster',(s.units?.length || 0)+' reserved units');
+for(const s of match.castleLayerChanges)if(s.reason)addDecision(s.tick,s.seat,s.purpose || 'Castle layer',s.reason);
+for(const [seat,rows] of model.samples){let tax=null;for(const s of rows)if(Number.isFinite(s.taxRate)){if(tax!==null && tax!==s.taxRate)addDecision(s.tick,seat,'Tax bracket '+tax+' → '+s.taxRate,'Observed tax policy change');tax=s.taxRate;}}
+// Keep individual receipts in the ledger. Closely spaced fills of the same
+// good and side get one graph marker at their largest realized transaction.
+const tradeBursts=[],openTradeBursts=new Map();
+for(const e of model.ledger){
+  if(e.status!=='observed' || (e.kind!=='buy' && e.kind!=='sell') || !(e.quantity>0) || !Number.isFinite(e.goldDelta))continue;
+  const key=[e.seat,e.kind,e.good].join('/');let burst=openTradeBursts.get(key);
+  if(!burst || e.tick-burst.first>600){
+    burst={first:e.tick,peak:e,count:0,quantity:0,gold:0};tradeBursts.push(burst);openTradeBursts.set(key,burst);
+  }
+  burst.last=e.tick;burst.count++;burst.quantity+=e.quantity;burst.gold+=e.goldDelta;
+  if(Math.abs(e.goldDelta)>Math.abs(burst.peak.goldDelta))burst.peak=e;
+}
+for(const b of tradeBursts){
+  const e=b.peak,name=model.goods[e.good] || 'good '+e.good,side=e.kind==='buy'?'Market purchase':'Market sale';
+  const detail='Observed '+e.kind+' of '+e.quantity+' '+name+' · realized gold '+signed(e.goldDelta);
+  addDecision(e.tick,e.seat,side+' · '+name,detail+(b.count>1?' · largest of '+b.count+' receipts, '+formatTick(b.first)+'–'+b.last+' · group quantity '+b.quantity+', gold '+signed(b.gold):''),null,'market',e.good);
+}
+for(const [seat,rows] of model.samples){
+  const lastStock=new Map(),depleted=new Set();
+  function observeStock(key,name,value,tick){
+    if(!Number.isFinite(value) || value<0)return;
+    const before=lastStock.get(key);lastStock.set(key,value);
+    if(before>0 && value===0)depleted.add(key);
+    else if(before===0 && value>0 && depleted.has(key))depleted.delete(key);
+    else return;
+    addDecision(tick,seat,name+(value===0?' depleted':' replenished'),'Observed stock '+before+' → '+value+' at this sample. Cause unclassified.',null,'shortage',key);
+  }
+  for(const row of rows){
+    observeStock('food','Food stock',row.food,row.tick);
+    if(Array.isArray(row.stocks)){
+      for(const [id,name] of Object.entries(model.goods))if(+id!==15)observeStock(+id,name,row.stocks[id],row.tick);
+    }else for(const key of legacyStocks)observeStock(key,humanize(key),row[key],row.tick);
+  }
+}
+const workplaceShortages=new Map();
+for(const record of model.records){
+  for(const f of record.frames || [])for(const b of f.buildingStates || []){
+    if(b[11]!==0 && b[11]!==1)continue;
+    const id=[b[0],b[1],b[2],b[3],b[4],b[10]].join('/'),before=workplaceShortages.get(id);workplaceShortages.set(id,b[11]);
+    if(before===b[11] || (b[11]===0 && before!==1))continue;
+    const tick=model.native?(f.nativeTick ?? asNative(record,f.tick)):f.tick;
+    addDecision(tick,b[0],kindName(b[1])+(b[11]?' · resource shortage':' · shortage flag cleared'),
+      'Workplace #'+b[4]+' at '+b[2]+', '+b[3]+' · observed native supply flag.',null,'shortage');
+  }
+}
+const blockedServices=new Map(),fundingWait=new Set();
+for(const s of match.castleServiceChanges){
+  const key=s.seat+'/'+s.name,resourceWait=s.state==='waiting' && /resource|fund|reserve|wood|stone|gold|food/i.test(s.reason || '');
+  if(resourceWait && blockedServices.get(key)!==s.reason){blockedServices.set(key,s.reason);addDecision(s.tick,s.seat,s.name+' awaiting resources',s.reason,null,'shortage');}
+  else if(!resourceWait && blockedServices.has(key)){blockedServices.delete(key);addDecision(s.tick,s.seat,s.name+' · service status changed',s.state+' · '+s.reason,null,'shortage');}
+}
+for(const e of events){
+  if(/^Resource perimeter survey: .*?(?:fund|operating reserves)/i.test(e.message)){
+    if(!fundingWait.has(e.seat)){fundingWait.add(e.seat);addDecision(e.tick,e.seat,'Resource perimeter awaiting funding',e.message,null,'shortage');}
+  }else if(/^Resource perimeter: surveyed gated district/i.test(e.message) && fundingWait.delete(e.seat)){
+    addDecision(e.tick,e.seat,'Resource perimeter survey resumed',e.message,null,'shortage');
+  }
+}
+decisions.sort(byTick);
+let focusedDecision=null;
+function jumpDecision(d){stop();focusedDecision=d;if(d.order)selectedOrder=d.order;
+  $('decision-detail').textContent=dated(d.seat,d.tick)+' · '+lordName(d.seat)+' · '+d.label+(d.detail?' · '+d.detail:'');
+  goTick(d.tick);
+}
+let recentDecisionKey='';
+function updateDecisions(tick){
+  const seat=decisionSeat.value,list=decisions.filter(d=>seat==='all' || d.seat===Number(seat));
+  const idx=atOrBefore(list,tick),key=seat+'/'+idx;if(key===recentDecisionKey)return;recentDecisionKey=key;
+  const box=$('decisions');box.replaceChildren();const lo=Math.max(0,idx-5),hi=Math.min(list.length,Math.max(8,idx+4));
+  for(const d of list.slice(lo,hi))box.append(historyButton(dated(d.seat,d.tick)+' · '+lordName(d.seat)+' · '+d.label+(d.detail?' · '+d.detail:''),()=>jumpDecision(d)));
+  if(!list.length)box.textContent='No dated decisions recorded for this selection.';
+}
+const jumpList=[...milestones.map(m=>({...m,label:m.message})),...decisions].sort(byTick);
+jumps.replaceChildren();
+const jumpKeys=new Set();for(const d of jumpList){
+  const k=[d.tick,d.seat,d.label].join('/');if(jumpKeys.has(k))continue;jumpKeys.add(k);
+  addOption(jumps,d.tick,(d.seat?dated(d.seat,d.tick)+' · '+lordName(d.seat):formatTick(d.tick))+' · '+d.label);
+}
+for(const r of model.records){
+  const seat=sourceSeat(r),range=model.privateRanges.get(seat),item=document.createElement('li');
+  item.textContent=lordName(seat)+' · '+formatTick(range[0])+'–'+range[1].toLocaleString()+' · '+(r.outcome || 'Recorded')+(r.build?' · '+r.build:'');
+  $('coverage-list').append(item);
+}
+decisionSeat.onchange=()=>updateDecisions(clockTick());
+function currentPoint(rows,tick){
+  if(!rows.length || tick<rows[0].tick || tick>rows.at(-1).tick)return null;
+  return rows[atOrBefore(rows,tick)];
+}
+let graphLayout=null;
+const markerY={decision:7,market:15,shortage:23},markerColor={decision:'#f3c174',market:'#6cd7be',shortage:'#f39474'};
+function renderGraph(seat,key,tick){
+  const pts=points(seat,key),w=graph.clientWidth,h=graph.clientHeight,dpr=window.devicePixelRatio||1,c=graph.getContext('2d');
+  graph.width=Math.round(w*dpr);graph.height=Math.round(h*dpr);c.setTransform(dpr,0,0,dpr,0,0);c.fillStyle='#1d2b24';c.fillRect(0,0,w,h);
+  const left=58,right=Math.max(left+1,w-14),top=26,bottom=Math.max(top+1,h-27),t0=model.firstTick,t1=Math.max(t0+1,model.lastTick);
+  const X=t=>left+(t-t0)*(right-left)/(t1-t0);
+  let low=Infinity,high=-Infinity;for(const p of pts){low=Math.min(low,p.v);high=Math.max(high,p.v);}
+  if(!pts.length){low=0;high=1;}else if(low===high){low--;high++;}
+  const Y=v=>bottom-(v-low)*(bottom-top)/(high-low);
+  c.font='11px Segoe UI, sans-serif';c.fillStyle='#bdc3ac';c.textAlign='right';
+  for(const v of [low,(low+high)/2,high]){const y=Y(v);c.strokeStyle='#405246';c.beginPath();c.moveTo(left,y);c.lineTo(right,y);c.stroke();if(pts.length)c.fillText(v.toLocaleString(undefined,{maximumFractionDigits:1}),left-5,y+4);}
+  c.textAlign='left';c.fillText(formatTick(t0),left,h-5);c.textAlign='right';c.fillText(formatTick(t1),right,h-5);
+  c.strokeStyle=sides[seat] || '#9cdbc2';c.lineWidth=2;c.beginPath();
+  pts.forEach((p,i)=>{if(i)c.lineTo(X(p.tick),Y(p.v));else c.moveTo(X(p.tick),Y(p.v));});c.stroke();
+  if(pts.length<350){c.fillStyle=c.strokeStyle;for(const p of pts){c.beginPath();c.arc(X(p.tick),Y(p.v),2.5,0,2*Math.PI);c.fill();}}
+  const markers=decisions.filter(d=>d.seat===seat);
+  for(const d of markers){const x=X(d.tick);c.fillStyle=markerColor[d.category];c.fillRect(x-2,markerY[d.category]-3,4,6);}
+  const selected=$('graph-events');selected.replaceChildren();
+  $('graph-event-detail').textContent=focusedDecision?.tick===tick && focusedDecision.seat===seat?
+    dated(seat,tick)+' · '+focusedDecision.label+(focusedDecision.detail?' · '+focusedDecision.detail:''):'';
+  for(const d of markers)if(d.tick===tick){const button=document.createElement('button');button.type='button';button.textContent=d.label;button.onclick=()=>jumpDecision(d);selected.append(button);}
+  c.strokeStyle='#f3c174';c.lineWidth=1;c.beginPath();c.moveTo(X(tick),15);c.lineTo(X(tick),bottom);c.stroke();
+  const p=currentPoint(pts,tick),label=metrics.get(key).label;
+  if(!pts.length){c.textAlign='center';c.fillStyle='#becabf';c.fillText('No observations available',(left+right)/2,(top+bottom)/2);}
+  $('graph-caption').textContent=(p?label+' '+p.v.toLocaleString(undefined,{maximumFractionDigits:2})+' at '+formatTick(p.tick):pts.length?'Outside this series’ observation range.':'No recorded '+label.toLowerCase()+'.')+' Gold marks decisions, green marks settled trades and coral marks stock or supply changes. Click a mark to seek.';
+  graphLayout={left,right,t0,t1,X,markers};
+}
+function graphTarget(event){
+  if(!graphLayout)return null;const {left,right,t0,t1,X,markers}=graphLayout,b=graph.getBoundingClientRect(),x=event.clientX-b.left,y=event.clientY-b.top;
+  const distance=d=>Math.hypot(X(d.tick)-x,markerY[d.category]-y);
+  const near=y<=28?markers.filter(d=>Math.abs(X(d.tick)-x)<=6).sort((a,b)=>distance(a)-distance(b))[0]:null;
+  return {near,tick:Math.max(t0,Math.min(t1,Math.round(t0+(x-left)*(t1-t0)/(right-left))))};
+}
+graph.addEventListener('click',e=>{const target=graphTarget(e);if(target){if(target.near)jumpDecision(target.near);else{stop();goTick(target.tick);}}});
+graph.addEventListener('pointermove',e=>{const t=graphTarget(e);graph.title=t?.near?dated(t.near.seat,t.near.tick)+' · '+t.near.label:t?formatTick(t.tick):'';});
+function netFlow(e,seat,good){
+  if(e.good!==good || !Number.isFinite(e.quantity))return 0;
+  if(e.kind==='transfer'){
+    if(e.seat===seat && (e.status==='observed' || e.status==='dispatched'))return -e.quantity;
+    if(e.otherSeat===seat && e.status==='observed')return e.quantity;
+  }
+  if(e.status!=='observed' || e.seat!==seat)return 0;
+  return e.kind==='buy'?e.quantity:e.kind==='sell'?-e.quantity:0;
+}
+function numberDiff(a,b){return Number.isFinite(a) && Number.isFinite(b)?b-a:null;}
+function balanceRow(label,opening,closing,classified,detail=''){
+  const delta=numberDiff(opening,closing);
+  const amount=n=>Number.isFinite(n)?(n===0?'0':n.toLocaleString()):'Unavailable';
+  const row=document.createElement('tr');for(const text of [label,amount(opening),amount(closing),delta==null?'Unavailable':signed(delta),classified==null?'Unavailable':signed(classified)+(detail?' · '+detail:''),delta==null?'Unavailable':signed(delta-(classified??0))]){
+    const cell=document.createElement('td');cell.textContent=text;row.append(cell);
+  }$('balances').append(row);
+}
+function intervalLedger(seat,tick){
+  const all=model.samples.get(seat)||[],metricKey=econMetric.value;
+  const base=metricKey.startsWith('legacy/') || metricKey.startsWith('stock/')?all.filter(s=>Number.isFinite(metrics.get(metricKey).read(s))):all;
+  const rows=base,endIndex=atOrBefore(rows,tick),end=rows[endIndex];
+  const startValue=$('interval-start').value,startIndex=startValue!==''?atOrBefore(rows,Number(startValue)):endIndex-1,start=rows[startIndex];
+  const out=$('ledger-summary'),body=$('balances'),log=$('transactions');body.replaceChildren();log.replaceChildren();
+  if(!start || !end || start.tick>=end.tick || tick>model.ends.get(seat) || (startValue!=='' && Number(startValue)>tick)){
+    out.textContent='Two covered observations are needed for an interval.';return;
+  }
+  const tx=model.ledger.filter(e=>start.tick<e.tick && e.tick<=end.tick && (e.seat===seat || e.kind==='transfer' && e.otherSeat===seat));
+  const privateRange=model.privateRanges.get(seat),ledgerAvailable=model.records.some(r=>sourceSeat(r)===seat && Array.isArray(r.economy?.ledger)) && privateRange && start.tick>=privateRange[0] && end.tick<=privateRange[1];
+  const stateDelta=key=>numberDiff(start[key],end[key]);
+  const buys=tx.filter(e=>e.seat===seat && e.kind==='buy' && e.status==='observed' && Number.isFinite(e.goldDelta)).reduce((n,e)=>n+e.goldDelta,0);
+  const sales=tx.filter(e=>e.seat===seat && e.kind==='sell' && e.status==='observed' && Number.isFinite(e.goldDelta)).reduce((n,e)=>n+e.goldDelta,0);
+  const gold=stateDelta('gold'),food=stateDelta('food');
+  if(gold!=null)balanceRow('Gold balance',start.gold,end.gold,ledgerAvailable?buys+sales:null,'sales '+signed(sales)+', purchases '+signed(buys));
+  const goldIn=stateDelta('observedGoldIn'),goldOut=stateDelta('observedGoldOut');
+  if(goldIn!=null)balanceRow('Observed gold inflow',start.observedGoldIn,end.observedGoldIn,ledgerAvailable?sales:null,'sales');
+  if(goldOut!=null)balanceRow('Observed gold outflow (signed)',-start.observedGoldOut,-end.observedGoldOut,ledgerAvailable?buys:null,'purchases');
+  const foodTransfer=tx.reduce((n,e)=>n+([10,11,12,13].includes(e.good)?netFlow(e,seat,e.good):0),0);
+  if(food!=null)balanceRow('Food stock',start.food,end.food,ledgerAvailable?foodTransfer:null,'trade / transfers');
+  for(const [id,name] of Object.entries(model.goods)){
+    if(+id===15)continue;const delta=numberDiff(start.stocks?.[id],end.stocks?.[id]);if(delta==null)continue;
+    const flows=new Map();
+    for(const e of tx){
+      const flow=netFlow(e,seat,Number(id));if(!flow)continue;
+      const kind=e.kind==='transfer'?(flow<0?'sent':'received'):e.kind==='buy'?'bought':'sold';
+      flows.set(kind,(flows.get(kind)||0)+flow);
+    }
+    if(!start.stocks[id] && !end.stocks[id] && !flows.size && metricKey!=='stock/'+id)continue;
+    const movement=[...flows.values()].reduce((sum,n)=>sum+n,0),detail=[...flows].map(([kind,n])=>kind+' '+signed(n)).join(', ');
+    // Public counters aggregate production categories. The ledger attributes
+    // movement of a specific good only when the evidence identifies that good.
+    balanceRow(name,start.stocks[id],end.stocks[id],ledgerAvailable || flows.size?movement:null,detail);
+  }
+  if(!Object.keys(model.goods).length)for(const key of legacyStocks){const delta=stateDelta(key);if(delta!=null)balanceRow(humanize(key),start[key],end[key],null);}
+  const rates=[];for(const key of counters){
+    const change=numberDiff(start.counters?.[key],end.counters?.[key]);
+    if(change!=null){
+      const monthly=points(seat,key+'Month'),last=monthly[atOrBefore(monthly,end.tick)];
+      rates.push(humanize(key)+' '+signed(change)+' ('+(1000*change/(end.tick-start.tick)).toFixed(2)+'/1,000 ticks'+(last?', '+last.v+'/last complete game month, ticks '+last.from+'–'+last.tick:'')+')');
+    }
+  }
+  const foodIn=stateDelta('observedFoodIn'),foodOut=stateDelta('observedFoodOut');
+  out.textContent=dated(seat,start.tick)+' → '+dated(seat,end.tick)+'. '+(rates.length?rates.join(' · ')+'. ':'')+
+    (foodIn!=null && foodOut!=null?'Observed food inflow '+signed(foodIn)+' / outflow '+signed(-foodOut)+'. ':'')+'Gross food consumption and tax actually received are unavailable without confirmed events.';
+  for(const e of tx){
+    const qty=Number.isFinite(e.quantity)?e.quantity:e.requestedQuantity,price=e.status==='observed' && Number.isFinite(e.goldDelta)?' · gold '+signed(e.goldDelta):Number.isFinite(e.quotedGoldDelta)?' · quote '+signed(e.quotedGoldDelta):'';
+    const label=dated(seat,e.tick)+' · '+e.status+' '+e.kind+' · '+(Number.isFinite(qty)?qty+' ':'')+(model.goods[e.good]||'good '+e.good)+price+(e.kind==='transfer'?' · '+lordName(e.seat)+' → '+lordName(e.otherSeat)+(e.status==='dispatched'?' · receipt unverified':''):'');
+    log.append(historyButton(label,()=>{stop();goTick(e.tick);}));
+  }
+  if(!tx.length)log.textContent=ledgerAvailable?'No transactions recorded in this interval.':'Transaction evidence unavailable for this interval.';
+}
+function updateEconomy(tick){
+  const seat=Number(econSeat.value),key=econMetric.value;if(!metrics.has(key))return;
+  const info=[lordName(seat),dated(seat,tick)];
+  for(const [key,label] of [['popularity','Popularity'],['upcomingPopularity','Upcoming change'],['taxAmount','Projected monthly tax']]){
+    const p=currentPoint(points(seat,key),tick);if(p)info.push(label+' '+(key==='upcomingPopularity'?signed(p.v):p.v)+' ('+formatTick(p.tick)+')');
+  }
+  if(tick>model.ends.get(seat))info.push('Seat recording ended at '+formatTick(model.ends.get(seat)));
+  $('economy-summary').textContent=info.join(' · ');renderGraph(seat,key,tick);intervalLedger(seat,tick);
+}
+syncMetrics();econSeat.onchange=()=>{syncMetrics();updateEconomy(clockTick());};econMetric.onchange=()=>updateEconomy(clockTick());
+$('interval-start').oninput=()=>updateEconomy(clockTick());
 window.addEventListener('resize',draw);draw();
+return function stopViewer(){stop();window.removeEventListener('resize',draw);};
+}
+const importInput=document.querySelector('#import-files'),importStatus=document.querySelector('#import-status');
+const pristineMain=document.querySelector('main').cloneNode(true);
+let stopMounted=null,importVersion=0;
+function displayRecordings(records){
+  const prepared=prepareReplay(records);
+  if(stopMounted){stopMounted();document.querySelector('main').replaceWith(pristineMain.cloneNode(true));}
+  stopMounted=mountReplay(prepared);
+  importStatus.textContent=records.length>1?(prepared.native?'Shared match ID verified.':'Legacy group selected manually. Alignment uses recorded helper steps.'):'One recording open.';
+}
+importInput.onchange=async ()=>{
+  const version=++importVersion,files=Array.from(importInput.files);if(!files.length)return;
+  importStatus.textContent='Reading '+files.length+' recording(s)…';
+  try{
+    const records=[];for(const file of files){records.push(...recordsIn(readPayload(await file.text())));}
+    if(version===importVersion)displayRecordings(records);
+  }catch(error){if(version===importVersion)importStatus.textContent='Could not open recordings. '+error.message;}
+  finally{if(version===importVersion)importInput.value='';}
+};
+try{const raw=document.querySelector('#data').textContent;displayRecordings(recordsIn(JSON.parse(raw)));}
+catch(error){importStatus.textContent='Choose a replay file to begin. '+(error instanceof SyntaxError?'':error.message);}
 </script></html>

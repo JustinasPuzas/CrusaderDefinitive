@@ -23,6 +23,7 @@ public sealed unsafe partial class Captain
         var force = troops.ToList();
         if (force.Count == 0) return;
         activeOrder = new TroopOrder(seat, force, x, y, targets);
+        RecordFormationOrder(tick,name,force,x,y);
         orderX = x; orderY = y; orderName = name;
         orderSerials = force.ToDictionary(u => u.Id, u => u.Serial);
         startDistances = force.ToDictionary(u => u.Serial, u => u.Distance(x,y));
@@ -41,7 +42,19 @@ public sealed unsafe partial class Captain
                 if (orderName == "Counterattack") expeditionMembers.Add(serial);
             }
         }
-        activeOrder.Advance(releaseBetweenClicks: true, changeStance: !openStart);
+        bool fixedPost=orderName=="Post keep defenders" || orderName=="Bombard fortification" ||
+            orderName.StartsWith("Castle ",StringComparison.Ordinal) || orderName.StartsWith("Flank staging",StringComparison.Ordinal) ||
+            orderName.StartsWith("Recall castle flank",StringComparison.Ordinal) || orderName=="Screen battery site" ||
+            orderName=="Regroup siege column" || orderName=="Gate approach" || orderName=="Gate retreat";
+        if(activeOrder.NextPhase==5 && orderName=="Bombard fortification" && previousConfirmed>0) {
+            if(hud->troops_show_get_ammo>0 && hud->troops_show_attack_here_number_rocks<5 &&
+                hud->resources[4]>=10 && tick>=nextAmmoCheck) {
+                E.DLL_GameAction((int)Enums.GameActionCommand.AmmoRecharge,0,0,0);
+                nextAmmoCheck=tick+1200;
+            }
+        }
+        activeOrder.Advance(releaseBetweenClicks: true, changeStance: !openStart,
+            stance: fixedPost ? Enums.eMappers.MAPPER_STANCE_STAND : Enums.eMappers.MAPPER_STANCE_AGGRESSIVE);
         MouseX = activeOrder.MouseX;
         MouseY = activeOrder.MouseY;
         if (activeOrder.Complete) {
@@ -82,6 +95,17 @@ public sealed unsafe partial class Captain
         }
         var foes=troops.Where(u=>Opposes(u.Owner)).ToList();
         SurveyAllies(tick,buildings,foes,hud);
+        SurveyFrontierSupport(tick,troops,buildings);
+        if(OnlineBuildUp) {
+            SurveyFrontierMoat(tick,buildings);
+            return;
+        }
+        if(frontierName!=null && peaceActive && peaceEndClock-hud->game_time<=12000 && orderPhase==0 && drawing==null) {
+            var forts=buildings.Where(b=>CastleOwnFort(b) && SupportDistance(home.X,home.Y,b.X,b.Y)<=85).ToList();
+            if(StationCastleShooters(tick,ours,new List<Soldier>(),buildings,forts,true))return;
+        }
+        if(RunFrontierMoat(tick,hud,troops,buildings))return;
+        if(frontierDiggers.Count>0)ours.RemoveAll(FrontierMoatReserved);
         Maneuver(tick,ours,foes,buildings,hud);
     }
 }

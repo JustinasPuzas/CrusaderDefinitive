@@ -62,6 +62,18 @@ internal sealed class SkirmishRoster
         int team=teams[Captain];
         return Controllers.Where(s=>s==Captain || team>0 && teams[s]==team).ToArray();
     }
+    internal void CheckControllerAuthority()
+    {
+        var claims=entries.Where(e=>e.Type<=Kind.Cpu && e.Seat==Captain).ToArray();
+        if(Captain==Human || claims.Length!=1 || claims[0].Type!=Kind.Captain || !Controls(Captain))
+            throw new InvalidDataException("An autonomous controller requires one explicit AI seat distinct from human seats.");
+    }
+
+    internal string HumanSeats()
+    {
+        return String.Join(",",entries.Where(e=>e.Type==Kind.Human).Select(e=>e.Seat).OrderBy(s=>s));
+    }
+
     internal int[] PlayerSeats()
     {
         return entries.Where(e=>e.Type==Kind.Human || e.Type==Kind.Captain).Select(e=>e.Seat).OrderBy(s=>s).ToArray();
@@ -95,6 +107,8 @@ internal sealed class SkirmishRoster
             var kind=(Kind)wire.Input.ReadByte();
             int seat=wire.Input.ReadInt32(), a=wire.Input.ReadInt32(), b=wire.Input.ReadInt32(), team=wire.Input.ReadInt32();
             if(seat<1 || seat>8) throw new InvalidDataException("Invalid skirmish seat.");
+            if(kind<=Kind.Cpu && (seat==captain && kind!=Kind.Captain || seat==human && kind!=Kind.Human))
+                throw new InvalidDataException("The peer seat or its human host has a conflicting role.");
             switch(kind) {
             case Kind.Human: case Kind.Captain: case Kind.Cpu:
                 if(kind==Kind.Human) {

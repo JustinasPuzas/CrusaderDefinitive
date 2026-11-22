@@ -10,9 +10,7 @@ public sealed unsafe partial class Captain
     private static readonly int[] mercTypes = {Sling,Bow,Horse,Assassin,Sword};
     private readonly int[] ownMix = new int[5];
     private int threatCount, rangedEnemies, heavyEnemies, siegeEngines, enemyCount;
-    private int nextRiderOrder, lastRetreat = -1000;
     private Soldier enemyLord;
-    private uint trackedRider;
     private int nextGarrison, nextAssault, nextTowerWatch;
     private readonly HashSet<uint> towerWatch=new HashSet<uint>();
     private const int Sapper=(int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_SAPPER;
@@ -20,8 +18,6 @@ public sealed unsafe partial class Captain
     private int assaultSeat, firstBarrierDistance, nextCharge;
     private bool committed;
     private readonly HashSet<uint> charging=new HashSet<uint>();
-    private int retreatX, retreatY, kiteDistance;
-    private bool measuredKite;
     private static bool Siege(int type) { return type==39 || type==40 || type==58 || type==59 || type==61 || type==77; }
     private static bool Ranged(int type) { return type==22 || type==23 || type==Bow || type==Sling || type==Horse; }
     private static bool Armored(int type) { return type==25 || type==27 || type==28 || type==75 || type==78; }
@@ -47,6 +43,7 @@ public sealed unsafe partial class Captain
 
     private void Recruit(int tick, E.PlayStateReturnData* hud)
     {
+        if(frontierName!=null) { RecruitFrontier(tick,hud); return; }
         if(openStart && shared==null && frontierName==null) {
             if(Count(counts,8)>0 && hud->peasants_available_for_troops>0 && hud->gold>=60) playerOrders.Recruit((Enums.eChimps)Assassin, 1);
             return;
@@ -90,44 +87,6 @@ public sealed unsafe partial class Captain
             playerOrders.Recruit((Enums.eChimps)(tick%100<(specialty==FrontierLords.Specialty.Siege ? 70 : focus=="heavy" ? 50 : 40) ? Sapper : Assassin), 1);
     }
 
-    private bool Riders(int tick,List<Soldier> ours,List<Soldier> foes)
-    {
-        if (tick<nextRiderOrder || foes.Count==0) return false;
-        var riders=ours.Where(u=>u.Type==Horse).ToList();
-        if (riders.Count==0) return false;
-        // Pick the rider actually in contact. Use only its local squad for this maneuver.
-        Soldier lead=null, threat=null;
-        int distance=23;
-        foreach(var rider in riders) foreach(var foe in foes) {
-            int d=rider.Distance(foe.X,foe.Y);
-            if(d<distance) { distance=d; lead=rider; threat=foe; }
-        }
-        if (lead==null) return false;
-        var squad=riders.Where(u=>u.Distance(lead.X,lead.Y)<=16).ToList();
-        if (distance<=9 && !Ranged(threat.Type) && !Siege(threat.Type)) {
-            int bestScore=distance, destX=lead.X, destY=lead.Y;
-            for (int dx=-1; dx<=1; dx++) for(int dy=-1; dy<=1; dy++) {
-                int x=lead.X+dx*14, y=lead.Y+dy*14;
-                var tile=Terrain(x,y);
-                if (tile.path_connection_layer<=0 || tile.structure_layer!=0) continue;
-                int nearest=foes.Where(u=>u.Distance(lead.X,lead.Y)<40).Min(u=>u.Distance(x,y));
-                int score=nearest*4-Math.Min(120,Math.Max(Math.Abs(x-home.X),Math.Abs(y-home.Y)))/10;
-                if(nearest>distance+3 && score>bestScore) {bestScore=score; destX=x;destY=y;}
-            }
-            if (destX==lead.X && destY==lead.Y) return false;
-            Order(tick,"Kite back",squad,destX,destY,new int[0]);
-            lastRetreat=tick;
-            if(!measuredKite) {
-                trackedRider=lead.Serial; retreatX=destX; retreatY=destY; kiteDistance=lead.Distance(destX,destY);
-            }
-        } else {
-            if (tick-lastRetreat<80) return false;
-            Order(tick,"Mounted skirmish",squad,threat.X,threat.Y,new[]{threat.Id});
-        }
-        nextRiderOrder=tick+100;
-        return true;
-    }
-
     private bool PostTowerWatch(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings)
     {
         if(shared==null || tick<nextTowerWatch) return false;
@@ -159,19 +118,41 @@ public sealed unsafe partial class Captain
 
     private void Maneuver(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings,E.PlayStateReturnData* hud)
     {
+        ObserveRiders(tick,ours);
+        var riderReserves=ours;
+        if(frontierName!=null && !peaceActive && orderPhase==0 && drawing==null &&
+            ProtectFrontierLord(tick,ours,foes,buildings))return;
+        if(frontierName!=null && RunTowerBattery(tick,ours,foes,buildings,hud))return;
         if(peaceActive) return;
-        if (!measuredKite && trackedRider!=0) {
-            var rider=ours.FirstOrDefault(u=>u.Serial==trackedRider);
-            if (rider!=null && kiteDistance-rider.Distance(retreatX,retreatY)>=3) {
-                measuredKite=true;
-                Log(tick,"Horse archer confirmed moving toward its retreat tile.");
-            }
-        }
         if (orderPhase!=0 || drawing!=null || ours.Count==0) return;
+        if(frontierName!=null && Riders(tick,ours,foes,riderReserves,true))return;
+        // Let observed cavalry movement finish while the rest of the army works.
+        ours=ours.Where(u=>!RiderManeuverReserved(u)).ToList();
+        if(ours.Count==0)return;
+        if(frontierName!=null && DefendFrontierCastle(tick,ours,foes,buildings))return;
+        if(frontierName!=null) {
+            var firingTowers=buildings.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type)).ToList();
+            ours=ours.Where(u=>!castlePosting.Contains(u.Serial) && !(CastleShooter(u) && CastleOnTower(u,firingTowers))).ToList();
+        }
         var keeps = AlliedKeeps(buildings,hud);
-        if(TeamRelief(tick,ours,foes,keeps)) return;
+        var mobile=frontierName==null ? ours : ours.Where(u=>!frontierHomeGuard.Contains(u.Serial) && !GateApproachReserved(u)).ToList();
+        if(TeamRelief(tick,mobile,foes,keeps)) return;
         if(reliefParty.Count>0) ours=ours.Where(u=>!reliefParty.Contains(u.Serial)).ToList();
         if(reliefHomeGuard.Count>0) ours=ours.Where(u=>!reliefHomeGuard.Contains(u.Serial)).ToList();
+        if(frontierName!=null) {
+            if(PostTowerWatch(tick,ours.Where(u=>!frontierHomeGuard.Contains(u.Serial) &&
+                !FrontierSupportReserved(u) && !GateApproachReserved(u) && !batteryScreen.Contains(u.Serial)).ToList(),foes,buildings))return;
+            if(towerWatch.Count>0)ours=ours.Where(u=>!towerWatch.Contains(u.Serial)).ToList();
+            if(StationFrontierGuard(tick,ours)) return;
+            ours=ours.Where(u=>!frontierHomeGuard.Contains(u.Serial)).ToList();
+            if(RunGateApproach(tick,ours,foes,buildings))return;
+            ours=ours.Where(u=>!GateApproachReserved(u)).ToList();
+            if(RunFrontierSupport(tick,ours,foes,buildings,hud,frontierMarching)) return;
+            ours=ours.Where(u=>!FrontierSupportReserved(u)).ToList();
+            if(RunFrontierSiege(tick,ours,foes,buildings,hud)) return;
+            Riders(tick,ours,foes,riderReserves);
+            return;
+        }
         if(PostTowerWatch(tick,ours,foes,buildings)) return;
         if(reliefHomeGuard.Count>0) ours=ours.Where(u=>!towerWatch.Contains(u.Serial)).ToList();
         if(openStart && openTarget!=null && frontierName==null) {

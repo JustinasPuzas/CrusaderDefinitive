@@ -30,14 +30,14 @@ public static class Program
     {
         return Match.Run(args[0], args[1], int.Parse(args[2]), int.Parse(args[3]), args[4], bool.Parse(args[5]), bool.Parse(args[6]),
             args.Length>7 ? int.Parse(args[7]) : 1,args.Length>8 && bool.Parse(args[8]),args.Length>9 && bool.Parse(args[9]),
-            args.Length>10 ? int.Parse(args[10]) : 0,args.Length>11 ? args[11] : "Border Patrol",args.Length<=12 || bool.Parse(args[12]));
+            args.Length>10 ? int.Parse(args[10]) : 0,args.Length>11 ? args[11] : "Border Patrol",args.Length<=12 || bool.Parse(args[12]), args.Length>13 ? args[13] : null);
     }
 }
 
 public static unsafe class Match
 {
     public static readonly string[] Lords={"The Captain","The Iron Warden","The Kestrel","The Sapper"};
-    public static int Run(string data, string work, int limit, int seed, string report, bool capture, bool interactive,int rivals,bool terra,bool warChest,int peaceMinutes,string mapName,bool prebuilt)
+    public static int Run(string data, string work, int limit, int seed, string report, bool capture, bool interactive,int rivals,bool terra,bool warChest,int peaceMinutes,string mapName,bool prebuilt,string frontier=null)
     {
         string assets = Path.Combine(data, "StreamingAssets");
         string map = Path.Combine(assets, "Maps", mapName+".map");
@@ -54,7 +54,12 @@ public static unsafe class Match
         for (int i = 0; i < 8; i++) setup.start_keep_location_order[i] = i <= rivals ? i : -10;
         E.setMultiplayerStartingData(setup);
         E.InitAIVLoading();
-        E.RegisterMPPlayer(1, "The Captain", 1, true, -1);
+        var names=(string[])Lords.Clone();
+        if(!String.IsNullOrEmpty(frontier)) {
+            if(!FrontierLords.Names.Contains(frontier)) throw new ArgumentException("Unknown Frontier lord.");
+            names[0]=frontier;
+        }
+        E.RegisterMPPlayer(1,names[0],1,true,-1);
         string[] castles = {"Iron Gate", "Falcon Roost", "Breach Yard"};
         for (int i = 0; i < rivals; i++)
             CustomLord.Register(i+2, 30+i, 2, Path.Combine(work, Lords[i+1]+".lordjson"),
@@ -64,14 +69,22 @@ public static unsafe class Match
             (rivals>=2 && loaded.computer_register2!=32) || (rivals==3 && loaded.computer_register3!=33))
             throw new InvalidDataException("Map did not register the expected player and custom AI seats.");
         var simulation = OfflineSimulation.Start(seed);
-        var captain = new Captain(1,"Warden",false,Enumerable.Range(2,rivals).ToArray());
+        var captain = new Captain(1,names[1],false,Enumerable.Range(2,rivals).ToArray());
+        if(!String.IsNullOrEmpty(frontier)) {
+            captain.SetFrontier(frontier,new[]{1},1);
+            Console.WriteLine("Frontier authority: offline simulation seat 1, mode "+(interactive ? "manual by default" : "autonomous benchmark")+".");
+        }
+        if(capture) {
+            captain.ConfigureRecording(Guid.NewGuid().ToString("N"),1,loaded.mapSize);
+            captain.StartRecording(names.Take(rivals+1).ToArray(),data);
+        }
         captain.SetMapBounds(loaded.mapSize);
         captain.SetPeaceMinutes(peaceMinutes);
         captain.ConfigureArena(mapName,prebuilt);
         if(terra) captain.EnableCheckpoints();
         bool stopped = false;
         var board = new Battlefield();
-        Console.WriteLine(mapName+" | The Captain vs "+String.Join(", ",Lords.Skip(1).Take(rivals))+" (allied, prebuilt "+prebuilt+") | seed " + seed);
+        Console.WriteLine(mapName+" | "+names[0]+" vs "+String.Join(", ",names.Skip(1).Take(rivals))+" (allied, prebuilt "+prebuilt+") | seed " + seed);
         int tick = 0;
         bool finished = false;
         OfflineSimulation.AfterTick afterTick = delegate(E.PlayStateReturnData* hud, int* selected)
@@ -83,12 +96,14 @@ public static unsafe class Match
                 throw new InvalidDataException("The engine did not report the requested peace timer.");
             if (tick == 110 && board.Buildings().Where(b=>b.Type>=40 && b.Type<=44).Select(b=>b.Owner).Distinct().Count()!=rivals+1)
                 throw new InvalidDataException("Missing starting keeps.");
-            if (capture && (tick == 1 || tick % Math.Max(300, limit / 550) == 0))
-                captain.Capture(tick, hud, board);
+            if(capture) {
+                captain.ObserveRecordingStep(tick,hud,board);
+                captain.RecordReplayCheckpoint(tick,hud,board,false);
+            }
             if (tick == 1 || tick % 10 == 0 || tick == limit)
             {
                 var score = GameWorld.ReadScore();
-                finished = (tick >= 50 && captain.ObserveResult(tick,hud,&score,Lords,rivals)) || tick == limit;
+                finished = (tick >= 50 && captain.ObserveResult(tick,hud,&score,names,rivals)) || tick == limit;
             }
             if (!finished && interactive && tick >= 50 && captain.Manual) {
                 if (tick % 10 == 0) captain.ObserveArmy(hud);
@@ -99,7 +114,7 @@ public static unsafe class Match
                     captain.WaitForAdvice(tick,hud,board);
             }
             if (finished || stopped) {
-                if (capture) captain.Capture(tick, hud, board);
+                if(capture)captain.RecordReplayCheckpoint(tick,hud,board,true);
                 var finalScore = GameWorld.ReadScore();
                 captain.Finish(tick, seed, hud, &finalScore, report, stopped, warChest ? 10000 : 2000);
             }

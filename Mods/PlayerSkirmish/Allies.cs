@@ -26,18 +26,21 @@ public sealed unsafe partial class Captain
 
     private static bool Food(int good) { return good >= 10 && good <= 13; }
 
-    private static int Spare(E.PlayStateReturnData* hud, int good)
+    private int Spare(E.PlayStateReturnData* hud, int good)
     {
         if (good < 1 || good > 24 || good == (int)Goods.STORED_GOLD) return 0;
         int stock = hud->resources[good];
         if (Food(good)) return Math.Max(0, Math.Min(stock - 5, hud->total_food - Math.Max(35,hud->population)));
-        int reserve = good == 2 ? 35 : good == 4 ? 30 : good >= 17 ? 10 : 5;
+        int reserve = good == 2 ? (frontierName==null ? 35 : FrontierWoodReserve) :
+            good==4 ? (frontierName==null ? 30 : frontierStoneTarget) :
+            good==6 && frontierName!=null ? forgeCount*5 : good>=17 ? 10 : 5;
         return Math.Max(0, stock - reserve);
     }
 
     private void Gift(int tick, int ally, int good, int amount)
     {
         E.DLL_GameAction((int)Enums.GameActionCommand.Ally_SendGoods, ally, good, amount);
+        RecordReplayGift(ally,good,amount);
         lastGift[ally] = tick;
         Log(tick, "Sent " + amount + " " + ((Goods)good) + " to allied seat " + ally);
     }
@@ -50,6 +53,8 @@ public sealed unsafe partial class Captain
         forgingForTeam = allies.Count > 0 && buildings.Any(b => b.Owner == seat && b.Type == 5)
             && allies.Any(k => buildings.Any(b => b.Owner == k.Owner && b.Type == 9)
                 && !buildings.Any(b => b.Owner == k.Owner && b.Type == 15));
+        allyIronBuffer=allies.Any(k=>buildings.Any(b=>b.Owner==k.Owner && (b.Type==13 || b.Type==15)) &&
+            !buildings.Any(b=>b.Owner==k.Owner && b.Type==5)) ? 15 : 0;
         if (allies.Count == 0) return;
         var score = GameWorld.ReadScore();
         // Eligible allies rotate when needs are equal. A request takes priority over estimates.
@@ -90,7 +95,7 @@ public sealed unsafe partial class Captain
             }
             if (local.Any(b => b.Type == 9) && local.Any(b => b.Type == 11)
                 && !local.Any(b => b.Type == 15) && Spare(hud,24) >= 5) good = 24;
-            if (good == 0 && local.Any(b => b.Type == 15) && !local.Any(b => b.Type == 5)
+            if (good == 0 && local.Any(b => b.Type == 15 || b.Type == 13) && !local.Any(b => b.Type == 5)
                 && Spare(hud,6) >= 5) good = 6;
             if (good != 0) { Gift(tick,ally,good,Math.Min(15,Spare(hud,good))); return; }
         }

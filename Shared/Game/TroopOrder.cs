@@ -34,7 +34,7 @@ namespace Crusader.Game
 
         public void Advance() { Advance(false, false); }
 
-        public void Advance(bool releaseBetweenClicks, bool changeStance)
+        public void Advance(bool releaseBetweenClicks, bool changeStance, Enums.eMappers stance=Enums.eMappers.MAPPER_STANCE_AGGRESSIVE)
         {
             if (Complete) return;
             GameBuild.EnsureSupported();
@@ -58,7 +58,7 @@ namespace Crusader.Game
                         break;
                     case 5: case 6:
                         if (phase == 5 && changeStance)
-                            E.DLL_GameAction((int)Enums.GameActionCommand.Troops_ChangeStance, -1, 289, 0);
+                            E.DLL_GameAction((int)Enums.GameActionCommand.Troops_ChangeStance, -1, (int)stance, 0);
                         E.DLL_TroopSelection(0, phase == 5, phase == 6, 0, null, false, false, targets.Length, underCursor, 220, 220, false, 0, null);
                         break;
                     case 8:
