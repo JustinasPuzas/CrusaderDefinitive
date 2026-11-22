@@ -15,7 +15,7 @@ internal static class CopperOrchardPlacementChecks
             return File.Exists(path) ? Assembly.LoadFrom(path) : null;
         };
         Run();
-        Console.WriteLine("PASS: native cursors, paid orchard footprint edge case, reserve, dry detour, timeout rotation and delayed readback.");
+        Console.WriteLine("PASS: native cursors, paid orchard edge, reserve, dry route, timeout rotation, readback and opening equipment food floor.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -140,6 +140,14 @@ public sealed unsafe partial class Captain
         CheckOrchard(!request.Matches(new Building { Type=32, X=596, Y=438, Serial=6 },32),"ignore an unrelated nearby orchard");
         request.CopperOrchard=false;
         CheckOrchard(request.Matches(new Building { Type=32, X=596, Y=438, Serial=6 },32),"retain the usual readback for other lords");
+
+        CheckOrchard(FrontierEquipmentFoodFloor("The Copper Rider",true,80,32)==80,
+            "defer the baseline's early equipment purchase with 41 food");
+        CheckOrchard(FrontierEquipmentFoodFloor("The Copper Rider",true,80,95)==95,
+            "cover the town population before peaceful equipment imports");
+        CheckOrchard(FrontierEquipmentFoodFloor("The Copper Rider",false,80,32)==35 &&
+            FrontierEquipmentFoodFloor("Bellfounder",true,80,32)==35,
+            "retain the regular equipment food floor after peace and for other lords");
     }
 
     private static void CheckOrchard(bool passed,string context)

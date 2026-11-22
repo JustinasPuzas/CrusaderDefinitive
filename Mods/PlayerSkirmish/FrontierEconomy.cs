@@ -406,6 +406,11 @@ public sealed unsafe partial class Captain
     }
 
 
+    private static int FrontierEquipmentFoodFloor(string lord,bool peaceful,int foodTarget,int population)
+    {
+        return peaceful && lord=="The Copper Rider" ? Math.Max(foodTarget,population) : 35;
+    }
+
     private bool RunFrontierEconomy(int tick,E.PlayStateReturnData* hud)
     {
         if(!FrontierEconomyActive) return false;
@@ -427,7 +432,10 @@ public sealed unsafe partial class Captain
             int reserve=famine ? crossbowSupply ? 5 : 0 : crossbowSupply ? bowReserve : armed && Count(counts,11)>0 ? 15 : 0;
             if(CanExport(hud,good,reserve+marketRequests[good])) playerOrders.Sell((Goods)good);
         }
-        if(Count(counts,11)>0 && Count(counts,9)>0 && hud->total_food>=35) {
+        int foodTarget=specialty==FrontierLords.Specialty.Food ? 120 : 80;
+        // Leave Copper's opening cash available for food until the granary has a buffer.
+        int equipmentFood=FrontierEquipmentFoodFloor(frontierName,peaceActive,foodTarget,hud->population);
+        if(Count(counts,11)>0 && Count(counts,9)>0 && hud->total_food>=equipmentFood) {
             int bows=(int)Goods.STORED_CROSSBOWS,armour=(int)Goods.STORED_LEATHER_ARMOUR;
             int crossbows=hud->resources[bows],leather=hud->resources[armour];
             int goal=peaceActive ? Math.Max(15,hud->population/4) : 10;
@@ -442,7 +450,6 @@ public sealed unsafe partial class Captain
         }
         if(hud->resources[(int)Goods.STORED_RAW_HOPS]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
         if(hud->resources[(int)Goods.STORED_PITCH_RAW]>0) playerOrders.Sell(Goods.STORED_PITCH_RAW);
-        int foodTarget=specialty==FrontierLords.Specialty.Food ? 120 : 80;
         int breadBudget=hud->total_food<20 ? 40 : hud->total_food<40 ? 200 : 2200;
         if(!missingGranary && hud->total_food<foodTarget && gold>breadBudget) playerOrders.Buy(Goods.STORED_FOOD_BREAD);
 
