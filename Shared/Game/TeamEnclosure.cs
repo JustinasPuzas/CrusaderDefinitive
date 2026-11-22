@@ -8,7 +8,7 @@ namespace Crusader.Game
 {
     // A contour consists of paid structures, existing allied defenses and permanent
     // terrain. A ford is walkable even though the mapper will not build a wall on it.
-    public sealed class TeamEnclosure
+    public sealed partial class TeamEnclosure
     {
         public sealed class Site
         {
@@ -477,11 +477,16 @@ namespace Crusader.Game
                     }
                 }
                 if(unreached.Count==0) return true;
-                if(Wall(t)) continue;
+                if(Wall(t) && (fort==null || !Gate(fort.Type))) continue;
                 if(reachKeep && t.structure_layer!=0 && (fort==null || !Gate(fort.Type)))continue;
                 foreach(int offset in Neighbours) {
                     int next=p+offset;
                     if(prev.ContainsKey(next))continue;
+                    int nx=next/Width,ny=next%Width;
+                    if(Math.Abs(nx-x)+Math.Abs(ny-y)!=1 || !GameWorld.ContainsCoordinate(nx,ny))continue;
+                    var to=s.Tile(nx,ny);
+                    int outward=nx>x?4:nx<x?64:ny>y?16:1,inward=nx>x?64:nx<x?4:ny>y?1:16;
+                    if(t.path_linkage_layer!=0 && (t.path_linkage_layer&outward)==0 || to.path_linkage_layer!=0 && (to.path_linkage_layer&inward)==0)continue;
                     prev.Add(next,p);q.Enqueue(next);
                 }
             }

@@ -94,6 +94,22 @@ public sealed unsafe partial class Captain
             "unconfirmed site is bypassed during cooldown and can be reconsidered later");
         CheckRecruitPlacement(InitialRecruitStructure(8) && InitialRecruitStructure(9) && !InitialRecruitStructure(24),
             "scope limited to the first post or barracks");
+
+        int outsideSearches = 0;
+        Func<InitialRecruitSite> outside = () => {
+            outsideSearches++;
+            return fallback;
+        };
+        CheckRecruitPlacement(ResolveProtectedRecruitSite(8,roomier,outside) == roomier && outsideSearches == 0,
+            "an eligible protected post takes precedence over the outside search");
+        CheckRecruitPlacement(ResolveProtectedRecruitSite(9,null,outside) == null && outsideSearches == 0,
+            "the outside exception does not apply to a barracks");
+        CheckRecruitPlacement(ResolveProtectedRecruitSite(8,null,outside) == fallback && outsideSearches == 1,
+            "the first post searches outside when protected sites are exhausted");
+        CheckRecruitPlacement(InitialRecruitTouchesRoute(115,103,new HashSet<int> { RecruitSiteKey(118,104) }),
+            "outside placement requires a reached walking tile beside the footprint");
+        CheckRecruitPlacement(!InitialRecruitTouchesRoute(115,103,new HashSet<int> { RecruitSiteKey(115,103), RecruitSiteKey(119,103) }),
+            "a path through the footprint or beyond the entrance does not make a post reachable");
     }
 
     private static void CheckRecruitPlacement(bool condition, string check)

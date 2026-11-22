@@ -79,7 +79,7 @@ public sealed unsafe partial class Captain
         var cluster=TeamEnclosure.Cluster(home,allies,sharedDistance);
         if(cluster.Count!=1) return;
         for(int margin=outerMargin; margin>=18 && reservedOuter==null; margin-=4)
-            reservedOuter=TeamEnclosure.Outer(cluster,enemy,buildings,Terrain,null,margin,true,true);
+            reservedOuter=TeamEnclosure.Layered(cluster,enemy,buildings,Terrain,null,1);
     }
 
     // Use the surveyed building line while the truce still leaves time to finish it.
@@ -116,7 +116,18 @@ public sealed unsafe partial class Captain
             growthStage++;
             Log(tick,frontierName+" expanding economy to stage "+growthStage);
         }
-        if(growthStage<=ringStage || ringStage>=3 || (shared!=null && !enclosed && ringStage>0)) return;
+        string layerReason=null;
+        if(shared==null || !InnerLayerReady(buildings,out layerReason)) {LayerStatus(tick,shared==null?"keep enclosure not planned":layerReason);return;}
+        if(ringStage>=2) {
+            if(hud->resources[4]>=100 && hud->gold>=2000 && shared.LayerFunctional(buildings,Terrain,closedWorkerGates.Keys,out layerReason) &&
+                LayerSlots(shared,buildings,2).Count(s=>Terrain(s.X,s.Y).structure_layer==0)<2 && seat==shared.Keeps.Min(k=>k.Owner)) {
+                var section=shared.ManufacturingSection(enemy,buildings,Terrain);
+                if(section!=null) {shared=section;curtain=CurtainWork().Select(LocalSite).ToList();LayerSlots(shared,buildings,2);enclosed=false;if(wallPlanPath!=null)PublishFrontierWall();LayerStatus(tick,"manufacturing section expanded; new contour completion pending");}
+                else LayerStatus(tick,"no safe manufacturing section fits around minerals, roads and terrain");
+            }
+            return;
+        }
+        if(!shared.IsClosed(buildings,Terrain))return;
         if(hud->resources[4]<8 && hud->gold<320) return;
         var allied=AlliedKeeps(buildings,hud).Where(k=>frontierBuilders.Contains(k.Owner)).ToList();
         var cluster=TeamEnclosure.Cluster(home,allied,sharedDistance);

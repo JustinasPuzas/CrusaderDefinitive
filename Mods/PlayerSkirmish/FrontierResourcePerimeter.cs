@@ -55,6 +55,8 @@ public sealed unsafe partial class Captain
     // usable stairs, gate and anchored cover are also a defensible home position.
     private bool ResourceHomeReady(int tick,List<Building> buildings)
     {
+        string layerReason;
+        if(frontierName!=null && !InnerLayerReady(buildings,out layerReason))return false;
         bool ready=shared!=null && shared.IsClosed(buildings,resourceTerrain);
         if(!ready) {
             var forts=buildings.Where(b=>b.Owner==seat && SupportDistance(b.X,b.Y,home.X,home.Y)<=40).ToList();

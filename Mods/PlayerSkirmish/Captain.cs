@@ -156,6 +156,16 @@ public sealed unsafe partial class Captain
         if(Count(counts,19)>0)hadGranary=true;
         SurveyStoneSupply(tick,hud,own);
         if(recordMatch && tick%100==0)RecordProductionGoals(tick,buildPlans);
+        ObserveCopperRecruitSites(own);
+        bool estateReady=frontierName==null || FrontierCoreReady(hud);
+        EnsureCastleLayers(tick,buildings);
+        ObserveLayerServiceAttempts(tick,buildings,hud);
+        ReconcileLayerSites(tick,buildings);
+        RecordCastleLayers(tick,buildings);
+        if(HasObservedLayerBreach(buildings) && BuildCurtain(tick,hud,own,buildings,false))return;
+        if(BuildLayerServices(tick,hud,own,buildings,board))return;
+        if(NeedsLayerRepair(buildings) && BuildCurtain(tick,hud,own,buildings,false))return;
+        if(estateReady)LayerSurplusTowers(tick,hud,buildings);
         SyncFrontierWalls(tick,buildings);
         ReserveOuter(tick,buildings);
         if(shared==null && alliedLords.Count>0 && tick>=nextSharedSurvey && tick<=12000) {
@@ -166,7 +176,6 @@ public sealed unsafe partial class Captain
         bool housingReady=frontierName!=null && CanPlanFrontierHousing(tick,hud);
         bool crowded=housingReady && hud->resources[2]>=5 &&
             SettlementBuildPolicy.NeedsHousing(hud->population,hud->housing_cap);
-        bool estateReady=frontierName==null || FrontierCoreReady(hud);
         if(estateReady && !crowded) {
             StartPeaceCurtain(tick,hud,buildings);
             if(FrontierGrowthReady(hud)) GrowFrontier(tick,hud,own,buildings);
@@ -176,12 +185,12 @@ public sealed unsafe partial class Captain
         if(frontierName!=null && Count(counts,19)>0 && Count(counts,26)>0 && tick>=2400 &&
             hud->resources[4]>=6 && (frontierEarlyPost==null || frontierEarlyPost.Any(s=>!s.Confirmed))) buildCastle=true;
         bool needsGranary=frontierName!=null && hadGranary && Count(counts,19)==0;
-        if(estateReady && !needsGranary && !crowded && BuildFrontierResourcePerimeter(tick,hud,own,buildings))return;
-        if(!needsGranary && !crowded && (buildCastle && estateReady || closeWorkforceThreat>=7) &&
+        bool optionalDefenseFunded = estateReady && LayerOptionalDefenseFunded(hud,own);
+        if(optionalDefenseFunded && !needsGranary && !crowded && BuildFrontierResourcePerimeter(tick,hud,own,buildings))return;
+        if(!needsGranary && !crowded && (NeedsLayerRepair(buildings) || buildCastle && estateReady || closeWorkforceThreat>=7) &&
             BuildCurtain(tick,hud,own,buildings,!estateReady)) return;
-        if(estateReady && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;
-        bool needsInitialRecruitSite = CopperNeedsInitialRecruitSite(own);
-        var priorities = buildPlans.Where(p => Count(counts,p.Type) < FrontierSupplyGoal(p,p.Goal+ExtraCapacity(p)))
+        if(optionalDefenseFunded && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;
+        var priorities = buildPlans.Where(p => Count(counts,p.Type) < LayerGoal(p,FrontierSupplyGoal(p,p.Goal+ExtraCapacity(p)),own))
             .Where(p=>EstateBuildReady(p,hud) && WorkforceMayBuild(p,hud) && FrontierBuildAllowed(p,hud) && StoneIndustryAffordable(p,hud) && (p.Type!=24 || tick>=8000 && (hud->gold>750 || own.Any(b=>SupportsBallista(b)) && hud->gold>350)))
             .Where(p=>p.Type!=66 || peaceMinutes>0 && tick>9000 && hud->gold>550)
             .Where(p=>p.Type!=4 || Count(counts,20)>0)
@@ -195,11 +204,11 @@ public sealed unsafe partial class Captain
             .ThenBy(p => Count(lastTrial,p.Type) + Count(counts,p.Type) * 32);
         foreach (var p in priorities)
         {
-            bool initialRecruit = needsInitialRecruitSite && InitialRecruitStructure(p.Type);
+            bool initialRecruit = CopperNeedsInitialRecruitSite(p.Type);
             if (initialRecruit && settlementRequests.Values.Any(request => request.InitialRecruit)) continue;
             if(frontierName!=null && p.Type==9) {
                 // The barracks costs 15 stone and takes no timber.
-                if(hud->resources[4]<15)continue;
+                if(hud->resources[4]<15 || HasObservedLayerBreach(buildings))continue;
             } else if (hud->resources[2] < 5 && p.Type != 19 && (frontierName==null || p.Type!=10)) continue;
             int attempt = Count(trials,p.Type);
             int radius = Math.Min(p.Radius + growthStage*10, 12 + attempt / 3);
@@ -242,8 +251,8 @@ public sealed unsafe partial class Captain
             }
             bool resourceSite=frontierName!=null && p.Type==3 ?
                 EstateTimberSite(p,tick,attempt,ref x,ref y) : ResourceSite(p,attempt,ref x,ref y);
-            if(!resourceSite) {
-                if(frontierName!=null)EstateBuildMiss(p,tick,hud,"no suitable resource site");
+            if(!resourceSite || !LayerPlacement(p,buildings,ref x,ref y)) {
+                if(frontierName!=null)EstateBuildMiss(p,tick,hud,"no suitable resource or castle service site");
                 continue;
             }
             if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y)) {
@@ -262,16 +271,21 @@ public sealed unsafe partial class Captain
                     EstateBuildMiss(p,tick,hud,why);
                     continue;
                 }
-                if(TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why))return;
+                if(TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) {
+                    TrackLayerServiceRequest(tick,p,buildings,hud,x,y);
+                    return;
+                }
                 continue;
             }
             playerOrders.Build(p.Building, x, y);
+            TrackLayerServiceRequest(tick,p,buildings,hud,x,y);
             return;
         }
     }
     private void Economy(int tick, E.PlayStateReturnData* hud)
     {
-        if(TryTimberImport(tick,hud))return;
+        if (TryTimberImport(tick,hud)) return;
+        if (FundLayerServices(tick,hud)) return;
         if (TradeFrontierStone(tick,hud)) return;
         if (RunFrontierEconomy(tick,hud)) return;
         if (Count(counts,26) == 0) return;
@@ -475,6 +489,6 @@ public sealed unsafe partial class Captain
             captainRecruited=score->troops_produced[1], wardenRecruited=score->troops_produced[2], peakArmy=highestArmy,
             captainBuildingsLost=score->buildings_lost[1], wardenBuildingsLost=score->buildings_lost[2],
             foodProduced=score->food_produced[1], woodProduced=score->wood_produced[1], ironProduced=score->iron_produced[1],
-            peakThreat, lastDispatchSize=dispatched, recordingSeat=seat, fortificationArt, workerLabels, workerTypes, masonryChanges, events, frames, constructionChanges, formationOrders, guardMusters, productionGoals }));
+            peakThreat, lastDispatchSize=dispatched, recordingSeat=seat, fortificationArt, workerLabels, workerTypes, masonryChanges, events, frames, constructionChanges, formationOrders, guardMusters, productionGoals, castleLayerChanges, castleServiceChanges }));
     }
 }

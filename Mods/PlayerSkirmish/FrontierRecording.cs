@@ -283,7 +283,7 @@ public sealed unsafe partial class Captain
             economy=ReplayEconomyPayload(),map=mapTitle,tick,outcome,recordingSeat=seat,peakArmy=highestArmy,fortificationArt,workerLabels,workerTypes=new Dictionary<string,string>(workerTypes),masonryChanges=masonryChanges.ToArray(),
             scores=replayNames.Select(p=>new {seat=p.Key,name=p.Value}).ToArray(),
             events=events.ToArray(),frames=frames.ToArray(),constructionChanges=constructionChanges.ToArray(),
-            formationOrders=formationOrders.ToArray(),guardMusters=guardMusters.ToArray(),productionGoals=productionGoals.ToArray(),peaceMinutes,peaceEndTick,
+            castleLayerChanges=castleLayerChanges.ToArray(),castleServiceChanges=castleServiceChanges.ToArray(),formationOrders=formationOrders.ToArray(),guardMusters=guardMusters.ToArray(),productionGoals=productionGoals.ToArray(),peaceMinutes,peaceEndTick,
             reviews=reviews.ToArray(),advicePlans=advicePlans.ToArray()};
     }
 }

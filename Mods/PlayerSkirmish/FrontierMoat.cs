@@ -32,7 +32,7 @@ public sealed unsafe partial class Captain
         return (curtain ?? new List<Site>()).Concat(frontierEarlyPost ?? new List<Site>())
             .Concat(shared==null ? Enumerable.Empty<Site>() : shared.Sites.Select(LocalSite))
             .Concat(reservedOuter==null ? Enumerable.Empty<Site>() : reservedOuter.Sites.Select(LocalSite))
-            .Concat(resourceCurtain ?? new List<Site>());
+            .Concat(resourceCurtain ?? new List<Site>()).Concat(previousPerimeters.SelectMany(p=>p.Sites).Select(LocalSite));
     }
 
     // A dry corridor connects every known friendly workplace/keep to home. Gates
@@ -115,10 +115,10 @@ public sealed unsafe partial class Captain
     private MoatFrontage MoatWallFrontage(int x,int y)
     {
         // Leave two protective wall courses and a dry work bank. The moat's
-        // nearest edge is five tiles from the actual curtain, never 10-16 tiles
+        // nearest edge leaves a dry bank beyond the funded wall courses, never detached 10-16 tiles
         // from the location of an unbuilt tower.
         foreach(var outward in MoatDirections) {
-            int ox=outward[0],oy=outward[1],wx=x-6*ox,wy=y-6*oy;
+            int ox=outward[0],oy=outward[1],wx=x-LayerMoatDistance*ox,wy=y-LayerMoatDistance*oy;
             if(ox!=0 && Math.Sign(wx-home.X-3)!=ox || oy!=0 && Math.Sign(wy-home.Y-3)!=oy)continue;
             bool run=true;
             for(int d=-2;d<=2;d++)if(!MoatStandingWall(wx+d*Math.Abs(oy),wy+d*Math.Abs(ox))) {run=false;break;}
@@ -194,7 +194,7 @@ public sealed unsafe partial class Captain
         int anchors=0;
         foreach(var end in new[]{new[]{first.X-2*first.AlongX,first.Y-2*first.AlongY},new[]{last.X+2*last.AlongX,last.Y+2*last.AlongY}})
             if(TeamEnclosure.NaturalBarrier(moatTerrain(end[0],end[1])))anchors++;
-        return anchors*10000+chain.Count*100-SupportDistance(first.X,first.Y,home.X,home.Y)-
+        return (InnerLayer!=null && InnerLayer.ContainsInterior(first.X-LayerMoatDistance*first.OutX,first.Y-LayerMoatDistance*first.OutY,-1)?1000000:0)+anchors*10000+chain.Count*100-SupportDistance(first.X,first.Y,home.X,home.Y)-
             (enemy==null?0:Math.Min(200,SupportDistance(first.X,first.Y,enemy.X,enemy.Y)));
     }
 
@@ -218,7 +218,7 @@ public sealed unsafe partial class Captain
             for(int wy=Math.Max(3,home.Y-95);wy<=Math.Min(796,home.Y+95);wy++) {
                 if(!MoatStandingWall(wx,wy))continue;
                 foreach(var outward in MoatDirections) {
-                    int x=wx+6*outward[0],y=wy+6*outward[1],key=x*800+y,retry;
+                    int x=wx+LayerMoatDistance*outward[0],y=wy+LayerMoatDistance*outward[1],key=x*800+y,retry;
                     if(SupportDistance(x,y,home.X,home.Y)>95 || frontages.ContainsKey(key) ||
                         moatRejectedUntil.TryGetValue(key,out retry) && tick<retry)continue;
                     var frontage=MoatWallFrontage(x,y);if(frontage==null)continue;

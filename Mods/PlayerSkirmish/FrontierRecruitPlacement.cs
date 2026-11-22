@@ -10,7 +10,7 @@ public sealed unsafe partial class Captain
     private const int RecruitFootprintRadius = 2;
     private const int RecruitSiteBackoff = 1200;
     private readonly Dictionary<int,int> recruitSiteRetryAfter = new Dictionary<int,int>();
-    private bool copperRecruitSiteEstablished;
+    private bool copperRecruitSiteEstablished, copperMercenaryPostEstablished;
 
     private sealed class InitialRecruitSite
     {
@@ -23,11 +23,18 @@ public sealed unsafe partial class Captain
         return type == (int)Structure.STRUCT_BARRACKS_WOOD || type == (int)Structure.STRUCT_BARRACKS_STONE;
     }
 
-    private bool CopperNeedsInitialRecruitSite(List<Building> own)
+    private void ObserveCopperRecruitSites(List<Building> own)
     {
-        if (frontierName != "The Copper Rider" || copperRecruitSiteEstablished) return false;
-        copperRecruitSiteEstablished = own.Any(b => InitialRecruitStructure(b.Type));
-        return !copperRecruitSiteEstablished;
+        if (frontierName != "The Copper Rider" || copperMercenaryPostEstablished) return;
+        copperMercenaryPostEstablished = own.Any(b => b.Type == (int)Structure.STRUCT_BARRACKS_WOOD);
+        copperRecruitSiteEstablished |= copperMercenaryPostEstablished ||
+            own.Any(b => b.Type == (int)Structure.STRUCT_BARRACKS_STONE);
+    }
+
+    private bool CopperNeedsInitialRecruitSite(int type)
+    {
+        return frontierName == "The Copper Rider" && InitialRecruitStructure(type) &&
+            (type == (int)Structure.STRUCT_BARRACKS_WOOD ? !copperMercenaryPostEstablished : !copperRecruitSiteEstablished);
     }
 
     private static int RecruitSiteKey(int x, int y) { return x * GameWorld.NativeWidth + y; }
@@ -52,20 +59,65 @@ public sealed unsafe partial class Captain
         List<Building> own, List<Building> buildings)
     {
         int radius = Math.Min(24,ordinaryRadius + 8);
-        return SelectInitialRecruitSite(home,radius,Terrain,
-            (x,y) => Reserved(x,y) || reservedOuter != null && reservedOuter.Reserved(x,y),
-            (x,y,tile) => {
-                if (InitialRecruitSiteCoolingDown(recruitSiteRetryAfter,plan.Type,x,y,clock) ||
-                    FrontierMineralReserved(plan.Type,x,y))
-                    return null;
-                string why;
-                return EstatePlacement(plan,own,buildings,x,y,tile,out why) ? why : null;
-            });
+        Func<int,int,bool> reserved = (x,y) => Reserved(x,y) || reservedOuter != null && reservedOuter.Reserved(x,y);
+        Func<int,int,E.LogicDebugInfo,string> allowed = (x,y,tile) => {
+            if (InitialRecruitSiteCoolingDown(recruitSiteRetryAfter,plan.Type,x,y,clock) ||
+                FrontierMineralReserved(plan.Type,x,y))
+                return null;
+            string why;
+            return EstatePlacement(plan,own,buildings,x,y,tile,out why) ? why : null;
+        };
+
+        var region = LayerServiceRegion(plan.Building.Name);
+        if (region == null) return SelectInitialRecruitSite(home,radius,Terrain,reserved,allowed);
+
+        var routes = region.GroundRoutes(buildings,Terrain,closedWorkerGates.Keys);
+        if (routes.Count == 0) return null;
+        InitialRecruitSite protectedSite = null;
+        int targetX = home.X, targetY = home.Y;
+        LayerPlacement(plan,buildings,ref targetX,ref targetY,(x,y) => {
+            string why = allowed(x,y,Terrain(x,y));
+            if (why == null || !InitialRecruitTouchesRoute(x,y,routes)) return false;
+            int rim = InitialRecruitRim(x,y,Terrain,reserved);
+            if (rim < 0) return false;
+            protectedSite = new InitialRecruitSite {
+                X = x, Y = y, RimObstructions = rim, Reason = why + ", protected recruiting site"
+            };
+            return true;
+        });
+
+        return ResolveProtectedRecruitSite(plan.Type,protectedSite,() =>
+            SelectInitialRecruitSite(home,44,Terrain,
+                (x,y) => reserved(x,y) || region.ContainsInterior(x,y,0) ||
+                    layerCapacity.Values.SelectMany(slots => slots).Any(p => Math.Abs(p.X-x)<7 && Math.Abs(p.Y-y)<7),
+                (x,y,tile) => {
+                    if (!InitialRecruitTouchesRoute(x,y,routes)) return null;
+                    string why = allowed(x,y,tile);
+                    return why == null ? null : why + ", reachable outside fallback";
+                }, checkUnlayeredRoute: false));
+    }
+
+    private static InitialRecruitSite ResolveProtectedRecruitSite(int type, InitialRecruitSite protectedSite,
+        Func<InitialRecruitSite> findOutsideSite)
+    {
+        if (protectedSite != null || type != (int)Structure.STRUCT_BARRACKS_WOOD) return protectedSite;
+        return findOutsideSite();
+    }
+
+    private static bool InitialRecruitTouchesRoute(int x, int y, HashSet<int> routes)
+    {
+        const int edge = RecruitFootprintRadius + 1;
+        Func<int,int,bool> reached = (px,py) => GameWorld.ContainsCoordinate(px,py) && routes.Contains(RecruitSiteKey(px,py));
+        for (int offset = -RecruitFootprintRadius; offset <= RecruitFootprintRadius; offset++) {
+            if (reached(x+offset,y-edge) || reached(x+offset,y+edge) ||
+                reached(x-edge,y+offset) || reached(x+edge,y+offset)) return true;
+        }
+        return false;
     }
 
     private static InitialRecruitSite SelectInitialRecruitSite(Building keep, int radius,
         Func<int,int,E.LogicDebugInfo> read, Func<int,int,bool> reserved,
-        Func<int,int,E.LogicDebugInfo,string> estateAllowed)
+        Func<int,int,E.LogicDebugInfo,string> estateAllowed, bool checkUnlayeredRoute = true)
     {
         int keepX = keep.X + 3, keepY = keep.Y + 3;
         var cache = new Dictionary<int,E.LogicDebugInfo>();
@@ -93,7 +145,7 @@ public sealed unsafe partial class Captain
         return candidates.OrderBy(site => site.RimObstructions)
             .ThenBy(site => SupportDistance(site.X,site.Y,keepX,keepY))
             .ThenBy(site => site.X).ThenBy(site => site.Y)
-            .FirstOrDefault(site => InitialRecruitReachesKeep(site,keep,radius + 7,tile));
+            .FirstOrDefault(site => !checkUnlayeredRoute || InitialRecruitReachesKeep(site,keep,radius + 7,tile));
     }
 
     private static bool RecruitDryGround(E.LogicDebugInfo tile)

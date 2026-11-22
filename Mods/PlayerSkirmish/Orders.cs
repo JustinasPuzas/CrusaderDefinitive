@@ -106,6 +106,7 @@ public sealed unsafe partial class Captain
         }
         if(RunFrontierMoat(tick,hud,troops,buildings))return;
         if(frontierDiggers.Count>0)ours.RemoveAll(FrontierMoatReserved);
+        if(LayerStaff(tick,ours,foes,buildings))return;
         Maneuver(tick,ours,foes,buildings,hud);
     }
 }

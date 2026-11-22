@@ -195,15 +195,14 @@ public sealed unsafe partial class Captain
     private bool WallCourseClear(int x,int y,List<Building> sites)
     {
         if(!GameWorld.ContainsCoordinate(x,y) || FrontierMoatGroundReserved(x,y) ||
-            FrontierResourceReserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y) ||
-            previousPerimeters.Any(p=>p.Reserved(x,y)))return false;
+            FrontierResourceReserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
         var tile=castleTerrain(x,y);
         if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || StandingWall(tile) ||
             (tile.logic_layer&(MoatFlag|PlannedMoatFlag|0x100000|0x200000|0x80|1))!=0 ||
             tile.town_oasis>0 || tile.town_iron>0 || tile.town_stone_value>0)return false;
         // A second course goes outside the existing solid run. Preserve gate
         // approaches and stair landings, including work assigned to a teammate.
-        IEnumerable<Site> plan=shared==null ? (IEnumerable<Site>)curtain : shared.Sites.Select(LocalSite);
+        IEnumerable<Site> plan=(shared==null ? (IEnumerable<Site>)curtain : shared.Sites.Select(LocalSite)).Concat(previousPerimeters.SelectMany(p=>p.Sites).Select(LocalSite));
         foreach(var post in plan.Concat(frontierEarlyPost ?? Enumerable.Empty<Site>())) {
             if((post.Mapper==144 || post.Mapper==145) && NearGateRoad(x,y,post.X,post.Y,post.Mapper==145))return false;
             if(post.Mapper==27 && x>=Math.Min(post.X,post.EndX)-2 && x<=Math.Max(post.X,post.EndX)+2 &&
@@ -226,12 +225,14 @@ public sealed unsafe partial class Captain
             pendingWallCourse=null;
             pendingTowerScreen=false;
         }
+        if(curtain.Any(s=>s.Mapper==25 && !s.TowerAccess && !OwnWall(castleTerrain(s.X,s.Y),seat) && castleTerrain(s.X,s.Y).structure_layer==0))return false;
         if(ShieldFrontierTower(tick,hud,sites))return true;
         int stone=hud->resources[4];
         if(stone<35 || hud->total_food<35 || hud->gold<650 || frontierThreat>=5 ||
             !sites.Any(b=>b.Owner==seat && TeamEnclosure.Gate(b.Type)) ||
             !sites.Any(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) && CastleHasStairs(b)))return false;
-        var line=curtain.Where(p=>p.Mapper==25 && !p.TowerAccess).ToList();
+        var line=previousPerimeters.SelectMany(p=>p.Sites).Select(LocalSite).Concat(curtain).Where(p=>p.Mapper==25 && !p.TowerAccess).GroupBy(p=>p.X*800+p.Y).Select(g=>g.First()).ToList();
+        foreach(var p in line)p.Confirmed=OwnWall(castleTerrain(p.X,p.Y),seat);
         if(line.Count==0 || line.Count(p=>p.Confirmed)*4<line.Count*3)return false;
         var keys=new HashSet<int>(line.Select(p=>p.X*800+p.Y));
         int centerX=shared==null ? home.X : (int)shared.Keeps.Average(k=>k.X);
@@ -241,7 +242,7 @@ public sealed unsafe partial class Captain
         bool surplus=stone>=65 || stone>=48 && hud->gold>=1800 && Count(counts,20)>=3 &&
             hud->total_food>=65 && (peaceActive || frontierThreat==0);
         // Reinforce the best exposed run before covering the quiet rear walls.
-        foreach(var site in exposed)for(int depth=2;depth<=(surplus?3:2);depth++) {
+        foreach(var site in exposed)for(int depth=2;depth<=(surplus?5:2);depth++) {
             int key=site.X*800+site.Y;
             bool vertical=keys.Contains(key-1) && keys.Contains(key+1);
             bool horizontal=keys.Contains(key-800) && keys.Contains(key+800);
