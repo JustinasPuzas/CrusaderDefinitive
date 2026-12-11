@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -53,12 +54,52 @@ internal sealed unsafe class WideRuntime
 #endif
     };
 
+    internal struct LayerEntry
+    {
+        internal readonly int StockRva, TargetRva, Size;
+
+        internal LayerEntry(int stockRva, int targetRva, int size)
+        {
+            StockRva = stockRva;
+            TargetRva = targetRva;
+            Size = size;
+        }
+    }
+
+    internal struct EditEntry
+    {
+        internal readonly int SiteRva, ExpectedStock, Value;
+
+        internal EditEntry(int siteRva, int expectedStock, int value)
+        {
+            SiteRva = siteRva;
+            ExpectedStock = expectedStock;
+            Value = value;
+        }
+    }
+
     internal sealed class ParsedPlan
     {
-        internal int Width, Arena, Bytes, GridRva, ScratchRva, NeighborsRva;
-        internal int[] LayerStock, LayerRva, LayerSize;
-        internal int[] Sites, ExpectedStock, Values;
+        internal readonly int Width, Arena, Bytes, GridRva, ScratchRva, NeighborsRva;
+        internal readonly ReadOnlyCollection<LayerEntry> Layers;
+        internal readonly ReadOnlyCollection<EditEntry> Edits;
+
+        internal ParsedPlan(int width, int arena, int bytes, int gridRva, int scratchRva, int neighborsRva,
+            LayerEntry[] layers, EditEntry[] edits)
+        {
+            Width = width;
+            Arena = arena;
+            Bytes = bytes;
+            GridRva = gridRva;
+            ScratchRva = scratchRva;
+            NeighborsRva = neighborsRva;
+            Layers = Array.AsReadOnly(layers);
+            Edits = Array.AsReadOnly(edits);
+        }
     }
+
+    internal delegate bool ProtectMemory(IntPtr address, UIntPtr bytes, uint protection, out uint original);
+    internal delegate bool FlushCode(IntPtr process, IntPtr address, UIntPtr size);
 
     internal bool HasWallPlacement { get; private set; }
     private readonly byte* image;
@@ -160,9 +201,7 @@ internal sealed unsafe class WideRuntime
             if ((long)count * 12L + 4L > stream.Length - stream.Position)
                 throw new InvalidDataException("Truncated relocation layer table.");
 
-            var layerStock = new int[count];
-            var layerRva = new int[count];
-            var layerSize = new int[count];
+            var parsedLayers = new LayerEntry[count];
             var seenLayers = new HashSet<int>();
             long maxLayerEnd = arena;
             for (int i = 0; i < count; i++)
@@ -177,9 +216,7 @@ internal sealed unsafe class WideRuntime
                 long alignedSize = ((long)size + 4095L) & ~4095L;
                 if (targetRva < arena || (long)targetRva + alignedSize > arenaEnd)
                     throw new InvalidDataException("Relocation layer outside arena.");
-                layerStock[i] = stock;
-                layerRva[i] = targetRva;
-                layerSize[i] = size;
+                parsedLayers[i] = new LayerEntry(stock, targetRva, size);
                 if ((long)targetRva + alignedSize > maxLayerEnd)
                     maxLayerEnd = (long)targetRva + alignedSize;
             }
@@ -192,9 +229,7 @@ internal sealed unsafe class WideRuntime
             if (stream.Length - stream.Position != (long)edits * 12L)
                 throw new InvalidDataException("Relocation edit table length mismatch.");
 
-            var sites = new int[edits];
-            var expectedStock = new int[edits];
-            var values = new int[edits];
+            var parsedEdits = new EditEntry[edits];
             var seenSites = new HashSet<int>();
             for (int i = 0; i < edits; i++)
             {
@@ -205,28 +240,12 @@ internal sealed unsafe class WideRuntime
                     throw new InvalidDataException("Relocation site RVA out of .text bounds: " + site.ToString("X"));
                 if (!seenSites.Add(site))
                     throw new InvalidDataException("Duplicate relocation site RVA: " + site.ToString("X"));
-                sites[i] = site;
-                expectedStock[i] = stock;
-                values[i] = value;
+                parsedEdits[i] = new EditEntry(site, stock, value);
             }
             if (stream.Position != stream.Length)
                 throw new InvalidDataException("Trailing relocation data.");
 
-            return new ParsedPlan
-            {
-                Width = Width,
-                Arena = arena,
-                Bytes = bytes,
-                GridRva = gridRva,
-                ScratchRva = scratchRva,
-                NeighborsRva = (int)maxLayerEnd,
-                LayerStock = layerStock,
-                LayerRva = layerRva,
-                LayerSize = layerSize,
-                Sites = sites,
-                ExpectedStock = expectedStock,
-                Values = values,
-            };
+            return new ParsedPlan(Width, arena, bytes, gridRva, scratchRva, (int)maxLayerEnd, parsedLayers, parsedEdits);
         }
     }
 
@@ -270,19 +289,21 @@ internal sealed unsafe class WideRuntime
             throw new IOException("The private engine arena is unavailable.");
         reservedArena = IntPtr.Zero;
         reservedPlanBytes = null;
-        int count = parsed.LayerStock.Length;
+        int count = parsed.Layers.Count;
         for (int i = 0; i < count; i++)
         {
-            layers.Add(parsed.LayerStock[i], (IntPtr)(image + parsed.LayerRva[i]));
-            sizes.Add(parsed.LayerStock[i], parsed.LayerSize[i]);
+            LayerEntry layer = parsed.Layers[i];
+            layers.Add(layer.StockRva, (IntPtr)(image + layer.TargetRva));
+            sizes.Add(layer.StockRva, layer.Size);
         }
         neighbors = (int*)(image + parsed.NeighborsRva);
         coarse = image + parsed.Arena + parsed.Bytes - (Width / 5) * (Width / 5) * 56;
-        int edits = parsed.Sites.Length;
+        int edits = parsed.Edits.Count;
         for (int i = 0; i < edits; i++)
         {
-            int site = parsed.Sites[i];
-            int stock = parsed.ExpectedStock[i];
+            EditEntry edit = parsed.Edits[i];
+            int site = edit.SiteRva;
+            int stock = edit.ExpectedStock;
             if (site < TextStart || site > MaxSiteRva)
                 throw new InvalidDataException("Relocation site RVA out of .text bounds: " + site.ToString("X"));
             if (*(int*)(image + site) != stock)
@@ -295,24 +316,34 @@ internal sealed unsafe class WideRuntime
         WriteCode(delegate
         {
             for (int i = 0; i < edits; i++)
-                *(int*)(image + parsed.Sites[i]) = parsed.Values[i];
+            {
+                EditEntry edit = parsed.Edits[i];
+                *(int*)(image + edit.SiteRva) = edit.Value;
+            }
         });
         Console.WriteLine("Bound {0} operands and {1} world layer buffers.", edits, count);
     }
 
-    private void WriteCode(Action write)
+    internal static void WriteCodeRegion(IntPtr code, UIntPtr length, Action write, ProtectMemory protect, FlushCode flush)
     {
+        if (write == null) throw new ArgumentNullException("write");
+        if (protect == null) throw new ArgumentNullException("protect");
+        if (flush == null) throw new ArgumentNullException("flush");
         uint previous, ignored;
-        var code=(IntPtr)(image+TextStart);
-        var length=(UIntPtr)(uint)TextLength;
-        if (!VirtualProtect(code,length,PatchProtection,out previous)) throw new IOException("Cannot patch private code pages.");
+        if (!protect(code, length, PatchProtection, out previous))
+            throw new IOException("Cannot patch private code pages.");
         try { write(); }
         finally
         {
-            if (!VirtualProtect(code,length,previous,out ignored) ||
-                !FlushInstructionCache(new IntPtr(-1),code,length))
+            if (!protect(code, length, previous, out ignored) ||
+                !flush(new IntPtr(-1), code, length))
                 throw new IOException("Cannot seal private engine code.");
         }
+    }
+
+    private void WriteCode(Action write)
+    {
+        WriteCodeRegion((IntPtr)(image + TextStart), (UIntPtr)(uint)TextLength, write, VirtualProtect, FlushInstructionCache);
     }
 
     // Suitable for WideMapSections(Func<int,int,IntPtr>) when both are bound

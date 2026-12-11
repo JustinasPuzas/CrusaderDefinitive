@@ -34,9 +34,9 @@ public sealed unsafe class Battlefield
         this.buildings = buildings;
         this.units = units;
     }
-    private static bool IsValidBuildingSite(Building site)
+    private static bool IsValidBuildingSlot(int slot)
     {
-        return site != null && site.Id >= 1 && site.Id < MaxBuildingSlots;
+        return slot >= 1 && slot < MaxBuildingSlots;
     }
     public List<Building> Buildings()
     {
@@ -51,15 +51,13 @@ public sealed unsafe class Battlefield
         }
         return result;
     }
-    // A sleeping industry can release workers. Keep unknown rows distinct from
-    // an awake workplace with genuine vacancies.
-    public void ReadWorkplace(Building site,out int sleep,out int assigned,out int required)
+    private void ReadWorkplaceSlot(int slot,out int sleep,out int assigned,out int required)
     {
-        if(!IsValidBuildingSite(site)) {
+        if(!IsValidBuildingSlot(slot)) {
             sleep=assigned=required=-1;
             return;
         }
-        byte* b=buildings+site.Id*BuildingStride;
+        byte* b=buildings+slot*BuildingStride;
         required=*(short*)(b+0x198);
         assigned=*(short*)(b+0x19a);
         if(required<0 || assigned<0 || assigned>required) {
@@ -69,6 +67,17 @@ public sealed unsafe class Battlefield
         int flag=b[0x296];
         sleep=required>0 && (flag==0 || flag==1) ? flag : -1;
     }
+    // A sleeping industry can release workers. Keep unknown rows distinct from
+    // an awake workplace with genuine vacancies.
+    public void ReadWorkplace(Building site,out int sleep,out int assigned,out int required)
+    {
+        if(site==null) {
+            sleep=assigned=required=-1;
+            return;
+        }
+        int slot=site.Id;
+        ReadWorkplaceSlot(slot,out sleep,out assigned,out required);
+    }
 
     public Dictionary<int,int[]> WorkplaceStaff(IList<Building> sites,Dictionary<uint,int> employer)
     {
@@ -76,21 +85,23 @@ public sealed unsafe class Battlefield
         if(sites==null)return result;
         foreach(var site in sites) {
             if(site==null)continue;
-            if(!IsValidBuildingSite(site)) {
-                result[site.Id]=new[]{-1,-1,-1};
+            int slot=site.Id;
+            int owner=site.Owner;
+            if(!IsValidBuildingSlot(slot)) {
+                result[slot]=new[]{-1,-1,-1};
                 continue;
             }
-            byte* b=buildings+site.Id*BuildingStride;
             int sleep,assigned,required;
-            ReadWorkplace(site,out sleep,out assigned,out required);
-            result[site.Id]=new[]{sleep,assigned,required};
+            ReadWorkplaceSlot(slot,out sleep,out assigned,out required);
+            result[slot]=new[]{sleep,assigned,required};
             if(employer==null || required<=0)continue;
+            byte* b=buildings+slot*BuildingStride;
             for(int i=0;i<Math.Min(required,4);i++) {
                 int id=*(ushort*)(b+0x19e+2*i);
                 if(id<=0 || id>=10000)continue;
                 byte* u=units+id*0x490;
                 uint serial=*(uint*)(b+0x1a8+4*i);
-                if(serial!=0 && *(uint*)(u+0x94)==serial && *(short*)(u+0x88)==2 && u[0x92]==site.Owner)employer[serial]=site.Id;
+                if(serial!=0 && *(uint*)(u+0x94)==serial && *(short*)(u+0x88)==2 && u[0x92]==owner)employer[serial]=slot;
             }
         }
         return result;

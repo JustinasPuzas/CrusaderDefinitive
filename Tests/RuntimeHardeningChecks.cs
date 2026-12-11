@@ -149,7 +149,7 @@ internal static class BattlefieldHardeningChecks
             Marshal.FreeHGlobal(unitsMem);
         }
 
-        Console.WriteLine("PASS: Battlefield ReadWorkplace and WorkplaceStaff bounds checks verified.");
+        Console.WriteLine("PASS: Battlefield ReadWorkplace and WorkplaceStaff single-capture bounds checks verified.");
         return 0;
     }
 }
@@ -251,14 +251,100 @@ internal static class WideRuntimeHardeningChecks
         }
     }
 
+    private static void TestWxRestoreAndFlushSeam()
+    {
+        var codePtr = new IntPtr(0x12341000);
+        var codeLen = (UIntPtr)(uint)WideRuntime.TextLength;
+
+        // 1. Happy path: PAGE_READWRITE (0x04) -> write -> restore previous (0x20) -> FlushInstructionCache(-1, code, len).
+        var events = new List<string>();
+        uint currentProt = 0x20u; // PAGE_EXECUTE_READ
+        WideRuntime.ProtectMemory protect = delegate(IntPtr addr, UIntPtr len, uint prot, out uint prev)
+        {
+            Require(addr == codePtr && len == codeLen, "protect called with wrong region");
+            Require(prot != 0x40u, "protect must never request PAGE_EXECUTE_READWRITE (0x40)");
+            prev = currentProt;
+            currentProt = prot;
+            events.Add("protect:0x" + prot.ToString("X2"));
+            return true;
+        };
+        WideRuntime.FlushCode flush = delegate(IntPtr proc, IntPtr addr, UIntPtr len)
+        {
+            Require(proc == new IntPtr(-1) && addr == codePtr && len == codeLen, "flush called with wrong arguments");
+            Require(currentProt == 0x20u, "protection must be restored before flushing instruction cache");
+            events.Add("flush");
+            return true;
+        };
+        WideRuntime.WriteCodeRegion(codePtr, codeLen, delegate
+        {
+            Require(currentProt == 0x04u, "code must be PAGE_READWRITE (0x04) during write");
+            events.Add("write");
+        }, protect, flush);
+        Require(events.Count == 4 &&
+            events[0] == "protect:0x04" && events[1] == "write" &&
+            events[2] == "protect:0x20" && events[3] == "flush",
+            "unexpected W^X lifecycle sequence: " + string.Join(",", events.ToArray()));
+        Require(currentProt == 0x20u, "final protection must be restored to PAGE_EXECUTE_READ");
+
+        // 2. Exception during write must still restore protection and flush instruction cache.
+        events.Clear();
+        bool caughtWriteErr = false;
+        try
+        {
+            WideRuntime.WriteCodeRegion(codePtr, codeLen, delegate
+            {
+                events.Add("write-throws");
+                throw new InvalidOperationException("simulated patch error");
+            }, protect, flush);
+        }
+        catch (InvalidOperationException) { caughtWriteErr = true; }
+        Require(caughtWriteErr, "write exception must propagate");
+        Require(events.Count == 4 && events[2] == "protect:0x20" && events[3] == "flush",
+            "exception path must still restore protection and flush");
+
+        // 3. Initial VirtualProtect failure must not invoke write or seal.
+        bool wroteOnFail = false, flushedOnFail = false, caughtProtFail = false;
+        try
+        {
+            WideRuntime.WriteCodeRegion(codePtr, codeLen,
+                delegate { wroteOnFail = true; },
+                delegate(IntPtr addr, UIntPtr len, uint prot, out uint prev) { prev = 0; return false; },
+                delegate(IntPtr proc, IntPtr addr, UIntPtr len) { flushedOnFail = true; return true; });
+        }
+        catch (IOException) { caughtProtFail = true; }
+        Require(caughtProtFail && !wroteOnFail && !flushedOnFail, "initial VirtualProtect failure must fail closed before writing");
+
+        // 4. Restore failure or FlushInstructionCache failure must fail closed with IOException.
+        int calls = 0;
+        bool caughtRestoreFail = false;
+        try
+        {
+            WideRuntime.WriteCodeRegion(codePtr, codeLen, delegate { },
+                delegate(IntPtr addr, UIntPtr len, uint prot, out uint prev) { prev = 0x20u; return (++calls) == 1; },
+                delegate(IntPtr proc, IntPtr addr, UIntPtr len) { return true; });
+        }
+        catch (IOException) { caughtRestoreFail = true; }
+        Require(caughtRestoreFail, "restore VirtualProtect failure must throw IOException");
+
+        bool caughtFlushFail = false;
+        try
+        {
+            WideRuntime.WriteCodeRegion(codePtr, codeLen, delegate { }, protect,
+                delegate(IntPtr proc, IntPtr addr, UIntPtr len) { return false; });
+        }
+        catch (IOException) { caughtFlushFail = true; }
+        Require(caughtFlushFail, "FlushInstructionCache failure must throw IOException");
+    }
+
     public static int Main(string[] args)
     {
-        // 1. W^X and .text bounds constants.
+        // 1. W^X constants and full restore/flush lifecycle seam.
         Require(WideRuntime.PatchProtection == 0x04u, "PatchProtection must be PAGE_READWRITE (0x04)");
         Require(WideRuntime.PatchProtection != 0x40u, "PatchProtection must never be PAGE_EXECUTE_READWRITE (0x40)");
         Require(WideRuntime.TextStart == 0x1000, "TextStart mismatch");
         Require(WideRuntime.TextLength == 0x20900c, "TextLength mismatch");
         Require(WideRuntime.MaxSiteRva == 0x1000 + 0x20900c - 4, "MaxSiteRva mismatch");
+        TestWxRestoreAndFlushSeam();
 
         int width = WideRuntime.Width;
         int arena = 0x10000000;
@@ -270,8 +356,10 @@ internal static class WideRuntimeHardeningChecks
             width, arena, bytes, arena, arena + 0x100000, okLayers,
             new[] { new[] { 0x1000, 1, 2 }, new[] { 0x1000 + 0x20900c - 4, 3, 4 } }, null);
         var parsed = WideRuntime.ParsePlan(boundaryPlan);
-        Require(parsed.Sites.Length == 2 && parsed.Sites[0] == 0x1000 && parsed.Sites[1] == 0x20a008,
+        Require(parsed.Edits.Count == 2 && parsed.Edits[0].SiteRva == 0x1000 && parsed.Edits[1].SiteRva == 0x20a008,
             "Boundary .text sites should parse cleanly");
+        Require(parsed.Layers.Count == 1 && parsed.Layers[0].StockRva == 0x48f71b0,
+            "Layer entry struct mismatch");
         ExpectInvalid(delegate { WideRuntime.VerifyPlanBytes(boundaryPlan); }, "unpinned synthetic plan");
 
         // 3. Out-of-bounds RVA sites must all fail closed.
@@ -322,16 +410,24 @@ internal static class WideRuntimeHardeningChecks
         badMagic[0] ^= 1;
         ExpectInvalid(delegate { WideRuntime.ParsePlan(badMagic); }, "wrong magic");
 
-        // 5. Real pinned plan files passed on command line: "accept:<path>" or "reject:<path>".
-        int acceptedCount = 0, rejectedCount = 0;
+        // 5. Real pinned plan files passed on command line with explicit minimum count enforcement.
+        int acceptedCount = 0, rejectedCount = 0, requireAccepted = 0, requireRejected = 0;
         for (int i = 0; i < args.Length; i++)
         {
             string spec = args[i];
-            if (spec.StartsWith("accept:", StringComparison.Ordinal))
+            if (spec.StartsWith("require-accepted:", StringComparison.Ordinal))
+            {
+                requireAccepted = int.Parse(spec.Substring("require-accepted:".Length));
+            }
+            else if (spec.StartsWith("require-rejected:", StringComparison.Ordinal))
+            {
+                requireRejected = int.Parse(spec.Substring("require-rejected:".Length));
+            }
+            else if (spec.StartsWith("accept:", StringComparison.Ordinal))
             {
                 string path = spec.Substring("accept:".Length);
                 var ok = WideRuntime.LoadVerifiedPlan(path);
-                Require(ok.Width == width && ok.Sites.Length > 0, "valid pinned plan did not parse: " + path);
+                Require(ok.Width == width && ok.Edits.Count > 0, "valid pinned plan did not parse: " + path);
                 acceptedCount++;
 
                 // Tampering 1 bit anywhere in the pinned plan must fail closed on hash verification.
@@ -355,13 +451,33 @@ internal static class WideRuntimeHardeningChecks
                 rejectedCount++;
             }
         }
+        Require(acceptedCount >= requireAccepted,
+            "expected at least " + requireAccepted + " accepted real plans, got " + acceptedCount);
+        Require(rejectedCount >= requireRejected,
+            "expected at least " + requireRejected + " rejected real plans, got " + rejectedCount);
 
-        Console.WriteLine("PASS: WideRuntime width={0} integrity, RVA/header bounds, and W^X verified (accepted={1}, rejected={2}).",
+        Console.WriteLine("PASS: WideRuntime width={0} integrity, RVA/header bounds, and W^X restore/flush verified (accepted={1}, rejected={2}).",
             width, acceptedCount, rejectedCount);
         return 0;
     }
 }
 #elif TEST_PRIVATELOBBY
+namespace Crusader.Game
+{
+    public static class GameBuild
+    {
+        public static void EnsureSupported() { }
+    }
+    public static class GameWorld
+    {
+        public const int MaxSeats = 8;
+        internal static void CheckSeat(int seat)
+        {
+            if (seat < 1 || seat > MaxSeats) throw new ArgumentOutOfRangeException("seat");
+        }
+    }
+}
+
 public static class EngineInterface
 {
     public static void ReceiveChore(int sender, byte[] data, int length) { }
@@ -505,7 +621,6 @@ internal static class PrivateLobbyHardeningChecks
         // Independently recompute expected wire frame: [4-byte LE len][payload][32-byte HMAC(key, seqLE(0)||lenLE||payload)].
         Require(wireBytes.Length == 4 + payload.Length + 32, "unexpected authenticated frame length");
         byte[] macInput = new byte[8 + 4 + payload.Length];
-        // seq = 0 (8 zero bytes), len = payload.Length (4 LE bytes)
         macInput[8] = (byte)(payload.Length & 0xff);
         macInput[9] = (byte)((payload.Length >> 8) & 0xff);
         macInput[10] = (byte)((payload.Length >> 16) & 0xff);
@@ -574,7 +689,7 @@ internal static class PrivateLobbyHardeningChecks
         using (var ms = new MemoryStream(wireBytes))
         using (var senderAsReader = new DuelFrameStream(ms))
         {
-            senderAsReader.EnableAuthentication(sendKey, recvKey); // recvKey != sendKey
+            senderAsReader.EnableAuthentication(sendKey, recvKey);
             try { senderAsReader.Read(new byte[payload.Length], 0, payload.Length); }
             catch (InvalidDataException) { reflectionRejected = true; }
         }
@@ -609,7 +724,19 @@ internal static class PrivateLobbyHardeningChecks
         Require(truncRejected, "truncated authenticated frame must throw EndOfStreamException");
     }
 
-    private static void TestHandshakeRoundTripAndNoPlaintextSecret()
+    private static byte[] MakeNativeOrderBuffer(byte destination, byte[] payload)
+    {
+        var buf = new byte[5 + payload.Length + 4];
+        byte[] lenBytes = BitConverter.GetBytes(payload.Length);
+        Buffer.BlockCopy(lenBytes, 0, buf, 0, 4);
+        buf[4] = destination;
+        Buffer.BlockCopy(payload, 0, buf, 5, payload.Length);
+        byte[] sentinel = BitConverter.GetBytes(-1);
+        Buffer.BlockCopy(sentinel, 0, buf, 5 + payload.Length, 4);
+        return buf;
+    }
+
+    private static void TestHandshakeOrderBatchAndNoPlaintextSecret()
     {
         byte[] map = MakeMapHash(7);
         using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 3, 20))
@@ -617,7 +744,6 @@ internal static class PrivateLobbyHardeningChecks
             host.Begin();
             Require(host.WaitUntilListening(3000), "host did not bind");
 
-            // Stand up a transparent TCP tap on loopback to capture handshake bytes and optionally tamper post-handshake.
             var proxy = new TcpListener(IPAddress.Loopback, 0);
             proxy.Start(1);
             int proxyPort = ((IPEndPoint)proxy.LocalEndpoint).Port;
@@ -647,7 +773,7 @@ internal static class PrivateLobbyHardeningChecks
                                 lock (capLock) { if (captured.Length < 4096) captured.Write(buf, 0, n); }
                                 if (isHostToGuest && n > 6 && Interlocked.CompareExchange(ref tamperNextHostFrame, 0, 1) == 1)
                                 {
-                                    buf[5] ^= 0x40; // Flip 1 bit inside the frame payload on the wire.
+                                    buf[5] ^= 0x40;
                                 }
                                 dst.Write(buf, 0, n);
                                 dst.Flush();
@@ -687,7 +813,7 @@ internal static class PrivateLobbyHardeningChecks
                     Require(hostWire != null && guestWire != null, "Take() must return live wires");
                     Require(hostWire.IsAuthenticated && guestWire.IsAuthenticated, "wires must have frame authentication active");
 
-                    // 1. Primitive seed/protocol + flags exchange (like TeamGame).
+                    // 1. Primitive seed/protocol exchange (like TeamGame).
                     hostWire.Output.Write(12345678);
                     hostWire.Output.Flush();
                     Require(guestWire.Input.ReadInt32() == 12345678, "authenticated seed exchange failed");
@@ -696,14 +822,26 @@ internal static class PrivateLobbyHardeningChecks
                     guestWire.Output.Flush();
                     Require(hostWire.Input.ReadInt32() == TeamMatch.Protocol, "authenticated protocol ack failed");
 
-                    // 2. Empty block + two-block single-flush batch (like TeamFrames.Release).
-                    byte[] batch1 = new byte[0];
-                    byte[] batch2 = Encoding.ASCII.GetBytes("sample-order-batch-bytes");
-                    hostWire.WriteBlock(batch1);
-                    hostWire.WriteBlock(batch2);
+                    // 2. Real OrderBatch.Pack -> DuelWire -> OrderBatch.Validate -> OrderBatch.Dispatch roundtrip.
+                    byte[] expectedOrder = new byte[] { 0x19, 0x04, 0x77, 0x2A, 0x9F };
+                    byte[] packedHost = Crusader.Online.OrderBatch.Pack(MakeNativeOrderBuffer(0, expectedOrder));
+                    byte[] packedEmpty = Crusader.Online.OrderBatch.Pack(BitConverter.GetBytes(-1));
+                    hostWire.WriteBlock(packedHost);
+                    hostWire.WriteBlock(packedEmpty);
                     hostWire.Output.Flush();
-                    Require(BytesEqual(guestWire.ReadBlock(), batch1), "empty WriteBlock roundtrip failed");
-                    Require(BytesEqual(guestWire.ReadBlock(), batch2), "second WriteBlock roundtrip failed");
+
+                    byte[] receivedHost = guestWire.ReadBlock();
+                    byte[] receivedEmpty = guestWire.ReadBlock();
+                    Crusader.Online.OrderBatch.Validate(receivedHost);
+                    Crusader.Online.OrderBatch.Validate(receivedEmpty);
+                    var dispatched = new List<byte[]>();
+                    Crusader.Online.OrderBatch.Dispatch(receivedHost, 1, 3, delegate(int sender, byte[] data)
+                    {
+                        Require(sender == 1, "unexpected order sender seat");
+                        dispatched.Add(data);
+                    });
+                    Require(dispatched.Count == 1 && BytesEqual(dispatched[0], expectedOrder),
+                        "authenticated OrderBatch dispatch mismatch");
 
                     // 3. Large multi-chunk block (> 256 KiB MaxFramePayload) in reverse direction.
                     var large = new byte[300 * 1024];
@@ -712,9 +850,9 @@ internal static class PrivateLobbyHardeningChecks
                     guestWire.Output.Flush();
                     Require(BytesEqual(hostWire.ReadBlock(), large), "multi-chunk authenticated block roundtrip failed");
 
-                    // 4. Live MITM bit-flip on next host->guest frame must be rejected by guest!
+                    // 4. Live MITM bit-flip on next OrderBatch frame must be rejected before dispatch.
                     Interlocked.Exchange(ref tamperNextHostFrame, 1);
-                    hostWire.WriteBlock(Encoding.ASCII.GetBytes("tampered-on-the-wire-order"));
+                    hostWire.WriteBlock(packedHost);
                     hostWire.Output.Flush();
                     bool liveTamperRejected = false;
                     try { guestWire.ReadBlock(); }
@@ -742,7 +880,6 @@ internal static class PrivateLobbyHardeningChecks
                     wire.Output.Write(PrivateLobby.HandshakeVersion);
                     wire.Output.Write(new byte[PrivateLobby.NonceSize]);
                     wire.Output.Flush();
-                    // Read client auth and blindly accept with a forged 32-byte server proof.
                     wire.Input.ReadInt32();
                     wire.Input.ReadByte();
                     DuelWire.ReadExact(wire.Input, PrivateLobby.NonceSize);
@@ -766,79 +903,196 @@ internal static class PrivateLobbyHardeningChecks
         rogueThread.Join(2000);
     }
 
-    private static void TestRateLimitBackoffAndMapMismatch()
+    private static void TestOverallHandshakeDeadlineBlocksTrickleAttacker()
     {
-        byte[] map = MakeMapHash(33);
-        byte[] wrongMap = (byte[])map.Clone();
-        wrongMap[0] ^= 0x01;
-
-        // 3 failures max, 40ms base backoff -> delays 40ms + 80ms = 120ms before closing on 3rd failure.
-        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 3, 40))
+        byte[] map = MakeMapHash(51);
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 250))
         {
             host.Begin();
-            Require(host.WaitUntilListening(3000), "rate-limit host did not bind");
-            int port = host.BoundPort;
+            Require(host.WaitUntilListening(3000), "deadline host did not bind");
             var sw = Stopwatch.StartNew();
-
-            // Failure 1: client connects and drops immediately (EOF/IOException).
-            using (var c1 = new TcpClient())
+            using (var trickle = new TcpClient())
             {
-                c1.Connect(IPAddress.Loopback, port);
-                c1.Close();
+                trickle.Connect(IPAddress.Loopback, host.BoundPort);
+                var stream = trickle.GetStream();
+                // Read ServerHello (4 + 1 + 32 = 37 bytes), then trickle 1 byte every 70ms.
+                var hello = new byte[37];
+                int got = 0;
+                while (got < hello.Length)
+                {
+                    int n = stream.Read(hello, got, hello.Length - got);
+                    if (n <= 0) break;
+                    got += n;
+                }
+                Require(got == 37, "trickle client did not receive ServerHello");
+                try
+                {
+                    for (int i = 0; i < 69; i++)
+                    {
+                        Thread.Sleep(70);
+                        stream.WriteByte(0x41);
+                        stream.Flush();
+                        if (host.FailedHandshakes >= 1) break;
+                    }
+                }
+                catch (IOException) { }
+                catch (SocketException) { }
             }
-            WaitUntil(delegate { return host.FailedHandshakes >= 1; }, 3000, "failure 1 recorded");
-
-            // Failure 2: client uses wrong invite code.
-            char flipped = host.Code[0] == '0' ? '1' : '0';
-            string wrongCode = flipped + host.Code.Substring(1);
-            using (var g2 = new PrivateLobby(false, "127.0.0.1", wrongCode, map, port, 3, 20))
-            {
-                g2.Begin();
-                WaitUntil(delegate { return g2.Closed; }, 4000, "wrong-code guest closed");
-                Require(!g2.Ready, "wrong-code guest must not become ready");
-            }
-            WaitUntil(delegate { return host.FailedHandshakes >= 2; }, 3000, "failure 2 recorded");
-
-            // Failure 3: client uses right invite code but wrong map hash -> reaches cap of 3 and closes host!
-            using (var g3 = new PrivateLobby(false, "127.0.0.1", host.Code, wrongMap, port, 3, 20))
-            {
-                g3.Begin();
-                WaitUntil(delegate { return g3.Closed; }, 4000, "wrong-map guest closed");
-                Require(!g3.Ready, "wrong-map guest must not become ready");
-            }
-
-            WaitUntil(delegate { return host.Closed; }, 4000, "host closed after hitting failure cap");
+            WaitUntil(delegate { return host.FailedHandshakes >= 1; }, 2000, "trickle handshake aborted at overall deadline");
             sw.Stop();
-            Require(!host.Ready, "host must not become ready after failed attempts");
-            Require(host.FailedHandshakes == 3, "expected exactly 3 recorded failures, got " + host.FailedHandshakes);
-            Require(sw.ElapsedMilliseconds >= 90,
-                "expected exponential backoff (>=90ms for 40+80ms), elapsed=" + sw.ElapsedMilliseconds + "ms");
+            // Without an overall deadline, 69 * 70ms = 4830ms would keep the handshake open far past 250ms.
+            Require(sw.ElapsedMilliseconds < 1500,
+                "overall handshake deadline failed to abort trickle attacker quickly: " + sw.ElapsedMilliseconds + "ms");
+        }
+    }
 
-            // 4th attempt must be refused because the listener was closed.
-            bool fourthRefused = false;
-            try
+    private static void TestConcurrentStallingPeerDoesNotBlockInvitedPeer()
+    {
+        byte[] map = MakeMapHash(73);
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 3, 20, 500, 3000))
+        {
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "concurrency host did not bind");
+
+            // Attacker connects from distinct loopback IP 127.0.0.2 and stalls completely.
+            using (var staller = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.2"), 0)))
             {
-                using (var c4 = new TcpClient()) c4.Connect(IPAddress.Loopback, port);
+                staller.Connect(IPAddress.Loopback, host.BoundPort);
+                // A second simultaneous connection from the same stalling IP must be rate-limited immediately.
+                using (var dupStaller = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.2"), 0)))
+                {
+                    dupStaller.Connect(IPAddress.Loopback, host.BoundPort);
+                    WaitUntil(delegate { return host.RejectedByRateLimit >= 1; }, 2000, "duplicate concurrent IP rejected");
+                }
+
+                // Invited peer connects from 127.0.0.1 while staller sits idle on 127.0.0.2 (3000ms deadline).
+                var sw = Stopwatch.StartNew();
+                using (var guest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 3, 20, 500, 3000))
+                {
+                    guest.Begin();
+                    WaitUntil(delegate { return host.Ready && guest.Ready; }, 1500, "invited peer authenticated alongside staller");
+                    sw.Stop();
+                    Require(sw.ElapsedMilliseconds < 1500,
+                        "stalling peer head-of-line blocked invited peer: " + sw.ElapsedMilliseconds + "ms");
+                    using (var hw = host.Take())
+                    using (var gw = guest.Take())
+                    {
+                        Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                            "concurrent invited peer did not obtain authenticated wires");
+                    }
+                }
             }
-            catch (SocketException) { fourthRefused = true; }
-            Require(fourthRefused, "4th connection must be refused after lobby hit failure cap");
+        }
+    }
+
+    private static void TestPerIpQuarantinePreservesInvitedPeerAndRecovers()
+    {
+        byte[] map = MakeMapHash(91);
+        byte[] wrongMap = (byte[])map.Clone();
+        wrongMap[0] ^= 0x01;
+        var attackerIp = IPAddress.Parse("127.0.0.2");
+
+        // 1. Rogue peer on 127.0.0.2 hits per-IP failure cap (3) -> quarantined, while invited peer on 127.0.0.1 still succeeds.
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 3, 30, 5000, 1500))
+        {
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "quarantine host did not bind");
+            int port = host.BoundPort;
+
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                using (var rogue = new TcpClient(new IPEndPoint(attackerIp, 0)))
+                {
+                    rogue.Connect(IPAddress.Loopback, port);
+                    rogue.Close();
+                }
+                int expected = attempt;
+                WaitUntil(delegate { return host.FailedHandshakes >= expected; }, 2000, "rogue failure " + expected);
+                if (attempt < 3)
+                {
+                    // Immediate retry during per-IP backoff window must be rejected without running a handshake.
+                    int beforeReject = host.RejectedByRateLimit;
+                    using (var spam = new TcpClient(new IPEndPoint(attackerIp, 0)))
+                    {
+                        spam.Connect(IPAddress.Loopback, port);
+                        WaitUntil(delegate { return host.RejectedByRateLimit > beforeReject; }, 1000, "backoff rejection " + attempt);
+                    }
+                    // Wait out per-IP exponential backoff (30ms for attempt 1, 60ms for attempt 2) to trigger next attempt.
+                    Thread.Sleep(attempt == 1 ? 50 : 90);
+                }
+            }
+
+            // Rogue IP is now quarantined for 5000ms: a 4th attempt is dropped immediately without incrementing FailedHandshakes.
+            int rejectedBefore = host.RejectedByRateLimit;
+            using (var blocked = new TcpClient(new IPEndPoint(attackerIp, 0)))
+            {
+                blocked.Connect(IPAddress.Loopback, port);
+                WaitUntil(delegate { return host.RejectedByRateLimit > rejectedBefore; }, 1000, "quarantined IP rejected");
+            }
+            Require(host.FailedHandshakes == 3, "quarantined IP must not execute further handshakes");
+            Require(!host.Closed, "quarantining a rogue IP must NOT shut down the lobby for the invited peer");
+
+            // Legitimate invited peer on 127.0.0.1 connects immediately while 127.0.0.2 is quarantined.
+            using (var guest = new PrivateLobby(false, "127.0.0.1", host.Code, map, port, 3, 20, 500, 1500))
+            {
+                guest.Begin();
+                WaitUntil(delegate { return host.Ready && guest.Ready; }, 3000, "invited peer accepted during rogue quarantine");
+                using (var hw = host.Take())
+                using (var gw = guest.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "invited peer must succeed while rogue IP is quarantined");
+                }
+            }
         }
 
-        // Verify Dispose() cancels an active long backoff immediately.
-        using (var host2 = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 3000))
+        // 2. Same-IP cooldown recovery: 127.0.0.1 fails twice (wrong code + wrong map) -> quarantined -> recovers after peerBlockMs.
+        using (var host2 = new PrivateLobby(true, "127.0.0.1", "", map, 0, 2, 25, 180, 1500))
         {
             host2.Begin();
-            Require(host2.WaitUntilListening(3000), "backoff-cancel host did not bind");
-            using (var c = new TcpClient())
+            Require(host2.WaitUntilListening(3000), "recovery host did not bind");
+            int port = host2.BoundPort;
+
+            char flipped = host2.Code[0] == '0' ? '1' : '0';
+            string wrongCode = flipped + host2.Code.Substring(1);
+            using (var g1 = new PrivateLobby(false, "127.0.0.1", wrongCode, map, port, 2, 20, 180, 1500))
             {
-                c.Connect(IPAddress.Loopback, host2.BoundPort);
-                c.Close();
+                g1.Begin();
+                WaitUntil(delegate { return g1.Closed; }, 3000, "wrong-code guest closed");
+                Require(!g1.Ready, "wrong-code guest must fail");
             }
-            WaitUntil(delegate { return host2.FailedHandshakes >= 1; }, 3000, "backoff-cancel failure 1");
-            var sw = Stopwatch.StartNew();
-            host2.Dispose();
-            sw.Stop();
-            Require(sw.ElapsedMilliseconds < 500, "Dispose() should cancel backoff immediately");
+            WaitUntil(delegate { return host2.FailedHandshakes >= 1; }, 2000, "recovery failure 1");
+            Thread.Sleep(45); // Wait past 25ms first backoff.
+
+            using (var g2 = new PrivateLobby(false, "127.0.0.1", host2.Code, wrongMap, port, 2, 20, 180, 1500))
+            {
+                g2.Begin();
+                WaitUntil(delegate { return g2.Closed; }, 3000, "wrong-map guest closed");
+                Require(!g2.Ready, "wrong-map guest must fail");
+            }
+            WaitUntil(delegate { return host2.FailedHandshakes >= 2; }, 2000, "recovery failure 2");
+
+            // Immediate retry during 180ms quarantine is rejected.
+            int beforeQuarantine = host2.RejectedByRateLimit;
+            using (var c3 = new TcpClient())
+            {
+                c3.Connect(IPAddress.Loopback, port);
+                WaitUntil(delegate { return host2.RejectedByRateLimit > beforeQuarantine; }, 1000, "same-IP quarantine active");
+            }
+
+            // After cooldown expires, legitimate invited peer from 127.0.0.1 recovers and authenticates!
+            Thread.Sleep(240);
+            using (var gRecover = new PrivateLobby(false, "127.0.0.1", host2.Code, map, port, 2, 20, 180, 1500))
+            {
+                gRecover.Begin();
+                WaitUntil(delegate { return host2.Ready && gRecover.Ready; }, 3000, "same-IP recovery after cooldown");
+                using (var hw = host2.Take())
+                using (var gw = gRecover.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "lobby must recover after peerBlockMs cooldown");
+                }
+            }
         }
     }
 
@@ -847,10 +1101,12 @@ internal static class PrivateLobbyHardeningChecks
         TestConstantTimeEquals();
         TestInviteCodeAndBindAddress();
         TestIndependentFrameHmacFormatAndTamper();
-        TestHandshakeRoundTripAndNoPlaintextSecret();
+        TestHandshakeOrderBatchAndNoPlaintextSecret();
         TestMutualAuthRejectsSpoofedHost();
-        TestRateLimitBackoffAndMapMismatch();
-        Console.WriteLine("PASS: PrivateLobby constant-time check, CSPRNG secret, bind address, rate-limiting, mutual auth, and HMAC framing verified.");
+        TestOverallHandshakeDeadlineBlocksTrickleAttacker();
+        TestConcurrentStallingPeerDoesNotBlockInvitedPeer();
+        TestPerIpQuarantinePreservesInvitedPeerAndRecovers();
+        Console.WriteLine("PASS: PrivateLobby constant-time check, CSPRNG secret, bind address, overall deadline, concurrent availability, per-IP quarantine/recovery, mutual auth, and HMAC OrderBatch framing verified.");
         return 0;
     }
 }
