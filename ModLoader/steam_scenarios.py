@@ -11,7 +11,7 @@ from packages import ROOT, library
 from Shared.game import NATIVE_SHA256
 
 
-BUNDLE = ROOT / "ModLoader/resources/Six Keeps Steam 1600.zip"
+BUNDLE = Path(__file__).resolve().parent / "resources/Six Keeps Steam 1600.zip"
 RELEASE = "98609c00179fcf6b92c2975d2ba45c4ff2b0453bc4e34be72fbcaddeecf05aea"
 PLUGIN = "SixKeepsSteam"
 PREVIOUS_PLUGINS = {

@@ -1,4 +1,5 @@
 """Build portable Windows releases from this checkout into dist/."""
+import argparse
 from pathlib import Path
 import os
 import tempfile
@@ -7,6 +8,7 @@ import zipfile
 from packages import ROOT, folder_page, library
 from steam_scenarios import BUNDLE, Release
 from Shared.game import api_sources
+from build_loader_update import build as build_update
 
 
 def files_in(folder, suffixes):
@@ -15,19 +17,21 @@ def files_in(folder, suffixes):
                   and "modpage" not in path.relative_to(ROOT / folder).parts)
 
 
-def build():
+def build(update_source=None):
     captain = files_in("Mods/CaptainDuel", {".cs", ".py", ".md"})
     skirmish = files_in("Mods/PlayerSkirmish", {".cs", ".py", ".md", ".html"})
     terrain = files_in("Mods/LargeMaps", {".cs", ".py", ".md", ".ps1", ".cmd"})
     terrain += [ROOT / "Mods/FrontierDefences" / (name + ".cs")
                 for name in ("Blueprint", "Courtyard", "CastlePlans", "MatchPlan")]
     loader = [p for p in files_in("ModLoader", {".cs", ".py", ".md"})
-              if not p.name.startswith("test_") and p.name != "build_releases.py"]
+              if not p.name.startswith(("test_", "build_"))]
+    loader.append(ROOT / "ModLoader/loader-release.json")
     loader += [p for p in (ROOT / "ModLoader/web").rglob("*") if p.is_file()]
     captain += [ROOT / "Mods/MarchMarshal" / name for name in ("Marshal.cs", "PeaceClock.cs")]
     with Release():
         loader.append(BUNDLE)
     shared = files_in("Shared", {".cs", ".py", ".zip", ".md"})
+    shared.append(ROOT / "Shared/FirstAI/index.html")
     lords = files_in("CustomLords", {".lordjson", ".aivjson", ".png"})
     page_dirs = [page for mod in library()[0] for page in
                  [mod.page, *(folder_page(lord / "modpage") for lord in mod.roster)]
@@ -38,11 +42,13 @@ def build():
     release = ROOT / "dist"
     release.mkdir(exist_ok=True)
 
-    def archive(stage, name, paths, base=ROOT):
+    def archive(stage, name, paths, base=ROOT, catalog=None):
         pending = stage / name
         with zipfile.ZipFile(pending, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as pack:
             for path in sorted(set(paths)):
                 pack.write(path, path.relative_to(base).as_posix())
+            if catalog:
+                pack.writestr("ModLoader/update-source.txt", catalog.strip() + "\n")
         with zipfile.ZipFile(pending) as pack:
             if pack.testzip() is not None:
                 raise IOError("Could not verify " + name)
@@ -59,15 +65,19 @@ def build():
                                     "Edit Six Keeps 1600.cmd", "Play Six Keeps 3200.cmd",
                                     "Host Six Keeps Co-op.cmd", "Join Six Keeps Co-op.cmd")
         ]
-        archive(stage, "Crusader Mod Loader - Steam.zip", steam)
-        archive(stage, "Frontier Lords.zip", steam)
+        archive(stage, "Crusader Mod Loader - Steam.zip", steam, catalog=update_source)
+        archive(stage, "Frontier Lords.zip", steam, catalog=update_source)
         archive(stage, "Captain Private Multiplayer.zip", steam + [
             ROOT / "Install Captain Duel.cmd", ROOT / "Remove Captain Duel.cmd"
-        ])
+        ], catalog=update_source)
         for path in sorted(stage.iterdir()):
             os.replace(path, release / path.name)
             print(release / path.name)
+    for path in build_update(release / "loader-updates"):
+        print(path)
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--update-source", help="Project-controlled direct HTTPS update catalog for the portable release")
+    build(parser.parse_args().update_source)

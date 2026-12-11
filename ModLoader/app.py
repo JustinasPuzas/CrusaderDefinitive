@@ -16,6 +16,13 @@ from urllib.parse import quote, unquote, urlsplit
 import webbrowser
 import zipfile
 
+from loader_release import HERE, active_directory, current, dispatch
+
+if __name__ == "__main__":
+    dispatched = dispatch(sys.argv[1:])
+    if dispatched is not None:
+        raise SystemExit(dispatched)
+
 from manager import Installation, check_game, find_game, import_mod
 from lobby_sync import restore, session_file, trusted_hosts
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
@@ -98,12 +105,21 @@ class LibraryWindow:
                                 use=mod.use, status=status, action=mod_action(mod, status)))
         self.pages = pages
         return dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
+                    loaderVersion=current()["version"],
                     wideLandscapes={key:WIDE_LANDSCAPES[key] for key in ("classic", *STEAM_SCENARIOS)},
                     canRestore=valid and session_file(self.install).is_file(),
                     hasTrustedHosts=valid and bool(trusted_hosts(self.install)))
 
     def action(self, body):
         name = body.get("action")
+        if active_directory() != HERE:
+            raise ValueError("The loader was updated. Close this window and reopen Crusader Mod Loader.")
+        if name == "creator-guide":
+            guide = ROOT / "Shared/FirstAI/index.html"
+            if not guide.is_file():
+                raise ValueError("The bundled first AI guide is missing. Extract the complete loader release.")
+            os.startfile(str(guide))
+            return {}
         if name == "folder":
             path = body.get("path") or pick("folder")
             if not path:

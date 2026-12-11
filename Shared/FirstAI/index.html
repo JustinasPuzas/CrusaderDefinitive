@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Build your first AI lord | Crusader Mod Loader</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.6 "Segoe UI", sans-serif; color: #252822; background: #f5f4ed; }
+    body { margin: 0; }
+    main { max-width: 48rem; margin: auto; padding: 2.5rem 1.25rem 4rem; }
+    h1, h2 { line-height: 1.15; }
+    h1 { font: 700 clamp(2.2rem, 6vw, 3.5rem)/1.08 Georgia, serif; margin: .65rem 0 1rem; }
+    h2 { margin: 2.25rem 0 .65rem; }
+    nav { display: flex; flex-wrap: wrap; gap: .35rem 1.25rem; border-block: 1px solid #c5c9b8; padding: .75rem 0; }
+    a { color: #28584b; text-underline-offset: .18em; }
+    a:focus-visible { outline: 2px solid #28584b; outline-offset: .2rem; }
+    pre { color: #f2f4ec; background: #222c27; border-radius: .35rem; padding: .9rem 1rem; overflow: auto; }
+    code, kbd { font: .92em/1.6 Consolas, monospace; overflow-wrap: anywhere; }
+    pre code { overflow-wrap: normal; }
+    li + li { margin-top: .4rem; }
+    .note { border-inline-start: .22rem solid #678575; padding-inline-start: .8rem; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <small>Crusader Mod Loader · Creator guide</small>
+    <h1>Build your first AI lord</h1>
+    <p>Run a tiny C# controller that reads its settlement's timber and builds a granary. Then create a lord profile your friends can add to a private skirmish.</p>
+    <p>Use the extracted loader folder, Python 3.8 or later, and the supported Windows x64 Steam build of <strong>Stronghold Crusader: Definitive Edition 2.8.2</strong>. The starter uses the Windows x64 .NET Framework C# compiler. It checks the native DLL before starting the game engine.</p>
+  </header>
+  <nav aria-label="Guide sections">
+    <a href="#practice">Run the starter</a>
+    <a href="#profile">Create a profile</a>
+    <a href="#private">Play a private match</a>
+    <a href="#integration">Connect a controller</a>
+  </nav>
+  <section id="practice">
+    <h2>Run your controller</h2>
+    <p>Open PowerShell in the folder containing <code>Crusader Mod Loader.cmd</code> and <code>Shared</code>. Run this command.</p>
+    <pre><code>py -3 -B Shared/FirstAI/smoke.py --name "The Reedkeeper"</code></pre>
+    <p>This compiles the starter with the bundled game API and runs a private offline practice skirmish in a temporary directory. The engine loads Border Patrol with an opponent, normal starting goods, and five minutes of peace. It runs without a game window. Look for a request followed by a confirmation like the one below.</p>
+    <pre><code>Clock 120: seat 1 has 30 wood. Requesting granary at (255, 396).
+Confirmed seat 1 granary at (253, 394), clock 160.</code></pre>
+    <p>If Steam discovery misses your game, append <code>--game "D:\SteamLibrary\steamapps\common\Stronghold Crusader Definitive Edition"</code> using your own installation path. If your build differs, use a starter and loader release that support your installed game.</p>
+    <ol>
+      <li><code>PlayerEconomy.Stock</code> reads the wood from the local seat's HUD. <code>Battlefield.Buildings()</code> finds that seat's keep and checks for an existing granary.</li>
+      <li><code>GameWorld.TryReadTile</code> checks each candidate near the keep. <code>PlayerOrders.Build</code> submits the placement for the controller's own seat. The game handles the footprint, resources and placement rules.</li>
+      <li>A later tick confirms that the right seat owns a granary. The engine can report the footprint's anchor at a different coordinate from the requested tile.</li>
+    </ol>
+    <p>Change the name and try another placement offset in the starter. Keep observation and verification on the simulation tick, and give the engine time to apply each request. <a href="FirstLord.cs">C# starter</a> · <a href="smoke.py">Build and smoke-test script</a> · <a href="../README.md">Bundled API reference</a></p>
+  </section>
+  <section id="profile">
+    <h2>Create your lord's profile and castle</h2>
+    <p>From the game's Steam Library entry, open the <strong>Castle &amp; CPU Lord Editor</strong>. Create a lord with your own name, strategy settings and one castle layout. Save the lord and castle, then restart Crusader so Steam can sync the custom files. <a href="https://fireflyworlds.com/2026/02/03/create-your-own-lord-the-winter-update-now-live/">Firefly's editor tutorial</a></p>
+    <p>Find the saved folder under <code>%USERPROFILE%\AppData\LocalLow\Firefly Studios\Stronghold Crusader Definitive Edition\CustomLords</code> and copy it to a working folder. Run the command below from the extracted loader to load that profile on the opposing CPU seat and smoke-test your C# strategy in the same native match.</p>
+    <pre><code>py -3 -B Shared/FirstAI/smoke.py --name "The Reedkeeper" --opponent "C:\My Lords\The Willow Warden"</code></pre>
+    <p>For this smoke test, keep one <code>.lordjson</code> and one <code>.aivjson</code> in the working copy. The profile describes the CPU lord. The castle file describes what it builds. The engine runs the profile on seat 2, while the C# strategy runs the Reedkeeper on seat 1.</p>
+  </section>
+  <section id="private">
+    <h2>Share the profile and try a private match</h2>
+    <p>Zip the lord's folder so it appears at the top level of the archive. Include one profile, its castle layouts and an optional PNG portrait. Use the editor's filenames inside that folder.</p>
+    <pre><code>Willow Warden.zip
+└── The Willow Warden/
+    ├── The Willow Warden.lordjson
+    ├── Willow Keep.aivjson
+    └── avatar.png</code></pre>
+    <p>Run this PowerShell command from the directory containing the working folder to make the archive.</p>
+    <pre><code>Compress-Archive -LiteralPath ".\The Willow Warden" -DestinationPath ".\Willow Warden.zip"</code></pre>
+    <ol>
+      <li>Give the other player the same ZIP. With Crusader closed, use <strong>Import mod</strong> and <strong>Enable mod</strong> on both PCs. If the editor already installed your own copy, use that copy for your local test and give your friend the matching files.</li>
+      <li>Launch with Crusader Mod Loader and create a fresh private Steam skirmish. Add the lord from the custom lord picker to a CPU seat on an opposing team. Use a standard map with room for both players and the lord, normal goods, and a short peace timer.</li>
+      <li>Start and check that the lord has its own keep and starts building. If the lobby reports a mismatch, use the loader's sync flow and rejoin before starting.</li>
+    </ol>
+    <p class="note">This lobby tests the profile and castle. The game runs the native CPU strategy there. <a href="../../ModLoader/README.md">Loader guide and lobby sync</a></p>
+  </section>
+  <section id="integration">
+    <h2>Connect your C# strategy to a live seat</h2>
+    <p>A live strategy needs a plugin that registers the selected lord as a player seat, runs its controller on the owning simulation, and relays its orders to the other match replicas. The bundled Frontier plugin has an explicit roster. Importing a profile adds it to the game's picker, while adding a new controller to Frontier requires a source integration and rebuild.</p>
+    <p>A profile ZIP needs no separate manifest. For a separately built in-game plugin, BepInEx discovers a <code>BaseUnityPlugin</code> class through its <code>[BepInPlugin("your.unique.id", "Your Mod", "0.1.0")]</code> metadata. Package the compiled plugin and any helper executable as a separate plugin ZIP. The sample executable in this guide hosts its own offline match.</p>
+    <p>Use the supported build fingerprint, bind orders to the assigned seat, and let only that replica make decisions. Verify that all replicas agree on the observed building or unit after the frame exchange. <a href="../../Mods/CaptainDuel/README.md#adding-a-future-frontier-lord">Frontier registration example</a> · <a href="../README.md#steam-and-private-play">Shared order exchange</a></p>
+  </section>
+</main>
+</body>
+</html>

@@ -2,6 +2,7 @@
 import argparse
 import ctypes
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -32,6 +33,27 @@ def wait_for_game(pid, timeout):
         kernel.CloseHandle(ctypes.c_void_p(handle))
 
 
+def launch_rejoin(folder, lobby, timeout=120):
+    """Request one Steam launch and wait for the game's command-line hook."""
+    started = folder / "rejoin-process.txt"
+    request = folder / "rejoin.txt"
+    started.unlink(missing_ok=True)
+    atomic(request, str(lobby).encode())
+    try:
+        os.startfile("steam://rungameid/3024040")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if started.is_file():
+                text = started.read_text(encoding="utf-8-sig").split()
+                if len(text) == 2 and text[0] == str(lobby) and text[1].isdigit() and int(text[1]) > 0:
+                    return int(text[1])
+            time.sleep(0.25)
+        raise ValueError("Steam did not acknowledge the restart. Close Crusader before reopening the loader.")
+    finally:
+        request.unlink(missing_ok=True)
+        started.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", required=True, type=Path)
@@ -56,27 +78,8 @@ def main():
             signature = (install.game / SYNC / offer).read_text(encoding="utf-8").splitlines()[0]
             if signature != args.hash:
                 raise ValueError("The installed mods differ from the host's offer.")
-            folder = install.game / SYNC
-            started = folder / "rejoin-process.txt"
-            started.unlink(missing_ok=True)
-            atomic(folder / "rejoin.txt", str(args.lobby).encode())
-            # Launch via Steam. Directly launching Unity can spawn a short-lived
-            # bootstrap process that hands off to a different Steam-owned PID.
-            import os
-            os.startfile("steam://rungameid/3024040")
-            deadline = time.monotonic() + 120
-            while time.monotonic() < deadline:
-                if started.is_file():
-                    text = started.read_text(encoding="utf-8-sig").split()
-                    if len(text) == 2 and text[0] == str(args.lobby):
-                        pid = int(text[1])
-                        break
-                time.sleep(0.25)
-            else:
-                raise ValueError("Steam did not start the synced game in time. "
-                                 "Close Crusader and use Restore my mods in the loader.")
+            pid = launch_rejoin(install.game / SYNC, args.lobby)
         except Exception:
-            (install.game / SYNC / "rejoin.txt").unlink(missing_ok=True)
             restore(install)
             raise
         # Restore only this session. A second lobby may restart this process and

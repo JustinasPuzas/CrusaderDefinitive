@@ -6,7 +6,7 @@ Close Crusader before changing mods. Select a mod, click **Enable mod** or **Dis
 
 | Project | Where to use it |
 | --- | --- |
-| Frontier Lords | One switch installs the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper with their 2.0.2 controller. Each opponent runs its own strategy in a player controller. Choose them for CPU seats in Custom Skirmish or a private Steam lobby. **View guide** explores each lord's portrait and play style. |
+| Frontier Lords | One switch installs the Salt Widow, Copper Rider, Bellfounder and Orchard Keeper with their 2.4.3 controller. Each opponent runs its own strategy in a player controller. Choose them for CPU seats in Custom Skirmish or a private Steam lobby. **View guide** explores each lord's portrait and play style. |
 | Large Terrain Editor | Open a saved 800 map in the editor and press F8 for the experimental terrain tools. |
 | Skirmish Map Generator | Choose a layout and an optional seed under **Generate map**, then open the saved map in Custom Skirmish or Multiplayer. |
 | Warden Skirmish | Click **Run skirmish** to run the separate simulator and view the resulting battle replay. |
@@ -32,6 +32,8 @@ The seed controls the layout, including resource patches, river bends and crossi
 From the project folder, `py -3 -B Mods/LargeMaps/generate.py --preset 2v4 --seed 42` creates the same layout as the loader. Add `--maps "path to folder"` for a separate output directory.
 
 ## Adding your own mods
+
+Open **Create your first AI** in the sidebar for the offline guide, C# starter and smoke test. The guide covers native lord profiles and custom strategy controllers, with links to the bundled API reference.
 
 Use **Import mod** to copy a package into the project's `Mods` folder. You can also place packages in that folder and click **Refresh**. Select the imported entry and click **Enable mod**.
 
@@ -79,5 +81,11 @@ Create a private **Multiplayer → Co-op** lobby, select a 1600 user map, and in
 4. If the files differ, your friend sees your Steam name and mod list. Choose **Sync once** for this session or **Always sync with this host** to sync automatically on future joins with that Steam account. Syncing runs the host's plugins on the guest PC. Crusader restarts and rejoins the lobby after the download. If a private lobby refuses re-entry, send a fresh invite. The guest can clear remembered hosts in **Settings → Forget trusted hosts**.
 
 The host shares active BepInEx plugin payloads and custom lord files. The guest's extra plugins and lords are parked for the session. Exiting the synced game restores the guest's original files. If that process is interrupted, close Crusader, reopen the loader and click **Restore my mods**. The sync pack limit is 256 MiB and 4,096 files. Mods that depend on external services, patchers, or configuration outside the plugin folders keep those dependencies on each PC.
+
+Loader versions can play together when their lobby protocols overlap. Older loaders without a version field still use protocol 1 for mod sync. A compatible loader with an identical mod list can ready up immediately. **Always sync with this host** applies to mod changes on repeat joins.
+
+When protocol ranges do not overlap, the affected player can choose **Update loader and restart** if an official catalog is configured. The loader verifies the official download before closing Crusader. Steam attempts the same lobby invite, and a failed restart restores the previous loader selection. Older versions without the update feature need a one-time manual upgrade if the lobby requires a new protocol.
+
+For a portable release with an official feed, pass `--update-source` with the project-controlled direct HTTPS catalog address when running `ModLoader/build_releases.py`. Upload the loader update archive before its catalog. For isolated testing, `ModLoader/update-source.txt` can point to an absolute local catalog path. The peer's trust setting applies only to mod sync.
 
 For a regular match, enable **Frontier Lords**, choose the four Frontier opponents for CPU seats, set teams and start after your friend has matching mods. Each selected Frontier opponent runs its own player controller. The host runs the strategy helpers and sends their orders over Steam. An optional host adviser uses the Frontier configuration described in the controller guide.

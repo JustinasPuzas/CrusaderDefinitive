@@ -314,6 +314,7 @@ function openSettings() {
     button("Choose game folder…","secondary",()=>perform("folder")));
   pad.append(el("h3","","Steam lobby sync"),
     el("p","","Launch Crusader on both PCs and join through Steam Multiplayer. Choose Always sync with this host in the lobby to sync automatically on future joins."));
+  pad.append(el("p","","Loader version "+state.loaderVersion));
   if (state.hasTrustedHosts) pad.append(button("Forget trusted hosts","secondary",()=>perform("forget-hosts")));
   if (state.canRestore) pad.append(button("Restore my mods","secondary",()=>perform("restore")));
   body.append(pad);
@@ -330,7 +331,8 @@ async function perform(action,key,options={}) {
   busy = true;
   const messages = {generate:"Building and testing the map in the Crusader engine…",launch:"Preparing Steam lobby sync and launching Crusader…",run:"Skirmish running…",
     enable:"Enabling mod…",disable:"Disabling mod…",restore:"Restoring your mods…",
-    folder:"Choose the game folder in the file picker.",import:"Choose a mod package in the file picker."};
+    folder:"Choose the game folder in the file picker.",import:"Choose a mod package in the file picker.",
+    "creator-guide":"Opening the bundled first AI guide…"};
   showToast(messages[action]);
   render();
   dialog.querySelectorAll(".gold,.secondary").forEach(b=>b.disabled=true);
@@ -385,6 +387,7 @@ $("#refresh").onclick=refresh;
 $("#settings").setAttribute("aria-label","Settings");
 $("#settings").title="Settings";
 $("#settings").onclick=openSettings;
+$("#creator-guide").onclick=()=>perform("creator-guide");
 $(".dialog-x").onclick=()=>dialog.close();
 dialog.onclick=e=>{if(e.target===dialog) {const b=dialog.getBoundingClientRect();if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom) dialog.close();}};
 dialog.onclose=()=>{

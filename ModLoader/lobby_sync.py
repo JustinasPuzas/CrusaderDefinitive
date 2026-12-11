@@ -16,6 +16,7 @@ from manager import DATA, GAME_EXE, STORE, check_game, exclusive, require_closed
 from Shared.game import NATIVE_SHA256, framework_dir
 import steam_scenarios as scenarios
 from packages import LIBRARY, ROOT, LORD_EXTENSIONS, library, safe_parts
+from loader_release import HERE, SOURCE, announcement
 
 
 BRIDGE = "CrusaderLobbySync.dll"
@@ -418,9 +419,9 @@ def prepare(install):
                     atomic(target, payload)
             destination = child(install.game, "BepInEx/plugins/" + BRIDGE)
             state = child(install.game, SYNC)
-            source = ROOT / "ModLoader/LobbySync.cs"
+            sources = [HERE / name for name in ("LobbySync.cs", "LobbyCompatibility.cs", "LobbyLoaderUpdate.cs")]
             marker = state / "bridge.sha256"
-            fingerprint = digest(source.read_bytes()) + build_id(install)
+            fingerprint = digest(b"\0".join(source.read_bytes() for source in sources)) + build_id(install)
             if not (destination.is_file() and marker.is_file() and
                     marker.read_text() == fingerprint + digest(destination.read_bytes())):
                 if destination.exists() and not marker.exists():
@@ -432,12 +433,13 @@ def prepare(install):
                 exe = framework_dir() / "csc.exe"
                 output = stage / BRIDGE
                 subprocess.run([str(exe), "/nologo", "/target:library", "/optimize+", "/out:" + str(output)] +
-                               ["/r:" + str(ref) for ref in refs] + [str(source)], check=True)
+                               ["/r:" + str(ref) for ref in refs] + [str(source) for source in sources], check=True)
                 blob = output.read_bytes()
                 atomic(destination, blob)
                 atomic(marker, (fingerprint + digest(blob)).encode())
             # Paths are local configuration. No path from the network is executed.
-            atomic(state / "helper.txt", (sys.executable + "\n" + str(ROOT / "ModLoader/lobby_helper.py")).encode())
+            atomic(state / "helper.txt", (sys.executable + "\n" + str(HERE / "lobby_helper.py")).encode())
+            atomic(state / "loader.txt", (announcement() + "\n" + ("1" if SOURCE.is_file() else "0")).encode())
             if build_id(install) == NATIVE_SHA256:
                 with scenarios.Release() as release:
                     release.add_markers(install)
