@@ -12,7 +12,7 @@ import zipfile
 from unittest.mock import patch
 
 from app import LibraryWindow, LocalServer
-from manager import DATA, GAME_EXE, Installation, find_game, import_mod
+from manager import captain, DATA, GAME_EXE, Installation, find_game, import_mod
 from packages import library, lord_folder, package
 
 
@@ -58,10 +58,10 @@ class WebLibraryTests(unittest.TestCase):
         native.parent.mkdir(parents=True)
         shutil.copyfile(find_game() / DATA / "Plugins/x86_64/CrusaderDE.dll", native)
         def build(data, files, stage):
-            for name in ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py"):
+            for name in ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py", "replay.html"):
                 files["game", "BepInEx/plugins/CaptainDuel/" + name] = b"frontier"
         with patch("manager.require_closed"), patch("manager.captain.build", side_effect=build), \
-                patch("manager.file_version", return_value=(2, 0, 2, 0)):
+                patch("manager.file_version", return_value=tuple(map(int, captain.PLUGIN_VERSION.split(".")))):
             self.assertEqual(self.action("enable", key="frontier-lords")[0], 200)
             entries = self.request("GET", base + "api/state")[1]["mods"]
             pack = next(m for m in entries if m["key"] == "frontier-lords")
