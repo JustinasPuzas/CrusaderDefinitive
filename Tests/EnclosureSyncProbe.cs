@@ -36,8 +36,10 @@ internal static class EnclosureSyncProbe
         var group=new List<Building>{home,ally};
         var buildings=new List<Building>{home,ally,foe};
         var open=new E.LogicDebugInfo{path_connection_layer=1};
-        var plan=TeamEnclosure.Outer(group,foe,buildings,(x,y)=>open,null,12);
+        var plan=TeamEnclosure.Outer(group,foe,buildings,(x,y)=>open,null,22,true);
         Require(plan!=null,"Open nearby keeps received no common enclosure.");
+        Require(plan.Sites.Any(p=>p.Mapper==110 && !p.KeepPost) && plan.Sites.Any(p=>p.Mapper==113),
+            "The shared perimeter must offer both lookout and artillery sites on open land.");
         var copy=TeamEnclosure.Import(plan.Export(),group.AsEnumerable().Reverse().ToList());
         Require(plan.Export()==copy.Export(),"The team blueprint did not round-trip exactly.");
         for(int seat=1;seat<=2;seat++)
@@ -68,8 +70,67 @@ internal static class EnclosureSyncProbe
         Require(copy.IsClosed(buildings,read),"Impassable water did not close the curtain.");
         gate.Owner=3;
         Require(!copy.IsClosed(buildings,read),"An enemy gate counted as our gate.");
+        CheckWorkerGates(home,ally,foe,open);
         Captain.CheckPublishedEnclosure(folder,group,foe,buildings,plan);
         Console.WriteLine("Shared blueprint, tower assignments, roads, physical closure and peer adoption checks passed.");
+    }
+
+    private static void CheckWorkerGates(Building home,Building ally,Building foe,E.LogicDebugInfo open)
+    {
+        var group=new List<Building>{home,ally};
+        var workplaces=new List<Building>{home,ally,foe,
+            new Building{Id=10,Owner=1,Type=5,X=250,Y=300},
+            new Building{Id=11,Owner=2,Type=20,X=390,Y=309},
+            new Building{Id=12,Owner=1,Type=30,X=300,Y=250},
+            new Building{Id=13,Owner=2,Type=32,X=332,Y=380}};
+        var legacy=TeamEnclosure.Outer(group,foe,workplaces,(x,y)=>open,null,22,true);
+        Require(legacy.Sites.Count(p=>p.Mapper==144 || p.Mapper==145)==1,"Legacy callers unexpectedly received extra gates.");
+        var plan=TeamEnclosure.Outer(group,foe,workplaces,(x,y)=>open,null,22,true,true);
+        var gates=plan.Sites.Where(p=>p.Mapper==144 || p.Mapper==145).ToList();
+        Console.WriteLine("Worker gates "+String.Join("; ",gates.Select(g=>g.X+","+g.Y+" mapper "+g.Mapper)));
+        Require(gates.Count==4,"Four reachable workplace directions failed to receive four gates.");
+        Require(plan.Sites.Any(p=>p.Mapper==110) && plan.Sites.Any(p=>p.Mapper==113),"Extra gates displaced all firing posts.");
+        Require(gates.All(g=>plan.Reserved(g.X,g.Y)),"A worker gate lost its road reservation.");
+        foreach(var exit in gates) {
+            int dx,dy;plan.GateDirection(exit,out dx,out dy);
+            Require(Math.Abs(dx)+Math.Abs(dy)==1 && plan.Reserved(exit.X+8*dx,exit.Y+8*dy),
+                "A gate lost its dry outward approach.");
+        }
+        Require(plan.Export()==TeamEnclosure.Import(plan.Export(),group).Export(),"Multiple gates changed during peer adoption.");
+        var early=TeamEnclosure.Outer(group,foe,new List<Building>{home,ally,foe},(x,y)=>open,null,22,true,true);
+        Require(early.Sites.Count(p=>p.Mapper==144 || p.Mapper==145)>=2,"The initial survey has no alternative exit.");
+        Require(early.WithWorkerGates(foe,workplaces,(x,y)=>open).Sites.Count(p=>p.Mapper==144 || p.Mapper==145)==4,
+            "The reserved ring could not refresh routes when workplaces appeared.");
+
+        var physical=new Dictionary<int,E.LogicDebugInfo>();
+        foreach(var wall in plan.Sites.Where(p=>p.Mapper==25 && !p.TowerAccess))
+            physical[wall.X*800+wall.Y]=new E.LogicDebugInfo{logic_layer=256,height_layer=98,default_height_layer=8,wall_owner_layer=0};
+        int id=100;
+        foreach(var site in gates) {
+            var building=new Building{Id=id++,Owner=1,Type=site.Mapper==145?46:45,X=site.X,Y=site.Y};
+            workplaces.Add(building);
+            for(int dx=-3;dx<=3;dx++)for(int dy=-3;dy<=3;dy++)
+                physical[(site.X+dx)*800+site.Y+dy]=new E.LogicDebugInfo{structure_layer=building.Id,path_connection_layer=1};
+        }
+        Func<int,int,E.LogicDebugInfo> read=(x,y)=>physical.ContainsKey(x*800+y)?physical[x*800+y]:open;
+        Require(plan.IsClosed(workplaces,read),"Four paid gate footprints failed physical enclosure validation.");
+        var outer=TeamEnclosure.Outer(group,foe,workplaces,read,plan,35,true,true);
+        Require(outer!=null && outer.Sites.Count(p=>p.Mapper==144 || p.Mapper==145)>=2,
+            "The next ring failed to retain multiple routes through standing inner gates.");
+        Func<int,int,E.LogicDebugInfo> blocked=(x,y)=>{
+            var tile=read(x,y);
+            if(tile.structure_layer>=100 && tile.structure_layer<id)tile.path_connection_layer=0;
+            return tile;
+        };
+        Require(TeamEnclosure.Outer(group,foe,workplaces,blocked,plan,35,true,true)==null,
+            "Reaching the outside of a blocked inner gate counted as reaching its keep.");
+        var peninsula=new List<Building>{home,foe};
+        var water=new E.LogicDebugInfo{logic_layer=0x100000};
+        var constrained=TeamEnclosure.Outer(new List<Building>{home},foe,peninsula,
+            (x,y)=>x<=278 || x>=322 || y<=278?water:open,null,22,false,true);
+        Require(constrained!=null && constrained.Sites.Count(p=>p.Mapper==144 || p.Mapper==145)==1,
+            "A single viable land side produced unusable water gates.");
+        Console.WriteLine("Worker gates serve four directions, refresh early surveys, preserve inner access and accept a single viable land exit.");
     }
 }
 

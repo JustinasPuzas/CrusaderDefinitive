@@ -13,6 +13,8 @@ The current playable Frontier roster is the Salt Widow, Copper Rider, Bellfounde
 
 ## Working in parallel
 
+For Frontier Lords, the **Captain Trainer** Astra chat sets strategy, reviews replay evidence and decides which changes to integrate. Delegate implementation and deeper research to specialist chats. **Copper Rider siege match trials** owns native experiments and records the build, settings, native score and replay for each run. Other chats can analyze those recordings while the runner tests the next candidate.
+
 Open one of the sibling `agent-…` directories as your working folder. Each is a full Git worktree with its own files, index and `codex/agent-…` branch. Commit changes in that worktree. From `main`, review the branch, run the tests, and merge it when ready. A clean worktree can pick up merged changes with `git merge --ff-only main`.
 
 ```powershell

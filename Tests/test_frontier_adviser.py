@@ -31,6 +31,16 @@ def observation(team=1, mode="both", tick=100):
 
 
 class FrontierAdviserTest(unittest.TestCase):
+    def test_peace_advice_uses_the_match_mode(self):
+        for model in ("luna", "terra"):
+            for online in (False, True):
+                with self.subTest(model=model, online=online):
+                    packet = adviser.frontier_packet(dict(observation(), onlineMatch=online), model)
+                    prompt, payload = packet.rsplit("\n", 1)
+                    self.assertEqual(json.loads(payload)["onlineMatch"], online)
+                    self.assertEqual("Assign crews, shooters and diggers once their units appear" in prompt, online)
+                    self.assertEqual("post existing shooters" in prompt, not online)
+
     def test_both_routes_events_to_terra_and_routine_to_luna(self):
         state = observation()
         schedule = adviser.FrontierSchedule("both")
@@ -69,6 +79,17 @@ class FrontierAdviserTest(unittest.TestCase):
         state.update(tick=8500, threatenedKeeps=[3])
         self.assertIsNone(schedule.choose(state, 119))
         self.assertEqual(schedule.choose(state, 120), "terra")
+
+    def test_offline_terra_replies_to_each_new_checkpoint(self):
+        state = dict(observation(mode="terra", tick=200), checkpoint=True)
+        schedule = adviser.FrontierSchedule("terra")
+        self.assertEqual(schedule.choose(state, 0), "terra")
+        schedule.record("terra", state, 3, True)
+        self.assertIsNone(schedule.choose(state, 4))
+        next_state = dict(state, tick=8000)
+        self.assertEqual(schedule.choose(next_state, 5), "terra")
+        self.assertTrue(adviser.current_frontier_reply(next_state, next_state, time.time()-75))
+        self.assertFalse(adviser.current_frontier_reply(next_state, dict(next_state, tick=8100), time.time()-75))
 
     def test_replies_need_current_match_team_seat_mode_and_phase(self):
         original = observation()

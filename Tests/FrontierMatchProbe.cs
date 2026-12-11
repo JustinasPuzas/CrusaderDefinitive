@@ -50,6 +50,8 @@ internal static unsafe class FrontierMatchProbe
         bool prebuilt = Boolean.Parse(args[5]);
         int limit = Int32.Parse(args[6]);
         int peaceMinutes = Int32.Parse(args[8]);
+        bool online = args.Length > 9 && Boolean.Parse(args[9]);
+        bool expectNoPeaceFighters = args.Length > 10 && Boolean.Parse(args[10]);
         Directory.CreateDirectory(work);
         var names = FrontierLords.Names.ToArray();
         Require(names.Length == 4 && names.Distinct().Count() == 4, "Expected four distinct Frontier lord names.");
@@ -130,6 +132,7 @@ internal static unsafe class FrontierMatchProbe
                     };
                     launch.EnvironmentVariables["FRONTIER_SESSION"] = session;
                     launch.EnvironmentVariables["FRONTIER_TEAM_RULES"] = "default=local";
+                    launch.EnvironmentVariables["FRONTIER_ONLINE_MATCH"] = online ? "1" : "0";
                     var process = Process.Start(launch);
                     processes.Add(seat, process);
                     process.OutputDataReceived += (sender, line) => { if (line.Data != null) stdout.WriteLine(line.Data); };
@@ -170,6 +173,17 @@ internal static unsafe class FrontierMatchProbe
             uint finalHash = 0;
             int finalClock = 0;
             var checkpoints = new List<object>();
+            var peaceStartingTroops = new Dictionary<int,int>();
+            var peacePeakTroops = new Dictionary<int,int>();
+            var peaceStartingBallistas = new Dictionary<int,int>();
+            var peacePeakTroopMix = new Dictionary<int,Dictionary<string,int>>();
+            var peacePeakFighters = roster.Controllers.ToDictionary(seat => seat, seat => 0);
+            var firstPostPeaceFighterClock = roster.Controllers.ToDictionary(seat => seat, seat => -1);
+            int nativePeaceRemaining = peaceMinutes * 2400;
+            bool sawNativePeace = peaceMinutes == 0;
+            int nativePeaceEndClock = peaceMinutes == 0 ? 0 : -1;
+            int simulationSteps = 0, previousStepClock = -1;
+            var stepClocks = new Dictionary<int,int>();
             fixed (short* t = tiles)
             fixed (byte* r = radar, d = state, c = orders)
             fixed (int* selected = selection)
@@ -179,17 +193,71 @@ internal static unsafe class FrontierMatchProbe
                 bool audit = frame == 1 || frame % 250 == 0 || frame == limit ||
                     frame == 1100 || frame == 1101 || frame == 1150 || frame == 1151;
                 byte flags = (byte)((paused ? 1 : 0) | (audit ? TeamFrames.Audit : 0));
-                E.DLL_RunTick(t, r, false, -1, -1, false, false, false, d, paused,
+                int renderCount = E.DLL_RunTick(t, r, false, -1, -1, false, false, false, d, paused,
                     false, false, false, false, false, false, false,
                     0, 0, 32, 32, 128, 128, 1, 1, false, false, 400, 400, c, selected,
                     false, prebuilt ? 24000 : -32767, prebuilt ? -32767 : 32000, 0, 32, 0, 32);
                 var hud = (E.PlayStateReturnData*)d;
+                int remaining = 0;
+                bool hasPeaceTimer = peaceMinutes > 0 && nativePeaceEndClock < 0 && (frame <= 100 || frame % 100 == 0) &&
+                    GameWorld.TryReadPeaceTimer(tiles, renderCount, out remaining);
+                if (hasPeaceTimer)
+                {
+                    sawNativePeace = true;
+                    nativePeaceRemaining = remaining;
+                    if (nativePeaceEndClock < 0) nativePeaceEndClock = hud->game_time + remaining;
+                }
+                if (!paused && hud->game_time != previousStepClock)
+                {
+                    previousStepClock = hud->game_time;
+                    stepClocks[++simulationSteps] = hud->game_time;
+                }
+                if (nativePeaceEndClock >= 0) nativePeaceRemaining = Math.Max(0, nativePeaceEndClock - hud->game_time);
                 var report = TeamFrames.Make(hud->game_time, flags, orders, board);
                 LobbyFrames.Host(1, seats, wires, report, flags, null, null);
                 if (audit) { audits++; finalHash = report.Hash; finalClock = report.Clock; }
                 if (frame == 1100) pauseClock = hud->game_time;
                 if (paused) Require(hud->game_time == pauseClock, "The host clock advanced while paused.");
                 if (frame == 1151) Require(hud->game_time > pauseClock, "The match failed to resume.");
+                if (online && peaceMinutes > 0 && nativePeaceEndClock > hud->game_time && frame % 100 == 0)
+                {
+                    var standing = board.Army();
+                    var score = GameWorld.ReadScore();
+                    foreach (int seat in roster.Controllers)
+                    {
+                        int count = standing.Count(u => u.Owner == seat);
+                        int fighters = standing.Count(u => u.Owner == seat &&
+                            u.Type != (int)Enums.eChimps.CHIMP_TYPE_MINER1 && u.Type != (int)Enums.eChimps.CHIMP_TYPE_MINER2);
+                        int ballistas = standing.Count(u => u.Owner == seat && u.Type == (int)Enums.eChimps.CHIMP_TYPE_BALLISTA);
+                        if (!peaceStartingTroops.ContainsKey(seat))
+                        {
+                            peaceStartingTroops[seat] = count;
+                            peacePeakTroops[seat] = count;
+                            peaceStartingBallistas[seat] = ballistas;
+                            peacePeakTroopMix[seat] = new Dictionary<string,int>();
+                        }
+                        if (count >= peacePeakTroops[seat])
+                        {
+                            peacePeakTroops[seat] = count;
+                            peacePeakTroopMix[seat] = standing.Where(u => u.Owner == seat).GroupBy(u => u.Type)
+                                .ToDictionary(group => group.Key.ToString(), group => group.Count());
+                        }
+                        peacePeakFighters[seat] = Math.Max(peacePeakFighters[seat], fighters);
+                        if (expectNoPeaceFighters)
+                            Require(fighters == 0, "Online Frontier seat " + seat + " had military units before peace expired on the default fixture.");
+                        Require(score.troops_produced[seat] == 0, "Online Frontier seat " + seat + " recruited before peace expired.");
+                        Require(ballistas <= peaceStartingBallistas[seat], "Online Frontier seat " + seat + " mounted a ballista before peace expired.");
+                    }
+                }
+                if (online && peaceMinutes > 0 && nativePeaceEndClock >= 0 && hud->game_time >= nativePeaceEndClock &&
+                    (hud->game_time <= nativePeaceEndClock + 500 || frame % 50 == 0) &&
+                    firstPostPeaceFighterClock.Values.Any(clock => clock < 0))
+                {
+                    var standing = board.Army();
+                    foreach (int seat in roster.Controllers.Where(seat => firstPostPeaceFighterClock[seat] < 0))
+                        if (standing.Any(u => u.Owner == seat && u.Type != (int)Enums.eChimps.CHIMP_TYPE_MINER1 &&
+                            u.Type != (int)Enums.eChimps.CHIMP_TYPE_MINER2))firstPostPeaceFighterClock[seat] = hud->game_time;
+                }
                 if (frame == 100)
                 {
                     var keeps = board.Buildings().Where(b => b.Type >= 40 && b.Type <= 44).ToArray();
@@ -251,9 +319,49 @@ internal static unsafe class FrontierMatchProbe
                 entry.Value.WaitForExit();
                 Require(entry.Value.ExitCode == 0, "Controller " + entry.Key + " exited with " + entry.Value.ExitCode);
             }
+            foreach (var log in logs) log.Dispose();
+            logs.Clear();
+            var military = new List<object>();
+            foreach (int seat in roster.Controllers)
+            {
+                int peaceEnded = peaceMinutes == 0 ? 0 : -1, firstMilitary = -1, firstAfterPeace = -1, beforePeace = 0;
+                int firstMilitaryClock = -1, firstPostPeaceMilitaryClock = -1;
+                foreach (string line in File.ReadLines(Path.Combine(work, "peer-" + seat + ".log")))
+                {
+                    int close = line.IndexOf(']'), tick;
+                    if (close < 2 || !Int32.TryParse(line.Substring(1, close - 1).Trim(), out tick)) continue;
+                    bool militaryAction = line.Contains(": ordering ") || line.Contains("Mounted tower ballista confirmed") ||
+                        line.Contains("Moat excavation confirmed") || line.Contains("Moat patch completed");
+                    if (line.Contains("Peace ended with ")) peaceEnded = tick;
+                    if (!militaryAction) continue;
+                    int clock;
+                    Require(stepClocks.TryGetValue(tick, out clock), "A helper action did not map to a native simulation clock.");
+                    if (firstMilitary < 0) { firstMilitary = tick; firstMilitaryClock = clock; }
+                    if (clock < nativePeaceEndClock) beforePeace++;
+                    else if (firstAfterPeace < 0) { firstAfterPeace = tick; firstPostPeaceMilitaryClock = clock; }
+                }
+                if (online && peaceMinutes > 0)
+                {
+                    Require(sawNativePeace && peaceStartingTroops.ContainsKey(seat), "Online test never observed the native peace timer and troop census.");
+                    Require(peaceEnded >= 0, "Online Frontier seat " + seat + " never observed peace end.");
+                    Require(beforePeace == 0, "Online Frontier seat " + seat + " issued military actions before peace expired.");
+                    Require(firstAfterPeace >= peaceEnded, "Online Frontier seat " + seat + " did not activate military actions after peace.");
+                    Require(firstPostPeaceMilitaryClock >= nativePeaceEndClock, "A helper action preceded the independently observed native peace end.");
+                    Require(firstPostPeaceFighterClock[seat] >= nativePeaceEndClock,
+                        "Online Frontier seat " + seat + " had no actual military units after peace.");
+                }
+                military.Add(new { seat, peaceEndedTick = peaceEnded, firstMilitaryTick = firstMilitary,
+                    firstPostPeaceMilitaryTick = firstAfterPeace, firstMilitaryClock, firstPostPeaceMilitaryClock,
+                    prePeaceMilitaryActions = beforePeace });
+            }
             string result = new JavaScriptSerializer().Serialize(new {
-                mode, prebuilt, peaceMinutes, seed, frames = limit, audits, replicaComparisons = audits * 4, finalClock, finalHash,
-                peaceClock, cpuEarlyBuildings, names, checkpoints
+                mode, prebuilt, online, expectNoPeaceFighters, peaceMinutes, seed, frames = limit, audits, replicaComparisons = audits * 4, finalClock, finalHash,
+                peaceClock, sawNativePeace, nativePeaceRemaining, nativePeaceEndClock,
+                peaceTroops = peaceStartingTroops.Select(pair => new { seat = pair.Key, starting = pair.Value,
+                    peak = peacePeakTroops[pair.Key], startingBallistas = peaceStartingBallistas[pair.Key],
+                    peakTroopMix = peacePeakTroopMix[pair.Key], peakFighters = peacePeakFighters[pair.Key],
+                    firstPostPeaceFighterClock = firstPostPeaceFighterClock[pair.Key] }).ToArray(),
+                cpuEarlyBuildings, names, checkpoints, military
             });
             File.WriteAllText(Path.Combine(work, "result.json"), result);
             Console.WriteLine("PASS " + result);

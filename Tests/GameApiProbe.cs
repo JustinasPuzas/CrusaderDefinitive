@@ -21,6 +21,12 @@ internal static unsafe class GameApiProbe
         AppDomain.CurrentDomain.AssemblyResolve += (sender, request) =>
             Assembly.LoadFrom(Path.Combine(data, "Managed", new AssemblyName(request.Name).Name + ".dll"));
         if (!SetDllDirectory(Path.Combine(data, "Plugins", "x86_64"))) throw new IOException("Missing native DLL directory.");
+        Run(data,args);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Run(string data,string[] args)
+    {
         CheckOrders();
         CheckTeamEnclosure();
         var rules=new FrontierLords.Rules("default=local\nseat.4=luna\nseat.6=both\nteam.2.leader=2");

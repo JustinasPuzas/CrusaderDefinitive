@@ -34,6 +34,8 @@ def main():
     parser.add_argument("--peace-minutes", type=int, choices=range(61), default=1, metavar="0..60")
     parser.add_argument("--teams", choices=("split", "all", "both"), default="both")
     parser.add_argument("--prebuilt", choices=("on", "off", "both"), default="both")
+    parser.add_argument("--online", action="store_true", help="Exercise Steam peacetime policy while exchanging native orders locally")
+    parser.add_argument("--expect-no-peace-fighters", action="store_true", help="Require zero military units during online peace on a supplied fixture map")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--map", type=Path, help="Use an existing six-start map from a temporary fixture")
     args = parser.parse_args()
@@ -73,7 +75,8 @@ def main():
         print(report, flush=True)
     modes = ("split", "all") if args.teams == "both" else (args.teams,)
     starts = (False, True) if args.prebuilt == "both" else (args.prebuilt == "on",)
-    env = dict(os.environ, CAPTAIN_ADVISER_DIR=str(work / "unused-adviser"))
+    env = dict(os.environ, CAPTAIN_ADVISER_DIR=str(work / "unused-adviser"),
+               FRONTIER_REPLAY_DIR=str(work / "replays"))
     results = []
     failures = []
     for mode in modes:
@@ -83,7 +86,8 @@ def main():
             with (run / "host.log").open("w", encoding="utf-8") as log:
                 job = subprocess.Popen([str(probe), str(data), str(map_path), str(helper),
                                         str(run), mode, str(prebuilt), str(args.ticks),
-                                        str(ROOT / "CustomLords/Hard Lords/The Iron Warden"), str(args.peace_minutes)],
+                                        str(ROOT / "CustomLords/Hard Lords/The Iron Warden"), str(args.peace_minutes), str(args.online),
+                                        str(args.map is None or args.expect_no_peace_fighters)],
                                        cwd=run, env=env, stdout=log, stderr=subprocess.STDOUT,
                                        creationflags=subprocess.CREATE_NO_WINDOW)
                 try:
