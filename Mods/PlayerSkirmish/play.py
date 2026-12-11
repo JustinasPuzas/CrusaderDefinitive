@@ -1,5 +1,6 @@
 """Run the Captain against one to three allied lords with the installed DE engine."""
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
@@ -38,52 +40,63 @@ def build_parser():
     return parser
 
 
-def read_adviser_error(adviser_root, parent_pid):
-    if adviser_root is None or not adviser_root.is_dir():
+def read_adviser_error(adviser_root, parent_pid, launch_id):
+    if adviser_root is None or not launch_id or not adviser_root.is_dir():
         return None
     for pattern in ("*/error.json", "*/team-*/error.json"):
         for path in adviser_root.glob(pattern):
             try:
                 payload = json.loads(path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
+            except (OSError, UnicodeError, ValueError):
                 continue
-            if payload.get("parent") == parent_pid and payload.get("error"):
+            if not isinstance(payload, dict):
+                continue
+            error = payload.get("error")
+            kind = payload.get("kind")
+            if (payload.get("parent") == parent_pid
+                    and payload.get("launch") == launch_id
+                    and isinstance(error, str) and error.strip()
+                    and isinstance(kind, str)):
                 return payload
     return None
 
 
 def run_match(command, cwd, env, interactive, adviser_root=None):
-    if adviser_root is None:
-        return subprocess.run(
-            command, cwd=cwd, env=env,
+    launch_id = uuid.uuid4().hex
+    launch_env = dict(os.environ if env is None else env)
+    launch_env["CAPTAIN_LAUNCH_ID"] = launch_id
+    with (nullcontext({}) if interactive else hidden_stdio()) as stdio:
+        if adviser_root is None:
+            return subprocess.run(
+                command, cwd=cwd, env=launch_env,
+                creationflags=0 if interactive else NO_WINDOW,
+                **stdio,
+            ).returncode
+        proc = subprocess.Popen(
+            command, cwd=cwd, env=launch_env,
             creationflags=0 if interactive else NO_WINDOW,
-            **({} if interactive else hidden_stdio()),
-        ).returncode
-    proc = subprocess.Popen(
-        command, cwd=cwd, env=env,
-        creationflags=0 if interactive else NO_WINDOW,
-        **({} if interactive else hidden_stdio()),
-    )
-    reported = None
-    try:
-        while proc.poll() is None:
-            err = read_adviser_error(adviser_root, proc.pid)
-            if err and err.get("kind") == "locked_chat":
-                reported = err["error"]
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                break
-            time.sleep(0.2)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+            **stdio,
+        )
+        reported = None
+        try:
+            while proc.poll() is None:
+                err = read_adviser_error(adviser_root, proc.pid, launch_id)
+                if err and err.get("kind") == "locked_chat":
+                    reported = err["error"]
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    break
+                time.sleep(0.2)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
     if reported is None:
-        err = read_adviser_error(adviser_root, proc.pid)
+        err = read_adviser_error(adviser_root, proc.pid, launch_id)
         if err and proc.returncode:
             reported = err["error"]
     if reported:
@@ -116,8 +129,9 @@ def main():
         refs = [framework / "System.Web.Extensions.dll"]
         refs += [data / "Managed" / (name + ".dll") for name in MANAGED]
         cmd = [str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/optimize+", "/out:" + str(exe)]
-        subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(p) for p in api_sources(offline=True)] + [str(p) for p in sorted(HERE.glob("*.cs"))],
-                       check=True, creationflags=NO_WINDOW, **hidden_stdio())
+        with hidden_stdio() as stdio:
+            subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(p) for p in api_sources(offline=True)] + [str(p) for p in sorted(HERE.glob("*.cs"))],
+                           check=True, creationflags=NO_WINDOW, **stdio)
         opponents = [("The Iron Warden", "Iron Gate"), ("The Kestrel", "Falcon Roost"), ("The Sapper", "Breach Yard")]
         for lord, castle in opponents[:args.opponents]:
             source = ROOT / "CustomLords/Hard Lords" / lord

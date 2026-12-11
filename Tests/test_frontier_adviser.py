@@ -360,6 +360,62 @@ class FrontierAdviserTest(unittest.TestCase):
                         pass
                 time.sleep(0.05)
 
+    def test_play_run_match_ignores_stale_pid_reuse_and_malformed_error_json(self):
+        play_spec = importlib.util.spec_from_file_location("skirmish_play_bind", ROOT / "Mods/PlayerSkirmish/play.py")
+        play_mod = importlib.util.module_from_spec(play_spec)
+        play_spec.loader.exec_module(play_mod)
+
+        with tempfile.TemporaryDirectory(prefix="stale-error-bind-") as temp:
+            root = Path(temp)
+            adviser_dir = root / "adviser"
+            stale_dir = adviser_dir / "oldmatch"
+            array_dir = adviser_dir / "badarray"
+            bad_utf8_dir = adviser_dir / "badutf8"
+            for folder in (stale_dir, array_dir, bad_utf8_dir):
+                folder.mkdir(parents=True)
+
+            # Retained non-dict JSON array and corrupt UTF-8 must never raise AttributeError or kill the child.
+            (array_dir / "error.json").write_text('["not", "a", "dict"]', encoding="utf-8")
+            (bad_utf8_dir / "error.json").write_bytes(b"\xff\xfe\x80")
+
+            # Child writes a stale error.json reusing its own PID with an old launch ID, then exits 0 cleanly.
+            child_script = root / "fresh_match.py"
+            child_script.write_text(
+                "import json, os, time\n"
+                "from pathlib import Path\n"
+                f"stale = Path({str(stale_dir / 'error.json')!r})\n"
+                "stale.write_text(json.dumps({'kind': 'locked_chat', 'parent': os.getpid(), "
+                "'launch': 'stale-previous-launch', 'error': 'stale error'}), encoding='utf-8')\n"
+                "time.sleep(0.6)\n",
+                encoding="utf-8",
+            )
+            err_capture = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_capture):
+                rc = play_mod.run_match(
+                    [sys.executable, "-B", str(child_script)],
+                    cwd=root,
+                    env=os.environ.copy(),
+                    interactive=False,
+                    adviser_root=adviser_dir,
+                )
+            self.assertEqual(rc, 0, "Stale PID-reused or malformed error.json must not terminate a fresh match")
+            self.assertEqual(err_capture.getvalue(), "")
+
+            # Direct shape/launch binding checks.
+            self.assertIsNone(play_mod.read_adviser_error(adviser_dir, 4242, "current-launch"))
+            (stale_dir / "error.json").write_text(
+                json.dumps({"kind": "locked_chat", "parent": 4242, "launch": "current-launch", "error": 999}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(play_mod.read_adviser_error(adviser_dir, 4242, "current-launch"))
+            (stale_dir / "error.json").write_text(
+                json.dumps({"kind": "locked_chat", "parent": 4242, "launch": "current-launch", "error": "use --allow-fork"}),
+                encoding="utf-8",
+            )
+            matched = play_mod.read_adviser_error(adviser_dir, 4242, "current-launch")
+            self.assertIsNotNone(matched)
+            self.assertEqual(matched["error"], "use --allow-fork")
+
     def test_legacy_relay_blocks_silent_fork_by_default_and_allows_explicit_opt_in(self):
         chat_id = str(uuid.uuid4())
         live_id = str(uuid.uuid4())
@@ -413,6 +469,9 @@ class FrontierAdviserTest(unittest.TestCase):
             self.assertEqual((plan["posture"], plan["focus"]), ("raid", "mobile"))
 
     def test_controller_validates_and_replays_team_advice(self):
+        host_source = (ROOT / "Mods/CaptainDuel/Host.cs").read_text(encoding="utf-8")
+        self.assertIn("FrontierLords.ReadRules()", host_source)
+        self.assertIn('launch.EnvironmentVariables["FRONTIER_TEAM_RULES"]=rules;', host_source)
         from Shared.game import GAME_NAME, MANAGED, api_sources, find_game, framework_dir
         data = find_game() / (GAME_NAME+"_Data")
         if not (data/"Managed/Assembly-CSharp.dll").is_file():

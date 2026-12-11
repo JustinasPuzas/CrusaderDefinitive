@@ -77,12 +77,15 @@ def resolve_model(source):
     return MODELS[source]
 
 
-def write_error(folder, kind, message, match=None, parent=None):
+def write_error(folder, kind, message, match=None, parent=None, launch=None):
     payload = {"kind": kind, "error": str(message), "time": time.time()}
     if match is not None:
         payload["match"] = match
     if parent is not None:
         payload["parent"] = parent
+    launch_id = os.environ.get("CAPTAIN_LAUNCH_ID") if launch is None else launch
+    if isinstance(launch_id, str) and launch_id.strip():
+        payload["launch"] = launch_id.strip()
     pending = folder / "error.pending"
     pending.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(pending, folder / "error.json")

@@ -39,8 +39,9 @@ def build(game, stage, previous=None):
         work = Path(tmp)
         exe = compile_engine(data, work, expanded=True, navigation=True, window=True)
         def run(mode):
-            subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=240,
-                           env=wide_environment(), creationflags=NO_WINDOW, **hidden_stdio())
+            with hidden_stdio() as stdio:
+                subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=240,
+                               env=wide_environment(), creationflags=NO_WINDOW, **stdio)
         shutil.copyfile(exe, plugin / "SixKeeps.exe")
         current_runtime = (work / "wide-runtime.bin").read_bytes()
         # Older checkpoints replay their order history using their original native rules.
@@ -161,11 +162,12 @@ def compile_plugin(data, core, output, sources=None):
     refs = [core / "BepInEx.dll", core / "0Harmony.dll"]
     refs += [data / "Managed" / (s+".dll") for s in ["Assembly-CSharp","UnityEngine",
         "UnityEngine.CoreModule","UnityEngine.ImageConversionModule","UnityEngine.IMGUIModule","UnityEngine.InputLegacyModule","Noesis.NoesisGUI","com.rlabrecque.steamworks.net"]]
-    subprocess.run([str(framework_dir()/"csc.exe"),"/nologo","/target:library","/optimize+","/out:"+str(output)] +
-                   ["/r:"+str(r) for r in refs] +
-                   [str(p) for p in (sources or [HERE/"SteamWideLobby.cs", HERE/"SteamWideBridge.cs", HERE/"SteamWallArt.cs", HERE/"WideDefences.cs",
-                                                 ROOT/"Shared/Online/SteamLobby.cs"])],
-                   check=True, creationflags=NO_WINDOW, **hidden_stdio())
+    with hidden_stdio() as stdio:
+        subprocess.run([str(framework_dir()/"csc.exe"),"/nologo","/target:library","/optimize+","/out:"+str(output)] +
+                       ["/r:"+str(r) for r in refs] +
+                       [str(p) for p in (sources or [HERE/"SteamWideLobby.cs", HERE/"SteamWideBridge.cs", HERE/"SteamWallArt.cs", HERE/"WideDefences.cs",
+                                                     ROOT/"Shared/Online/SteamLobby.cs"])],
+                       check=True, creationflags=NO_WINDOW, **stdio)
 
 
 if __name__ == "__main__":

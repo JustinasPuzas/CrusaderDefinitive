@@ -1,11 +1,13 @@
 """Run from the checkout root with py -3 -B -m unittest discover -s Tests -v."""
 import ast
+import ctypes
 import io
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -27,6 +29,114 @@ def _run(command, **kwargs):
         sys.stderr.flush()
     result.check_returncode()
     return result
+
+
+def _run_in_conpty(script_path):
+    """Run a Python script attached to a real Windows ConPTY so stdout/stderr report isatty=True."""
+    import ctypes.wintypes as w
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    proc_thread_attr_pseudoconsole = 0x00020016
+    extended_startupinfo_present = 0x00080000
+    startf_usestdhandles = 0x00000100
+
+    class COORD(ctypes.Structure):
+        _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", w.DWORD), ("lpReserved", w.LPWSTR), ("lpDesktop", w.LPWSTR),
+            ("lpTitle", w.LPWSTR), ("dwX", w.DWORD), ("dwY", w.DWORD),
+            ("dwXSize", w.DWORD), ("dwYSize", w.DWORD), ("dwXCountChars", w.DWORD),
+            ("dwYCountChars", w.DWORD), ("dwFillAttribute", w.DWORD), ("dwFlags", w.DWORD),
+            ("wShowWindow", w.WORD), ("cbReserved2", w.WORD), ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", w.HANDLE), ("hStdOutput", w.HANDLE), ("hStdError", w.HANDLE),
+        ]
+
+    class STARTUPINFOEXW(ctypes.Structure):
+        _fields_ = [("StartupInfo", STARTUPINFOW), ("lpAttributeList", ctypes.c_void_p)]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", w.HANDLE), ("hThread", w.HANDLE),
+            ("dwProcessId", w.DWORD), ("dwThreadId", w.DWORD),
+        ]
+
+    k32.CreatePseudoConsole.argtypes = [COORD, w.HANDLE, w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+    k32.CreatePseudoConsole.restype = ctypes.c_long
+    k32.UpdateProcThreadAttribute.argtypes = [
+        ctypes.c_void_p, w.DWORD, ctypes.c_size_t, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    k32.UpdateProcThreadAttribute.restype = w.BOOL
+
+    in_r, in_w = w.HANDLE(), w.HANDLE()
+    out_r, out_w = w.HANDLE(), w.HANDLE()
+    if not k32.CreatePipe(ctypes.byref(in_r), ctypes.byref(in_w), None, 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not k32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), None, 0):
+        k32.CloseHandle(in_r)
+        k32.CloseHandle(in_w)
+        raise ctypes.WinError(ctypes.get_last_error())
+    hpc = w.HANDLE()
+    hr = k32.CreatePseudoConsole(COORD(120, 40), in_r, out_w, 0, ctypes.byref(hpc))
+    k32.CloseHandle(in_r)
+    k32.CloseHandle(out_w)
+    if hr != 0:
+        k32.CloseHandle(in_w)
+        k32.CloseHandle(out_r)
+        raise OSError(f"CreatePseudoConsole failed: 0x{hr & 0xffffffff:08x}")
+
+    chunks = []
+
+    def drain():
+        buf = ctypes.create_string_buffer(4096)
+        read = w.DWORD()
+        while k32.ReadFile(out_r, buf, 4096, ctypes.byref(read), None) and read.value:
+            chunks.append(buf.raw[:read.value])
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+
+    size = ctypes.c_size_t(0)
+    k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+    attr_buf = ctypes.create_string_buffer(size.value)
+    if not k32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not k32.UpdateProcThreadAttribute(
+            attr_buf, 0, proc_thread_attr_pseudoconsole,
+            hpc, ctypes.sizeof(w.HANDLE), None, None,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        si = STARTUPINFOEXW()
+        si.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+        si.StartupInfo.dwFlags = startf_usestdhandles
+        si.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+        pi = PROCESS_INFORMATION()
+        cmd_buf = ctypes.create_unicode_buffer(f'"{sys.executable}" -B "{script_path}"')
+        if not k32.CreateProcessW(
+            None, cmd_buf, None, None, False, extended_startupinfo_present,
+            None, None, ctypes.byref(si), ctypes.byref(pi),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            wait = k32.WaitForSingleObject(pi.hProcess, 15000)
+            if wait != 0:
+                k32.TerminateProcess(pi.hProcess, 1)
+                raise TimeoutError("ConPTY child timed out")
+            exit_code = w.DWORD()
+            k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code))
+        finally:
+            k32.CloseHandle(pi.hThread)
+            k32.CloseHandle(pi.hProcess)
+    finally:
+        k32.DeleteProcThreadAttributeList(attr_buf)
+        k32.ClosePseudoConsole(hpc)
+        k32.CloseHandle(in_w)
+        reader.join(timeout=5)
+        k32.CloseHandle(out_r)
+    return exit_code.value, b"".join(chunks).decode("utf-8", errors="replace")
 
 
 class GameApiTest(unittest.TestCase):
@@ -80,41 +190,53 @@ class GameApiTest(unittest.TestCase):
                         and node.func.attr in ("run", "Popen")):
                     calls.append(node)
             self.assertTrue(calls, f"Expected subprocess call(s) in {rel}")
+            parent_map = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
             for call in calls:
                 kw = next((k for k in call.keywords if k.arg == "creationflags"), None)
                 self.assertIsNotNone(kw, f"{rel}:{call.lineno} subprocess.{call.func.attr} missing creationflags")
                 names = {n.id for n in ast.walk(kw.value) if isinstance(n, ast.Name)}
                 self.assertIn("NO_WINDOW", names, f"{rel}:{call.lineno} creationflags must use NO_WINDOW")
                 kw_names = {k.arg for k in call.keywords if k.arg is not None}
-                has_hidden_stdio = any(
-                    k.arg is None and "hidden_stdio" in {n.id for n in ast.walk(k.value) if isinstance(n, ast.Name)}
-                    for k in call.keywords
-                )
+                unpacked_vars = {
+                    k.value.id for k in call.keywords
+                    if k.arg is None and isinstance(k.value, ast.Name)
+                }
+                in_hidden_stdio_with = False
+                cursor = parent_map.get(call)
+                while cursor is not None:
+                    if isinstance(cursor, ast.With):
+                        for item in cursor.items:
+                            if (isinstance(item.optional_vars, ast.Name)
+                                    and item.optional_vars.id in unpacked_vars
+                                    and "hidden_stdio" in {n.id for n in ast.walk(item.context_expr) if isinstance(n, ast.Name)}):
+                                in_hidden_stdio_with = True
+                    cursor = parent_map.get(cursor)
                 routes_streams = (
                     "capture_output" in kw_names
                     or ("stdout" in kw_names and "stderr" in kw_names)
-                    or has_hidden_stdio
+                    or in_hidden_stdio_with
                 )
                 self.assertTrue(
                     routes_streams,
-                    f"{rel}:{call.lineno} subprocess.{call.func.attr} must route stdout/stderr alongside CREATE_NO_WINDOW",
+                    f"{rel}:{call.lineno} subprocess.{call.func.attr} must route stdout/stderr via explicit pipes or with hidden_stdio()",
                 )
 
     def test_hidden_stdio_preserves_nested_piped_stdout_and_stderr(self):
         launcher = (
-            "import subprocess, sys; "
-            f"sys.path.insert(0, {str(ROOT)!r}); "
-            "from Shared.game import NO_WINDOW, hidden_stdio; "
-            "r = subprocess.run([sys.executable, '-c', "
+            "import subprocess, sys\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from Shared.game import NO_WINDOW, hidden_stdio\n"
+            "with hidden_stdio() as stdio:\n"
+            "    r = subprocess.run([sys.executable, '-c', "
             "'import sys; print(\"CHILD_STDOUT_DIAG\"); print(\"CHILD_STDERR_DIAG\", file=sys.stderr)'], "
-            "creationflags=NO_WINDOW, **hidden_stdio()); "
-            "sys.exit(r.returncode)"
+            "creationflags=NO_WINDOW, **stdio)\n"
+            "sys.exit(r.returncode)\n"
         )
         separate = subprocess.run(
             [sys.executable, "-B", "-c", launcher],
             capture_output=True, text=True, creationflags=NO_WINDOW,
         )
-        self.assertEqual(separate.returncode, 0)
+        self.assertEqual(separate.returncode, 0, separate.stderr)
         self.assertIn("CHILD_STDOUT_DIAG", separate.stdout)
         self.assertIn("CHILD_STDERR_DIAG", separate.stderr)
 
@@ -122,17 +244,51 @@ class GameApiTest(unittest.TestCase):
             [sys.executable, "-B", "-c", launcher],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, creationflags=NO_WINDOW,
         )
-        self.assertEqual(merged.returncode, 0)
+        self.assertEqual(merged.returncode, 0, merged.stdout)
         self.assertIn("CHILD_STDOUT_DIAG", merged.stdout)
         self.assertIn("CHILD_STDERR_DIAG", merged.stdout)
 
-        with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", io.StringIO()):
-            routed = shared_game.hidden_stdio()
-            self.assertEqual(routed, {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL})
+        # pythonw.exe (None streams) maps cleanly to DEVNULL without error.
+        with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+            with shared_game.hidden_stdio() as routed:
+                self.assertEqual(routed, {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL})
+
+        # In-memory streams (e.g. unittest redirect_stdout/StringIO) receive relayed diagnostics.
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdout", buf_out), mock.patch.object(sys, "stderr", buf_err):
+            with shared_game.hidden_stdio() as routed:
+                r = subprocess.run(
+                    [sys.executable, "-c", "import sys; print('MEM_OUT'); print('MEM_ERR', file=sys.stderr)"],
+                    creationflags=NO_WINDOW, **routed,
+                )
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("MEM_OUT", buf_out.getvalue())
+        self.assertIn("MEM_ERR", buf_err.getvalue())
 
         if os.name == "nt" and (framework_dir() / "csc.exe").is_file():
-            with tempfile.TemporaryDirectory(prefix="play-wide-pipe-") as temp:
+            with tempfile.TemporaryDirectory(prefix="hidden-stdio-conpty-") as temp:
                 work = Path(temp)
+                # Real Windows ConPTY (isatty=True): csc.exe missing-source diagnostics must be preserved.
+                conpty_script = work / "conpty_csc.py"
+                conpty_script.write_text(
+                    "import subprocess, sys\n"
+                    f"sys.path.insert(0, {str(ROOT)!r})\n"
+                    "from Shared.game import NO_WINDOW, hidden_stdio\n"
+                    "print('TTY:', sys.stdout.isatty(), sys.stderr.isatty(), flush=True)\n"
+                    "with hidden_stdio() as stdio:\n"
+                    f"    r = subprocess.run([{str(framework_dir() / 'csc.exe')!r}, '/nologo', 'missing_conpty_probe.cs'], "
+                    "creationflags=NO_WINDOW, **stdio)\n"
+                    "print('CSC_RC:', r.returncode, flush=True)\n",
+                    encoding="utf-8",
+                )
+                rc, conpty_out = _run_in_conpty(conpty_script)
+                self.assertEqual(rc, 0, conpty_out)
+                self.assertIn("TTY: True True", conpty_out)
+                self.assertIn("CS2001", conpty_out)
+                self.assertIn("CS2008", conpty_out)
+                self.assertIn("CSC_RC: 1", conpty_out)
+
+                # Piped play_wide.py launcher exercising Mods/LargeMaps/play_wide.py:163-166.
                 src = work / "FakeWide.cs"
                 exe = work / "FakeWide.exe"
                 src.write_text(
@@ -274,22 +430,58 @@ class GameApiTest(unittest.TestCase):
                     mock.patch.object(shared_game, "_LEGACY_FALLBACK", BrokenPath(missing_legacy)):
                 self.assertEqual(shared_game.find_game(), default_steam / "steamapps/common" / GAME_NAME)
 
-            # 9. Exercise Windows registry discovery end-to-end when running on Windows.
+            # 9. Exercise Windows registry discovery end-to-end, including non-string DWORD/binary values.
             if os.name == "nt":
                 import winreg
-                fake_key = mock.MagicMock()
-                fake_key.__enter__.return_value = fake_key
 
-                def fake_open(hive, subkey):
-                    if hive == winreg.HKEY_CURRENT_USER and subkey == r"Software\Valve\Steam":
-                        return fake_key
-                    raise OSError("missing key")
+                def make_fake_reg(entries):
+                    def fake_open(hive, subkey):
+                        if (hive, subkey) not in entries:
+                            raise OSError("missing key")
+                        cm = mock.MagicMock()
+                        cm.__enter__.return_value = (hive, subkey)
+                        return cm
 
-                with mock.patch.object(winreg, "OpenKey", side_effect=fake_open), \
-                        mock.patch.object(winreg, "QueryValueEx", return_value=(str(steam_root), 1)), \
+                    def fake_query(key, value_name):
+                        row = entries.get(key)
+                        if not row or value_name not in row:
+                            raise OSError("missing value")
+                        return row[value_name]
+
+                    return fake_open, fake_query
+
+                # 9a. Valid HKCU SteamPath + non-string DWORD in HKLM must not raise TypeError.
+                f_open, f_query = make_fake_reg({
+                    (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"): {"SteamPath": (str(steam_root), winreg.REG_SZ)},
+                    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"): {"InstallPath": (42, winreg.REG_DWORD)},
+                })
+                with mock.patch.object(winreg, "OpenKey", side_effect=f_open), \
+                        mock.patch.object(winreg, "QueryValueEx", side_effect=f_query), \
                         mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                         mock.patch.object(shared_game, "_LEGACY_FALLBACK", missing_legacy):
                     self.assertEqual(shared_game.find_game(), expected_steam)
+
+                # 9b. Malformed DWORD in HKCU is skipped so valid HKLM InstallPath still succeeds.
+                f_open, f_query = make_fake_reg({
+                    (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"): {"SteamPath": (12345, winreg.REG_DWORD)},
+                    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"): {"InstallPath": (str(steam_root), winreg.REG_SZ)},
+                })
+                with mock.patch.object(winreg, "OpenKey", side_effect=f_open), \
+                        mock.patch.object(winreg, "QueryValueEx", side_effect=f_query), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", missing_legacy):
+                    self.assertEqual(shared_game.find_game(), expected_steam)
+
+                # 9c. Malformed binary/DWORD across all registry entries falls back cleanly to legacy fallback.
+                f_open, f_query = make_fake_reg({
+                    (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"): {"SteamPath": (b"\x01\x02", winreg.REG_BINARY)},
+                    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"): {"InstallPath": (7, winreg.REG_DWORD)},
+                })
+                with mock.patch.object(winreg, "OpenKey", side_effect=f_open), \
+                        mock.patch.object(winreg, "QueryValueEx", side_effect=f_query), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library):
+                    self.assertEqual(shared_game.find_game(), expected_legacy)
 
     def test_independent_native_consumer(self):
         data = find_game() / (GAME_NAME + "_Data")

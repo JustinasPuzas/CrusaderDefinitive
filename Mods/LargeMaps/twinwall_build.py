@@ -31,8 +31,9 @@ def certify(game, work, map_file, roster):
     def command(folder, phase):
         return [str(exe),str(data),str(folder),"match-800-"+phase]
     for phase in ("castle","castle-load"):
-        subprocess.run(command(work,phase),cwd=work,env=wide_environment(),timeout=120,check=True,
-                       creationflags=NO_WINDOW,**hidden_stdio())
+        with hidden_stdio() as stdio:
+            subprocess.run(command(work,phase),cwd=work,env=wide_environment(),timeout=120,check=True,
+                           creationflags=NO_WINDOW,**stdio)
 
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1",0))
@@ -120,9 +121,10 @@ def check_wide(game):
         write_plan(work,SEED,1600,"twinwall")
         prepare_lords(work,"twinwall")
         for phase in ("write","keeps","castle","castle-load"):
-            subprocess.run([str(exe),str(data),str(work),"match-1600-"+phase],
-                           cwd=work,env=wide_environment(),timeout=180,check=True,creationflags=NO_WINDOW,
-                           **hidden_stdio())
+            with hidden_stdio() as stdio:
+                subprocess.run([str(exe),str(data),str(work),"match-1600-"+phase],
+                               cwd=work,env=wide_environment(),timeout=180,check=True,creationflags=NO_WINDOW,
+                               **stdio)
         from check_coop import check
         # Reuse this exact native map for both halves of the multiplayer check.
         host_map=work/"1600"/str(SEED)/"twinwall"/"six-keeps.map"

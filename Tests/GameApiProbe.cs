@@ -112,7 +112,7 @@ internal static unsafe class GameApiProbe
         CustomLord.Register(2, 30, 0, Path.Combine(lordFolder, "The Iron Warden.lordjson"),
             Path.Combine(lordFolder, "Iron Gate.aivjson"));
         var loaded = OfflineSimulation.LoadMap(Path.Combine(assets, "Maps", "Border Patrol.map"), 1234);
-        Require(loaded.mapSize == 400, "Recruit probe map setup failed.");
+        Require(loaded.mapSize == 400 && loaded.computer_register1 == 31, "Recruit probe map or seat setup failed.");
         var simulation = OfflineSimulation.Start(1234);
         var board = new Battlefield();
         var actions = new PlayerOrders(1);
@@ -120,12 +120,17 @@ internal static unsafe class GameApiProbe
         var post = BuildOption.Find("post");
         var stockade = BuildOption.Find("stockade");
         var hovel = BuildOption.Find("hovel");
-        int baseBow = board.Army(false).Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_ARAB_BOW);
-        int baseLancer = board.Army(false).Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER);
+        int baseBow = -1, baseLancer = -1;
         bool hiredBow = false, hiredLancer = false;
         for (int tick = 1; tick <= 1200; tick++)
         {
             simulation.Step(-1, -1, delegate(E.PlayStateReturnData* hud, int* selection) {
+                if (tick == 1) {
+                    var initial = board.Army(false);
+                    baseBow = initial.Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_ARAB_BOW);
+                    baseLancer = initial.Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER);
+                    return;
+                }
                 if (tick % 40 != 0) return;
                 var buildings = board.Buildings();
                 var keep = buildings.First(b => b.Owner == 1 && b.Type >= 40 && b.Type <= 44);
@@ -147,8 +152,8 @@ internal static unsafe class GameApiProbe
         }
         int bows = board.Army(false).Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_ARAB_BOW);
         int lancers = board.Army(false).Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER);
-        Require(hiredBow && bows > baseBow, "Eligible Mercenary Post recruitment did not spawn an Arab bow.");
-        Require(hiredLancer && lancers > baseLancer, "Eligible Bedouin Stockade recruitment did not spawn a camel lancer.");
+        Require(baseBow >= 0 && hiredBow && bows > baseBow, "Eligible Mercenary Post recruitment did not spawn an Arab bow.");
+        Require(baseLancer >= 0 && hiredLancer && lancers > baseLancer, "Eligible Bedouin Stockade recruitment did not spawn a camel lancer.");
     }
 
     private static void Require(bool condition, string message)

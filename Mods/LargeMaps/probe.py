@@ -51,7 +51,8 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
         cached = cache / key.hexdigest()[:24] / "SixKeeps.exe"
         if cached.is_file():
             return cached
-    subprocess.run(args + [str(p) for p in shared_sources], check=True, creationflags=NO_WINDOW, **hidden_stdio())
+    with hidden_stdio() as stdio:
+        subprocess.run(args + [str(p) for p in shared_sources], check=True, creationflags=NO_WINDOW, **stdio)
     if cache is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cached.parent) as stage:

@@ -20,10 +20,11 @@ NAME = "The March Marshal"
 def compile_game(data, sources, target, extra_refs, library=False, defines=()):
     fw = framework_dir()
     refs = [data / "Managed" / (name + ".dll") for name in MANAGED] + extra_refs
-    subprocess.run([str(fw / "csc.exe"), "/nologo", "/unsafe", "/optimize+", "/platform:x64",
-                    "/target:" + ("library" if library else "exe"), "/out:" + str(target), *["/define:" + name for name in defines],
-                    *["/r:" + str(path) for path in refs], *map(str, sources)],
-                   check=True, creationflags=NO_WINDOW, **hidden_stdio())
+    with hidden_stdio() as stdio:
+        subprocess.run([str(fw / "csc.exe"), "/nologo", "/unsafe", "/optimize+", "/platform:x64",
+                        "/target:" + ("library" if library else "exe"), "/out:" + str(target), *["/define:" + name for name in defines],
+                        *["/r:" + str(path) for path in refs], *map(str, sources)],
+                       check=True, creationflags=NO_WINDOW, **stdio)
 
 
 def package(args, data, work):
@@ -94,16 +95,17 @@ def run_pair(command, work, remote_seat, local_env):
     paths = [work / "host", work / "remote"]
     for path in paths:
         path.mkdir()
-    with (work / "remote.log").open("w") as log:
+    with (work / "remote.log").open("w") as log, hidden_stdio(stdout=subprocess.PIPE) as host_stdio, \
+            hidden_stdio(stdout=log) as guest_stdio:
         host = subprocess.Popen(command(1, 0), cwd=paths[0], env=local_env,
-                                text=True, creationflags=NO_WINDOW, **hidden_stdio(stdout=subprocess.PIPE))
+                                text=True, creationflags=NO_WINDOW, **host_stdio)
         guest = None
         try:
             line = host.stdout.readline()
             if not line.startswith("PORT "):
                 raise RuntimeError("The Marshal engine failed to start.")
             guest = subprocess.Popen(command(remote_seat, int(line.split()[1])), cwd=paths[1],
-                                     env=local_env, creationflags=NO_WINDOW, **hidden_stdio(stdout=log))
+                                     env=local_env, creationflags=NO_WINDOW, **guest_stdio)
             for line in host.stdout:
                 print(line.rstrip(), flush=True)
             if host.wait() or guest.wait(timeout=45):
@@ -123,8 +125,9 @@ def lord_probe(args, data, work):
                  [framework_dir() / "System.Web.Extensions.dll"])
     siege = args.mode == "siege-drill"
     lord = ROOT / "CustomLords" / ("Hard Lords/The Iron Warden" if siege else NAME)
-    subprocess.run([str(exe), str(data), str(lord), str(args.report.resolve()), "siege" if siege else "picker"],
-                   cwd=work, check=True, creationflags=NO_WINDOW, **hidden_stdio())
+    with hidden_stdio() as stdio:
+        subprocess.run([str(exe), str(data), str(lord), str(args.report.resolve()), "siege" if siege else "picker"],
+                       cwd=work, check=True, creationflags=NO_WINDOW, **stdio)
 
 
 def picker_probe(args, data, work):
@@ -139,10 +142,12 @@ def picker_probe(args, data, work):
     with ZipFile(args.package) as package:
         marshal_peer.write_bytes(package.read(marshal_peer.name))
     command = [str(exe), str(data), str(marshal_peer)]
-    subprocess.run(command, cwd=work, check=True, creationflags=NO_WINDOW, **hidden_stdio())
+    with hidden_stdio() as stdio:
+        subprocess.run(command, cwd=work, check=True, creationflags=NO_WINDOW, **stdio)
     files = dict(get_loader(None))
     captain.build(data, files, work)
-    subprocess.run(command + [str(work / "CaptainPeer.exe")], cwd=work, check=True, creationflags=NO_WINDOW, **hidden_stdio())
+    with hidden_stdio() as stdio:
+        subprocess.run(command + [str(work / "CaptainPeer.exe")], cwd=work, check=True, creationflags=NO_WINDOW, **stdio)
 
 
 def private_probe(args, data, work):

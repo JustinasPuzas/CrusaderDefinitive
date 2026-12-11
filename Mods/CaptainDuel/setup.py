@@ -37,10 +37,11 @@ def build(data, files, stage):
     ]:
         output = stage / name
         command = [str(fw / "csc.exe"), "/nologo", "/unsafe", "/optimize+", "/platform:x64", "/out:" + str(output)]
-        subprocess.run(command + options + ["/r:" + str(r) for r in refs] +
-                       [str(s) for s in sources + [HERE / "DuelWire.cs", HERE / "DuelState.cs", HERE / "TeamMatch.cs",
-                                                   HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"]],
-                       check=True, creationflags=NO_WINDOW, **hidden_stdio())
+        with hidden_stdio() as stdio:
+            subprocess.run(command + options + ["/r:" + str(r) for r in refs] +
+                           [str(s) for s in sources + [HERE / "DuelWire.cs", HERE / "DuelState.cs", HERE / "TeamMatch.cs",
+                                                       HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"]],
+                           check=True, creationflags=NO_WINDOW, **stdio)
         files["game", (PLUGIN / name).as_posix()] = output.read_bytes()
     files["game", (PLUGIN / "adviser.py").as_posix()] = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
     viewer = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()

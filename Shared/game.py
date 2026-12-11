@@ -1,9 +1,11 @@
 """Locate the Windows game, its profile and the compiler used by project plugins."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,36 +23,109 @@ def _is_dir(path):
         return False
 
 
-def _child_stream(stream):
+def _pump_pipe(read_fd, target):
+    encoding = getattr(target, "encoding", None) or "utf-8"
+    raw = getattr(target, "buffer", None)
+    try:
+        while True:
+            chunk = os.read(read_fd, 4096)
+            if not chunk:
+                break
+            try:
+                if raw is not None:
+                    raw.write(chunk)
+                    raw.flush()
+                else:
+                    target.write(chunk.decode(encoding, errors="replace"))
+                    if hasattr(target, "flush"):
+                        target.flush()
+            except (OSError, ValueError):
+                break
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(read_fd)
+        except OSError:
+            pass
+
+
+def _is_console_handle(handle):
+    if os.name != "nt":
+        return False
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetFileType.argtypes = [ctypes.c_void_p]
+    kernel32.GetFileType.restype = ctypes.c_uint32
+    # FILE_TYPE_CHAR (2) covers Windows console / ConPTY handles that a
+    # CREATE_NO_WINDOW child cannot write to directly.
+    return kernel32.GetFileType(ctypes.c_void_p(handle)) == 2
+
+
+def _prepare_stream(stream, write_fds, threads):
     if stream is None:
         return subprocess.DEVNULL
     try:
         fd = stream.fileno()
     except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is not None and fd >= 0:
+        needs_relay = False
+        if os.name == "nt":
+            import msvcrt
+            try:
+                handle = msvcrt.get_osfhandle(fd)
+            except OSError:
+                handle = -1
+            if handle in (0, -1, -2):
+                return subprocess.DEVNULL
+            try:
+                needs_relay = bool(stream.isatty())
+            except (AttributeError, OSError, ValueError):
+                needs_relay = False
+            if not needs_relay and _is_console_handle(handle):
+                needs_relay = True
+        if not needs_relay:
+            try:
+                stream.flush()
+            except (AttributeError, OSError, ValueError):
+                pass
+            return stream
+    elif not hasattr(stream, "write"):
         return subprocess.DEVNULL
-    if fd < 0:
-        return subprocess.DEVNULL
-    if os.name == "nt":
-        import msvcrt
-        try:
-            handle = msvcrt.get_osfhandle(fd)
-        except OSError:
-            return subprocess.DEVNULL
-        if handle in (0, -1, -2):
-            return subprocess.DEVNULL
+
     try:
-        stream.flush()
-    except (AttributeError, OSError, ValueError):
+        if hasattr(stream, "flush"):
+            stream.flush()
+    except (OSError, ValueError):
         pass
-    return stream
+    read_fd, write_fd = os.pipe()
+    write_fds.append(write_fd)
+    worker = threading.Thread(target=_pump_pipe, args=(read_fd, stream), daemon=True)
+    worker.start()
+    threads.append(worker)
+    return write_fd
 
 
+@contextmanager
 def hidden_stdio(*, stdout=None, stderr=None):
-    """Route child stdout/stderr explicitly so CREATE_NO_WINDOW preserves piped diagnostics."""
-    return {
-        "stdout": _child_stream(sys.stdout) if stdout is None else stdout,
-        "stderr": _child_stream(sys.stderr) if stderr is None else stderr,
-    }
+    """Route child stdout/stderr so CREATE_NO_WINDOW preserves both terminal and piped diagnostics."""
+    write_fds = []
+    threads = []
+    try:
+        routed = {
+            "stdout": _prepare_stream(sys.stdout, write_fds, threads) if stdout is None else stdout,
+            "stderr": _prepare_stream(sys.stderr, write_fds, threads) if stderr is None else stderr,
+        }
+        yield routed
+    finally:
+        for write_fd in write_fds:
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
+        for worker in threads:
+            worker.join(timeout=2.0)
 
 
 def _is_file(path):
@@ -68,9 +143,8 @@ def _is_valid_install(game):
 
 def _steam_registry_roots():
     if os.name != "nt":
-        return []
+        return
     import winreg
-    roots = []
     locations = (
         (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
         (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
@@ -79,12 +153,11 @@ def _steam_registry_roots():
     for hive, subkey, value_name in locations:
         try:
             with winreg.OpenKey(hive, subkey) as key:
-                value = winreg.QueryValueEx(key, value_name)[0]
-            if value:
-                roots.append(Path(value))
+                value, _ = winreg.QueryValueEx(key, value_name)
         except OSError:
-            pass
-    return roots
+            continue
+        if isinstance(value, str) and value.strip():
+            yield Path(value)
 
 
 def _library_folders_from_vdf(steam_root):
