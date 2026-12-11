@@ -62,10 +62,15 @@ class LobbySyncTest(unittest.TestCase):
         self.assertEqual(write_pack(self.guest, self.root / "again.zip")[0], sig)
         self.assertFalse(extra.exists())
         self.assertEqual(save.read_bytes(), b"private")
-        # Switching lobbies preserves the original baseline.
+        # Switching lobbies activates the second pack cleanly and preserves the original baseline.
         self.put(self.host.game / "BepInEx/plugins/Archer/main.dll", b"changed host")
-        sig, _ = write_pack(self.host, self.file)
-        apply_pack(self.guest, self.file, sig)
+        sig2, _ = write_pack(self.host, self.file)
+        self.assertNotEqual(sig2, sig)
+        apply_pack(self.guest, self.file, sig2)
+        self.assertEqual((self.guest.game / "BepInEx/plugins/Archer/main.dll").read_bytes(), b"changed host")
+        self.assertEqual(write_pack(self.guest, self.root / "second.zip")[0], sig2)
+        snapshot(self.guest)
+        self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], sig2)
         restore(self.guest)
         self.assertEqual(extra.read_bytes(), b"extra")
         self.assertEqual((self.guest.game / "BepInEx/plugins/Archer/main.dll").read_bytes(), b"guest plugin")
@@ -300,9 +305,15 @@ class LobbySyncTest(unittest.TestCase):
         self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig1, plugins2), "changed")
         self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig1, plugins1 + [digest(b"new.dll")]), "changed")
 
-        # Malformed trust file is rejected.
-        record_path.write_text("version=1\nguest=1\nhost=2\n", encoding="utf-8")
-        self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig1, plugins1), "legacy")
+        # Malformed trust files (wrong version, leading-zero version/SteamID) are rejected.
+        for bad in (
+            "version=1\nguest=1\nhost=2\n",
+            f"version=02\nguest={guest_id}\nhost={host_id}\nmanifest={sig1}\n",
+            f"version=2\nguest=0{guest_id}\nhost={host_id}\nmanifest={sig1}\n",
+            f"version=2\nguest={guest_id}\nhost=0{host_id}\nmanifest={sig1}\n",
+        ):
+            record_path.write_text(bad, encoding="utf-8")
+            self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig1, plugins1), "legacy")
 
     def test_apply_pack_missing_manifest_and_malformed_units_raise_value_error(self):
         plugin = self.put(self.guest.game / "BepInEx/plugins/Keep.dll", b"mine")
@@ -384,6 +395,87 @@ class LobbySyncTest(unittest.TestCase):
         self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
         self.assertEqual({p.name for p in game_sessions.iterdir()}, kept_game)
 
+    def test_lobby_switch_with_many_old_sessions_activates_second_pack_and_rebuilds_offer(self):
+        # Pre-populate > MAX_RETAINED_SESSIONS completed folders + an edited session.
+        game_sessions = self.guest.game / SYNC / "sessions"
+        profile_sessions = self.guest.profile / SYNC / "sessions"
+        for i in range(1, 9):
+            token = f"{i:032x}"
+            for base in (game_sessions, profile_sessions):
+                folder = base / token
+                (folder / "before").mkdir(parents=True)
+                (folder / "after").mkdir(parents=True)
+                os.utime(folder, (1_700_000_000 + i * 100, 1_700_000_000 + i * 100))
+        edited = self.put(profile_sessions / ("e" * 32) / "after" / "EditedLord" / "custom.aivjson", b"edited")
+        os.utime(profile_sessions / ("e" * 32), (1_500_000_000, 1_500_000_000))
+
+        self.put(self.guest.game / "BepInEx/plugins/GuestOrig.dll", b"orig")
+        self.put(self.host.game / "BepInEx/plugins/ModA.dll", b"lobby-one")
+        sig1, _ = write_pack(self.host, self.file)
+        apply_pack(self.guest, self.file, sig1)
+        self.assertEqual((self.guest.game / "BepInEx/plugins/ModA.dll").read_bytes(), b"lobby-one")
+        self.assertFalse((self.guest.game / "BepInEx/plugins/GuestOrig.dll").exists())
+
+        # Switch directly to a second lobby while lobby 1 is active and > MAX_RETAINED_SESSIONS exist.
+        self.put(self.host.game / "BepInEx/plugins/ModA.dll", b"lobby-two")
+        self.put(self.host.profile / "CustomLords/LobbyTwo/LobbyTwo.lordjson", b"lord-two")
+        sig2, _ = write_pack(self.host, self.file)
+        apply_pack(self.guest, self.file, sig2)
+
+        # Second lobby pack MUST be live and its rebuilt offer MUST match sig2 (as lobby_helper checks).
+        self.assertEqual((self.guest.game / "BepInEx/plugins/ModA.dll").read_bytes(), b"lobby-two")
+        self.assertEqual((self.guest.profile / "CustomLords/LobbyTwo/LobbyTwo.lordjson").read_bytes(), b"lord-two")
+        snapshot(self.guest)
+        self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], sig2)
+        self.assertEqual(edited.read_bytes(), b"edited")
+
+        # Restoring returns to the original baseline.
+        restore(self.guest)
+        self.assertEqual((self.guest.game / "BepInEx/plugins/GuestOrig.dll").read_bytes(), b"orig")
+        self.assertFalse((self.guest.game / "BepInEx/plugins/ModA.dll").exists())
+        self.assertFalse((self.guest.profile / "CustomLords/LobbyTwo").exists())
+        self.assertEqual(edited.read_bytes(), b"edited")
+
+    def test_restore_isolates_cleanup_errors_and_walk_failures_preserve_sessions(self):
+        self.put(self.guest.game / "BepInEx/plugins/Mine.dll", b"mine")
+        self.put(self.host.game / "BepInEx/plugins/Remote.dll", b"remote")
+        sig, _ = write_pack(self.host, self.file)
+        apply_pack(self.guest, self.file, sig)
+        snapshot(self.guest)
+        self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], sig)
+
+        # If enumerating sessions/ fails after session.json is unlinked, restore() must still succeed
+        # AND refresh offer.txt to match the restored local baseline.
+        real_iterdir = Path.iterdir
+
+        def deny_sessions(path):
+            if path.name == "sessions":
+                raise PermissionError("access denied")
+            return real_iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", deny_sessions):
+            restore(self.guest)
+
+        self.assertFalse(session_file(self.guest).exists())
+        self.assertEqual((self.guest.game / "BepInEx/plugins/Mine.dll").read_bytes(), b"mine")
+        expected_local_sig, _ = write_pack(self.guest, self.root / "restored.zip")
+        self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], expected_local_sig)
+
+        # An os.walk failure on a session directory must fail closed (keep the directory).
+        uncertain = self.guest.game / SYNC / "sessions" / ("d" * 32)
+        (uncertain / "before").mkdir(parents=True)
+        real_walk = os.walk
+
+        def failing_walk(top, *args, **kwargs):
+            if Path(top) == uncertain and kwargs.get("onerror"):
+                kwargs["onerror"](PermissionError("unreadable subdir"))
+                return iter(())
+            return real_walk(top, *args, **kwargs)
+
+        with mock.patch.object(lobby_sync.os, "walk", side_effect=failing_walk):
+            prune_sessions(self.guest, max_sessions=0)
+        self.assertTrue(uncertain.is_dir())
+
     def test_lobby_sync_cs_guard_trust_quoting_and_offer_validation(self):
         csc = framework_dir() / "csc.exe"
         if not csc.is_file():
@@ -451,6 +543,9 @@ public static class Program
         Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host, h1, new[] { dll1, dll3 }, true) == TrustDecision.Changed, "changed plugin dll hash rejected");
         Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host, h1, new[] { dll1, dll2, dll3 }, true) == TrustDecision.Changed, "new plugin dll hash rejected");
         Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host, h1, new[] { dll1, dll2 }, false) == TrustDecision.Changed, "invalid wire plugins rejected");
+        Check(LobbySyncGuard.EvaluateTrustContent("version=02\nguest=" + guest + "\nhost=" + host + "\nmanifest=" + h1 + "\n", guest, host, h1, new string[0], true) == TrustDecision.LegacyOrInvalid, "leading-zero version rejected");
+        Check(LobbySyncGuard.EvaluateTrustContent("version=2\nguest=0" + guest + "\nhost=" + host + "\nmanifest=" + h1 + "\n", guest, host, h1, new string[0], true) == TrustDecision.LegacyOrInvalid, "leading-zero guest rejected");
+        Check(LobbySyncGuard.EvaluateTrustContent("version=2\nguest=" + guest + "\nhost=0" + host + "\nmanifest=" + h1 + "\n", guest, host, h1, new string[0], true) == TrustDecision.LegacyOrInvalid, "leading-zero host rejected");
         string changedMsg = LobbySyncGuard.PromptMessageForTrust(TrustDecision.Changed);
         Check(changedMsg.IndexOf("changed", StringComparison.OrdinalIgnoreCase) >= 0 && changedMsg.IndexOf("halted", StringComparison.OrdinalIgnoreCase) >= 0, "changed prompt text");
 

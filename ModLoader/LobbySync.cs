@@ -200,7 +200,6 @@ public static class LobbySyncGuard
         if (String.IsNullOrEmpty(content) || content.Trim().Length == 0)
             return TrustDecision.LegacyOrInvalid;
 
-        int version = 0;
         ulong guestId = 0, hostId = 0;
         string pinnedManifest = null;
         bool hasVersion = false, hasGuest = false, hasHost = false, hasManifest = false;
@@ -218,15 +217,17 @@ public static class LobbySyncGuard
             string key = line.Substring(0, eq);
             string value = line.Substring(eq + 1);
             if (key == "version") {
-                if (hasVersion || !Int32.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out version) || version != TrustVersion)
+                if (hasVersion || !String.Equals(value, TrustVersion.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
                     return TrustDecision.LegacyOrInvalid;
                 hasVersion = true;
             } else if (key == "guest") {
-                if (hasGuest || !UInt64.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out guestId) || guestId == 0)
+                if (hasGuest || value.Length == 0 || value[0] == '0'
+                    || !UInt64.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out guestId) || guestId == 0)
                     return TrustDecision.LegacyOrInvalid;
                 hasGuest = true;
             } else if (key == "host") {
-                if (hasHost || !UInt64.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out hostId) || hostId == 0)
+                if (hasHost || value.Length == 0 || value[0] == '0'
+                    || !UInt64.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out hostId) || hostId == 0)
                     return TrustDecision.LegacyOrInvalid;
                 hasHost = true;
             } else if (key == "manifest") {

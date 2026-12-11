@@ -138,9 +138,9 @@ def parse_trust_record(text):
         raise ValueError("Incomplete host trust record.")
     if fields["version"] != str(TRUST_VERSION):
         raise ValueError("Unsupported host trust record version.")
-    if not fields["guest"].isascii() or not fields["guest"].isdigit():
+    if not fields["guest"].isascii() or not fields["guest"].isdigit() or fields["guest"].startswith("0"):
         raise ValueError("Invalid guest SteamID in trust record.")
-    if not fields["host"].isascii() or not fields["host"].isdigit():
+    if not fields["host"].isascii() or not fields["host"].isdigit() or fields["host"].startswith("0"):
         raise ValueError("Invalid host SteamID in trust record.")
     guest_id = int(fields["guest"])
     host_id = int(fields["host"])
@@ -444,51 +444,69 @@ def unit_paths(install, unit, token):
 
 
 def _session_has_preserved_files(session_dir):
-    """Return True if a session directory has any preserved backups, user edits, or reparse points."""
-    for current, dirs, files in os.walk(session_dir, followlinks=False):
-        current_path = Path(current)
-        if is_reparse_point(current_path):
-            return True
-        rel = current_path.relative_to(session_dir).parts
-        for name in dirs:
-            if is_reparse_point(current_path / name):
+    """Return True if a session directory has any preserved backups, user edits, reparse points, or read errors."""
+    walk_failed = False
+
+    def on_error(_err):
+        nonlocal walk_failed
+        walk_failed = True
+
+    try:
+        for current, dirs, files in os.walk(session_dir, followlinks=False, onerror=on_error):
+            if walk_failed:
                 return True
-        in_disposable_staging = (rel == ("new",) or (len(rel) >= 1 and rel[0] == "new")
-                                 or (len(rel) >= 2 and rel[:2] == ("maps", "new")))
-        for name in files:
-            if is_reparse_point(current_path / name):
+            current_path = Path(current)
+            if is_reparse_point(current_path):
                 return True
-            if not in_disposable_staging:
-                return True
-    return False
+            rel = current_path.relative_to(session_dir).parts
+            for name in dirs:
+                if is_reparse_point(current_path / name):
+                    return True
+            in_disposable_staging = (rel == ("new",) or (len(rel) >= 1 and rel[0] == "new")
+                                     or (len(rel) >= 2 and rel[:2] == ("maps", "new")))
+            for name in files:
+                if is_reparse_point(current_path / name):
+                    return True
+                if not in_disposable_staging:
+                    return True
+    except OSError:
+        return True
+    return walk_failed
 
 
-def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS):
-    """Prune completed old sessions/<token>/ folders without touching the active session or user edits."""
+def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=()):
+    """Prune completed old sessions/<token>/ folders without touching active, preserved, or user-edited sessions."""
     if max_sessions < 0:
         raise ValueError("max_sessions must be non-negative.")
-    active_token = None
-    record_path = session_file(install)
-    if record_path.exists():
-        try:
+    protected_tokens = set(preserve_tokens)
+    try:
+        record_path = session_file(install)
+        if record_path.exists():
             record = json.loads(record_path.read_bytes())
             token = record.get("token") if isinstance(record, dict) else None
             if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
                 return 0
-            active_token = token
-        except (OSError, ValueError):
-            return 0
+            protected_tokens.add(token)
+    except (OSError, ValueError):
+        return 0
 
     removed = 0
     for root_base in (install.game, install.profile):
         sessions_root = root_base / SYNC / "sessions"
-        if not sessions_root.is_dir() or sessions_root.resolve() != sessions_root or is_reparse_point(sessions_root):
+        try:
+            if not sessions_root.is_dir() or sessions_root.resolve() != sessions_root or is_reparse_point(sessions_root):
+                continue
+            entries = list(sessions_root.iterdir())
+        except OSError:
             continue
         eligible = []
-        for entry in sessions_root.iterdir():
-            if not TOKEN_RE.fullmatch(entry.name) or entry.name == active_token:
+        for entry in entries:
+            if not TOKEN_RE.fullmatch(entry.name) or entry.name in protected_tokens:
                 continue
-            if not entry.is_dir() or is_reparse_point(entry) or entry.resolve() != entry:
+            try:
+                if not entry.is_dir() or is_reparse_point(entry) or entry.resolve() != entry:
+                    continue
+            except OSError:
                 continue
             if _session_has_preserved_files(entry):
                 continue
@@ -500,11 +518,11 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS):
         eligible.sort(key=lambda item: (item[0], item[1]), reverse=True)
         for _, _, kept in eligible[:max_sessions]:
             for staging in (kept / "new", kept / "maps" / "new"):
-                if staging.is_dir() and not is_reparse_point(staging):
-                    try:
+                try:
+                    if staging.is_dir() and not is_reparse_point(staging):
                         shutil.rmtree(staging)
-                    except OSError:
-                        pass
+                except OSError:
+                    pass
         for _, _, old in eligible[max_sessions:]:
             try:
                 shutil.rmtree(old)
@@ -514,7 +532,14 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS):
     return removed
 
 
-def restore_locked(install):
+def _best_effort_prune_sessions(install, *, preserve_tokens=()):
+    try:
+        prune_sessions(install, preserve_tokens=preserve_tokens)
+    except OSError:
+        pass
+
+
+def restore_locked(install, *, prune=True):
     path = session_file(install)
     if not path.exists():
         return
@@ -546,7 +571,8 @@ def restore_locked(install):
                     after.unlink()
         except (OSError, ValueError):
             pass  # Restoration succeeded. A locked session copy can be kept.
-    prune_sessions(install)
+    if prune:
+        _best_effort_prune_sessions(install)
 
 
 def restore(install):
@@ -598,6 +624,7 @@ def apply_pack(install, archive_path, expected):
             token = uuid.uuid4().hex
             dirs = set()
             read_total = 0
+            committed = False
             try:
                 for u in wanted.values():
                     _, _, _, pending = unit_paths(install, u, token)
@@ -617,8 +644,9 @@ def apply_pack(install, archive_path, expected):
                         dest = pending / relative if relative else pending
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         dest.write_bytes(data)
-                # A second lobby always builds on the player's own setup.
-                restore_locked(install)
+                # A second lobby always builds on the player's own setup. Defer
+                # session pruning until after the newly staged token commits.
+                restore_locked(install, prune=False)
                 local = {(a, n.casefold()): n for a, n, _, _ in describe(install)}
                 if not official:
                     local.pop(("plugins", scenarios.PLUGIN.casefold()), None)
@@ -644,14 +672,17 @@ def apply_pack(install, archive_path, expected):
                             live.parent.mkdir(parents=True, exist_ok=True)
                             new.rename(live)
                 except BaseException:
-                    restore_locked(install)
+                    restore_locked(install, prune=False)
                     raise
+                committed = True
             finally:
                 # Uncommitted staging data is disposable. Never remove a backup.
                 for base in dirs:
                     staging = base / "new"
                     if staging.is_dir():
                         shutil.rmtree(staging)
+            if committed:
+                _best_effort_prune_sessions(install, preserve_tokens=(token,))
 
 
 def prepare(install):
@@ -693,4 +724,4 @@ def prepare(install):
                 with scenarios.Release() as release:
                     release.add_markers(install)
             snapshot(install)
-            prune_sessions(install)
+            _best_effort_prune_sessions(install)
