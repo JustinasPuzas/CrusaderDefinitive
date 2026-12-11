@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using Crusader.Game;
 using E = EngineInterface;
 
@@ -18,6 +20,46 @@ internal sealed unsafe class WideRuntime
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate void Build(IntPtr owner);
 
+    internal const int TextStart = 0x1000;
+    internal const int TextLength = 0x20900c;
+    internal const int MaxSiteRva = TextStart + TextLength - 4;
+    internal const uint PatchProtection = 0x04; // PAGE_READWRITE (W^X: never RWX 0x40)
+    private const int MaxPlanFileBytes = 1024 * 1024;
+    private const int MaxLayerCount = 256;
+    private const int MaxEditCount = 65536;
+    private const long MaxArenaBytes = 0x40000000L;
+
+    // Pinned SHA-256 checksums for deterministic relocation plans generated from
+    // Windows x64 CrusaderDE.dll (GameBuild.NativeSha256). Fail closed on mismatch.
+    private static readonly HashSet<string> PinnedPlanSha256 = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+#if WIDE3200
+        // 3200 navigation plans (default arena 0x10000000, alt arena 0x20000000)
+        "86f6b26493e39f8aa024c02caed4ef27a0807cc7de8e19de9d1a4ebf2bbbab6b",
+        "5b3e6bee476a7e666637587e1404a4827cd6c571bfaf98e59b9aa60cb77cf4ed",
+        // 3200 base geometry plans (default arena 0x10000000, alt arena 0x20000000)
+        "cc64bcfa2658e7f7764dc9418b61921915d42876e68db921832c233890759670",
+        "28de746617bbbcc272a5454109bd8eb8cbb94a7de3e2999f9cd5dc3e96bb8953",
+#else
+        // 1600 navigation + walls plans (default arena 0x10000000, alt arena 0x20000000)
+        "794de193f3335a0ce47a35e6761598d87b1f107f66ffb419369fed03eb9f260f",
+        "9155d6455a1210c2a2b10bec758d309c4e7944f250d6cf6ded5f464f4f1fd903",
+        // 1600 legacy navigation no-walls plans (Six Keeps Steam 1600 default & alt)
+        "8d48a0a5f485ecaf54dbe55d398eb365d356ab45719526059780c1b7831dd01f",
+        "3aa6f17f27f1acf4be715adbaded71f9534f5a3dcaeb7336fc369cb1fc8b9bcc",
+        // 1600 base geometry plans (default arena 0x10000000, alt arena 0x20000000)
+        "8a7ad91910e90c9cb5bfc2f1f212fce5ed6c0ab01e895e493cda95b9a479c47d",
+        "063a9ea49fcce9a06f577281291e49da5a61c6f3de6966cdb03dc1d1192a83d0",
+#endif
+    };
+
+    internal sealed class ParsedPlan
+    {
+        internal int Width, Arena, Bytes, GridRva, ScratchRva, NeighborsRva;
+        internal int[] LayerStock, LayerRva, LayerSize;
+        internal int[] Sites, ExpectedStock, Values;
+    }
+
     internal bool HasWallPlacement { get; private set; }
     private readonly byte* image;
     private readonly Dictionary<int, IntPtr> layers = new Dictionary<int, IntPtr>();
@@ -33,7 +75,160 @@ internal sealed unsafe class WideRuntime
 #endif
     private const int Manager = 0x405edb0, Header = 0x3a11dc0;
     private static IntPtr reservedArena;
-    private static string reservedPlan;
+    private static byte[] reservedPlanBytes;
+
+    internal static string ComputeSha256Hex(byte[] raw)
+    {
+        if (raw == null) throw new ArgumentNullException("raw");
+        using (var sha = SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(raw)).Replace("-", "").ToLowerInvariant();
+    }
+
+    internal static void VerifyPlanBytes(byte[] raw)
+    {
+        if (raw == null || raw.Length == 0 || raw.Length > MaxPlanFileBytes)
+            throw new InvalidDataException("Invalid relocation plan size.");
+        string digest = ComputeSha256Hex(raw);
+        if (!PinnedPlanSha256.Contains(digest))
+            throw new InvalidDataException("Unrecognized wide relocation plan SHA-256: " + digest);
+    }
+
+    private static byte[] ReadPlanFileBounded(string path)
+    {
+        using (var stream = File.OpenRead(path))
+        {
+            if (stream.Length <= 0 || stream.Length > MaxPlanFileBytes)
+                throw new InvalidDataException("Invalid relocation plan size.");
+            int total = (int)stream.Length;
+            var raw = new byte[total];
+            int offset = 0;
+            while (offset < total)
+            {
+                int n = stream.Read(raw, offset, total - offset);
+                if (n <= 0) throw new EndOfStreamException("Truncated relocation plan.");
+                offset += n;
+            }
+            return raw;
+        }
+    }
+
+    internal static ParsedPlan LoadVerifiedPlan(string path, out byte[] raw)
+    {
+        raw = ReadPlanFileBounded(path);
+        VerifyPlanBytes(raw);
+        return ParsePlan(raw);
+    }
+
+    internal static ParsedPlan LoadVerifiedPlan(string path)
+    {
+        byte[] ignored;
+        return LoadVerifiedPlan(path, out ignored);
+    }
+
+    internal static ParsedPlan ParsePlan(byte[] raw)
+    {
+        if (raw == null || raw.Length < 36 || raw.Length > MaxPlanFileBytes)
+            throw new InvalidDataException("Invalid relocation plan size.");
+        using (var stream = new MemoryStream(raw, false))
+        using (var reader = new BinaryReader(stream))
+        {
+            if (Encoding.ASCII.GetString(reader.ReadBytes(8)) != "CLWIDE01" || reader.ReadInt32() != Width)
+                throw new InvalidDataException("Wrong relocation plan.");
+            int arena = reader.ReadInt32();
+            int bytes = reader.ReadInt32();
+            if (arena < TextStart + TextLength || (arena & 0xfff) != 0)
+                throw new InvalidDataException("Relocation arena RVA out of range.");
+            if (bytes <= 0 || (long)bytes > MaxArenaBytes)
+                throw new InvalidDataException("Relocation arena size out of range.");
+            long arenaEnd = (long)arena + (long)bytes;
+            if (arenaEnd > int.MaxValue)
+                throw new InvalidDataException("Relocation arena overflows 32-bit RVA space.");
+
+            long coarseBytes = (long)(Width / 5) * (Width / 5) * 56L;
+            long neighborsBytes = (long)Width * 32L;
+            if (coarseBytes <= 0 || neighborsBytes <= 0 || coarseBytes + neighborsBytes > (long)bytes)
+                throw new InvalidDataException("Relocation arena too small for navigation tables.");
+
+            int gridRva = reader.ReadInt32();
+            int scratchRva = reader.ReadInt32();
+            if (gridRva < arena || (long)gridRva >= arenaEnd || scratchRva < arena || (long)scratchRva >= arenaEnd)
+                throw new InvalidDataException("Relocation grid or scratch RVA outside arena.");
+
+            int count = reader.ReadInt32();
+            if (count < 0 || count > MaxLayerCount)
+                throw new InvalidDataException("Relocation layer count out of range.");
+            if ((long)count * 12L + 4L > stream.Length - stream.Position)
+                throw new InvalidDataException("Truncated relocation layer table.");
+
+            var layerStock = new int[count];
+            var layerRva = new int[count];
+            var layerSize = new int[count];
+            var seenLayers = new HashSet<int>();
+            long maxLayerEnd = arena;
+            for (int i = 0; i < count; i++)
+            {
+                int stock = reader.ReadInt32();
+                int targetRva = reader.ReadInt32();
+                int size = reader.ReadInt32();
+                if (stock <= 0 || size <= 0 || (long)size > MaxArenaBytes)
+                    throw new InvalidDataException("Invalid relocation layer entry.");
+                if (!seenLayers.Add(stock))
+                    throw new InvalidDataException("Duplicate relocation layer RVA.");
+                long alignedSize = ((long)size + 4095L) & ~4095L;
+                if (targetRva < arena || (long)targetRva + alignedSize > arenaEnd)
+                    throw new InvalidDataException("Relocation layer outside arena.");
+                layerStock[i] = stock;
+                layerRva[i] = targetRva;
+                layerSize[i] = size;
+                if ((long)targetRva + alignedSize > maxLayerEnd)
+                    maxLayerEnd = (long)targetRva + alignedSize;
+            }
+            if (maxLayerEnd + neighborsBytes > arenaEnd - coarseBytes)
+                throw new InvalidDataException("Relocation neighbor table overlaps coarse grid or arena end.");
+
+            int edits = reader.ReadInt32();
+            if (edits < 0 || edits > MaxEditCount)
+                throw new InvalidDataException("Relocation edit count out of range.");
+            if (stream.Length - stream.Position != (long)edits * 12L)
+                throw new InvalidDataException("Relocation edit table length mismatch.");
+
+            var sites = new int[edits];
+            var expectedStock = new int[edits];
+            var values = new int[edits];
+            var seenSites = new HashSet<int>();
+            for (int i = 0; i < edits; i++)
+            {
+                int site = reader.ReadInt32();
+                int stock = reader.ReadInt32();
+                int value = reader.ReadInt32();
+                if (site < TextStart || site > MaxSiteRva)
+                    throw new InvalidDataException("Relocation site RVA out of .text bounds: " + site.ToString("X"));
+                if (!seenSites.Add(site))
+                    throw new InvalidDataException("Duplicate relocation site RVA: " + site.ToString("X"));
+                sites[i] = site;
+                expectedStock[i] = stock;
+                values[i] = value;
+            }
+            if (stream.Position != stream.Length)
+                throw new InvalidDataException("Trailing relocation data.");
+
+            return new ParsedPlan
+            {
+                Width = Width,
+                Arena = arena,
+                Bytes = bytes,
+                GridRva = gridRva,
+                ScratchRva = scratchRva,
+                NeighborsRva = (int)maxLayerEnd,
+                LayerStock = layerStock,
+                LayerRva = layerRva,
+                LayerSize = layerSize,
+                Sites = sites,
+                ExpectedStock = expectedStock,
+                Values = values,
+            };
+        }
+    }
 
     // WinForms and sockets can load libraries into the wide battlefield's address range.
     // Reserve it as soon as the game library is loaded, before opening the tactical window.
@@ -46,78 +241,71 @@ internal sealed unsafe class WideRuntime
     }
     private static bool TryReserveArena(string plan)
     {
-        using(var reader=new BinaryReader(File.OpenRead(plan))) {
-            if(System.Text.Encoding.ASCII.GetString(reader.ReadBytes(8))!="CLWIDE01" || reader.ReadInt32()!=Width)
-                throw new InvalidDataException("Wrong relocation plan.");
-            int offset=reader.ReadInt32(),bytes=reader.ReadInt32();
-            IntPtr address=IntPtr.Add(GameBuild.RequireSupportedModule(),offset);
-            if(VirtualAlloc(address,(UIntPtr)(uint)bytes,0x3000,4)!=address) return false;
-            reservedArena=address;
-            reservedPlan=plan;
-            return true;
-        }
+        byte[] raw;
+        ParsedPlan parsed = LoadVerifiedPlan(plan, out raw);
+        IntPtr address = IntPtr.Add(GameBuild.RequireSupportedModule(), parsed.Arena);
+        if(VirtualAlloc(address,(UIntPtr)(uint)parsed.Bytes,0x3000,4)!=address) return false;
+        reservedArena=address;
+        reservedPlanBytes=raw;
+        return true;
     }
 
     internal WideRuntime(string plan)
     {
         image = (byte*)GameBuild.RequireSupportedModule();
-        using (var reader = new BinaryReader(File.OpenRead(reservedPlan ?? plan)))
+        byte[] raw = reservedPlanBytes;
+        ParsedPlan parsed;
+        if (raw != null)
         {
-            if (System.Text.Encoding.ASCII.GetString(reader.ReadBytes(8)) != "CLWIDE01" ||
-                reader.ReadInt32() != Width) throw new InvalidDataException("Wrong relocation plan.");
-            int arena = reader.ReadInt32(), bytes = reader.ReadInt32();
-
-            grid = (IntPtr)(image + reader.ReadInt32());
-            reader.ReadInt32(); // Scratch lives in the same arena.
-            var target = (IntPtr)(image + arena);
-            if (reservedArena != target && VirtualAlloc(target, (UIntPtr)(uint)bytes, 0x3000, 4) != target)
-                throw new IOException("The private engine arena is unavailable.");
-            reservedArena=IntPtr.Zero;
-            reservedPlan=null;
-            int count = reader.ReadInt32();
-            for (int i=0; i<count; i++)
-            {
-                int stock = reader.ReadInt32();
-                layers.Add(stock, (IntPtr)(image+reader.ReadInt32()));
-                sizes.Add(stock, reader.ReadInt32());
-            }
-            int end=0;
-            foreach(var entry in sizes)
-            {
-                int offset=(int)((byte*)layers[entry.Key]-image);
-                end=Math.Max(end,offset+((entry.Value+4095)&~4095));
-            }
-            neighbors=(int*)(image+end);
-            coarse=image+arena+bytes-(Width/5)*(Width/5)*56;
-            int edits = reader.ReadInt32();
-            var sites = new int[edits];
-            var values = new int[edits];
-            for (int i=0; i<edits; i++)
-            {
-                sites[i] = reader.ReadInt32();
-                int stock=reader.ReadInt32();
-                if (*(int*)(image+sites[i]) != stock)
-                    throw new InvalidDataException("Wrong native bytes at RVA " + sites[i].ToString("X"));
-                values[i] = reader.ReadInt32();
-                int site=sites[i];
-                if(site==0x545dd) HasWallPlacement=true; // Expanded AIV curtain placement.
-                if ((site>=0x4bc10 && site<0x4c192) || (site>=0x50190 && site<0x50217) ||
-                    (site>=0x59a90 && site<0x59b47))
-                    builderFields.Add(new KeyValuePair<int,int>(site,stock));
-            }
-            if (reader.BaseStream.Position != reader.BaseStream.Length)
-                throw new InvalidDataException("Trailing relocation data.");
-            WriteCode(delegate { for (int i=0; i<edits; i++) *(int*)(image+sites[i]) = values[i]; });
-            Console.WriteLine("Bound {0} operands and {1} world layer buffers.", edits, count);
+            VerifyPlanBytes(raw);
+            parsed = ParsePlan(raw);
         }
+        else
+        {
+            parsed = LoadVerifiedPlan(plan);
+        }
+        grid = (IntPtr)(image + parsed.GridRva);
+        var target = (IntPtr)(image + parsed.Arena);
+        if (reservedArena != target && VirtualAlloc(target, (UIntPtr)(uint)parsed.Bytes, 0x3000, 4) != target)
+            throw new IOException("The private engine arena is unavailable.");
+        reservedArena = IntPtr.Zero;
+        reservedPlanBytes = null;
+        int count = parsed.LayerStock.Length;
+        for (int i = 0; i < count; i++)
+        {
+            layers.Add(parsed.LayerStock[i], (IntPtr)(image + parsed.LayerRva[i]));
+            sizes.Add(parsed.LayerStock[i], parsed.LayerSize[i]);
+        }
+        neighbors = (int*)(image + parsed.NeighborsRva);
+        coarse = image + parsed.Arena + parsed.Bytes - (Width / 5) * (Width / 5) * 56;
+        int edits = parsed.Sites.Length;
+        for (int i = 0; i < edits; i++)
+        {
+            int site = parsed.Sites[i];
+            int stock = parsed.ExpectedStock[i];
+            if (site < TextStart || site > MaxSiteRva)
+                throw new InvalidDataException("Relocation site RVA out of .text bounds: " + site.ToString("X"));
+            if (*(int*)(image + site) != stock)
+                throw new InvalidDataException("Wrong native bytes at RVA " + site.ToString("X"));
+            if (site == 0x545dd) HasWallPlacement = true; // Expanded AIV curtain placement.
+            if ((site >= 0x4bc10 && site < 0x4c192) || (site >= 0x50190 && site < 0x50217) ||
+                (site >= 0x59a90 && site < 0x59b47))
+                builderFields.Add(new KeyValuePair<int, int>(site, stock));
+        }
+        WriteCode(delegate
+        {
+            for (int i = 0; i < edits; i++)
+                *(int*)(image + parsed.Sites[i]) = parsed.Values[i];
+        });
+        Console.WriteLine("Bound {0} operands and {1} world layer buffers.", edits, count);
     }
 
     private void WriteCode(Action write)
     {
         uint previous, ignored;
-        var code=(IntPtr)(image+0x1000);
-        var length=(UIntPtr)0x20900cU;
-        if (!VirtualProtect(code,length,0x40,out previous)) throw new IOException("Cannot patch private code pages.");
+        var code=(IntPtr)(image+TextStart);
+        var length=(UIntPtr)(uint)TextLength;
+        if (!VirtualProtect(code,length,PatchProtection,out previous)) throw new IOException("Cannot patch private code pages.");
         try { write(); }
         finally
         {
@@ -131,7 +319,7 @@ internal sealed unsafe class WideRuntime
     // in the same disposable process. Missing or undersized layers fail closed.
     internal IntPtr Layer(int stockRva, int requiredBytes)
     {
-        if (!sizes.ContainsKey(stockRva) || requiredBytes > sizes[stockRva])
+        if (requiredBytes < 0 || !sizes.ContainsKey(stockRva) || requiredBytes > sizes[stockRva])
             throw new InvalidDataException("Unsupported layer " + stockRva.ToString("X"));
         return layers[stockRva];
     }
