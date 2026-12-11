@@ -9,6 +9,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Shared.catalog import custom_lords, lord_files, map_files
 from Shared.game import GAME_NAME, MANAGED, ROOT, api_sources, find_game, framework_dir
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _run(command, **kwargs):
+    result = subprocess.run(
+        command, capture_output=True, text=True, errors="replace",
+        creationflags=NO_WINDOW, **kwargs)
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+        sys.stdout.flush()
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+        sys.stderr.flush()
+    result.check_returncode()
+    return result
+
 
 class GameApiTest(unittest.TestCase):
     def test_catalog_preserves_map_sources_and_grouped_lords(self):
@@ -42,7 +58,7 @@ class GameApiTest(unittest.TestCase):
             sources = api_sources(offline=True, online=True) + [Path(__file__).with_name("GameApiProbe.cs")]
             sources += [path for path in (ROOT / "Mods/PlayerSkirmish").glob("*.cs") if path.name != "Match.cs"]
             sources.append(Path(__file__).with_name("AllyReliefProbe.cs"))
-            subprocess.run([str(fw / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
-                           + ["/r:" + str(p) for p in refs] + [str(p) for p in sources], check=True)
-            subprocess.run([str(exe), str(data), str(work), str(ROOT / "CustomLords/Hard Lords/The Iron Warden")],
-                           cwd=work, check=True, timeout=120)
+            _run([str(fw / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
+                 + ["/r:" + str(p) for p in refs] + [str(p) for p in sources])
+            _run([str(exe), str(data), str(work), str(ROOT / "CustomLords/Hard Lords/The Iron Warden")],
+                 cwd=work, timeout=120)

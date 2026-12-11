@@ -2,10 +2,26 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _run(command, **kwargs):
+    result = subprocess.run(
+        command, capture_output=True, text=True, errors="replace",
+        creationflags=NO_WINDOW, **kwargs)
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+        sys.stdout.flush()
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+        sys.stderr.flush()
+    result.check_returncode()
+    return result
 
 class CastleLayerRules(unittest.TestCase):
     def test_data_only_rules(self):
@@ -20,8 +36,8 @@ class CastleLayerRules(unittest.TestCase):
                 stub = Path(temp) / "Rules.cs"
                 stub.write_text(source)
                 exe = Path(temp) / "Rules.exe"
-                subprocess.run([str(csc), "/nologo", "/out:" + str(exe), str(stub), str(ROOT / "Tests/CastleGroundRoutesRules.cs"), str(ROOT / "Shared/Game/TeamEnclosure.cs"), str(ROOT / "Shared/Game/CastleLayers.cs"), str(ROOT / "Shared/Game/CastleServicePolicy.cs")], check=True)
-                subprocess.run([str(exe)], check=True, timeout=30)
+                _run([str(csc), "/nologo", "/out:" + str(exe), str(stub), str(ROOT / "Tests/CastleGroundRoutesRules.cs"), str(ROOT / "Shared/Game/TeamEnclosure.cs"), str(ROOT / "Shared/Game/CastleLayers.cs"), str(ROOT / "Shared/Game/CastleServicePolicy.cs")])
+                _run([str(exe)], timeout=30)
 
     def test_frontier_integration_contract(self):
         captain = (ROOT / "Mods/PlayerSkirmish/Captain.cs").read_text()
