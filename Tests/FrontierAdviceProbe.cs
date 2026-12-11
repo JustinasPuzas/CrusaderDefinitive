@@ -1,8 +1,89 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
+
+namespace BepInEx
+{
+    public class BaseUnityPlugin : UnityEngine.MonoBehaviour { }
+    [AttributeUsage(AttributeTargets.Class)]
+    public sealed class BepInPlugin : Attribute { public BepInPlugin(string id, string name, string version) { } }
+}
+
+namespace BepInEx.Bootstrap
+{
+    public static class Chainloader
+    {
+        public static readonly Dictionary<string, object> PluginInfos = new Dictionary<string, object>();
+    }
+}
+
+namespace BepInEx.Logging
+{
+    public class ManualLogSource
+    {
+        public ManualLogSource(string name) { }
+        public void LogInfo(object message) { }
+        public void LogWarning(object message) { }
+        public void LogError(object message) { }
+    }
+}
+
+namespace HarmonyLib
+{
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
+    public sealed class HarmonyPatch : Attribute { public HarmonyPatch(Type type, string method) { } }
+    public sealed class PatchClassProcessor { public void Patch() { } }
+    public sealed class Harmony
+    {
+        public Harmony(string id) { }
+        public PatchClassProcessor CreateClassProcessor(Type type) { return new PatchClassProcessor(); }
+    }
+    public sealed class CodeInstruction
+    {
+        public OpCode opcode;
+        public object operand;
+        public CodeInstruction(OpCode op, object arg = null) { opcode = op; operand = arg; }
+        public bool Calls(MethodInfo method) { return false; }
+    }
+    public static class AccessTools
+    {
+        public static MethodInfo PropertyGetter(Type type, string name) { return null; }
+        public static MethodInfo Method(Type type, string name) { return null; }
+    }
+}
+
+internal static class SteamCaptain
+{
+    internal static string RecordingMatchId = null, Mode = "Steam";
+    internal static bool Active = false, Configured = false;
+    internal static void Close() { }
+    internal static void HostSeed(int seed) { }
+    internal static bool Pause(bool paused) { return paused; }
+    internal static bool FrameSkip(bool skip) { return skip; }
+    internal static void FinishFrame(MemoryBuffers.MemBuffer buf) { }
+}
+
+internal static class LocalAutosave
+{
+    internal static bool NeedsAudit = false;
+    internal static void Start() { }
+    internal static void Stop() { }
+    internal static void Update() { }
+    internal static bool Configure(int interval, string path) { return false; }
+    internal static void SaveValidated(int clock, uint hash) { }
+}
+
+internal static class PickerSeats
+{
+    internal static SortedDictionary<int, string> Select(object lobby, object ui) { return new SortedDictionary<int, string>(); }
+    internal static SkirmishRoster Roster(int human, SortedDictionary<int, string> selected) { return null; }
+}
 
 internal static class FrontierAdviceProbe
 {
@@ -17,6 +98,10 @@ internal static class FrontierAdviceProbe
         };
         try {
             if(!SetDllDirectory(Path.Combine(args[0],"Plugins","x86_64"))) throw new IOException("Missing engine directory.");
+            if(args.Length==4 && (args[3]=="steam" || args[3]=="duel")) {
+                RunHostPeerCheck(args[0],int.Parse(args[1]),args[2]);
+                return 0;
+            }
             if(args.Length>1 && args[1]=="--helper-check") {
                 CheckHelperBoundary(args[0],args[2]);
                 return 0;
@@ -24,6 +109,48 @@ internal static class FrontierAdviceProbe
             Check(args[0]); return 0;
         }
         catch(Exception e) {Console.Error.WriteLine(e); return 1;}
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunHostPeerCheck(string data,int port,string key)
+    {
+        string resultFile=Environment.GetEnvironmentVariable("FRONTIER_PROBE_RESULT");
+        string expectedMode=Environment.GetEnvironmentVariable("FRONTIER_PROBE_EXPECTED_MODE") ?? "env";
+        EngineInterface.sendPath(Path.Combine(data,"StreamingAssets"),Path.Combine(Environment.CurrentDirectory,"auto.sav"),Environment.CurrentDirectory);
+        using(var client=new TcpClient("127.0.0.1",port))
+        using(var wire=new DuelWire(client)) {
+            wire.Timeout(8000);
+            wire.Output.Write(key);
+            wire.Output.Flush();
+            wire.Input.ReadString(); // Map
+            wire.Input.ReadInt32();  // seed
+            wire.Input.ReadString(); // HumanName
+            wire.Input.ReadString(); // MapTitle
+            wire.Input.ReadInt32();  // Speed
+            wire.ReadBlock();        // Setup
+            wire.ReadBlock();        // Restart
+            wire.Input.ReadInt32();  // Human
+            wire.Input.ReadInt32();  // localSeat
+            wire.Input.ReadString(); // NameOf(localSeat)
+            wire.Input.ReadBoolean();// marshal
+            int count=wire.Input.ReadInt32();
+            for(int i=0;i<count;i++) {
+                byte kind=wire.Input.ReadByte();
+                wire.Input.ReadInt32(); wire.Input.ReadInt32(); wire.Input.ReadInt32(); wire.Input.ReadInt32();
+                if(kind==0 || kind==1) wire.Input.ReadString();
+            }
+            try {
+                Captain.CheckHostHandoffHelper(expectedMode);
+                if(!String.IsNullOrEmpty(resultFile)) File.WriteAllText(resultFile,"OK");
+                wire.Output.Write(1);
+                wire.Output.Flush();
+            } catch(Exception ex) {
+                if(!String.IsNullOrEmpty(resultFile)) File.WriteAllText(resultFile,"FAIL: "+ex);
+                wire.Output.Write(0);
+                wire.Output.Flush();
+                throw;
+            }
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -63,7 +190,10 @@ public sealed unsafe partial class Captain
             if(team1.adviserStarted || Directory.Exists(team1.AdviceFolder))
                 throw new Exception("Local default helper launched adviser process.");
         } else {
-            throw new ArgumentException("Unknown helper mode: "+expectedMode);
+            string[] parts=expectedMode.Split(',');
+            if(parts.Length!=3 || team1.frontierAdviser!=parts[0] || team2.frontierAdviser!=parts[1] || team3.frontierAdviser!=parts[2])
+                throw new Exception("Host-to-helper handoff mismatch (expected "+expectedMode+"): "+
+                    team1.frontierAdviser+","+team2.frontierAdviser+","+team3.frontierAdviser);
         }
     }
 
@@ -78,17 +208,67 @@ public sealed unsafe partial class Captain
             RedirectStandardOutput=true,
             RedirectStandardError=true
         };
-        // Mirrors Mods/CaptainDuel/Host.cs:99 exactly.
         launch.EnvironmentVariables["FRONTIER_TEAM_RULES"]=rules;
-        using(var child=System.Diagnostics.Process.Start(launch)) {
-            string stdout=child.StandardOutput.ReadToEnd();
-            string stderr=child.StandardError.ReadToEnd();
+        var stdout=new StringBuilder();
+        var stderr=new StringBuilder();
+        using(var outDone=new System.Threading.ManualResetEventSlim(false))
+        using(var errDone=new System.Threading.ManualResetEventSlim(false))
+        using(var child=new System.Diagnostics.Process { StartInfo=launch }) {
+            child.OutputDataReceived+=(s,e)=> {
+                if(e.Data==null) outDone.Set();
+                else lock(stdout) stdout.AppendLine(e.Data);
+            };
+            child.ErrorDataReceived+=(s,e)=> {
+                if(e.Data==null) errDone.Set();
+                else lock(stderr) stderr.AppendLine(e.Data);
+            };
+            child.Start();
+            child.BeginOutputReadLine();
+            child.BeginErrorReadLine();
             if(!child.WaitForExit(15000)) {
-                child.Kill();
+                try { child.Kill(); } catch(InvalidOperationException) { }
                 throw new TimeoutException("Host-to-helper handoff check timed out.");
             }
+            outDone.Wait(1000);
+            errDone.Wait(1000);
             if(child.ExitCode!=0)
                 throw new Exception("Host-to-helper handoff failed ("+expectedMode+"): "+stderr+stdout);
+        }
+    }
+
+    private static void RunProductionHostStartPeerCheck(string data,string envRules,string expectedMode)
+    {
+        string resultFile=Path.Combine(Environment.CurrentDirectory,"host-peer-result-"+Guid.NewGuid().ToString("N")+".txt");
+        string prevRules=Environment.GetEnvironmentVariable("FRONTIER_TEAM_RULES");
+        string prevResult=Environment.GetEnvironmentVariable("FRONTIER_PROBE_RESULT");
+        string prevExpected=Environment.GetEnvironmentVariable("FRONTIER_PROBE_EXPECTED_MODE");
+        try {
+            Environment.SetEnvironmentVariable("FRONTIER_TEAM_RULES",envRules);
+            Environment.SetEnvironmentVariable("FRONTIER_PROBE_RESULT",resultFile);
+            Environment.SetEnvironmentVariable("FRONTIER_PROBE_EXPECTED_MODE",expectedMode);
+            var roster=new SkirmishRoster(1,3,"The Salt Widow");
+            roster.HumanPlayer(1,"Host",1,-1);
+            roster.Player(3,2,0,0);
+            CaptainDuelPlugin.Data=data;
+            CaptainDuelPlugin.PeerPath=Assembly.GetExecutingAssembly().Location;
+            CaptainDuelPlugin.Map="Border Patrol.map";
+            CaptainDuelPlugin.HumanName="Host";
+            CaptainDuelPlugin.MapTitle="Border Patrol";
+            CaptainDuelPlugin.Speed=40;
+            CaptainDuelPlugin.Setup=new byte[0];
+            CaptainDuelPlugin.Restart=new byte[0];
+            CaptainDuelPlugin.DuelLog=new BepInEx.Logging.ManualLogSource("probe");
+            CaptainDuelPlugin.Roster=roster;
+            CaptainDuelPlugin.StartPeer(1234,true);
+            if(!File.Exists(resultFile) || File.ReadAllText(resultFile)!="OK")
+                throw new Exception("Production Host.cs StartPeer->StartSeat handoff did not pass: "+
+                    (File.Exists(resultFile) ? File.ReadAllText(resultFile) : "missing result"));
+        } finally {
+            CaptainDuelPlugin.Stop();
+            Environment.SetEnvironmentVariable("FRONTIER_TEAM_RULES",prevRules);
+            Environment.SetEnvironmentVariable("FRONTIER_PROBE_RESULT",prevResult);
+            Environment.SetEnvironmentVariable("FRONTIER_PROBE_EXPECTED_MODE",prevExpected);
+            if(File.Exists(resultFile)) File.Delete(resultFile);
         }
     }
 
@@ -106,14 +286,17 @@ public sealed unsafe partial class Captain
         if(Crusader.Game.FrontierLords.ReadRules(tempIni,"default=both")!="default=both")
             throw new Exception("Explicit env override must take precedence over INI rules.");
 
-        // Mirror Mods/CaptainDuel/Host.cs:75 -> 99 with FRONTIER_TEAM_RULES set in the host process.
-        string previous=Environment.GetEnvironmentVariable("FRONTIER_TEAM_RULES");
-        try {
-            Environment.SetEnvironmentVariable("FRONTIER_TEAM_RULES","default=both\nteam.2=luna\nseat.5=terra");
-            string hostRules=Crusader.Game.FrontierLords.ReadRules();
-            RunHelperCheck(data,hostRules,"env");
-        } finally {
-            Environment.SetEnvironmentVariable("FRONTIER_TEAM_RULES",previous);
+        // Exercise real production Mods/CaptainDuel/Host.cs StartPeer -> StartSeat -> FRONTIER_TEAM_RULES handoff.
+        RunProductionHostStartPeerCheck(data,"default=both\nteam.2=luna\nseat.5=terra","env");
+
+        string hostIni=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "CrusaderCaptain","frontier-teams.ini");
+        if(!File.Exists(hostIni)) {
+            RunProductionHostStartPeerCheck(data,null,"local");
+        } else {
+            var expected=new Crusader.Game.FrontierLords.Rules(File.ReadAllText(hostIni));
+            RunProductionHostStartPeerCheck(data,null,
+                expected.Adviser(1,3)+","+expected.Adviser(2,4)+","+expected.Adviser(3,5));
         }
         RunHelperCheck(data,Crusader.Game.FrontierLords.ReadRules(missingIni,null),"local");
     }

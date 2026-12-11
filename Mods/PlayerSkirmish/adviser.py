@@ -77,18 +77,110 @@ def resolve_model(source):
     return MODELS[source]
 
 
-def write_error(folder, kind, message, match=None, parent=None, launch=None):
-    payload = {"kind": kind, "error": str(message), "time": time.time()}
-    if match is not None:
-        payload["match"] = match
-    if parent is not None:
-        payload["parent"] = parent
+_MAX_DIAGNOSTIC_BYTES = 65536
+
+
+def _read_json_dict(path):
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_DIAGNOSTIC_BYTES + 1)
+        if len(raw) > _MAX_DIAGNOSTIC_BYTES:
+            return None
+        payload = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _atomic_write_json(path, payload):
+    pending = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.pending")
+    try:
+        pending.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(pending, path)
+    except OSError:
+        pending.unlink(missing_ok=True)
+        raise
+
+
+def write_launch_metadata(folder, match, parent, launch=None, allow_fork=False):
+    folder.mkdir(parents=True, exist_ok=True)
+    payload = {"match": match, "parent": parent, "allowFork": bool(allow_fork), "time": time.time()}
     launch_id = os.environ.get("CAPTAIN_LAUNCH_ID") if launch is None else launch
     if isinstance(launch_id, str) and launch_id.strip():
         payload["launch"] = launch_id.strip()
-    pending = folder / "error.pending"
-    pending.write_text(json.dumps(payload), encoding="utf-8")
-    os.replace(pending, folder / "error.json")
+    _atomic_write_json(folder / "launch.json", payload)
+
+
+def read_launch_metadata(folder, expected_match=None):
+    payload = _read_json_dict(folder / "launch.json")
+    if payload is None:
+        return None, None, False
+    if expected_match is not None and payload.get("match") != expected_match:
+        return None, None, False
+    parent = payload.get("parent")
+    parent = parent if type(parent) is int else None
+    launch = payload.get("launch")
+    launch = launch.strip() if isinstance(launch, str) and launch.strip() else None
+    allow_fork = payload.get("allowFork") is True
+    return parent, launch, allow_fork
+
+
+def _format_foreground_locked_chat(message, allow_fork_requested=False):
+    if "Start Terra Adviser.cmd" in message:
+        return message
+    if allow_fork_requested:
+        return (
+            message
+            + " An already-running foreground Terra adviser (such as Start Terra Adviser.cmd) owns the adviser lock "
+            + "and was started without --allow-fork, so this match's --allow-fork flag cannot override it. "
+            + "Restart the foreground adviser with --allow-fork (for example: Start Terra Adviser.cmd --allow-fork), "
+            + "or close it and re-run play.py --terra --allow-fork."
+        )
+    return (
+        message
+        + " Note: an already-running foreground Terra adviser (such as Start Terra Adviser.cmd) owns the adviser lock "
+        + "and uses its own startup flags; restart it with --allow-fork (for example: Start Terra Adviser.cmd --allow-fork), "
+        + "or close it and run play.py --terra --allow-fork."
+    )
+
+
+def _bind_existing_error(folder, match, parent, launch=None, allow_fork_requested=False):
+    error_path = folder / "error.json"
+    payload = _read_json_dict(error_path)
+    if payload is None or payload.get("match") != match:
+        return
+    changed = False
+    if type(payload.get("parent")) is not int and type(parent) is int:
+        payload["parent"] = parent
+        changed = True
+    launch_id = launch.strip() if isinstance(launch, str) and launch.strip() else None
+    if not isinstance(payload.get("launch"), str) and launch_id:
+        payload["launch"] = launch_id
+        changed = True
+    if payload.get("kind") == "locked_chat" and isinstance(payload.get("error"), str):
+        updated = _format_foreground_locked_chat(payload["error"], allow_fork_requested=allow_fork_requested)
+        if updated != payload["error"]:
+            payload["error"] = updated
+            changed = True
+    if changed:
+        try:
+            _atomic_write_json(error_path, payload)
+        except OSError:
+            pass
+
+
+def write_error(folder, kind, message, match=None, parent=None, launch=None, foreground=False):
+    payload = {"kind": kind, "error": str(message), "time": time.time()}
+    if match is not None:
+        payload["match"] = match
+    if type(parent) is int:
+        payload["parent"] = parent
+    launch_id = launch if (launch is not None or foreground) else os.environ.get("CAPTAIN_LAUNCH_ID")
+    if isinstance(launch_id, str) and launch_id.strip():
+        payload["launch"] = launch_id.strip()
+    if foreground:
+        payload["foreground"] = True
+    _atomic_write_json(folder / "error.json", payload)
 
 
 def clear_error(folder):
@@ -482,6 +574,17 @@ def main():
             return
         run_frontier(exe, match, args.team, args.mode, args.parent, args.once)
         return
+    match_folder = ROOT / match if match else None
+    match_launch_id = os.environ.get("CAPTAIN_LAUNCH_ID", "").strip() or None
+    match_allow_fork = bool(args.allow_fork or os.environ.get("CAPTAIN_ADVISER_ALLOW_FORK") == "1")
+    if match:
+        try:
+            write_launch_metadata(
+                match_folder, match, args.parent,
+                launch=match_launch_id, allow_fork=match_allow_fork,
+            )
+        except OSError:
+            pass
     config = ROOT/"terra-thread.txt"
     if args.chat:
         config.write_text(str(uuid.UUID(args.chat)),encoding="ascii")
@@ -499,6 +602,10 @@ def main():
             msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
         except OSError:
             if match:
+                _bind_existing_error(
+                    match_folder, match, args.parent,
+                    launch=match_launch_id, allow_fork_requested=match_allow_fork,
+                )
                 return
             parser.error("The Captain adviser is already running.")
         stop = threading.Event()
@@ -553,18 +660,42 @@ def main():
                                 stop.wait(60)
                     except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
                         kind = "locked_chat" if isinstance(error, LockedChatError) else "adviser_error"
+                        state_match = state.get("match") if isinstance(state, dict) else match
+                        err_parent = args.parent
+                        err_launch = None
+                        err_msg = str(error)
+                        if not match:
+                            err_parent, err_launch, allow_fork_req = read_launch_metadata(
+                                statefile.parent, expected_match=state_match,
+                            )
+                            if err_parent is None and err_launch is None:
+                                wait_until = time.monotonic() + 0.5
+                                while time.monotonic() < wait_until and not stop.is_set():
+                                    stop.wait(0.05)
+                                    err_parent, err_launch, allow_fork_req = read_launch_metadata(
+                                        statefile.parent, expected_match=state_match,
+                                    )
+                                    if err_parent is not None or err_launch is not None:
+                                        break
+                            if isinstance(error, LockedChatError):
+                                err_msg = _format_foreground_locked_chat(
+                                    err_msg, allow_fork_requested=allow_fork_req,
+                                )
                         try:
                             write_error(
-                                statefile.parent, kind, str(error),
-                                match=state.get("match") if isinstance(state, dict) else match,
-                                parent=args.parent,
+                                statefile.parent, kind, err_msg,
+                                match=state_match,
+                                parent=err_parent,
+                                launch=err_launch,
+                                foreground=not match,
                             )
                         except OSError:
                             pass
-                        print(str(error), file=sys.stderr, flush=True)
+                        print(err_msg, file=sys.stderr, flush=True)
                         if args.once or (match and isinstance(error, LockedChatError)):
                             raise SystemExit(1)
-                        stop.wait(60)
+                        if not (not match and isinstance(error, LockedChatError)):
+                            stop.wait(60)
                 stop.wait(1)
         finally:
             stop.set()

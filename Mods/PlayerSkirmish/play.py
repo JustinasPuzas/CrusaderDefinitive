@@ -40,20 +40,33 @@ def build_parser():
     return parser
 
 
+_MAX_DIAGNOSTIC_BYTES = 65536
+
+
 def read_adviser_error(adviser_root, parent_pid, launch_id):
-    if adviser_root is None or not launch_id or not adviser_root.is_dir():
+    if adviser_root is None or not launch_id:
+        return None
+    try:
+        if not adviser_root.is_dir():
+            return None
+    except OSError:
         return None
     for pattern in ("*/error.json", "*/team-*/error.json"):
         for path in adviser_root.glob(pattern):
             try:
-                payload = json.loads(path.read_text(encoding="utf-8-sig"))
-            except (OSError, UnicodeError, ValueError):
+                with path.open("rb") as handle:
+                    raw = handle.read(_MAX_DIAGNOSTIC_BYTES + 1)
+                if len(raw) > _MAX_DIAGNOSTIC_BYTES:
+                    continue
+                payload = json.loads(raw.decode("utf-8-sig"))
+            except (OSError, UnicodeError, ValueError, RecursionError):
                 continue
             if not isinstance(payload, dict):
                 continue
+            parent = payload.get("parent")
             error = payload.get("error")
             kind = payload.get("kind")
-            if (payload.get("parent") == parent_pid
+            if (type(parent) is int and parent == parent_pid
                     and payload.get("launch") == launch_id
                     and isinstance(error, str) and error.strip()
                     and isinstance(kind, str)):

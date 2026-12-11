@@ -328,6 +328,84 @@ class GameApiTest(unittest.TestCase):
                 self.assertIn("WIDE_PIPE_OUT", piped.stdout)
                 self.assertIn("WIDE_PIPE_ERR", piped.stdout)
 
+    def test_hidden_stdio_preserves_non_ascii_terminal_and_streaming_utf8(self):
+        # 1. Multi-byte UTF-8 characters split across pipe reads must not be corrupted in text sinks.
+        expected = "café_€_😀"
+        raw_utf8 = expected.encode("utf-8")
+        buf = io.StringIO()
+        read_fd, write_fd = os.pipe()
+        worker = threading.Thread(target=shared_game._pump_pipe, args=(read_fd, buf), daemon=True)
+        worker.start()
+        try:
+            for idx in range(len(raw_utf8)):
+                os.write(write_fd, raw_utf8[idx:idx + 1])
+                threading.Event().wait(0.01)
+        finally:
+            os.close(write_fd)
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(buf.getvalue(), expected)
+        self.assertNotIn("\ufffd", buf.getvalue())
+
+        if os.name == "nt" and (framework_dir() / "csc.exe").is_file():
+            with tempfile.TemporaryDirectory(prefix="hidden-stdio-nonascii-") as temp:
+                work = Path(temp)
+                # 2. Real Windows ConPTY: framework csc.exe missing non-ASCII source filename.
+                csc_script = work / "conpty_csc_nonascii.py"
+                csc_script.write_text(
+                    "import subprocess, sys\n"
+                    f"sys.path.insert(0, {str(ROOT)!r})\n"
+                    "from Shared.game import NO_WINDOW, hidden_stdio\n"
+                    "print('TTY:', sys.stdout.isatty(), sys.stderr.isatty(), flush=True)\n"
+                    "with hidden_stdio() as stdio:\n"
+                    f"    r = subprocess.run([{str(framework_dir() / 'csc.exe')!r}, '/nologo', 'miss_café_test.cs'], "
+                    "creationflags=NO_WINDOW, **stdio)\n"
+                    "print('CSC_RC:', r.returncode, flush=True)\n",
+                    encoding="utf-8",
+                )
+                rc, csc_out = _run_in_conpty(csc_script)
+                self.assertEqual(rc, 0, csc_out)
+                self.assertIn("TTY: True True", csc_out)
+                self.assertIn("CS2001", csc_out)
+                self.assertIn("CS2008", csc_out)
+                self.assertIn("miss_café_test.cs", csc_out)
+                self.assertNotIn("\ufffd", csc_out)
+                self.assertIn("CSC_RC: 1", csc_out)
+
+                # 3. Real Windows ConPTY: .NET Framework fixture emitting non-ASCII on both stdout & stderr,
+                #    plus Python UTF-8 child emitting multi-byte UTF-8 on both streams.
+                dotnet_src = work / "NonAsciiDotNet.cs"
+                dotnet_exe = work / "NonAsciiDotNet.exe"
+                dotnet_src.write_text(
+                    'using System; class P { static void Main() { '
+                    'Console.WriteLine("DOTNET_OUT_café_äöü"); '
+                    'Console.Error.WriteLine("DOTNET_ERR_café_ñü"); } }\n',
+                    encoding="utf-8",
+                )
+                _run([str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/codepage:65001",
+                      "/out:" + str(dotnet_exe), str(dotnet_src)])
+                mixed_script = work / "conpty_mixed_nonascii.py"
+                mixed_script.write_text(
+                    "import subprocess, sys\n"
+                    f"sys.path.insert(0, {str(ROOT)!r})\n"
+                    "from Shared.game import NO_WINDOW, hidden_stdio\n"
+                    "with hidden_stdio() as stdio:\n"
+                    f"    r1 = subprocess.run([{str(dotnet_exe)!r}], creationflags=NO_WINDOW, **stdio)\n"
+                    "    r2 = subprocess.run([sys.executable, '-B', '-c', "
+                    "'import sys; print(\"PY_OUT_café_€\"); print(\"PY_ERR_café_€\", file=sys.stderr)'], "
+                    "creationflags=NO_WINDOW, **stdio)\n"
+                    "print('MIXED_RC:', r1.returncode, r2.returncode, flush=True)\n",
+                    encoding="utf-8",
+                )
+                rc, mixed_out = _run_in_conpty(mixed_script)
+                self.assertEqual(rc, 0, mixed_out)
+                self.assertIn("DOTNET_OUT_café_äöü", mixed_out)
+                self.assertIn("DOTNET_ERR_café_ñü", mixed_out)
+                self.assertIn("PY_OUT_café_€", mixed_out)
+                self.assertIn("PY_ERR_café_€", mixed_out)
+                self.assertNotIn("\ufffd", mixed_out)
+                self.assertIn("MIXED_RC: 0 0", mixed_out)
+
     def test_find_game_prioritizes_steam_registry_and_vdf_over_legacy_fallback(self):
         def make_install(library):
             game_dir = library / "steamapps/common" / GAME_NAME

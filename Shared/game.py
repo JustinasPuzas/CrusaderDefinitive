@@ -1,5 +1,7 @@
 """Locate the Windows game, its profile and the compiler used by project plugins."""
+import codecs
 from contextlib import contextmanager
+import io
 import os
 from pathlib import Path
 import re
@@ -23,24 +25,107 @@ def _is_dir(path):
         return False
 
 
-def _pump_pipe(read_fd, target):
+def _child_fallback_encoding(target):
+    if os.name == "nt":
+        import ctypes
+        cp = ctypes.windll.kernel32.GetOEMCP()
+        if cp:
+            name = "cp" + str(cp)
+            try:
+                codecs.lookup(name)
+                return name
+            except LookupError:
+                pass
     encoding = getattr(target, "encoding", None) or "utf-8"
-    raw = getattr(target, "buffer", None)
+    try:
+        codecs.lookup(encoding)
+        return encoding
+    except LookupError:
+        return "utf-8"
+
+
+class _StreamDecoder:
+    """Streaming UTF-8 decoder with incremental Windows OEM code-page fallback."""
+    def __init__(self, fallback_encoding):
+        self._pending = b""
+        try:
+            info = codecs.lookup(fallback_encoding or "utf-8")
+        except LookupError:
+            info = codecs.lookup("utf-8")
+        self._fallback = (
+            None if info.name == "utf-8"
+            else codecs.getincrementaldecoder(info.name)(errors="replace")
+        )
+
+    def _has_fallback_pending(self):
+        return self._fallback is not None and bool(self._fallback.getstate()[0])
+
+    def decode(self, chunk, final=False):
+        data = self._pending + chunk
+        self._pending = b""
+        out = []
+        pos = 0
+        length = len(data)
+        while pos < length:
+            if self._has_fallback_pending():
+                out.append(self._fallback.decode(data[pos:pos + 1], final=False))
+                pos += 1
+                continue
+            try:
+                out.append(data[pos:].decode("utf-8", errors="strict"))
+                pos = length
+            except UnicodeDecodeError as err:
+                start = pos + err.start
+                end = pos + err.end
+                if start > pos:
+                    out.append(data[pos:start].decode("utf-8"))
+                if not final and end == length and err.reason == "unexpected end of data":
+                    self._pending = data[start:]
+                    break
+                if self._fallback is not None:
+                    out.append(self._fallback.decode(data[start:end], final=False))
+                else:
+                    out.append("\ufffd")
+                pos = end
+        if final and self._fallback is not None:
+            out.append(self._fallback.decode(b"", final=True))
+        return "".join(out)
+
+
+def _write_decoded(target, text):
+    if not text:
+        return
+    try:
+        target.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(target, "encoding", None) or "utf-8"
+        target.write(text.encode(encoding, errors="replace").decode(encoding))
+    if hasattr(target, "flush"):
+        target.flush()
+
+
+def _pump_pipe(read_fd, target):
+    binary_target = isinstance(target, (io.RawIOBase, io.BufferedIOBase))
+    decoder = None if binary_target else _StreamDecoder(_child_fallback_encoding(target))
     try:
         while True:
             chunk = os.read(read_fd, 4096)
             if not chunk:
                 break
             try:
-                if raw is not None:
-                    raw.write(chunk)
-                    raw.flush()
-                else:
-                    target.write(chunk.decode(encoding, errors="replace"))
+                if binary_target:
+                    target.write(chunk)
                     if hasattr(target, "flush"):
                         target.flush()
+                else:
+                    _write_decoded(target, decoder.decode(chunk, final=False))
             except (OSError, ValueError):
                 break
+        if not binary_target:
+            try:
+                _write_decoded(target, decoder.decode(b"", final=True))
+            except (OSError, ValueError):
+                pass
     except OSError:
         pass
     finally:

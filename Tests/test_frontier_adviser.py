@@ -352,13 +352,166 @@ class FrontierAdviserTest(unittest.TestCase):
             while time.monotonic() < deadline:
                 if not (adviser_dir / match_id / "listening").exists():
                     try:
-                        (adviser_dir / match_id / "state.json").unlink(missing_ok=True)
-                        (adviser_dir / match_id / "error.json").unlink(missing_ok=True)
+                        for name in ("state.json", "error.json", "launch.json"):
+                            (adviser_dir / match_id / name).unlink(missing_ok=True)
                         (adviser_dir / match_id).rmdir()
                         break
                     except OSError:
                         pass
                 time.sleep(0.05)
+
+    def test_play_terra_surfaces_locked_chat_guidance_from_foreground_adviser(self):
+        from Shared.game import framework_dir
+        if os.name != "nt" or not (framework_dir() / "csc.exe").is_file():
+            self.skipTest("Windows .NET compiler unavailable for fake codex.exe harness")
+
+        play_spec = importlib.util.spec_from_file_location("skirmish_play_fg", ROOT / "Mods/PlayerSkirmish/play.py")
+        play_mod = importlib.util.module_from_spec(play_spec)
+        play_spec.loader.exec_module(play_mod)
+
+        chat_id = str(uuid.uuid4())
+        live_id = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory(prefix="locked-terra-fg-") as temp:
+            root = Path(temp)
+            adviser_dir = root / "adviser"
+            adviser_dir.mkdir()
+            (adviser_dir / "terra-thread.txt").write_text(chat_id, encoding="ascii")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log_file = bin_dir / "codex-invocations.txt"
+            fake_src = bin_dir / "codex.cs"
+            fake_exe = bin_dir / "codex.exe"
+            fake_src.write_text(
+                'using System; using System.IO; class P { static int Main(string[] a) { '
+                'string joined = string.Join(" ", a); '
+                'File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "codex-invocations.txt"), joined + "\\n"); '
+                'if (Array.IndexOf(a, "fork") >= 0) { '
+                '  int o = Array.IndexOf(a, "-o"); '
+                '  if (o >= 0 && o + 1 < a.Length) File.WriteAllText(a[o + 1], "{\\"posture\\":\\"raid\\",\\"focus\\":\\"mobile\\",\\"reason\\":\\"Forked\\"}"); '
+                f'  Console.WriteLine("{{\\"type\\":\\"thread.started\\",\\"thread_id\\":\\"{live_id}\\"}}"); '
+                '  return 0; '
+                '} '
+                'Console.Error.WriteLine("Error: thread already has an active writer"); '
+                'return 1; } }\n',
+                encoding="utf-8",
+            )
+            _run([str(framework_dir() / "csc.exe"), "/nologo", "/out:" + str(fake_exe), str(fake_src)])
+
+            base_env = os.environ.copy()
+            base_env["CAPTAIN_ADVISER_DIR"] = str(adviser_dir)
+            base_env["PATH"] = str(bin_dir) + os.pathsep + base_env.get("PATH", "")
+            base_env.pop("CAPTAIN_ADVISER_ALLOW_FORK", None)
+
+            # Start foreground adviser (matching Start Terra Adviser.cmd:3) holding wrapper.lock.
+            with subprocess.Popen(
+                [sys.executable, "-B", str(ROOT / "Mods/PlayerSkirmish/adviser.py")],
+                cwd=root, env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=NO_WINDOW,
+            ) as fg:
+                try:
+                    deadline = time.monotonic() + 10
+                    while not (adviser_dir / "listening").exists() and time.monotonic() < deadline:
+                        self.assertIsNone(fg.poll(), "Foreground adviser exited unexpectedly")
+                        time.sleep(0.05)
+                    self.assertTrue((adviser_dir / "listening").exists(), "Foreground adviser did not create lease")
+
+                    for allow_fork_env in (False, True):
+                        match_id = uuid.uuid4().hex
+                        log_file.unlink(missing_ok=True)
+                        state = dict(
+                            match=match_id, tick=400, seat=1, checkpoint=True, phase="opening",
+                            posture="balanced", focus="balanced", gold=500, food=40, wood=30, stone=20,
+                            population=24, housing=32, nearKeep=0, terrain=["." * 64] * 64,
+                            mapLeft=0, mapTop=0, tileStep=8, buildings=[[1, 40, 100, 100], [2, 40, 300, 300]],
+                            units=[], walls=[],
+                        )
+                        fake_captain = root / f"fake_captain_{match_id}.py"
+                        # Mirrors WarRoom.cs:43-47 + 144-145: spawns hidden match-bound wrapper and writes state.json immediately
+                        # because the foreground adviser's root listening lease is already present.
+                        fake_captain.write_text(
+                            "import json, os, subprocess, sys, time\n"
+                            "from pathlib import Path\n"
+                            f"adviser_dir = Path({str(adviser_dir)!r})\n"
+                            f"folder = adviser_dir / {match_id!r}\n"
+                            "folder.mkdir(parents=True, exist_ok=True)\n"
+                            f"subprocess.Popen([sys.executable, '-B', {str(ROOT / 'Mods/PlayerSkirmish/adviser.py')!r}, "
+                            f"'--match', {match_id!r}, '--parent', str(os.getpid())], cwd=folder, "
+                            "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n"
+                            f"(folder / 'state.json').write_text({json.dumps(state)!r}, encoding='utf-8')\n"
+                            "time.sleep(20)\n",
+                            encoding="utf-8",
+                        )
+                        run_env = dict(base_env)
+                        if allow_fork_env:
+                            run_env["CAPTAIN_ADVISER_ALLOW_FORK"] = "1"
+                        else:
+                            run_env.pop("CAPTAIN_ADVISER_ALLOW_FORK", None)
+                        err_capture = io.StringIO()
+                        started = time.monotonic()
+                        with mock.patch.object(sys, "stderr", err_capture):
+                            rc = play_mod.run_match(
+                                [sys.executable, "-B", str(fake_captain)],
+                                cwd=root,
+                                env=run_env,
+                                interactive=False,
+                                adviser_root=adviser_dir,
+                            )
+                        elapsed = time.monotonic() - started
+                        self.assertNotEqual(rc, 0, f"allow_fork_env={allow_fork_env} should fail fast")
+                        self.assertLess(elapsed, 15, "Foreground adviser locked chat must not wait for 145s timeout")
+                        surfaced = err_capture.getvalue()
+                        self.assertIn("already has an active writer", surfaced)
+                        self.assertIn("--allow-fork", surfaced)
+                        self.assertIn("Start Terra Adviser.cmd", surfaced)
+                        invocations = log_file.read_text(encoding="utf-8").splitlines()
+                        self.assertEqual(len(invocations), 1)
+                        self.assertIn("resume", invocations[0])
+                        self.assertNotIn("fork", invocations[0])
+                        self.assertFalse((adviser_dir / ("controller-" + chat_id + ".txt")).exists())
+                finally:
+                    fg.terminate()
+                    try:
+                        fg.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        fg.kill()
+                        fg.wait()
+
+            # Explicitly starting the foreground adviser with --allow-fork allows forking cleanly.
+            (adviser_dir / "listening").unlink(missing_ok=True)
+            log_file.unlink(missing_ok=True)
+            with subprocess.Popen(
+                [sys.executable, "-B", str(ROOT / "Mods/PlayerSkirmish/adviser.py"), "--allow-fork"],
+                cwd=root, env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=NO_WINDOW,
+            ) as fg_fork:
+                try:
+                    deadline = time.monotonic() + 10
+                    while not (adviser_dir / "listening").exists() and time.monotonic() < deadline:
+                        self.assertIsNone(fg_fork.poll(), "Foreground --allow-fork adviser exited unexpectedly")
+                        time.sleep(0.05)
+                    match_id = uuid.uuid4().hex
+                    folder = adviser_dir / match_id
+                    folder.mkdir(parents=True, exist_ok=True)
+                    state = dict(
+                        match=match_id, tick=400, seat=1, checkpoint=True, phase="opening",
+                        posture="balanced", focus="balanced", gold=500, food=40, wood=30, stone=20,
+                        population=24, housing=32, nearKeep=0, terrain=["." * 64] * 64,
+                        mapLeft=0, mapTop=0, tileStep=8, buildings=[[1, 40, 100, 100], [2, 40, 300, 300]],
+                        units=[], walls=[],
+                    )
+                    (folder / "state.json").write_text(json.dumps(state), encoding="utf-8")
+                    deadline = time.monotonic() + 10
+                    while not (folder / "plan.json").exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue((folder / "plan.json").exists(), "Foreground --allow-fork adviser did not publish plan.json")
+                    self.assertEqual((adviser_dir / ("controller-" + chat_id + ".txt")).read_text(encoding="ascii"), live_id)
+                finally:
+                    fg_fork.terminate()
+                    try:
+                        fg_fork.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        fg_fork.kill()
+                        fg_fork.wait()
 
     def test_play_run_match_ignores_stale_pid_reuse_and_malformed_error_json(self):
         play_spec = importlib.util.spec_from_file_location("skirmish_play_bind", ROOT / "Mods/PlayerSkirmish/play.py")
@@ -371,12 +524,16 @@ class FrontierAdviserTest(unittest.TestCase):
             stale_dir = adviser_dir / "oldmatch"
             array_dir = adviser_dir / "badarray"
             bad_utf8_dir = adviser_dir / "badutf8"
-            for folder in (stale_dir, array_dir, bad_utf8_dir):
+            nested_dir = adviser_dir / "overnested"
+            oversized_dir = adviser_dir / "oversized"
+            for folder in (stale_dir, array_dir, bad_utf8_dir, nested_dir, oversized_dir):
                 folder.mkdir(parents=True)
 
-            # Retained non-dict JSON array and corrupt UTF-8 must never raise AttributeError or kill the child.
+            # Retained non-dict JSON array, corrupt UTF-8, over-nested JSON (RecursionError), and huge files must be skipped.
             (array_dir / "error.json").write_text('["not", "a", "dict"]', encoding="utf-8")
             (bad_utf8_dir / "error.json").write_bytes(b"\xff\xfe\x80")
+            (nested_dir / "error.json").write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+            (oversized_dir / "error.json").write_text('{"error":"' + ("x" * 70000) + '"}', encoding="utf-8")
 
             # Child writes a stale error.json reusing its own PID with an old launch ID, then exits 0 cleanly.
             child_script = root / "fresh_match.py"
@@ -469,17 +626,17 @@ class FrontierAdviserTest(unittest.TestCase):
             self.assertEqual((plan["posture"], plan["focus"]), ("raid", "mobile"))
 
     def test_controller_validates_and_replays_team_advice(self):
-        host_source = (ROOT / "Mods/CaptainDuel/Host.cs").read_text(encoding="utf-8")
-        self.assertIn("FrontierLords.ReadRules()", host_source)
-        self.assertIn('launch.EnvironmentVariables["FRONTIER_TEAM_RULES"]=rules;', host_source)
         from Shared.game import GAME_NAME, MANAGED, api_sources, find_game, framework_dir
         data = find_game() / (GAME_NAME+"_Data")
         if not (data/"Managed/Assembly-CSharp.dll").is_file():
             self.skipTest("Crusader DE game assemblies are unavailable")
         framework = framework_dir()
-        refs = [framework/"System.Web.Extensions.dll"] + [data/"Managed"/(name+".dll") for name in MANAGED]
+        refs = [framework/"System.Web.Extensions.dll"] + [
+            data/"Managed"/(name+".dll") for name in MANAGED + ["UnityEngine.IMGUIModule", "com.rlabrecque.steamworks.net"]
+        ]
         sources = api_sources(online=True)
         sources += [path for path in (ROOT/"Mods/PlayerSkirmish").glob("*.cs") if path.name != "Match.cs"]
+        sources += [ROOT/"Mods/CaptainDuel"/name for name in ("Host.cs", "DuelWire.cs", "DuelState.cs", "SkirmishRoster.cs", "TeamMatch.cs", "LobbyFrames.cs")]
         sources.append(Path(__file__).with_name("FrontierAdviceProbe.cs"))
         with tempfile.TemporaryDirectory(prefix="frontier-advice-probe-") as temp:
             folder = Path(temp)
@@ -496,7 +653,7 @@ folder.mkdir(parents=True,exist_ok=True)
 with (folder/'started.txt').open('a') as marker:
     marker.write(a.mode+'\\n')
 ''', encoding="utf-8")
-            _run([str(framework/"csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:"+str(exe)]
+            _run([str(framework/"csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/define:MARSHAL_PICKER", "/out:"+str(exe)]
                  + ["/r:"+str(ref) for ref in refs] + [str(source) for source in sources])
             _run([str(exe), str(data)], cwd=folder, timeout=20,
                  env=dict(os.environ, CAPTAIN_ADVISER_DIR=str(folder/"advice")))
