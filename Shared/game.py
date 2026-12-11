@@ -25,71 +25,23 @@ def _is_dir(path):
         return False
 
 
-def _child_fallback_encoding(target):
+def _resolve_child_encoding(target, encoding=None):
+    if encoding:
+        return codecs.lookup(encoding).name
     if os.name == "nt":
         import ctypes
         cp = ctypes.windll.kernel32.GetOEMCP()
         if cp:
             name = "cp" + str(cp)
             try:
-                codecs.lookup(name)
-                return name
+                return codecs.lookup(name).name
             except LookupError:
                 pass
-    encoding = getattr(target, "encoding", None) or "utf-8"
+    fallback = getattr(target, "encoding", None) or "utf-8"
     try:
-        codecs.lookup(encoding)
-        return encoding
+        return codecs.lookup(fallback).name
     except LookupError:
         return "utf-8"
-
-
-class _StreamDecoder:
-    """Streaming UTF-8 decoder with incremental Windows OEM code-page fallback."""
-    def __init__(self, fallback_encoding):
-        self._pending = b""
-        try:
-            info = codecs.lookup(fallback_encoding or "utf-8")
-        except LookupError:
-            info = codecs.lookup("utf-8")
-        self._fallback = (
-            None if info.name == "utf-8"
-            else codecs.getincrementaldecoder(info.name)(errors="replace")
-        )
-
-    def _has_fallback_pending(self):
-        return self._fallback is not None and bool(self._fallback.getstate()[0])
-
-    def decode(self, chunk, final=False):
-        data = self._pending + chunk
-        self._pending = b""
-        out = []
-        pos = 0
-        length = len(data)
-        while pos < length:
-            if self._has_fallback_pending():
-                out.append(self._fallback.decode(data[pos:pos + 1], final=False))
-                pos += 1
-                continue
-            try:
-                out.append(data[pos:].decode("utf-8", errors="strict"))
-                pos = length
-            except UnicodeDecodeError as err:
-                start = pos + err.start
-                end = pos + err.end
-                if start > pos:
-                    out.append(data[pos:start].decode("utf-8"))
-                if not final and end == length and err.reason == "unexpected end of data":
-                    self._pending = data[start:]
-                    break
-                if self._fallback is not None:
-                    out.append(self._fallback.decode(data[start:end], final=False))
-                else:
-                    out.append("\ufffd")
-                pos = end
-        if final and self._fallback is not None:
-            out.append(self._fallback.decode(b"", final=True))
-        return "".join(out)
 
 
 def _write_decoded(target, text):
@@ -104,9 +56,9 @@ def _write_decoded(target, text):
         target.flush()
 
 
-def _pump_pipe(read_fd, target):
+def _pump_pipe(read_fd, target, encoding=None):
     binary_target = isinstance(target, (io.RawIOBase, io.BufferedIOBase))
-    decoder = None if binary_target else _StreamDecoder(_child_fallback_encoding(target))
+    decoder = None if binary_target else codecs.getincrementaldecoder(_resolve_child_encoding(target, encoding))(errors="replace")
     try:
         while True:
             chunk = os.read(read_fd, 4096)
@@ -147,7 +99,7 @@ def _is_console_handle(handle):
     return kernel32.GetFileType(ctypes.c_void_p(handle)) == 2
 
 
-def _prepare_stream(stream, write_fds, threads):
+def _prepare_stream(stream, write_fds, threads, encoding=None):
     if stream is None:
         return subprocess.DEVNULL
     try:
@@ -186,21 +138,21 @@ def _prepare_stream(stream, write_fds, threads):
         pass
     read_fd, write_fd = os.pipe()
     write_fds.append(write_fd)
-    worker = threading.Thread(target=_pump_pipe, args=(read_fd, stream), daemon=True)
+    worker = threading.Thread(target=_pump_pipe, args=(read_fd, stream, encoding), daemon=True)
     worker.start()
     threads.append(worker)
     return write_fd
 
 
 @contextmanager
-def hidden_stdio(*, stdout=None, stderr=None):
+def hidden_stdio(*, stdout=None, stderr=None, encoding=None):
     """Route child stdout/stderr so CREATE_NO_WINDOW preserves both terminal and piped diagnostics."""
     write_fds = []
     threads = []
     try:
         routed = {
-            "stdout": _prepare_stream(sys.stdout, write_fds, threads) if stdout is None else stdout,
-            "stderr": _prepare_stream(sys.stderr, write_fds, threads) if stderr is None else stderr,
+            "stdout": _prepare_stream(sys.stdout, write_fds, threads, encoding=encoding) if stdout is None else stdout,
+            "stderr": _prepare_stream(sys.stderr, write_fds, threads, encoding=encoding) if stderr is None else stderr,
         }
         yield routed
     finally:

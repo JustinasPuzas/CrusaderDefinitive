@@ -126,47 +126,22 @@ def read_launch_metadata(folder, expected_match=None):
 
 
 def _format_foreground_locked_chat(message, allow_fork_requested=False):
-    if "Start Terra Adviser.cmd" in message:
+    if '"Start Terra Adviser.cmd" --allow-fork' in message:
         return message
     if allow_fork_requested:
         return (
             message
-            + " An already-running foreground Terra adviser (such as Start Terra Adviser.cmd) owns the adviser lock "
+            + ' An already-running foreground Terra adviser ("Start Terra Adviser.cmd") owns the adviser lock '
             + "and was started without --allow-fork, so this match's --allow-fork flag cannot override it. "
-            + "Restart the foreground adviser with --allow-fork (for example: Start Terra Adviser.cmd --allow-fork), "
-            + "or close it and re-run play.py --terra --allow-fork."
+            + 'Restart it with `"Start Terra Adviser.cmd" --allow-fork`, '
+            + "or close it and run `py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork`."
         )
     return (
         message
-        + " Note: an already-running foreground Terra adviser (such as Start Terra Adviser.cmd) owns the adviser lock "
-        + "and uses its own startup flags; restart it with --allow-fork (for example: Start Terra Adviser.cmd --allow-fork), "
-        + "or close it and run play.py --terra --allow-fork."
+        + ' Note: an already-running foreground Terra adviser ("Start Terra Adviser.cmd") owns the adviser lock '
+        + 'and uses its own startup flags; restart it with `"Start Terra Adviser.cmd" --allow-fork`, '
+        + "or close it and run `py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork`."
     )
-
-
-def _bind_existing_error(folder, match, parent, launch=None, allow_fork_requested=False):
-    error_path = folder / "error.json"
-    payload = _read_json_dict(error_path)
-    if payload is None or payload.get("match") != match:
-        return
-    changed = False
-    if type(payload.get("parent")) is not int and type(parent) is int:
-        payload["parent"] = parent
-        changed = True
-    launch_id = launch.strip() if isinstance(launch, str) and launch.strip() else None
-    if not isinstance(payload.get("launch"), str) and launch_id:
-        payload["launch"] = launch_id
-        changed = True
-    if payload.get("kind") == "locked_chat" and isinstance(payload.get("error"), str):
-        updated = _format_foreground_locked_chat(payload["error"], allow_fork_requested=allow_fork_requested)
-        if updated != payload["error"]:
-            payload["error"] = updated
-            changed = True
-    if changed:
-        try:
-            _atomic_write_json(error_path, payload)
-        except OSError:
-            pass
 
 
 def write_error(folder, kind, message, match=None, parent=None, launch=None, foreground=False):
@@ -602,10 +577,6 @@ def main():
             msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
         except OSError:
             if match:
-                _bind_existing_error(
-                    match_folder, match, args.parent,
-                    launch=match_launch_id, allow_fork_requested=match_allow_fork,
-                )
                 return
             parser.error("The Captain adviser is already running.")
         stop = threading.Event()
@@ -668,15 +639,6 @@ def main():
                             err_parent, err_launch, allow_fork_req = read_launch_metadata(
                                 statefile.parent, expected_match=state_match,
                             )
-                            if err_parent is None and err_launch is None:
-                                wait_until = time.monotonic() + 0.5
-                                while time.monotonic() < wait_until and not stop.is_set():
-                                    stop.wait(0.05)
-                                    err_parent, err_launch, allow_fork_req = read_launch_metadata(
-                                        statefile.parent, expected_match=state_match,
-                                    )
-                                    if err_parent is not None or err_launch is not None:
-                                        break
                             if isinstance(error, LockedChatError):
                                 err_msg = _format_foreground_locked_chat(
                                     err_msg, allow_fork_requested=allow_fork_req,

@@ -27,7 +27,7 @@ def check(out):
     scripts = re.findall(r'<script(?![^>]*application/json)[^>]*>(.*?)</script>', (ROOT / "Mods/PlayerSkirmish/replay.html").read_text(encoding="utf-8"), re.S)
     js = out / "viewer-check.js"
     js.write_text("\n".join(scripts), encoding="utf-8")
-    with hidden_stdio() as stdio:
+    with hidden_stdio(encoding="utf-8") as stdio:
         subprocess.run(["node", "--check", str(js)], check=True, creationflags=NO_WINDOW, **stdio)
     print("PASS: offline entrypoint, manual Steam entrypoint and viewer syntax; no native game launched")
 if __name__ == "__main__":

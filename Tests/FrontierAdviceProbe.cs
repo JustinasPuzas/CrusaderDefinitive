@@ -236,13 +236,15 @@ public sealed unsafe partial class Captain
         }
     }
 
-    private static void RunProductionHostStartPeerCheck(string data,string envRules,string expectedMode)
+    private static void RunProductionHostStartPeerCheck(string data,string rulesPath,string envRules,string expectedMode)
     {
         string resultFile=Path.Combine(Environment.CurrentDirectory,"host-peer-result-"+Guid.NewGuid().ToString("N")+".txt");
+        string prevRulesPath=Crusader.Game.FrontierLords.RulesPathOverride;
         string prevRules=Environment.GetEnvironmentVariable("FRONTIER_TEAM_RULES");
         string prevResult=Environment.GetEnvironmentVariable("FRONTIER_PROBE_RESULT");
         string prevExpected=Environment.GetEnvironmentVariable("FRONTIER_PROBE_EXPECTED_MODE");
         try {
+            Crusader.Game.FrontierLords.RulesPathOverride=rulesPath;
             Environment.SetEnvironmentVariable("FRONTIER_TEAM_RULES",envRules);
             Environment.SetEnvironmentVariable("FRONTIER_PROBE_RESULT",resultFile);
             Environment.SetEnvironmentVariable("FRONTIER_PROBE_EXPECTED_MODE",expectedMode);
@@ -265,6 +267,7 @@ public sealed unsafe partial class Captain
                     (File.Exists(resultFile) ? File.ReadAllText(resultFile) : "missing result"));
         } finally {
             CaptainDuelPlugin.Stop();
+            Crusader.Game.FrontierLords.RulesPathOverride=prevRulesPath;
             Environment.SetEnvironmentVariable("FRONTIER_TEAM_RULES",prevRules);
             Environment.SetEnvironmentVariable("FRONTIER_PROBE_RESULT",prevResult);
             Environment.SetEnvironmentVariable("FRONTIER_PROBE_EXPECTED_MODE",prevExpected);
@@ -275,8 +278,10 @@ public sealed unsafe partial class Captain
     private static void CheckHostRulesBoundary(string data)
     {
         string tempIni=Path.Combine(Environment.CurrentDirectory,"host-frontier-teams.ini");
+        string overrideIni=Path.Combine(Environment.CurrentDirectory,"host-override-frontier-teams.ini");
         string missingIni=Path.Combine(Environment.CurrentDirectory,"missing-frontier-teams.ini");
         File.WriteAllText(tempIni,"default=terra\n");
+        File.WriteAllText(overrideIni,"default=both\nteam.2=luna\nseat.5=terra\n");
         if(Crusader.Game.FrontierLords.ReadRules(missingIni,null)!="")
             throw new Exception("Missing INI without env override should return empty rules.");
         if(Crusader.Game.FrontierLords.ReadRules(tempIni,null).Trim()!="default=terra")
@@ -286,18 +291,15 @@ public sealed unsafe partial class Captain
         if(Crusader.Game.FrontierLords.ReadRules(tempIni,"default=both")!="default=both")
             throw new Exception("Explicit env override must take precedence over INI rules.");
 
-        // Exercise real production Mods/CaptainDuel/Host.cs StartPeer -> StartSeat -> FRONTIER_TEAM_RULES handoff.
-        RunProductionHostStartPeerCheck(data,"default=both\nteam.2=luna\nseat.5=terra","env");
-
-        string hostIni=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "CrusaderCaptain","frontier-teams.ini");
-        if(!File.Exists(hostIni)) {
-            RunProductionHostStartPeerCheck(data,null,"local");
-        } else {
-            var expected=new Crusader.Game.FrontierLords.Rules(File.ReadAllText(hostIni));
-            RunProductionHostStartPeerCheck(data,null,
-                expected.Adviser(1,3)+","+expected.Adviser(2,4)+","+expected.Adviser(3,5));
-        }
+        // Exercise real production Mods/CaptainDuel/Host.cs StartPeer -> StartSeat -> FRONTIER_TEAM_RULES handoff
+        // with independent host-only INI and child rule sources (isolated from the shared user profile):
+        // 1. Host reads overrideIni while host FRONTIER_TEAM_RULES is unset (or whitespace); removing Host.cs:99 fails.
+        RunProductionHostStartPeerCheck(data,overrideIni,null,"env");
+        RunProductionHostStartPeerCheck(data,overrideIni,"   ","env");
+        // 2. Host has no INI and explicit env override; verifies ReadRules() preserves inherited override without clobbering.
+        RunProductionHostStartPeerCheck(data,missingIni,"default=both\nteam.2=luna\nseat.5=terra","env");
+        // 3. Host has no INI and no env override; verifies shipped default stays local without touching user profile.
+        RunProductionHostStartPeerCheck(data,missingIni,null,"local");
         RunHelperCheck(data,Crusader.Game.FrontierLords.ReadRules(missingIni,null),"local");
     }
 

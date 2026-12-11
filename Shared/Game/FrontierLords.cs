@@ -15,10 +15,14 @@ namespace Crusader.Game
         public static readonly IList<string> Names=Array.AsReadOnly(roster.Keys.ToArray());
         public static Specialty Role(string name) {return roster[name];}
 
+        internal static string RulesPathOverride = null;
+
         public static string ReadRules()
         {
-            string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CrusaderCaptain","frontier-teams.ini");
+            string path=!String.IsNullOrEmpty(RulesPathOverride)
+                ? RulesPathOverride
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "CrusaderCaptain","frontier-teams.ini");
             return ReadRules(path,Environment.GetEnvironmentVariable("FRONTIER_TEAM_RULES"));
         }
 

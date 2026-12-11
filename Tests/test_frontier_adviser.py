@@ -462,12 +462,82 @@ class FrontierAdviserTest(unittest.TestCase):
                         surfaced = err_capture.getvalue()
                         self.assertIn("already has an active writer", surfaced)
                         self.assertIn("--allow-fork", surfaced)
-                        self.assertIn("Start Terra Adviser.cmd", surfaced)
+                        self.assertIn('"Start Terra Adviser.cmd" --allow-fork', surfaced)
+                        self.assertIn("py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork", surfaced)
                         invocations = log_file.read_text(encoding="utf-8").splitlines()
                         self.assertEqual(len(invocations), 1)
                         self.assertIn("resume", invocations[0])
                         self.assertNotIn("fork", invocations[0])
                         self.assertFalse((adviser_dir / ("controller-" + chat_id + ".txt")).exists())
+
+                    # Opposite publication order: foreground writes unbound error.json BEFORE automatic wrapper launches
+                    # (and verify play.py resolves unbound error.json + launch.json durably in either order).
+                    race_match = uuid.uuid4().hex
+                    log_file.unlink(missing_ok=True)
+                    race_state = dict(
+                        match=race_match, tick=400, seat=1, checkpoint=True, phase="opening",
+                        posture="balanced", focus="balanced", gold=500, food=40, wood=30, stone=20,
+                        population=24, housing=32, nearKeep=0, terrain=["." * 64] * 64,
+                        mapLeft=0, mapTop=0, tileStep=8, buildings=[[1, 40, 100, 100], [2, 40, 300, 300]],
+                        units=[], walls=[],
+                    )
+                    race_captain = root / f"race_captain_{race_match}.py"
+                    race_captain.write_text(
+                        "import json, os, subprocess, sys, time\n"
+                        "from pathlib import Path\n"
+                        f"adviser_dir = Path({str(adviser_dir)!r})\n"
+                        f"folder = adviser_dir / {race_match!r}\n"
+                        "folder.mkdir(parents=True, exist_ok=True)\n"
+                        f"(folder / 'state.json').write_text({json.dumps(race_state)!r}, encoding='utf-8')\n"
+                        "deadline = time.monotonic() + 10\n"
+                        "while not (folder / 'error.json').exists() and time.monotonic() < deadline:\n"
+                        "    time.sleep(0.05)\n"
+                        "payload = json.loads((folder / 'error.json').read_text(encoding='utf-8-sig'))\n"
+                        "assert 'parent' not in payload and 'launch' not in payload, payload\n"
+                        f"subprocess.Popen([sys.executable, '-B', {str(ROOT / 'Mods/PlayerSkirmish/adviser.py')!r}, "
+                        f"'--match', {race_match!r}, '--parent', str(os.getpid())], cwd=folder, "
+                        "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n"
+                        "time.sleep(20)\n",
+                        encoding="utf-8",
+                    )
+                    race_env = dict(base_env, CAPTAIN_ADVISER_ALLOW_FORK="1")
+                    race_err = io.StringIO()
+                    started = time.monotonic()
+                    with mock.patch.object(sys, "stderr", race_err):
+                        rc = play_mod.run_match(
+                            [sys.executable, "-B", str(race_captain)],
+                            cwd=root,
+                            env=race_env,
+                            interactive=False,
+                            adviser_root=adviser_dir,
+                        )
+                    self.assertNotEqual(rc, 0)
+                    self.assertLess(time.monotonic() - started, 15)
+                    race_msg = race_err.getvalue()
+                    self.assertIn("already has an active writer", race_msg)
+                    self.assertIn('"Start Terra Adviser.cmd" --allow-fork', race_msg)
+                    self.assertIn("py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork", race_msg)
+                    self.assertIn("cannot override", race_msg)
+
+                    # Also verify the exact TOCTOU order where launch.json is published before an unbound error.json
+                    # lands after the automatic wrapper has already exited.
+                    toctou_match = uuid.uuid4().hex
+                    toctou_dir = adviser_dir / toctou_match
+                    toctou_dir.mkdir(parents=True, exist_ok=True)
+                    adviser.write_launch_metadata(toctou_dir, toctou_match, 7777, launch="toctou-launch", allow_fork=True)
+                    adviser.write_error(
+                        toctou_dir, "locked_chat",
+                        adviser._format_foreground_locked_chat("Codex chat locked", allow_fork_requested=False),
+                        match=toctou_match, parent=None, launch=None, foreground=True,
+                    )
+                    resolved = play_mod.read_adviser_error(adviser_dir, 7777, "toctou-launch")
+                    self.assertIsNotNone(resolved)
+                    self.assertEqual(resolved["kind"], "locked_chat")
+                    self.assertIn('"Start Terra Adviser.cmd" --allow-fork', resolved["error"])
+                    self.assertIn("py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork", resolved["error"])
+                    self.assertIn("cannot override", resolved["error"])
+                    self.assertIsNone(play_mod.read_adviser_error(adviser_dir, 7777, "different-launch"))
+                    self.assertIsNone(play_mod.read_adviser_error(adviser_dir, 8888, "toctou-launch"))
                 finally:
                     fg.terminate()
                     try:

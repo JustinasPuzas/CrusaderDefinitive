@@ -43,6 +43,29 @@ def build_parser():
 _MAX_DIAGNOSTIC_BYTES = 65536
 
 
+def _read_json_dict(path):
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_DIAGNOSTIC_BYTES + 1)
+        if len(raw) > _MAX_DIAGNOSTIC_BYTES:
+            return None
+        payload = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _note_foreground_allow_fork_override(message):
+    if "cannot override" in message:
+        return message
+    return (
+        message
+        + " Because that foreground adviser was started without --allow-fork, this match's --allow-fork flag cannot override it; "
+        + 'restart it with `"Start Terra Adviser.cmd" --allow-fork`, '
+        + "or close it and run `py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork`."
+    )
+
+
 def read_adviser_error(adviser_root, parent_pid, launch_id):
     if adviser_root is None or not launch_id:
         return None
@@ -53,23 +76,24 @@ def read_adviser_error(adviser_root, parent_pid, launch_id):
         return None
     for pattern in ("*/error.json", "*/team-*/error.json"):
         for path in adviser_root.glob(pattern):
-            try:
-                with path.open("rb") as handle:
-                    raw = handle.read(_MAX_DIAGNOSTIC_BYTES + 1)
-                if len(raw) > _MAX_DIAGNOSTIC_BYTES:
-                    continue
-                payload = json.loads(raw.decode("utf-8-sig"))
-            except (OSError, UnicodeError, ValueError, RecursionError):
+            payload = _read_json_dict(path)
+            if payload is None:
                 continue
-            if not isinstance(payload, dict):
-                continue
-            parent = payload.get("parent")
             error = payload.get("error")
             kind = payload.get("kind")
-            if (type(parent) is int and parent == parent_pid
-                    and payload.get("launch") == launch_id
-                    and isinstance(error, str) and error.strip()
-                    and isinstance(kind, str)):
+            if not (isinstance(error, str) and error.strip() and isinstance(kind, str)):
+                continue
+            parent = payload.get("parent")
+            launch = payload.get("launch")
+            if parent is None and launch is None:
+                err_match = payload.get("match")
+                meta = _read_json_dict(path.parent / "launch.json") if isinstance(err_match, str) and err_match.strip() else None
+                if meta is not None and meta.get("match") == err_match:
+                    parent = meta.get("parent")
+                    launch = meta.get("launch")
+                    if kind == "locked_chat" and payload.get("foreground") is True and meta.get("allowFork") is True:
+                        payload = dict(payload, error=_note_foreground_allow_fork_override(error))
+            if type(parent) is int and parent == parent_pid and launch == launch_id:
                 return payload
     return None
 
