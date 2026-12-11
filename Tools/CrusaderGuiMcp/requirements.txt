@@ -1,0 +1,3 @@
+# CrusaderGuiMcp requires ZERO third-party runtime packages.
+# It uses only the Python 3.10+ standard library on Windows (ctypes Win32 APIs,
+# zlib/struct lossless PNG encoding, and JSON-RPC 2.0 over stdio).
