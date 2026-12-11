@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import GAME_NAME, NATIVE_SHA256, NO_WINDOW, find_game, framework_dir
+from Shared.game import GAME_NAME, NATIVE_SHA256, NO_WINDOW, find_game, framework_dir, hidden_stdio
 
 
 def compile_plugin(data, core, assembly):
@@ -28,7 +28,7 @@ def compile_plugin(data, core, assembly):
     subprocess.run([str(compiler), "/nologo", "/target:library", "/unsafe", "/platform:x64",
                     "/r:System.Web.Extensions.dll", "/out:" + str(assembly)] +
                    ["/r:" + str(reference) for reference in references] +
-                   [str(source) for source in sources], check=True, creationflags=NO_WINDOW)
+                   [str(source) for source in sources], check=True, creationflags=NO_WINDOW, **hidden_stdio())
 
 
 def main():

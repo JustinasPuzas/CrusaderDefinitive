@@ -9,7 +9,7 @@ import tempfile
 import shutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, api_sources, find_game, framework_dir
+from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, api_sources, find_game, framework_dir, hidden_stdio
 
 
 def wide_environment():
@@ -51,7 +51,7 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
         cached = cache / key.hexdigest()[:24] / "SixKeeps.exe"
         if cached.is_file():
             return cached
-    subprocess.run(args + [str(p) for p in shared_sources], check=True, creationflags=NO_WINDOW)
+    subprocess.run(args + [str(p) for p in shared_sources], check=True, creationflags=NO_WINDOW, **hidden_stdio())
     if cache is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cached.parent) as stage:

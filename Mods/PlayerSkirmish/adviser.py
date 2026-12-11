@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,10 +34,32 @@ MODEL_ENV_VARS = {
     "luna": "CRUSADER_ADVISER_MODEL_LUNA",
     "terra": "CRUSADER_ADVISER_MODEL_TERRA",
 }
-MODELS = {
-    source: os.environ.get(MODEL_ENV_VARS[source], "").strip() or slug
-    for source, slug in DEFAULT_MODELS.items()
-}
+
+
+class _ModelConfig(dict):
+    """Live view of adviser model slugs backed by env overrides and built-in defaults."""
+    def __getitem__(self, source):
+        if source not in DEFAULT_MODELS:
+            raise KeyError(source)
+        override = os.environ.get(MODEL_ENV_VARS[source], "").strip()
+        return override or super().__getitem__(source)
+
+    def get(self, source, default=None):
+        if source not in DEFAULT_MODELS:
+            return default
+        return self[source]
+
+    def items(self):
+        return [(source, self[source]) for source in super().keys()]
+
+    def values(self):
+        return [self[source] for source in super().keys()]
+
+    def copy(self):
+        return {source: self[source] for source in super().keys()}
+
+
+MODELS = _ModelConfig(DEFAULT_MODELS)
 FRONTIER_SCHEMA = dict(SCHEMA, properties=dict(SCHEMA["properties"],
     milestone={"type": "string", "enum": MILESTONES}),
     required=["posture", "focus", "milestone", "reason"])
@@ -44,11 +67,29 @@ FRONTIER_MAX_AGE = 24000
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+class LockedChatError(RuntimeError):
+    """Raised when the configured Codex chat is locked and --allow-fork was not enabled."""
+
+
 def resolve_model(source):
     if source not in MODELS:
         raise ValueError("Unknown adviser model source: " + str(source))
-    override = os.environ.get(MODEL_ENV_VARS.get(source, ""), "").strip()
-    return override or MODELS[source]
+    return MODELS[source]
+
+
+def write_error(folder, kind, message, match=None, parent=None):
+    payload = {"kind": kind, "error": str(message), "time": time.time()}
+    if match is not None:
+        payload["match"] = match
+    if parent is not None:
+        payload["parent"] = parent
+    pending = folder / "error.pending"
+    pending.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(pending, folder / "error.json")
+
+
+def clear_error(folder):
+    (folder / "error.json").unlink(missing_ok=True)
 
 
 class FrontierSchedule:
@@ -205,6 +246,7 @@ def relay_frontier(exe, source, state, folder, stop):
         pending = folder / "plan.pending"
         pending.write_text(json.dumps(plan), encoding="utf-8")
         os.replace(pending, folder / "plan.json")
+        clear_error(folder)
         print("Team {} | {} | tick {} | {} / {} / {}".format(
             state["team"], source, state["tick"], plan["posture"], plan["focus"], plan["milestone"]), flush=True)
         return True
@@ -285,7 +327,7 @@ def relay(exe, chat, state, folder, stop, allow_fork=False):
         result = call("resume",active)
         if result.returncode and "already has an active writer" in (result.stderr+result.stdout):
             if not allow_fork:
-                raise RuntimeError(
+                raise LockedChatError(
                     "Codex chat " + active + " already has an active writer (such as Codex Desktop). "
                     "Refusing to fork your personal chat silently. Close the other writer, pass a dedicated "
                     "--chat UUID, or re-run with --allow-fork to fork a separate live thread."
@@ -313,6 +355,7 @@ def relay(exe, chat, state, folder, stop, allow_fork=False):
         pending = folder/"plan.pending"
         pending.write_text(json.dumps(plan),encoding="utf-8")
         os.replace(pending,folder/"plan.json")
+        clear_error(folder)
         print("Tick {} | {} / {} | {}".format(state["tick"],plan["posture"],plan["focus"],plan["reason"]),flush=True)
         return True
 
@@ -389,6 +432,10 @@ def run_frontier(exe, match, team, mode, parent, once=False):
                             if once and success:
                                 return
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                        try:
+                            write_error(folder, "adviser_error", str(error), match=match, parent=parent)
+                        except OSError:
+                            pass
                         print("Team {} adviser unavailable: {}".format(team, error), flush=True)
                         if once:
                             raise SystemExit(1)
@@ -484,12 +531,14 @@ def main():
                 files = [p for p in candidates if p.stat().st_mtime >= (started-1 if match else max(started-1,time.time()-35))]
                 if files:
                     statefile = max(files,key=lambda p:p.stat().st_mtime)
+                    state = None
                     try:
                         state = json.loads(statefile.read_text(encoding="utf-8-sig"))
                         key = (state["match"],state["tick"])
                         if key != last and (state.get("checkpoint") or time.time()-statefile.stat().st_mtime<35):
                             last = key
-                            if relay(exe,chat,state,statefile.parent,stop,allow_fork=args.allow_fork) and args.once:
+                            allow_fork = args.allow_fork or (bool(match) and os.environ.get("CAPTAIN_ADVISER_ALLOW_FORK") == "1")
+                            if relay(exe,chat,state,statefile.parent,stop,allow_fork=allow_fork) and args.once:
                                 for _ in range(100):
                                     time.sleep(.25)
                                     newest = json.loads(statefile.read_text(encoding="utf-8-sig"))
@@ -500,8 +549,17 @@ def main():
                             if not state.get("checkpoint"):
                                 stop.wait(60)
                     except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
-                        print(str(error),flush=True)
-                        if args.once:
+                        kind = "locked_chat" if isinstance(error, LockedChatError) else "adviser_error"
+                        try:
+                            write_error(
+                                statefile.parent, kind, str(error),
+                                match=state.get("match") if isinstance(state, dict) else match,
+                                parent=args.parent,
+                            )
+                        except OSError:
+                            pass
+                        print(str(error), file=sys.stderr, flush=True)
+                        if args.once or (match and isinstance(error, LockedChatError)):
                             raise SystemExit(1)
                         stop.wait(60)
                 stop.wait(1)

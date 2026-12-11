@@ -27,6 +27,11 @@ internal static unsafe class GameApiProbe
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Run(string data, string[] args)
     {
+        if (args.Length > 3 && args[3] == "recruit")
+        {
+            CheckRecruitSimulation(data, args[1], args[2]);
+            return;
+        }
         CheckOrders();
         CheckTeamEnclosure();
         CheckFrontierRules();
@@ -89,10 +94,61 @@ internal static unsafe class GameApiProbe
                 Require(param == "troop", "Invalid troop ID was not rejected: " + badTroop);
             }
         }
-        // Valid MakeTroop families and counts execute without throwing.
-        actions.Recruit(Enums.eChimps.CHIMP_TYPE_ARCHER, 1);
-        actions.Recruit(Enums.eChimps.CHIMP_TYPE_ARAB_BOW, 5);
-        actions.Recruit(Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER, 1000);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CheckRecruitSimulation(string data, string work, string lordFolder)
+    {
+        string assets = Path.Combine(data, "StreamingAssets");
+        var rules = OfflineSimulation.BeginSetup(assets, work);
+        rules.peacetime = 0;
+        rules.starting_goods_level = 3;
+        rules.starting_gamespeed = 40;
+        rules.autosave = 0;
+        for (int i = 0; i < 8; i++) rules.start_keep_location_order[i] = i < 2 ? i : -10;
+        E.setMultiplayerStartingData(rules);
+        E.InitAIVLoading();
+        E.RegisterMPPlayer(1, "Recruit probe", 0, true, -1);
+        CustomLord.Register(2, 30, 0, Path.Combine(lordFolder, "The Iron Warden.lordjson"),
+            Path.Combine(lordFolder, "Iron Gate.aivjson"));
+        var loaded = OfflineSimulation.LoadMap(Path.Combine(assets, "Maps", "Border Patrol.map"), 1234);
+        Require(loaded.mapSize == 400, "Recruit probe map setup failed.");
+        var simulation = OfflineSimulation.Start(1234);
+        var board = new Battlefield();
+        var actions = new PlayerOrders(1);
+        CheckRecruitGuardrails(actions);
+        var post = BuildOption.Find("post");
+        var stockade = BuildOption.Find("stockade");
+        var hovel = BuildOption.Find("hovel");
+        int baseBow = board.Army(false).Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_ARAB_BOW);
+        int baseLancer = board.Army(false).Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER);
+        bool hiredBow = false, hiredLancer = false;
+        for (int tick = 1; tick <= 1200; tick++)
+        {
+            simulation.Step(-1, -1, delegate(E.PlayStateReturnData* hud, int* selection) {
+                if (tick % 40 != 0) return;
+                var buildings = board.Buildings();
+                var keep = buildings.First(b => b.Owner == 1 && b.Type >= 40 && b.Type <= 44);
+                bool hasPost = buildings.Any(b => b.Owner == 1 && b.Type == (int)post.Structure);
+                bool hasStockade = buildings.Any(b => b.Owner == 1 && b.Type == (int)stockade.Structure);
+                bool hasHovel = buildings.Any(b => b.Owner == 1 && b.Type == (int)hovel.Structure);
+                if (!hasPost) { actions.Build(post, keep.X - 15, keep.Y - 15); return; }
+                if (!hasStockade) { actions.Build(stockade, keep.X - 15, keep.Y + 15); return; }
+                if (!hasHovel) { actions.Build(hovel, keep.X + 15, keep.Y + 15); return; }
+                if (hud->gold < 200 || hud->peasants_available_for_troops < 2) return;
+                if (!hiredBow) {
+                    actions.Recruit(Enums.eChimps.CHIMP_TYPE_ARAB_BOW, 1);
+                    hiredBow = true;
+                } else if (!hiredLancer) {
+                    actions.Recruit(Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER, 1);
+                    hiredLancer = true;
+                }
+            });
+        }
+        int bows = board.Army(false).Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_ARAB_BOW);
+        int lancers = board.Army(false).Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER);
+        Require(hiredBow && bows > baseBow, "Eligible Mercenary Post recruitment did not spawn an Arab bow.");
+        Require(hiredLancer && lancers > baseLancer, "Eligible Bedouin Stockade recruitment did not spawn a camel lancer.");
     }
 
     private static void Require(bool condition, string message)

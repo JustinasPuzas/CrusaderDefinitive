@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -18,6 +19,51 @@ def _is_dir(path):
         return path.is_dir()
     except OSError:
         return False
+
+
+def _child_stream(stream):
+    if stream is None:
+        return subprocess.DEVNULL
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return subprocess.DEVNULL
+    if fd < 0:
+        return subprocess.DEVNULL
+    if os.name == "nt":
+        import msvcrt
+        try:
+            handle = msvcrt.get_osfhandle(fd)
+        except OSError:
+            return subprocess.DEVNULL
+        if handle in (0, -1, -2):
+            return subprocess.DEVNULL
+    try:
+        stream.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+    return stream
+
+
+def hidden_stdio(*, stdout=None, stderr=None):
+    """Route child stdout/stderr explicitly so CREATE_NO_WINDOW preserves piped diagnostics."""
+    return {
+        "stdout": _child_stream(sys.stdout) if stdout is None else stdout,
+        "stderr": _child_stream(sys.stderr) if stderr is None else stderr,
+    }
+
+
+def _is_file(path):
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _is_valid_install(game):
+    data = game / (GAME_NAME + "_Data")
+    return (_is_file(game / (GAME_NAME + ".exe"))
+            and _is_file(data / "Managed/Assembly-CSharp.dll"))
 
 
 def _steam_registry_roots():
@@ -45,7 +91,7 @@ def _library_folders_from_vdf(steam_root):
     vdf = steam_root / "steamapps/libraryfolders.vdf"
     try:
         manifest = vdf.read_text(encoding="utf-8-sig")
-    except OSError:
+    except (OSError, UnicodeError):
         return []
     return [Path(path.replace("\\\\", "\\")) for path in re.findall(r'"path"\s*"([^"]+)"', manifest) if path.strip()]
 
@@ -54,31 +100,43 @@ def _default_steam_root():
     return Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)") / "Steam"
 
 
-def find_game():
-    libraries = []
+def _iter_libraries():
     seen = set()
 
-    def add(library):
+    def fresh(library):
         key = os.path.normcase(os.path.normpath(str(library)))
-        if key not in seen:
-            seen.add(key)
-            libraries.append(library)
+        if key in seen:
+            return False
+        seen.add(key)
+        return True
 
     for steam in _steam_registry_roots():
-        add(steam)
+        if fresh(steam):
+            yield steam
         for library in _library_folders_from_vdf(steam):
-            add(library)
+            if fresh(library):
+                yield library
 
     default_steam = _default_steam_root()
-    add(default_steam)
+    if fresh(default_steam):
+        yield default_steam
     for library in _library_folders_from_vdf(default_steam):
-        add(library)
+        if fresh(library):
+            yield library
 
-    if _is_dir(_LEGACY_FALLBACK):
-        add(_LEGACY_FALLBACK)
+    if _is_dir(_LEGACY_FALLBACK) and fresh(_LEGACY_FALLBACK):
+        yield _LEGACY_FALLBACK
 
-    options = [library / "steamapps/common" / GAME_NAME for library in libraries]
-    return next((p for p in options if _is_dir(p / (GAME_NAME + "_Data"))), options[0])
+
+def find_game():
+    first = None
+    for library in _iter_libraries():
+        candidate = library / "steamapps/common" / GAME_NAME
+        if first is None:
+            first = candidate
+        if _is_valid_install(candidate):
+            return candidate
+    return first
 
 
 def default_profile():

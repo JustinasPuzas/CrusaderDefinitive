@@ -17,22 +17,108 @@ internal static class FrontierAdviceProbe
         };
         try {
             if(!SetDllDirectory(Path.Combine(args[0],"Plugins","x86_64"))) throw new IOException("Missing engine directory.");
+            if(args.Length>1 && args[1]=="--helper-check") {
+                CheckHelperBoundary(args[0],args[2]);
+                return 0;
+            }
             Check(args[0]); return 0;
         }
         catch(Exception e) {Console.Error.WriteLine(e); return 1;}
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CheckHelperBoundary(string data,string expectedMode)
+    {
+        EngineInterface.sendPath(Path.Combine(data,"StreamingAssets"),Path.Combine(Environment.CurrentDirectory,"auto.sav"),Environment.CurrentDirectory);
+        Captain.CheckHostHandoffHelper(expectedMode);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Check(string data)
     {
         EngineInterface.sendPath(Path.Combine(data,"StreamingAssets"),Path.Combine(Environment.CurrentDirectory,"auto.sav"),Environment.CurrentDirectory);
-        Captain.CheckFrontierAdvice();
+        Captain.CheckFrontierAdvice(data);
     }
 }
 
 public sealed unsafe partial class Captain
 {
-    internal static void CheckFrontierAdvice()
+    internal static void CheckHostHandoffHelper(string expectedMode)
+    {
+        var team1=new Captain(3,"test",false,new[]{1},new[]{4});
+        team1.SetFrontier("The Salt Widow",new[]{3,4},1);
+        var team2=new Captain(4,"test",false,new[]{1},new int[0]);
+        team2.SetFrontier("The Copper Rider",new[]{4},2);
+        var team3=new Captain(5,"test",false,new[]{1},new[]{6});
+        team3.SetFrontier("The Bellfounder",new[]{5,6},3);
+        if(expectedMode=="env") {
+            if(team1.frontierAdviser!="both" || team2.frontierAdviser!="luna" || team3.frontierAdviser!="terra")
+                throw new Exception("Host-to-helper FRONTIER_TEAM_RULES handoff lost overrides: "+
+                    team1.frontierAdviser+","+team2.frontierAdviser+","+team3.frontierAdviser);
+        } else if(expectedMode=="local") {
+            if(team1.frontierAdviser!="local" || team2.frontierAdviser!="local" || team3.frontierAdviser!="local")
+                throw new Exception("Unconfigured host-to-helper handoff did not stay local: "+
+                    team1.frontierAdviser+","+team2.frontierAdviser+","+team3.frontierAdviser);
+            team1.StartConfiguredAdviser();
+            if(team1.adviserStarted || Directory.Exists(team1.AdviceFolder))
+                throw new Exception("Local default helper launched adviser process.");
+        } else {
+            throw new ArgumentException("Unknown helper mode: "+expectedMode);
+        }
+    }
+
+    private static void RunHelperCheck(string data,string rules,string expectedMode)
+    {
+        var launch=new System.Diagnostics.ProcessStartInfo {
+            FileName=Assembly.GetExecutingAssembly().Location,
+            Arguments="\""+data+"\" --helper-check "+expectedMode,
+            WorkingDirectory=Environment.CurrentDirectory,
+            UseShellExecute=false,
+            CreateNoWindow=true,
+            RedirectStandardOutput=true,
+            RedirectStandardError=true
+        };
+        // Mirrors Mods/CaptainDuel/Host.cs:99 exactly.
+        launch.EnvironmentVariables["FRONTIER_TEAM_RULES"]=rules;
+        using(var child=System.Diagnostics.Process.Start(launch)) {
+            string stdout=child.StandardOutput.ReadToEnd();
+            string stderr=child.StandardError.ReadToEnd();
+            if(!child.WaitForExit(15000)) {
+                child.Kill();
+                throw new TimeoutException("Host-to-helper handoff check timed out.");
+            }
+            if(child.ExitCode!=0)
+                throw new Exception("Host-to-helper handoff failed ("+expectedMode+"): "+stderr+stdout);
+        }
+    }
+
+    private static void CheckHostRulesBoundary(string data)
+    {
+        string tempIni=Path.Combine(Environment.CurrentDirectory,"host-frontier-teams.ini");
+        string missingIni=Path.Combine(Environment.CurrentDirectory,"missing-frontier-teams.ini");
+        File.WriteAllText(tempIni,"default=terra\n");
+        if(Crusader.Game.FrontierLords.ReadRules(missingIni,null)!="")
+            throw new Exception("Missing INI without env override should return empty rules.");
+        if(Crusader.Game.FrontierLords.ReadRules(tempIni,null).Trim()!="default=terra")
+            throw new Exception("INI rules were not loaded when env override was absent.");
+        if(Crusader.Game.FrontierLords.ReadRules(tempIni,"   ").Trim()!="default=terra")
+            throw new Exception("Whitespace env override should fall back to INI rules.");
+        if(Crusader.Game.FrontierLords.ReadRules(tempIni,"default=both")!="default=both")
+            throw new Exception("Explicit env override must take precedence over INI rules.");
+
+        // Mirror Mods/CaptainDuel/Host.cs:75 -> 99 with FRONTIER_TEAM_RULES set in the host process.
+        string previous=Environment.GetEnvironmentVariable("FRONTIER_TEAM_RULES");
+        try {
+            Environment.SetEnvironmentVariable("FRONTIER_TEAM_RULES","default=both\nteam.2=luna\nseat.5=terra");
+            string hostRules=Crusader.Game.FrontierLords.ReadRules();
+            RunHelperCheck(data,hostRules,"env");
+        } finally {
+            Environment.SetEnvironmentVariable("FRONTIER_TEAM_RULES",previous);
+        }
+        RunHelperCheck(data,Crusader.Game.FrontierLords.ReadRules(missingIni,null),"local");
+    }
+
+    internal static void CheckFrontierAdvice(string data)
     {
         var first=new Captain(3,"test",false,new[]{1},new[]{4});
         first.frontierName="The Salt Widow"; first.frontierTeam=1;
@@ -66,6 +152,7 @@ public sealed unsafe partial class Captain
         if(!other.ApplyFrontierAdvice("assault","mobile","relief") || other.frontierMilestone!="relief")
             throw new Exception("A valid team directive could not be replayed.");
         CheckFrontierStartup(first,other);
+        CheckHostRulesBoundary(data);
         Console.WriteLine("Frontier adviser application, identity, age, source and replay checks passed.");
     }
 

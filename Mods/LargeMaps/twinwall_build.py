@@ -14,7 +14,7 @@ from pathlib import Path
 from play_wide import prepare_lords, write_plan
 from probe import compile_engine, wide_environment
 from generate import generate, layout
-from Shared.game import GAME_NAME, NO_WINDOW, find_game
+from Shared.game import GAME_NAME, NO_WINDOW, find_game, hidden_stdio
 
 HERE = Path(__file__).resolve().parent
 TITLE, SEED = "Twinwall March", 113
@@ -32,7 +32,7 @@ def certify(game, work, map_file, roster):
         return [str(exe),str(data),str(folder),"match-800-"+phase]
     for phase in ("castle","castle-load"):
         subprocess.run(command(work,phase),cwd=work,env=wide_environment(),timeout=120,check=True,
-                       creationflags=NO_WINDOW)
+                       creationflags=NO_WINDOW,**hidden_stdio())
 
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1",0))
@@ -121,7 +121,8 @@ def check_wide(game):
         prepare_lords(work,"twinwall")
         for phase in ("write","keeps","castle","castle-load"):
             subprocess.run([str(exe),str(data),str(work),"match-1600-"+phase],
-                           cwd=work,env=wide_environment(),timeout=180,check=True,creationflags=NO_WINDOW)
+                           cwd=work,env=wide_environment(),timeout=180,check=True,creationflags=NO_WINDOW,
+                           **hidden_stdio())
         from check_coop import check
         # Reuse this exact native map for both halves of the multiplayer check.
         host_map=work/"1600"/str(SEED)/"twinwall"/"six-keeps.map"

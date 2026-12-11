@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -113,7 +114,10 @@ class FrontierAdviserTest(unittest.TestCase):
             event = json.dumps(dict(type="thread.started", thread_id=session))
             return subprocess.CompletedProcess(command, 0, event, "")
 
-        with tempfile.TemporaryDirectory() as temp, mock.patch.object(adviser, "run_codex", inference):
+        clean_models = {k: v for k, v in os.environ.items()
+                        if k not in ("CRUSADER_ADVISER_MODEL_LUNA", "CRUSADER_ADVISER_MODEL_TERRA")}
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(adviser, "run_codex", inference), \
+                mock.patch.dict(os.environ, clean_models, clear=True):
             folder1, folder2 = Path(temp)/"team-1", Path(temp)/"team-2"
             folder1.mkdir()
             folder2.mkdir()
@@ -217,30 +221,144 @@ class FrontierAdviserTest(unittest.TestCase):
             luna_state = observation(1, "luna")
             terra_state = observation(2, "terra")
             with mock.patch.dict(os.environ, {
-                "CRUSADER_ADVISER_MODEL_LUNA": "custom-luna-slug",
-                "CRUSADER_ADVISER_MODEL_TERRA": "custom-terra-slug",
+                "CRUSADER_ADVISER_MODEL_LUNA": "qa-initial-luna-override",
+                "CRUSADER_ADVISER_MODEL_TERRA": "qa-initial-terra-override",
             }):
                 fresh_spec = importlib.util.spec_from_file_location("frontier_adviser_env", ROOT / "Mods/PlayerSkirmish/adviser.py")
                 fresh_mod = importlib.util.module_from_spec(fresh_spec)
                 fresh_spec.loader.exec_module(fresh_mod)
-                self.assertEqual(fresh_mod.MODELS["luna"], "custom-luna-slug")
-                self.assertEqual(fresh_mod.MODELS["terra"], "custom-terra-slug")
+                self.assertEqual(fresh_mod.MODELS["luna"], "qa-initial-luna-override")
+                self.assertEqual(fresh_mod.MODELS["terra"], "qa-initial-terra-override")
 
-                (folder/"state.json").write_text(json.dumps(luna_state))
-                self.assertTrue(adviser.relay_frontier("codex.exe", "luna", luna_state, folder, threading.Event()))
-                self.assertEqual(commands[-1][commands[-1].index("-m")+1], "custom-luna-slug")
+                with mock.patch.object(fresh_mod, "run_codex", fake_codex):
+                    (folder/"state.json").write_text(json.dumps(luna_state))
+                    self.assertTrue(fresh_mod.relay_frontier("codex.exe", "luna", luna_state, folder, threading.Event()))
+                    self.assertEqual(commands[-1][commands[-1].index("-m")+1], "qa-initial-luna-override")
 
-                (folder/"state.json").write_text(json.dumps(terra_state))
-                self.assertTrue(adviser.relay_frontier("codex.exe", "terra", terra_state, folder, threading.Event()))
-                self.assertEqual(commands[-1][commands[-1].index("-m")+1], "custom-terra-slug")
+                    (folder/"state.json").write_text(json.dumps(terra_state))
+                    self.assertTrue(fresh_mod.relay_frontier("codex.exe", "terra", terra_state, folder, threading.Event()))
+                    self.assertEqual(commands[-1][commands[-1].index("-m")+1], "qa-initial-terra-override")
 
-            with mock.patch.dict(os.environ, {
-                "CRUSADER_ADVISER_MODEL_LUNA": "   ",
-                "CRUSADER_ADVISER_MODEL_TERRA": "",
-            }):
-                (folder/"state.json").write_text(json.dumps(luna_state))
-                self.assertTrue(adviser.relay_frontier("codex.exe", "luna", luna_state, folder, threading.Event()))
-                self.assertEqual(commands[-1][commands[-1].index("-m")+1], "gpt-6-luna")
+                # Blanking or removing overrides after import must fall back to declared built-ins, not cached import-time env.
+                with mock.patch.dict(os.environ, {
+                    "CRUSADER_ADVISER_MODEL_LUNA": "   ",
+                    "CRUSADER_ADVISER_MODEL_TERRA": "",
+                }), mock.patch.object(fresh_mod, "run_codex", fake_codex):
+                    self.assertEqual(fresh_mod.MODELS["luna"], "gpt-6-luna")
+                    self.assertEqual(fresh_mod.MODELS["terra"], "gpt-6.1-terra")
+                    (folder/"state.json").write_text(json.dumps(luna_state))
+                    self.assertTrue(fresh_mod.relay_frontier("codex.exe", "luna", luna_state, folder, threading.Event()))
+                    self.assertEqual(commands[-1][commands[-1].index("-m")+1], "gpt-6-luna")
+                    (folder/"state.json").write_text(json.dumps(terra_state))
+                    self.assertTrue(fresh_mod.relay_frontier("codex.exe", "terra", terra_state, folder, threading.Event()))
+                    self.assertEqual(commands[-1][commands[-1].index("-m")+1], "gpt-6.1-terra")
+
+                clean_env = {k: v for k, v in os.environ.items()
+                             if k not in ("CRUSADER_ADVISER_MODEL_LUNA", "CRUSADER_ADVISER_MODEL_TERRA")}
+                with mock.patch.dict(os.environ, clean_env, clear=True):
+                    self.assertEqual(fresh_mod.MODELS["luna"], "gpt-6-luna")
+                    self.assertEqual(fresh_mod.MODELS["terra"], "gpt-6.1-terra")
+
+    def test_play_terra_surfaces_locked_chat_guidance_from_hidden_adviser(self):
+        from Shared.game import framework_dir
+        if os.name != "nt" or not (framework_dir() / "csc.exe").is_file():
+            self.skipTest("Windows .NET compiler unavailable for fake codex.exe harness")
+
+        play_spec = importlib.util.spec_from_file_location("skirmish_play", ROOT / "Mods/PlayerSkirmish/play.py")
+        play_mod = importlib.util.module_from_spec(play_spec)
+        play_spec.loader.exec_module(play_mod)
+
+        play_parser = play_mod.build_parser()
+        self.assertFalse(play_parser.parse_args([]).allow_fork)
+        self.assertTrue(play_parser.parse_args(["--allow-fork"]).allow_fork)
+
+        chat_id = str(uuid.uuid4())
+        match_id = uuid.uuid4().hex
+        with tempfile.TemporaryDirectory(prefix="locked-terra-auto-") as temp:
+            root = Path(temp)
+            adviser_dir = root / "adviser"
+            adviser_dir.mkdir()
+            (adviser_dir / "terra-thread.txt").write_text(chat_id, encoding="ascii")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log_file = bin_dir / "codex-invocations.txt"
+            fake_src = bin_dir / "codex.cs"
+            fake_exe = bin_dir / "codex.exe"
+            fake_src.write_text(
+                'using System; using System.IO; class P { static int Main(string[] a) { '
+                'File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "codex-invocations.txt"), '
+                'string.Join(" ", a) + "\\n"); '
+                'Console.Error.WriteLine("Error: thread already has an active writer"); '
+                'return 1; } }\n',
+                encoding="utf-8",
+            )
+            _run([str(framework_dir() / "csc.exe"), "/nologo", "/out:" + str(fake_exe), str(fake_src)])
+
+            # Simulate Captain.exe / WarRoom.cs:43-46 spawning hidden adviser.py with unrouted stdout/stderr.
+            fake_captain = root / "fake_captain.py"
+            state = dict(
+                match=match_id, tick=400, seat=1, checkpoint=True, phase="opening",
+                posture="balanced", focus="balanced", gold=500, food=40, wood=30, stone=20,
+                population=24, housing=32, nearKeep=0, terrain=["." * 64] * 64,
+                mapLeft=0, mapTop=0, tileStep=8, buildings=[[1, 40, 100, 100], [2, 40, 300, 300]],
+                units=[], walls=[],
+            )
+            fake_captain.write_text(
+                "import json, os, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                f"adviser_dir = Path({str(adviser_dir)!r})\n"
+                f"folder = adviser_dir / {match_id!r}\n"
+                "folder.mkdir(parents=True, exist_ok=True)\n"
+                f"subprocess.Popen([sys.executable, '-B', {str(ROOT / 'Mods/PlayerSkirmish/adviser.py')!r}, "
+                f"'--match', {match_id!r}, '--parent', str(os.getpid())], cwd=folder, "
+                "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n"
+                "deadline = time.monotonic() + 10\n"
+                "while not (folder / 'listening').exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.05)\n"
+                f"(folder / 'state.json').write_text({json.dumps(state)!r}, encoding='utf-8')\n"
+                "time.sleep(20)\n",
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["CAPTAIN_ADVISER_DIR"] = str(adviser_dir)
+            env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+            env.pop("CAPTAIN_ADVISER_ALLOW_FORK", None)
+
+            err_capture = io.StringIO()
+            started = time.monotonic()
+            with mock.patch.object(sys, "stderr", err_capture):
+                rc = play_mod.run_match(
+                    [sys.executable, "-B", str(fake_captain)],
+                    cwd=root,
+                    env=env,
+                    interactive=False,
+                    adviser_root=adviser_dir,
+                )
+            elapsed = time.monotonic() - started
+            self.assertNotEqual(rc, 0)
+            self.assertLess(elapsed, 15, "play.py should fail fast on locked chat instead of waiting 145s")
+            surfaced = err_capture.getvalue()
+            self.assertIn("already has an active writer", surfaced)
+            self.assertIn("--allow-fork", surfaced)
+            invocations = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(invocations), 1)
+            self.assertIn("resume", invocations[0])
+            self.assertNotIn("fork", invocations[0])
+            self.assertFalse((adviser_dir / ("controller-" + chat_id + ".txt")).exists())
+
+            # Wait for the auto-started adviser process to release its cwd/lock before temp cleanup.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if not (adviser_dir / match_id / "listening").exists():
+                    try:
+                        (adviser_dir / match_id / "state.json").unlink(missing_ok=True)
+                        (adviser_dir / match_id / "error.json").unlink(missing_ok=True)
+                        (adviser_dir / match_id).rmdir()
+                        break
+                    except OSError:
+                        pass
+                time.sleep(0.05)
 
     def test_legacy_relay_blocks_silent_fork_by_default_and_allows_explicit_opt_in(self):
         chat_id = str(uuid.uuid4())

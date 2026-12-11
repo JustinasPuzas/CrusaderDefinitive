@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 
-from Shared.game import GAME_NAME, MANAGED, NO_WINDOW, api_sources, find_game, framework_dir
+from Shared.game import GAME_NAME, MANAGED, NO_WINDOW, api_sources, find_game, framework_dir, hidden_stdio
 from Shared.bepinex import get_loader
 from Mods.CaptainDuel.setup import build, PLUGIN
 from Mods.LargeMaps.generate import generate
@@ -64,7 +64,7 @@ def main():
     probe = stage / "FrontierMatchProbe.exe"
     subprocess.run([str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(probe)]
                    + ["/r:" + str(p) for p in refs] + [str(p) for p in sources],
-                   check=True, creationflags=NO_WINDOW)
+                   check=True, creationflags=NO_WINDOW, **hidden_stdio())
     if args.build_only:
         return 0
     if args.map:

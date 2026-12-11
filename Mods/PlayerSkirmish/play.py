@@ -1,19 +1,21 @@
 """Run the Captain against one to three allied lords with the installed DE engine."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
 import shutil
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
-from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, api_sources, find_game, framework_dir
+from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, api_sources, find_game, framework_dir, hidden_stdio
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path, help="Game installation folder (auto-detected by default)")
     parser.add_argument("--ticks", type=int, default=160000, help="Simulation time limit (default 160000)")
@@ -23,6 +25,8 @@ def main():
     parser.add_argument("--frontier", choices=("The Salt Widow", "The Copper Rider", "The Bellfounder", "The Orchard Keeper"),
                         help="Play this Frontier controller in the benchmark")
     parser.add_argument("--terra", action="store_true", help="Wait for live Terra advice at strategic checkpoints")
+    parser.add_argument("--allow-fork", action="store_true",
+                        help="Allow legacy --terra adviser to fork a locked Codex chat into a separate live thread")
     parser.add_argument("--war-chest",action="store_true",help="Use the equal 10,000-gold starting preset for every seat")
     parser.add_argument("--peace-minutes",type=int,default=0,metavar="0..60",help="Minutes on the native multiplayer peace timer (0 to 60)")
     parser.add_argument("--map",choices=("Border Patrol","Crater Lake"),default="Border Patrol")
@@ -31,6 +35,65 @@ def main():
     parser.add_argument("--replay", type=Path, help="Save a self-contained, playable HTML battle map")
     parser.add_argument("--open-replay", action="store_true", help="Open the saved replay in the default browser")
     parser.add_argument("--interactive", action="store_true", help="Pause the simulation for player commands in the terminal")
+    return parser
+
+
+def read_adviser_error(adviser_root, parent_pid):
+    if adviser_root is None or not adviser_root.is_dir():
+        return None
+    for pattern in ("*/error.json", "*/team-*/error.json"):
+        for path in adviser_root.glob(pattern):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if payload.get("parent") == parent_pid and payload.get("error"):
+                return payload
+    return None
+
+
+def run_match(command, cwd, env, interactive, adviser_root=None):
+    if adviser_root is None:
+        return subprocess.run(
+            command, cwd=cwd, env=env,
+            creationflags=0 if interactive else NO_WINDOW,
+            **({} if interactive else hidden_stdio()),
+        ).returncode
+    proc = subprocess.Popen(
+        command, cwd=cwd, env=env,
+        creationflags=0 if interactive else NO_WINDOW,
+        **({} if interactive else hidden_stdio()),
+    )
+    reported = None
+    try:
+        while proc.poll() is None:
+            err = read_adviser_error(adviser_root, proc.pid)
+            if err and err.get("kind") == "locked_chat":
+                reported = err["error"]
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                break
+            time.sleep(0.2)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    if reported is None:
+        err = read_adviser_error(adviser_root, proc.pid)
+        if err and proc.returncode:
+            reported = err["error"]
+    if reported:
+        print(reported, file=sys.stderr, flush=True)
+        return proc.returncode or 1
+    return proc.returncode
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if not 0<=args.peace_minutes<=60:
         parser.error("Peacetime must be between 0 and 60 game minutes.")
@@ -54,28 +117,34 @@ def main():
         refs += [data / "Managed" / (name + ".dll") for name in MANAGED]
         cmd = [str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/optimize+", "/out:" + str(exe)]
         subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(p) for p in api_sources(offline=True)] + [str(p) for p in sorted(HERE.glob("*.cs"))],
-                       check=True, creationflags=NO_WINDOW)
+                       check=True, creationflags=NO_WINDOW, **hidden_stdio())
         opponents = [("The Iron Warden", "Iron Gate"), ("The Kestrel", "Falcon Roost"), ("The Sapper", "Breach Yard")]
         for lord, castle in opponents[:args.opponents]:
             source = ROOT / "CustomLords/Hard Lords" / lord
             for name in [lord + ".lordjson", castle + ".aivjson"]:
                 shutil.copyfile(source / name, work / name)
         environment = os.environ.copy()
+        environment.pop("CAPTAIN_ADVISER_ALLOW_FORK", None)
+        if args.allow_fork:
+            environment["CAPTAIN_ADVISER_ALLOW_FORK"] = "1"
         if args.frontier:
             environment["FRONTIER_TEAM_RULES"] = "default=terra" if args.terra else "default=local"
+        adviser_root = None
         if args.terra:
-            root = Path(os.environ.get("CAPTAIN_ADVISER_DIR") or Path(os.environ["LOCALAPPDATA"])/"CrusaderCaptain/adviser")
-            if not args.frontier and not (root/"terra-thread.txt").is_file():
+            adviser_root = Path(os.environ.get("CAPTAIN_ADVISER_DIR") or Path(os.environ["LOCALAPPDATA"])/"CrusaderCaptain/adviser")
+            if not args.frontier and not (adviser_root/"terra-thread.txt").is_file():
                 parser.error("Configure the Terra strategy chat before using --terra.")
             shutil.copy2(HERE/"adviser.py",work/"adviser.py")
         log = work / "match.json"
-        run = subprocess.run([str(exe), str(data), str(work), str(args.ticks), str(args.seed),
-                              str(log) if args.report or args.replay else "", str(bool(args.replay)), str(args.interactive),
-                              str(args.opponents),str(args.terra),str(args.war_chest),str(args.peace_minutes),
-                              args.map,str(not args.build_from_scratch),args.frontier or ""],
-                             cwd=work, env=environment, creationflags=0 if args.interactive else NO_WINDOW)
-        if run.returncode:
-            return run.returncode
+        returncode = run_match(
+            [str(exe), str(data), str(work), str(args.ticks), str(args.seed),
+             str(log) if args.report or args.replay else "", str(bool(args.replay)), str(args.interactive),
+             str(args.opponents),str(args.terra),str(args.war_chest),str(args.peace_minutes),
+             args.map,str(not args.build_from_scratch),args.frontier or ""],
+            cwd=work, env=environment, interactive=args.interactive, adviser_root=adviser_root,
+        )
+        if returncode:
+            return returncode
         if args.report:
             args.report.write_bytes(log.read_bytes())
         if args.replay:

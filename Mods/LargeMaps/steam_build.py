@@ -15,7 +15,7 @@ from probe import compile_engine, wide_environment
 from generate import generate
 from wide_path import build_path_plan
 from Shared.catalog import custom_lords
-from Shared.game import GAME_NAME, NO_WINDOW, ROOT, find_game, framework_dir, NATIVE_SHA256
+from Shared.game import GAME_NAME, NO_WINDOW, ROOT, find_game, framework_dir, NATIVE_SHA256, hidden_stdio
 from Shared.bepinex import get_loader
 
 TITLE = "Six Keeps Crossing 1600"
@@ -40,7 +40,7 @@ def build(game, stage, previous=None):
         exe = compile_engine(data, work, expanded=True, navigation=True, window=True)
         def run(mode):
             subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=240,
-                           env=wide_environment(), creationflags=NO_WINDOW)
+                           env=wide_environment(), creationflags=NO_WINDOW, **hidden_stdio())
         shutil.copyfile(exe, plugin / "SixKeeps.exe")
         current_runtime = (work / "wide-runtime.bin").read_bytes()
         # Older checkpoints replay their order history using their original native rules.
@@ -165,7 +165,7 @@ def compile_plugin(data, core, output, sources=None):
                    ["/r:"+str(r) for r in refs] +
                    [str(p) for p in (sources or [HERE/"SteamWideLobby.cs", HERE/"SteamWideBridge.cs", HERE/"SteamWallArt.cs", HERE/"WideDefences.cs",
                                                  ROOT/"Shared/Online/SteamLobby.cs"])],
-                   check=True, creationflags=NO_WINDOW)
+                   check=True, creationflags=NO_WINDOW, **hidden_stdio())
 
 
 if __name__ == "__main__":

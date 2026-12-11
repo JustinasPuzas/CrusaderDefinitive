@@ -19,7 +19,13 @@ namespace Crusader.Game
         {
             string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "CrusaderCaptain","frontier-teams.ini");
-            if(!File.Exists(path)) return "";
+            return ReadRules(path,Environment.GetEnvironmentVariable("FRONTIER_TEAM_RULES"));
+        }
+
+        internal static string ReadRules(string path,string envOverride)
+        {
+            if(!String.IsNullOrWhiteSpace(envOverride)) return envOverride;
+            if(String.IsNullOrEmpty(path) || !File.Exists(path)) return "";
             try {return File.ReadAllText(path);}
             catch(IOException) {return "";}
             catch(UnauthorizedAccessException) {return "";}
