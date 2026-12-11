@@ -28,12 +28,27 @@ SCHEMA = {"type":"object","properties":{"posture":{"type":"string","enum":POSTUR
           "focus":{"type":"string","enum":FOCUSES},"reason":{"type":"string"}},
           "required":["posture","focus","reason"],"additionalProperties":False}
 MILESTONES = ["economy", "outer_wall", "muster", "relief", "automatic"]
-MODELS = {"luna": "gpt-6-luna", "terra": "gpt-6.1-terra"}
+DEFAULT_MODELS = {"luna": "gpt-6-luna", "terra": "gpt-6.1-terra"}
+MODEL_ENV_VARS = {
+    "luna": "CRUSADER_ADVISER_MODEL_LUNA",
+    "terra": "CRUSADER_ADVISER_MODEL_TERRA",
+}
+MODELS = {
+    source: os.environ.get(MODEL_ENV_VARS[source], "").strip() or slug
+    for source, slug in DEFAULT_MODELS.items()
+}
 FRONTIER_SCHEMA = dict(SCHEMA, properties=dict(SCHEMA["properties"],
     milestone={"type": "string", "enum": MILESTONES}),
     required=["posture", "focus", "milestone", "reason"])
 FRONTIER_MAX_AGE = 24000
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def resolve_model(source):
+    if source not in MODELS:
+        raise ValueError("Unknown adviser model source: " + str(source))
+    override = os.environ.get(MODEL_ENV_VARS.get(source, ""), "").strip()
+    return override or MODELS[source]
 
 
 class FrontierSchedule:
@@ -163,7 +178,7 @@ def relay_frontier(exe, source, state, folder, stop):
         if session.exists():
             active = str(uuid.UUID(session.read_text(encoding="ascii").strip()))
             command += ["resume"]
-        command += ["--json", "--skip-git-repo-check", "-m", MODELS[source],
+        command += ["--json", "--skip-git-repo-check", "-m", resolve_model(source),
                     "-c", 'model_reasoning_effort="low"', "-i", str(image),
                     "--output-schema", str(schema), "-o", str(answer)]
         if active:
@@ -253,35 +268,28 @@ def packet(state):
             "Use only the packet and map. Return JSON only.\n"+json.dumps(data,separators=(",",":")))
 
 
-def relay(exe, chat, state, folder, stop):
+def relay(exe, chat, state, folder, stop, allow_fork=False):
     with tempfile.TemporaryDirectory(prefix="captain-advice-") as work:
         stage = Path(work)
         image, schema, answer = (stage / n for n in ("map.png","schema.json","answer.json"))
         draw_map(state,image)
         schema.write_text(json.dumps(SCHEMA),encoding="utf-8")
-        # Desktop can retain a writer lock even while its chat is idle. Fork that
-        # chat once and keep the returned thread ID for subsequent decisions.
+        # Desktop can retain a writer lock even while its chat is idle. Never fork
+        # a user's personal chat silently; require explicit --allow-fork opt-in.
         session = ROOT / ("controller-"+chat+".txt")
         active = str(uuid.UUID(session.read_text().strip())) if session.exists() else chat
         def call(mode, thread_id):
-            cmd = [exe,"exec","-s","read-only",mode,"--json","--skip-git-repo-check","-m","gpt-6.1-terra",
+            cmd = [exe,"exec","-s","read-only",mode,"--json","--skip-git-repo-check","-m",resolve_model("terra"),
                    "--output-schema",str(schema),"-o",str(answer),"-i",str(image),thread_id,"-"]
-            with subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                                  text=True,encoding="utf-8",errors="replace",cwd=folder,
-                                  creationflags=subprocess.CREATE_NO_WINDOW) as child:
-                message=packet(state)
-                deadline=time.monotonic()+100
-                while not stop.is_set() and time.monotonic()<deadline:
-                    try:
-                        stdout,stderr=child.communicate(message,timeout=0.5)
-                        return subprocess.CompletedProcess(cmd,child.returncode,stdout,stderr)
-                    except subprocess.TimeoutExpired:
-                        message=None
-                child.kill()
-                child.communicate()
-                raise RuntimeError("Match ended or Terra timed out.")
+            return run_codex(cmd, packet(state), folder, stop, timeout=100)
         result = call("resume",active)
         if result.returncode and "already has an active writer" in (result.stderr+result.stdout):
+            if not allow_fork:
+                raise RuntimeError(
+                    "Codex chat " + active + " already has an active writer (such as Codex Desktop). "
+                    "Refusing to fork your personal chat silently. Close the other writer, pass a dedicated "
+                    "--chat UUID, or re-run with --allow-fork to fork a separate live thread."
+                )
             result = call("fork",active)
             if not result.returncode:
                 event = next((e for e in map(json.loads,result.stdout.splitlines()) if e.get("type")=="thread.started"),None)
@@ -391,16 +399,23 @@ def run_frontier(exe, match, team, mode, parent, once=False):
             lease.unlink(missing_ok=True)
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chat",help="Codex chat UUID to use and remember on this PC")
     parser.add_argument("--once",action="store_true",help="Exit after one decision")
+    parser.add_argument("--allow-fork",action="store_true",
+                        help="Allow legacy Terra relay to fork a locked Codex chat into a new live thread")
     parser.add_argument("--match",help=argparse.SUPPRESS)
     parser.add_argument("--parent",type=int,help=argparse.SUPPRESS)
     parser.add_argument("--frontier", action="store_true", help="Advise one elected Frontier team leader")
     parser.add_argument("--team", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--mode", choices=("local", "luna", "terra", "both"), default="both",
                         help="Frontier adviser selection (default: both)")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if bool(args.match)!=bool(args.parent):
         parser.error("Match and parent are required together.")
@@ -474,7 +489,7 @@ def main():
                         key = (state["match"],state["tick"])
                         if key != last and (state.get("checkpoint") or time.time()-statefile.stat().st_mtime<35):
                             last = key
-                            if relay(exe,chat,state,statefile.parent,stop) and args.once:
+                            if relay(exe,chat,state,statefile.parent,stop,allow_fork=args.allow_fork) and args.once:
                                 for _ in range(100):
                                     time.sleep(.25)
                                     newest = json.loads(statefile.read_text(encoding="utf-8-sig"))

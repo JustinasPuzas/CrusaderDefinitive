@@ -9,7 +9,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[1]))
-from Shared.game import ROOT, MANAGED, api_sources, find_game, framework_dir
+from Shared.game import ROOT, MANAGED, NO_WINDOW, api_sources, find_game, framework_dir
 
 PLUGIN = Path("BepInEx/plugins/CaptainDuel")
 PLUGIN_FILES = ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py", "replay.html")
@@ -39,7 +39,8 @@ def build(data, files, stage):
         command = [str(fw / "csc.exe"), "/nologo", "/unsafe", "/optimize+", "/platform:x64", "/out:" + str(output)]
         subprocess.run(command + options + ["/r:" + str(r) for r in refs] +
                        [str(s) for s in sources + [HERE / "DuelWire.cs", HERE / "DuelState.cs", HERE / "TeamMatch.cs",
-                                                   HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"]], check=True)
+                                                   HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"]],
+                       check=True, creationflags=NO_WINDOW)
         files["game", (PLUGIN / name).as_posix()] = output.read_bytes()
     files["game", (PLUGIN / "adviser.py").as_posix()] = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
     viewer = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()

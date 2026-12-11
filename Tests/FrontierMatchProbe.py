@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 
-from Shared.game import GAME_NAME, MANAGED, api_sources, find_game, framework_dir
+from Shared.game import GAME_NAME, MANAGED, NO_WINDOW, api_sources, find_game, framework_dir
 from Shared.bepinex import get_loader
 from Mods.CaptainDuel.setup import build, PLUGIN
 from Mods.LargeMaps.generate import generate
@@ -63,7 +63,8 @@ def main():
                    for n in ("DuelWire", "DuelState", "TeamMatch", "SkirmishRoster", "LobbyFrames"))
     probe = stage / "FrontierMatchProbe.exe"
     subprocess.run([str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(probe)]
-                   + ["/r:" + str(p) for p in refs] + [str(p) for p in sources], check=True)
+                   + ["/r:" + str(p) for p in refs] + [str(p) for p in sources],
+                   check=True, creationflags=NO_WINDOW)
     if args.build_only:
         return 0
     if args.map:
@@ -85,11 +86,12 @@ def main():
                                         str(run), mode, str(prebuilt), str(args.ticks),
                                         str(ROOT / "CustomLords/Hard Lords/The Iron Warden"), str(args.peace_minutes)],
                                        cwd=run, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                       creationflags=subprocess.CREATE_NO_WINDOW)
+                                       creationflags=NO_WINDOW)
                 try:
                     job.wait(timeout=900)
                 except subprocess.TimeoutExpired:
-                    subprocess.run(["taskkill", "/PID", str(job.pid), "/T", "/F"], capture_output=True)
+                    subprocess.run(["taskkill", "/PID", str(job.pid), "/T", "/F"],
+                                   capture_output=True, creationflags=NO_WINDOW)
                     raise
             print((run / "host.log").read_text(encoding="utf-8"), flush=True)
             if job.returncode:

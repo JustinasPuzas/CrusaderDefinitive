@@ -29,13 +29,70 @@ internal static unsafe class GameApiProbe
     {
         CheckOrders();
         CheckTeamEnclosure();
+        CheckFrontierRules();
+        CheckSimulation(data, args[1], args[2]);
+        Captain.CheckAllyRelief();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CheckFrontierRules()
+    {
+        foreach (string unconfigured in new[] { null, "", "   \r\n# default=both\nshared_distance=64\n" })
+        {
+            var blank = new FrontierLords.Rules(unconfigured);
+            Require(blank.Adviser(1, 2) == "local" && blank.Adviser(0, 3) == "local",
+                "Unconfigured Frontier rules must default to local adviser.");
+        }
+        var invalid = new FrontierLords.Rules("default=unknown\nteam.2=invalid\nseat.5=");
+        Require(invalid.Adviser(1, 2) == "local" && invalid.Adviser(2, 3) == "local" && invalid.Adviser(1, 5) == "local",
+            "Unknown or blank adviser modes must fall back to local.");
+        foreach (string mode in new[] { "both", "luna", "terra", "local" })
+        {
+            var explicitDefault = new FrontierLords.Rules(" default = " + mode.ToUpperInvariant() + " \r\n");
+            Require(explicitDefault.Adviser(1, 2) == mode, "Explicit default=" + mode + " override failed.");
+        }
+        var layered = new FrontierLords.Rules("default=both\nteam.2=terra\nseat.4=luna\nseat.5=local\n");
+        Require(layered.Adviser(1, 2) == "both" && layered.Adviser(2, 3) == "terra" &&
+            layered.Adviser(2, 4) == "luna" && layered.Adviser(2, 5) == "local",
+            "Explicit seat/team/default adviser override precedence failed.");
         var rules=new FrontierLords.Rules("default=local\nseat.4=luna\nseat.6=both\nteam.2.leader=2");
         Require(rules.Leader(2,new[]{2,4})==4 && rules.Leader(3,new[]{5,6})==6 &&
             rules.Adviser(2,4)=="luna" && rules.Adviser(3,6)=="both","Independent explicitly model-linked party leaders failed.");
         Require(rules.Leader(4,new[]{8,7})==7 && rules.Adviser(4,7)=="local" &&
             rules.Leader(0,new[]{8})==8,"Local or free-for-all leader selection failed.");
-        CheckSimulation(data, args[1], args[2]);
-        Captain.CheckAllyRelief();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CheckRecruitGuardrails(PlayerOrders actions)
+    {
+        foreach (int id in new[] { 22, 31, 70, 76, 78, 85 })
+            Require(PlayerOrders.IsRecruitable((Enums.eChimps)id), "Recruitable troop ID was rejected: " + id);
+        foreach (int id in new[] { 0, 21, 32, 39, 40, 58, 59, 60, 61, 69, 77, 86 })
+            Require(!PlayerOrders.IsRecruitable((Enums.eChimps)id), "Non-recruitable troop ID was accepted: " + id);
+        Require(!PlayerOrders.IsRecruitable(Enums.eChimps.CHIMP_TYPE_ARAB_BALLISTA),
+            "Fire ballista (ID 77) must not be accepted as a MakeTroop recruit.");
+
+        foreach (int badCount in new[] { -1, 0, 2, 4, 6, 10, 999, 1001 })
+        {
+            string param = null;
+            try { actions.Recruit(Enums.eChimps.CHIMP_TYPE_ARCHER, badCount); }
+            catch (ArgumentOutOfRangeException ex) { param = ex.ParamName; }
+            Require(param == "count", "Invalid recruit count was not rejected: " + badCount);
+        }
+        foreach (int badTroop in new[] { 21, 32, 39, 40, 69, 77, 86 })
+        {
+            foreach (int count in new[] { 1, 5, 1000 })
+            {
+                string param = null;
+                try { actions.Recruit((Enums.eChimps)badTroop, count); }
+                catch (ArgumentOutOfRangeException ex) { param = ex.ParamName; }
+                Require(param == "troop", "Invalid troop ID was not rejected: " + badTroop);
+            }
+        }
+        // Valid MakeTroop families and counts execute without throwing.
+        actions.Recruit(Enums.eChimps.CHIMP_TYPE_ARCHER, 1);
+        actions.Recruit(Enums.eChimps.CHIMP_TYPE_ARAB_BOW, 5);
+        actions.Recruit(Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER, 1000);
     }
 
     private static void Require(bool condition, string message)
@@ -134,6 +191,7 @@ internal static unsafe class GameApiProbe
         var simulation = OfflineSimulation.Start(1234);
         var board = new Battlefield();
         var actions = new PlayerOrders(1);
+        CheckRecruitGuardrails(actions);
         var granary = BuildOption.Find("granary");
         PlayerEconomy first = null, last = null;
         Building localKeep = null;

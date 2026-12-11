@@ -64,8 +64,8 @@ namespace Crusader.Game
 
             public string Adviser(int team,int leader)
             {
-                string mode=Value("seat."+leader,Value("team."+team,Value("default","both")));
-                return new[]{"both","luna","terra","local"}.Contains(mode) ? mode : "both";
+                string mode=Value("seat."+leader,Value("team."+team,Value("default","local")));
+                return new[]{"both","luna","terra","local"}.Contains(mode) ? mode : "local";
             }
         }
     }

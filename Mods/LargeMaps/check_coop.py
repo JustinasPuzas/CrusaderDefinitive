@@ -8,6 +8,9 @@ import sys
 import tempfile
 from landscapes import WIDE_LANDSCAPES
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from Shared.game import NO_WINDOW
+
 
 def check(size, folder, resume, landscape, seed):
     runner = [sys.executable, "-B", str(Path(__file__).with_name("play_wide.py")), "--coop-check",
@@ -18,7 +21,7 @@ def check(size, folder, resume, landscape, seed):
     host = subprocess.Popen(runner + ["--host", "--bind", "127.0.0.1", "--size", str(size), "--port", str(port),
                                       "--landscape", landscape, "--seed", str(seed)] +
                             (["--resume"] if resume else []), stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
+                            stderr=subprocess.STDOUT, text=True, creationflags=NO_WINDOW)
     ally = None
     def invite():
         for line in host.stdout:
@@ -30,7 +33,7 @@ def check(size, folder, resume, landscape, seed):
         try:
             code = reader.submit(invite).result(timeout=180)
             ally = subprocess.Popen(runner + ["--join", code], stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True)
+                                    stderr=subprocess.STDOUT, text=True, creationflags=NO_WINDOW)
             outputs = (host.communicate(timeout=350)[0], ally.communicate(timeout=60)[0])
             for output in outputs:
                 print(output, flush=True)
@@ -39,7 +42,8 @@ def check(size, folder, resume, landscape, seed):
         finally:
             for process in (host, ally):
                 if process and process.poll() is None:
-                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                                   capture_output=True, creationflags=NO_WINDOW)
                     process.wait()
 
 

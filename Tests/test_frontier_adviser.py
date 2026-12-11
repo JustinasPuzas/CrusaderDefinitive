@@ -16,8 +16,8 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 sys.path.insert(0, str(ROOT))
+from Shared.game import NO_WINDOW
 spec = importlib.util.spec_from_file_location("frontier_adviser", ROOT / "Mods/PlayerSkirmish/adviser.py")
 adviser = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(adviser)
@@ -201,6 +201,98 @@ class FrontierAdviserTest(unittest.TestCase):
             self.assertLess(time.monotonic()-started, 5)
         finally:
             timer.cancel()
+
+    def test_model_slugs_honor_environment_overrides_and_fallbacks(self):
+        commands = []
+
+        def fake_codex(command, message, folder, stop, timeout=90):
+            commands.append(command)
+            plan = dict(posture="fortify", focus="ranged", milestone="economy", reason="Env override check")
+            Path(command[command.index("-o")+1]).write_text(json.dumps(plan), encoding="utf-8")
+            event = json.dumps(dict(type="thread.started", thread_id=str(uuid.uuid4())))
+            return subprocess.CompletedProcess(command, 0, event, "")
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(adviser, "run_codex", fake_codex):
+            folder = Path(temp)
+            luna_state = observation(1, "luna")
+            terra_state = observation(2, "terra")
+            with mock.patch.dict(os.environ, {
+                "CRUSADER_ADVISER_MODEL_LUNA": "custom-luna-slug",
+                "CRUSADER_ADVISER_MODEL_TERRA": "custom-terra-slug",
+            }):
+                fresh_spec = importlib.util.spec_from_file_location("frontier_adviser_env", ROOT / "Mods/PlayerSkirmish/adviser.py")
+                fresh_mod = importlib.util.module_from_spec(fresh_spec)
+                fresh_spec.loader.exec_module(fresh_mod)
+                self.assertEqual(fresh_mod.MODELS["luna"], "custom-luna-slug")
+                self.assertEqual(fresh_mod.MODELS["terra"], "custom-terra-slug")
+
+                (folder/"state.json").write_text(json.dumps(luna_state))
+                self.assertTrue(adviser.relay_frontier("codex.exe", "luna", luna_state, folder, threading.Event()))
+                self.assertEqual(commands[-1][commands[-1].index("-m")+1], "custom-luna-slug")
+
+                (folder/"state.json").write_text(json.dumps(terra_state))
+                self.assertTrue(adviser.relay_frontier("codex.exe", "terra", terra_state, folder, threading.Event()))
+                self.assertEqual(commands[-1][commands[-1].index("-m")+1], "custom-terra-slug")
+
+            with mock.patch.dict(os.environ, {
+                "CRUSADER_ADVISER_MODEL_LUNA": "   ",
+                "CRUSADER_ADVISER_MODEL_TERRA": "",
+            }):
+                (folder/"state.json").write_text(json.dumps(luna_state))
+                self.assertTrue(adviser.relay_frontier("codex.exe", "luna", luna_state, folder, threading.Event()))
+                self.assertEqual(commands[-1][commands[-1].index("-m")+1], "gpt-6-luna")
+
+    def test_legacy_relay_blocks_silent_fork_by_default_and_allows_explicit_opt_in(self):
+        chat_id = str(uuid.uuid4())
+        live_id = str(uuid.uuid4())
+        state = dict(
+            match=uuid.uuid4().hex, tick=400, seat=1, phase="opening", posture="balanced", focus="balanced",
+            gold=500, food=40, wood=30, stone=20, population=24, housing=32, nearKeep=0,
+            terrain=["."*64]*64, mapLeft=0, mapTop=0, tileStep=8,
+            buildings=[[1, 40, 100, 100], [2, 40, 300, 300]], units=[], walls=[]
+        )
+        seen_modes = []
+        seen_models = []
+
+        def locked_codex(command, message, folder, stop, timeout=90):
+            mode = "fork" if "fork" in command else "resume"
+            seen_modes.append(mode)
+            seen_models.append(command[command.index("-m")+1])
+            if mode == "resume":
+                return subprocess.CompletedProcess(command, 1, "", "Error: thread already has an active writer")
+            plan = dict(posture="raid", focus="mobile", reason="Explicit opt-in fork succeeded")
+            Path(command[command.index("-o")+1]).write_text(json.dumps(plan), encoding="utf-8")
+            event = json.dumps(dict(type="thread.started", thread_id=live_id))
+            return subprocess.CompletedProcess(command, 0, event, "")
+
+        parser = adviser.build_parser()
+        self.assertFalse(parser.parse_args([]).allow_fork)
+        self.assertTrue(parser.parse_args(["--allow-fork"]).allow_fork)
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(adviser, "ROOT", Path(temp)), \
+                mock.patch.object(adviser, "run_codex", locked_codex), \
+                mock.patch.dict(os.environ, {"CRUSADER_ADVISER_MODEL_TERRA": "custom-terra-legacy"}):
+            folder = Path(temp) / state["match"]
+            folder.mkdir()
+            (folder/"state.json").write_text(json.dumps(state), encoding="utf-8")
+            session_file = Path(temp) / ("controller-" + chat_id + ".txt")
+
+            with self.assertRaises(RuntimeError) as ctx:
+                adviser.relay("codex.exe", chat_id, state, folder, threading.Event())
+            self.assertIn("--allow-fork", str(ctx.exception))
+            self.assertEqual(seen_modes, ["resume"])
+            self.assertEqual(seen_models, ["custom-terra-legacy"])
+            self.assertFalse(session_file.exists())
+            self.assertFalse((folder/"plan.json").exists())
+
+            seen_modes.clear()
+            seen_models.clear()
+            self.assertTrue(adviser.relay("codex.exe", chat_id, state, folder, threading.Event(), allow_fork=True))
+            self.assertEqual(seen_modes, ["resume", "fork"])
+            self.assertEqual(seen_models, ["custom-terra-legacy", "custom-terra-legacy"])
+            self.assertEqual(session_file.read_text(encoding="ascii"), live_id)
+            plan = json.loads((folder/"plan.json").read_text(encoding="utf-8"))
+            self.assertEqual((plan["posture"], plan["focus"]), ("raid", "mobile"))
 
     def test_controller_validates_and_replays_team_advice(self):
         from Shared.game import GAME_NAME, MANAGED, api_sources, find_game, framework_dir

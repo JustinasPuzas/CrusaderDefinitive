@@ -10,7 +10,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
-from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, find_game, framework_dir
+from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, api_sources, find_game, framework_dir
 
 
 def main():
@@ -53,7 +53,8 @@ def main():
         refs = [framework / "System.Web.Extensions.dll"]
         refs += [data / "Managed" / (name + ".dll") for name in MANAGED]
         cmd = [str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/optimize+", "/out:" + str(exe)]
-        subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(p) for p in api_sources(offline=True)] + [str(p) for p in sorted(HERE.glob("*.cs"))], check=True)
+        subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(p) for p in api_sources(offline=True)] + [str(p) for p in sorted(HERE.glob("*.cs"))],
+                       check=True, creationflags=NO_WINDOW)
         opponents = [("The Iron Warden", "Iron Gate"), ("The Kestrel", "Falcon Roost"), ("The Sapper", "Breach Yard")]
         for lord, castle in opponents[:args.opponents]:
             source = ROOT / "CustomLords/Hard Lords" / lord
@@ -71,7 +72,8 @@ def main():
         run = subprocess.run([str(exe), str(data), str(work), str(args.ticks), str(args.seed),
                               str(log) if args.report or args.replay else "", str(bool(args.replay)), str(args.interactive),
                               str(args.opponents),str(args.terra),str(args.war_chest),str(args.peace_minutes),
-                              args.map,str(not args.build_from_scratch),args.frontier or ""], cwd=work, env=environment)
+                              args.map,str(not args.build_from_scratch),args.frontier or ""],
+                             cwd=work, env=environment, creationflags=0 if args.interactive else NO_WINDOW)
         if run.returncode:
             return run.returncode
         if args.report:

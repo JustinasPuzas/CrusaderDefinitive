@@ -84,14 +84,24 @@ namespace Crusader.Game
             return E.DLL_MapAction((int)building.Mapper, x, y, 0, LocalSeat, true, false, 1);
         }
 
+        // Recruitable troop families accepted by GameActionCommand.MakeTroop:
+        //   22..31: Barracks (archer..knight), Engineer's Guild (ladderman, engineer), Tunneler's Guild (miner/tunneler).
+        //   70..76: Mercenary Post (Arab bow..fire thrower).
+        //   78..85: Bedouin Stockade (camel lancer..demolisher).
+        // ID 77 (CHIMP_TYPE_ARAB_BALLISTA / fire ballista) is excluded because the engine builds it as an
+        // engineer siege piece via GameActionCommand.EngBuild_ArabBallista + MAPPER_ARAB_BALLISTA, not MakeTroop.
+        public static bool IsRecruitable(Enums.eChimps troop)
+        {
+            int id = (int)troop;
+            return (id >= 22 && id <= 31) || (id >= 70 && id <= 76) || (id >= 78 && id <= 85);
+        }
+
         public void Recruit(Enums.eChimps troop, int count)
         {
             if (count != 1 && count != 5 && count != 1000) throw new ArgumentOutOfRangeException("count");
-            // Recruitable families in the barracks, mercenary post and Bedouin stockade.
-            int id = (int)troop;
-            if (!(id >= 22 && id <= 31 || id >= 70 && id <= 76 || id >= 78 && id <= 85))
+            if (!IsRecruitable(troop))
                 throw new ArgumentOutOfRangeException("troop");
-            E.DLL_GameAction((int)Enums.GameActionCommand.MakeTroop, count, id, 0);
+            E.DLL_GameAction((int)Enums.GameActionCommand.MakeTroop, count, (int)troop, 0);
         }
 
         public void Buy(Enums.Goods goods) { Trade(Enums.GameActionCommand.BuyGoods, goods); }

@@ -9,7 +9,7 @@ import tempfile
 import shutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, find_game, framework_dir
+from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, api_sources, find_game, framework_dir
 
 
 def wide_environment():
@@ -51,7 +51,7 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
         cached = cache / key.hexdigest()[:24] / "SixKeeps.exe"
         if cached.is_file():
             return cached
-    subprocess.run(args + [str(p) for p in shared_sources], check=True)
+    subprocess.run(args + [str(p) for p in shared_sources], check=True, creationflags=NO_WINDOW)
     if cache is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cached.parent) as stage:
@@ -155,7 +155,8 @@ def main():
                 print(f"\nEditor probe: {size}", flush=True)
             try:
                 result = subprocess.run(command, cwd=work,
-                                        capture_output=True, text=True, timeout=args.timeout)
+                                        capture_output=True, text=True, timeout=args.timeout,
+                                        creationflags=NO_WINDOW)
                 print(result.stdout, end="")
                 print(result.stderr, end="", file=sys.stderr)
                 print(f"Process exit code {result.returncode} (0x{result.returncode & 0xffffffff:08X})")
