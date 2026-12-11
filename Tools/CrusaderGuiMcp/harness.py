@@ -1,7 +1,9 @@
-"""Headless JSON-RPC stdio client harness and live synthetic-window smoke verifier."""
+"""Headless JSON-RPC stdio client harness and live native Win32 smoke verifier."""
 from __future__ import annotations
 
 import argparse
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
@@ -14,8 +16,10 @@ from typing import Any
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from Tools.CrusaderGuiMcp.allowlist import HARNESS_PROP_NAME, HARNESS_PROP_VALUE
     from Tools.CrusaderGuiMcp.png_codec import decode_png_rgb, inspect_png, is_blank_black_rgb
 else:
+    from .allowlist import HARNESS_PROP_NAME, HARNESS_PROP_VALUE
     from .png_codec import decode_png_rgb, inspect_png, is_blank_black_rgb
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -118,7 +122,7 @@ class McpStdioClient:
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "crusader-gui-mcp-harness", "version": "1.0.0"},
+                "clientInfo": {"name": "crusader-gui-mcp-harness", "version": "1.1.0"},
             },
         )
         self.notify("notifications/initialized")
@@ -134,106 +138,421 @@ class McpStdioClient:
         return is_error, payload
 
 
+def _rgb(r: int, g: int, b: int) -> int:
+    return (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16)
+
+
+def _signed16(val: int) -> int:
+    val &= 0xFFFF
+    return val - 0x10000 if val >= 0x8000 else val
+
+
 def run_live_smoke(screenshot_dir: Path | None = None) -> dict[str, Any]:
-    """Run live end-to-end smoke verification against real synthetic Win32 windows via stdio MCP."""
+    """Run live end-to-end smoke verification against native Win32 Unicode multi-child windows."""
     if os.name != "nt":
         raise RuntimeError("Live smoke verification requires Windows.")
-
-    import ctypes
-    import tkinter as tk
 
     out_dir = (screenshot_dir or Path(tempfile.mkdtemp(prefix="crusader-gui-mcp-smoke-"))).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Native Win32 constants
+    WS_OVERLAPPEDWINDOW = 0x00CF0000
+    WS_VISIBLE = 0x10000000
+    WS_CHILD = 0x40000000
+    WS_BORDER = 0x00800000
+    WS_EX_TOPMOST = 0x00000008
+    WS_EX_NOACTIVATE = 0x08000000
+    ES_AUTOHSCROLL = 0x0080
+    SW_SHOW = 5
+    SW_SHOWNOACTIVATE = 4
+    SW_HIDE = 0
+    WM_DESTROY = 0x0002
+    WM_PAINT = 0x000F
+    WM_KEYDOWN = 0x0100
+    WM_CHAR = 0x0102
+    WM_MOUSEMOVE = 0x0200
+    WM_LBUTTONDOWN = 0x0201
+    WM_LBUTTONUP = 0x0202
+    WM_APP_SHOW_OVERLAY = 0x8001
+    WM_APP_HIDE_OVERLAY = 0x8002
+    WM_APP_QUIT = 0x8003
+    MK_LBUTTON = 0x0001
+    DT_CENTER = 0x0001
+    DT_VCENTER = 0x0004
+    DT_SINGLELINE = 0x0020
+    TRANSPARENT = 1
+    FW_BOLD = 700
+
+    LRESULT = ctypes.c_ssize_t
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+    class WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HANDLE),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+            ("hIconSm", wintypes.HICON),
+        ]
+
+    class PAINTSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("hdc", wintypes.HDC),
+            ("fErase", wintypes.BOOL),
+            ("rcPaint", wintypes.RECT),
+            ("fRestore", wintypes.BOOL),
+            ("fIncUpdate", wintypes.BOOL),
+            ("rgbReserved", ctypes.c_byte * 32),
+        ]
+
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    g = ctypes.WinDLL("gdi32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    k.GetModuleHandleW.restype = wintypes.HMODULE
+    u.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+    u.RegisterClassExW.restype = wintypes.ATOM
+    u.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    u.UnregisterClassW.restype = wintypes.BOOL
+    u.AdjustWindowRectEx.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    u.AdjustWindowRectEx.restype = wintypes.BOOL
+    u.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    u.CreateWindowExW.restype = wintypes.HWND
+    u.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u.DefWindowProcW.restype = LRESULT
+    u.SetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.HANDLE]
+    u.SetPropW.restype = wintypes.BOOL
+    u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.ShowWindow.restype = wintypes.BOOL
+    u.UpdateWindow.argtypes = [wintypes.HWND]
+    u.UpdateWindow.restype = wintypes.BOOL
+    u.InvalidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
+    u.InvalidateRect.restype = wintypes.BOOL
+    u.DestroyWindow.argtypes = [wintypes.HWND]
+    u.DestroyWindow.restype = wintypes.BOOL
+    u.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    u.GetMessageW.restype = wintypes.BOOL
+    u.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    u.TranslateMessage.restype = wintypes.BOOL
+    u.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    u.DispatchMessageW.restype = LRESULT
+    u.PostQuitMessage.argtypes = [ctypes.c_int]
+    u.PostQuitMessage.restype = None
+    u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u.PostMessageW.restype = wintypes.BOOL
+    u.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u.SendMessageW.restype = LRESULT
+    u.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+    u.BeginPaint.restype = wintypes.HDC
+    u.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+    u.EndPaint.restype = wintypes.BOOL
+    u.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
+    u.FillRect.restype = ctypes.c_int
+    u.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT), wintypes.UINT]
+    u.DrawTextW.restype = ctypes.c_int
+    u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u.GetClientRect.restype = wintypes.BOOL
+    u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u.GetWindowTextLengthW.restype = ctypes.c_int
+    u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u.GetWindowTextW.restype = ctypes.c_int
+    g.CreateSolidBrush.argtypes = [wintypes.COLORREF]
+    g.CreateSolidBrush.restype = wintypes.HBRUSH
+    g.CreateFontW.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+    ]
+    g.CreateFontW.restype = wintypes.HFONT
+    g.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    g.SelectObject.restype = wintypes.HGDIOBJ
+    g.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    g.SetBkMode.restype = ctypes.c_int
+    g.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+    g.SetTextColor.restype = wintypes.COLORREF
+    g.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    g.DeleteObject.restype = wintypes.BOOL
+
     ready = threading.Event()
-    done = threading.Event()
+    overlay_changed = threading.Event()
     state: dict[str, Any] = {
         "allowlisted_hwnd": 0,
+        "child1_hwnd": 0,
+        "child2_hwnd": 0,
+        "edit_hwnd": 0,
         "denied_hwnd": 0,
-        "clicks": [],
-        "keys": [],
-        "chars": [],
+        "overlay_hwnd": 0,
+        "keys_vk": [],
+        "child1_downs": [],
+        "child1_moves": [],
+        "child1_ups": [],
+        "child2_events": [],
+        "edit_text": "",
         "error": None,
     }
 
     def _window_thread() -> None:
+        hinst = k.GetModuleHandleW(None)
+        main_cls = "CrusaderGuiMcpTestWindow"
+        child_cls = f"CrusaderGuiMcpTestChild_{os.getpid()}_{int(time.time() * 1000)}"
+        denied_cls = f"CrusaderGuiMcpDeniedWindow_{os.getpid()}_{int(time.time() * 1000)}"
+        overlay_cls = f"CrusaderGuiMcpOverlayWindow_{os.getpid()}_{int(time.time() * 1000)}"
+
+        def _paint_rect(hdc, left, top, right, bottom, color) -> None:
+            brush = g.CreateSolidBrush(color)
+            try:
+                rc = wintypes.RECT(left, top, right, bottom)
+                u.FillRect(hdc, ctypes.byref(rc), brush)
+            finally:
+                g.DeleteObject(brush)
+
+        def _draw_label(hdc, text, left, top, right, bottom, color, height=18, bold=False) -> None:
+            font = g.CreateFontW(
+                -height, 0, 0, 0, FW_BOLD if bold else 400, 0, 0, 0, 0, 0, 0, 0, 0, "Segoe UI"
+            )
+            old = g.SelectObject(hdc, font)
+            try:
+                g.SetBkMode(hdc, TRANSPARENT)
+                g.SetTextColor(hdc, color)
+                rc = wintypes.RECT(left, top, right, bottom)
+                u.DrawTextW(hdc, text, -1, ctypes.byref(rc), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+            finally:
+                g.SelectObject(hdc, old)
+                g.DeleteObject(font)
+
+        def _read_edit_text() -> str:
+            eh = state["edit_hwnd"]
+            if not eh:
+                return ""
+            n = u.GetWindowTextLengthW(eh)
+            if n <= 0:
+                return ""
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(eh, buf, n + 1)
+            return buf.value
+
+        def _main_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_PAINT:
+                ps = PAINTSTRUCT()
+                hdc = u.BeginPaint(hwnd, ctypes.byref(ps))
+                try:
+                    # Four colored quadrants behind the child controls
+                    _paint_rect(hdc, 0, 0, 240, 160, _rgb(192, 57, 43))
+                    _paint_rect(hdc, 240, 0, 480, 160, _rgb(39, 174, 96))
+                    _paint_rect(hdc, 0, 160, 240, 320, _rgb(41, 128, 185))
+                    _paint_rect(hdc, 240, 160, 480, 320, _rgb(243, 156, 18))
+                    _paint_rect(hdc, 16, 14, 464, 56, _rgb(15, 23, 42))
+                    status = (
+                        f"CrusaderGuiMcp Smoke | Keys={len(state['keys_vk'])} "
+                        f"Clicks={len(state['child1_downs'])} Text={_read_edit_text()}"
+                    )
+                    _draw_label(hdc, status, 16, 14, 464, 56, _rgb(248, 250, 252), height=16, bold=True)
+                finally:
+                    u.EndPaint(hwnd, ctypes.byref(ps))
+                return 0
+            if msg == WM_KEYDOWN:
+                state["keys_vk"].append(int(wparam))
+                u.InvalidateRect(hwnd, None, True)
+                return 0
+            if msg == WM_CHAR:
+                # Forward UTF-16 code units directly into the real Win32 Unicode EDIT control.
+                if state["edit_hwnd"]:
+                    u.SendMessageW(state["edit_hwnd"], WM_CHAR, wparam, lparam)
+                    state["edit_text"] = _read_edit_text()
+                u.InvalidateRect(hwnd, None, True)
+                return 0
+            if msg == WM_APP_SHOW_OVERLAY:
+                if state["overlay_hwnd"]:
+                    u.ShowWindow(state["overlay_hwnd"], SW_SHOWNOACTIVATE)
+                    u.UpdateWindow(state["overlay_hwnd"])
+                overlay_changed.set()
+                return 0
+            if msg == WM_APP_HIDE_OVERLAY:
+                if state["overlay_hwnd"]:
+                    u.ShowWindow(state["overlay_hwnd"], SW_HIDE)
+                overlay_changed.set()
+                return 0
+            if msg == WM_APP_QUIT:
+                if state["overlay_hwnd"]:
+                    u.DestroyWindow(state["overlay_hwnd"])
+                if state["denied_hwnd"]:
+                    u.DestroyWindow(state["denied_hwnd"])
+                u.DestroyWindow(hwnd)
+                return 0
+            if msg == WM_DESTROY:
+                u.PostQuitMessage(0)
+                return 0
+            return u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        def _child_proc(hwnd, msg, wparam, lparam):
+            is_c1 = int(hwnd) == state["child1_hwnd"]
+            if msg == WM_PAINT:
+                ps = PAINTSTRUCT()
+                hdc = u.BeginPaint(hwnd, ctypes.byref(ps))
+                try:
+                    rc = wintypes.RECT()
+                    u.GetClientRect(hwnd, ctypes.byref(rc))
+                    bg = _rgb(15, 23, 42) if is_c1 else _rgb(30, 41, 59)
+                    _paint_rect(hdc, rc.left, rc.top, rc.right, rc.bottom, bg)
+                    label = (
+                        f"Child 1 (Downs={len(state['child1_downs'])}, Ups={len(state['child1_ups'])})"
+                        if is_c1
+                        else f"Child 2 (Leaks={len(state['child2_events'])})"
+                    )
+                    _draw_label(hdc, label, rc.left, rc.top, rc.right, rc.bottom, _rgb(56, 189, 248), height=14, bold=True)
+                finally:
+                    u.EndPaint(hwnd, ctypes.byref(ps))
+                return 0
+            if msg in (WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_LBUTTONUP):
+                x = _signed16(lparam)
+                y = _signed16(lparam >> 16)
+                if is_c1:
+                    if msg == WM_LBUTTONDOWN:
+                        state["child1_downs"].append((x, y, int(wparam)))
+                    elif msg == WM_MOUSEMOVE:
+                        state["child1_moves"].append((x, y, int(wparam)))
+                    elif msg == WM_LBUTTONUP:
+                        state["child1_ups"].append((x, y, int(wparam)))
+                    u.InvalidateRect(hwnd, None, True)
+                else:
+                    state["child2_events"].append((msg, x, y, int(wparam)))
+                    u.InvalidateRect(hwnd, None, True)
+                return 0
+            return u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        def _simple_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_PAINT:
+                ps = PAINTSTRUCT()
+                hdc = u.BeginPaint(hwnd, ctypes.byref(ps))
+                try:
+                    rc = wintypes.RECT()
+                    u.GetClientRect(hwnd, ctypes.byref(rc))
+                    is_overlay = int(hwnd) == state["overlay_hwnd"]
+                    color = _rgb(236, 72, 153) if is_overlay else _rgb(71, 85, 105)
+                    _paint_rect(hdc, rc.left, rc.top, rc.right, rc.bottom, color)
+                    _draw_label(
+                        hdc,
+                        "TOPMOST OVERLAY" if is_overlay else "NON-ALLOWLISTED SPOOF",
+                        rc.left, rc.top, rc.right, rc.bottom, _rgb(255, 255, 255), height=14, bold=True,
+                    )
+                finally:
+                    u.EndPaint(hwnd, ctypes.byref(ps))
+                return 0
+            return u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        main_cb = WNDPROC(_main_proc)
+        child_cb = WNDPROC(_child_proc)
+        simple_cb = WNDPROC(_simple_proc)
+
         try:
-            root = tk.Tk()
-            root.title("[CrusaderGuiMcpTest] Live Smoke Harness")
-            root.geometry("480x320+120+120")
-            root.configure(bg="#1E293B")
+            for cls_name, cb in (
+                (main_cls, main_cb),
+                (child_cls, child_cb),
+                (denied_cls, simple_cb),
+                (overlay_cls, simple_cb),
+            ):
+                wc = WNDCLASSEXW()
+                wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+                wc.lpfnWndProc = cb
+                wc.hInstance = hinst
+                wc.lpszClassName = cls_name
+                u.RegisterClassExW(ctypes.byref(wc))
 
-            canvas = tk.Canvas(root, width=480, height=320, highlightthickness=0, bg="#1E293B")
-            canvas.pack(fill="both", expand=True)
-            # Four distinct colored quadrants for unambiguous visual/pixel verification.
-            canvas.create_rectangle(0, 0, 240, 160, fill="#C0392B", outline="")
-            canvas.create_rectangle(240, 0, 480, 160, fill="#27AE60", outline="")
-            canvas.create_rectangle(0, 160, 240, 320, fill="#2980B9", outline="")
-            canvas.create_rectangle(240, 160, 480, 320, fill="#F39C12", outline="")
-            canvas.create_rectangle(52, 48, 428, 272, fill="#0F172A", outline="#E2E8F0", width=3)
-            canvas.create_text(
-                240, 102, text="CrusaderGuiMcp Live Smoke", fill="#F8FAFC", font=("Segoe UI", 16, "bold")
+            adj = wintypes.RECT(0, 0, 480, 320)
+            u.AdjustWindowRectEx(ctypes.byref(adj), WS_OVERLAPPEDWINDOW, False, 0)
+            win_w = adj.right - adj.left
+            win_h = adj.bottom - adj.top
+
+            main_hwnd = int(
+                u.CreateWindowExW(
+                    0, main_cls, "[CrusaderGuiMcpTest] Live Smoke Harness",
+                    WS_OVERLAPPEDWINDOW, 120, 120, win_w, win_h,
+                    None, None, hinst, None,
+                )
             )
-            status_text = canvas.create_text(
-                240, 158, text="Keys: (none) | Typed: (none)", fill="#38BDF8", font=("Segoe UI", 12, "bold")
+            if not main_hwnd:
+                raise OSError(f"CreateWindowExW main failed (WinError {ctypes.get_last_error()})")
+            u.SetPropW(main_hwnd, HARNESS_PROP_NAME, ctypes.c_void_p(HARNESS_PROP_VALUE))
+
+            child1 = int(
+                u.CreateWindowExW(
+                    0, child_cls, "Child1", WS_CHILD | WS_VISIBLE | WS_BORDER,
+                    20, 74, 200, 160, main_hwnd, None, hinst, None,
+                )
             )
-            canvas.create_text(
-                240, 212, text="Allowlisted Test Window (PrintWindow + PostMessageW)", fill="#CBD5E1", font=("Segoe UI", 10)
+            child2 = int(
+                u.CreateWindowExW(
+                    0, child_cls, "Child2", WS_CHILD | WS_VISIBLE | WS_BORDER,
+                    260, 74, 200, 160, main_hwnd, None, hinst, None,
+                )
+            )
+            edit_hwnd = int(
+                u.CreateWindowExW(
+                    0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                    20, 256, 440, 38, main_hwnd, None, hinst, None,
+                )
             )
 
-            def _refresh_status() -> None:
-                keys_str = ",".join(state["keys"]) or "(none)"
-                chars_str = "".join(state["chars"]) or "(none)"
-                canvas.itemconfigure(status_text, text=f"Keys: {keys_str} | Typed: {chars_str}")
+            # Non-allowlisted window spoofing the Mod Loader title without a trusted loader receipt.
+            denied_hwnd = int(
+                u.CreateWindowExW(
+                    0, denied_cls, "Crusader Mod Loader",
+                    WS_OVERLAPPEDWINDOW, 660, 120, 260, 140,
+                    None, None, hinst, None,
+                )
+            )
 
-            def _on_click(event) -> None:
-                state["clicks"].append((int(event.x), int(event.y)))
-                _refresh_status()
+            # Always-on-top unrelated overlay window created hidden; shown during occlusion regression.
+            overlay_hwnd = int(
+                u.CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_NOACTIVATE, overlay_cls, "Unrelated Topmost Overlay",
+                    WS_OVERLAPPEDWINDOW, 180, 180, 220, 140,
+                    None, None, hinst, None,
+                )
+            )
 
-            def _on_key(event) -> None:
-                if event.char and event.char.isprintable():
-                    state["chars"].append(event.char)
-                elif event.keysym and event.keysym != "??":
-                    state["keys"].append(str(event.keysym))
-                _refresh_status()
+            state["allowlisted_hwnd"] = main_hwnd
+            state["child1_hwnd"] = child1
+            state["child2_hwnd"] = child2
+            state["edit_hwnd"] = edit_hwnd
+            state["denied_hwnd"] = denied_hwnd
+            state["overlay_hwnd"] = overlay_hwnd
 
-            canvas.bind("<Button-1>", _on_click)
-            root.bind_all("<Key>", _on_key)
-
-            # Second real window with a non-allowlisted title to prove live HWND allowlist rejection.
-            denied = tk.Toplevel(root)
-            denied.title("Private Desktop Notepad Mock - Do Not Allow")
-            denied.geometry("260x140+640+120")
-            tk.Label(denied, text="Non-allowlisted window").pack(padx=20, pady=40)
-
-            root.update_idletasks()
-            root.update()
-            denied.update_idletasks()
-            denied.update()
-
-            user32 = ctypes.windll.user32
-            state["allowlisted_hwnd"] = int(user32.GetParent(root.winfo_id()) or root.winfo_id())
-            state["denied_hwnd"] = int(user32.GetParent(denied.winfo_id()) or denied.winfo_id())
+            u.ShowWindow(main_hwnd, SW_SHOWNOACTIVATE)
+            u.UpdateWindow(main_hwnd)
+            u.ShowWindow(denied_hwnd, SW_SHOWNOACTIVATE)
+            u.UpdateWindow(denied_hwnd)
             ready.set()
 
-            while not done.is_set():
-                root.update()
-                time.sleep(0.02)
-
-            denied.destroy()
-            root.destroy()
+            msg = wintypes.MSG()
+            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                u.TranslateMessage(ctypes.byref(msg))
+                u.DispatchMessageW(ctypes.byref(msg))
         except Exception as exc:  # pragma: no cover - diagnostic capture
             state["error"] = repr(exc)
             ready.set()
+        finally:
+            for cls_name in (overlay_cls, denied_cls, child_cls, main_cls):
+                u.UnregisterClassW(cls_name, hinst)
 
     thread = threading.Thread(target=_window_thread, daemon=True)
     thread.start()
     if not ready.wait(timeout=10.0):
-        done.set()
-        raise RuntimeError("Timed out starting synthetic Tkinter smoke windows")
+        raise RuntimeError("Timed out starting native Win32 smoke windows")
     if state["error"]:
-        done.set()
-        raise RuntimeError(f"Synthetic window setup failed: {state['error']}")
+        raise RuntimeError(f"Native Win32 smoke setup failed: {state['error']}")
 
     report: dict[str, Any] = {}
     try:
@@ -246,10 +565,10 @@ def run_live_smoke(screenshot_dir: Path | None = None) -> dict[str, Any]:
             assert not err, listed
             hwnds_listed = [w["hwnd"] for w in listed["windows"]]
             assert state["allowlisted_hwnd"] in hwnds_listed, (
-                f"Allowlisted window 0x{state['allowlisted_hwnd']:08X} missing from {hwnds_listed}"
+                f"Allowlisted harness window missing from {hwnds_listed}"
             )
             assert state["denied_hwnd"] not in hwnds_listed, (
-                f"Non-allowlisted window 0x{state['denied_hwnd']:08X} leaked into list_game_windows!"
+                "Spoofed 'Crusader Mod Loader' window leaked into list_game_windows!"
             )
 
             target_win = next(w for w in listed["windows"] if w["hwnd"] == state["allowlisted_hwnd"])
@@ -258,7 +577,7 @@ def run_live_smoke(screenshot_dir: Path | None = None) -> dict[str, Any]:
             err, info = client.call_tool("get_window_info", {"window_id": window_id})
             assert not err and info["window"]["matched_rule"] == "test_harness", info
 
-            # Verify hard-rejection of real non-allowlisted HWND across info, screenshot, and input.
+            # 1. Hard-rejection of spoofed non-allowlisted HWND across info, capture, and input.
             err_info, denied_info = client.call_tool("get_window_info", {"window_id": state["denied_hwnd"]})
             assert err_info and denied_info["error"]["code"] == "ALLOWLIST_DENIED", denied_info
 
@@ -271,56 +590,120 @@ def run_live_smoke(screenshot_dir: Path | None = None) -> dict[str, Any]:
             )
             assert err_click and denied_click["error"]["code"] == "ALLOWLIST_DENIED", denied_click
 
-            # Exercise non-intrusive background keyboard & mouse input on allowlisted test window.
+            # 2. Real native Win32 background click on Child 1 (center of Child 1 is client (120, 154)).
+            err_bg_click, bg_click = client.call_tool(
+                "click",
+                {
+                    "window_id": window_id,
+                    "x": 120,
+                    "y": 154,
+                    "focus_policy": "background_message_only",
+                },
+            )
+            assert not err_bg_click and bg_click["delivery_method"] == "background_post_message", bg_click
+
+            # 3. Real native Win32 background drag starting in Child 1 (100, 140) and ending over Child 2 (360, 140).
+            err_drag, bg_drag = client.call_tool(
+                "drag",
+                {
+                    "window_id": window_id,
+                    "start_x": 100,
+                    "start_y": 140,
+                    "end_x": 360,
+                    "end_y": 140,
+                    "steps": 4,
+                    "duration_ms": 20,
+                    "hold_ms": 10,
+                    "focus_policy": "background_message_only",
+                },
+            )
+            assert not err_drag and bg_drag["delivery_method"] == "background_post_message", bg_drag
+
+            # 4. Real native Win32 background key (F8) + supplementary Unicode text ('OK🏰').
             err_key, bg_key = client.call_tool(
                 "press_key",
                 {"window_id": window_id, "key": "F8", "focus_policy": "background_message_only"},
             )
-            assert not err_key and bg_key["delivery_method"] == "background_post_message", bg_key
+            assert not err_key, bg_key
 
+            sample_unicode = "OK\U0001F3F0"
             err_type, bg_type = client.call_tool(
                 "type_text",
-                {"window_id": window_id, "text": "OK", "interval_ms": 10, "focus_policy": "background_message_only"},
-            )
-            assert not err_type and bg_type["characters_typed"] == 2, bg_type
-
-            err_bg, bg_click = client.call_tool(
-                "click",
                 {
                     "window_id": window_id,
-                    "x": 0.5,
-                    "y": 0.5,
-                    "coordinate_space": "normalized",
+                    "text": sample_unicode,
+                    "interval_ms": 5,
                     "focus_policy": "background_message_only",
                 },
             )
-            assert not err_bg and bg_click["delivery_method"] == "background_post_message", bg_click
-            time.sleep(0.2)
-            assert "F8" in state["keys"], f"Expected F8 key event in test window, got {state['keys']}"
-            assert "".join(state["chars"]) == "OK", f"Expected typed 'OK' in test window, got {state['chars']}"
+            assert not err_type and bg_type["characters_typed"] == len(sample_unicode), bg_type
+            time.sleep(0.25)
 
-            # Verify OS-escape hotkey rejection.
+            # Assert ACTUAL native Win32 control receipt!
+            assert len(state["child1_downs"]) == 2, f"Expected click+drag down on Child 1, got {state['child1_downs']}"
+            assert len(state["child1_ups"]) == 2, f"Expected click+drag release on Child 1, got {state['child1_ups']}"
+            drag_moves_with_mk = [m for m in state["child1_moves"] if (m[2] & MK_LBUTTON) == MK_LBUTTON]
+            assert len(drag_moves_with_mk) == 4, (
+                f"Expected 4 WM_MOUSEMOVE events with MK_LBUTTON on Child 1, got {state['child1_moves']}"
+            )
+            assert state["child2_events"] == [], (
+                f"Background drag leaked messages across child boundary into Child 2: {state['child2_events']}"
+            )
+            assert 0x77 in state["keys_vk"], f"Expected VK_F8 (0x77), got {state['keys_vk']}"
+            assert state["edit_text"] == sample_unicode, (
+                f"Expected Win32 EDIT control to receive exact UTF-16 '{sample_unicode!r}', got {state['edit_text']!r}"
+            )
+
+            # 5. Blocked OS-escape hotkey.
             err_hk, blocked_hk = client.call_tool(
                 "hotkey",
                 {"window_id": window_id, "keys": "Alt+Tab", "focus_policy": "background_message_only"},
             )
             assert err_hk and blocked_hk["error"]["code"] == "SHORTCUT_BLOCKED", blocked_hk
 
-            # Verify get_safety_status reflects recorded actions.
-            err_safety, safety_status = client.call_tool("get_safety_status", {})
-            assert not err_safety and safety_status["safety"]["total_session_actions"] >= 3, safety_status
+            # 6. Live always-on-top overlapping window occlusion regression!
+            overlay_changed.clear()
+            u.PostMessageW(state["allowlisted_hwnd"], WM_APP_SHOW_OVERLAY, 0, 0)
+            assert overlay_changed.wait(timeout=3.0)
+            time.sleep(0.15)
 
-            # Capture full PNG and cropped PNG via non-intrusive PrintWindow.
+            # Window-scoped PrintWindow MUST still succeed and capture ONLY the allowlisted window (zero overlay).
+            err_pw_occ, pw_occ_shot = client.call_tool(
+                "capture_screenshot",
+                {"window_id": window_id, "filename": "smoke_printwindow_under_overlay.png", "capture_mode": "print_window"},
+            )
+            assert not err_pw_occ, pw_occ_shot
+            _, _, occ_rgb = decode_png_rgb(Path(pw_occ_shot["path"]).read_bytes())
+            assert bytes((236, 72, 153)) not in occ_rgb, "Overlay pixels leaked into PrintWindow capture!"
+
+            # Foreground BitBlt MUST fail closed with WINDOW_OCCLUDED when always-on-top overlay overlaps client!
+            err_fg_occ, fg_occ_res = client.call_tool(
+                "capture_screenshot",
+                {
+                    "window_id": window_id,
+                    "filename": "smoke_should_fail_occluded.png",
+                    "capture_mode": "foreground_bitblt",
+                    "allow_foreground_fallback": True,
+                },
+            )
+            assert err_fg_occ and fg_occ_res["error"]["code"] == "WINDOW_OCCLUDED", fg_occ_res
+            assert not (out_dir / "smoke_should_fail_occluded.png").exists()
+
+            overlay_changed.clear()
+            u.PostMessageW(state["allowlisted_hwnd"], WM_APP_HIDE_OVERLAY, 0, 0)
+            assert overlay_changed.wait(timeout=3.0)
+            time.sleep(0.1)
+
+            # 7. Capture clean full PNG and cropped PNG via non-intrusive PrintWindow.
             err_full, full_shot = client.call_tool(
                 "capture_screenshot",
                 {"window_id": window_id, "filename": "smoke_full.png"},
             )
             assert not err_full, full_shot
-            full_path = Path(full_shot["path"])
-            full_bytes = full_path.read_bytes()
+            full_bytes = Path(full_shot["path"]).read_bytes()
             full_meta = inspect_png(full_bytes)
             fw, fh, frgb = decode_png_rgb(full_bytes)
-            assert fw == full_shot["width"] and fh == full_shot["height"]
+            assert (fw, fh) == (full_shot["width"], full_shot["height"])
             assert not is_blank_black_rgb(frgb), "Full smoke screenshot should not be blank black"
 
             err_crop, crop_shot = client.call_tool(
@@ -335,7 +718,10 @@ def run_live_smoke(screenshot_dir: Path | None = None) -> dict[str, Any]:
             assert not err_crop, crop_shot
             crop_bytes = Path(crop_shot["path"]).read_bytes()
             crop_meta = inspect_png(crop_bytes)
-            assert crop_meta["width"] == crop_shot["width"] and crop_meta["height"] == crop_shot["height"]
+            assert (crop_meta["width"], crop_meta["height"]) == (crop_shot["width"], crop_shot["height"])
+
+            err_safety, safety_status = client.call_tool("get_safety_status", {})
+            assert not err_safety and safety_status["safety"]["total_session_actions"] >= 4, safety_status
 
             report = {
                 "ok": True,
@@ -345,18 +731,29 @@ def run_live_smoke(screenshot_dir: Path | None = None) -> dict[str, Any]:
                 "allowlisted_window": {
                     "window_id": window_id,
                     "title": target_win["title"],
+                    "class_name": target_win["class_name"],
                     "dpi_scale": target_win["dpi_scale"],
                     "client_size": target_win["client_size"],
                 },
-                "denied_window_hwnd_hex": f"0x{state['denied_hwnd']:08X}",
+                "denied_spoof_hwnd_hex": f"0x{state['denied_hwnd']:08X}",
                 "allowlist_rejections_verified": {
                     "get_window_info": denied_info["error"]["code"],
                     "capture_screenshot": denied_shot["error"]["code"],
                     "click": denied_click["error"]["code"],
                 },
                 "blocked_hotkey_verified": blocked_hk["error"]["code"],
-                "background_keys_observed": list(state["keys"]),
-                "background_chars_observed": "".join(state["chars"]),
+                "native_win32_background_verified": {
+                    "child1_downs": len(state["child1_downs"]),
+                    "child1_ups": len(state["child1_ups"]),
+                    "child1_drag_moves_with_mk_lbutton": len(drag_moves_with_mk),
+                    "child2_boundary_leaks": len(state["child2_events"]),
+                    "keys_vk": list(state["keys_vk"]),
+                    "unicode_edit_text": state["edit_text"],
+                },
+                "occlusion_regression_verified": {
+                    "print_window_under_overlay_ok": not err_pw_occ,
+                    "foreground_bitblt_under_overlay_error": fg_occ_res["error"]["code"],
+                },
                 "safety_actions_recorded": safety_status["safety"]["total_session_actions"],
                 "full_screenshot": {
                     "path": full_shot["path"],
@@ -378,7 +775,8 @@ def run_live_smoke(screenshot_dir: Path | None = None) -> dict[str, Any]:
                 },
             }
     finally:
-        done.set()
+        if state["allowlisted_hwnd"]:
+            u.PostMessageW(state["allowlisted_hwnd"], WM_APP_QUIT, 0, 0)
         thread.join(timeout=5.0)
 
     return report
@@ -388,7 +786,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Local JSON-RPC stdio harness for CrusaderGuiMcp.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    smoke_p = sub.add_parser("smoke", help="Run live synthetic-window smoke verification.")
+    smoke_p = sub.add_parser("smoke", help="Run live native Win32 smoke verification.")
     smoke_p.add_argument("--screenshot-dir", type=Path, default=None)
 
     call_p = sub.add_parser("call", help="Send a single MCP tools/call over stdio.")

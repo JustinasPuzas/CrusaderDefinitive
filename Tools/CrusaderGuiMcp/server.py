@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import io
 import json
 from pathlib import Path
 import sys
@@ -25,7 +24,7 @@ else:
     from .win32_backend import Win32WindowBackend
 
 SERVER_NAME = "crusader-gui-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
@@ -60,7 +59,7 @@ _MOUSE_BUTTON_SCHEMA = {
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "list_game_windows",
-        "description": "List ONLY allowlisted Crusader DE, Crusader Mod Loader, and explicit test harness windows with stable handle IDs, PID, title, client rect, DPI scale, foreground/minimized state, and monitor info.",
+        "description": "List ONLY allowlisted Crusader DE, Crusader Mod Loader (bound to active launch receipt), and explicit test harness windows with stable handle IDs, PID, title, client rect, DPI scale, foreground/minimized state, and monitor info.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -87,7 +86,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "capture_screenshot",
-        "description": "Capture the client area or a cropped region of an allowlisted window into a PNG file. Prefers non-intrusive PrintWindow (PW_RENDERFULLCONTENT) and reports clearly if foreground capture is required for Direct3D/Unity frames.",
+        "description": "Capture the client area or a cropped region of an allowlisted window into a PNG file confined inside --screenshot-dir. Prefers non-intrusive window-scoped PrintWindow (PW_RENDERFULLCONTENT) and fails closed on occlusion or when foreground capture is required unless explicitly enabled.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -115,13 +114,13 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 },
                 "capture_mode": {
                     "type": "string",
-                    "enum": ["auto", "print_window", "wgc", "foreground_bitblt"],
+                    "enum": ["auto", "print_window", "foreground_bitblt"],
                     "default": "auto",
                 },
                 "allow_foreground_fallback": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Allow foreground BitBlt fallback if non-intrusive capture returns blank Direct3D output.",
+                    "description": "Allow isolated foreground BitBlt fallback (with strict Z-order occlusion and geometry stability checks) if PrintWindow returns blank Direct3D output.",
                 },
             },
             "required": ["window_id"],
@@ -150,7 +149,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "double_click",
-        "description": "Double-click at window-client coordinates inside an allowlisted window.",
+        "description": "Double-click at window-client coordinates inside an allowlisted window with live target revalidation on both clicks.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -205,7 +204,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "drag",
-        "description": "Drag between two window-client points inside an allowlisted window with focus-loss and kill-switch checks on every step.",
+        "description": "Drag between two window-client points inside an allowlisted window with live geometry, hit-target, focus-loss, and kill-switch checks on every step.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -287,7 +286,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "type_text",
-        "description": "Type Unicode text into an allowlisted window with configurable per-character delay.",
+        "description": "Type Unicode text (including supplementary UTF-16 characters) into an allowlisted window with configurable per-character delay.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -315,6 +314,29 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 )
 
 _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {tool["name"]: tool for tool in TOOL_DEFINITIONS}
+
+
+def _validate_object_schema(schema: dict[str, Any], value: dict[str, Any], *, context: str) -> None:
+    props = schema.get("properties", {})
+    if schema.get("additionalProperties") is False:
+        unknown = sorted(set(value.keys()) - set(props.keys()))
+        if unknown:
+            raise ValidationError(
+                f"Unexpected argument(s) for '{context}': {', '.join(unknown)}",
+                details={"context": context, "unknown_arguments": unknown},
+            )
+    missing = [req for req in schema.get("required", []) if req not in value or value[req] is None]
+    if missing:
+        raise ValidationError(
+            f"Missing required argument(s) for '{context}': {', '.join(missing)}",
+            details={"context": context, "missing_arguments": missing},
+        )
+    for key, sub_schema in props.items():
+        if key in value and value[key] is not None and sub_schema.get("type") == "object":
+            sub_val = value[key]
+            if not isinstance(sub_val, dict):
+                raise ValidationError(f"'{context}.{key}' must be a JSON object")
+            _validate_object_schema(sub_schema, sub_val, context=f"{context}.{key}")
 
 
 class McpServer:
@@ -347,19 +369,7 @@ class McpServer:
             raise ValidationError("'arguments' must be a JSON object")
 
         schema = _TOOL_SCHEMAS[tool_name]["inputSchema"]
-        allowed_keys = set(schema.get("properties", {}).keys())
-        unknown = sorted(set(parsed.keys()) - allowed_keys)
-        if unknown:
-            raise ValidationError(
-                f"Unexpected argument(s) for '{tool_name}': {', '.join(unknown)}",
-                details={"tool": tool_name, "unknown_arguments": unknown},
-            )
-        missing = [req for req in schema.get("required", []) if req not in parsed or parsed[req] is None]
-        if missing:
-            raise ValidationError(
-                f"Missing required argument(s) for '{tool_name}': {', '.join(missing)}",
-                details={"tool": tool_name, "missing_arguments": missing},
-            )
+        _validate_object_schema(schema, parsed, context=tool_name)
         return parsed
 
     def call_tool(self, tool_name: str, arguments: object) -> dict[str, Any]:
@@ -388,34 +398,58 @@ class McpServer:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return {
                 "jsonrpc": "2.0",
-                "id": message.get("id") if isinstance(message, dict) else None,
+                "id": None,
                 "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 request"},
             }
 
+        has_id = "id" in message
         msg_id = message.get("id")
-        is_notification = "id" not in message
         method = message.get("method")
-        params = message.get("params") or {}
+        params = message.get("params")
 
         if not isinstance(method, str) or not method:
-            if is_notification:
+            if not has_id:
                 return None
             return {
                 "jsonrpc": "2.0",
-                "id": msg_id,
+                "id": msg_id if isinstance(msg_id, (str, int)) and not isinstance(msg_id, bool) else None,
                 "error": {"code": -32600, "message": "Missing or invalid 'method'"},
             }
 
+        # Notifications MUST NOT include an 'id' and MUST NOT trigger request-only tool methods.
         if method == "notifications/initialized" or method.startswith("notifications/"):
-            return None
-
-        if method == "initialize":
-            if not isinstance(params, dict):
+            if has_id:
                 return {
                     "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "error": {"code": -32602, "message": "'params' must be an object"},
+                    "id": msg_id if isinstance(msg_id, (str, int)) and not isinstance(msg_id, bool) else None,
+                    "error": {"code": -32600, "message": f"Notification method '{method}' must not include 'id'"},
                 }
+            return None
+
+        # Per MCP JSON-RPC 2.0 specification, all request methods require a non-null string/integer 'id'.
+        if not has_id:
+            # One-way notification for a request-only method: reject with zero side effects and no null-ID reply.
+            return None
+        if msg_id is None or isinstance(msg_id, bool) or not isinstance(msg_id, (str, int)):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32600,
+                    "message": "MCP request 'id' must be a non-null string or integer",
+                },
+            }
+
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "'params' must be a JSON object"},
+            }
+
+        if method == "initialize":
             requested = params.get("protocolVersion")
             negotiated = (
                 requested
@@ -430,8 +464,8 @@ class McpServer:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                     "instructions": (
-                        "CrusaderGuiMcp enforces a strict HWND allowlist (Stronghold Crusader Definitive Edition, "
-                        "Crusader Mod Loader, and explicit test harness windows). Call list_game_windows first, "
+                        "CrusaderGuiMcp enforces a strict launch-identity HWND allowlist (Stronghold Crusader Definitive Edition, "
+                        "active Crusader Mod Loader sessions, and explicitly marked test harness windows). Call list_game_windows first, "
                         "prefer non-intrusive capture_screenshot, and respect focus_policy and kill-switch limits."
                     ),
                 },
@@ -448,11 +482,11 @@ class McpServer:
             }
 
         if method == "tools/call":
-            if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            if not isinstance(params.get("name"), str) or not params["name"]:
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
-                    "error": {"code": -32602, "message": "tools/call requires string 'name'"},
+                    "error": {"code": -32602, "message": "tools/call requires non-empty string 'name'"},
                 }
             tool_name = params["name"]
             arguments = params.get("arguments", {})
@@ -466,8 +500,6 @@ class McpServer:
                 }
             return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
-        if is_notification:
-            return None
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -561,6 +593,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Directory where captured PNG screenshots are saved (default: %%TEMP%%\\crusader-gui-mcp-screenshots).",
     )
     parser.add_argument(
+        "--game-exe",
+        type=Path,
+        default=None,
+        help="Optional explicit Stronghold Crusader Definitive Edition.exe path to pin for crusader_de.",
+    )
+    parser.add_argument(
+        "--loader-session-file",
+        type=Path,
+        default=None,
+        help="Optional override path for ModLoader/app.py active-window.json launch receipt.",
+    )
+    parser.add_argument(
         "--max-actions-per-window",
         type=int,
         default=30,
@@ -588,31 +632,69 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--allow-test-title-prefix",
         action="append",
         default=[],
-        help="Operator-configured extra test harness title prefix (immutable after startup).",
+        help="Operator-configured test harness title prefix (must be paired with --allow-test-class and --allow-test-process).",
     )
     parser.add_argument(
         "--allow-test-class",
         action="append",
         default=[],
-        help="Operator-configured extra test harness window class paired with --allow-test-title-prefix.",
+        help="Operator-configured test harness window class (must be paired with --allow-test-title-prefix and --allow-test-process).",
+    )
+    parser.add_argument(
+        "--allow-test-process",
+        action="append",
+        default=[],
+        help="Operator-configured test harness process executable basename (must be paired with --allow-test-title-prefix and --allow-test-class).",
+    )
+    parser.add_argument(
+        "--allow-test-pid",
+        action="append",
+        type=int,
+        default=[],
+        help="Optional PID pinning for the operator-configured test harness rule.",
     )
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
-    extra_rules: list[AllowlistRule] = []
-    if args.allow_test_title_prefix or args.allow_test_class:
-        extra_rules.append(
-            AllowlistRule(
-                name="operator_test_harness",
-                description="Operator-configured test harness rule from CLI startup flags",
-                title_prefixes=tuple(args.allow_test_title_prefix),
-                class_names=tuple(args.allow_test_class),
-            )
+def build_extra_test_rules(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[AllowlistRule]:
+    any_test_flag = bool(
+        args.allow_test_title_prefix
+        or args.allow_test_class
+        or args.allow_test_process
+        or args.allow_test_pid
+    )
+    if not any_test_flag:
+        return []
+    if not (args.allow_test_title_prefix and args.allow_test_class and args.allow_test_process):
+        parser.error(
+            "Operator test harness rules require all three flags: "
+            "--allow-test-title-prefix, --allow-test-class, and --allow-test-process."
         )
+    if any(pid <= 0 for pid in args.allow_test_pid):
+        parser.error("--allow-test-pid must be a positive integer.")
+    return [
+        AllowlistRule(
+            name="operator_test_harness",
+            description="Operator-configured test harness rule bound by title prefix, class, process, and harness identity",
+            title_prefixes=tuple(args.allow_test_title_prefix),
+            class_names=tuple(args.allow_test_class),
+            process_names=tuple(args.allow_test_process),
+            trusted_pids=tuple(args.allow_test_pid),
+            require_harness_marker=not bool(args.allow_test_pid),
+        )
+    ]
 
-    allowlist = WindowAllowlist(extra_rules=extra_rules)
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    extra_rules = build_extra_test_rules(args, parser)
+
+    allowlist = WindowAllowlist(
+        extra_rules=extra_rules,
+        expected_game_exe=args.game_exe,
+        loader_receipt_path=args.loader_session_file,
+    )
     safety = SafetyGuard(
         SafetyConfig(
             max_actions_per_window=args.max_actions_per_window,

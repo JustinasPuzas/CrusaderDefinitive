@@ -27,7 +27,6 @@ class MouseButton(str, Enum):
 class CaptureMode(str, Enum):
     AUTO = "auto"
     PRINT_WINDOW = "print_window"
-    WGC = "wgc"
     FOREGROUND_BITBLT = "foreground_bitblt"
 
 
@@ -45,6 +44,15 @@ class Rect:
     @property
     def height(self) -> int:
         return max(0, self.bottom - self.top)
+
+    def intersect(self, other: "Rect") -> "Rect | None":
+        left = max(self.left, other.left)
+        top = max(self.top, other.top)
+        right = min(self.right, other.right)
+        bottom = min(self.bottom, other.bottom)
+        if right <= left or bottom <= top:
+            return None
+        return Rect(left, top, right, bottom)
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -83,6 +91,28 @@ class MonitorInfo:
 
 
 @dataclass(frozen=True)
+class ProcessIdentity:
+    """Live OS process identity used to bind allowlist rules without PID recycling races."""
+
+    pid: int
+    process_path: str
+    creation_time: int
+
+
+@dataclass(frozen=True)
+class TrustedLoaderSession:
+    """Launch receipt written by ModLoader/app.py binding browser/dialog windows to the loader."""
+
+    loader_pid: int
+    loader_creation_time: int
+    loader_exe: str
+    browser_pid: int | None = None
+    browser_creation_time: int | None = None
+    browser_exe: str = ""
+    window_title: str = "Crusader Mod Loader"
+
+
+@dataclass(frozen=True)
 class RawWindowRecord:
     """Live Win32 window snapshot returned by a WindowBackend."""
 
@@ -99,6 +129,10 @@ class RawWindowRecord:
     is_maximized: bool
     is_foreground: bool
     monitor: MonitorInfo | None = None
+    process_path: str = ""
+    process_creation_time: int = 0
+    parent_pid: int = 0
+    has_harness_marker: bool = False
 
     @property
     def dpi_scale(self) -> float:
@@ -115,6 +149,10 @@ class AllowlistRule:
     title_prefixes: tuple[str, ...] = ()
     class_names: tuple[str, ...] = ()
     process_names: tuple[str, ...] = ()
+    require_game_install: bool = False
+    require_loader_session: bool = False
+    require_harness_marker: bool = False
+    trusted_pids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

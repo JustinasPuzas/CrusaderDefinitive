@@ -105,6 +105,13 @@ def resolve_crop_region(
     if dpi_scale <= 0 or not math.isfinite(dpi_scale):
         raise CoordinateError(f"Invalid DPI scale {dpi_scale!r}")
 
+    allowed_fields = {"x", "y", "width", "height"}
+    extra_fields = sorted(set(region.keys()) - allowed_fields)
+    if extra_fields:
+        raise CoordinateError(
+            f"Unexpected key(s) in 'region': {', '.join(extra_fields)}",
+            details={"unknown_fields": extra_fields},
+        )
     for field in ("x", "y", "width", "height"):
         if field not in region:
             raise CoordinateError(f"'region.{field}' is required")

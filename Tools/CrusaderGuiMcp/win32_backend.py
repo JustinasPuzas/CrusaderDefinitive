@@ -5,14 +5,22 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
-import sys
 import time
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 
+from .allowlist import HARNESS_PROP_NAME, HARNESS_PROP_VALUE
 from .coordinates import screen_to_virtual_desktop_abs
 from .errors import CaptureError, WindowNotFoundError
 from .keys import KeySpec
-from .models import CapturedFrame, CaptureMode, MonitorInfo, MouseButton, RawWindowRecord, Rect
+from .models import (
+    CapturedFrame,
+    CaptureMode,
+    MonitorInfo,
+    MouseButton,
+    ProcessIdentity,
+    RawWindowRecord,
+    Rect,
+)
 from .png_codec import bgra_to_rgb, is_blank_black_rgb
 
 
@@ -24,11 +32,15 @@ class WindowBackend(Protocol):
 
     def get_window_record(self, hwnd: int) -> RawWindowRecord | None: ...
 
+    def get_process_identity(self, pid: int) -> ProcessIdentity | None: ...
+
     def get_foreground_hwnd(self) -> int: ...
 
     def activate_window(self, hwnd: int, timeout_ms: int = 500) -> bool: ...
 
     def get_root_hwnd_at_point(self, screen_x: int, screen_y: int) -> int: ...
+
+    def find_occluding_window(self, hwnd: int, target_rect: Rect) -> tuple[int, Rect] | None: ...
 
     def get_virtual_screen_rect(self) -> Rect: ...
 
@@ -38,19 +50,38 @@ class WindowBackend(Protocol):
         *,
         mode: CaptureMode,
         allow_foreground_fallback: bool,
+        on_before_activate: Callable[[], None] | None = None,
     ) -> CapturedFrame: ...
 
     def send_mouse_move(self, screen_x: int, screen_y: int) -> None: ...
 
     def send_mouse_button(self, button: MouseButton, *, down: bool) -> None: ...
 
+    def send_mouse_move_and_button(
+        self, screen_x: int, screen_y: int, button: MouseButton, *, down: bool
+    ) -> None: ...
+
     def send_mouse_wheel(self, delta_detents: int, *, horizontal: bool = False) -> None: ...
+
+    def send_mouse_move_and_wheel(
+        self, screen_x: int, screen_y: int, delta_detents: int, *, horizontal: bool = False
+    ) -> None: ...
 
     def send_key(self, key: KeySpec, *, down: bool) -> None: ...
 
     def send_unicode_char(self, ch: str) -> None: ...
 
-    def post_mouse_move(self, hwnd: int, client_x: int, client_y: int) -> None: ...
+    def resolve_background_target(self, hwnd: int, client_x: int, client_y: int) -> int: ...
+
+    def post_mouse_move(
+        self,
+        hwnd: int,
+        client_x: int,
+        client_y: int,
+        *,
+        held_button: MouseButton | None = None,
+        target_hwnd: int | None = None,
+    ) -> None: ...
 
     def post_mouse_button(
         self,
@@ -61,6 +92,7 @@ class WindowBackend(Protocol):
         *,
         down: bool,
         double_click: bool = False,
+        target_hwnd: int | None = None,
     ) -> None: ...
 
     def post_mouse_wheel(
@@ -92,13 +124,18 @@ DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
 PROCESS_PER_MONITOR_DPI_AWARE = 2
 MDT_EFFECTIVE_DPI = 0
 
-# Window / monitor flags
+# Window / monitor / Z-order flags
 MONITOR_DEFAULTTONEAREST = 2
 MONITORINFOF_PRIMARY = 1
 GA_ROOT = 2
+GW_HWNDPREV = 3
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+WS_EX_LAYERED = 0x00080000
+LWA_ALPHA = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
-SW_SHOW = 5
 CWP_SKIPINVISIBLE = 0x0001
 CWP_SKIPDISABLED = 0x0002
 CWP_SKIPTRANSPARENT = 0x0004
@@ -113,7 +150,6 @@ SM_CYVIRTUALSCREEN = 79
 PW_CLIENTONLY = 0x00000001
 PW_RENDERFULLCONTENT = 0x00000002
 SRCCOPY = 0x00CC0020
-CAPTUREBLT = 0x40000000
 BI_RGB = 0
 DIB_RGB_COLORS = 0
 
@@ -160,6 +196,19 @@ WM_MOUSEHWHEEL = 0x020E
 MK_LBUTTON = 0x0001
 MK_RBUTTON = 0x0002
 MK_MBUTTON = 0x0010
+
+_BUTTON_MK_FLAG: dict[MouseButton, int] = {
+    MouseButton.LEFT: MK_LBUTTON,
+    MouseButton.RIGHT: MK_RBUTTON,
+    MouseButton.MIDDLE: MK_MBUTTON,
+}
+
+
+class FILETIME(ctypes.Structure):
+    _fields_ = [
+        ("dwLowDateTime", wintypes.DWORD),
+        ("dwHighDateTime", wintypes.DWORD),
+    ]
 
 
 class MONITORINFOEXW(ctypes.Structure):
@@ -312,6 +361,19 @@ class Win32WindowBackend:
         u.GetForegroundWindow.restype = wintypes.HWND
         u.SetForegroundWindow.argtypes = [wintypes.HWND]
         u.SetForegroundWindow.restype = wintypes.BOOL
+        u.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetWindow.restype = wintypes.HWND
+        u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.GetWindowLongW.restype = wintypes.LONG
+        u.GetLayeredWindowAttributes.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.COLORREF),
+            ctypes.POINTER(ctypes.c_ubyte),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        u.GetLayeredWindowAttributes.restype = wintypes.BOOL
+        u.GetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+        u.GetPropW.restype = wintypes.HANDLE
         u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
         u.GetWindowTextLengthW.restype = ctypes.c_int
         u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -410,6 +472,14 @@ class Win32WindowBackend:
             ctypes.POINTER(wintypes.DWORD),
         ]
         k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+        ]
+        k.GetProcessTimes.restype = wintypes.BOOL
         k.CloseHandle.argtypes = [wintypes.HANDLE]
         k.CloseHandle.restype = wintypes.BOOL
 
@@ -454,18 +524,31 @@ class Win32WindowBackend:
         except OSError:
             pass
 
-    def _get_process_name(self, pid: int) -> str:
+    def get_process_identity(self, pid: int) -> ProcessIdentity | None:
         if pid <= 0:
-            return ""
+            return None
         handle = self._kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
-            return ""
+            return None
         try:
             size = wintypes.DWORD(1024)
             buf = ctypes.create_unicode_buffer(size.value)
+            path = ""
             if self._kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                return Path(buf.value).name
-            return ""
+                path = buf.value
+            created, exited, kernel, user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+            creation_time = 0
+            if self._kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(created),
+                ctypes.byref(exited),
+                ctypes.byref(kernel),
+                ctypes.byref(user),
+            ):
+                creation_time = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+            if not path and creation_time <= 0:
+                return None
+            return ProcessIdentity(pid=pid, process_path=path, creation_time=creation_time)
         finally:
             self._kernel32.CloseHandle(handle)
 
@@ -477,6 +560,62 @@ class Win32WindowBackend:
             hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
         )
         return hr == 0 and cloaked.value != 0
+
+    def _get_visual_frame_rect(self, hwnd: int) -> Rect:
+        if self._dwmapi is not None and hasattr(self._dwmapi, "DwmGetWindowAttribute"):
+            rc = wintypes.RECT()
+            hr = self._dwmapi.DwmGetWindowAttribute(
+                hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rc), ctypes.sizeof(rc)
+            )
+            if hr == 0 and rc.right > rc.left and rc.bottom > rc.top:
+                return Rect(rc.left, rc.top, rc.right, rc.bottom)
+        rc = wintypes.RECT()
+        self._user32.GetWindowRect(hwnd, ctypes.byref(rc))
+        return Rect(rc.left, rc.top, rc.right, rc.bottom)
+
+    def _is_fully_transparent_layered(self, hwnd: int) -> bool:
+        exstyle = int(self._user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+        if not (exstyle & WS_EX_LAYERED):
+            return False
+        cr = wintypes.COLORREF(0)
+        alpha = ctypes.c_ubyte(255)
+        flags = wintypes.DWORD(0)
+        if self._user32.GetLayeredWindowAttributes(
+            hwnd, ctypes.byref(cr), ctypes.byref(alpha), ctypes.byref(flags)
+        ):
+            if (flags.value & LWA_ALPHA) and alpha.value == 0:
+                return True
+        return False
+
+    def find_occluding_window(
+        self, hwnd: int, target_rect: Rect, *, topmost_only: bool = False
+    ) -> tuple[int, Rect] | None:
+        """Walk Z-order above hwnd (including WS_EX_TOPMOST) and return any visible overlapping window."""
+        if target_rect.width <= 0 or target_rect.height <= 0:
+            return None
+        cur = int(self._user32.GetWindow(hwnd, GW_HWNDPREV) or 0)
+        visited: set[int] = {int(hwnd)}
+        steps = 0
+        while cur and cur not in visited and steps < 4096:
+            visited.add(cur)
+            steps += 1
+            if (
+                self._user32.IsWindowVisible(cur)
+                and not self._user32.IsIconic(cur)
+                and not self._is_cloaked(cur)
+                and not self._is_fully_transparent_layered(cur)
+            ):
+                if topmost_only:
+                    exstyle = int(self._user32.GetWindowLongW(cur, GWL_EXSTYLE))
+                    if not (exstyle & WS_EX_TOPMOST):
+                        cur = int(self._user32.GetWindow(cur, GW_HWNDPREV) or 0)
+                        continue
+                other_rect = self._get_visual_frame_rect(cur)
+                overlap = target_rect.intersect(other_rect)
+                if overlap is not None:
+                    return cur, overlap
+            cur = int(self._user32.GetWindow(cur, GW_HWNDPREV) or 0)
+        return None
 
     def _get_monitor_info(self, hwnd: int, fallback_dpi: int) -> MonitorInfo | None:
         hmon = self._user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
@@ -524,7 +663,13 @@ class Win32WindowBackend:
         pid_dword = wintypes.DWORD(0)
         self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_dword))
         pid = int(pid_dword.value)
-        process_name = self._get_process_name(pid)
+        proc_id = self.get_process_identity(pid)
+        process_path = proc_id.process_path if proc_id is not None else ""
+        process_name = Path(process_path).name if process_path else ""
+        process_creation_time = proc_id.creation_time if proc_id is not None else 0
+
+        prop_val = int(self._user32.GetPropW(hwnd, HARNESS_PROP_NAME) or 0)
+        has_harness_marker = prop_val == HARNESS_PROP_VALUE
 
         win_rc = wintypes.RECT()
         self._user32.GetWindowRect(hwnd, ctypes.byref(win_rc))
@@ -564,6 +709,9 @@ class Win32WindowBackend:
             is_maximized=is_maximized,
             is_foreground=(fg == int(hwnd)),
             monitor=monitor,
+            process_path=process_path,
+            process_creation_time=process_creation_time,
+            has_harness_marker=has_harness_marker,
         )
 
     def enumerate_windows(self) -> list[RawWindowRecord]:
@@ -613,7 +761,6 @@ class Win32WindowBackend:
         return Rect(left, top, left + max(1, width), top + max(1, height))
 
     def supports_wgc(self) -> bool:
-        # Pure-stdlib backend does not load WinRT/Direct3D11 projections directly.
         return False
 
     def _capture_with_dib(self, width: int, height: int, draw_fn) -> bytes | None:
@@ -688,14 +835,78 @@ class Win32WindowBackend:
             return None
         return _crop_bgra(full, ww, wh, ox, oy, cw, ch)
 
-    def _try_foreground_bitblt(self, record: RawWindowRecord) -> bytes | None:
-        c = record.client_rect
-        return self._capture_with_dib(
+    def _try_isolated_foreground_bitblt(self, hwnd: int, *, focus_changed: bool) -> CapturedFrame:
+        """Capture foreground client rect only if live geometry is stable and completely unobstructed."""
+        before = self.get_window_record(hwnd)
+        if before is None or not before.is_visible or before.is_minimized:
+            raise CaptureError(
+                f"Window 0x{hwnd:08X} became unavailable before foreground capture.",
+                code="WINDOW_GEOMETRY_CHANGED",
+            )
+        if self.get_foreground_hwnd() != hwnd:
+            raise CaptureError(
+                f"Window 0x{hwnd:08X} is not foreground; refusing desktop BitBlt.",
+                details={"foreground_required": True, "is_foreground": False},
+            )
+        c = before.client_rect
+        if c.width <= 0 or c.height <= 0:
+            raise CaptureError(f"Window client area is empty ({c.width}x{c.height})")
+
+        occ_before = self.find_occluding_window(hwnd, c)
+        if occ_before is not None:
+            occ_hwnd, overlap = occ_before
+            raise CaptureError(
+                f"Foreground capture blocked: allowlisted window 0x{hwnd:08X} is occluded by "
+                f"overlapping window 0x{occ_hwnd:08X}. Refusing to capture unrelated desktop pixels.",
+                code="WINDOW_OCCLUDED",
+                details={
+                    "occluding_hwnd_hex": f"0x{occ_hwnd:08X}",
+                    "overlap_rect": overlap.to_dict(),
+                },
+            )
+
+        bgra = self._capture_with_dib(
             c.width,
             c.height,
             lambda sdc, mdc: bool(
-                self._gdi32.BitBlt(mdc, 0, 0, c.width, c.height, sdc, c.left, c.top, SRCCOPY | CAPTUREBLT)
+                self._gdi32.BitBlt(mdc, 0, 0, c.width, c.height, sdc, c.left, c.top, SRCCOPY)
             ),
+        )
+        if bgra is None:
+            raise CaptureError("Foreground BitBlt capture failed.")
+
+        # Post-capture verification: discard pixels if window moved, resized, lost focus, or became occluded.
+        after = self.get_window_record(hwnd)
+        if (
+            after is None
+            or not after.is_visible
+            or after.is_minimized
+            or after.client_rect != c
+            or self.get_foreground_hwnd() != hwnd
+        ):
+            raise CaptureError(
+                f"Window 0x{hwnd:08X} moved, resized, or lost focus during foreground capture; discarded frame.",
+                code="WINDOW_GEOMETRY_CHANGED",
+            )
+        occ_after = self.find_occluding_window(hwnd, after.client_rect)
+        if occ_after is not None:
+            occ_hwnd, overlap = occ_after
+            raise CaptureError(
+                f"An overlapping window (0x{occ_hwnd:08X}) appeared over 0x{hwnd:08X} during capture; discarded frame.",
+                code="WINDOW_OCCLUDED",
+                details={
+                    "occluding_hwnd_hex": f"0x{occ_hwnd:08X}",
+                    "overlap_rect": overlap.to_dict(),
+                },
+            )
+
+        return CapturedFrame(
+            width=c.width,
+            height=c.height,
+            bgra=bgra,
+            method="foreground_bitblt",
+            foreground_required=True,
+            focus_changed=focus_changed,
         )
 
     def capture_window(
@@ -704,17 +915,12 @@ class Win32WindowBackend:
         *,
         mode: CaptureMode,
         allow_foreground_fallback: bool,
+        on_before_activate: Callable[[], None] | None = None,
     ) -> CapturedFrame:
-        w, h = record.client_rect.width, record.client_rect.height
+        live = self.get_window_record(record.hwnd) or record
+        w, h = live.client_rect.width, live.client_rect.height
         if w <= 0 or h <= 0:
             raise CaptureError(f"Window client area is empty ({w}x{h})")
-
-        if mode == CaptureMode.WGC:
-            raise CaptureError(
-                "Windows Graphics Capture (WGC) is not available in the zero-dependency stdlib backend. "
-                "Use capture_mode='auto' or 'print_window' (non-intrusive), or 'foreground_bitblt' for exclusive Direct3D frames.",
-                details={"wgc_available": False, "foreground_required": True},
-            )
 
         if mode in (CaptureMode.AUTO, CaptureMode.PRINT_WINDOW):
             blank_candidate: tuple[bytes, str] | None = None
@@ -722,7 +928,7 @@ class Win32WindowBackend:
                 ("print_window_client", self._try_print_window_client),
                 ("print_window_window", self._try_print_window_full),
             ):
-                bgra = fn(record)
+                bgra = fn(live)
                 if bgra is None:
                     continue
                 rgb_probe = bgra_to_rgb(bgra, w, h)
@@ -750,7 +956,7 @@ class Win32WindowBackend:
                         focus_changed=False,
                         warning=(
                             "Non-intrusive PrintWindow returned an all-black frame (typical of Direct3D/Unity swapchains). "
-                            "Bring the allowlisted window to the foreground or pass allow_foreground_fallback=true."
+                            "Ensure the allowlisted window is unobstructed in the foreground and pass allow_foreground_fallback=true."
                         ),
                     )
                 raise CaptureError(
@@ -758,54 +964,45 @@ class Win32WindowBackend:
                     details={"foreground_required": True},
                 )
 
-            # mode == AUTO and PrintWindow failed or returned blank black frame.
-            already_fg = self.get_foreground_hwnd() == record.hwnd
-            if already_fg:
-                bgra = self._try_foreground_bitblt(record)
-                if bgra is not None:
-                    return CapturedFrame(
-                        width=w,
-                        height=h,
-                        bgra=bgra,
-                        method="foreground_bitblt",
-                        foreground_required=True,
-                        focus_changed=False,
-                        warning=(
-                            "PrintWindow returned blank/unsupported content; captured via foreground BitBlt without changing focus."
-                        ),
-                    )
+            # mode == AUTO: NEVER silently read desktop DC when allow_foreground_fallback is False.
+            if not allow_foreground_fallback:
+                raise CaptureError(
+                    "Window-scoped PrintWindow could not isolate a non-blank frame (typical for Direct3D/Unity swapchains). "
+                    "Refusing desktop BitBlt fallback unless allow_foreground_fallback=true is explicitly passed.",
+                    details={
+                        "foreground_required": True,
+                        "is_foreground": self.get_foreground_hwnd() == live.hwnd,
+                        "wgc_available": self.supports_wgc(),
+                    },
+                )
 
-            if allow_foreground_fallback:
-                focus_changed = not already_fg
-                if focus_changed and not self.activate_window(record.hwnd):
+            already_fg = self.get_foreground_hwnd() == live.hwnd
+            focus_changed = False
+            if not already_fg:
+                top_occ = self.find_occluding_window(live.hwnd, live.client_rect, topmost_only=True)
+                if top_occ is not None:
+                    occ_hwnd, overlap = top_occ
+                    raise CaptureError(
+                        f"Foreground capture blocked: allowlisted window 0x{live.hwnd:08X} is occluded by "
+                        f"always-on-top window 0x{occ_hwnd:08X}. Refusing focus change and desktop capture.",
+                        code="WINDOW_OCCLUDED",
+                        details={
+                            "occluding_hwnd_hex": f"0x{occ_hwnd:08X}",
+                            "overlap_rect": overlap.to_dict(),
+                        },
+                    )
+                if on_before_activate is not None:
+                    on_before_activate()
+                if not self.activate_window(live.hwnd):
                     raise CaptureError(
                         "Foreground capture is required for this Direct3D/Unity window, but Windows denied focus activation.",
                         details={"foreground_required": True, "focus_changed": False},
                     )
-                bgra = self._try_foreground_bitblt(record)
-                if bgra is not None:
-                    return CapturedFrame(
-                        width=w,
-                        height=h,
-                        bgra=bgra,
-                        method="foreground_bitblt",
-                        foreground_required=True,
-                        focus_changed=focus_changed,
-                    )
-
-            raise CaptureError(
-                "Non-intrusive PrintWindow could not capture a non-blank frame (typical for Direct3D/Unity windows), "
-                "and foreground capture is disabled or the window is not foreground. "
-                "Focus the allowlisted window or pass allow_foreground_fallback=true.",
-                details={
-                    "foreground_required": True,
-                    "is_foreground": already_fg,
-                    "wgc_available": self.supports_wgc(),
-                },
-            )
+                focus_changed = True
+            return self._try_isolated_foreground_bitblt(live.hwnd, focus_changed=focus_changed)
 
         # Explicit FOREGROUND_BITBLT mode
-        already_fg = self.get_foreground_hwnd() == record.hwnd
+        already_fg = self.get_foreground_hwnd() == live.hwnd
         focus_changed = False
         if not already_fg:
             if not allow_foreground_fallback:
@@ -814,24 +1011,28 @@ class Win32WindowBackend:
                     "(or set allow_foreground_fallback=true).",
                     details={"foreground_required": True, "is_foreground": False},
                 )
-            if not self.activate_window(record.hwnd):
+            top_occ = self.find_occluding_window(live.hwnd, live.client_rect, topmost_only=True)
+            if top_occ is not None:
+                occ_hwnd, overlap = top_occ
+                raise CaptureError(
+                    f"Foreground capture blocked: allowlisted window 0x{live.hwnd:08X} is occluded by "
+                    f"always-on-top window 0x{occ_hwnd:08X}. Refusing focus change and desktop capture.",
+                    code="WINDOW_OCCLUDED",
+                    details={
+                        "occluding_hwnd_hex": f"0x{occ_hwnd:08X}",
+                        "overlap_rect": overlap.to_dict(),
+                    },
+                )
+            if on_before_activate is not None:
+                on_before_activate()
+            if not self.activate_window(live.hwnd):
                 raise CaptureError(
                     "Windows denied foreground activation for foreground_bitblt capture.",
                     details={"foreground_required": True, "focus_changed": False},
                 )
             focus_changed = True
 
-        bgra = self._try_foreground_bitblt(record)
-        if bgra is None:
-            raise CaptureError("Foreground BitBlt capture failed.")
-        return CapturedFrame(
-            width=w,
-            height=h,
-            bgra=bgra,
-            method="foreground_bitblt",
-            foreground_required=True,
-            focus_changed=focus_changed,
-        )
+        return self._try_isolated_foreground_bitblt(live.hwnd, focus_changed=focus_changed)
 
     def _send_inputs(self, inputs: list[INPUT]) -> None:
         if not inputs:
@@ -842,7 +1043,7 @@ class Win32WindowBackend:
             err = ctypes.get_last_error()
             raise OSError(f"SendInput delivered {sent}/{len(inputs)} events (WinError {err})")
 
-    def send_mouse_move(self, screen_x: int, screen_y: int) -> None:
+    def _make_mouse_move_input(self, screen_x: int, screen_y: int) -> INPUT:
         virt = self.get_virtual_screen_rect()
         vx, vy = screen_to_virtual_desktop_abs(screen_x, screen_y, virt)
         inp = INPUT(type=INPUT_MOUSE)
@@ -854,9 +1055,9 @@ class Win32WindowBackend:
             time=0,
             dwExtraInfo=0,
         )
-        self._send_inputs([inp])
+        return inp
 
-    def send_mouse_button(self, button: MouseButton, *, down: bool) -> None:
+    def _make_mouse_button_input(self, button: MouseButton, *, down: bool) -> INPUT:
         flag_map = {
             (MouseButton.LEFT, True): MOUSEEVENTF_LEFTDOWN,
             (MouseButton.LEFT, False): MOUSEEVENTF_LEFTUP,
@@ -867,9 +1068,9 @@ class Win32WindowBackend:
         }
         inp = INPUT(type=INPUT_MOUSE)
         inp.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flag_map[(button, down)], time=0, dwExtraInfo=0)
-        self._send_inputs([inp])
+        return inp
 
-    def send_mouse_wheel(self, delta_detents: int, *, horizontal: bool = False) -> None:
+    def _make_mouse_wheel_input(self, delta_detents: int, *, horizontal: bool) -> INPUT:
         amount = int(delta_detents * WHEEL_DELTA) & 0xFFFFFFFF
         inp = INPUT(type=INPUT_MOUSE)
         inp.mi = MOUSEINPUT(
@@ -880,7 +1081,32 @@ class Win32WindowBackend:
             time=0,
             dwExtraInfo=0,
         )
-        self._send_inputs([inp])
+        return inp
+
+    def send_mouse_move(self, screen_x: int, screen_y: int) -> None:
+        self._send_inputs([self._make_mouse_move_input(screen_x, screen_y)])
+
+    def send_mouse_button(self, button: MouseButton, *, down: bool) -> None:
+        self._send_inputs([self._make_mouse_button_input(button, down=down)])
+
+    def send_mouse_move_and_button(
+        self, screen_x: int, screen_y: int, button: MouseButton, *, down: bool
+    ) -> None:
+        self._send_inputs([
+            self._make_mouse_move_input(screen_x, screen_y),
+            self._make_mouse_button_input(button, down=down),
+        ])
+
+    def send_mouse_wheel(self, delta_detents: int, *, horizontal: bool = False) -> None:
+        self._send_inputs([self._make_mouse_wheel_input(delta_detents, horizontal=horizontal)])
+
+    def send_mouse_move_and_wheel(
+        self, screen_x: int, screen_y: int, delta_detents: int, *, horizontal: bool = False
+    ) -> None:
+        self._send_inputs([
+            self._make_mouse_move_input(screen_x, screen_y),
+            self._make_mouse_wheel_input(delta_detents, horizontal=horizontal),
+        ])
 
     def send_key(self, key: KeySpec, *, down: bool) -> None:
         scan = int(self._user32.MapVirtualKeyW(key.vk, MAPVK_VK_TO_VSC)) & 0xFF
@@ -908,7 +1134,7 @@ class Win32WindowBackend:
         self._send_inputs(inputs)
 
     def _resolve_child_target(self, hwnd: int, client_x: int, client_y: int) -> tuple[int, int, int]:
-        """Descend into visible enabled child controls (e.g. Tk canvas or Chrome render host)."""
+        """Descend into visible enabled child controls (e.g. Win32 child or Chrome render host)."""
         target = hwnd
         tx, ty = client_x, client_y
         flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
@@ -922,9 +1148,35 @@ class Win32WindowBackend:
             tx, ty = int(pt.x), int(pt.y)
         return target, tx, ty
 
-    def post_mouse_move(self, hwnd: int, client_x: int, client_y: int) -> None:
-        target, tx, ty = self._resolve_child_target(hwnd, client_x, client_y)
-        if not self._user32.PostMessageW(target, WM_MOUSEMOVE, 0, _make_lparam_xy(tx, ty)):
+    def _map_client_to_target(
+        self, hwnd: int, target_hwnd: int, client_x: int, client_y: int
+    ) -> tuple[int, int]:
+        if target_hwnd == hwnd:
+            return client_x, client_y
+        pt = wintypes.POINT(client_x, client_y)
+        self._user32.MapWindowPoints(hwnd, target_hwnd, ctypes.byref(pt), 1)
+        return int(pt.x), int(pt.y)
+
+    def resolve_background_target(self, hwnd: int, client_x: int, client_y: int) -> int:
+        target, _, _ = self._resolve_child_target(hwnd, client_x, client_y)
+        return target
+
+    def post_mouse_move(
+        self,
+        hwnd: int,
+        client_x: int,
+        client_y: int,
+        *,
+        held_button: MouseButton | None = None,
+        target_hwnd: int | None = None,
+    ) -> None:
+        if target_hwnd is not None:
+            target = target_hwnd
+            tx, ty = self._map_client_to_target(hwnd, target, client_x, client_y)
+        else:
+            target, tx, ty = self._resolve_child_target(hwnd, client_x, client_y)
+        wparam = _BUTTON_MK_FLAG[held_button] if held_button is not None else 0
+        if not self._user32.PostMessageW(target, WM_MOUSEMOVE, wparam, _make_lparam_xy(tx, ty)):
             raise OSError(f"PostMessageW(WM_MOUSEMOVE) failed (WinError {ctypes.get_last_error()})")
 
     def post_mouse_button(
@@ -936,8 +1188,13 @@ class Win32WindowBackend:
         *,
         down: bool,
         double_click: bool = False,
+        target_hwnd: int | None = None,
     ) -> None:
-        target, tx, ty = self._resolve_child_target(hwnd, client_x, client_y)
+        if target_hwnd is not None:
+            target = target_hwnd
+            tx, ty = self._map_client_to_target(hwnd, target, client_x, client_y)
+        else:
+            target, tx, ty = self._resolve_child_target(hwnd, client_x, client_y)
         if double_click:
             msg_map = {
                 MouseButton.LEFT: (WM_LBUTTONDBLCLK, MK_LBUTTON),
@@ -992,5 +1249,8 @@ class Win32WindowBackend:
             raise OSError(f"PostMessageW(0x{msg:04X}) failed (WinError {ctypes.get_last_error()})")
 
     def post_char(self, hwnd: int, ch: str) -> None:
-        if not self._user32.PostMessageW(hwnd, WM_CHAR, ord(ch), 1):
-            raise OSError(f"PostMessageW(WM_CHAR) failed (WinError {ctypes.get_last_error()})")
+        utf16 = ch.encode("utf-16-le")
+        for idx in range(0, len(utf16), 2):
+            code_unit = int.from_bytes(utf16[idx : idx + 2], "little")
+            if not self._user32.PostMessageW(hwnd, WM_CHAR, code_unit, 1):
+                raise OSError(f"PostMessageW(WM_CHAR) failed (WinError {ctypes.get_last_error()})")

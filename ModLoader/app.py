@@ -8,8 +8,10 @@ import mimetypes
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import quote, unquote, urlsplit
@@ -331,21 +333,140 @@ class Handler(BaseHTTPRequestHandler):
                 window.lock.release()
 
 
-def open_window(url):
+def _process_creation_time(pid):
+    if os.name != "nt" or not pid or pid <= 0:
+        return 0
+    import ctypes
+    from ctypes import wintypes
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+    ]
+    k.GetProcessTimes.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+
+    handle = k.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return 0
+    try:
+        created, exited, kernel, user = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+        if not k.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)):
+            return 0
+        return (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+    finally:
+        k.CloseHandle(handle)
+
+
+def launch_receipt_path():
+    override = os.environ.get("CRUSADER_MOD_LOADER_SESSION_FILE", "").strip()
+    if override:
+        return Path(override).resolve()
+    base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
+    return (base / "CrusaderModLoader" / "active-window.json").resolve()
+
+
+def _write_launch_receipt(receipt_path, payload):
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = receipt_path.with_name(f".{receipt_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, receipt_path)
+
+
+def _remove_launch_receipt(receipt_path, loader_pid, loader_creation_time):
+    try:
+        if not receipt_path.is_file():
+            return
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if data.get("loader_pid") == loader_pid and data.get("loader_creation_time") == loader_creation_time:
+            receipt_path.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
+def open_window(url, *, profile_dir=None, receipt_path=None):
     candidates = [("ProgramFiles(x86)", "Microsoft/Edge/Application/msedge.exe"),
                   ("ProgramFiles", "Microsoft/Edge/Application/msedge.exe"),
                   ("ProgramFiles", "Google/Chrome/Application/chrome.exe"),
                   ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe")]
+    loader_pid = os.getpid()
+    loader_created = _process_creation_time(loader_pid)
+    loader_exe = str(Path(sys.executable).resolve())
     for variable, relative in candidates:
         base = os.environ.get(variable)
-        if base and (Path(base) / relative).is_file():
+        exe = (Path(base) / relative) if base else None
+        if exe and exe.is_file():
+            user_data_dir = Path(profile_dir) if profile_dir else Path(tempfile.mkdtemp(prefix="crusader-loader-app-"))
+            user_data_dir.mkdir(parents=True, exist_ok=True)
             try:
-                subprocess.Popen([str(Path(base) / relative), "--app=" + url, "--window-size=1320,880"])
-                return
+                proc = subprocess.Popen([
+                    str(exe),
+                    "--user-data-dir=" + str(user_data_dir),
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--app=" + url,
+                    "--window-size=1320,880",
+                ])
+                receipt = {
+                    "version": 1,
+                    "loader_pid": loader_pid,
+                    "loader_creation_time": loader_created,
+                    "loader_exe": loader_exe,
+                    "browser_pid": proc.pid,
+                    "browser_creation_time": _process_creation_time(proc.pid),
+                    "browser_exe": str(exe.resolve()),
+                    "user_data_dir": str(user_data_dir.resolve()),
+                    "window_title": "Crusader Mod Loader",
+                }
+                _write_launch_receipt(receipt_path or launch_receipt_path(), receipt)
+                return receipt
             except OSError:
+                if profile_dir is None:
+                    shutil.rmtree(user_data_dir, ignore_errors=True)
                 continue
     if not webbrowser.open(url):
         raise OSError("Windows could not open a browser. Set a default browser, then reopen the loader.")
+    return None
+
+
+@contextmanager
+def window_session(url, *, open_browser=True):
+    receipt_file = launch_receipt_path()
+    profile_dir = None
+    loader_pid = os.getpid()
+    loader_created = _process_creation_time(loader_pid)
+    if open_browser:
+        profile_dir = Path(tempfile.mkdtemp(prefix="crusader-loader-app-"))
+        receipt = open_window(url, profile_dir=profile_dir, receipt_path=receipt_file)
+    else:
+        receipt = {
+            "version": 1,
+            "loader_pid": loader_pid,
+            "loader_creation_time": loader_created,
+            "loader_exe": str(Path(sys.executable).resolve()),
+            "browser_pid": None,
+            "browser_creation_time": None,
+            "browser_exe": "",
+            "user_data_dir": "",
+            "window_title": "Crusader Mod Loader",
+        }
+        _write_launch_receipt(receipt_file, receipt)
+    try:
+        yield receipt
+    finally:
+        _remove_launch_receipt(receipt_file, loader_pid, loader_created)
+        if profile_dir is not None:
+            shutil.rmtree(profile_dir, ignore_errors=True)
 
 
 def main():
@@ -360,9 +481,8 @@ def main():
     with LocalServer(LibraryWindow(Installation(args.game or find_game()))) as server:
         if args.no_browser:
             print(server.url, flush=True)
-        else:
-            open_window(server.url)
-        server.serve_window()
+        with window_session(server.url, open_browser=not args.no_browser):
+            server.serve_window()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,16 @@
 """Allowlist-scoped Windows GUI & screenshot testing MCP server for Crusader DE."""
-from .allowlist import DEFAULT_ALLOWLIST_RULES, FORBIDDEN_CLASSES, WindowAllowlist, make_window_id, parse_window_ref
+from .allowlist import (
+    DEFAULT_ALLOWLIST_RULES,
+    FORBIDDEN_CLASSES,
+    HARNESS_PROP_NAME,
+    HARNESS_PROP_VALUE,
+    WindowAllowlist,
+    default_loader_receipt_path,
+    load_trusted_loader_session,
+    make_window_id,
+    parse_window_ref,
+    verify_game_install_exe,
+)
 from .coordinates import client_to_screen, resolve_client_point, resolve_crop_region, screen_to_virtual_desktop_abs
 from .errors import (
     AllowlistDeniedError,
@@ -26,8 +37,10 @@ from .models import (
     FocusPolicy,
     MonitorInfo,
     MouseButton,
+    ProcessIdentity,
     RawWindowRecord,
     Rect,
+    TrustedLoaderSession,
     WindowInfo,
 )
 from .png_codec import bgra_to_rgb, crop_rgb, decode_png_rgb, encode_png_rgb, inspect_png, is_blank_black_rgb
@@ -51,11 +64,14 @@ __all__ = [
     "FocusPolicy",
     "FocusPolicyError",
     "GuiMcpError",
+    "HARNESS_PROP_NAME",
+    "HARNESS_PROP_VALUE",
     "KeySpec",
     "McpServer",
     "MonitorInfo",
     "MouseButton",
     "PathPolicyError",
+    "ProcessIdentity",
     "RateLimitError",
     "RawWindowRecord",
     "Rect",
@@ -64,6 +80,7 @@ __all__ = [
     "SafetyTrippedError",
     "ShortcutError",
     "TOOL_DEFINITIONS",
+    "TrustedLoaderSession",
     "ValidationError",
     "WindowAllowlist",
     "WindowInfo",
@@ -73,9 +90,11 @@ __all__ = [
     "client_to_screen",
     "crop_rgb",
     "decode_png_rgb",
+    "default_loader_receipt_path",
     "encode_png_rgb",
     "inspect_png",
     "is_blank_black_rgb",
+    "load_trusted_loader_session",
     "make_window_id",
     "parse_hotkey",
     "parse_key",
@@ -83,4 +102,5 @@ __all__ = [
     "resolve_client_point",
     "resolve_crop_region",
     "screen_to_virtual_desktop_abs",
+    "verify_game_install_exe",
 ]
