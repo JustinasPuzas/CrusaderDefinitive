@@ -1,6 +1,7 @@
 """Exercise the web controls against an isolated game and player profile."""
 from contextlib import ExitStack
 import http.client
+import io
 import json
 import re
 import shutil
@@ -11,7 +12,8 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from app import LibraryWindow, LocalServer
+import app
+from app import LibraryWindow, LocalServer, MAX_MODPAGE_ASSET_BYTES
 from manager import captain, DATA, GAME_EXE, Installation, find_game, import_mod
 from packages import library, lord_folder, package
 
@@ -184,3 +186,52 @@ class WebLibraryTests(unittest.TestCase):
             self.assertEqual(self.action("folder"), (200, {}))
         self.assertEqual(self.action("folder", path=str(self.root / "missing"))[0], 400)
         self.assertEqual(self.action("folder", path=str(self.install.game))[0], 200)
+
+    def test_mod_page_asset_cap_rejects_oversized_zip_stream_and_folder_assets(self):
+        self.assertLessEqual(MAX_MODPAGE_ASSET_BYTES, 32 * 1024 * 1024)
+
+        # 1. ZIP asset exceeding the real 32 MiB cap is rejected via header check with HTTP 413.
+        oversized_zip = self.root / "HugeGuide.zip"
+        with zipfile.ZipFile(oversized_zip, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("BepInEx/plugins/HugeGuide.dll", b"plugin")
+            z.writestr("modpage/index.html", b"<h1>Guide</h1>")
+            z.writestr("modpage/huge.bin", b"\x00" * (MAX_MODPAGE_ASSET_BYTES + 1))
+        self.server.window.pages["huge-zip"] = oversized_zip
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/huge-zip/index.html"), (200, b"<h1>Guide</h1>"))
+        status, payload = self.request("GET", self.server.prefix + "pages/huge-zip/huge.bin")
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+
+        # 2. Spoofed stream exceeding cap even when ZIP header reports small file_size is caught mid-stream.
+        spoof_zip = self.root / "SpoofGuide.zip"
+        with zipfile.ZipFile(spoof_zip, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("BepInEx/plugins/SpoofGuide.dll", b"plugin")
+            z.writestr("modpage/index.html", b"ok")
+            z.writestr("modpage/stream.bin", b"small")
+        self.server.window.pages["spoof-zip"] = spoof_zip
+        real_open = zipfile.ZipFile.open
+
+        def oversized_stream_open(zf, info, *args, **kwargs):
+            name = info.filename if isinstance(info, zipfile.ZipInfo) else info
+            if name == "modpage/stream.bin":
+                return io.BytesIO(b"A" * 4096)
+            return real_open(zf, info, *args, **kwargs)
+
+        with patch.object(app, "MAX_MODPAGE_ASSET_BYTES", 1024), \
+                patch.object(zipfile.ZipFile, "open", oversized_stream_open):
+            self.assertEqual(self.request("GET", self.server.prefix + "pages/spoof-zip/index.html"), (200, b"ok"))
+            status, payload = self.request("GET", self.server.prefix + "pages/spoof-zip/stream.bin")
+            self.assertEqual(status, 413)
+            self.assertIn("too large", payload["error"].lower())
+
+        # 3. Folder-based modpage asset exceeding the cap is also rejected with HTTP 413.
+        folder_page_dir = self.root / "folder-page"
+        folder_page_dir.mkdir()
+        (folder_page_dir / "index.html").write_bytes(b"ok")
+        (folder_page_dir / "big.bin").write_bytes(b"B" * 2048)
+        self.server.window.pages["folder-cap"] = folder_page_dir
+        with patch.object(app, "MAX_MODPAGE_ASSET_BYTES", 1024):
+            self.assertEqual(self.request("GET", self.server.prefix + "pages/folder-cap/index.html"), (200, b"ok"))
+            status, payload = self.request("GET", self.server.prefix + "pages/folder-cap/big.bin")
+            self.assertEqual(status, 413)
+            self.assertIn("too large", payload["error"].lower())

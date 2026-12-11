@@ -12,7 +12,7 @@ import tempfile
 import uuid
 import zipfile
 
-from manager import DATA, GAME_EXE, STORE, check_game, exclusive, require_closed, runtime_files
+from manager import DATA, GAME_EXE, NO_WINDOW, STORE, check_game, exclusive, require_closed, runtime_files
 from Shared.game import NATIVE_SHA256, framework_dir
 import steam_scenarios as scenarios
 from packages import LIBRARY, ROOT, LORD_EXTENSIONS, library, safe_parts
@@ -23,6 +23,12 @@ SYNC = Path(STORE) / "lobby"
 LIMIT = 256 * 1024 * 1024
 MAX_FILES = 4096
 MAX_UNITS = 256
+TRUST_VERSION = 2
+MAX_TRUST_FILE_BYTES = 1024 * 1024
+MAX_RETAINED_SESSIONS = 5
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+PLUGIN_TOKEN_RE = re.compile(r"^(?:digest:)?[0-9a-f]{64}$")
+TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def atomic(path, data):
@@ -38,10 +44,158 @@ def atomic(path, data):
         temp.unlink(missing_ok=True)
 
 
+def is_reparse_point(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) or os.path.islink(path)
+
+
 def checked(path):
-    if path.resolve() != path or getattr(path.stat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+    if path.resolve() != path or is_reparse_point(path):
         raise ValueError("Linked files cannot be shared or replaced: " + str(path))
     return path
+
+
+def plugin_dll_hashes(units):
+    """Return sorted unique SHA-256 hashes of all plugin .dll files in manifest units."""
+    hashes = set()
+    for unit in units:
+        if unit.get("area") != "plugins":
+            continue
+        name = unit.get("name", "")
+        for relative, signature in unit.get("files", {}).items():
+            filename = relative or name
+            if filename.lower().endswith(".dll"):
+                if not isinstance(signature, str) or not SHA256_RE.fullmatch(signature):
+                    raise ValueError("Invalid plugin hash.")
+                hashes.add(signature)
+    return sorted(hashes)
+
+
+def _normalize_plugin_tokens(plugin_hashes):
+    tokens = set()
+    for raw in plugin_hashes or ():
+        if not isinstance(raw, str):
+            raise ValueError("Invalid plugin hash.")
+        token = raw.strip()
+        if not PLUGIN_TOKEN_RE.fullmatch(token):
+            raise ValueError("Invalid plugin hash: " + raw)
+        tokens.add(token)
+    return sorted(tokens)
+
+
+def _valid_steam_id(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value < 2**64
+
+
+def format_trust_record(guest_id, host_id, manifest_hash, plugin_hashes=()):
+    """Serialize a hash-pinned v2 host trust record matching LobbySync.cs."""
+    if not _valid_steam_id(guest_id):
+        raise ValueError("Invalid guest SteamID.")
+    if not _valid_steam_id(host_id):
+        raise ValueError("Invalid host SteamID.")
+    if not isinstance(manifest_hash, str) or not SHA256_RE.fullmatch(manifest_hash):
+        raise ValueError("Invalid manifest hash.")
+    plugins = _normalize_plugin_tokens(plugin_hashes)
+    lines = [
+        f"version={TRUST_VERSION}",
+        f"guest={guest_id}",
+        f"host={host_id}",
+        f"manifest={manifest_hash}",
+    ]
+    lines.extend(f"plugin={token}" for token in plugins)
+    return "\n".join(lines) + "\n"
+
+
+def parse_trust_record(text):
+    """Parse and strictly validate a hash-pinned v2 host trust record."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Empty or legacy host trust record.")
+    lines = text.replace("\r\n", "\n").split("\n")
+    fields = {}
+    plugins = set()
+    for index, line in enumerate(lines):
+        if line == "":
+            if index == len(lines) - 1:
+                continue
+            raise ValueError("Blank line in host trust record.")
+        if "=" not in line:
+            raise ValueError("Malformed line in host trust record.")
+        key, value = line.split("=", 1)
+        if key in ("version", "guest", "host", "manifest"):
+            if key in fields:
+                raise ValueError("Duplicate field in host trust record: " + key)
+            fields[key] = value
+        elif key == "plugin":
+            if not PLUGIN_TOKEN_RE.fullmatch(value):
+                raise ValueError("Invalid plugin hash in trust record.")
+            plugins.add(value)
+        else:
+            raise ValueError("Unknown field in host trust record: " + key)
+    if set(fields) != {"version", "guest", "host", "manifest"}:
+        raise ValueError("Incomplete host trust record.")
+    if fields["version"] != str(TRUST_VERSION):
+        raise ValueError("Unsupported host trust record version.")
+    if not fields["guest"].isascii() or not fields["guest"].isdigit():
+        raise ValueError("Invalid guest SteamID in trust record.")
+    if not fields["host"].isascii() or not fields["host"].isdigit():
+        raise ValueError("Invalid host SteamID in trust record.")
+    guest_id = int(fields["guest"])
+    host_id = int(fields["host"])
+    if not _valid_steam_id(guest_id) or not _valid_steam_id(host_id):
+        raise ValueError("Out-of-range SteamID in trust record.")
+    if not SHA256_RE.fullmatch(fields["manifest"]):
+        raise ValueError("Invalid manifest hash in trust record.")
+    return {
+        "version": TRUST_VERSION,
+        "guest": guest_id,
+        "host": host_id,
+        "manifest": fields["manifest"],
+        "plugins": sorted(plugins),
+    }
+
+
+def trust_file(install, guest_id, host_id):
+    if not _valid_steam_id(guest_id) or not _valid_steam_id(host_id):
+        raise ValueError("Invalid SteamID for trust file.")
+    return child(child(install.game, SYNC), f"trusted-{guest_id}-{host_id}.txt")
+
+
+def write_trust_record(install, guest_id, host_id, manifest_hash, plugin_hashes=()):
+    path = trust_file(install, guest_id, host_id)
+    if path.exists():
+        checked(path)
+    atomic(path, format_trust_record(guest_id, host_id, manifest_hash, plugin_hashes).encode("utf-8"))
+    return path
+
+
+def evaluate_trust(path, guest_id, host_id, manifest_hash, plugin_hashes=()):
+    """Evaluate a host trust file against an advertised pack manifest and plugin allowlist."""
+    path = Path(path)
+    if not path.exists():
+        return "untrusted"
+    try:
+        if is_reparse_point(path) or not path.is_file():
+            return "legacy"
+        size = path.stat().st_size
+        if size == 0 or size > MAX_TRUST_FILE_BYTES:
+            return "legacy"
+        record = parse_trust_record(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return "legacy"
+    if record["guest"] != guest_id or record["host"] != host_id:
+        return "legacy"
+    if not isinstance(manifest_hash, str) or not SHA256_RE.fullmatch(manifest_hash):
+        return "changed"
+    try:
+        offered_plugins = _normalize_plugin_tokens(plugin_hashes)
+    except ValueError:
+        return "changed"
+    if record["manifest"] != manifest_hash or record["plugins"] != offered_plugins:
+        return "changed"
+    return "approved"
 
 
 def digest(data):
@@ -178,7 +332,11 @@ def validate_manifest(raw):
     seen = set()
     count = 0
     for unit in manifest["units"]:
+        if not isinstance(unit, dict) or not all(k in unit for k in ("area", "name", "files")):
+            raise ValueError("Invalid lobby unit.")
         area, name, files = unit["area"], unit["name"], unit["files"]
+        if not isinstance(area, str) or not isinstance(name, str):
+            raise ValueError("Invalid lobby unit.")
         valid_name(area, name)
         if area == "maps" or (area == "plugins" and name.casefold() == scenarios.PLUGIN.casefold()):
             raise ValueError("Six Keeps files must come from the local Steam loader release.")
@@ -218,7 +376,7 @@ def snapshot(install, stage=None, completed=None):
     pending = stage / "new"
     _snapshot(install, pending)
     location.mkdir(parents=True, exist_ok=True)
-    for name in ("out.zip", "offer.txt", "wide.zip", "wide-offer.txt", "wide-maps.txt"):
+    for name in ("out.zip", "offer.txt", "offer-plugins.txt", "wide.zip", "wide-offer.txt", "wide-plugins.txt", "wide-maps.txt"):
         active, replacement = location / name, pending / name
         if active.exists():
             backup = stage / name
@@ -239,18 +397,24 @@ def _snapshot(install, location):
         title = ", ".join(names) if names else "No gameplay mods"
         title = "".join(c if c.isprintable() else " " for c in title)[:220]
         atomic(location / "offer.txt", (signature + "\n" + title).encode())
+        normal_plugins = plugin_dll_hashes(units)
+        atomic(location / "offer-plugins.txt", ("\n".join(normal_plugins) + ("\n" if normal_plugins else "")).encode())
         wide = location / "wide-offer.txt"
+        wide_plugins_file = location / "wide-plugins.txt"
         supported = build_id(install) == NATIVE_SHA256
         if supported:
             with scenarios.Release() as release:
                 # All clients know the preview names, including an unprepared guest.
                 atomic(location / "wide-maps.txt", "\n".join(Path(n).stem for n in release.markers).encode())
                 if release.ready(install):
-                    signature, _ = write_pack(install, pending, scenario=release)
+                    signature, wide_units = write_pack(install, pending, scenario=release)
                     os.replace(pending, location / "wide.zip")
                     atomic(wide, signature.encode())
+                    wide_plugins = plugin_dll_hashes(wide_units)
+                    atomic(wide_plugins_file, ("\n".join(wide_plugins) + ("\n" if wide_plugins else "")).encode())
                     return
         wide.unlink(missing_ok=True)
+        wide_plugins_file.unlink(missing_ok=True)
         (location / "wide.zip").unlink(missing_ok=True)
         if not supported:
             (location / "wide-maps.txt").unlink(missing_ok=True)
@@ -277,6 +441,77 @@ def unit_paths(install, unit, token):
     if area == "maps":
         base = child(base, "maps")
     return live, child(base / "before", name), child(base / "after", name), child(base / "new", name)
+
+
+def _session_has_preserved_files(session_dir):
+    """Return True if a session directory has any preserved backups, user edits, or reparse points."""
+    for current, dirs, files in os.walk(session_dir, followlinks=False):
+        current_path = Path(current)
+        if is_reparse_point(current_path):
+            return True
+        rel = current_path.relative_to(session_dir).parts
+        for name in dirs:
+            if is_reparse_point(current_path / name):
+                return True
+        in_disposable_staging = (rel == ("new",) or (len(rel) >= 1 and rel[0] == "new")
+                                 or (len(rel) >= 2 and rel[:2] == ("maps", "new")))
+        for name in files:
+            if is_reparse_point(current_path / name):
+                return True
+            if not in_disposable_staging:
+                return True
+    return False
+
+
+def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS):
+    """Prune completed old sessions/<token>/ folders without touching the active session or user edits."""
+    if max_sessions < 0:
+        raise ValueError("max_sessions must be non-negative.")
+    active_token = None
+    record_path = session_file(install)
+    if record_path.exists():
+        try:
+            record = json.loads(record_path.read_bytes())
+            token = record.get("token") if isinstance(record, dict) else None
+            if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+                return 0
+            active_token = token
+        except (OSError, ValueError):
+            return 0
+
+    removed = 0
+    for root_base in (install.game, install.profile):
+        sessions_root = root_base / SYNC / "sessions"
+        if not sessions_root.is_dir() or sessions_root.resolve() != sessions_root or is_reparse_point(sessions_root):
+            continue
+        eligible = []
+        for entry in sessions_root.iterdir():
+            if not TOKEN_RE.fullmatch(entry.name) or entry.name == active_token:
+                continue
+            if not entry.is_dir() or is_reparse_point(entry) or entry.resolve() != entry:
+                continue
+            if _session_has_preserved_files(entry):
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            eligible.append((mtime, entry.name, entry))
+        eligible.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, _, kept in eligible[:max_sessions]:
+            for staging in (kept / "new", kept / "maps" / "new"):
+                if staging.is_dir() and not is_reparse_point(staging):
+                    try:
+                        shutil.rmtree(staging)
+                    except OSError:
+                        pass
+        for _, _, old in eligible[max_sessions:]:
+            try:
+                shutil.rmtree(old)
+                removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def restore_locked(install):
@@ -311,6 +546,7 @@ def restore_locked(install):
                     after.unlink()
         except (OSError, ValueError):
             pass  # Restoration succeeded. A locked session copy can be kept.
+    prune_sessions(install)
 
 
 def restore(install):
@@ -329,9 +565,14 @@ def apply_pack(install, archive_path, expected):
             raise ValueError("Lobby download is too large.")
         with zipfile.ZipFile(archive_path) as z:
             index = {item.filename: item for item in z.infolist()}
-            if len(index) > MAX_FILES + 1 or len(index) != len(z.infolist()) or index["manifest.json"].file_size > 2*1024*1024:
+            if (len(index) > MAX_FILES + 1 or len(index) != len(z.infolist())
+                    or "manifest.json" not in index
+                    or index["manifest.json"].file_size > 2 * 1024 * 1024):
                 raise ValueError("Invalid lobby archive index.")
-            raw = z.read("manifest.json")
+            with z.open(index["manifest.json"]) as stream:
+                raw = stream.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError("Lobby manifest is too large.")
             if digest(raw) != expected:
                 raise ValueError("Lobby manifest differs from the host's offer.")
             manifest = validate_manifest(raw)
@@ -356,12 +597,21 @@ def apply_pack(install, archive_path, expected):
                             official[h] = release.archive.read(member)
             token = uuid.uuid4().hex
             dirs = set()
+            read_total = 0
             try:
                 for u in wanted.values():
                     _, _, _, pending = unit_paths(install, u, token)
                     dirs.add(pending.parent.parent)
                     for relative, h in u["files"].items():
-                        data = official[h] if h in official else z.read("files/" + h)
+                        if h in official:
+                            data = official[h]
+                        else:
+                            remaining = LIMIT - read_total
+                            with z.open(index["files/" + h]) as stream:
+                                data = stream.read(remaining + 1)
+                            read_total += len(data)
+                            if read_total > LIMIT:
+                                raise ValueError("Invalid lobby archive contents or size.")
                         if digest(data) != h:
                             raise ValueError("Damaged lobby file: " + (relative or u["name"]))
                         dest = pending / relative if relative else pending
@@ -432,7 +682,8 @@ def prepare(install):
                 exe = framework_dir() / "csc.exe"
                 output = stage / BRIDGE
                 subprocess.run([str(exe), "/nologo", "/target:library", "/optimize+", "/out:" + str(output)] +
-                               ["/r:" + str(ref) for ref in refs] + [str(source)], check=True)
+                               ["/r:" + str(ref) for ref in refs] + [str(source)],
+                               check=True, creationflags=NO_WINDOW)
                 blob = output.read_bytes()
                 atomic(destination, blob)
                 atomic(marker, (fingerprint + digest(blob)).encode())
@@ -442,3 +693,4 @@ def prepare(install):
                 with scenarios.Release() as release:
                     release.add_markers(install)
             snapshot(install)
+            prune_sessions(install)

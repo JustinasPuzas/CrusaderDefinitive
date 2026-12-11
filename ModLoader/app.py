@@ -24,7 +24,27 @@ from Mods.LargeMaps.landscapes import STEAM_SCENARIOS, WIDE_LANDSCAPES
 
 LOADER_POLICY = ("default-src 'self'; object-src 'none'; base-uri 'none'; "
                  "frame-ancestors 'none'; form-action 'none'")
+MAX_MODPAGE_ASSET_BYTES = 32 * 1024 * 1024
+MODPAGE_CHUNK_BYTES = 64 * 1024
 WEB = Path(__file__).resolve().parent / "web"
+
+
+class _AssetTooLargeError(ValueError):
+    pass
+
+
+def _read_bounded(stream, limit):
+    chunks = []
+    total = 0
+    while True:
+        chunk = stream.read(min(MODPAGE_CHUNK_BYTES, limit - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise _AssetTooLargeError("Page asset is too large.")
+        chunks.append(chunk)
+    return b"".join(chunks)
 ACTIONS = {
     "Enabled": "disable", "Disabled": "enable", "Available": "enable", "Ready": "run",
     "Mixed": "enable", "Update available": "enable", "Incomplete": "locations",
@@ -253,14 +273,20 @@ class Handler(BaseHTTPRequestHandler):
             if source.suffix.lower() == ".zip" and source.is_file():
                 with zipfile.ZipFile(source) as archive:
                     info = archive.getinfo("modpage/" + asset)
-                    if info.file_size > 256 * 1024 * 1024:
-                        raise ValueError("Page asset is too large.")
-                    data = archive.read(info)
+                    if info.file_size > MAX_MODPAGE_ASSET_BYTES:
+                        raise _AssetTooLargeError("Page asset is too large.")
+                    with archive.open(info) as stream:
+                        data = _read_bounded(stream, MAX_MODPAGE_ASSET_BYTES)
             else:
                 path = source.joinpath(*parts)
                 if path.resolve() != path.absolute() or not path.is_file():
                     raise FileNotFoundError(asset)
-                data = path.read_bytes()
+                if path.stat().st_size > MAX_MODPAGE_ASSET_BYTES:
+                    raise _AssetTooLargeError("Page asset is too large.")
+                with path.open("rb") as stream:
+                    data = _read_bounded(stream, MAX_MODPAGE_ASSET_BYTES)
+        except _AssetTooLargeError:
+            return self.json({"error": "Mod page asset is too large."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         except (OSError, KeyError, ValueError, RuntimeError, zipfile.BadZipFile):
             return self.json({"error": "Mod page asset not found."}, 404)
         origin = self.server.origin

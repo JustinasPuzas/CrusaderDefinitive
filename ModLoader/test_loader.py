@@ -1,12 +1,16 @@
 """Run on Windows with: py -3 -B -m unittest discover -s ModLoader."""
+import ctypes
+import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest import mock
 import zipfile
 
-from manager import captain, DATA, GAME_EXE, Installation, find_game, import_mod
+import manager
+from manager import captain, DATA, GAME_EXE, Installation, find_game, import_mod, running_process_paths
 from packages import ROOT, FRONTIER_LORDS, RETIRED_LORDS, builtins, frontier_lords, library, lord_folder, package
 
 
@@ -331,6 +335,134 @@ class LoaderTest(unittest.TestCase):
             self.install.change(mod, True)
             self.assertEqual(dll.read_bytes(), binary)
         self.assertTrue((self.game / "winhttp.dll").is_file())
+
+    def test_prune_frontier_migrations_bounds_backups_and_preserves_user_edits(self):
+        game_migrations = self.game / ".crusader-mod-loader/frontier-migrations"
+        profile_migrations = self.install.profile / ".crusader-mod-loader/frontier-migrations"
+        stock_lord = (ROOT / "CustomLords/The March Marshal/The March Marshal.lordjson").read_bytes()
+
+        ids = [f"{i:032x}" for i in range(1, 9)]
+        for index, tx_id in enumerate(ids):
+            stamp = 1_700_000_000 + index * 100
+            g_file = game_migrations / tx_id / "BepInEx/plugins/CaptainDuel/CaptainDuel.dll"
+            g_file.parent.mkdir(parents=True)
+            g_file.write_bytes(b"old-dll-" + str(index).encode())
+            os.utime(game_migrations / tx_id, (stamp, stamp))
+
+            p_file = profile_migrations / tx_id / "CustomLords/The March Marshal/The March Marshal.lordjson"
+            p_file.parent.mkdir(parents=True)
+            p_file.write_bytes(stock_lord)
+            os.utime(profile_migrations / tx_id, (stamp, stamp))
+
+        # Oldest profile migration contains a user-edited castle copy and must NEVER be deleted.
+        edited_id = "e" * 32
+        edited_castle = profile_migrations / edited_id / "CustomLords/The March Marshal/my castle.aivjson"
+        edited_castle.parent.mkdir(parents=True)
+        edited_castle.write_bytes(b"hand-crafted custom castle")
+        os.utime(profile_migrations / edited_id, (1_500_000_000, 1_500_000_000))
+
+        # Explicit preserve_id must stay even if its timestamp is oldest.
+        preserved_id = ids[0]
+        removed = self.install.prune_frontier_migrations(max_backups=3, preserve_id=preserved_id)
+        self.assertEqual(removed, 10)  # 5 old game + 5 old stock profile backups
+        self.assertEqual({p.name for p in game_migrations.iterdir()}, {preserved_id, ids[-2], ids[-1]})
+        self.assertEqual({p.name for p in profile_migrations.iterdir()}, {preserved_id, ids[-2], ids[-1], edited_id})
+        self.assertEqual(edited_castle.read_bytes(), b"hand-crafted custom castle")
+
+
+class Win32ProcessProbeTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="crusader-win32-probe-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def test_live_win32_probe_matches_running_install_and_ignores_other_installs(self):
+        current_exe = Path(sys.executable).resolve()
+        paths = running_process_paths(current_exe.name)
+        self.assertTrue(any(p is not None and p.resolve() == current_exe for p in paths))
+
+        other_install = self.root / "other-install"
+        other_install.mkdir()
+        with mock.patch.object(manager, "GAME_EXE", current_exe.name), \
+                mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("subprocess must not run")):
+            with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                manager.require_closed(current_exe.parent)
+            manager.require_closed(other_install)
+
+    def test_win32_probe_handles_access_denied_exited_pid_and_buffer_growth(self):
+        game_dir = self.root / "CrusaderInstall"
+        game_dir.mkdir()
+        target_exe = game_dir / GAME_EXE
+
+        def make_fake_kernel(pid, open_result, open_err, query_behavior):
+            closed = []
+            state = {"first_called": False, "query_calls": 0}
+
+            class FakeKernel:
+                def CreateToolhelp32Snapshot(self, flags, th32_pid):
+                    return 0x1001
+
+                def Process32FirstW(self, snap, entry_ptr):
+                    entry = entry_ptr._obj
+                    entry.th32ProcessID = pid
+                    entry.szExeFile = GAME_EXE
+                    state["first_called"] = True
+                    return 1
+
+                def Process32NextW(self, snap, entry_ptr):
+                    ctypes.set_last_error(manager.ERROR_NO_MORE_FILES)
+                    return 0
+
+                def OpenProcess(self, access, inherit, target_pid):
+                    if not open_result:
+                        ctypes.set_last_error(open_err)
+                    return open_result
+
+                def QueryFullProcessImageNameW(self, handle, flags, buf, size_ptr):
+                    state["query_calls"] += 1
+                    return query_behavior(state["query_calls"], buf, size_ptr._obj)
+
+                def GetExitCodeProcess(self, handle, code_ptr):
+                    code_ptr._obj.value = manager.STILL_ACTIVE
+                    return 1
+
+                def CloseHandle(self, handle):
+                    closed.append(handle)
+                    return 1
+
+            return FakeKernel(), closed, state
+
+        # 1. Access denied on OpenProcess must fail closed (raise ValueError).
+        fake, closed, _ = make_fake_kernel(4242, None, 5, lambda *a: 0)
+        with mock.patch.object(manager, "_kernel32_process_api", return_value=fake):
+            self.assertEqual(running_process_paths(GAME_EXE), [None])
+            with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                manager.require_closed(game_dir)
+        self.assertIn(0x1001, closed)
+
+        # 2. ERROR_INVALID_PARAMETER (87) means process already exited -> ignored cleanly.
+        fake, closed, _ = make_fake_kernel(4242, None, manager.ERROR_INVALID_PARAMETER, lambda *a: 0)
+        with mock.patch.object(manager, "_kernel32_process_api", return_value=fake):
+            self.assertEqual(running_process_paths(GAME_EXE), [])
+            manager.require_closed(game_dir)
+
+        # 3. ERROR_INSUFFICIENT_BUFFER (122) retries with larger buffer and normalizes \\?\ prefix.
+        def grow_then_succeed(call_num, buf, length):
+            if call_num % 2 == 1:
+                ctypes.set_last_error(manager.ERROR_INSUFFICIENT_BUFFER)
+                return 0
+            extended = "\\\\?\\" + str(target_exe)
+            buf.value = extended
+            length.value = len(extended)
+            return 1
+
+        fake, closed, state = make_fake_kernel(4242, 0x2002, 0, grow_then_succeed)
+        with mock.patch.object(manager, "_kernel32_process_api", return_value=fake):
+            with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                manager.require_closed(game_dir)
+            manager.require_closed(self.root / "OtherInstall")
+        self.assertEqual(state["query_calls"], 4)  # 2 per call across 2 require_closed calls
+        self.assertIn(0x2002, closed)
 
 
 if __name__ == "__main__":

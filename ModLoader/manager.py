@@ -2,17 +2,21 @@
 from contextlib import contextmanager, ExitStack
 import configparser
 import ctypes
+from ctypes import wintypes
 import hashlib
+import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import uuid
 import zipfile
 
-from packages import LIBRARY, RETIRED_LORDS, frontier_lords, check_overlap, library, lord_folder, package
+from packages import LIBRARY, LORD_EXTENSIONS, RETIRED_LORDS, ROOT, frontier_lords, check_overlap, library, lord_folder, package
 
 from Mods.CaptainDuel import setup as captain
 from Mods.LargeMaps.editor_plugin import compile_plugin
@@ -24,6 +28,32 @@ STORE = ".crusader-mod-loader"
 GAME_EXE = GAME_NAME + ".exe"
 DATA = GAME_NAME + "_Data"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+MAX_MIGRATION_BACKUPS = 5
+MIGRATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+TH32CS_SNAPPROCESS = 0x00000002
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259
+ERROR_NO_MORE_FILES = 18
+ERROR_INVALID_PARAMETER = 87
+ERROR_INSUFFICIENT_BUFFER = 122
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+MAX_PROCESS_PATH = 32768
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
 
 
 def file_version(path):
@@ -88,17 +118,140 @@ def check_game(game):
         raise ValueError("Select the installation folder containing " + GAME_EXE + ".")
 
 
+def _kernel32_process_api():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel.Process32FirstW.restype = wintypes.BOOL
+    kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel.Process32NextW.restype = wintypes.BOOL
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
+
+
+def _normalize_win32_path(raw):
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\"):
+        return raw[4:]
+    return raw
+
+
+def _query_process_image_path(kernel, pid):
+    """Return Path for running PID, False if PID already exited, or None if path is inaccessible."""
+    handle = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        if ctypes.get_last_error() == ERROR_INVALID_PARAMETER:
+            return False
+        return None
+    try:
+        size = 1024
+        while True:
+            buf = ctypes.create_unicode_buffer(size)
+            length = wintypes.DWORD(size)
+            if kernel.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(length)):
+                return Path(_normalize_win32_path(buf.value))
+            err = ctypes.get_last_error()
+            if err == ERROR_INSUFFICIENT_BUFFER and size < MAX_PROCESS_PATH:
+                size = min(size * 2, MAX_PROCESS_PATH)
+                continue
+            exit_code = wintypes.DWORD(0)
+            if kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != STILL_ACTIVE:
+                return False
+            return None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def running_process_paths(exe_name=GAME_EXE):
+    """Enumerate running processes matching exe_name using native Win32 APIs (zero console flash)."""
+    kernel = _kernel32_process_api()
+    snapshot = kernel.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    paths = []
+    target = exe_name.casefold()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel.Process32FirstW(snapshot, ctypes.byref(entry)):
+            err = ctypes.get_last_error()
+            if err == ERROR_NO_MORE_FILES:
+                return paths
+            raise ctypes.WinError(err)
+        while True:
+            if entry.szExeFile.casefold() == target:
+                image = _query_process_image_path(kernel, entry.th32ProcessID)
+                if image is not False:
+                    paths.append(image)
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if not kernel.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    finally:
+        kernel.CloseHandle(snapshot)
+    return paths
+
+
+def _same_executable_path(first, second):
+    try:
+        left = os.path.normcase(os.path.realpath(first))
+        right = os.path.normcase(os.path.realpath(second))
+    except OSError:
+        left = os.path.normcase(os.path.abspath(first))
+        right = os.path.normcase(os.path.abspath(second))
+    return left == right
+
+
 def require_closed(game):
     # Filter by executable path so a separate test installation can be managed independently.
-    shell = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    script = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-              "Get-Process -Name '" + GAME_NAME + "' -ErrorAction SilentlyContinue | "
-              "ForEach-Object { if ($_.Path) { $_.Path } else { '?' } }\nexit 0")
-    result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
-                            capture_output=True, encoding="utf-8", check=True, creationflags=NO_WINDOW)
-    for name in result.stdout.splitlines():
-        if name == "?" or Path(name) == game / GAME_EXE:
+    expected = Path(game) / GAME_EXE
+    for image in running_process_paths(GAME_EXE):
+        if image is None or _same_executable_path(image, expected):
             raise ValueError("Close Crusader, then try again. The game loads mods at startup.")
+
+
+def _is_reparse_point(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) or os.path.islink(path)
+
+
+def _stock_lord_hashes():
+    """Return SHA-256 digests of unmodified shipped and bundled scenario custom lord files."""
+    hashes = set()
+    lords_root = ROOT / "CustomLords"
+    if lords_root.is_dir():
+        try:
+            for path in lords_root.rglob("*"):
+                if (path.is_file() and path.suffix.lower() in LORD_EXTENSIONS
+                        and "modpage" not in path.relative_to(lords_root).parts
+                        and not _is_reparse_point(path)):
+                    hashes.add(hashlib.sha256(path.read_bytes()).hexdigest())
+        except OSError:
+            pass
+    bundle = ROOT / "ModLoader/resources/Six Keeps Steam 1600.zip"
+    if bundle.is_file():
+        try:
+            with zipfile.ZipFile(bundle) as archive:
+                manifest = json.loads(archive.read("manifest.json"))
+            for member, digest in manifest.items():
+                if isinstance(member, str) and member.startswith("profile/CustomLords/") and isinstance(digest, str):
+                    hashes.add(digest)
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+            pass
+    return frozenset(hashes)
 
 
 def runtime_files(game, loader=None):
@@ -228,6 +381,7 @@ class Installation:
             if (self.game / STORE / "lobby/session.json").exists():
                 raise ValueError("Restore your own mods in the loader before changing this lobby setup.")
             with ExitStack() as cleanup:
+                self._last_migration_id = None
                 moves = self._stage_change(mod, enable, cleanup)
                 completed = []
                 try:
@@ -246,6 +400,71 @@ class Installation:
                     for src, dest in reversed(completed):
                         dest.rename(src)
                     raise
+                if mod.key == "frontier-lords":
+                    self.prune_frontier_migrations(preserve_id=self._last_migration_id)
+
+    def prune_frontier_migrations(self, max_backups=MAX_MIGRATION_BACKUPS, preserve_id=None):
+        """Retain bounded frontier-migrations backups while never deleting user-edited copies."""
+        if max_backups < 0:
+            raise ValueError("max_backups must be non-negative.")
+        stock_hashes = None
+        removed = 0
+        for area, base in (("game", self.game), ("lords", self.profile)):
+            root = base / STORE / "frontier-migrations"
+            if not root.is_dir() or root.resolve() != root or _is_reparse_point(root):
+                continue
+            if area == "lords" and stock_hashes is None:
+                stock_hashes = _stock_lord_hashes()
+            eligible = []
+            for entry in root.iterdir():
+                if not MIGRATION_ID_RE.fullmatch(entry.name) or entry.name == preserve_id:
+                    continue
+                if not entry.is_dir() or _is_reparse_point(entry) or entry.resolve() != entry:
+                    continue
+                protected = False
+                for current, dirs, files in os.walk(entry, followlinks=False):
+                    current_path = Path(current)
+                    if _is_reparse_point(current_path) or any(_is_reparse_point(current_path / d) for d in dirs):
+                        protected = True
+                        break
+                    for filename in files:
+                        file_path = current_path / filename
+                        if _is_reparse_point(file_path):
+                            protected = True
+                            break
+                        if area == "lords":
+                            try:
+                                file_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                            except OSError:
+                                protected = True
+                                break
+                            if file_hash not in stock_hashes:
+                                protected = True
+                                break
+                        else:
+                            rel_parts = tuple(p.casefold() for p in file_path.relative_to(entry).parts)
+                            if len(rel_parts) < 3 or rel_parts[:2] != ("bepinex", "plugins"):
+                                protected = True
+                                break
+                    if protected:
+                        break
+                if protected:
+                    continue
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                eligible.append((mtime, entry.name, entry))
+            eligible.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            preserved_here = bool(preserve_id and (root / preserve_id).is_dir())
+            keep_other = max(0, max_backups - (1 if preserved_here else 0))
+            for _, _, old in eligible[keep_other:]:
+                try:
+                    shutil.rmtree(old)
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
 
     def _stage_change(self, mod, enable, cleanup):
         if mod.key == "frontier-lords":
@@ -347,6 +566,7 @@ class Installation:
         moves = []
         staging = {}
         backup_id = uuid.uuid4().hex
+        self._last_migration_id = backup_id
 
         def staged(area, name, data):
             if area not in staging:
