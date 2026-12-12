@@ -49,11 +49,12 @@ def main():
     if args.game:
         game = args.game.resolve()
     elif args.remove:
+        script = Path(__file__).resolve()
         game = find_installed_game(
             (plugin_rel,),
             extra_managed=EXTRA_MANAGED,
             required_files=REQUIRED_FILES,
-            command_hint="py -3 -B .\\Mods\\LargeMaps\\editor_plugin.py --remove",
+            command_hint=f'py -3 -B "{script}" --remove',
         ).resolve()
     else:
         game = find_game(extra_managed=EXTRA_MANAGED, required_files=REQUIRED_FILES).resolve()

@@ -21,22 +21,27 @@ from Shared.bepinex import get_loader
 from Shared.game import GAME_NAME, NATIVE_SHA256, default_profile, find_game, find_game_matches
 
 
-STORE = ".crusader-mod-loader"
+STORE = captain.LOADER_STORE
+LOBBY_SESSION_FILE = captain.LOBBY_SESSION_FILE
 GAME_EXE = GAME_NAME + ".exe"
 DATA = GAME_NAME + "_Data"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOADER_EXTRA_MANAGED = tuple(dict.fromkeys((*captain.EXTRA_MANAGED, *editor_plugin.EXTRA_MANAGED)))
-FRONTIER_MARKER_FILES = tuple(
-    prefix + name
-    for prefix in (
-        "BepInEx/plugins/CaptainDuel/",
-        STORE + "/disabled/captain/BepInEx/plugins/CaptainDuel/",
-    )
-    for name in captain.PLUGIN_FILES
-)
+FRONTIER_MARKER_FILES = captain.FRONTIER_MARKER_FILES
 
 
 def detect_loader_game():
+    pending = find_game_matches((LOBBY_SESSION_FILE,))
+    if len(pending) == 1:
+        return pending[0], None
+    if len(pending) > 1:
+        paths = ", ".join(str(p) for p in pending)
+        issue = (
+            "Multiple Crusader installations have a pending lobby sync session ("
+            + paths
+            + "). Use Game folder to select which installation to restore."
+        )
+        return pending[0], issue
     existing = find_game_matches(FRONTIER_MARKER_FILES)
     if len(existing) == 1:
         return existing[0], None
@@ -45,7 +50,7 @@ def detect_loader_game():
         issue = (
             "Multiple Crusader installations contain Frontier Lords ("
             + paths
-            + "). Use Settings -> Choose game folder... to select which installation to manage."
+            + "). Use Game folder to select which installation to manage."
         )
         return existing[0], issue
     return find_game(extra_managed=LOADER_EXTRA_MANAGED), None
@@ -183,7 +188,7 @@ class Installation:
         base = self.bases[unit.area]
         live_root = base / "CustomLords" if unit.area == "lords" else base
         active = live_root / unit.name
-        parked = base / STORE / "disabled" / (unit.owner or mod.key) / unit.name
+        parked = base / captain.parked_unit_path(unit.owner or mod.key, unit.name, STORE)
         if mod.key == "frontier-lords" and unit.area == "lords" and not active.exists() and not parked.exists():
             previous = list((base / STORE / "disabled").glob("*/" + unit.name))
             if len(previous) > 1:
@@ -250,7 +255,7 @@ class Installation:
             raise ValueError("Use Run skirmish for this standalone tool.")
         with exclusive(self.profile):
             require_closed(self.game)
-            if (self.game / STORE / "lobby/session.json").exists():
+            if (self.game / LOBBY_SESSION_FILE).exists():
                 raise ValueError("Restore your own mods in the loader before changing this lobby setup.")
             with ExitStack() as cleanup:
                 moves = self._stage_change(mod, enable, cleanup)

@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote, urlsplit
 import webbrowser
 import zipfile
 
-from manager import Installation, LOADER_EXTRA_MANAGED, check_game, detect_loader_game, find_game, import_mod
+from manager import Installation, check_game, detect_loader_game, import_mod
 from lobby_sync import restore, session_file, trusted_hosts
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Mods.LargeMaps.generate import PRESETS, LANDSCAPES, generate
@@ -118,13 +118,13 @@ class LibraryWindow:
             self.install = Installation(game, self.install.profile)
             self.selection_issue = None
             return {"message": "Game folder updated."}
-        if self.selection_issue:
-            raise ValueError(self.selection_issue)
         if name == "import":
             path = pick("import")
             if not path:
                 return {}
             return {"key": import_mod(path), "message": "Mod imported into your library."}
+        if self.selection_issue:
+            raise ValueError(self.selection_issue)
         if name == "launch":
             check_game(self.install.game)
             self.install.launch()

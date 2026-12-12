@@ -11,15 +11,23 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[1]))
 from Shared.game import (
     ROOT, MANAGED, NO_WINDOW,
-    api_sources, find_game, find_installed_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
+    api_sources, find_game_matches, find_installed_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
 )
 
+LOADER_STORE = ".crusader-mod-loader"
+CAPTAIN_OWNER = "captain"
 PLUGIN = Path("BepInEx/plugins/CaptainDuel")
 PLUGIN_FILES = ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py", "replay.html")
+LOBBY_SESSION_FILE = Path(LOADER_STORE) / "lobby/session.json"
+
+
+def parked_unit_path(owner, unit_name, store=LOADER_STORE):
+    return Path(store) / "disabled" / owner / unit_name
+
+
 ACTIVE_PLUGIN_FILES = tuple(PLUGIN / name for name in PLUGIN_FILES)
-EXISTING_PLUGIN_FILES = ACTIVE_PLUGIN_FILES + tuple(
-    Path(".crusader-mod-loader/disabled/captain") / PLUGIN / name for name in PLUGIN_FILES
-)
+PARKED_PLUGIN_FILES = tuple(parked_unit_path(CAPTAIN_OWNER, PLUGIN) / name for name in PLUGIN_FILES)
+FRONTIER_MARKER_FILES = ACTIVE_PLUGIN_FILES + PARKED_PLUGIN_FILES
 EXTRA_MANAGED = ("UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule", "com.rlabrecque.steamworks.net")
 PACKAGE_VERSION = re.search(r'const string PackageVersion = "([0-9]+\.[0-9]+\.[0-9]+)";',
                             (HERE / "DuelWire.cs").read_text(encoding="utf-8")).group(1)
@@ -80,21 +88,32 @@ def main():
     parser.add_argument("--loader", type=Path, help="Verified BepInEx 5.4.23.4 Windows x64 zip")
     parser.add_argument("--remove", action="store_true")
     args = parser.parse_args()
+    script = Path(__file__).resolve()
     try:
         if args.game:
             game = args.game.resolve()
-        elif args.remove:
-            game = find_installed_game(
-                ACTIVE_PLUGIN_FILES,
-                extra_managed=EXTRA_MANAGED,
-                command_hint="py -3 -B .\\Mods\\CaptainDuel\\setup.py --remove",
-            ).resolve()
         else:
-            game = find_installed_game(
-                EXISTING_PLUGIN_FILES,
-                extra_managed=EXTRA_MANAGED,
-                command_hint="py -3 -B .\\Mods\\CaptainDuel\\setup.py",
-            ).resolve()
+            pending = find_game_matches((LOBBY_SESSION_FILE,))
+            if len(pending) == 1:
+                game = pending[0].resolve()
+            elif len(pending) > 1:
+                paths = ", ".join(str(p) for p in pending)
+                raise ValueError(
+                    "Restore your own mods in the loader before changing this lobby setup. "
+                    "Pending lobby sync sessions: " + paths
+                )
+            elif args.remove:
+                game = find_installed_game(
+                    ACTIVE_PLUGIN_FILES,
+                    extra_managed=EXTRA_MANAGED,
+                    command_hint=f'py -3 -B "{script}" --remove',
+                ).resolve()
+            else:
+                game = find_installed_game(
+                    FRONTIER_MARKER_FILES,
+                    extra_managed=EXTRA_MANAGED,
+                    command_hint=f'py -3 -B "{script}"',
+                ).resolve()
         if args.remove:
             remove(game)
         else:

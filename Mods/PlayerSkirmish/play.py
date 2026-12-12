@@ -177,7 +177,8 @@ def main():
             environment["FRONTIER_TEAM_RULES"] = "default=terra" if args.terra else "default=local"
         adviser_root = None
         if args.terra:
-            adviser_root = Path(os.environ.get("CAPTAIN_ADVISER_DIR") or Path(os.environ["LOCALAPPDATA"])/"CrusaderCaptain/adviser")
+            from Mods.PlayerSkirmish.adviser import _default_adviser_root
+            adviser_root = _default_adviser_root()
             if not args.frontier and not (adviser_root/"terra-thread.txt").is_file():
                 parser.error("Configure the Terra strategy chat before using --terra.")
             shutil.copy2(HERE/"adviser.py",work/"adviser.py")

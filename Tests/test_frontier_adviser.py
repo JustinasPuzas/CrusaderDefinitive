@@ -1005,6 +1005,56 @@ with (folder/'started.txt').open('a') as marker:
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertIn("DEFERRED_OK", probe.stdout)
 
+        # Opt-in --terra path shares adviser._default_adviser_root() when LOCALAPPDATA is absent:
+        # both with CAPTAIN_ADVISER_DIR configured and with both env vars unset (home fallback).
+        with tempfile.TemporaryDirectory(prefix="play-terra-nolocal-") as tmp:
+            root = Path(tmp)
+            fake_game = root / "game"
+            native = fake_game / "Stronghold Crusader Definitive Edition_Data/Plugins/x86_64/CrusaderDE.dll"
+            native.parent.mkdir(parents=True, exist_ok=True)
+            native.write_bytes(b"fake-native")
+            import hashlib
+            fake_hash = hashlib.sha256(b"fake-native").hexdigest()
+
+            configured_dir = root / "configured_adviser"
+            configured_dir.mkdir()
+            (configured_dir / "terra-thread.txt").write_text("thread-1", encoding="utf-8")
+
+            fake_home = root / "fake_home"
+            fallback_dir = fake_home / "AppData/Local/CrusaderCaptain/adviser"
+            fallback_dir.mkdir(parents=True, exist_ok=True)
+            (fallback_dir / "terra-thread.txt").write_text("thread-2", encoding="utf-8")
+
+            cases = (
+                ("configured", dict(env, CAPTAIN_ADVISER_DIR=str(configured_dir)), configured_dir),
+                ("home-fallback", dict(env, USERPROFILE=str(fake_home), HOME=str(fake_home)), fallback_dir),
+            )
+            driver = (
+                "import sys\n"
+                "from unittest import mock\n"
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "from Mods.PlayerSkirmish import play\n"
+                "seen = []\n"
+                "def fake_run(cmd, *, cwd, env, interactive, adviser_root):\n"
+                "    seen.append(str(adviser_root))\n"
+                "    return 0\n"
+                f"with mock.patch.object(play, 'NATIVE_SHA256', {fake_hash!r}), \\\n"
+                "     mock.patch.object(play, 'compile_captain', side_effect=lambda data, work: work / 'cap.exe'), \\\n"
+                "     mock.patch.object(play, 'run_match', side_effect=fake_run), \\\n"
+                f"     mock.patch.object(sys, 'argv', ['play.py', '--game', {str(fake_game)!r}, '--terra']):\n"
+                "    rc = play.main()\n"
+                "assert rc == 0, rc\n"
+                "print(seen[0])\n"
+            )
+            for label, case_env, expected_dir in cases:
+                res = subprocess.run(
+                    [sys.executable, "-B", "-c", driver],
+                    env=case_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(res.returncode, 0, f"{label}: {res.stderr}")
+                self.assertEqual(Path(res.stdout.strip()).resolve(), expected_dir.resolve(), label)
+
 
 if __name__ == "__main__":
     unittest.main()
