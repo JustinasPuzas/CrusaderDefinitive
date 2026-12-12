@@ -6,6 +6,8 @@ Double-click **Play Skirmish.cmd** in the project root to run a match and open i
 
 ## Command line
 
+For a bounded strategy comparison from one frozen native save, use the [snapshot CLI and device runbook](<../../Captain battles/Remote verification runners/Runbook.md>). These diagnostic runs cannot advance full-match progression.
+
 From the project root, run the following in PowerShell.
 
 ~~~powershell
