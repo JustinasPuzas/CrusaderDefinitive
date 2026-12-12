@@ -1,3 +1,4 @@
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import zipfile
 
 import lobby_helper
 import lobby_sync
+import manager
 import steam_scenarios
 from lobby_sync import (
     BRIDGE, MAX_RETAINED_SESSIONS, SESSION_COMPLETED, SYNC, apply_pack, describe, digest,
@@ -331,10 +333,16 @@ class LobbySyncTest(unittest.TestCase):
                 (folder / "before").mkdir(parents=True)
                 (folder / "after").mkdir(parents=True)
                 if index in (0, len(completed_tokens) - 1):
-                    self.put(folder / "new" / "stale.dll", b"disposable staging")
+                    (folder / "new").mkdir(parents=True)
                 self.put(folder / SESSION_COMPLETED, b"completed\n")
                 stamp = 1_700_000_000 + index * 100
                 os.utime(folder, (stamp, stamp))
+
+        # Completed session with an unverified file still in new/ (must NEVER be deleted by prune_sessions).
+        unverified_new_token = "8" * 32
+        unverified_new_file = self.put(game_sessions / unverified_new_token / "new" / "EditedPending.dll", b"edited-pending")
+        self.put(game_sessions / unverified_new_token / SESSION_COMPLETED, b"completed\n")
+        os.utime(game_sessions / unverified_new_token, (1_500_000_000, 1_500_000_000))
 
         # Active session referenced by session.json (oldest timestamp, must NEVER be deleted).
         active_token = "a" * 32
@@ -365,10 +373,11 @@ class LobbySyncTest(unittest.TestCase):
         self.assertEqual(edited_file.read_bytes(), b"custom")
         self.assertEqual(backup_file.read_bytes(), b"parked")
         self.assertEqual(uncompleted_staged.read_bytes(), b"pending")
+        self.assertEqual(unverified_new_file.read_bytes(), b"edited-pending")
 
         kept_game = {p.name for p in game_sessions.iterdir()}
         kept_profile = {p.name for p in profile_sessions.iterdir()}
-        self.assertEqual(kept_game, set(completed_tokens[-3:]) | {active_token, backup_token})
+        self.assertEqual(kept_game, set(completed_tokens[-3:]) | {active_token, backup_token, unverified_new_token})
         self.assertEqual(kept_profile, set(completed_tokens[-3:]) | {edited_token, uncompleted_token})
         self.assertFalse((game_sessions / completed_tokens[-1] / "new").exists())
         self.assertFalse((profile_sessions / completed_tokens[-1] / "new").exists())
@@ -488,13 +497,65 @@ class LobbySyncTest(unittest.TestCase):
         self.assertEqual(staged_b.read_bytes(), b"new-b")
         self.assertFalse((self.guest.game / SYNC / "sessions" / token / SESSION_COMPLETED).exists())
 
-        # Subsequent restore succeeds and marks session completed.
+        # Case A: Player edits pending new/NewB.dll before recovery; restore() MUST verify staging against
+        # the session manifest, preserve the edited pending copy, and keep it across prune_sessions(max_sessions=0).
+        staged_b.write_bytes(b"player-edited-pending-b")
         restore(self.guest)
         self.assertFalse(session_file(self.guest).exists())
         self.assertEqual((self.guest.game / "BepInEx/plugins/Orig.dll").read_bytes(), b"orig")
         self.assertFalse((self.guest.game / "BepInEx/plugins/NewA.dll").exists())
         self.assertFalse((self.guest.game / "BepInEx/plugins/NewB.dll").exists())
         self.assertTrue((self.guest.game / SYNC / "sessions" / token / SESSION_COMPLETED).is_file())
+        self.assertEqual(staged_b.read_bytes(), b"player-edited-pending-b")
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
+        self.assertEqual(staged_b.read_bytes(), b"player-edited-pending-b")
+
+        # Case B: Unmodified pending new/NewB.dll after failed rollback is verified & discarded on restore(),
+        # and that completed session is cleanly pruned while Case A's edited pending copy remains intact.
+        with mock.patch.object(Path, "rename", fail_on_new_b_and_rollback), self.assertRaises(PermissionError):
+            apply_pack(self.guest, self.file, sig)
+        token_clean = json.loads(session_file(self.guest).read_bytes())["token"]
+        staged_b_clean = self.guest.game / SYNC / "sessions" / token_clean / "new/NewB.dll"
+        self.assertEqual(staged_b_clean.read_bytes(), b"new-b")
+        restore(self.guest)
+        self.assertFalse(staged_b_clean.exists())
+        self.assertFalse(staged_b_clean.parent.exists())
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 1)
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token_clean).exists())
+        self.assertEqual(staged_b.read_bytes(), b"player-edited-pending-b")
+
+        # Case C: Immediate rollback inside apply_pack() (session.json removed, finally: runs with can_clean_staging=True)
+        # MUST NOT blindly rmtree staging — an edited pending copy survives both rollback and apply_pack()'s finally block.
+        edited_during_apply = []
+
+        def edit_pending_then_fail_activation(src, dst):
+            if src.parent.name == "new" and src.name == "NewB.dll":
+                src.write_bytes(b"edited-before-rollback")
+                edited_during_apply.append(src)
+                raise PermissionError("blocked activation")
+            return rename(src, dst)
+
+        with mock.patch.object(Path, "rename", edit_pending_then_fail_activation), self.assertRaises(PermissionError):
+            apply_pack(self.guest, self.file, sig)
+        self.assertEqual(len(edited_during_apply), 1)
+        self.assertFalse(session_file(self.guest).exists())
+        self.assertEqual(edited_during_apply[0].read_bytes(), b"edited-before-rollback")
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
+        self.assertEqual(edited_during_apply[0].read_bytes(), b"edited-before-rollback")
+
+        # Case D: Pending file with unchanged primary bytes + NTFS alternate data stream survives restore() and prune.
+        with mock.patch.object(Path, "rename", fail_on_new_b_and_rollback), self.assertRaises(PermissionError):
+            apply_pack(self.guest, self.file, sig)
+        token_ads = json.loads(session_file(self.guest).read_bytes())["token"]
+        staged_b_ads = self.guest.game / SYNC / "sessions" / token_ads / "new/NewB.dll"
+        with open(str(staged_b_ads) + ":pending_note", "wb") as stream:
+            stream.write(b"pending-ads-data")
+        restore(self.guest)
+        self.assertEqual(staged_b_ads.read_bytes(), b"new-b")
+        with open(str(staged_b_ads) + ":pending_note", "rb") as stream:
+            self.assertEqual(stream.read(), b"pending-ads-data")
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
+        self.assertTrue(staged_b_ads.is_file())
 
     def test_lobby_switch_with_many_old_sessions_activates_second_pack_and_rebuilds_offer(self):
         # Pre-populate > MAX_RETAINED_SESSIONS completed folders + an edited session.
@@ -588,16 +649,18 @@ class LobbySyncTest(unittest.TestCase):
         self.put(self.host.game / "BepInEx/plugins/Remote.dll", b"remote-pack")
         sig, _ = write_pack(self.host, self.file)
 
-        real_rmtree = shutil.rmtree
+        real_remove_empty = lobby_sync.remove_empty_dirs_bottom_up
         blocked_staging = []
 
-        def deny_staging_rmtree(path, *args, **kwargs):
-            if Path(path).name == "new":
-                blocked_staging.append(Path(path))
-                raise PermissionError("locked staging dir")
-            return real_rmtree(path, *args, **kwargs)
+        def deny_staging_remove(dirs, *args, **kwargs):
+            targets = list(dirs)
+            for p in targets:
+                if Path(p).name == "new":
+                    blocked_staging.append(Path(p))
+                    raise PermissionError("locked staging dir")
+            return real_remove_empty(targets, *args, **kwargs)
 
-        with mock.patch.object(lobby_sync.shutil, "rmtree", side_effect=deny_staging_rmtree):
+        with mock.patch.object(lobby_sync, "remove_empty_dirs_bottom_up", side_effect=deny_staging_remove):
             apply_pack(self.guest, self.file, sig)
 
         self.assertTrue(blocked_staging)
@@ -676,7 +739,7 @@ class LobbySyncTest(unittest.TestCase):
         sig, _ = write_pack(self.host, self.file)
         apply_pack(self.guest, self.file, sig)
         token1 = json.loads(session_file(self.guest).read_bytes())["token"]
-        with mock.patch.object(lobby_sync.shutil, "rmtree", side_effect=AssertionError("rmtree must not be used")):
+        with mock.patch.object(shutil, "rmtree", side_effect=AssertionError("rmtree must not be used")):
             lobby_sync.restore_locked(self.guest)
             self.assertEqual(prune_sessions(self.guest, max_sessions=0), 2)
         snapshot(self.guest)
@@ -692,7 +755,7 @@ class LobbySyncTest(unittest.TestCase):
         after_dll = self.guest.game / SYNC / "sessions" / token2 / "after/Remote.dll"
         after_lord = self.guest.profile / SYNC / "sessions" / token2 / "after/RemoteLord"
 
-        real_discard = lobby_sync._discard_unchanged_after
+        real_discard = lobby_sync._discard_unchanged_unit_copy
         real_walk = os.walk
         observed = {"lord_write_blocked": False}
 
@@ -711,7 +774,7 @@ class LobbySyncTest(unittest.TestCase):
                     observed["lord_write_blocked"] = True
                 (after_lord / "PlayerEdit.aivjson").write_bytes(b'{"saved":"mid-restore"}')
 
-        with mock.patch.object(lobby_sync, "_discard_unchanged_after", side_effect=discard_with_open_dll), \
+        with mock.patch.object(lobby_sync, "_discard_unchanged_unit_copy", side_effect=discard_with_open_dll), \
                 mock.patch.object(lobby_sync.os, "walk", side_effect=concurrent_lord_walk):
             restore(self.guest)
 
@@ -726,27 +789,69 @@ class LobbySyncTest(unittest.TestCase):
         self.assertTrue((after_lord / "PlayerEdit.aivjson").is_file())
 
         # 3. During prune_sessions(), saving a new file inside a completed session dir after verification starts
-        # triggers FindFirstChangeNotificationW, preserving both existing staging files and the new file.
+        # triggers FindFirstChangeNotificationW, preserving both .completed and the newly saved file.
         race_session = self.guest.game / SYNC / "sessions" / ("5" * 32)
         self.put(race_session / SESSION_COMPLETED, b"completed\n")
-        self.put(race_session / "new/Staged.dll", b"staged-bytes")
+        (race_session / "new").mkdir(parents=True)
         (race_session / "after").mkdir(parents=True)
-        prune_observed = {"staging_write_blocked": False}
+        prune_observed = {"marker_write_blocked": False}
 
         def concurrent_prune_walk(top, *args, **kwargs):
             yield from real_walk(top, *args, **kwargs)
             if Path(top) == race_session:
                 try:
-                    (race_session / "new/Staged.dll").open("r+b").close()
+                    (race_session / SESSION_COMPLETED).open("r+b").close()
                 except PermissionError:
-                    prune_observed["staging_write_blocked"] = True
+                    prune_observed["marker_write_blocked"] = True
                 (race_session / "after/SavedNote.txt").write_bytes(b"saved mid-prune")
 
         with mock.patch.object(lobby_sync.os, "walk", side_effect=concurrent_prune_walk):
             self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
-        self.assertTrue(prune_observed["staging_write_blocked"])
-        self.assertEqual((race_session / "new/Staged.dll").read_bytes(), b"staged-bytes")
+        self.assertTrue(prune_observed["marker_write_blocked"])
+        self.assertEqual((race_session / SESSION_COMPLETED).read_bytes(), b"completed\n")
         self.assertEqual((race_session / "after/SavedNote.txt").read_bytes(), b"saved mid-prune")
+
+        # 4. Lobby downloads carrying NTFS alternate data streams (primary bytes still unchanged)
+        # MUST be preserved across restore() and prune_sessions(max_sessions=0), and unverifiable
+        # stream metadata (ERROR_NOT_SUPPORTED) must also fail closed.
+        apply_pack(self.guest, self.file, sig)
+        token_ads = json.loads(session_file(self.guest).read_bytes())["token"]
+        live_dll = self.guest.game / "BepInEx/plugins/Remote.dll"
+        live_lord_file = self.guest.profile / "CustomLords/RemoteLord/Keep.aivjson"
+        with open(str(live_dll) + ":player_note", "wb") as stream:
+            stream.write(b"keep-dll-stream")
+        with open(str(live_lord_file) + ":lord_note", "wb") as stream:
+            stream.write(b"keep-lord-stream")
+        restore(self.guest)
+        ads_after_dll = self.guest.game / SYNC / "sessions" / token_ads / "after/Remote.dll"
+        ads_after_keep = self.guest.profile / SYNC / "sessions" / token_ads / "after/RemoteLord/Keep.aivjson"
+        self.assertEqual(ads_after_dll.read_bytes(), b"remote-dll")
+        self.assertEqual(ads_after_keep.read_bytes(), b'{"keep":1}')
+        with open(str(ads_after_dll) + ":player_note", "rb") as stream:
+            self.assertEqual(stream.read(), b"keep-dll-stream")
+        with open(str(ads_after_keep) + ":lord_note", "rb") as stream:
+            self.assertEqual(stream.read(), b"keep-lord-stream")
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
+        self.assertTrue(ads_after_dll.is_file())
+        self.assertTrue(ads_after_keep.is_file())
+
+        # Unverifiable stream info during restore() fails closed and keeps after/ copies.
+        apply_pack(self.guest, self.file, sig)
+        token_unver = json.loads(session_file(self.guest).read_bytes())["token"]
+        real_kernel = manager._win32_file_lock_api()
+
+        class UnverifiableStreamKernel:
+            def __getattr__(self, name):
+                return getattr(real_kernel, name)
+
+            def GetFileInformationByHandleEx(self, hf, cls_id, buf, size):
+                ctypes.set_last_error(50)  # ERROR_NOT_SUPPORTED
+                return 0
+
+        with mock.patch.object(lobby_sync, "_win32_file_lock_api", return_value=UnverifiableStreamKernel()):
+            restore(self.guest)
+        self.assertTrue((self.guest.game / SYNC / "sessions" / token_unver / "after/Remote.dll").is_file())
+        self.assertTrue((self.guest.profile / SYNC / "sessions" / token_unver / "after/RemoteLord/Keep.aivjson").is_file())
 
     def test_lobby_sync_cs_guard_trust_quoting_and_offer_validation(self):
         csc = framework_dir() / "csc.exe"

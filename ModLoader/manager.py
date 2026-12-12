@@ -66,8 +66,10 @@ TH32CS_SNAPPROCESS = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 STILL_ACTIVE = 259
 ERROR_NO_MORE_FILES = 18
+ERROR_HANDLE_EOF = 38
 ERROR_INVALID_PARAMETER = 87
 ERROR_INSUFFICIENT_BUFFER = 122
+ERROR_MORE_DATA = 234
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 MAX_PROCESS_PATH = 32768
 GENERIC_READ = 0x80000000
@@ -76,8 +78,11 @@ FILE_SHARE_READ = 0x00000001
 OPEN_EXISTING = 3
 FILE_ATTRIBUTE_DIRECTORY = 0x00000010
 FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 FILE_DISPOSITION_INFO_CLASS = 4
+FILE_STREAM_INFO_CLASS = 7
+MAX_STREAM_INFO_BYTES = 65536
 FILE_NOTIFY_CHANGE_NAMESPACE = 0x00000001 | 0x00000002  # FILE_NAME | DIR_NAME (synchronous NTFS namespace changes)
 WAIT_TIMEOUT = 0x00000102
 
@@ -300,6 +305,10 @@ def _win32_file_lock_api():
     kernel.CreateFileW.restype = wintypes.HANDLE
     kernel.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
     kernel.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
     kernel.ReadFile.argtypes = [
         wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
     ]
@@ -317,6 +326,38 @@ def _win32_file_lock_api():
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
     return kernel
+
+
+def _has_only_default_data_stream(kernel, hf, info):
+    """Return True iff the open regular-file handle has ONLY the unnamed ::$DATA stream."""
+    expected_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+    size = 4096
+    while True:
+        buf = ctypes.create_string_buffer(size)
+        if kernel.GetFileInformationByHandleEx(hf, FILE_STREAM_INFO_CLASS, buf, size):
+            break
+        err = ctypes.get_last_error()
+        if err == ERROR_MORE_DATA and size < MAX_STREAM_INFO_BYTES:
+            size = min(size * 2, MAX_STREAM_INFO_BYTES)
+            continue
+        return False
+    raw = buf.raw
+    next_off, name_len, stream_size, _ = struct.unpack_from("<IIqq", raw, 0)
+    if next_off != 0 or name_len <= 0 or (name_len % 2) != 0 or 24 + name_len > size:
+        return False
+    try:
+        stream_name = raw[24:24 + name_len].decode("utf-16-le", errors="strict")
+    except UnicodeDecodeError:
+        return False
+    return stream_name == "::$DATA" and stream_size == expected_size
+
+
+def _dir_has_no_data_streams(kernel, hd):
+    """Return True iff the open directory handle has NO NTFS data streams (ERROR_HANDLE_EOF)."""
+    buf = ctypes.create_string_buffer(256)
+    if kernel.GetFileInformationByHandleEx(hd, FILE_STREAM_INFO_CLASS, buf, 256):
+        return False
+    return ctypes.get_last_error() == ERROR_HANDLE_EOF
 
 
 def _open_locked_handle(path, *, access, kernel=None):
@@ -345,9 +386,13 @@ def _open_locked_handle(path, *, access, kernel=None):
     if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
         kernel.CloseHandle(hf)
         raise OSError("Path is not a regular file: " + str(path))
-    if (access & DELETE_ACCESS) and info.nNumberOfLinks != 1:
-        kernel.CloseHandle(hf)
-        raise OSError("Refusing to delete hardlinked file: " + str(path))
+    if access & DELETE_ACCESS:
+        if info.nNumberOfLinks != 1:
+            kernel.CloseHandle(hf)
+            raise OSError("Refusing to delete hardlinked file: " + str(path))
+        if not _has_only_default_data_stream(kernel, hf, info):
+            kernel.CloseHandle(hf)
+            raise OSError("Refusing to delete file with extra or unverifiable NTFS streams: " + str(path))
     return hf, info
 
 
@@ -357,8 +402,65 @@ def open_locked_readonly_handle(path, kernel=None):
 
 
 def open_locked_delete_handle(path, kernel=None):
-    """Open a regular non-reparse file with GENERIC_READ|DELETE and FILE_SHARE_READ only for atomic verify-then-delete."""
+    """Open a regular non-reparse, single-link, default-stream-only file with GENERIC_READ|DELETE and FILE_SHARE_READ only."""
     return _open_locked_handle(path, access=GENERIC_READ | DELETE_ACCESS, kernel=kernel)
+
+
+def open_locked_dir_delete_handle(path, kernel=None):
+    """Open a non-reparse directory with GENERIC_READ|DELETE and FILE_SHARE_READ only, verifying zero NTFS data streams."""
+    if os.name != "nt":
+        raise OSError("Windows directory locking is unavailable.")
+    if is_reparse_point(path):
+        raise OSError("Refusing to open reparse point: " + str(path))
+    if kernel is None:
+        kernel = _win32_file_lock_api()
+    hd = kernel.CreateFileW(
+        str(path),
+        GENERIC_READ | DELETE_ACCESS,
+        FILE_SHARE_READ,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if not hd or hd == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not kernel.GetFileInformationByHandle(hd, ctypes.byref(info)):
+        err = ctypes.get_last_error()
+        kernel.CloseHandle(hd)
+        raise ctypes.WinError(err)
+    if not (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) or (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT):
+        kernel.CloseHandle(hd)
+        raise OSError("Path is not a regular directory: " + str(path))
+    if not _dir_has_no_data_streams(kernel, hd):
+        kernel.CloseHandle(hd)
+        raise OSError("Refusing to delete directory with extra or unverifiable NTFS streams: " + str(path))
+    return hd
+
+
+def close_dir_handles(kernel, dir_entries):
+    while dir_entries:
+        _, hd = dir_entries.pop()
+        kernel.CloseHandle(hd)
+
+
+def dispose_locked_dir_handles(dir_entries, *, kernel=None):
+    """Dispose already-locked empty directory handles deepest-first without reopening by path."""
+    if not dir_entries:
+        return
+    if kernel is None:
+        kernel = _win32_file_lock_api()
+    mark = _FILE_DISPOSITION_INFO(DeleteFile=1)
+    ordered = sorted(dir_entries, key=lambda item: len(item[0].parts), reverse=True)
+    dir_entries.clear()
+    for _, hd in ordered:
+        try:
+            kernel.SetFileInformationByHandle(
+                hd, FILE_DISPOSITION_INFO_CLASS, ctypes.byref(mark), ctypes.sizeof(mark),
+            )
+        finally:
+            kernel.CloseHandle(hd)
 
 
 def open_locked_readonly_stream(path):
@@ -438,14 +540,21 @@ def directory_watch_clean(kernel, hn):
     return hn is not None and kernel.WaitForSingleObject(hn, 0) == WAIT_TIMEOUT
 
 
-def remove_empty_dirs_bottom_up(dirs):
-    """Remove only empty directories deepest-first without ever invoking recursive rmtree."""
+def remove_empty_dirs_bottom_up(dirs, *, kernel=None):
+    """Remove only empty stream-free non-reparse directories deepest-first via locked handles (never rmtree)."""
+    if os.name != "nt":
+        return
+    if kernel is None:
+        try:
+            kernel = _win32_file_lock_api()
+        except OSError:
+            return
     for folder in sorted(set(dirs), key=lambda p: len(p.parts), reverse=True):
         try:
-            if not is_reparse_point(folder):
-                folder.rmdir()
+            hd = open_locked_dir_delete_handle(folder, kernel=kernel)
         except OSError:
-            pass
+            continue
+        dispose_locked_dir_handles([(folder, hd)], kernel=kernel)
 
 
 class _DuplicateJsonKeyError(ValueError):
@@ -664,8 +773,8 @@ def _mark_migration_completed(game, profile, backup_id):
             pass
 
 
-def _lock_and_verify_game_migration(entry, kernel, stack):
-    """Lock and verify every file in a completed game migration, returning (handles, dirs) or None."""
+def _lock_and_verify_game_migration(entry, kernel, file_stack, dir_entries):
+    """Lock and verify every file and directory in a completed game migration, returning locked file handles or None."""
     walk_failed = False
 
     def on_error(_err):
@@ -681,7 +790,6 @@ def _lock_and_verify_game_migration(entry, kernel, stack):
     completed_seen = False
     files_checked = 0
     locked_handles = []
-    seen_dirs = []
     try:
         for current, dirs, files in os.walk(entry, followlinks=False, onerror=on_error):
             if walk_failed:
@@ -689,10 +797,11 @@ def _lock_and_verify_game_migration(entry, kernel, stack):
             current_path = Path(current)
             if is_reparse_point(current_path):
                 return None
-            seen_dirs.append(current_path)
             rel_dir = tuple(p.casefold() for p in current_path.relative_to(entry).parts)
             if rel_dir not in allowed_dir_prefixes:
                 return None
+            hd = open_locked_dir_delete_handle(current_path, kernel=kernel)
+            dir_entries.append((current_path, hd))
             for d in dirs:
                 if is_reparse_point(current_path / d):
                     return None
@@ -703,7 +812,7 @@ def _lock_and_verify_game_migration(entry, kernel, stack):
                 if is_reparse_point(file_path):
                     return None
                 hf, info = open_locked_delete_handle(file_path, kernel=kernel)
-                stack.callback(kernel.CloseHandle, hf)
+                file_stack.callback(kernel.CloseHandle, hf)
                 locked_handles.append(hf)
                 if rel_dir == () and filename == MIGRATION_COMPLETED:
                     data = read_locked_handle_bytes(kernel, hf, info, max_bytes=64)
@@ -726,11 +835,11 @@ def _lock_and_verify_game_migration(entry, kernel, stack):
         return None
     if walk_failed or not completed_seen or files_checked == 0 or len(seen_layouts) != 1:
         return None
-    return locked_handles, seen_dirs
+    return locked_handles
 
 
-def _lock_and_verify_profile_migration(entry, stock_lords, kernel, stack):
-    """Lock and verify every file in a completed profile migration, returning (handles, dirs) or None."""
+def _lock_and_verify_profile_migration(entry, stock_lords, kernel, file_stack, dir_entries):
+    """Lock and verify every file and directory in a completed profile migration, returning locked file handles or None."""
     walk_failed = False
 
     def on_error(_err):
@@ -741,7 +850,6 @@ def _lock_and_verify_profile_migration(entry, stock_lords, kernel, stack):
     lord_files = {}
     completed_seen = False
     locked_handles = []
-    seen_dirs = []
     try:
         for current, dirs, files in os.walk(entry, followlinks=False, onerror=on_error):
             if walk_failed:
@@ -749,10 +857,11 @@ def _lock_and_verify_profile_migration(entry, stock_lords, kernel, stack):
             current_path = Path(current)
             if is_reparse_point(current_path):
                 return None
-            seen_dirs.append(current_path)
             rel_dir = tuple(p.casefold() for p in current_path.relative_to(entry).parts)
             if len(rel_dir) > 2 or (len(rel_dir) >= 1 and rel_dir[0] != "customlords"):
                 return None
+            hd = open_locked_dir_delete_handle(current_path, kernel=kernel)
+            dir_entries.append((current_path, hd))
             if len(rel_dir) == 2:
                 lord_dirs_seen.add(rel_dir[1])
             for d in dirs:
@@ -766,7 +875,7 @@ def _lock_and_verify_profile_migration(entry, stock_lords, kernel, stack):
                 if is_reparse_point(file_path):
                     return None
                 hf, info = open_locked_delete_handle(file_path, kernel=kernel)
-                stack.callback(kernel.CloseHandle, hf)
+                file_stack.callback(kernel.CloseHandle, hf)
                 locked_handles.append(hf)
                 if rel_dir == () and filename == MIGRATION_COMPLETED:
                     data = read_locked_handle_bytes(kernel, hf, info, max_bytes=64)
@@ -790,7 +899,7 @@ def _lock_and_verify_profile_migration(entry, stock_lords, kernel, stack):
         return None
     if not all(frozenset(items) in stock_lords.get(lord_cf, ()) for lord_cf, items in lord_files.items()):
         return None
-    return locked_handles, seen_dirs
+    return locked_handles
 
 
 def runtime_files(game, loader=None):
@@ -987,30 +1096,36 @@ class Installation:
             keep_other = max(0, max_backups - (1 if preserved_here else 0))
             verified_seen = 0
             for _, _, entry in candidates:
-                dirs_to_rmdir = None
-                with ExitStack() as stack:
-                    watch = watch_directory_tree(kernel, stack, entry, subtree=True)
-                    if watch is None:
-                        continue
-                    if area == "lords":
-                        verified = _lock_and_verify_profile_migration(entry, stock_lords, kernel, stack)
-                    else:
-                        verified = _lock_and_verify_game_migration(entry, kernel, stack)
-                    if verified is None or not directory_watch_clean(kernel, watch):
-                        continue
-                    verified_seen += 1
-                    if verified_seen <= keep_other:
-                        continue
-                    locked_handles, seen_dirs = verified
-                    if directory_watch_clean(kernel, watch) and dispose_locked_handles(locked_handles, kernel=kernel):
-                        dirs_to_rmdir = seen_dirs
-                if dirs_to_rmdir is not None:
-                    remove_empty_dirs_bottom_up(dirs_to_rmdir)
-                    try:
-                        if not entry.exists():
-                            removed += 1
-                    except OSError:
-                        pass
+                with ExitStack() as dir_stack:
+                    dir_entries = []
+                    dir_stack.callback(close_dir_handles, kernel, dir_entries)
+                    should_delete = False
+                    with ExitStack() as file_stack:
+                        watch = watch_directory_tree(kernel, file_stack, entry, subtree=True)
+                        if watch is None:
+                            continue
+                        if area == "lords":
+                            locked_handles = _lock_and_verify_profile_migration(
+                                entry, stock_lords, kernel, file_stack, dir_entries,
+                            )
+                        else:
+                            locked_handles = _lock_and_verify_game_migration(
+                                entry, kernel, file_stack, dir_entries,
+                            )
+                        if locked_handles is None or not directory_watch_clean(kernel, watch):
+                            continue
+                        verified_seen += 1
+                        if verified_seen <= keep_other:
+                            continue
+                        if directory_watch_clean(kernel, watch) and dispose_locked_handles(locked_handles, kernel=kernel):
+                            should_delete = True
+                    if should_delete:
+                        dispose_locked_dir_handles(dir_entries, kernel=kernel)
+                        try:
+                            if not entry.exists():
+                                removed += 1
+                        except OSError:
+                            pass
         return removed
 
     def _stage_change(self, mod, enable, cleanup):

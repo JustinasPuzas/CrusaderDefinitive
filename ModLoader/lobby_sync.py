@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
 import sys
@@ -14,8 +13,9 @@ import uuid
 import zipfile
 
 from manager import (
-    DATA, GAME_EXE, NO_WINDOW, STORE, _win32_file_lock_api, check_game, directory_watch_clean,
-    dispose_locked_handles, exclusive, is_reparse_point, open_locked_delete_handle,
+    DATA, GAME_EXE, NO_WINDOW, STORE, _win32_file_lock_api, check_game, close_dir_handles,
+    directory_watch_clean, dispose_locked_dir_handles, dispose_locked_handles, exclusive,
+    is_reparse_point, open_locked_delete_handle, open_locked_dir_delete_handle,
     open_locked_readonly_stream, read_locked_handle_bytes, remove_empty_dirs_bottom_up,
     require_closed, runtime_files, watch_directory_tree,
 )
@@ -491,19 +491,20 @@ def _mark_session_completed(install, token):
             pass
 
 
-def _lock_and_verify_completed_session(session_dir, kernel, stack):
-    """Lock disposable files in a completed session dir, returning None if preserved backups, edits, links, or errors exist."""
+def _lock_and_verify_completed_session(session_dir, kernel, file_stack, dir_entries):
+    """Lock empty allowed directories and .completed in a completed session dir; preserve any remaining files or extra dirs."""
     walk_failed = False
 
     def on_error(_err):
         nonlocal walk_failed
         walk_failed = True
 
-    allowed_non_staging = {(), ("before",), ("after",), ("maps",), ("maps", "before"), ("maps", "after")}
+    allowed_dirs = {
+        (), ("before",), ("after",), ("new",),
+        ("maps",), ("maps", "before"), ("maps", "after"), ("maps", "new"),
+    }
     marker_handle = None
-    staging_handles = []
-    all_dirs = []
-    staging_dirs = []
+    staging_dir_entries = []
     try:
         for current, dirs, files in os.walk(session_dir, followlinks=False, onerror=on_error):
             if walk_failed:
@@ -511,25 +512,18 @@ def _lock_and_verify_completed_session(session_dir, kernel, stack):
             current_path = Path(current)
             if is_reparse_point(current_path):
                 return None
-            all_dirs.append(current_path)
             rel = tuple(p.casefold() for p in current_path.relative_to(session_dir).parts)
-            in_disposable_staging = (
-                (len(rel) >= 1 and rel[0] == "new")
-                or (len(rel) >= 2 and rel[:2] == ("maps", "new"))
-            )
-            if not in_disposable_staging and rel not in allowed_non_staging:
+            if rel not in allowed_dirs:
                 return None
-            if in_disposable_staging:
-                staging_dirs.append(current_path)
+            hd = open_locked_dir_delete_handle(current_path, kernel=kernel)
+            entry_pair = (current_path, hd)
+            dir_entries.append(entry_pair)
+            if rel in {("new",), ("maps", "new")}:
+                staging_dir_entries.append(entry_pair)
             for name in dirs:
                 if is_reparse_point(current_path / name):
                     return None
-                child_rel = rel + (name.casefold(),)
-                child_staging = (
-                    (len(child_rel) >= 1 and child_rel[0] == "new")
-                    or (len(child_rel) >= 2 and child_rel[:2] == ("maps", "new"))
-                )
-                if not child_staging and child_rel not in allowed_non_staging:
+                if rel + (name.casefold(),) not in allowed_dirs:
                     return None
             for name in files:
                 file_path = current_path / name
@@ -537,94 +531,94 @@ def _lock_and_verify_completed_session(session_dir, kernel, stack):
                     return None
                 if rel == () and name == SESSION_COMPLETED:
                     hf, info = open_locked_delete_handle(file_path, kernel=kernel)
-                    stack.callback(kernel.CloseHandle, hf)
+                    file_stack.callback(kernel.CloseHandle, hf)
                     if read_locked_handle_bytes(kernel, hf, info, max_bytes=64) != b"completed\n":
                         return None
                     marker_handle = hf
                     continue
-                if not in_disposable_staging:
-                    return None
-                hf, _ = open_locked_delete_handle(file_path, kernel=kernel)
-                stack.callback(kernel.CloseHandle, hf)
-                staging_handles.append(hf)
+                # Any remaining file in before/, after/, new/, or maps/* is preserved fail-closed.
+                return None
     except OSError:
         return None
     if walk_failed or marker_handle is None:
         return None
-    return marker_handle, staging_handles, all_dirs, staging_dirs
+    return marker_handle, staging_dir_entries
 
 
-def _discard_unchanged_after(after, expected_files, kernel):
-    """Atomically verify and delete unchanged downloaded lobby copies without releasing file locks."""
-    if is_reparse_point(after) or after.resolve() != after:
+def _discard_unchanged_unit_copy(copy_path, expected_files, kernel):
+    """Atomically verify and delete an unchanged lobby unit copy (after/ or new/) via locked stream-checked handles."""
+    if is_reparse_point(copy_path) or copy_path.resolve() != copy_path:
         return
-    if after.is_file():
+    if copy_path.is_file():
         if set(expected_files) != {""}:
             return
         with ExitStack() as stack:
-            hf, info = open_locked_delete_handle(after, kernel=kernel)
+            hf, info = open_locked_delete_handle(copy_path, kernel=kernel)
             stack.callback(kernel.CloseHandle, hf)
             data = read_locked_handle_bytes(kernel, hf, info, max_bytes=LIMIT)
             if data is not None and digest(data) == expected_files[""]:
                 dispose_locked_handles([hf], kernel=kernel)
         return
-    if not after.is_dir():
+    if not copy_path.is_dir():
         return
-    dirs_to_rmdir = None
-    with ExitStack() as stack:
-        watch = watch_directory_tree(kernel, stack, after, subtree=True)
-        if watch is None:
-            return
-        walk_failed = False
+    with ExitStack() as dir_stack:
+        dir_entries = []
+        dir_stack.callback(close_dir_handles, kernel, dir_entries)
+        should_delete = False
+        with ExitStack() as file_stack:
+            watch = watch_directory_tree(kernel, file_stack, copy_path, subtree=True)
+            if watch is None:
+                return
+            walk_failed = False
 
-        def on_error(_err):
-            nonlocal walk_failed
-            walk_failed = True
+            def on_error(_err):
+                nonlocal walk_failed
+                walk_failed = True
 
-        allowed_dirs = {()}
-        for rel_key in expected_files:
-            if rel_key:
-                parts = rel_key.split("/")[:-1]
-                for i in range(1, len(parts) + 1):
-                    allowed_dirs.add(tuple(p.casefold() for p in parts[:i]))
-        seen_dirs = []
-        locked_handles = []
-        seen_names = set()
-        for current, dirs, files in os.walk(after, followlinks=False, onerror=on_error):
-            if walk_failed:
+            allowed_dirs = {()}
+            for rel_key in expected_files:
+                if rel_key:
+                    parts = rel_key.split("/")[:-1]
+                    for i in range(1, len(parts) + 1):
+                        allowed_dirs.add(tuple(p.casefold() for p in parts[:i]))
+            locked_handles = []
+            seen_names = set()
+            for current, dirs, files in os.walk(copy_path, followlinks=False, onerror=on_error):
+                if walk_failed:
+                    return
+                current_path = Path(current)
+                if is_reparse_point(current_path):
+                    return
+                rel_dir = tuple(p.casefold() for p in current_path.relative_to(copy_path).parts)
+                if rel_dir not in allowed_dirs:
+                    return
+                hd = open_locked_dir_delete_handle(current_path, kernel=kernel)
+                dir_entries.append((current_path, hd))
+                for name in dirs:
+                    if is_reparse_point(current_path / name):
+                        return
+                    if rel_dir + (name.casefold(),) not in allowed_dirs:
+                        return
+                for name in files:
+                    file_path = current_path / name
+                    if is_reparse_point(file_path) or file_path.resolve() != file_path:
+                        return
+                    rel = file_path.relative_to(copy_path).as_posix()
+                    if rel not in expected_files:
+                        return
+                    hf, info = open_locked_delete_handle(file_path, kernel=kernel)
+                    file_stack.callback(kernel.CloseHandle, hf)
+                    data = read_locked_handle_bytes(kernel, hf, info, max_bytes=LIMIT)
+                    if data is None or digest(data) != expected_files[rel]:
+                        return
+                    seen_names.add(rel)
+                    locked_handles.append(hf)
+            if walk_failed or seen_names != set(expected_files) or not directory_watch_clean(kernel, watch):
                 return
-            current_path = Path(current)
-            if is_reparse_point(current_path):
-                return
-            rel_dir = tuple(p.casefold() for p in current_path.relative_to(after).parts)
-            if rel_dir not in allowed_dirs:
-                return
-            seen_dirs.append(current_path)
-            for name in dirs:
-                if is_reparse_point(current_path / name):
-                    return
-                if rel_dir + (name.casefold(),) not in allowed_dirs:
-                    return
-            for name in files:
-                file_path = current_path / name
-                if is_reparse_point(file_path) or file_path.resolve() != file_path:
-                    return
-                rel = file_path.relative_to(after).as_posix()
-                if rel not in expected_files:
-                    return
-                hf, info = open_locked_delete_handle(file_path, kernel=kernel)
-                stack.callback(kernel.CloseHandle, hf)
-                data = read_locked_handle_bytes(kernel, hf, info, max_bytes=LIMIT)
-                if data is None or digest(data) != expected_files[rel]:
-                    return
-                seen_names.add(rel)
-                locked_handles.append(hf)
-        if walk_failed or seen_names != set(expected_files) or not directory_watch_clean(kernel, watch):
-            return
-        if dispose_locked_handles(locked_handles, kernel=kernel):
-            dirs_to_rmdir = seen_dirs
-    if dirs_to_rmdir is not None:
-        remove_empty_dirs_bottom_up(dirs_to_rmdir)
+            if dispose_locked_handles(locked_handles, kernel=kernel):
+                should_delete = True
+        if should_delete:
+            dispose_locked_dir_handles(dir_entries, kernel=kernel)
 
 
 def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=()):
@@ -672,30 +666,34 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=
         candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
         verified_seen = 0
         for _, _, entry in candidates:
-            dirs_to_rmdir = None
-            removing_session = False
-            with ExitStack() as stack:
-                watch = watch_directory_tree(kernel, stack, entry, subtree=True)
-                if watch is None:
-                    continue
-                verified = _lock_and_verify_completed_session(entry, kernel, stack)
-                if verified is None or not directory_watch_clean(kernel, watch):
-                    continue
-                verified_seen += 1
-                marker_handle, staging_handles, all_dirs, staging_dirs = verified
-                if verified_seen <= max_sessions:
-                    if (staging_handles or staging_dirs) and directory_watch_clean(kernel, watch):
-                        if dispose_locked_handles(staging_handles, kernel=kernel):
-                            dirs_to_rmdir = staging_dirs
-                else:
-                    if directory_watch_clean(kernel, watch) and dispose_locked_handles(
-                        [marker_handle, *staging_handles], kernel=kernel,
-                    ):
-                        dirs_to_rmdir = all_dirs
-                        removing_session = True
-            if dirs_to_rmdir is not None:
-                remove_empty_dirs_bottom_up(dirs_to_rmdir)
-                if removing_session:
+            with ExitStack() as dir_stack:
+                dir_entries = []
+                dir_stack.callback(close_dir_handles, kernel, dir_entries)
+                dispose_staging_only = None
+                delete_whole_session = False
+                with ExitStack() as file_stack:
+                    watch = watch_directory_tree(kernel, file_stack, entry, subtree=True)
+                    if watch is None:
+                        continue
+                    verified = _lock_and_verify_completed_session(entry, kernel, file_stack, dir_entries)
+                    if verified is None or not directory_watch_clean(kernel, watch):
+                        continue
+                    verified_seen += 1
+                    marker_handle, staging_dir_entries = verified
+                    if verified_seen <= max_sessions:
+                        if staging_dir_entries and directory_watch_clean(kernel, watch):
+                            dispose_staging_only = staging_dir_entries
+                    else:
+                        if directory_watch_clean(kernel, watch) and dispose_locked_handles(
+                            [marker_handle], kernel=kernel,
+                        ):
+                            delete_whole_session = True
+                if dispose_staging_only is not None:
+                    staging_handles = {hd for _, hd in dispose_staging_only}
+                    dir_entries[:] = [item for item in dir_entries if item[1] not in staging_handles]
+                    dispose_locked_dir_handles(dispose_staging_only, kernel=kernel)
+                elif delete_whole_session:
+                    dispose_locked_dir_handles(dir_entries, kernel=kernel)
                     try:
                         if not entry.exists():
                             removed += 1
@@ -730,18 +728,31 @@ def restore_locked(install, *, prune=True):
         # Keep changes made to lobby files in "after". Retrying restoration
         # must never move an already restored original.
     path.unlink()
-    # Discard unchanged downloads atomically on locked handles. Keep any copy
-    # that is edited, open for write, or receives a concurrent file.
+    # Discard unchanged downloads and unmoved staging copies atomically on locked
+    # handles using the session manifest. Keep any edited, locked, or ADS copy.
     kernel = _win32_file_lock_api() if os.name == "nt" else None
     if kernel is not None:
+        empty_staging_dirs = set()
         for unit in record.get("units", []):
-            _, _, after, _ = unit_paths(install, unit, token)
-            if not after.exists():
-                continue
+            _, _, after, pending = unit_paths(install, unit, token)
+            if after.exists():
+                try:
+                    _discard_unchanged_unit_copy(after, unit["files"], kernel)
+                except (OSError, ValueError):
+                    pass  # Restoration succeeded. A locked, edited, or ADS-bearing copy can be kept.
+            if pending.exists():
+                empty_staging_dirs.add(pending.parent)
+                try:
+                    _discard_unchanged_unit_copy(pending, unit["files"], kernel)
+                except (OSError, ValueError):
+                    pass
+            elif pending.parent.is_dir():
+                empty_staging_dirs.add(pending.parent)
+        if empty_staging_dirs:
             try:
-                _discard_unchanged_after(after, unit["files"], kernel)
-            except (OSError, ValueError):
-                pass  # Restoration succeeded. A locked or concurrent session copy can be kept.
+                remove_empty_dirs_bottom_up(empty_staging_dirs, kernel=kernel)
+            except OSError:
+                pass
     _mark_session_completed(install, token)
     if prune:
         _best_effort_prune_sessions(install)
@@ -801,6 +812,7 @@ def apply_pack(install, archive_path, expected):
                             official[h] = release.archive.read(member)
             token = uuid.uuid4().hex
             dirs = set()
+            staged_units = {}
             read_total = 0
             session_written = False
             committed = False
@@ -808,6 +820,8 @@ def apply_pack(install, archive_path, expected):
                 for u in wanted.values():
                     _, _, _, pending = unit_paths(install, u, token)
                     dirs.add(pending.parent.parent)
+                    written = {}
+                    staged_units[u["area"], u["name"].casefold()] = (pending, written)
                     for relative, h in u["files"].items():
                         if h in official:
                             data = official[h]
@@ -823,6 +837,7 @@ def apply_pack(install, archive_path, expected):
                         dest = pending / relative if relative else pending
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         dest.write_bytes(data)
+                        written[relative] = h
                 # A second lobby always builds on the player's own setup. Defer
                 # session pruning until after the newly staged token commits.
                 restore_locked(install, prune=False)
@@ -856,9 +871,9 @@ def apply_pack(install, archive_path, expected):
                     raise
                 committed = True
             finally:
-                # Remove staging only when the session committed, never wrote a
-                # journal, or finished rollback; leave pending files intact if
-                # rollback stopped with session.json still awaiting recovery.
+                # Remove only manifest-verified unmodified staging files and empty
+                # stream-free directories when committed, never journaled, or rolled
+                # back; leave pending files intact if session.json awaits recovery.
                 if committed or not session_written:
                     can_clean_staging = True
                 else:
@@ -867,24 +882,29 @@ def apply_pack(install, archive_path, expected):
                     except OSError:
                         can_clean_staging = False
                 if can_clean_staging:
-                    for base in dirs:
-                        staging = base / "new"
+                    kernel = None
+                    if os.name == "nt":
                         try:
-                            if staging.is_dir() and not is_reparse_point(staging):
-                                shutil.rmtree(staging)
+                            kernel = _win32_file_lock_api()
+                        except OSError:
+                            kernel = None
+                    if kernel is not None:
+                        for pending, written in staged_units.values():
+                            if written and pending.exists():
+                                try:
+                                    _discard_unchanged_unit_copy(pending, written, kernel)
+                                except (OSError, ValueError):
+                                    pass
+                        empty_dirs = {base / "new" for base in dirs}
+                        if not session_written:
+                            empty_dirs.update(dirs)
+                            for base in dirs:
+                                if base.name == "maps":
+                                    empty_dirs.add(base.parent)
+                        try:
+                            remove_empty_dirs_bottom_up(empty_dirs, kernel=kernel)
                         except OSError:
                             pass
-                    if not session_written:
-                        empty_candidates = set(dirs)
-                        for base in dirs:
-                            if base.name == "maps":
-                                empty_candidates.add(base.parent)
-                        for folder in sorted(empty_candidates, key=lambda p: len(p.parts), reverse=True):
-                            try:
-                                if folder.is_dir() and not is_reparse_point(folder):
-                                    folder.rmdir()
-                            except OSError:
-                                pass
             if committed:
                 _best_effort_prune_sessions(install, preserve_tokens=(token,))
 

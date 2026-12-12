@@ -1044,6 +1044,61 @@ class LoaderTest(unittest.TestCase):
         self.assertEqual(f1.read_bytes(), b"keep-one")
         self.assertEqual(f2.read_bytes(), b"keep-two")
 
+        # 5. Stock game and profile backup files carrying NTFS alternate data streams (non-empty or 0-byte)
+        # MUST be preserved along with their named streams.
+        g_ads_root, g_ads_ctrl = make_verified_game_backup("4" * 32)
+        p_ads_root, p_ads_lord = make_verified_profile_backup("4" * 32)
+        g_ads_stream = str(g_ads_ctrl / "adviser.py") + ":player_note"
+        p_ads_stream = str(p_ads_lord / "March Gate.aivjson") + ":castle_notes"
+        with open(g_ads_stream, "wb") as stream:
+            stream.write(b"custom tuning notes")
+        with open(p_ads_stream, "wb") as stream:
+            stream.write(b"player castle notes")
+        g_zero_ads_root, g_zero_ads_ctrl = make_verified_game_backup("5" * 32)
+        with open(str(g_zero_ads_ctrl / "replay.html") + ":empty_tag", "wb"):
+            pass
+
+        # 6. Stock backup directory carrying an NTFS alternate data stream MUST also be preserved.
+        g_dir_ads_root, _ = make_verified_game_backup("6" * 32)
+        with open(str(g_dir_ads_root) + ":dir_note", "wb") as stream:
+            stream.write(b"folder metadata")
+
+        self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
+        with open(g_ads_stream, "rb") as stream:
+            self.assertEqual(stream.read(), b"custom tuning notes")
+        with open(p_ads_stream, "rb") as stream:
+            self.assertEqual(stream.read(), b"player castle notes")
+        self.assertTrue(g_zero_ads_root.is_dir())
+        with open(str(g_dir_ads_root) + ":dir_note", "rb") as stream:
+            self.assertEqual(stream.read(), b"folder metadata")
+
+        # 7. Unverifiable NTFS stream metadata (GetFileInformationByHandleEx returning ERROR_NOT_SUPPORTED)
+        # fails closed and preserves even clean stock backups; once stream inspection succeeds, clean backups prune.
+        g_clean_root, _ = make_verified_game_backup("7" * 32)
+        p_clean_root, _ = make_verified_profile_backup("7" * 32)
+
+        class UnverifiableStreamKernel:
+            def __getattr__(self, name):
+                return getattr(real_kernel, name)
+
+            def GetFileInformationByHandleEx(self, hf, cls_id, buf, size):
+                ctypes.set_last_error(50)  # ERROR_NOT_SUPPORTED
+                return 0
+
+        with mock.patch.object(manager, "_win32_file_lock_api", return_value=UnverifiableStreamKernel()):
+            self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
+        self.assertTrue(g_clean_root.is_dir())
+        self.assertTrue(p_clean_root.is_dir())
+
+        self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 2)
+        self.assertFalse(g_clean_root.exists())
+        self.assertFalse(p_clean_root.exists())
+        # All ADS-bearing backups remain intact after clean backups are pruned.
+        self.assertTrue(g_ads_root.is_dir())
+        self.assertTrue(p_ads_root.is_dir())
+        self.assertTrue(g_zero_ads_root.is_dir())
+        self.assertTrue(g_dir_ads_root.is_dir())
+
 
 class Win32ProcessProbeTest(unittest.TestCase):
     def setUp(self):
