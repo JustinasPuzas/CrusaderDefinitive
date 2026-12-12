@@ -9,17 +9,21 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import zipfile
 
-from manager import DATA, GAME_EXE, STORE, check_game, exclusive, require_closed, runtime_files
-from Shared.game import NATIVE_SHA256, framework_dir
+from manager import (
+    DATA, GAME_EXE, LOBBY_SESSION_FILE, STORE,
+    Installation, check_game, exclusive, require_closed, runtime_files,
+)
+from Shared.game import NATIVE_SHA256, default_profile, find_game_matches, framework_dir
 import steam_scenarios as scenarios
 from packages import LIBRARY, ROOT, LORD_EXTENSIONS, library, safe_parts
 
 
 BRIDGE = "CrusaderLobbySync.dll"
-SYNC = Path(STORE) / "lobby"
+SYNC = LOBBY_SESSION_FILE.parent
 LIMIT = 256 * 1024 * 1024
 MAX_FILES = 4096
 MAX_UNITS = 256
@@ -257,7 +261,235 @@ def _snapshot(install, location):
 
 
 def session_file(install):
-    return child(install.game, SYNC / "session.json")
+    return child(install.game, LOBBY_SESSION_FILE)
+
+
+def active_sessions_file(profile):
+    return child(Path(profile), SYNC / "active-sessions.json")
+
+
+def _matches_default_profile(profile):
+    try:
+        return Path(profile).resolve() == default_profile().resolve()
+    except (KeyError, OSError):
+        return False
+
+
+def _read_active_sessions(profile):
+    path = active_sessions_file(profile)
+    try:
+        if not path.is_file():
+            return []
+        data = json.loads(path.read_bytes())
+        return [item for item in data if isinstance(item, str) and item.strip()] if isinstance(data, list) else []
+    except (OSError, ValueError, UnicodeError):
+        return []
+
+
+def _write_active_sessions(profile, entries):
+    path = active_sessions_file(profile)
+    if not entries:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    atomic(path, json.dumps(entries).encode())
+
+
+def _is_pending_game(game):
+    try:
+        return Path(game).is_dir() and (Path(game) / LOBBY_SESSION_FILE).is_file()
+    except OSError:
+        return False
+
+
+def _record_active_session(install):
+    target = str(install.game.resolve())
+    target_key = os.path.normcase(target)
+    kept = []
+    for raw in _read_active_sessions(install.profile):
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            continue
+        if os.path.normcase(str(resolved)) == target_key or not _is_pending_game(resolved):
+            continue
+        kept.append(str(resolved))
+    kept.append(target)
+    _write_active_sessions(install.profile, kept)
+
+
+def _clear_active_session(install):
+    target_key = os.path.normcase(str(install.game.resolve()))
+    kept = []
+    for raw in _read_active_sessions(install.profile):
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            continue
+        if os.path.normcase(str(resolved)) == target_key or not _is_pending_game(resolved):
+            continue
+        kept.append(str(resolved))
+    _write_active_sessions(install.profile, kept)
+
+
+def _session_record(game):
+    try:
+        data = json.loads((game / LOBBY_SESSION_FILE).read_bytes())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, UnicodeError):
+        return {}
+
+
+def _backup_unit_path(profile, token, area, name):
+    if not (isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token)):
+        return None
+    try:
+        valid_name(area, name)
+    except ValueError:
+        return None
+    base = child(profile, SYNC / "sessions" / token)
+    if area == "maps":
+        base = child(base, "maps")
+    return child(base / "before", name)
+
+
+def _unit_matches_backup(backup_path, expected_files):
+    if not backup_path.exists() or not isinstance(expected_files, dict) or not expected_files:
+        return False
+    try:
+        if backup_path.is_dir():
+            names = [p.relative_to(backup_path).as_posix() for p in backup_path.rglob("*") if p.is_file()]
+        else:
+            names = [""]
+        if set(names) != set(expected_files):
+            return False
+        return all(
+            digest(checked(backup_path / n if n else backup_path).read_bytes()) == expected_files[n]
+            for n in names
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _happened_after(later_rec, earlier_rec, profile):
+    """Return True when later_rec's shared-profile backups/changes depend on earlier_rec having run first."""
+    later_token = later_rec.get("token")
+    later_changes = {
+        (u.get("area"), str(u.get("name", "")).casefold()): u
+        for u in later_rec.get("changes", [])
+        if isinstance(u, dict) and u.get("area") in ("lords", "maps")
+    }
+    earlier_units = {
+        (u.get("area"), str(u.get("name", "")).casefold()): u
+        for u in earlier_rec.get("units", [])
+        if isinstance(u, dict) and u.get("area") in ("lords", "maps")
+    }
+    earlier_changes = {
+        (u.get("area"), str(u.get("name", "")).casefold()): u
+        for u in earlier_rec.get("changes", [])
+        if isinstance(u, dict) and u.get("area") in ("lords", "maps")
+    }
+    for key, unit in earlier_units.items():
+        change = later_changes.get(key)
+        if not (change and change.get("original")):
+            continue
+        # Rule 1: exact backup match or Rule 3: earlier created the unit from scratch and later backed it up.
+        earlier_change = earlier_changes.get(key)
+        if earlier_change is not None and not earlier_change.get("original"):
+            return True
+        backup = _backup_unit_path(profile, later_token, unit["area"], change["name"])
+        if backup is not None and _unit_matches_backup(backup, unit.get("files")):
+            return True
+    for u in earlier_rec.get("changes", []):
+        if not isinstance(u, dict) or u.get("area") not in ("lords", "maps") or not u.get("original"):
+            continue
+        key = (u["area"], str(u.get("name", "")).casefold())
+        if key in earlier_units:
+            continue
+        later_change = later_changes.get(key)
+        if later_change is not None and not later_change.get("original"):
+            return True
+    return False
+
+
+def pending_lobby_games(install=None, *, profile=None):
+    """Return pending lobby-sync game directories for this player profile in safe LIFO restore order."""
+    if profile is None:
+        if install is not None:
+            resolved_profile = install.profile
+        else:
+            try:
+                resolved_profile = default_profile().resolve()
+            except (KeyError, OSError):
+                resolved_profile = None
+    else:
+        resolved_profile = Path(profile).resolve()
+
+    candidates = []
+    seen = set()
+
+    def add(path):
+        try:
+            resolved = Path(path).resolve()
+        except OSError:
+            return
+        if not _is_pending_game(resolved):
+            return
+        key = os.path.normcase(str(resolved))
+        if key not in seen:
+            seen.add(key)
+            candidates.append(resolved)
+
+    if install is not None:
+        add(install.game)
+    active_index = {}
+    if resolved_profile is not None:
+        for idx, raw in enumerate(_read_active_sessions(resolved_profile)):
+            try:
+                resolved = Path(raw).resolve()
+            except OSError:
+                continue
+            active_index[os.path.normcase(str(resolved))] = idx
+            add(resolved)
+    if resolved_profile is None or _matches_default_profile(resolved_profile):
+        for match in find_game_matches((LOBBY_SESSION_FILE,)):
+            add(match)
+
+    if len(candidates) <= 1:
+        return candidates
+
+    records = [_session_record(g) for g in candidates]
+    ranks = []
+    for g, rec in zip(candidates, records):
+        stack_pos = active_index.get(os.path.normcase(str(g)), -1)
+        created = rec.get("created_at_ns") if type(rec.get("created_at_ns")) is int else 0
+        try:
+            mtime = (g / LOBBY_SESSION_FILE).stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        ranks.append((stack_pos, created, mtime, os.path.normcase(str(g))))
+
+    deps = [set() for _ in candidates]
+    if resolved_profile is not None:
+        for i in range(len(candidates)):
+            for j in range(len(candidates)):
+                if i == j:
+                    continue
+                if (_happened_after(records[i], records[j], resolved_profile)
+                        and not _happened_after(records[j], records[i], resolved_profile)):
+                    # i happened after j, so i must be restored before j.
+                    deps[j].add(i)
+
+    ordered = []
+    remaining = set(range(len(candidates)))
+    while remaining:
+        ready = [i for i in remaining if not (deps[i] & remaining)]
+        pick_idx = max(ready if ready else remaining, key=lambda i: ranks[i])
+        ordered.append(candidates[pick_idx])
+        remaining.remove(pick_idx)
+    return ordered
 
 
 def trusted_hosts(install):
@@ -282,7 +514,14 @@ def unit_paths(install, unit, token):
 def restore_locked(install):
     path = session_file(install)
     if not path.exists():
+        _clear_active_session(install)
         return
+    pending = pending_lobby_games(install)
+    if pending and pending[0] != install.game:
+        raise ValueError(
+            "Restore the newer lobby sync session in " + str(pending[0])
+            + " before restoring " + str(install.game) + "."
+        )
     record = json.loads(path.read_bytes())
     for unit in reversed(record["changes"]):
         live, before, after, pending = unit_paths(install, unit, record["token"])
@@ -295,6 +534,7 @@ def restore_locked(install):
         # Keep changes made to lobby files in "after". Retrying restoration
         # must never move an already restored original.
     path.unlink()
+    _clear_active_session(install)
     # Discard unchanged downloads. Keep only session copies with player edits.
     for unit in record.get("units", []):
         _, _, after, _ = unit_paths(install, unit, record["token"])
@@ -315,9 +555,14 @@ def restore_locked(install):
 
 def restore(install):
     with exclusive(install.profile):
-        require_closed(install.game)
-        restore_locked(install)
-        snapshot(install)
+        pending = pending_lobby_games(install)
+        targets = pending if pending else [install.game]
+        for game in targets:
+            require_closed(game)
+        for game in targets:
+            target = install if game == install.game else Installation(game, install.profile)
+            restore_locked(target)
+            snapshot(target)
 
 
 def apply_pack(install, archive_path, expected):
@@ -367,8 +612,16 @@ def apply_pack(install, archive_path, expected):
                         dest = pending / relative if relative else pending
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         dest.write_bytes(data)
-                # A second lobby always builds on the player's own setup.
-                restore_locked(install)
+                # A second lobby always builds on the player's own setup, including any pending
+                # session left by another game installation sharing this player profile.
+                prior_pending = pending_lobby_games(install)
+                for prior_game in prior_pending:
+                    require_closed(prior_game)
+                for prior_game in prior_pending:
+                    prior_install = install if prior_game == install.game else Installation(prior_game, install.profile)
+                    restore_locked(prior_install)
+                    if prior_game != install.game:
+                        snapshot(prior_install)
                 local = {(a, n.casefold()): n for a, n, _, _ in describe(install)}
                 if not official:
                     local.pop(("plugins", scenarios.PLUGIN.casefold()), None)
@@ -383,7 +636,9 @@ def apply_pack(install, archive_path, expected):
                     unit["original"] = live.exists()
                     changes.append(unit)
                 atomic(session_file(install), json.dumps({"token": token, "changes": changes, "units": list(wanted.values()),
-                                                         "scenario": manifest.get("scenario")}).encode())
+                                                         "scenario": manifest.get("scenario"),
+                                                         "created_at_ns": time.time_ns()}).encode())
+                _record_active_session(install)
                 try:
                     for unit in changes:
                         live, before, _, new = unit_paths(install, unit, token)
@@ -409,6 +664,12 @@ def prepare(install):
     check_game(install.game)
     with exclusive(install.profile):
         require_closed(install.game)
+        other_pending = [g for g in pending_lobby_games(install) if g != install.game]
+        if other_pending:
+            raise ValueError(
+                "Restore your own mods in the loader before changing this lobby setup ("
+                + ", ".join(str(p) for p in other_pending) + ")."
+            )
         with tempfile.TemporaryDirectory(prefix="crusader-lobby-") as tmp:
             stage = Path(tmp)
             runtime = runtime_files(install.game)

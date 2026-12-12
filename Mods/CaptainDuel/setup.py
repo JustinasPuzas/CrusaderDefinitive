@@ -11,7 +11,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[1]))
 from Shared.game import (
     ROOT, MANAGED, NO_WINDOW,
-    api_sources, find_game_matches, find_installed_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
+    api_sources, find_game_matches, find_installed_game, framework_dir, hidden_stdio, ps_quote, write_utf8_bootstrap,
 )
 
 LOADER_STORE = ".crusader-mod-loader"
@@ -106,13 +106,13 @@ def main():
                 game = find_installed_game(
                     ACTIVE_PLUGIN_FILES,
                     extra_managed=EXTRA_MANAGED,
-                    command_hint=f'py -3 -B "{script}" --remove',
+                    command_hint=f"py -3 -B {ps_quote(script)} --remove",
                 ).resolve()
             else:
                 game = find_installed_game(
                     FRONTIER_MARKER_FILES,
                     extra_managed=EXTRA_MANAGED,
-                    command_hint=f'py -3 -B "{script}"',
+                    command_hint=f"py -3 -B {ps_quote(script)}",
                 ).resolve()
         if args.remove:
             remove(game)

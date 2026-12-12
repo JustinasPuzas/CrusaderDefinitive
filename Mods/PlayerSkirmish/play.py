@@ -100,6 +100,9 @@ def run_match(command, cwd, env, interactive, adviser_root=None):
     launch_id = uuid.uuid4().hex
     launch_env = dict(os.environ if env is None else env)
     launch_env["CAPTAIN_LAUNCH_ID"] = launch_id
+    if adviser_root is not None:
+        adviser_root = Path(adviser_root).resolve()
+        launch_env["CAPTAIN_ADVISER_DIR"] = str(adviser_root)
     if interactive:
         launch_env.pop("CRUSADER_CONSOLE_UTF8", None)
     else:
@@ -178,7 +181,8 @@ def main():
         adviser_root = None
         if args.terra:
             from Mods.PlayerSkirmish.adviser import _default_adviser_root
-            adviser_root = _default_adviser_root()
+            adviser_root = _default_adviser_root().resolve()
+            environment["CAPTAIN_ADVISER_DIR"] = str(adviser_root)
             if not args.frontier and not (adviser_root/"terra-thread.txt").is_file():
                 parser.error("Configure the Terra strategy chat before using --terra.")
             shutil.copy2(HERE/"adviser.py",work/"adviser.py")

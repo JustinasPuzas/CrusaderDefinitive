@@ -354,6 +354,11 @@ def find_game_matches(relative_files):
     return matches
 
 
+def ps_quote(value):
+    """Return a PowerShell single-quoted literal preserving $, backticks, spaces, and quotes."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def find_installed_game(relative_files, *, extra_managed=(), required_files=(), command_hint=None):
     matches = find_game_matches(relative_files)
     if len(matches) == 1:
@@ -361,7 +366,7 @@ def find_installed_game(relative_files, *, extra_managed=(), required_files=(), 
     if len(matches) > 1:
         paths = ", ".join(str(p) for p in matches)
         if command_hint:
-            hint = f' Run: {command_hint} --game "{matches[0]}"'
+            hint = f" Run: {command_hint} --game {ps_quote(matches[0])}"
         else:
             hint = " Pass --game to choose one."
         raise ValueError(f"Multiple game installations contain this mod ({paths}).{hint}")

@@ -30,8 +30,9 @@ LOADER_EXTRA_MANAGED = tuple(dict.fromkeys((*captain.EXTRA_MANAGED, *editor_plug
 FRONTIER_MARKER_FILES = captain.FRONTIER_MARKER_FILES
 
 
-def detect_loader_game():
-    pending = find_game_matches((LOBBY_SESSION_FILE,))
+def detect_loader_game(profile=None):
+    from lobby_sync import pending_lobby_games
+    pending = pending_lobby_games(None, profile=profile)
     if len(pending) == 1:
         return pending[0], None
     if len(pending) > 1:
@@ -39,7 +40,7 @@ def detect_loader_game():
         issue = (
             "Multiple Crusader installations have a pending lobby sync session ("
             + paths
-            + "). Use Game folder to select which installation to restore."
+            + "). Click Restore my mods to recover them in safe order, or use Game folder to choose one."
         )
         return pending[0], issue
     existing = find_game_matches(FRONTIER_MARKER_FILES)
@@ -255,7 +256,14 @@ class Installation:
             raise ValueError("Use Run skirmish for this standalone tool.")
         with exclusive(self.profile):
             require_closed(self.game)
-            if (self.game / LOBBY_SESSION_FILE).exists():
+            from lobby_sync import pending_lobby_games
+            pending = pending_lobby_games(self)
+            if pending:
+                if any(p != self.game for p in pending):
+                    raise ValueError(
+                        "Restore your own mods in the loader before changing this lobby setup ("
+                        + ", ".join(str(p) for p in pending) + ")."
+                    )
                 raise ValueError("Restore your own mods in the loader before changing this lobby setup.")
             with ExitStack() as cleanup:
                 moves = self._stage_change(mod, enable, cleanup)
@@ -476,7 +484,13 @@ class Installation:
                     raise ValueError("A DLL with the same name is already active: " + str(dll))
 
     def launch(self):
-        from lobby_sync import prepare, session_file
+        from lobby_sync import pending_lobby_games, prepare, session_file
+        other_pending = [p for p in pending_lobby_games(self) if p != self.game]
+        if other_pending:
+            raise ValueError(
+                "Restore your own mods in the loader before changing this lobby setup ("
+                + ", ".join(str(p) for p in other_pending) + ")."
+            )
         if not session_file(self).exists():
             frontier = next((m for m in library()[0] if m.key == "frontier-lords"), None)
             if frontier and all(self.unit_state(frontier, u) == "Enabled" for u in frontier.units[:-1]):

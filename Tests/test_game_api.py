@@ -2155,7 +2155,8 @@ class GameApiTest(unittest.TestCase):
                     remnant_dll.unlink()
 
             # Ambiguous multi-copy --remove across two real game copies MUST require explicit --game with
-            # a quoted absolute command runnable from outside the repository checkout.
+            # PowerShell single-quoted literal paths runnable from outside the repository checkout, even
+            # when directory segments contain legal $ variables and apostrophes.
             outside_cwd = root / "outside_caller_dir"
             outside_cwd.mkdir(exist_ok=True)
 
@@ -2168,7 +2169,10 @@ class GameApiTest(unittest.TestCase):
                     "if ($errs.Count -ne 0) { Write-Error ('Parse errors: ' + ($errs -join '; ')); exit 2 }; "
                     "$cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)); "
                     "if ($cmds.Count -ne 1) { Write-Error ('Expected 1 command, got ' + $cmds.Count); exit 3 }; "
-                    "$cmds[0].CommandElements | ForEach-Object { $_.Extent.Text } | ConvertTo-Json -Compress"
+                    "$cmds[0].CommandElements | ForEach-Object { "
+                    "  [pscustomobject]@{ text = $_.Extent.Text; kind = $_.GetType().Name; "
+                    "    quote = $(if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.StringConstantType.ToString() } else { '' }) } "
+                    "} | ConvertTo-Json -Compress"
                 )
                 parsed = subprocess.run(
                     ["powershell.exe", "-NoProfile", "-Command", ps_script],
@@ -2176,15 +2180,20 @@ class GameApiTest(unittest.TestCase):
                     env=dict(os.environ, PS_CMD_LINE=command_text),
                 )
                 elems = json.loads(parsed.stdout)
-                self.assertEqual(elems[:3], ["py", "-3", "-B"])
+                self.assertEqual([e["text"] for e in elems[:3]], ["py", "-3", "-B"])
+                # Script path (index 3) and --game target (last element) must be literal SingleQuoted strings.
+                self.assertEqual(elems[3]["quote"], "SingleQuoted", command_text)
+                self.assertEqual(elems[-1]["quote"], "SingleQuoted", command_text)
 
+            editor_dollar_lib = root / "Editor_$lib_O'Connor"
+            editor_dollar_game = make_install(editor_dollar_lib)
             legacy_editor_dll = expected_legacy / "BepInEx/plugins/LargeTerrainEditor.dll"
-            partial_editor_dll = no_bep_game / "BepInEx/plugins/LargeTerrainEditor.dll"
+            dollar_editor_dll = editor_dollar_game / "BepInEx/plugins/LargeTerrainEditor.dll"
             legacy_editor_dll.parent.mkdir(parents=True, exist_ok=True)
             legacy_editor_dll.write_bytes(b"dll-a")
-            partial_editor_dll.parent.mkdir(parents=True, exist_ok=True)
-            partial_editor_dll.write_bytes(b"dll-b")
-            with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[missing_bepinex]), \
+            dollar_editor_dll.parent.mkdir(parents=True, exist_ok=True)
+            dollar_editor_dll.write_bytes(b"dll-b")
+            with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[editor_dollar_lib]), \
                     mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                     mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
                     mock.patch.object(sys, "stdout", io.StringIO()):
@@ -2195,28 +2204,71 @@ class GameApiTest(unittest.TestCase):
                 self.assertIn("Multiple game installations", editor_err)
                 self.assertIn(" Run: ", editor_err)
                 captured_editor_cmd = editor_err.split(" Run: ", 1)[1].strip()
-                expected_editor_script = str(Path(editor_plugin_mod.__file__).resolve())
+                expected_editor_script = shared_game.ps_quote(Path(editor_plugin_mod.__file__).resolve())
                 self.assertTrue(
-                    captured_editor_cmd.startswith(f'py -3 -B "{expected_editor_script}" --remove --game '),
+                    captured_editor_cmd.startswith(f"py -3 -B {expected_editor_script} --remove --game "),
                     captured_editor_cmd,
                 )
                 assert_powershell_command(captured_editor_cmd)
                 if os.name == "nt":
                     exec_ed = subprocess.run(
-                        f"cmd.exe /d /s /c {captured_editor_cmd}",
+                        ["powershell.exe", "-NoProfile", "-Command", "$lib = 'WRONG'; " + captured_editor_cmd + "; exit $LASTEXITCODE"],
                         cwd=outside_cwd, capture_output=True, text=True, timeout=30,
                         creationflags=NO_WINDOW,
                     )
                     self.assertEqual(exec_ed.returncode, 0, exec_ed.stdout + "\n" + exec_ed.stderr)
-                    self.assertFalse(partial_editor_dll.exists(), "Captured editor --remove command failed from outside cwd")
+                    self.assertFalse(dollar_editor_dll.exists(), "Captured editor --remove command failed in PowerShell with $ and '")
                     self.assertTrue(legacy_editor_dll.is_file())
                     legacy_editor_dll.unlink()
                 else:
                     with mock.patch.object(sys, "argv", ["editor_plugin.py", "--remove", "--game", str(expected_legacy)]):
                         editor_plugin_mod.main()
                     self.assertFalse(legacy_editor_dll.exists())
-                    self.assertTrue(partial_editor_dll.is_file())
-                    partial_editor_dll.unlink()
+                    self.assertTrue(dollar_editor_dll.is_file())
+                    dollar_editor_dll.unlink()
+
+            # Also verify a script path ITSELF containing $ and ' executes literally in PowerShell from outside_cwd.
+            if os.name == "nt":
+                dollar_script_dir = root / "Script_$seg_O'Connor"
+                dollar_script_dir.mkdir(exist_ok=True)
+                dollar_script = dollar_script_dir / "probe_hint.py"
+                dollar_script.write_text(
+                    "import argparse\n"
+                    "p = argparse.ArgumentParser()\n"
+                    "p.add_argument('--remove', action='store_true')\n"
+                    "p.add_argument('--game', required=True)\n"
+                    "a = p.parse_args()\n"
+                    "print('REACHED=' + a.game)\n",
+                    encoding="utf-8",
+                )
+                marker_a = editor_dollar_game / "BepInEx/plugins/ProbeDollar.dll"
+                marker_b = expected_legacy / "BepInEx/plugins/ProbeDollar.dll"
+                marker_a.parent.mkdir(parents=True, exist_ok=True)
+                marker_b.parent.mkdir(parents=True, exist_ok=True)
+                marker_a.write_bytes(b"a")
+                marker_b.write_bytes(b"b")
+                try:
+                    with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[editor_dollar_lib]), \
+                            mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                            mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library):
+                        with self.assertRaises(ValueError) as cm_ds:
+                            shared_game.find_installed_game(
+                                ("BepInEx/plugins/ProbeDollar.dll",),
+                                command_hint=f"py -3 -B {shared_game.ps_quote(dollar_script.resolve())} --remove",
+                            )
+                    captured_ds_cmd = str(cm_ds.exception).split(" Run: ", 1)[1].strip()
+                    assert_powershell_command(captured_ds_cmd)
+                    exec_ds = subprocess.run(
+                        ["powershell.exe", "-NoProfile", "-Command",
+                         "$seg = 'WRONG'; $lib = 'WRONG'; " + captured_ds_cmd + "; exit $LASTEXITCODE"],
+                        cwd=outside_cwd, capture_output=True, text=True, timeout=30,
+                        creationflags=NO_WINDOW,
+                    )
+                    self.assertEqual(exec_ds.returncode, 0, exec_ds.stdout + "\n" + exec_ds.stderr)
+                    self.assertEqual(exec_ds.stdout.strip(), "REACHED=" + str(editor_dollar_game))
+                finally:
+                    marker_a.unlink(missing_ok=True)
+                    marker_b.unlink(missing_ok=True)
 
             # Real Captain install / remove park behavior (NO stubbing of setup.remove), empty-dir / remnant
             # filtering, multi-copy disambiguation, AND shipped Remove Captain Duel.cmd argument forwarding.
@@ -2236,9 +2288,10 @@ class GameApiTest(unittest.TestCase):
                 setup_profile_home.mkdir()
                 fl_mod = frontier_lords(ROOT / "CustomLords")
 
-                # Single source of truth between CLI setup, package manifest, and Mod Loader manager.
+                # Single source of truth between CLI setup, package manifest, Mod Loader manager, and lobby_sync.
                 self.assertEqual(loader_manager.STORE, captain_setup.LOADER_STORE)
                 self.assertEqual(loader_manager.LOBBY_SESSION_FILE, captain_setup.LOBBY_SESSION_FILE)
+                self.assertEqual(loader_lobby_sync.SYNC, loader_manager.LOBBY_SESSION_FILE.parent)
                 self.assertEqual(loader_manager.FRONTIER_MARKER_FILES, captain_setup.FRONTIER_MARKER_FILES)
                 self.assertEqual(fl_mod.units[-1].owner, captain_setup.CAPTAIN_OWNER)
                 self.assertEqual(fl_mod.units[-1].name, captain_setup.PLUGIN.as_posix())
@@ -2280,55 +2333,59 @@ class GameApiTest(unittest.TestCase):
                     remnant_cap_dll.unlink()
 
                     # 3. Re-enable restores the parked copy; having real active plugin files in TWO valid games
-                    #    exits with a quoted absolute command runnable from outside the checkout, and shipped
-                    #    Remove Captain Duel.cmd also forwards --game from outside the checkout!
+                    #    (including a library path containing $ and ') exits with a PowerShell single-quoted command
+                    #    that executes literally in PowerShell from outside_cwd, and shipped Remove Captain Duel.cmd
+                    #    also forwards --game from outside_cwd!
                     with mock.patch.object(sys, "argv", ["setup.py"]):
                         captain_setup.main()
                     self.assertTrue((active_legacy_plugin / "CaptainDuel.dll").is_file())
-                    (partial_sw_game / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
+                    setup_dollar_lib = root / "Setup_$lib_O'Connor"
+                    setup_dollar_game = make_install(setup_dollar_lib, omit_managed=("com.rlabrecque.steamworks.net",))
+                    (setup_dollar_game / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
                     for fname in captain_setup.PLUGIN_FILES:
-                        (partial_sw_game / captain_setup.PLUGIN / fname).write_bytes(b"other-active")
-                    expected_setup_script = str(Path(captain_setup.__file__).resolve())
-                    # Check install ambiguity command hint too.
-                    with mock.patch.object(sys, "argv", ["setup.py"]):
-                        with self.assertRaises(SystemExit) as cm_inst:
-                            captain_setup.main()
-                    inst_err = str(cm_inst.exception)
-                    self.assertIn(" Run: ", inst_err)
-                    captured_setup_inst_cmd = inst_err.split(" Run: ", 1)[1].strip()
-                    self.assertTrue(
-                        captured_setup_inst_cmd.startswith(f'py -3 -B "{expected_setup_script}" --game '),
-                        captured_setup_inst_cmd,
-                    )
-                    assert_powershell_command(captured_setup_inst_cmd)
+                        (setup_dollar_game / captain_setup.PLUGIN / fname).write_bytes(b"other-active")
+                    expected_setup_script = shared_game.ps_quote(Path(captain_setup.__file__).resolve())
+                    with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[setup_dollar_lib]):
+                        # Check install ambiguity command hint too.
+                        with mock.patch.object(sys, "argv", ["setup.py"]):
+                            with self.assertRaises(SystemExit) as cm_inst:
+                                captain_setup.main()
+                        inst_err = str(cm_inst.exception)
+                        self.assertIn(" Run: ", inst_err)
+                        captured_setup_inst_cmd = inst_err.split(" Run: ", 1)[1].strip()
+                        self.assertTrue(
+                            captured_setup_inst_cmd.startswith(f"py -3 -B {expected_setup_script} --game "),
+                            captured_setup_inst_cmd,
+                        )
+                        assert_powershell_command(captured_setup_inst_cmd)
 
-                    # Check --remove ambiguity command hint and EXECUTE it verbatim from outside_cwd!
-                    with mock.patch.object(sys, "argv", ["setup.py", "--remove"]):
-                        with self.assertRaises(SystemExit) as cm:
-                            captain_setup.main()
-                    rem_err = str(cm.exception)
-                    self.assertIn("Multiple game installations", rem_err)
-                    self.assertIn(" Run: ", rem_err)
-                    captured_setup_rem_cmd = rem_err.split(" Run: ", 1)[1].strip()
-                    self.assertTrue(
-                        captured_setup_rem_cmd.startswith(f'py -3 -B "{expected_setup_script}" --remove --game '),
-                        captured_setup_rem_cmd,
-                    )
-                    assert_powershell_command(captured_setup_rem_cmd)
+                        # Check --remove ambiguity command hint and EXECUTE it verbatim in PowerShell from outside_cwd!
+                        with mock.patch.object(sys, "argv", ["setup.py", "--remove"]):
+                            with self.assertRaises(SystemExit) as cm:
+                                captain_setup.main()
+                        rem_err = str(cm.exception)
+                        self.assertIn("Multiple game installations", rem_err)
+                        self.assertIn(" Run: ", rem_err)
+                        captured_setup_rem_cmd = rem_err.split(" Run: ", 1)[1].strip()
+                        self.assertTrue(
+                            captured_setup_rem_cmd.startswith(f"py -3 -B {expected_setup_script} --remove --game "),
+                            captured_setup_rem_cmd,
+                        )
+                        assert_powershell_command(captured_setup_rem_cmd)
 
                     if os.name == "nt":
                         cmd_env = dict(os.environ, USERPROFILE=str(setup_profile_home))
                         exec_rem = subprocess.run(
-                            f"cmd.exe /d /s /c {captured_setup_rem_cmd}",
+                            ["powershell.exe", "-NoProfile", "-Command",
+                             "$lib = 'WRONG'; " + captured_setup_rem_cmd + "; exit $LASTEXITCODE"],
                             cwd=outside_cwd, capture_output=True, text=True, env=cmd_env, timeout=30,
                             creationflags=NO_WINDOW,
                         )
                         self.assertEqual(exec_rem.returncode, 0, exec_rem.stdout + "\n" + exec_rem.stderr)
-                        self.assertFalse((partial_sw_game / captain_setup.PLUGIN).exists(), "Captured setup --remove command failed from outside cwd")
+                        self.assertFalse((setup_dollar_game / captain_setup.PLUGIN).exists(), "Captured setup --remove command failed in PowerShell with $ and '")
                         self.assertTrue(
-                            (partial_sw_game / captain_setup.parked_unit_path(captain_setup.CAPTAIN_OWNER, captain_setup.PLUGIN) / "CaptainDuel.dll").is_file()
+                            (setup_dollar_game / captain_setup.parked_unit_path(captain_setup.CAPTAIN_OWNER, captain_setup.PLUGIN) / "CaptainDuel.dll").is_file()
                         )
-                        # Re-seed active copy on partial_sw_game so shipped Remove Captain Duel.cmd --game also runs from outside_cwd.
                         cmd_line = f'cmd.exe /d /s /c ""{ROOT / "Remove Captain Duel.cmd"}" --game "{expected_legacy}""'
                         cmd_res = subprocess.run(
                             cmd_line,
@@ -2341,7 +2398,7 @@ class GameApiTest(unittest.TestCase):
                     else:
                         with mock.patch.object(sys, "argv", ["setup.py", "--remove", "--game", str(expected_legacy)]):
                             captain_setup.main()
-                    for p_clean in (partial_sw_game / captain_setup.PLUGIN, partial_sw_game / loader_manager.STORE):
+                    for p_clean in (setup_dollar_game / captain_setup.PLUGIN, setup_dollar_game / loader_manager.STORE):
                         if p_clean.is_dir():
                             shutil_mod.rmtree(p_clean)
                     shutil_mod.rmtree(expected_legacy / loader_manager.STORE)
@@ -2498,6 +2555,7 @@ class GameApiTest(unittest.TestCase):
                     sig, _ = loader_lobby_sync.write_pack(host_install, lobby_zip)
                     loader_lobby_sync.apply_pack(f_lobby_install, lobby_zip, sig)
                 self.assertFalse(f_lobby_plugin.exists(), "Lobby sync should have parked original CaptainDuel under lobby session")
+                self.assertEqual(loader_lobby_sync.session_file(f_lobby_install), (f_lobby_game / loader_manager.LOBBY_SESSION_FILE).resolve())
                 self.assertTrue(loader_lobby_sync.session_file(f_lobby_install).is_file())
                 self.assertFalse(edited_lord_file.exists())
 
@@ -2516,68 +2574,161 @@ class GameApiTest(unittest.TestCase):
                 lobby_state = lobby_win.state()
                 self.assertTrue(lobby_state["valid"])
                 self.assertTrue(lobby_state["canRestore"])
-                with mock.patch.object(loader_lobby_sync, "require_closed"), \
+
+                with mock.patch.dict(os.environ, {"USERPROFILE": str(lobby_prof_home)}), \
+                        mock.patch.object(shared_game, "_steam_registry_roots", return_value=[clean_reg_lib]), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_lobby_lib), \
+                        mock.patch.object(loader_lobby_sync, "require_closed"), \
                         mock.patch.object(loader_manager, "require_closed"), \
                         mock.patch.object(loader_manager, "NATIVE_SHA256", native_hash):
                     with self.assertRaisesRegex(ValueError, "Restore your own mods"):
                         lobby_win.action({"action": "enable", "key": "frontier-lords"})
-                    # setup.py without --game MUST also refuse rather than modifying clean_reg_game/shared profile.
-                    with mock.patch.dict(os.environ, {"USERPROFILE": str(lobby_prof_home)}), \
-                            mock.patch.object(shared_game, "_steam_registry_roots", return_value=[clean_reg_lib]), \
-                            mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
-                            mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_lobby_lib), \
-                            mock.patch.object(sys, "argv", ["setup.py"]):
-                        with self.assertRaises(SystemExit) as cm_lobby:
-                            captain_setup.main()
-                    self.assertIn("Restore your own mods", str(cm_lobby.exception))
+
+                    # Folder switch to clean_reg_game MUST keep Restore available and protect the shared profile!
+                    lobby_win.action({"action": "folder", "path": str(clean_reg_game)})
+                    self.assertEqual(lobby_win.install.game, clean_reg_game.resolve())
+                    switched_state = lobby_win.state()
+                    self.assertTrue(switched_state["canRestore"], "Folder switch must keep Restore my mods visible")
+                    self.assertTrue(any(str(f_lobby_game.resolve()) in msg for msg in switched_state["issues"]), switched_state["issues"])
+                    with self.assertRaisesRegex(ValueError, "Restore your own mods"):
+                        lobby_win.action({"action": "enable", "key": "frontier-lords"})
+                    with self.assertRaisesRegex(ValueError, "Restore your own mods"):
+                        lobby_win.action({"action": "launch"})
+
+                    # Explicit --game <clean_reg_game> in ModLoader/app.py AND setup.py MUST ALSO protect the shared profile!
+                    captured_windows.clear()
+                    with mock.patch.object(loader_app, "LocalServer", CaptureServer), \
+                            mock.patch.object(sys, "argv", ["app.py", "--no-browser", "--game", str(clean_reg_game)]), \
+                            mock.patch.object(sys, "stdout", io.StringIO()):
+                        loader_app.main()
+                    explicit_win = captured_windows[0]
+                    self.assertEqual(explicit_win.install.game, clean_reg_game.resolve())
+                    self.assertTrue(explicit_win.state()["canRestore"])
+                    with self.assertRaisesRegex(ValueError, "Restore your own mods"):
+                        explicit_win.action({"action": "enable", "key": "frontier-lords"})
+                    for setup_argv in (["setup.py"], ["setup.py", "--game", str(clean_reg_game)], ["setup.py", "--remove", "--game", str(clean_reg_game)]):
+                        with mock.patch.object(sys, "argv", setup_argv):
+                            with self.assertRaises(SystemExit) as cm_lobby:
+                                captain_setup.main()
+                        self.assertIn("Restore your own mods", str(cm_lobby.exception), setup_argv)
                     self.assertFalse((clean_reg_game / captain_setup.PLUGIN / "CaptainDuel.dll").exists())
 
-                    # Clicking Restore my mods restores original Frontier controller + custom lords cleanly!
-                    res_restore = lobby_win.action({"action": "restore"})
+                    # Clicking Restore my mods EVEN AFTER explicit --game <clean_reg_game> restores f_lobby_game cleanly!
+                    res_restore = explicit_win.action({"action": "restore"})
                     self.assertIn("restored", res_restore["message"].lower())
                 self.assertFalse(loader_lobby_sync.session_file(f_lobby_install).exists())
-                self.assertFalse(lobby_win.state()["canRestore"])
+                self.assertFalse(explicit_win.state()["canRestore"])
                 for fname in captain_setup.PLUGIN_FILES:
                     self.assertEqual((f_lobby_plugin / fname).read_bytes(), b"orig-frontier-" + fname.encode())
                 self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
                 self.assertFalse((f_lobby_game / "BepInEx/plugins/HostOnly.dll").exists())
 
-                # Two copies BOTH having pending lobby sync sessions -> Mod Loader prompts Select game,
-                # keeps Import mod available, and lets user select the target copy to restore.
-                reg_session = clean_reg_game / loader_manager.LOBBY_SESSION_FILE
-                f_session = f_lobby_game / loader_manager.LOBBY_SESSION_FILE
-                reg_session.parent.mkdir(parents=True, exist_ok=True)
-                reg_session.write_text('{"token":"00000000000000000000000000000000","changes":[],"units":[]}', encoding="utf-8")
-                f_session.parent.mkdir(parents=True, exist_ok=True)
-                f_session.write_text('{"token":"00000000000000000000000000000000","changes":[],"units":[]}', encoding="utf-8")
+                # (a4) Successive real lobby sessions across Copy A (f_lobby_game) then Copy B (clean_reg_game)
+                #      sharing the same profile: apply_pack on B MUST unwind A first so B parks true originals,
+                #      never stacking A's temporary lobby lords as B's baseline!
+                host2_lib = root / "RemoteLobbyHost2"
+                host2_game = make_install(host2_lib)
+                host2_prof = root / "RemoteLobbyHost2Profile"
+                (host2_game / "BepInEx/plugins/HostTwo.dll").parent.mkdir(parents=True, exist_ok=True)
+                (host2_game / "BepInEx/plugins/HostTwo.dll").write_bytes(b"host2-plugin")
+                (host2_prof / "CustomLords/Host Lord Two/Host Lord Two.lordjson").parent.mkdir(parents=True, exist_ok=True)
+                (host2_prof / "CustomLords/Host Lord Two/Host Lord Two.lordjson").write_bytes(b"host2-lord")
+                host2_install = loader_manager.Installation(host2_game, host2_prof)
+                lobby2_zip = root / "interrupted_lobby_2.zip"
+                reg_orig_plugin = clean_reg_game / "BepInEx/plugins/RegOriginal.dll"
+                if (clean_reg_game / captain_setup.PLUGIN).is_dir():
+                    (clean_reg_game / captain_setup.PLUGIN).rmdir()
+                reg_orig_plugin.parent.mkdir(parents=True, exist_ok=True)
+                reg_orig_plugin.write_bytes(b"reg-original-plugin")
+                reg_lobby_install = loader_manager.Installation(clean_reg_game, lobby_prof)
                 try:
-                    captured_windows.clear()
+                    with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                            mock.patch.object(loader_manager, "require_closed"):
+                        sig2, _ = loader_lobby_sync.write_pack(host2_install, lobby2_zip)
+                        loader_lobby_sync.apply_pack(f_lobby_install, lobby_zip, sig)
+                        self.assertTrue(loader_lobby_sync.session_file(f_lobby_install).is_file())
+                        # Applying lobby 2 on clean_reg_game without manual restore unwinds f_lobby_game first!
+                        loader_lobby_sync.apply_pack(reg_lobby_install, lobby2_zip, sig2)
+                    self.assertFalse(loader_lobby_sync.session_file(f_lobby_install).exists())
+                    self.assertTrue(loader_lobby_sync.session_file(reg_lobby_install).is_file())
+                    for fname in captain_setup.PLUGIN_FILES:
+                        self.assertEqual((f_lobby_plugin / fname).read_bytes(), b"orig-frontier-" + fname.encode())
+                    self.assertFalse((lobby_prof / "CustomLords/Host Lord").exists())
+                    self.assertTrue((lobby_prof / "CustomLords/Host Lord Two/Host Lord Two.lordjson").is_file())
+                    with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                            mock.patch.object(loader_manager, "require_closed"):
+                        loader_lobby_sync.restore(reg_lobby_install)
+                    self.assertEqual(reg_orig_plugin.read_bytes(), b"reg-original-plugin")
+                    self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
+                    self.assertFalse((lobby_prof / "CustomLords/Host Lord Two").exists())
+
+                    # (a5) Pre-existing overlapping REAL journals (simulating legacy/crash state where Copy A parked
+                    #      original lords -> Host Lord 1, and Copy B then parked Host Lord 1 -> Host Lord 2 without
+                    #      unwinding A, AND even with skewed mtime making A look newer than B and no active-sessions.json):
+                    #      Content-dependency LIFO ordering MUST restore B before A so true original lords survive!
+                    with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                            mock.patch.object(loader_manager, "require_closed"):
+                        loader_lobby_sync.apply_pack(f_lobby_install, lobby_zip, sig)
+                        a_session = loader_lobby_sync.session_file(f_lobby_install)
+                        saved_a_session = a_session.read_bytes()
+                        a_session.unlink()
+                        loader_lobby_sync.active_sessions_file(lobby_prof).unlink(missing_ok=True)
+                        # Now apply B on top of A's active lobby lords (simulating pre-fix B journal).
+                        loader_lobby_sync.apply_pack(reg_lobby_install, lobby2_zip, sig2)
+                    # Put A's real journal back with a NEWER mtime than B and remove active-sessions.json.
+                    a_session.write_bytes(saved_a_session)
+                    b_session = loader_lobby_sync.session_file(reg_lobby_install)
+                    b_mtime = b_session.stat().st_mtime
+                    os.utime(a_session, (b_mtime + 100, b_mtime + 100))
+                    loader_lobby_sync.active_sessions_file(lobby_prof).unlink(missing_ok=True)
+
                     with mock.patch.dict(os.environ, {"USERPROFILE": str(lobby_prof_home)}), \
                             mock.patch.object(shared_game, "_steam_registry_roots", return_value=[clean_reg_lib]), \
                             mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
-                            mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_lobby_lib), \
-                            mock.patch.object(loader_app, "LocalServer", CaptureServer), \
-                            mock.patch.object(sys, "argv", ["app.py", "--no-browser"]), \
-                            mock.patch.object(sys, "stdout", io.StringIO()):
-                        loader_app.main()
-                    multi_lobby_win = captured_windows[0]
-                    self.assertIsNotNone(multi_lobby_win.selection_issue)
-                    self.assertIn("pending lobby sync session", multi_lobby_win.selection_issue)
-                    self.assertFalse(multi_lobby_win.state()["valid"])
-                    with self.assertRaises(ValueError):
-                        multi_lobby_win.action({"action": "enable", "key": "frontier-lords"})
-                    multi_lobby_win.action({"action": "folder", "path": str(f_lobby_game)})
-                    self.assertTrue(multi_lobby_win.state()["canRestore"])
-                    with mock.patch.object(loader_lobby_sync, "require_closed"):
-                        multi_lobby_win.action({"action": "restore"})
-                    self.assertFalse(f_session.exists())
+                            mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_lobby_lib):
+                        ordered_pending = loader_lobby_sync.pending_lobby_games(f_lobby_install)
+                        self.assertEqual(ordered_pending, [clean_reg_game.resolve(), f_lobby_game.resolve()])
+                        # Direct out-of-order restore_locked on older A MUST be rejected!
+                        with self.assertRaisesRegex(ValueError, "newer lobby sync session"):
+                            loader_lobby_sync.restore_locked(f_lobby_install)
+
+                        # Cold restart reports pending ambiguity, allows Import AND Restore my mods, and
+                        # Restore unwinds B FIRST then A SECOND so true original files survive on both copies!
+                        captured_windows.clear()
+                        with mock.patch.object(loader_app, "LocalServer", CaptureServer), \
+                                mock.patch.object(sys, "argv", ["app.py", "--no-browser"]), \
+                                mock.patch.object(sys, "stdout", io.StringIO()):
+                            loader_app.main()
+                        multi_lobby_win = captured_windows[0]
+                        self.assertIsNotNone(multi_lobby_win.selection_issue)
+                        self.assertIn("pending lobby sync session", multi_lobby_win.selection_issue)
+                        multi_state = multi_lobby_win.state()
+                        self.assertFalse(multi_state["valid"])
+                        self.assertTrue(multi_state["canRestore"])
+                        with self.assertRaises(ValueError):
+                            multi_lobby_win.action({"action": "enable", "key": "frontier-lords"})
+                        with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                                mock.patch.object(loader_manager, "require_closed"):
+                            multi_lobby_win.action({"action": "restore"})
+                    self.assertFalse(a_session.exists())
+                    self.assertFalse(b_session.exists())
+                    self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
+                    self.assertFalse((lobby_prof / "CustomLords/Host Lord").exists())
+                    self.assertFalse((lobby_prof / "CustomLords/Host Lord Two").exists())
+                    self.assertEqual(reg_orig_plugin.read_bytes(), b"reg-original-plugin")
+                    for fname in captain_setup.PLUGIN_FILES:
+                        self.assertEqual((f_lobby_plugin / fname).read_bytes(), b"orig-frontier-" + fname.encode())
                 finally:
-                    reg_session.unlink(missing_ok=True)
-                    f_session.unlink(missing_ok=True)
+                    reg_orig_plugin.unlink(missing_ok=True)
+                    loader_lobby_sync.session_file(f_lobby_install).unlink(missing_ok=True)
+                    loader_lobby_sync.session_file(reg_lobby_install).unlink(missing_ok=True)
+                    loader_lobby_sync.active_sessions_file(lobby_prof).unlink(missing_ok=True)
 
                 # (b) Two COMPLETE copies BOTH contain Frontier files -> Mod Loader prompts Select game,
                 #     keeps Import mod working (needs no selected game), and refuses Enable/Launch until
                 #     user explicitly chooses a game folder.
+                (clean_reg_game / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
                 (clean_reg_game / captain_setup.PLUGIN / "CaptainDuel.dll").write_bytes(b"reg-244")
                 captured_windows.clear()
                 with mock.patch.dict(os.environ, {"USERPROFILE": str(shared_prof_home)}), \

@@ -11,7 +11,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from Shared.game import (
     GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW,
-    find_game, find_installed_game, framework_dir, hidden_stdio,
+    find_game, find_installed_game, framework_dir, hidden_stdio, ps_quote,
 )
 
 EXTRA_MANAGED = ("UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule")
@@ -54,7 +54,7 @@ def main():
             (plugin_rel,),
             extra_managed=EXTRA_MANAGED,
             required_files=REQUIRED_FILES,
-            command_hint=f'py -3 -B "{script}" --remove',
+            command_hint=f"py -3 -B {ps_quote(script)} --remove",
         ).resolve()
     else:
         game = find_game(extra_managed=EXTRA_MANAGED, required_files=REQUIRED_FILES).resolve()

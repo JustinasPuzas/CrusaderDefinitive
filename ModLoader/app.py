@@ -17,7 +17,7 @@ import webbrowser
 import zipfile
 
 from manager import Installation, check_game, detect_loader_game, import_mod
-from lobby_sync import restore, session_file, trusted_hosts
+from lobby_sync import pending_lobby_games, restore, trusted_hosts
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Mods.LargeMaps.generate import PRESETS, LANDSCAPES, generate
 from Mods.LargeMaps.landscapes import STEAM_SCENARIOS, WIDE_LANDSCAPES
@@ -102,9 +102,15 @@ class LibraryWindow:
             entries.append(dict(page=page_url, roster=roster, key=mod.key, title=mod.title, kind=mod.kind, description=mod.description,
                                 use=mod.use, status=status, action=mod_action(mod, status)))
         self.pages = pages
+        pending = pending_lobby_games(self.install)
+        if pending and self.install.game not in pending:
+            issues.append(
+                "Restore your own mods before changing mods; a synced lobby session is pending in "
+                + ", ".join(str(p) for p in pending) + "."
+            )
         return dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
                     wideLandscapes={key:WIDE_LANDSCAPES[key] for key in ("classic", *STEAM_SCENARIOS)},
-                    canRestore=valid and session_file(self.install).is_file(),
+                    canRestore=bool(pending),
                     hasTrustedHosts=valid and bool(trusted_hosts(self.install)))
 
     def action(self, body):
@@ -123,15 +129,20 @@ class LibraryWindow:
             if not path:
                 return {}
             return {"key": import_mod(path), "message": "Mod imported into your library."}
+        if name == "restore":
+            restore(self.install)
+            if self.selection_issue:
+                game, issue = detect_loader_game(profile=self.install.profile)
+                if game:
+                    self.install = Installation(game, self.install.profile)
+                self.selection_issue = issue
+            return {"message": "Your original mods are restored."}
         if self.selection_issue:
             raise ValueError(self.selection_issue)
         if name == "launch":
             check_game(self.install.game)
             self.install.launch()
             return {"message": "Crusader launched. Open Multiplayer to host or join a Steam lobby."}
-        if name == "restore":
-            restore(self.install)
-            return {"message": "Your original mods are restored."}
         if name == "forget-hosts":
             for path in trusted_hosts(self.install):
                 path.unlink(missing_ok=True)

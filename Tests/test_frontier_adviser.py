@@ -1005,9 +1005,12 @@ with (folder/'started.txt').open('a') as marker:
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertIn("DEFERRED_OK", probe.stdout)
 
-        # Opt-in --terra path shares adviser._default_adviser_root() when LOCALAPPDATA is absent:
-        # both with CAPTAIN_ADVISER_DIR configured and with both env vars unset (home fallback).
+        # Opt-in --terra path propagates the resolved absolute adviser folder across all three processes
+        # (play.py -> compiled .NET WarRoom.cs-expression Captain -> real adviser.py) even when LOCALAPPDATA
+        # is absent + USERPROFILE is redirected or CAPTAIN_ADVISER_DIR is relative, AND adviser.py handles
+        # missing LOCALAPPDATA in find_codex() cleanly when codex.exe is absent from PATH.
         with tempfile.TemporaryDirectory(prefix="play-terra-nolocal-") as tmp:
+            from Shared.game import framework_dir
             root = Path(tmp)
             fake_game = root / "game"
             native = fake_game / "Stronghold Crusader Definitive Edition_Data/Plugins/x86_64/CrusaderDE.dll"
@@ -1016,44 +1019,116 @@ with (folder/'started.txt').open('a') as marker:
             import hashlib
             fake_hash = hashlib.sha256(b"fake-native").hexdigest()
 
-            configured_dir = root / "configured_adviser"
-            configured_dir.mkdir()
-            (configured_dir / "terra-thread.txt").write_text("thread-1", encoding="utf-8")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            codex_src = bin_dir / "codex.cs"
+            codex_exe = bin_dir / "codex.exe"
+            codex_src.write_text(
+                'using System; class P { static int Main(string[] a) { '
+                'Console.Error.WriteLine("Error: thread already has an active writer"); '
+                'return 1; } }\n',
+                encoding="utf-8",
+            )
+            _run([str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/out:" + str(codex_exe), str(codex_src)])
+
+            state_payload = json.dumps(dict(
+                match="PLACEHOLDER", tick=400, seat=1, checkpoint=True, phase="opening",
+                posture="balanced", focus="balanced", gold=500, food=40, wood=30, stone=20,
+                population=24, housing=32, nearKeep=0, terrain=["." * 64] * 64,
+                mapLeft=0, mapTop=0, tileStep=8, buildings=[[1, 40, 100, 100], [2, 40, 300, 300]],
+                units=[], walls=[],
+            ))
+            # Compiled .NET helper reproducing WarRoom.cs:12-13 & 38-47 process handoff verbatim.
+            cap_src = root / "FakeCaptain.cs"
+            cap_exe = root / "FakeCaptain.exe"
+            cap_src.write_text(
+                'using System; using System.Diagnostics; using System.IO; using System.Threading;\n'
+                'class FakeCaptain {\n'
+                '  static int Main(string[] args) {\n'
+                '    string matchId = Guid.NewGuid().ToString("N");\n'
+                '    string adviserRoot = Environment.GetEnvironmentVariable("CAPTAIN_ADVISER_DIR") ??\n'
+                '      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CrusaderCaptain", "adviser");\n'
+                '    Console.WriteLine("CAPTAIN_ROOT=" + adviserRoot);\n'
+                '    Console.Out.Flush();\n'
+                '    string folder = Path.Combine(adviserRoot, matchId);\n'
+                '    Directory.CreateDirectory(folder);\n'
+                '    string script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "adviser.py");\n'
+                '    using (var self = Process.GetCurrentProcess())\n'
+                '    using (Process.Start(new ProcessStartInfo {\n'
+                '      FileName = "py.exe",\n'
+                '      Arguments = "-3 -B \\"" + script + "\\" --match " + matchId + " --parent " + self.Id,\n'
+                '      WorkingDirectory = folder, UseShellExecute = false, CreateNoWindow = true\n'
+                '    })) {}\n'
+                '    long deadline = Environment.TickCount + 10000;\n'
+                '    while (!File.Exists(Path.Combine(folder, "listening")) && Environment.TickCount < deadline) Thread.Sleep(50);\n'
+                '    string st = File.ReadAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "state.tpl")).Replace("PLACEHOLDER", matchId);\n'
+                '    File.WriteAllText(Path.Combine(folder, "state.json"), st);\n'
+                '    Thread.Sleep(15000);\n'
+                '    return 0;\n'
+                '  }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            _run([str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/out:" + str(cap_exe), str(cap_src)])
+
+            chat_id = str(uuid.uuid4())
+            caller_cwd = root / "caller_dir"
+            caller_cwd.mkdir()
+            rel_adviser_dir = caller_cwd / "rel_sub/terra_adviser"
+            rel_adviser_dir.mkdir(parents=True)
+            (rel_adviser_dir / "terra-thread.txt").write_text(chat_id, encoding="ascii")
 
             fake_home = root / "fake_home"
             fallback_dir = fake_home / "AppData/Local/CrusaderCaptain/adviser"
             fallback_dir.mkdir(parents=True, exist_ok=True)
-            (fallback_dir / "terra-thread.txt").write_text("thread-2", encoding="utf-8")
+            (fallback_dir / "terra-thread.txt").write_text(chat_id, encoding="ascii")
 
+            base_env = dict(env, PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""))
             cases = (
-                ("configured", dict(env, CAPTAIN_ADVISER_DIR=str(configured_dir)), configured_dir),
-                ("home-fallback", dict(env, USERPROFILE=str(fake_home), HOME=str(fake_home)), fallback_dir),
+                ("home-fallback", dict(base_env, USERPROFILE=str(fake_home), HOME=str(fake_home)), fallback_dir),
+                ("relative-override", dict(base_env, CAPTAIN_ADVISER_DIR=r"rel_sub\terra_adviser"), rel_adviser_dir),
             )
             driver = (
-                "import sys\n"
+                "import shutil, sys\n"
+                "from pathlib import Path\n"
                 "from unittest import mock\n"
                 f"sys.path.insert(0, {str(ROOT)!r})\n"
                 "from Mods.PlayerSkirmish import play\n"
-                "seen = []\n"
-                "def fake_run(cmd, *, cwd, env, interactive, adviser_root):\n"
-                "    seen.append(str(adviser_root))\n"
-                "    return 0\n"
+                "def fake_compile(data, work):\n"
+                f"    dst = work / 'FakeCaptain.exe'\n"
+                f"    shutil.copyfile({str(cap_exe)!r}, dst)\n"
+                f"    (work / 'state.tpl').write_text({state_payload!r}, encoding='utf-8')\n"
+                "    return dst\n"
                 f"with mock.patch.object(play, 'NATIVE_SHA256', {fake_hash!r}), \\\n"
-                "     mock.patch.object(play, 'compile_captain', side_effect=lambda data, work: work / 'cap.exe'), \\\n"
-                "     mock.patch.object(play, 'run_match', side_effect=fake_run), \\\n"
+                "     mock.patch.object(play, 'compile_captain', side_effect=fake_compile), \\\n"
                 f"     mock.patch.object(sys, 'argv', ['play.py', '--game', {str(fake_game)!r}, '--terra']):\n"
                 "    rc = play.main()\n"
-                "assert rc == 0, rc\n"
-                "print(seen[0])\n"
+                "sys.exit(rc)\n"
             )
             for label, case_env, expected_dir in cases:
                 res = subprocess.run(
                     [sys.executable, "-B", "-c", driver],
-                    env=case_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    cwd=caller_cwd, env=case_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                self.assertEqual(res.returncode, 0, f"{label}: {res.stderr}")
-                self.assertEqual(Path(res.stdout.strip()).resolve(), expected_dir.resolve(), label)
+                self.assertNotEqual(res.returncode, 0, f"{label}: expected fast locked-chat failure, stdout={res.stdout!r}")
+                self.assertIn("CAPTAIN_ROOT=" + str(expected_dir.resolve()), res.stdout, label)
+                self.assertIn("already has an active writer", res.stderr, f"{label}: {res.stderr}")
+                self.assertIn("--allow-fork", res.stderr, f"{label}: {res.stderr}")
+                launches = list(expected_dir.glob("*/launch.json"))
+                self.assertEqual(len(launches), 1, f"{label}: adviser.py did not use {expected_dir}")
+
+            # When LOCALAPPDATA is unset AND codex.exe is absent from PATH, adviser.py MUST print its normal
+            # availability error rather than crashing with KeyError('LOCALAPPDATA') in find_codex().
+            no_codex_env = dict(env, CAPTAIN_ADVISER_DIR=str(rel_adviser_dir), USERPROFILE=str(fake_home), HOME=str(fake_home), PATH="")
+            no_codex = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "Mods/PlayerSkirmish/adviser.py")],
+                env=no_codex_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertNotEqual(no_codex.returncode, 0)
+            self.assertNotIn("KeyError", no_codex.stderr)
+            self.assertIn("Sign in to Codex and add its CLI to PATH", no_codex.stderr)
 
 
 if __name__ == "__main__":

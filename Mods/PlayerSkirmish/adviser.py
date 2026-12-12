@@ -16,16 +16,16 @@ import uuid
 import zlib
 
 def _default_adviser_root():
-    configured = os.environ.get("CAPTAIN_ADVISER_DIR")
+    configured = os.environ.get("CAPTAIN_ADVISER_DIR", "").strip()
     if configured:
-        return Path(configured)
-    local_app_data = os.environ.get("LOCALAPPDATA")
+        return Path(configured).resolve()
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app_data:
-        return Path(local_app_data) / "CrusaderCaptain/adviser"
+        return (Path(local_app_data) / "CrusaderCaptain/adviser").resolve()
     try:
-        return Path.home() / "AppData/Local/CrusaderCaptain/adviser"
+        return (Path.home() / "AppData/Local/CrusaderCaptain/adviser").resolve()
     except RuntimeError:
-        return Path(tempfile.gettempdir()) / "CrusaderCaptain/adviser"
+        return (Path(tempfile.gettempdir()) / "CrusaderCaptain/adviser").resolve()
 
 
 ROOT = _default_adviser_root()
@@ -575,7 +575,15 @@ def find_codex():
     exe = shutil.which("codex.exe")
     if exe:
         return exe
-    bins = (Path(os.environ["LOCALAPPDATA"]) / "OpenAI/Codex/bin").glob("*/codex.exe")
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        base = Path(local_app_data)
+    else:
+        try:
+            base = Path.home() / "AppData/Local"
+        except RuntimeError:
+            return None
+    bins = (base / "OpenAI/Codex/bin").glob("*/codex.exe")
     return next((str(p) for p in sorted(bins, key=lambda p: p.stat().st_mtime, reverse=True)), None)
 
 
