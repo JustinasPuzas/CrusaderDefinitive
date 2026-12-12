@@ -1113,6 +1113,134 @@ class LoaderTest(unittest.TestCase):
         }
         self.assertIsNone(manager._verified_controller_release_digests(self.game / DATA, bad_binaries))
 
+    def test_frontier_locked_inputs_prevent_mid_build_mutation_toctou(self):
+        import threading
+        from Shared.bepinex import get_loader
+
+        self._copy_managed_refs()
+        if not (self.game / DATA / "Managed/Assembly-CSharp.dll").is_file():
+            self.skipTest("Crusader DE game assemblies are unavailable")
+
+        # Prepare an isolated clean checkout copy so mutation/locking tests never touch the workspace repo.
+        clean_root = (self.root / "locked-checkout").resolve()
+        all_inputs = (
+            set(manager._controller_source_files("captainduel.dll"))
+            | set(manager._controller_source_files("captainpeer.exe"))
+            | {ROOT / "Mods/PlayerSkirmish/adviser.py", ROOT / "Mods/PlayerSkirmish/replay.html"}
+        )
+        for src in all_inputs:
+            dest = clean_root / src.relative_to(ROOT)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+
+        host_cs = clean_root / "Mods/CaptainDuel/Host.cs"
+        asm_dll = self.game / DATA / "Managed/Assembly-CSharp.dll"
+        runtime_bins = dict(get_loader())
+
+        # 1. While _locked_verified_controller_inputs is held across real captain.build(),
+        # the Windows kernel blocks concurrent writes, replaces, and unlinks on verified sources & references.
+        with mock.patch.object(manager, "ROOT", clean_root), \
+                mock.patch.object(manager.shared_game, "ROOT", clean_root), \
+                mock.patch.object(captain, "ROOT", clean_root), \
+                mock.patch.object(captain, "HERE", clean_root / "Mods/CaptainDuel"):
+            with manager._locked_verified_controller_inputs(self.game / DATA, runtime_bins) as build_lock:
+                self.assertIsNotNone(build_lock)
+                with self.assertRaises(PermissionError):
+                    host_cs.open("r+b").close()
+                with self.assertRaises(PermissionError):
+                    host_cs.unlink()
+                alt = clean_root / "Mods/CaptainDuel/Host.cs.tmp"
+                alt.write_bytes(host_cs.read_bytes())
+                with self.assertRaises(PermissionError):
+                    os.replace(alt, host_cs)
+                alt.unlink()
+                with self.assertRaises(PermissionError):
+                    asm_dll.open("r+b").close()
+                binaries = dict(runtime_bins)
+                with tempfile.TemporaryDirectory(prefix="locked-build-") as stage_dir:
+                    captain.build(self.game / DATA, binaries, Path(stage_dir))
+                self.assertTrue(build_lock.verify_post_build(binaries))
+
+            # 2. A transient file created & deleted inside Shared/Game/ during compilation fails verify_post_build().
+            with manager._locked_verified_controller_inputs(self.game / DATA, runtime_bins) as build_lock:
+                self.assertIsNotNone(build_lock)
+                transient_cs = clean_root / "Shared/Game/TransientInjected.cs"
+                transient_cs.write_bytes(b"// transient\n")
+                transient_cs.unlink()
+                self.assertFalse(build_lock.verify_post_build(runtime_bins))
+
+            # 3. External writer holding Host.cs or adviser.py open for writing (even with unchanged stock bytes!)
+            # MUST fail closed via FILE_SHARE_READ lock, record NO provenance, and preserve the archived backup!
+            with host_cs.open("r+b"):
+                self.assertIsNone(manager._verified_controller_release_digests(self.game / DATA, runtime_bins))
+            adviser_py = clean_root / "Mods/PlayerSkirmish/adviser.py"
+            with adviser_py.open("r+b"):
+                self.install.change(self.captain, True)
+
+        runtime, _ = self.install.paths(self.captain, self.captain.units[-1])
+        editor_dll = (runtime / "CaptainDuel.dll").read_bytes()
+        self.assertNotIn(
+            hashlib.sha256(editor_dll).hexdigest(),
+            manager._load_controller_provenance(self.game).get("captainduel.dll", []),
+        )
+        self.install.change(self.captain, False)
+        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+            self.install.change(self.captain, True)
+        self.install.prune_frontier_migrations(max_backups=0)
+        game_migrations = self.game / ".crusader-mod-loader/frontier-migrations"
+        self.assertEqual(len([p for p in game_migrations.rglob("CaptainDuel.dll") if p.read_bytes() == editor_dll]), 1)
+
+        # 4. Real Installation.change() when a transient <cwd>/csc.rsp is created & deleted mid-build
+        # while the lock is active MUST fail closed via directory watch and preserve its backup!
+        temp_cwd = (self.root / "transient-cwd").resolve()
+        temp_cwd.mkdir()
+        self.install.change(self.captain, False)
+        injected = threading.Event()
+        stop = threading.Event()
+
+        def inject_transient_rsp():
+            stop.wait(0.15)
+            while not stop.is_set():
+                try:
+                    with host_cs.open("r+b"):
+                        pass
+                except PermissionError:
+                    # _locked_verified_controller_inputs now holds the write-lock while captain.build() runs.
+                    rsp = temp_cwd / "csc.rsp"
+                    rsp.write_text("/define:TRANSIENT_MID_BUILD\r\n", encoding="utf-8")
+                    rsp.unlink()
+                    injected.set()
+                    return
+                stop.wait(0.01)
+
+        orig_cwd = os.getcwd()
+        worker = threading.Thread(target=inject_transient_rsp, daemon=True)
+        os.chdir(temp_cwd)
+        try:
+            with mock.patch.object(manager, "ROOT", clean_root), \
+                    mock.patch.object(manager.shared_game, "ROOT", clean_root), \
+                    mock.patch.object(captain, "ROOT", clean_root), \
+                    mock.patch.object(captain, "HERE", clean_root / "Mods/CaptainDuel"), \
+                    mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+                worker.start()
+                self.install.change(self.captain, True)
+        finally:
+            stop.set()
+            worker.join(timeout=5)
+            os.chdir(orig_cwd)
+
+        self.assertTrue(injected.is_set())
+        transient_dll = (runtime / "CaptainDuel.dll").read_bytes()
+        self.assertNotIn(
+            hashlib.sha256(transient_dll).hexdigest(),
+            manager._load_controller_provenance(self.game).get("captainduel.dll", []),
+        )
+        self.install.change(self.captain, False)
+        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+            self.install.change(self.captain, True)
+        self.install.prune_frontier_migrations(max_backups=0)
+        self.assertEqual(len([p for p in game_migrations.rglob("CaptainDuel.dll") if p.read_bytes() == transient_dll]), 1)
+
 
 class Win32ProcessProbeTest(unittest.TestCase):
     def setUp(self):

@@ -285,8 +285,6 @@ class Handler(BaseHTTPRequestHandler):
                     max_cd_bytes=MAX_MODPAGE_ZIP_CD_BYTES,
                     max_entries=MAX_MODPAGE_ZIP_ENTRIES,
                 ) as archive:
-                    if len(archive.infolist()) > MAX_MODPAGE_ZIP_ENTRIES:
-                        raise _AssetTooLargeError("Mod page archive has too many entries.")
                     info = archive.getinfo("modpage/" + asset)
                     if info.compress_type not in SUPPORTED_MODPAGE_COMPRESSIONS:
                         raise _UnsupportedAssetEncodingError("Unsupported mod page compression method.")

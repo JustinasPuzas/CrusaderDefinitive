@@ -14,10 +14,12 @@ import threading
 import tracemalloc
 import unittest
 import zipfile
+import zlib
 from unittest.mock import patch
 
 import app
 from app import LibraryWindow, LocalServer, MAX_MODPAGE_ASSET_BYTES, MAX_MODPAGE_ZIP_CD_BYTES, MAX_MODPAGE_ZIP_ENTRIES
+import lobby_sync
 from manager import captain, DATA, GAME_EXE, Installation, find_game, import_mod
 from packages import library, lord_folder, package
 
@@ -283,13 +285,30 @@ class WebLibraryTests(unittest.TestCase):
             self.assertIn("too large", payload["error"].lower())
 
     @staticmethod
-    def _write_custom_cd_zip(path, *, extra_size=0, dir_entries=1, spoof_entries=None, zip64_cd_size=None, zip64_entries=None, comment=b""):
+    def _write_custom_cd_zip(
+        path,
+        *,
+        extra_size=0,
+        dir_entries=1,
+        spoof_entries=None,
+        zip64_cd_size=None,
+        zip64_entries=None,
+        comment=b"",
+        disk_num=0,
+        disk_cd=0,
+        zip64_disk_num=0,
+        zip64_disk_cd=0,
+        zip64_loc_disk=0,
+        zip64_loc_disks=1,
+        force_zip64=False,
+    ):
         out = bytearray()
         cd = bytearray()
         index_name = b"modpage/index.html"
         index_body = b"<h1>OK</h1>"
-        out += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, len(index_body), len(index_body), len(index_name), 0) + index_name + index_body
-        cd += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, len(index_body), len(index_body), len(index_name), 0, 0, 0, 0, 0, 0) + index_name
+        index_crc = zlib.crc32(index_body) & 0xFFFFFFFF
+        out += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0, 0, 0, 0, index_crc, len(index_body), len(index_body), len(index_name), 0) + index_name + index_body
+        cd += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, index_crc, len(index_body), len(index_body), len(index_name), 0, 0, 0, 0, 0, 0) + index_name
         extra = b"\xfe\xca" + struct.pack("<H", max(0, extra_size - 4)) + (b"X" * max(0, extra_size - 4)) if extra_size >= 4 else b""
         for i in range(dir_entries):
             name = f"d{i:06d}/".encode()
@@ -300,16 +319,16 @@ class WebLibraryTests(unittest.TestCase):
         cd_size = len(cd)
         total_entries = 1 + dir_entries
         out += cd
-        if zip64_cd_size is not None or zip64_entries is not None:
+        if force_zip64 or zip64_cd_size is not None or zip64_entries is not None or zip64_disk_num or zip64_disk_cd or zip64_loc_disk or zip64_loc_disks > 1:
             eocd64_offset = len(out)
             z64_entries = total_entries if zip64_entries is None else zip64_entries
             z64_cd_size = cd_size if zip64_cd_size is None else zip64_cd_size
-            out += struct.pack("<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, 0, 0, z64_entries, z64_entries, z64_cd_size, cd_offset)
-            out += struct.pack("<4sIQI", b"PK\x06\x07", 0, eocd64_offset, 1)
-            out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, len(comment)) + comment
+            out += struct.pack("<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, zip64_disk_num, zip64_disk_cd, z64_entries, z64_entries, z64_cd_size, cd_offset)
+            out += struct.pack("<4sIQI", b"PK\x06\x07", zip64_loc_disk, eocd64_offset, zip64_loc_disks)
+            out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, len(comment)) + comment
         else:
             eocd_entries = total_entries if spoof_entries is None else spoof_entries
-            out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, min(eocd_entries, 0xFFFF), min(eocd_entries, 0xFFFF), cd_size, cd_offset, len(comment)) + comment
+            out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", disk_num, disk_cd, min(eocd_entries, 0xFFFF), min(eocd_entries, 0xFFFF), cd_size, cd_offset, len(comment)) + comment
         path.write_bytes(bytes(out))
 
     def test_mod_page_rejects_oversized_zip_central_directory_before_parsing(self):
@@ -368,3 +387,95 @@ class WebLibraryTests(unittest.TestCase):
         self.assertGreater(big_plugin_zip.stat().st_size, MAX_MODPAGE_ASSET_BYTES)
         self.server.window.pages["big-plugin"] = big_plugin_zip
         self.assertEqual(self.request("GET", self.server.prefix + "pages/big-plugin/index.html"), (200, b"<h1>Big Mod Guide</h1>"))
+
+        # 6. On Windows, open_bounded_zip holds the archive write-locked (blocks concurrent writes/deletes)
+        # while still permitting concurrent read-only guide requests.
+        with lobby_sync.open_bounded_zip(big_plugin_zip, max_cd_bytes=MAX_MODPAGE_ZIP_CD_BYTES, max_entries=MAX_MODPAGE_ZIP_ENTRIES):
+            with self.assertRaises(PermissionError):
+                big_plugin_zip.open("r+b").close()
+            with self.assertRaises(PermissionError):
+                big_plugin_zip.unlink()
+            self.assertEqual(self.request("GET", self.server.prefix + "pages/big-plugin/index.html"), (200, b"<h1>Big Mod Guide</h1>"))
+
+        # 7. Even if archive metadata mutates between preflight and ZipFile._RealGetContents(),
+        # _BoundedZipStream rejects the oversized directory read at the allocation site with HTTP 413.
+        small_zip = self.root / "SmallGuide.zip"
+        self._write_custom_cd_zip(small_zip, dir_entries=1)
+        small_bytes = small_zip.read_bytes()
+        huge_bytes = huge_cd_zip.read_bytes()
+        max_underlying_read = 0
+
+        class MutatingStream:
+            def __init__(self):
+                self._buf = io.BytesIO(small_bytes)
+                self._swapped = False
+
+            def seek(self, offset, whence=0):
+                if not self._swapped and offset == 0 and whence == 0 and self._buf.tell() > 0:
+                    self._buf = io.BytesIO(huge_bytes)
+                    self._swapped = True
+                return self._buf.seek(offset, whence)
+
+            def tell(self):
+                return self._buf.tell()
+
+            def read(self, size=-1):
+                nonlocal max_underlying_read
+                if size is not None and size > max_underlying_read:
+                    max_underlying_read = size
+                return self._buf.read(size)
+
+            def seekable(self):
+                return True
+
+            def readable(self):
+                return True
+
+            @property
+            def closed(self):
+                return self._buf.closed
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self._buf.close()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        self.server.window.pages["mutating-zip"] = small_zip
+        tracemalloc.start()
+        try:
+            with patch.object(lobby_sync, "open_locked_readonly_stream", side_effect=lambda _p: MutatingStream()):
+                status, payload = self.request("GET", self.server.prefix + "pages/mutating-zip/index.html")
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+        self.assertLessEqual(max_underlying_read, MAX_MODPAGE_ZIP_CD_BYTES)
+        self.assertLess(peak_bytes, 1 * 1024 * 1024)
+
+        # 8. Multi-disk ZIPs (legacy EOCD, Zip64 EOCD, Zip64 locator) are rejected while valid single-disk Zip64 works.
+        valid_zip64 = self.root / "ValidZip64.zip"
+        self._write_custom_cd_zip(valid_zip64, dir_entries=1, force_zip64=True)
+        self.server.window.pages["valid-zip64"] = valid_zip64
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/valid-zip64/index.html"), (200, b"<h1>OK</h1>"))
+
+        for label, kwargs in (
+            ("eocd-disk", dict(disk_num=1)),
+            ("eocd-cd-disk", dict(disk_cd=1)),
+            ("zip64-eocd-disk", dict(zip64_disk_num=1)),
+            ("zip64-eocd-cd-disk", dict(zip64_disk_cd=1)),
+            ("zip64-loc-disks", dict(zip64_loc_disks=2)),
+        ):
+            with self.subTest(multidisk=label):
+                bad_md = self.root / f"{label}.zip"
+                self._write_custom_cd_zip(bad_md, dir_entries=1, **kwargs)
+                self.server.window.pages[label] = bad_md
+                status, _ = self.request("GET", self.server.prefix + f"pages/{label}/index.html")
+                self.assertEqual(status, 404)

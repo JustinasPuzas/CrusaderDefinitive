@@ -13,7 +13,10 @@ import tempfile
 import uuid
 import zipfile
 
-from manager import DATA, GAME_EXE, NO_WINDOW, STORE, check_game, exclusive, is_reparse_point, require_closed, runtime_files
+from manager import (
+    DATA, GAME_EXE, NO_WINDOW, STORE, check_game, exclusive, is_reparse_point,
+    open_locked_readonly_stream, require_closed, runtime_files,
+)
 from Shared.game import NATIVE_SHA256, framework_dir
 import steam_scenarios as scenarios
 from packages import LIBRARY, ROOT, LORD_EXTENSIONS, library, safe_parts
@@ -66,7 +69,7 @@ def check_zip_directory_bounds(fp, *, max_cd_bytes, max_entries):
         eocd_pos = search_start + idx
         eocd = struct.unpack(_ZIP_EOCD_FMT, window[idx:idx + _ZIP_EOCD_SIZE])
 
-    _, _disk_num, _disk_cd, entries_disk, entries_total, cd_size, _cd_offset, _comment_len = eocd
+    _, disk_num, disk_cd, entries_disk, entries_total, cd_size, _cd_offset, _comment_len = eocd
     is_zip64 = False
     if eocd_pos >= _ZIP64_LOC_SIZE:
         fp.seek(eocd_pos - _ZIP64_LOC_SIZE, os.SEEK_SET)
@@ -83,14 +86,19 @@ def check_zip_directory_bounds(fp, *, max_cd_bytes, max_entries):
                     if len(eocd64_data) == _ZIP64_EOCD_SIZE and eocd64_data[:4] == _ZIP64_EOCD_SIG:
                         z64 = struct.unpack(_ZIP64_EOCD_FMT, eocd64_data)
                         is_zip64 = True
-                        entries_disk, entries_total, cd_size = z64[6], z64[7], z64[8]
+                        disk_num, disk_cd, entries_disk, entries_total, cd_size = z64[4], z64[5], z64[6], z64[7], z64[8]
                 if not is_zip64 and 0 <= loc_reloff <= eocd_pos - _ZIP64_LOC_SIZE - _ZIP64_EOCD_SIZE:
                     fp.seek(loc_reloff, os.SEEK_SET)
                     eocd64_data = fp.read(_ZIP64_EOCD_SIZE)
                     if len(eocd64_data) == _ZIP64_EOCD_SIZE and eocd64_data[:4] == _ZIP64_EOCD_SIG:
                         z64 = struct.unpack(_ZIP64_EOCD_FMT, eocd64_data)
+                        if z64[4] != 0 or z64[5] != 0:
+                            raise zipfile.BadZipFile("zipfiles that span multiple disks are not supported")
                         if z64[6] > max_entries or z64[7] > max_entries or z64[8] > max_cd_bytes:
                             raise ZipDirectoryTooLargeError("ZIP central directory exceeds allowed limits.")
+
+    if disk_num != 0 or disk_cd != 0:
+        raise zipfile.BadZipFile("zipfiles that span multiple disks are not supported")
 
     if cd_size > max_cd_bytes or entries_disk > max_entries or entries_total > max_entries:
         raise ZipDirectoryTooLargeError("ZIP central directory exceeds allowed limits.")
@@ -101,12 +109,80 @@ def check_zip_directory_bounds(fp, *, max_cd_bytes, max_entries):
     fp.seek(0, os.SEEK_SET)
 
 
+class _BoundedZipStream:
+    """Stream proxy enforcing hard byte caps on every read during ZipFile central-directory parsing."""
+
+    def __init__(self, raw, *, max_parse_read, max_parse_total):
+        self._raw = raw
+        self._max_parse_read = max(max_parse_read, _ZIP64_EOCD_SIZE)
+        self._max_parse_total = max_parse_total
+        self._parse_read_total = 0
+        self._parsing = True
+
+    def finish_parsing(self):
+        self._parsing = False
+
+    def read(self, size=-1):
+        if not self._parsing:
+            return self._raw.read(size)
+        remaining = self._max_parse_total - self._parse_read_total
+        if size is None or size < 0:
+            limit = min(remaining, (1 << 16) + _ZIP_EOCD_SIZE)
+            if limit < 0:
+                raise ZipDirectoryTooLargeError("ZIP central directory exceeds allowed limits.")
+            chunk = self._raw.read(limit + 1)
+            if len(chunk) > limit:
+                raise ZipDirectoryTooLargeError("ZIP central directory exceeds allowed limits.")
+            self._parse_read_total += len(chunk)
+            return chunk
+        if size > self._max_parse_read or size > remaining:
+            raise ZipDirectoryTooLargeError("ZIP central directory exceeds allowed limits.")
+        chunk = self._raw.read(size)
+        self._parse_read_total += len(chunk)
+        if self._parse_read_total > self._max_parse_total:
+            raise ZipDirectoryTooLargeError("ZIP central directory exceeds allowed limits.")
+        return chunk
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        return self._raw.seek(offset, whence)
+
+    def tell(self):
+        return self._raw.tell()
+
+    def seekable(self):
+        return self._raw.seekable()
+
+    def readable(self):
+        return self._raw.readable()
+
+    def writable(self):
+        return False
+
+    @property
+    def closed(self):
+        return self._raw.closed
+
+    def flush(self):
+        return self._raw.flush()
+
+    def close(self):
+        return self._raw.close()
+
+
 @contextmanager
 def open_bounded_zip(path, *, max_cd_bytes, max_entries):
-    """Open a ZIP file once, enforce EOCD/Zip64 central-directory bounds, and yield ZipFile(fp)."""
-    with Path(path).open("rb") as fp:
-        check_zip_directory_bounds(fp, max_cd_bytes=max_cd_bytes, max_entries=max_entries)
-        with zipfile.ZipFile(fp) as archive:
+    """Open a ZIP write-locked on Windows, bound EOCD/Zip64 & parse-time reads, and yield ZipFile."""
+    with open_locked_readonly_stream(path) as raw_fp:
+        check_zip_directory_bounds(raw_fp, max_cd_bytes=max_cd_bytes, max_entries=max_entries)
+        stream = _BoundedZipStream(
+            raw_fp,
+            max_parse_read=max_cd_bytes,
+            max_parse_total=max_cd_bytes + (1 << 16) + 1024,
+        )
+        with zipfile.ZipFile(stream) as archive:
+            stream.finish_parsing()
+            if len(archive.infolist()) > max_entries:
+                raise ZipDirectoryTooLargeError("ZIP central directory exceeds allowed entry limit.")
             yield archive
 
 

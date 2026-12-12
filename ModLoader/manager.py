@@ -109,11 +109,12 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 MAX_PROCESS_PATH = 32768
 GENERIC_READ = 0x80000000
 FILE_SHARE_READ = 0x00000001
-FILE_SHARE_DELETE = 0x00000004
 OPEN_EXISTING = 3
 FILE_ATTRIBUTE_DIRECTORY = 0x00000010
 FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+FILE_NOTIFY_CHANGE_ALL = 0x00000001 | 0x00000002 | 0x00000004 | 0x00000008 | 0x00000010 | 0x00000040
+WAIT_TIMEOUT = 0x00000102
 WTD_UI_NONE = 2
 WTD_REVOKE_NONE = 0
 WTD_CHOICE_FILE = 1
@@ -715,7 +716,7 @@ def _controller_source_manifest_digest(name_cf, cached_bytes=None):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _win32_trust_apis():
+def _win32_file_lock_api():
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.GetSystemWindowsDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
     kernel.GetSystemWindowsDirectoryW.restype = wintypes.UINT
@@ -734,8 +735,19 @@ def _win32_trust_apis():
         wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD,
     ]
     kernel.SetFilePointerEx.restype = wintypes.BOOL
+    kernel.FindFirstChangeNotificationW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+    kernel.FindFirstChangeNotificationW.restype = wintypes.HANDLE
+    kernel.FindCloseChangeNotification.argtypes = [wintypes.HANDLE]
+    kernel.FindCloseChangeNotification.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
+
+
+def _win32_trust_apis():
+    kernel = _win32_file_lock_api()
 
     wintrust = ctypes.WinDLL("wintrust", use_last_error=True)
     wintrust.CryptCATAdminAcquireContext2.argtypes = [
@@ -774,6 +786,133 @@ def _win32_trust_apis():
     ]
     crypt32.CertVerifyCertificateChainPolicy.restype = wintypes.BOOL
     return kernel, wintrust, crypt32
+
+
+def open_locked_readonly_handle(path, kernel=None):
+    """Open a regular non-reparse file read-only on Windows with FILE_SHARE_READ only (blocks concurrent writes/deletes)."""
+    if os.name != "nt":
+        raise OSError("Windows file locking is unavailable.")
+    if is_reparse_point(path):
+        raise OSError("Refusing to open reparse point: " + str(path))
+    if kernel is None:
+        kernel = _win32_file_lock_api()
+    hf = kernel.CreateFileW(
+        str(path),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if not hf or hf == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not kernel.GetFileInformationByHandle(hf, ctypes.byref(info)):
+        err = ctypes.get_last_error()
+        kernel.CloseHandle(hf)
+        raise ctypes.WinError(err)
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
+        kernel.CloseHandle(hf)
+        raise OSError("Path is not a regular file: " + str(path))
+    return hf, info
+
+
+def open_locked_readonly_stream(path):
+    """Open a regular non-reparse file read-only while blocking concurrent writes/deletes on Windows."""
+    if os.name != "nt":
+        return Path(path).open("rb")
+    import msvcrt
+
+    kernel = _win32_file_lock_api()
+    hf, _ = open_locked_readonly_handle(path, kernel=kernel)
+    try:
+        fd = msvcrt.open_osfhandle(hf, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(hf)
+        raise
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_locked_handle_bytes(kernel, hf, info, *, max_bytes=MAX_TOOLCHAIN_FILE_BYTES):
+    file_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+    if file_size > max_bytes:
+        return None
+    chunks = []
+    read_buf = ctypes.create_string_buffer(65536)
+    total = 0
+    nread = wintypes.DWORD(0)
+    while True:
+        if not kernel.ReadFile(hf, read_buf, 65536, ctypes.byref(nread), None):
+            return None
+        if not nread.value:
+            break
+        total += nread.value
+        if total > max_bytes:
+            return None
+        chunks.append(read_buf.raw[:nread.value])
+    return b"".join(chunks)
+
+
+def _lock_and_read_file_strict(kernel, stack, path, *, max_bytes=MAX_TOOLCHAIN_FILE_BYTES):
+    """Lock a regular non-reparse file against writes/deletes for stack's lifetime and return its exact bytes."""
+    path = Path(path)
+    try:
+        if is_reparse_point(path) or path.resolve() != path:
+            return None
+        hf, info = open_locked_readonly_handle(path, kernel=kernel)
+    except OSError:
+        return None
+    data = _read_locked_handle_bytes(kernel, hf, info, max_bytes=max_bytes)
+    if data is None:
+        kernel.CloseHandle(hf)
+        return None
+    stack.callback(kernel.CloseHandle, hf)
+    return data
+
+
+def _watch_directory(kernel, stack, path):
+    """Open a Win32 change notification handle on path and register cleanup on stack."""
+    hn = kernel.FindFirstChangeNotificationW(str(path), False, FILE_NOTIFY_CHANGE_ALL)
+    if not hn or hn == INVALID_HANDLE_VALUE:
+        return None
+    stack.callback(kernel.FindCloseChangeNotification, hn)
+    return hn
+
+
+def _check_compiler_env_clean(sys_win):
+    for key, value in os.environ.items():
+        if not value:
+            continue
+        upper = key.upper()
+        if upper in BLOCKED_COMPILER_ENV_VARS or upper.startswith(BLOCKED_COMPILER_ENV_PREFIXES):
+            return False
+    windir = os.environ.get("WINDIR")
+    if not windir or not Path(windir).is_absolute() or _has_reparse_component(windir) or not _same_executable_path(windir, sys_win):
+        return False
+    sysroot = os.environ.get("SYSTEMROOT")
+    if sysroot and (not Path(sysroot).is_absolute() or _has_reparse_component(sysroot) or not _same_executable_path(sysroot, sys_win)):
+        return False
+    return True
+
+
+def _check_runtime_binaries(binaries):
+    digests = {}
+    if binaries is None:
+        return digests
+    for dll_name, expected_sha in VERIFIED_RUNTIME_REFERENCE_HASHES.items():
+        payload = binaries.get(("game", "BepInEx/core/" + dll_name))
+        if not isinstance(payload, (bytes, bytearray)):
+            return None
+        digest = hashlib.sha256(payload).hexdigest()
+        if digest != expected_sha:
+            return None
+        digests["runtime:" + dll_name.casefold()] = digest
+    return digests
 
 
 def _system_windows_dir(kernel=None):
@@ -892,31 +1031,18 @@ def _verify_microsoft_signed_and_hash(
     allow_embedded,
     max_bytes=MAX_TOOLCHAIN_FILE_BYTES,
     return_bytes=False,
+    stack=None,
 ):
-    """Hash and verify Microsoft Windows Catalog / Authenticode signature on a single non-reparse OS file handle."""
+    """Hash and verify Microsoft Windows Catalog / Authenticode signature on a write-locked non-reparse handle."""
+    path = Path(path)
     try:
         if is_reparse_point(path) or path.resolve() != path:
             return (None, None)
+        hf, info = open_locked_readonly_handle(path, kernel=kernel)
     except OSError:
         return (None, None)
-
-    hf = kernel.CreateFileW(
-        str(path),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_DELETE,
-        None,
-        OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT,
-        None,
-    )
-    if not hf or hf == INVALID_HANDLE_VALUE:
-        return (None, None)
+    keep_handle = False
     try:
-        info = _BY_HANDLE_FILE_INFORMATION()
-        if not kernel.GetFileInformationByHandle(hf, ctypes.byref(info)):
-            return (None, None)
-        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
-            return (None, None)
         file_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
         if file_size > max_bytes:
             return (None, None)
@@ -1011,35 +1137,30 @@ def _verify_microsoft_signed_and_hash(
             wd.u.pFile = ctypes.pointer(wfi)
             verified = _verify_wvt_microsoft_root(wintrust, crypt32, wd)
 
-        return (digest, raw_bytes) if verified else (None, None)
+        if verified:
+            if stack is not None:
+                stack.callback(kernel.CloseHandle, hf)
+                keep_handle = True
+            return (digest, raw_bytes)
+        return (None, None)
     finally:
-        kernel.CloseHandle(hf)
+        if not keep_handle:
+            kernel.CloseHandle(hf)
 
 
-def _verified_compiler_toolchain():
+def _verified_compiler_toolchain(*, stack=None, watches=None, apis=None):
     """Verify the effective .NET Framework 4 csc.exe environment, response files, and Microsoft-signed toolchain."""
     if os.name != "nt":
         return None
-    for key, value in os.environ.items():
-        if not value:
-            continue
-        upper = key.upper()
-        if upper in BLOCKED_COMPILER_ENV_VARS or upper.startswith(BLOCKED_COMPILER_ENV_PREFIXES):
-            return None
-
     try:
-        kernel, wintrust, crypt32 = _win32_trust_apis()
+        kernel, wintrust, crypt32 = apis if apis is not None else _win32_trust_apis()
     except OSError:
         return None
 
     sys_win = _system_windows_dir(kernel)
     if sys_win is None or _has_reparse_component(sys_win) or not sys_win.is_dir():
         return None
-    windir = os.environ.get("WINDIR")
-    if not windir or not Path(windir).is_absolute() or _has_reparse_component(windir) or not _same_executable_path(windir, sys_win):
-        return None
-    sysroot = os.environ.get("SYSTEMROOT")
-    if sysroot and (not Path(sysroot).is_absolute() or _has_reparse_component(sysroot) or not _same_executable_path(sysroot, sys_win)):
+    if not _check_compiler_env_clean(sys_win):
         return None
 
     try:
@@ -1056,6 +1177,20 @@ def _verified_compiler_toolchain():
     except OSError:
         return None
 
+    if stack is not None and watches is not None:
+        watched_dirs = []
+        seen_watch = set()
+        for folder in (fw_resolved, raw_cwd, cwd_resolved):
+            key = os.path.normcase(str(folder))
+            if key not in seen_watch:
+                seen_watch.add(key)
+                watched_dirs.append(folder)
+        for folder in watched_dirs:
+            hn = _watch_directory(kernel, stack, folder)
+            if hn is None:
+                return None
+            watches.append(hn)
+
     hcat = wintypes.HANDLE()
     if not wintrust.CryptCATAdminAcquireContext2(
         ctypes.byref(hcat), ctypes.byref(_DRIVER_ACTION_VERIFY), "SHA256", None, 0,
@@ -1071,6 +1206,7 @@ def _verified_compiler_toolchain():
             allow_embedded=False,
             max_bytes=CSC_RSP_MAX_BYTES,
             return_bytes=True,
+            stack=stack,
         )
         rsp_dlls = _parse_stock_csc_rsp(rsp_bytes) if rsp_digest is not None else None
         if rsp_digest is None or rsp_dlls is None:
@@ -1107,6 +1243,7 @@ def _verified_compiler_toolchain():
                 wintrust=wintrust,
                 crypt32=crypt32,
                 allow_embedded=True,
+                stack=stack,
             )
             if digest is None:
                 return None
@@ -1122,6 +1259,7 @@ def _verified_compiler_toolchain():
                 crypt32=crypt32,
                 allow_embedded=False,
                 max_bytes=CSC_RSP_MAX_BYTES,
+                stack=stack,
             )
             if config_digest is None:
                 return None
@@ -1133,53 +1271,171 @@ def _verified_compiler_toolchain():
         wintrust.CryptCATAdminReleaseContext(hcat, 0)
 
 
-def _verified_controller_release_digests(game_data, binaries=None):
-    """Return pinned release digests iff loaded builder, toolchain, sources, static assets, and refs verify."""
+class _VerifiedBuildLock:
+    """Holds verification state and post-build watch checks while all input files stay write-locked."""
+
+    def __init__(self, *, kernel, digests, watches, setup_bytes, game_py_bytes, sys_win, fw_resolved, raw_cwd, cwd_resolved):
+        self._kernel = kernel
+        self.digests = digests
+        self._watches = watches
+        self._setup_bytes = setup_bytes
+        self._game_py_bytes = game_py_bytes
+        self._sys_win = sys_win
+        self._fw_resolved = fw_resolved
+        self._raw_cwd = raw_cwd
+        self._cwd_resolved = cwd_resolved
+
+    def verify_post_build(self, binaries=None):
+        for hn in self._watches:
+            if self._kernel.WaitForSingleObject(hn, 0) != WAIT_TIMEOUT:
+                return False
+        if not _loaded_builder_matches_verified(self._setup_bytes, self._game_py_bytes):
+            return False
+        if not _check_compiler_env_clean(self._sys_win):
+            return False
+        try:
+            if Path.cwd() != self._raw_cwd or Path.cwd().resolve() != self._cwd_resolved:
+                return False
+            fw = shared_game.framework_dir()
+            if _has_reparse_component(fw) or not _same_executable_path(fw, self._fw_resolved):
+                return False
+        except (KeyError, OSError, TypeError, ValueError):
+            return False
+        runtime_digests = _check_runtime_binaries(binaries)
+        if runtime_digests is None:
+            return False
+        for key, digest in runtime_digests.items():
+            if key in self.digests and self.digests[key] != digest:
+                return False
+        return True
+
+
+def _acquire_verified_build_lock(stack, game_data, binaries):
+    if os.name != "nt":
+        return None
+    try:
+        kernel, wintrust, crypt32 = _win32_trust_apis()
+    except OSError:
+        return None
+
+    sys_win = _system_windows_dir(kernel)
+    if sys_win is None or _has_reparse_component(sys_win) or not sys_win.is_dir():
+        return None
+    if not _check_compiler_env_clean(sys_win):
+        return None
+
+    watches = []
+    shared_game_dir = ROOT / "Shared/Game"
+    try:
+        if _has_reparse_component(shared_game_dir) or not shared_game_dir.is_dir():
+            return None
+        shared_game_resolved = shared_game_dir.resolve()
+        raw_cwd = Path.cwd()
+        cwd_resolved = raw_cwd.resolve()
+    except OSError:
+        return None
+    hn_game_dir = _watch_directory(kernel, stack, shared_game_resolved)
+    if hn_game_dir is None:
+        return None
+    watches.append(hn_game_dir)
+
     setup_path = ROOT / "Mods/CaptainDuel/setup.py"
     game_py_path = ROOT / "Shared/game.py"
-    setup_bytes = _read_file_strict(setup_path)
-    game_py_bytes = _read_file_strict(game_py_path)
+    setup_bytes = _lock_and_read_file_strict(kernel, stack, setup_path)
+    game_py_bytes = _lock_and_read_file_strict(kernel, stack, game_py_path)
     if setup_bytes is None or game_py_bytes is None:
         return None
     if not _loaded_builder_matches_verified(setup_bytes, game_py_bytes):
         return None
-    cached_bytes = {setup_path: setup_bytes, game_py_path: game_py_bytes}
+
+    locked_bytes = {setup_path: setup_bytes, game_py_path: game_py_bytes}
     digests = {}
     for name_cf, allowed in VERIFIED_CONTROLLER_SOURCE_MANIFESTS.items():
         if not allowed:
             return None
-        digest = _controller_source_manifest_digest(name_cf, cached_bytes=cached_bytes)
-        if digest is None or digest not in allowed:
+        paths = _controller_source_files(name_cf)
+        if not paths:
             return None
-        digests[name_cf] = digest
+        manifest = {}
+        for path in paths:
+            if path not in locked_bytes:
+                data = _lock_and_read_file_strict(kernel, stack, path)
+                if data is None:
+                    return None
+                locked_bytes[path] = data
+            digest = hashlib.sha256(locked_bytes[path].replace(b"\r\n", b"\n")).hexdigest()
+            try:
+                rel = path.relative_to(ROOT).as_posix()
+            except ValueError:
+                rel = path.as_posix()
+            manifest[rel] = digest
+        raw = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+        manifest_digest = hashlib.sha256(raw).hexdigest()
+        if manifest_digest not in allowed:
+            return None
+        digests[name_cf] = manifest_digest
+
     for name_cf, rel in (("adviser.py", "Mods/PlayerSkirmish/adviser.py"), ("replay.html", "Mods/PlayerSkirmish/replay.html")):
         allowed = VERIFIED_STOCK_CONTROLLER_HASHES.get(name_cf, ())
-        digest = _file_sha256_strict(ROOT / rel)
-        if not allowed or digest is None or digest not in allowed:
+        data = _lock_and_read_file_strict(kernel, stack, ROOT / rel)
+        if not allowed or data is None:
+            return None
+        digest = hashlib.sha256(data).hexdigest()
+        if digest not in allowed:
             return None
         digests[name_cf] = digest
+
     managed = Path(game_data) / "Managed"
     if _has_reparse_component(managed):
         return None
     for dll_name, expected_sha in VERIFIED_MANAGED_REFERENCE_HASHES.items():
-        digest = _file_sha256_strict(managed / dll_name)
-        if digest != expected_sha:
+        data = _lock_and_read_file_strict(kernel, stack, managed / dll_name)
+        if data is None or hashlib.sha256(data).hexdigest() != expected_sha:
             return None
-        digests["managed:" + dll_name.casefold()] = digest
-    if binaries is not None:
-        for dll_name, expected_sha in VERIFIED_RUNTIME_REFERENCE_HASHES.items():
-            payload = binaries.get(("game", "BepInEx/core/" + dll_name))
-            if not isinstance(payload, (bytes, bytearray)):
-                return None
-            digest = hashlib.sha256(payload).hexdigest()
-            if digest != expected_sha:
-                return None
-            digests["runtime:" + dll_name.casefold()] = digest
-    toolchain = _verified_compiler_toolchain()
+        digests["managed:" + dll_name.casefold()] = expected_sha
+
+    runtime_digests = _check_runtime_binaries(binaries)
+    if runtime_digests is None:
+        return None
+    digests.update(runtime_digests)
+
+    toolchain = _verified_compiler_toolchain(
+        stack=stack,
+        watches=watches,
+        apis=(kernel, wintrust, crypt32),
+    )
     if toolchain is None:
         return None
     digests.update(toolchain)
-    return digests
+    return _VerifiedBuildLock(
+        kernel=kernel,
+        digests=digests,
+        watches=watches,
+        setup_bytes=setup_bytes,
+        game_py_bytes=game_py_bytes,
+        sys_win=sys_win,
+        fw_resolved=Path(toolchain["toolchain:fw"]),
+        raw_cwd=raw_cwd,
+        cwd_resolved=cwd_resolved,
+    )
+
+
+@contextmanager
+def _locked_verified_controller_inputs(game_data, binaries=None):
+    """Hold every verified Frontier build input write-locked and watch directories across captain.build()."""
+    with ExitStack() as stack:
+        lock = _acquire_verified_build_lock(stack, game_data, binaries)
+        if lock is None:
+            stack.close()
+        yield lock
+
+
+def _verified_controller_release_digests(game_data, binaries=None):
+    """Return pinned release digests iff loaded builder, toolchain, sources, static assets, and refs verify."""
+    with _locked_verified_controller_inputs(game_data, binaries) as lock:
+        if lock is None or not lock.verify_post_build(binaries):
+            return None
+        return dict(lock.digests)
 
 
 def _provenance_path(game):
@@ -1802,21 +2058,20 @@ class Installation:
                    file_version(binary) < tuple(map(int, captain.PLUGIN_VERSION.split("."))))
         binaries = dict(runtime)
         if upgrade:
-            before_release = _verified_controller_release_digests(self.game / DATA, binaries)
             build = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="frontier-build-")))
-            captain.build(self.game / DATA, binaries, build)
-            after_release = _verified_controller_release_digests(self.game / DATA, binaries)
-            if before_release is not None and after_release == before_release:
-                adviser_bytes = binaries.get(("game", "BepInEx/plugins/CaptainDuel/adviser.py"))
-                replay_bytes = binaries.get(("game", "BepInEx/plugins/CaptainDuel/replay.html"))
-                if (isinstance(adviser_bytes, (bytes, bytearray))
-                        and hashlib.sha256(adviser_bytes).hexdigest() == before_release["adviser.py"]
-                        and isinstance(replay_bytes, (bytes, bytearray))
-                        and hashlib.sha256(replay_bytes).hexdigest() == before_release["replay.html"]):
-                    for compiled_name in ("CaptainDuel.dll", "CaptainPeer.exe"):
-                        payload = binaries.get(("game", "BepInEx/plugins/CaptainDuel/" + compiled_name))
-                        if isinstance(payload, (bytes, bytearray)):
-                            self._verified_installed_controller[compiled_name.casefold()] = hashlib.sha256(payload).hexdigest()
+            with _locked_verified_controller_inputs(self.game / DATA, binaries) as build_lock:
+                captain.build(self.game / DATA, binaries, build)
+                if build_lock is not None and build_lock.verify_post_build(binaries):
+                    adviser_bytes = binaries.get(("game", "BepInEx/plugins/CaptainDuel/adviser.py"))
+                    replay_bytes = binaries.get(("game", "BepInEx/plugins/CaptainDuel/replay.html"))
+                    if (isinstance(adviser_bytes, (bytes, bytearray))
+                            and hashlib.sha256(adviser_bytes).hexdigest() == build_lock.digests["adviser.py"]
+                            and isinstance(replay_bytes, (bytes, bytearray))
+                            and hashlib.sha256(replay_bytes).hexdigest() == build_lock.digests["replay.html"]):
+                        for compiled_name in ("CaptainDuel.dll", "CaptainPeer.exe"):
+                            payload = binaries.get(("game", "BepInEx/plugins/CaptainDuel/" + compiled_name))
+                            if isinstance(payload, (bytes, bytearray)):
+                                self._verified_installed_controller[compiled_name.casefold()] = hashlib.sha256(payload).hexdigest()
         for index, unit in enumerate(mod.units):
             active, parked = self.paths(mod, unit)
             existing = active if active.exists() else parked

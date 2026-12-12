@@ -632,6 +632,29 @@ class LobbySyncTest(unittest.TestCase):
                 self.assertRaises(ValueError):
             apply_pack(self.guest, self.file, "0" * 64)
 
+        # Multi-disk legacy EOCD and Zip64 EOCD archives are rejected before ZipFile parses them.
+        small = bytearray()
+        small_cd = bytearray()
+        name = b"manifest.json"
+        small += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 2, 2, len(name), 0) + name + b"{}"
+        small_cd += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 2, 2, len(name), 0, 0, 0, 0, 0, 0) + name
+        cd_off = len(small)
+        legacy_md = bytes(small + small_cd + struct.pack("<4sHHHHIIH", b"PK\x05\x06", 1, 0, 1, 1, len(small_cd), cd_off, 0))
+        self.file.write_bytes(legacy_md)
+        with self.assertRaises(zipfile.BadZipFile):
+            apply_pack(self.guest, self.file, "0" * 64)
+
+        eocd64_off = cd_off + len(small_cd)
+        zip64_md = bytes(
+            small + small_cd
+            + struct.pack("<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, 0, 1, 1, 1, len(small_cd), cd_off)
+            + struct.pack("<4sIQI", b"PK\x06\x07", 0, eocd64_off, 1)
+            + struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+        )
+        self.file.write_bytes(zip64_md)
+        with self.assertRaises(zipfile.BadZipFile):
+            apply_pack(self.guest, self.file, "0" * 64)
+
     def test_lobby_sync_cs_guard_trust_quoting_and_offer_validation(self):
         csc = framework_dir() / "csc.exe"
         if not csc.is_file():
