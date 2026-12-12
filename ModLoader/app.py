@@ -48,6 +48,12 @@ def mod_action(mod, status):
     return ACTIONS[status]
 
 
+PICKER_TITLES = {
+    "folder": "Choose your Crusader Definitive Edition installation",
+    "import": "Import a Crusader mod",
+}
+
+
 def native_picker(kind):
     # Tk owns its main thread in a short-lived process, including when the server runs via pythonw.
     import tkinter as tk
@@ -57,18 +63,33 @@ def native_picker(kind):
     window.attributes("-topmost", True)
     try:
         if kind == "folder":
-            return filedialog.askdirectory(parent=window, title="Choose your Crusader Definitive Edition installation")
-        return filedialog.askopenfilename(parent=window, title="Import a Crusader mod",
+            return filedialog.askdirectory(parent=window, title=PICKER_TITLES["folder"])
+        return filedialog.askopenfilename(parent=window, title=PICKER_TITLES["import"],
                                           filetypes=[("Mod packages", "*.dll *.zip"), ("All files", "*.*")])
     finally:
         window.destroy()
 
 
-def pick(kind):
+def pick(kind, *, on_spawn=None):
     python = Path(sys.executable).with_name("python.exe")
-    proc = subprocess.run([str(python), "-B", str(Path(__file__).resolve()), "--pick", kind],
-                          capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    return json.loads(proc.stdout)
+    proc = subprocess.Popen(
+        [str(python), "-B", str(Path(__file__).resolve()), "--pick", kind],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    unregister = None
+    if on_spawn is not None:
+        unregister = on_spawn(proc.pid, process_creation_time(proc.pid), kind, PICKER_TITLES.get(kind, ""))
+    try:
+        stdout, stderr = proc.communicate()
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, proc.args, output=stdout, stderr=stderr)
+        return json.loads(stdout)
+    finally:
+        if unregister is not None:
+            unregister()
 
 
 class LibraryWindow:
@@ -76,6 +97,8 @@ class LibraryWindow:
         self.install = install
         self.lock = threading.Lock()
         self.pages = {}
+        self._on_picker_spawn = None
+        self._automation_session_getter = None
 
     def state(self):
         mods, issues = library()
@@ -105,15 +128,29 @@ class LibraryWindow:
             entries.append(dict(page=page_url, roster=roster, key=mod.key, title=mod.title, kind=mod.kind, description=mod.description,
                                 use=mod.use, status=status, action=mod_action(mod, status)))
         self.pages = pages
-        return dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
-                    wideLandscapes={key:WIDE_LANDSCAPES[key] for key in ("classic", *STEAM_SCENARIOS)},
-                    canRestore=valid and session_file(self.install).is_file(),
-                    hasTrustedHosts=valid and bool(trusted_hosts(self.install)))
+        automation = self._automation_session_getter() if self._automation_session_getter is not None else None
+        if isinstance(automation, dict) and automation.get("automation_supported") is False:
+            reason = automation.get("reason")
+            if reason and reason not in issues:
+                issues.append(reason)
+        payload = dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
+                       wideLandscapes={key:WIDE_LANDSCAPES[key] for key in ("classic", *STEAM_SCENARIOS)},
+                       canRestore=valid and session_file(self.install).is_file(),
+                       hasTrustedHosts=valid and bool(trusted_hosts(self.install)))
+        if isinstance(automation, dict):
+            payload["automation"] = {
+                "supported": bool(automation.get("automation_supported", False)),
+                "fallback": automation.get("fallback"),
+                "reason": automation.get("reason"),
+            }
+        return payload
 
     def action(self, body):
         name = body.get("action")
         if name == "folder":
-            path = body.get("path") or pick("folder")
+            path = body.get("path") or (
+                pick("folder", on_spawn=self._on_picker_spawn) if self._on_picker_spawn is not None else pick("folder")
+            )
             if not path:
                 return {}
             game = Path(path).resolve()
@@ -121,7 +158,9 @@ class LibraryWindow:
             self.install = Installation(game, self.install.profile)
             return {"message": "Game folder updated."}
         if name == "import":
-            path = pick("import")
+            path = (
+                pick("import", on_spawn=self._on_picker_spawn) if self._on_picker_spawn is not None else pick("import")
+            )
             if not path:
                 return {}
             return {"key": import_mod(path), "message": "Mod imported into your library."}
@@ -202,6 +241,63 @@ class LocalServer(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.connections = 0
         self.last_seen = time.monotonic()
+        self.loader_pid = os.getpid()
+        self.loader_creation_time = process_creation_time(self.loader_pid)
+        self.automation_session = None
+        self.active_pickers = {}
+        self.window._on_picker_spawn = self.register_picker
+        self.window._automation_session_getter = self.get_automation_session
+
+    def set_automation_session(self, session):
+        with self.lock:
+            self.automation_session = dict(session) if isinstance(session, dict) else None
+
+    def get_automation_session(self):
+        with self.lock:
+            return dict(self.automation_session) if isinstance(self.automation_session, dict) else None
+
+    def register_picker(self, pid, creation_time, kind, title):
+        key = (int(pid), int(creation_time))
+        entry = {
+            "pid": int(pid),
+            "creation_time": int(creation_time),
+            "kind": str(kind),
+            "title": str(title),
+        }
+        with self.lock:
+            self.active_pickers[key] = entry
+
+        def _unregister():
+            with self.lock:
+                self.active_pickers.pop(key, None)
+
+        return _unregister
+
+    def automation_session_payload(self):
+        with self.lock:
+            session = dict(self.automation_session) if isinstance(self.automation_session, dict) else None
+            pickers = [dict(item) for item in self.active_pickers.values()]
+        browser = None
+        if session and session.get("automation_supported") and session.get("browser_pid"):
+            browser = {
+                "pid": int(session["browser_pid"]),
+                "creation_time": int(session.get("browser_creation_time") or 0),
+                "exe": str(session.get("browser_exe") or ""),
+                "user_data_dir": str(session.get("user_data_dir") or ""),
+                "app_url": str(session.get("app_url") or self.url),
+            }
+        return {
+            "version": 1,
+            "loader_pid": self.loader_pid,
+            "loader_creation_time": self.loader_creation_time,
+            "loader_script": str(Path(__file__).resolve()),
+            "app_url": self.url,
+            "automation_supported": bool(session.get("automation_supported", False)) if session else False,
+            "fallback": session.get("fallback") if session else None,
+            "reason": session.get("reason") if session else None,
+            "browser": browser,
+            "active_pickers": pickers,
+        }
 
     @contextmanager
     def connected(self):
@@ -300,6 +396,8 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 return
+            if route == "api/automation-session":
+                return self.json(self.server.automation_session_payload())
             if route == "api/state":
                 try:
                     with self.server.window.lock:
@@ -394,30 +492,53 @@ def open_window(url, *, profile_dir=None, sessions_dir=None):
 
     if not webbrowser.open(url):
         raise OSError("Windows could not open a browser. Set a default browser, then reopen the loader.")
-    return {
+    fallback_receipt = {
         "version": 1,
         "automation_supported": False,
         "fallback": "default_browser",
         "reason": "No supported isolated Chromium app browser (Edge/Chrome) was found; default browser tabs are excluded from GUI MCP automation.",
         "loader_pid": loader_pid,
         "loader_creation_time": loader_created,
+        "loader_exe": loader_exe,
+        "loader_script": str(Path(__file__).resolve()),
+        "app_url": url,
         "window_title": "Crusader Mod Loader",
+        "receipt_written": False,
     }
+    try:
+        written = write_session_receipt(fallback_receipt, sessions_dir=sessions_dir)
+        fallback_receipt["receipt_written"] = True
+        fallback_receipt["receipt_path"] = str(written)
+    except OSError as exc:
+        fallback_receipt["receipt_written"] = False
+        fallback_receipt["receipt_error"] = str(exc)
+    return fallback_receipt
 
 
 @contextmanager
-def window_session(url, *, open_browser=True, sessions_dir=None):
+def window_session(url, *, open_browser=True, sessions_dir=None, server=None):
     target_sessions_dir = sessions_dir or default_sessions_dir()
     profile_dir = None
     loader_pid = os.getpid()
     loader_created = process_creation_time(loader_pid)
     receipt = None
-    if open_browser:
-        profile_dir = Path(tempfile.mkdtemp(prefix="crusader-loader-app-"))
-        receipt = open_window(url, profile_dir=profile_dir, sessions_dir=target_sessions_dir)
     try:
+        if open_browser:
+            profile_dir = Path(tempfile.mkdtemp(prefix="crusader-loader-app-"))
+            receipt = open_window(url, profile_dir=profile_dir, sessions_dir=target_sessions_dir)
+            if server is not None:
+                server.set_automation_session(receipt)
+            if isinstance(receipt, dict) and receipt.get("automation_supported") is False:
+                if sys.stderr is not None:
+                    print(
+                        f"Crusader Mod Loader notice: {receipt.get('reason')}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         yield receipt
     finally:
+        if server is not None:
+            server.set_automation_session(None)
         if open_browser:
             remove_session_receipt(loader_pid, loader_created, sessions_dir=target_sessions_dir)
         if profile_dir is not None:
@@ -436,7 +557,7 @@ def main():
     with LocalServer(LibraryWindow(Installation(args.game or find_game()))) as server:
         if args.no_browser:
             print(server.url, flush=True)
-        with window_session(server.url, open_browser=not args.no_browser):
+        with window_session(server.url, open_browser=not args.no_browser, server=server):
             server.serve_window()
 
 

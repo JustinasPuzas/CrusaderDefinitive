@@ -2,7 +2,8 @@
 
 Captures strictly the target HWND's own DWM compositor surface via
 IGraphicsCaptureItemInterop::CreateForWindow and Direct3D11 staging readback,
-never reading the shared desktop device context.
+validating actual frame ContentSize and balancing WinRT RoInitialize/RoUninitialize.
+Never reads the shared desktop device context.
 """
 from __future__ import annotations
 
@@ -57,6 +58,7 @@ class _D3D11_MAPPED_SUBRESOURCE(ctypes.Structure):
     ]
 
 
+# Verified against Windows 10/11 SDK winrt/windows.graphics.capture.h
 _IID_IDXGIDevice = _GUID.from_str("54EC77FA-1377-44E6-8C32-88FD5F44C84C")
 _IID_IDirect3DDevice = _GUID.from_str("A37624AB-8D5F-4650-9D3E-9EAE3D9BC670")
 _IID_IGraphicsCaptureSessionStatics = _GUID.from_str("2224A540-5974-49AA-B232-0882536F4CB5")
@@ -67,7 +69,55 @@ _IID_IDirect3DDxgiInterfaceAccess = _GUID.from_str("A9B3D012-3DF2-4EE3-B8D1-8695
 _IID_ID3D11Texture2D = _GUID.from_str("6F15AAF2-D208-4E89-9AB4-489535D34F9C")
 _IID_IClosable = _GUID.from_str("30D5A829-7FA4-4026-83BB-D75BAE4EA99E")
 _IID_IGCS2 = _GUID.from_str("2C39AE40-7D2E-5044-804E-8B6799D4CF9E")
-_IID_IGCS3 = _GUID.from_str("F2CDD966-22AE-5EA1-9596-3928911258EA")
+_IID_IGCS3 = _GUID.from_str("F2CDD966-22AE-5EA1-9596-3A289344C3BE")
+
+_RPC_E_CHANGED_MODE = -2147417850  # 0x80010106 (signed 32-bit HRESULT)
+_DXGI_FORMAT_B8G8R8A8_UNORM = 87
+
+
+def validate_wgc_crop_rect(
+    *,
+    tex_width: int,
+    tex_height: int,
+    content_width: int,
+    content_height: int,
+    row_pitch: int,
+    frame_rect: Rect,
+    client_rect: Rect,
+) -> tuple[int, int, int, int] | None:
+    """Validate WGC frame ContentSize vs staging texture & client geometry; return (ox, oy, cw, ch) or None.
+
+    Prevents reading undefined padding pixels outside IDirect3D11CaptureFrame::ContentSize when a
+    window shrinks or resizes relative to the pool texture allocation.
+    """
+    cw, ch = client_rect.width, client_rect.height
+    if cw <= 0 or ch <= 0:
+        return None
+    if tex_width <= 0 or tex_height <= 0:
+        return None
+    if content_width <= 0 or content_height <= 0:
+        return None
+    if content_width > tex_width or content_height > tex_height:
+        return None
+    if row_pitch < tex_width * 4:
+        return None
+
+    ox = client_rect.left - frame_rect.left
+    oy = client_rect.top - frame_rect.top
+    # Framed window capture: ContentSize must match the visual frame extent and enclose client crop.
+    if (
+        content_width == frame_rect.width
+        and content_height == frame_rect.height
+        and ox >= 0
+        and oy >= 0
+        and ox + cw <= content_width
+        and oy + ch <= content_height
+    ):
+        return ox, oy, cw, ch
+    # Client-only/borderless capture where ContentSize equals exact client dimensions.
+    if content_width == cw and content_height == ch:
+        return 0, 0, cw, ch
+    return None
 
 
 def _vcall(ptr: ctypes.c_void_p, slot: int, restype, *argtypes):
@@ -104,7 +154,8 @@ def _close_winrt(ptr: ctypes.c_void_p | None) -> None:
             _release(closable)
 
 
-def _init_winrt() -> tuple[ctypes.WinDLL, ctypes.WinDLL] | None:
+def _init_winrt() -> tuple[ctypes.WinDLL, ctypes.WinDLL, bool] | None:
+    """Initialize WinRT MTA on the calling thread and return (combase, d3d11, must_uninitialize)."""
     if os.name != "nt":
         return None
     try:
@@ -115,6 +166,8 @@ def _init_winrt() -> tuple[ctypes.WinDLL, ctypes.WinDLL] | None:
 
     combase.RoInitialize.argtypes = [ctypes.c_int]
     combase.RoInitialize.restype = ctypes.c_long
+    combase.RoUninitialize.argtypes = []
+    combase.RoUninitialize.restype = None
     combase.WindowsCreateString.argtypes = [wintypes.LPCWSTR, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)]
     combase.WindowsCreateString.restype = ctypes.c_long
     combase.WindowsDeleteString.argtypes = [ctypes.c_void_p]
@@ -135,9 +188,13 @@ def _init_winrt() -> tuple[ctypes.WinDLL, ctypes.WinDLL] | None:
     ]
     d3d11.CreateDirect3D11DeviceFromDXGIDevice.restype = ctypes.c_long
 
-    # RO_INIT_MULTITHREADED = 1; S_FALSE (1) or RPC_E_CHANGED_MODE (0x80010106) are fine.
-    combase.RoInitialize(1)
-    return combase, d3d11
+    # RO_INIT_MULTITHREADED = 1. Per MSDN, balance both S_OK (0) and S_FALSE (1) with RoUninitialize().
+    hr = int(combase.RoInitialize(1))
+    if hr in (0, 1):
+        return combase, d3d11, True
+    if hr == _RPC_E_CHANGED_MODE:
+        return combase, d3d11, False
+    return None
 
 
 def _get_factory(combase: ctypes.WinDLL, class_name: str, iid: _GUID) -> ctypes.c_void_p | None:
@@ -157,11 +214,14 @@ def is_wgc_supported() -> bool:
     libs = _init_winrt()
     if libs is None:
         return False
-    combase, _ = libs
-    statics = _get_factory(combase, "Windows.Graphics.Capture.GraphicsCaptureSession", _IID_IGraphicsCaptureSessionStatics)
-    if statics is None:
-        return False
+    combase, _, must_uninit = libs
+    statics = None
     try:
+        statics = _get_factory(
+            combase, "Windows.Graphics.Capture.GraphicsCaptureSession", _IID_IGraphicsCaptureSessionStatics
+        )
+        if statics is None:
+            return False
         supported = ctypes.c_ubyte(0)
         hr = _vcall(statics, 6, ctypes.c_long, ctypes.POINTER(ctypes.c_ubyte))(
             statics, ctypes.byref(supported)
@@ -171,6 +231,8 @@ def is_wgc_supported() -> bool:
         return False
     finally:
         _release(statics)
+        if must_uninit:
+            combase.RoUninitialize()
 
 
 def capture_window_wgc(
@@ -187,7 +249,7 @@ def capture_window_wgc(
     libs = _init_winrt()
     if libs is None:
         return None
-    combase, d3d11 = libs
+    combase, d3d11, must_uninit = libs
 
     dev = ctypes.c_void_p()
     ctx = ctypes.c_void_p()
@@ -220,7 +282,9 @@ def capture_window_wgc(
         if winrt_dev is None:
             return None
 
-        item_interop = _get_factory(combase, "Windows.Graphics.Capture.GraphicsCaptureItem", _IID_IGraphicsCaptureItemInterop)
+        item_interop = _get_factory(
+            combase, "Windows.Graphics.Capture.GraphicsCaptureItem", _IID_IGraphicsCaptureItemInterop
+        )
         if item_interop is None:
             return None
         item = ctypes.c_void_p()
@@ -252,7 +316,7 @@ def capture_window_wgc(
             ctypes.c_int32,
             ctypes.c_uint64,
             ctypes.POINTER(ctypes.c_void_p),
-        )(pool_statics, winrt_dev, 87, 1, sz_packed, ctypes.byref(pool))
+        )(pool_statics, winrt_dev, _DXGI_FORMAT_B8G8R8A8_UNORM, 1, sz_packed, ctypes.byref(pool))
         if hr != 0 or not pool.value:
             return None
 
@@ -262,11 +326,12 @@ def capture_window_wgc(
         ) != 0 or not session.value:
             return None
 
-        # Best-effort disable cursor and yellow capture border where supported (Win10 2004+/Win11).
+        # Disable cursor capture when supported; respect OS consent for optional border hiding.
         for iid in (_IID_IGCS2, _IID_IGCS3):
             iface = _qi(session, iid)
             if iface is not None:
                 try:
+                    # Slot 7 = put_IsCursorCaptureEnabled / put_IsBorderRequired; OS E_ACCESSDENIED is respected.
                     _vcall(iface, 7, ctypes.c_long, ctypes.c_ubyte)(iface, 0)
                 finally:
                     _release(iface)
@@ -284,6 +349,11 @@ def capture_window_wgc(
         if not frame.value:
             return None
 
+        # Read IDirect3D11CaptureFrame::get_ContentSize (vtable slot 8) to bound valid content pixels!
+        content_size = _SIZE_INT32()
+        if _vcall(frame, 8, ctypes.c_long, ctypes.POINTER(_SIZE_INT32))(frame, ctypes.byref(content_size)) != 0:
+            return None
+
         surface = ctypes.c_void_p()
         if _vcall(frame, 6, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(frame, ctypes.byref(surface)) != 0:
             return None
@@ -298,7 +368,7 @@ def capture_window_wgc(
 
         desc = _D3D11_TEXTURE2D_DESC()
         _vcall(tex, 10, None, ctypes.POINTER(_D3D11_TEXTURE2D_DESC))(tex, ctypes.byref(desc))
-        if desc.Width <= 0 or desc.Height <= 0 or desc.Format != 87:
+        if desc.Width <= 0 or desc.Height <= 0 or desc.Format != _DXGI_FORMAT_B8G8R8A8_UNORM:
             return None
 
         sdesc = _D3D11_TEXTURE2D_DESC(
@@ -334,18 +404,21 @@ def capture_window_wgc(
             return None
 
         try:
-            if mapped.RowPitch < desc.Width * 4:
+            validated = validate_wgc_crop_rect(
+                tex_width=int(desc.Width),
+                tex_height=int(desc.Height),
+                content_width=int(content_size.Width),
+                content_height=int(content_size.Height),
+                row_pitch=int(mapped.RowPitch),
+                frame_rect=frame_rect,
+                client_rect=client_rect,
+            )
+            if validated is None:
                 return None
-            ox = client_rect.left - frame_rect.left
-            oy = client_rect.top - frame_rect.top
-            if ox < 0 or oy < 0 or ox + cw > desc.Width or oy + ch > desc.Height:
-                if cw == desc.Width and ch == desc.Height:
-                    ox, oy = 0, 0
-                else:
-                    return None
-            row_bytes = cw * 4
-            out = bytearray(row_bytes * ch)
-            for row in range(ch):
+            ox, oy, crop_w, crop_h = validated
+            row_bytes = crop_w * 4
+            out = bytearray(row_bytes * crop_h)
+            for row in range(crop_h):
                 src_addr = mapped.pData + (oy + row) * mapped.RowPitch + ox * 4
                 chunk = ctypes.string_at(src_addr, row_bytes)
                 out[row * row_bytes : (row + 1) * row_bytes] = chunk
@@ -373,3 +446,5 @@ def capture_window_wgc(
         _release(dxgi_dev)
         _release(ctx)
         _release(dev)
+        if must_uninit:
+            combase.RoUninitialize()

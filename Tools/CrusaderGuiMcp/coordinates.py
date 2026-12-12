@@ -7,6 +7,9 @@ from typing import Any
 from .errors import CoordinateError, ValidationError
 from .models import CoordinateSpace, CropRegion, Rect
 
+_MAX_COORD_ABS = 1_000_000.0
+_MAX_DPI_SCALE = 32.0
+
 
 def parse_coordinate_space(value: object) -> CoordinateSpace:
     if value is None:
@@ -25,10 +28,25 @@ def parse_coordinate_space(value: object) -> CoordinateSpace:
 def _require_finite_number(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise CoordinateError(f"'{name}' must be a finite number, got {type(value).__name__}")
-    num = float(value)
+    try:
+        num = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise CoordinateError(f"'{name}' numeric value overflows supported coordinate range") from exc
     if not math.isfinite(num):
         raise CoordinateError(f"'{name}' must be finite, got {value!r}")
+    if abs(num) > _MAX_COORD_ABS:
+        raise CoordinateError(
+            f"'{name}' magnitude exceeds maximum allowed coordinate bound ({int(_MAX_COORD_ABS)})",
+            details={"field": name, "max_abs": _MAX_COORD_ABS},
+        )
     return num
+
+
+def _scale_to_int(value: float, factor: float, name: str) -> int:
+    scaled = value * factor
+    if not math.isfinite(scaled) or abs(scaled) > _MAX_COORD_ABS * _MAX_DPI_SCALE:
+        raise CoordinateError(f"Scaled coordinate for '{name}' overflows supported range")
+    return int(round(scaled))
 
 
 def resolve_client_point(
@@ -45,7 +63,7 @@ def resolve_client_point(
         raise CoordinateError(
             f"Target window client area is empty ({client_width}x{client_height})"
         )
-    if dpi_scale <= 0 or not math.isfinite(dpi_scale):
+    if dpi_scale <= 0 or not math.isfinite(dpi_scale) or dpi_scale > _MAX_DPI_SCALE:
         raise CoordinateError(f"Invalid DPI scale {dpi_scale!r}")
 
     nx = _require_finite_number(x, "x")
@@ -57,8 +75,8 @@ def resolve_client_point(
                 f"Normalized coordinates must be within [0.0, 1.0], got ({nx}, {ny})",
                 details={"x": nx, "y": ny, "coordinate_space": coordinate_space.value},
             )
-        cx = int(round(nx * (client_width - 1)))
-        cy = int(round(ny * (client_height - 1)))
+        cx = _scale_to_int(nx, float(client_width - 1), "x")
+        cy = _scale_to_int(ny, float(client_height - 1), "y")
         return cx, cy
 
     if coordinate_space == CoordinateSpace.LOGICAL_PX:
@@ -66,8 +84,8 @@ def resolve_client_point(
             raise CoordinateError(
                 f"Logical client coordinates must be non-negative, got ({nx}, {ny})"
             )
-        cx = int(round(nx * dpi_scale))
-        cy = int(round(ny * dpi_scale))
+        cx = _scale_to_int(nx, dpi_scale, "x")
+        cy = _scale_to_int(ny, dpi_scale, "y")
     else:
         if nx < 0 or ny < 0:
             raise CoordinateError(
@@ -102,7 +120,7 @@ def resolve_crop_region(
         raise CoordinateError("'region' must be an object with x, y, width, height")
     if client_width <= 0 or client_height <= 0:
         raise CoordinateError(f"Target window client area is empty ({client_width}x{client_height})")
-    if dpi_scale <= 0 or not math.isfinite(dpi_scale):
+    if dpi_scale <= 0 or not math.isfinite(dpi_scale) or dpi_scale > _MAX_DPI_SCALE:
         raise CoordinateError(f"Invalid DPI scale {dpi_scale!r}")
 
     allowed_fields = {"x", "y", "width", "height"}
@@ -130,11 +148,10 @@ def resolve_crop_region(
             raise CoordinateError(
                 f"Normalized region exceeds [0.0, 1.0] bounds: x+width={rx + rw}, y+height={ry + rh}"
             )
-        px = int(round(rx * client_width))
-        py = int(round(ry * client_height))
-        pw = int(round(rw * client_width))
-        ph = int(round(rh * client_height))
-        # Clamp tiny floating-point rounding overshoot on exact 1.0 right/bottom edge.
+        px = _scale_to_int(rx, float(client_width), "region.x")
+        py = _scale_to_int(ry, float(client_height), "region.y")
+        pw = _scale_to_int(rw, float(client_width), "region.width")
+        ph = _scale_to_int(rh, float(client_height), "region.height")
         if px + pw > client_width and rx + rw <= 1.0 + 1e-9:
             pw = client_width - px
         if py + ph > client_height and ry + rh <= 1.0 + 1e-9:
@@ -144,10 +161,10 @@ def resolve_crop_region(
             raise CoordinateError(
                 f"Logical region requires x>=0, y>=0, width>0, height>0; got {region}"
             )
-        px = int(round(rx * dpi_scale))
-        py = int(round(ry * dpi_scale))
-        pw = int(round(rw * dpi_scale))
-        ph = int(round(rh * dpi_scale))
+        px = _scale_to_int(rx, dpi_scale, "region.x")
+        py = _scale_to_int(ry, dpi_scale, "region.y")
+        pw = _scale_to_int(rw, dpi_scale, "region.width")
+        ph = _scale_to_int(rh, dpi_scale, "region.height")
     else:
         if rx < 0 or ry < 0 or rw <= 0 or rh <= 0:
             raise CoordinateError(

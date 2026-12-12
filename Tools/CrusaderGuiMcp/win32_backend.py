@@ -5,6 +5,8 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import socket
+import threading
 import time
 from typing import Protocol, runtime_checkable
 
@@ -45,6 +47,8 @@ class WindowBackend(Protocol):
 
     def get_process_identity(self, pid: int) -> ProcessIdentity | None: ...
 
+    def get_loopback_listener_pid(self, port: int) -> int | None: ...
+
     def get_foreground_hwnd(self) -> int: ...
 
     def activate_window(self, hwnd: int, timeout_ms: int = 500) -> bool: ...
@@ -53,9 +57,13 @@ class WindowBackend(Protocol):
 
     def get_thread_gui_info(self, hwnd: int) -> tuple[int, int]: ...
 
-    def get_foreground_capture_hwnd(self) -> int: ...
+    def get_foreground_gui_state(self) -> tuple[int, int, int] | None: ...
 
-    def is_descendant_or_self(self, root_hwnd: int, candidate_hwnd: int) -> bool: ...
+    def get_double_click_time_ms(self) -> int: ...
+
+    def is_descendant_or_self(
+        self, root_hwnd: int, candidate_hwnd: int, *, expected_pid: int | None = None
+    ) -> bool: ...
 
     def has_child_windows(self, hwnd: int) -> bool: ...
 
@@ -77,6 +85,8 @@ class WindowBackend(Protocol):
     def send_mouse_move_and_button(
         self, screen_x: int, screen_y: int, button: MouseButton, *, down: bool
     ) -> None: ...
+
+    def send_mouse_click_atomic(self, screen_x: int, screen_y: int, button: MouseButton) -> None: ...
 
     def send_mouse_wheel(self, delta_detents: int, *, horizontal: bool = False) -> None: ...
 
@@ -156,6 +166,12 @@ DWMWA_CLOAKED = 14
 CWP_SKIPINVISIBLE = 0x0001
 CWP_SKIPDISABLED = 0x0002
 CWP_SKIPTRANSPARENT = 0x0004
+SMTO_BLOCK = 0x0001
+SMTO_ABORTIFHUNG = 0x0002
+WM_NULL = 0x0000
+AF_INET = 2
+TCP_TABLE_OWNER_PID_LISTENER = 3
+LOOPBACK_ADDR_NBO = 0x0100007F  # 127.0.0.1 in network byte order
 
 # System metrics for virtual desktop
 SM_XVIRTUALSCREEN = 76
@@ -253,6 +269,17 @@ class UNICODE_STRING(ctypes.Structure):
         ("Length", wintypes.USHORT),
         ("MaximumLength", wintypes.USHORT),
         ("Buffer", ctypes.c_void_p),
+    ]
+
+
+class MIB_TCPROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("dwState", wintypes.DWORD),
+        ("dwLocalAddr", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("dwRemoteAddr", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
     ]
 
 
@@ -379,13 +406,23 @@ def _crop_bgra(bgra: bytes, src_w: int, src_h: int, x: int, y: int, w: int, h: i
 class Win32WindowBackend:
     """Real Windows ctypes backend with Per-Monitor V2 DPI and strictly window-scoped capture."""
 
-    def __init__(self, *, init_dpi_awareness: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        init_dpi_awareness: bool = True,
+        print_window_timeout_s: float = 1.5,
+    ) -> None:
         if os.name != "nt":
             raise RuntimeError("Win32WindowBackend is only supported on Windows.")
 
+        self._print_window_timeout_s = max(0.1, float(print_window_timeout_s))
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        try:
+            self._iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        except OSError:
+            self._iphlpapi = None
         try:
             self._ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
         except OSError:
@@ -430,6 +467,18 @@ class Win32WindowBackend:
         u.SetForegroundWindow.restype = wintypes.BOOL
         u.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
         u.GetGUIThreadInfo.restype = wintypes.BOOL
+        u.GetDoubleClickTime.argtypes = []
+        u.GetDoubleClickTime.restype = wintypes.UINT
+        u.SendMessageTimeoutW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.POINTER(ULONG_PTR),
+        ]
+        u.SendMessageTimeoutW.restype = LRESULT
         u.GetAsyncKeyState.argtypes = [ctypes.c_int]
         u.GetAsyncKeyState.restype = ctypes.c_short
         u.GetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
@@ -530,6 +579,17 @@ class Win32WindowBackend:
         k.GetProcessTimes.restype = wintypes.BOOL
         k.CloseHandle.argtypes = [wintypes.HANDLE]
         k.CloseHandle.restype = wintypes.BOOL
+
+        if self._iphlpapi is not None and hasattr(self._iphlpapi, "GetExtendedTcpTable"):
+            self._iphlpapi.GetExtendedTcpTable.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.DWORD),
+                wintypes.BOOL,
+                wintypes.ULONG,
+                ctypes.c_int,
+                wintypes.ULONG,
+            ]
+            self._iphlpapi.GetExtendedTcpTable.restype = wintypes.DWORD
 
         if self._ntdll is not None and hasattr(self._ntdll, "NtQueryInformationProcess"):
             self._ntdll.NtQueryInformationProcess.argtypes = [
@@ -656,6 +716,41 @@ class Win32WindowBackend:
             )
         finally:
             self._kernel32.CloseHandle(handle)
+
+    def get_loopback_listener_pid(self, port: int) -> int | None:
+        """Query Windows kernel TCP listener table to find the exact PID listening on 127.0.0.1:port."""
+        if self._iphlpapi is None or not (1 <= int(port) <= 65535):
+            return None
+        size = wintypes.DWORD(0)
+        self._iphlpapi.GetExtendedTcpTable(
+            None, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0
+        )
+        if size.value <= 0 or size.value > 16 * 1024 * 1024:
+            return None
+        for _ in range(2):
+            alloc = int(size.value) + 1024
+            buf = (ctypes.c_ubyte * alloc)()
+            cur_size = wintypes.DWORD(alloc)
+            res = int(
+                self._iphlpapi.GetExtendedTcpTable(
+                    buf, ctypes.byref(cur_size), False, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0
+                )
+            )
+            if res == 0:
+                count = int(ctypes.c_uint32.from_buffer(buf, 0).value)
+                row_size = ctypes.sizeof(MIB_TCPROW_OWNER_PID)
+                max_rows = max(0, (alloc - 4) // row_size)
+                for idx in range(min(count, max_rows)):
+                    row = MIB_TCPROW_OWNER_PID.from_buffer(buf, 4 + idx * row_size)
+                    lport = socket.ntohs(int(row.dwLocalPort) & 0xFFFF)
+                    if lport == int(port) and int(row.dwLocalAddr) in (LOOPBACK_ADDR_NBO, 0):
+                        return int(row.dwOwningPid)
+                return None
+            if res == 122 and cur_size.value > alloc and cur_size.value <= 16 * 1024 * 1024:
+                size = cur_size
+                continue
+            return None
+        return None
 
     def _is_cloaked(self, hwnd: int) -> bool:
         if self._dwmapi is None or not hasattr(self._dwmapi, "DwmGetWindowAttribute"):
@@ -828,16 +923,35 @@ class Win32WindowBackend:
             return 0, 0
         return int(gti.hwndFocus or 0), int(gti.hwndCapture or 0)
 
-    def get_foreground_capture_hwnd(self) -> int:
+    def get_foreground_gui_state(self) -> tuple[int, int, int] | None:
+        """Return (hwndCapture, hwndMenuOwner, hwndMoveSize) for the foreground thread, or None if indeterminate."""
         gti = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
         if not self._user32.GetGUIThreadInfo(0, ctypes.byref(gti)):
-            return 0
-        return int(gti.hwndCapture or 0)
+            return None
+        return (
+            int(gti.hwndCapture or 0),
+            int(gti.hwndMenuOwner or 0),
+            int(gti.hwndMoveSize or 0),
+        )
 
-    def is_descendant_or_self(self, root_hwnd: int, candidate_hwnd: int) -> bool:
+    def get_double_click_time_ms(self) -> int:
+        val = int(self._user32.GetDoubleClickTime() or 0)
+        return val if val > 0 else 500
+
+    def is_descendant_or_self(
+        self, root_hwnd: int, candidate_hwnd: int, *, expected_pid: int | None = None
+    ) -> bool:
         if root_hwnd <= 0 or candidate_hwnd <= 0:
             return False
         if not self._user32.IsWindow(root_hwnd) or not self._user32.IsWindow(candidate_hwnd):
+            return False
+        root_pid = wintypes.DWORD(0)
+        cand_pid = wintypes.DWORD(0)
+        self._user32.GetWindowThreadProcessId(root_hwnd, ctypes.byref(root_pid))
+        self._user32.GetWindowThreadProcessId(candidate_hwnd, ctypes.byref(cand_pid))
+        if root_pid.value <= 0 or cand_pid.value != root_pid.value:
+            return False
+        if expected_pid is not None and int(cand_pid.value) != int(expected_pid):
             return False
         if candidate_hwnd == root_hwnd:
             return True
@@ -910,33 +1024,63 @@ class Win32WindowBackend:
                 self._gdi32.DeleteDC(mem_dc)
             self._user32.ReleaseDC(0, screen_dc)
 
-    def _try_print_window_client(self, record: RawWindowRecord) -> bytes | None:
-        w, h = record.client_rect.width, record.client_rect.height
-        return self._capture_with_dib(
-            w,
-            h,
-            lambda mdc: bool(
-                self._user32.PrintWindow(record.hwnd, mdc, PW_CLIENTONLY | PW_RENDERFULLCONTENT)
-            ),
+    def _is_window_responsive(self, hwnd: int, timeout_ms: int) -> bool:
+        result = ULONG_PTR(0)
+        ok = self._user32.SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            max(50, int(timeout_ms)),
+            ctypes.byref(result),
         )
+        return bool(ok)
 
-    def _try_print_window_full(self, record: RawWindowRecord) -> bytes | None:
+    def _run_print_window_bounded(
+        self, hwnd: int, width: int, height: int, flags: int
+    ) -> tuple[bytes | None, bool]:
+        """Run synchronous PrintWindow with hung-window preflight and a hard wall-clock deadline."""
+        probe_ms = min(500, max(50, int(self._print_window_timeout_s * 1000)))
+        if not self._is_window_responsive(hwnd, probe_ms):
+            return None, True
+
+        result_box: list[bytes | None] = [None]
+        done = threading.Event()
+
+        def _worker() -> None:
+            try:
+                result_box[0] = self._capture_with_dib(
+                    width,
+                    height,
+                    lambda mdc: bool(self._user32.PrintWindow(hwnd, mdc, flags)),
+                )
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        if not done.wait(timeout=self._print_window_timeout_s):
+            return None, True
+        return result_box[0], False
+
+    def _try_print_window_client(self, record: RawWindowRecord) -> tuple[bytes | None, bool]:
+        w, h = record.client_rect.width, record.client_rect.height
+        return self._run_print_window_bounded(record.hwnd, w, h, PW_CLIENTONLY | PW_RENDERFULLCONTENT)
+
+    def _try_print_window_full(self, record: RawWindowRecord) -> tuple[bytes | None, bool]:
         ww, wh = record.window_rect.width, record.window_rect.height
         cw, ch = record.client_rect.width, record.client_rect.height
         if ww <= 0 or wh <= 0 or cw <= 0 or ch <= 0:
-            return None
-        full = self._capture_with_dib(
-            ww,
-            wh,
-            lambda mdc: bool(self._user32.PrintWindow(record.hwnd, mdc, PW_RENDERFULLCONTENT)),
-        )
-        if full is None:
-            return None
+            return None, False
+        full, timed_out = self._run_print_window_bounded(record.hwnd, ww, wh, PW_RENDERFULLCONTENT)
+        if timed_out or full is None:
+            return None, timed_out
         ox = record.client_rect.left - record.window_rect.left
         oy = record.client_rect.top - record.window_rect.top
         if ox < 0 or oy < 0 or ox + cw > ww or oy + ch > wh:
-            return None
-        return _crop_bgra(full, ww, wh, ox, oy, cw, ch)
+            return None, False
+        return _crop_bgra(full, ww, wh, ox, oy, cw, ch), False
 
     def _try_wgc_capture(self, record: RawWindowRecord) -> bytes | None:
         frame_rect = self._get_visual_frame_rect(record.hwnd)
@@ -952,7 +1096,7 @@ class Win32WindowBackend:
         *,
         mode: CaptureMode,
     ) -> CapturedFrame:
-        """Capture strictly window-scoped client pixels (PrintWindow / WGC). Never reads desktop DC."""
+        """Capture strictly window-scoped client pixels (bounded PrintWindow / WGC). Never reads desktop DC."""
         w, h = record.client_rect.width, record.client_rect.height
         if w <= 0 or h <= 0:
             raise CaptureError(f"Window client area is empty ({w}x{h})")
@@ -961,8 +1105,8 @@ class Win32WindowBackend:
             bgra = self._try_wgc_capture(record)
             if bgra is None:
                 raise CaptureError(
-                    "Window-scoped Windows Graphics Capture (WGC) could not acquire a frame "
-                    "(desktop may be locked/headless or surface unavailable).",
+                    "Window-scoped Windows Graphics Capture (WGC) could not acquire a valid frame "
+                    "(desktop may be locked/headless, frame resized, or surface unavailable).",
                     code="ISOLATED_CAPTURE_UNAVAILABLE",
                     details={"foreground_required": True, "wgc_supported": self.supports_wgc()},
                 )
@@ -983,11 +1127,15 @@ class Win32WindowBackend:
             )
 
         blank_candidate: tuple[bytes, str] | None = None
+        pw_timed_out = False
         for method, fn in (
             ("print_window_client", self._try_print_window_client),
             ("print_window_window", self._try_print_window_full),
         ):
-            bgra = fn(record)
+            bgra, timed_out = fn(record)
+            if timed_out:
+                pw_timed_out = True
+                break  # Target UI thread unresponsive; do not stall again on second PrintWindow call.
             if bgra is None:
                 continue
             rgb_probe = bgra_to_rgb(bgra, w, h)
@@ -1004,6 +1152,12 @@ class Win32WindowBackend:
                 blank_candidate = (bgra, method)
 
         if mode == CaptureMode.PRINT_WINDOW:
+            if pw_timed_out:
+                raise CaptureError(
+                    f"PrintWindow timed out after {self._print_window_timeout_s:.2f}s because the target window UI thread is unresponsive.",
+                    code="CAPTURE_TIMEOUT",
+                    details={"timed_out": True, "timeout_s": self._print_window_timeout_s},
+                )
             if blank_candidate is not None:
                 bgra, method = blank_candidate
                 return CapturedFrame(
@@ -1037,6 +1191,19 @@ class Win32WindowBackend:
                     foreground_required=False,
                     focus_changed=False,
                 )
+
+        if pw_timed_out:
+            raise CaptureError(
+                f"Target window UI thread was unresponsive to PrintWindow (>{self._print_window_timeout_s:.2f}s) "
+                "and window-scoped WGC fallback could not acquire a frame.",
+                code="CAPTURE_TIMEOUT",
+                details={
+                    "timed_out": True,
+                    "timeout_s": self._print_window_timeout_s,
+                    "foreground_required": True,
+                    "wgc_supported": self.supports_wgc(),
+                },
+            )
 
         raise CaptureError(
             "Window-scoped PrintWindow and Windows Graphics Capture (WGC) could not isolate a non-blank frame "
@@ -1111,6 +1278,14 @@ class Win32WindowBackend:
         self._send_inputs([
             self._make_mouse_move_input(screen_x, screen_y),
             self._make_mouse_button_input(button, down=down),
+        ])
+
+    def send_mouse_click_atomic(self, screen_x: int, screen_y: int, button: MouseButton) -> None:
+        """Deliver move + down + up in one atomic SendInput batch (zero hold gap)."""
+        self._send_inputs([
+            self._make_mouse_move_input(screen_x, screen_y),
+            self._make_mouse_button_input(button, down=True),
+            self._make_mouse_button_input(button, down=False),
         ])
 
     def send_mouse_wheel(self, delta_detents: int, *, horizontal: bool = False) -> None:

@@ -7,6 +7,7 @@ from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -122,7 +123,7 @@ class McpStdioClient:
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "crusader-gui-mcp-harness", "version": "1.2.0"},
+                "clientInfo": {"name": "crusader-gui-mcp-harness", "version": "1.3.0"},
             },
         )
         self.notify("notifications/initialized")
@@ -183,9 +184,11 @@ _WM_LBUTTONUP = 0x0202
 _WM_MOUSEWHEEL = 0x020A
 _WM_APP_SHOW_OVERLAY = 0x8001
 _WM_APP_HIDE_OVERLAY = 0x8002
-_WM_APP_FOCUS_EDIT = 0x8003
-_WM_APP_CLEAR_FOCUS = 0x8004
-_WM_APP_QUIT = 0x8005
+_WM_APP_FOCUS_EDIT1 = 0x8003
+_WM_APP_FOCUS_EDIT2 = 0x8004
+_WM_APP_CLEAR_FOCUS = 0x8005
+_WM_APP_FREEZE = 0x8006
+_WM_APP_QUIT = 0x8007
 _MK_LBUTTON = 0x0001
 _DT_CENTER = 0x0001
 _DT_VCENTER = 0x0004
@@ -225,7 +228,7 @@ class _PAINTSTRUCT(ctypes.Structure):
 
 
 class _LiveSmokeWindowFixture:
-    """Real Win32 Unicode multi-child window fixture with NO keyboard forwarding workarounds."""
+    """Real Win32 Unicode multi-child window fixture with two unmodified EDIT controls and NO keyboard forwarding."""
 
     def __init__(self) -> None:
         self._u = ctypes.WinDLL("user32", use_last_error=True)
@@ -234,12 +237,15 @@ class _LiveSmokeWindowFixture:
         self._configure_win32()
         self._ready = threading.Event()
         self._ack = threading.Event()
+        self._freeze_started = threading.Event()
+        self._unfreeze = threading.Event()
         self._thread: threading.Thread | None = None
         self.state: dict[str, Any] = {
             "allowlisted_hwnd": 0,
             "child1_hwnd": 0,
             "child2_hwnd": 0,
-            "edit_hwnd": 0,
+            "edit1_hwnd": 0,
+            "edit2_hwnd": 0,
             "denied_hwnd": 0,
             "overlay_hwnd": 0,
             "child1_downs": [],
@@ -325,16 +331,21 @@ class _LiveSmokeWindowFixture:
         g.DeleteObject.argtypes = [wintypes.HGDIOBJ]
         g.DeleteObject.restype = wintypes.BOOL
 
-    def read_edit_text(self) -> str:
-        eh = self.state["edit_hwnd"]
-        if not eh:
+    def _read_control_text(self, hwnd: int) -> str:
+        if not hwnd:
             return ""
-        n = self._u.GetWindowTextLengthW(eh)
+        n = self._u.GetWindowTextLengthW(hwnd)
         if n <= 0:
             return ""
         buf = ctypes.create_unicode_buffer(n + 1)
-        self._u.GetWindowTextW(eh, buf, n + 1)
+        self._u.GetWindowTextW(hwnd, buf, n + 1)
         return buf.value
+
+    def read_edit1_text(self) -> str:
+        return self._read_control_text(self.state["edit1_hwnd"])
+
+    def read_edit2_text(self) -> str:
+        return self._read_control_text(self.state["edit2_hwnd"])
 
     def _send_ui_cmd(self, msg: int) -> None:
         self._ack.clear()
@@ -342,8 +353,11 @@ class _LiveSmokeWindowFixture:
         if not self._ack.wait(timeout=3.0):
             raise RuntimeError(f"Timed out waiting for UI thread acknowledgement for msg 0x{msg:04X}")
 
-    def focus_edit(self) -> None:
-        self._send_ui_cmd(_WM_APP_FOCUS_EDIT)
+    def focus_edit1(self) -> None:
+        self._send_ui_cmd(_WM_APP_FOCUS_EDIT1)
+
+    def focus_edit2(self) -> None:
+        self._send_ui_cmd(_WM_APP_FOCUS_EDIT2)
 
     def clear_focus(self) -> None:
         self._send_ui_cmd(_WM_APP_CLEAR_FOCUS)
@@ -353,6 +367,16 @@ class _LiveSmokeWindowFixture:
 
     def hide_overlay(self) -> None:
         self._send_ui_cmd(_WM_APP_HIDE_OVERLAY)
+
+    def freeze_ui_thread(self) -> None:
+        self._freeze_started.clear()
+        self._unfreeze.clear()
+        self._u.PostMessageW(self.state["allowlisted_hwnd"], _WM_APP_FREEZE, 0, 0)
+        if not self._freeze_started.wait(timeout=3.0):
+            raise RuntimeError("Timed out entering synthetic UI freeze")
+
+    def unfreeze_ui_thread(self) -> None:
+        self._unfreeze.set()
 
     def __enter__(self) -> "_LiveSmokeWindowFixture":
         self._thread = threading.Thread(target=self._run_message_loop, daemon=True)
@@ -364,6 +388,7 @@ class _LiveSmokeWindowFixture:
         return self
 
     def __exit__(self, *_exc: object) -> None:
+        self._unfreeze.set()
         if self.state["allowlisted_hwnd"]:
             self._u.PostMessageW(self.state["allowlisted_hwnd"], _WM_APP_QUIT, 0, 0)
         if self._thread is not None:
@@ -396,7 +421,7 @@ class _LiveSmokeWindowFixture:
     def _run_message_loop(self) -> None:
         u, k = self._u, self._k
         hinst = k.GetModuleHandleW(None)
-        suffix = f"{os.getpid()}_{int(time.time() * 1000)}"
+        suffix = f"{os.getpid()}_{secrets.token_hex(4)}"
         main_cls = "CrusaderGuiMcpTestWindow"
         child_cls = f"CrusaderGuiMcpTestChild_{suffix}"
         denied_cls = f"CrusaderGuiMcpDeniedWindow_{suffix}"
@@ -414,24 +439,32 @@ class _LiveSmokeWindowFixture:
                     self._paint_rect(hdc, 16, 14, 464, 56, _rgb(15, 23, 42))
                     status = (
                         f"CrusaderGuiMcp Smoke | Clicks={len(self.state['child1_downs'])} "
-                        f"Wheels={len(self.state['child1_wheels'])} Edit={self.read_edit_text()}"
+                        f"Wheels={len(self.state['child1_wheels'])} Edit1={self.read_edit1_text()}"
                     )
-                    self._draw_label(hdc, status, 16, 14, 464, 56, _rgb(248, 250, 252), height=16, bold=True)
+                    self._draw_label(hdc, status, 16, 14, 464, 56, _rgb(248, 250, 252), height=15, bold=True)
                 finally:
                     u.EndPaint(hwnd, ctypes.byref(ps))
                 return 0
             if msg == _WM_COMMAND and ((wparam >> 16) & 0xFFFF) == _EN_CHANGE:
-                # Repaint status banner when the unmodified EDIT control updates itself natively.
                 u.InvalidateRect(hwnd, None, True)
                 return 0
-            if msg == _WM_APP_FOCUS_EDIT:
+            if msg == _WM_APP_FOCUS_EDIT1:
                 u.SetActiveWindow(hwnd)
-                u.SetFocus(self.state["edit_hwnd"])
+                u.SetFocus(self.state["edit1_hwnd"])
+                self._ack.set()
+                return 0
+            if msg == _WM_APP_FOCUS_EDIT2:
+                u.SetActiveWindow(hwnd)
+                u.SetFocus(self.state["edit2_hwnd"])
                 self._ack.set()
                 return 0
             if msg == _WM_APP_CLEAR_FOCUS:
                 u.SetFocus(None)
                 self._ack.set()
+                return 0
+            if msg == _WM_APP_FREEZE:
+                self._freeze_started.set()
+                self._unfreeze.wait(timeout=5.0)
                 return 0
             if msg == _WM_APP_SHOW_OVERLAY:
                 if self.state["overlay_hwnd"]:
@@ -560,10 +593,16 @@ class _LiveSmokeWindowFixture:
                     260, 74, 200, 160, main_hwnd, None, hinst, None,
                 )
             )
-            edit_hwnd = int(
+            edit1_hwnd = int(
                 u.CreateWindowExW(
                     0, "EDIT", "", _WS_CHILD | _WS_VISIBLE | _WS_BORDER | _ES_AUTOHSCROLL,
-                    20, 256, 440, 38, main_hwnd, None, hinst, None,
+                    20, 256, 210, 38, main_hwnd, None, hinst, None,
+                )
+            )
+            edit2_hwnd = int(
+                u.CreateWindowExW(
+                    0, "EDIT", "", _WS_CHILD | _WS_VISIBLE | _WS_BORDER | _ES_AUTOHSCROLL,
+                    250, 256, 210, 38, main_hwnd, None, hinst, None,
                 )
             )
             denied_hwnd = int(
@@ -585,7 +624,8 @@ class _LiveSmokeWindowFixture:
                 allowlisted_hwnd=main_hwnd,
                 child1_hwnd=child1,
                 child2_hwnd=child2,
-                edit_hwnd=edit_hwnd,
+                edit1_hwnd=edit1_hwnd,
+                edit2_hwnd=edit2_hwnd,
                 denied_hwnd=denied_hwnd,
                 overlay_hwnd=overlay_hwnd,
             )
@@ -634,24 +674,30 @@ def _verify_discovery_and_denial(
 
     err_click, denied_click = client.call_tool(
         "click",
-        {"window_id": fixture.state["denied_hwnd"], "x": 10, "y": 10, "focus_policy": "background_message_only"},
+        {"window_id": fixture.state["denied_hwnd"], "x": 10, "y": 10},
     )
     assert err_click and denied_click["error"]["code"] == "ALLOWLIST_DENIED", denied_click
+
+    # Global SendInput MUST fail closed by default when --allow-foreground-sendinput is not set.
+    err_fg, denied_fg = client.call_tool(
+        "click",
+        {"window_id": window_id, "x": 120, "y": 154, "focus_policy": "verify_allowlisted"},
+    )
+    assert err_fg and denied_fg["error"]["code"] == "FOREGROUND_INPUT_DISABLED", denied_fg
 
     return target_win, {
         "get_window_info": denied_info["error"]["code"],
         "capture_screenshot": denied_shot["error"]["code"],
         "click": denied_click["error"]["code"],
+        "foreground_sendinput_default": denied_fg["error"]["code"],
     }
 
 
 def _verify_background_pointer_and_scroll(
     client: McpStdioClient, fixture: _LiveSmokeWindowFixture, window_id: str
 ) -> dict[str, Any]:
-    err_click, bg_click = client.call_tool(
-        "click",
-        {"window_id": window_id, "x": 120, "y": 154, "focus_policy": "background_message_only"},
-    )
+    # Default focus_policy is strictly window-bound background_message_only.
+    err_click, bg_click = client.call_tool("click", {"window_id": window_id, "x": 120, "y": 154})
     assert not err_click and bg_click["delivery_method"] == "background_post_message", bg_click
 
     err_drag, bg_drag = client.call_tool(
@@ -665,14 +711,13 @@ def _verify_background_pointer_and_scroll(
             "steps": 4,
             "duration_ms": 20,
             "hold_ms": 10,
-            "focus_policy": "background_message_only",
         },
     )
     assert not err_drag and bg_drag["delivery_method"] == "background_post_message", bg_drag
 
     err_scroll, bg_scroll = client.call_tool(
         "scroll",
-        {"window_id": window_id, "x": 120, "y": 154, "delta": 2, "focus_policy": "background_message_only"},
+        {"window_id": window_id, "x": 120, "y": 154, "delta": 2},
     )
     assert not err_scroll and bg_scroll["delivery_method"] == "background_post_message", bg_scroll
 
@@ -703,56 +748,75 @@ def _verify_background_pointer_and_scroll(
     }
 
 
-def _verify_background_unmodified_edit(
+def _verify_background_unmodified_edits(
     client: McpStdioClient, fixture: _LiveSmokeWindowFixture, window_id: str
 ) -> dict[str, Any]:
     # 1. With no focused child control, background keyboard delivery MUST fail closed.
     fixture.clear_focus()
     err_unfocused, unfocused_res = client.call_tool(
         "type_text",
-        {"window_id": window_id, "text": "NO", "focus_policy": "background_message_only"},
+        {"window_id": window_id, "text": "NO"},
     )
     assert err_unfocused and unfocused_res["error"]["code"] == "BACKGROUND_FOCUS_UNAVAILABLE", unfocused_res
-    assert fixture.read_edit_text() == "", "Unfocused EDIT control unexpectedly received text"
+    assert fixture.read_edit1_text() == "" and fixture.read_edit2_text() == ""
 
-    # 2. Focus the unmodified Win32 Unicode EDIT control directly; ZERO parent forwarding exists.
-    fixture.focus_edit()
+    # 2. Focus unmodified Win32 Unicode EDIT #1; ZERO parent forwarding exists.
+    fixture.focus_edit1()
     typed_input = "OK\U0001F3F0X"
     expected_final = "OK\U0001F3F0"
     err_type, bg_type = client.call_tool(
         "type_text",
-        {"window_id": window_id, "text": typed_input, "interval_ms": 5, "focus_policy": "background_message_only"},
+        {"window_id": window_id, "text": typed_input, "interval_ms": 5},
     )
     assert not err_type and bg_type["characters_typed"] == len(typed_input), bg_type
-    assert bg_type.get("target_hwnd_hex") == f"0x{fixture.state['edit_hwnd']:08X}", bg_type
+    assert bg_type.get("target_hwnd_hex") == f"0x{fixture.state['edit1_hwnd']:08X}", bg_type
 
-    err_bs, bg_bs = client.call_tool(
-        "press_key",
-        {"window_id": window_id, "key": "Backspace", "focus_policy": "background_message_only"},
-    )
+    err_bs, bg_bs = client.call_tool("press_key", {"window_id": window_id, "key": "Backspace"})
     assert not err_bs, bg_bs
-    assert bg_bs.get("target_hwnd_hex") == f"0x{fixture.state['edit_hwnd']:08X}", bg_bs
+    assert bg_bs.get("target_hwnd_hex") == f"0x{fixture.state['edit1_hwnd']:08X}", bg_bs
 
     _wait_until(
-        lambda: fixture.read_edit_text() == expected_final,
-        description=f"unmodified Win32 EDIT control text == {expected_final!r}",
+        lambda: fixture.read_edit1_text() == expected_final,
+        description=f"unmodified Win32 EDIT #1 text == {expected_final!r}",
+    )
+    assert fixture.read_edit2_text() == ""
+
+    # 3. Live mid-typing focus switch across two unmodified EDIT controls MUST abort cleanly!
+    def _switch_focus_mid_typing() -> None:
+        time.sleep(0.05)
+        fixture.focus_edit2()
+
+    switcher = threading.Thread(target=_switch_focus_mid_typing, daemon=True)
+    switcher.start()
+    err_shift, shift_res = client.call_tool(
+        "type_text",
+        {"window_id": window_id, "text": "0123456789ABCDEF", "interval_ms": 30},
+    )
+    switcher.join(timeout=2.0)
+    assert err_shift and shift_res["error"]["code"] == "BACKGROUND_FOCUS_CHANGED", shift_res
+    assert fixture.read_edit2_text() == "", f"Focus-switch leaked text into EDIT #2: {fixture.read_edit2_text()!r}"
+    # Clear any partial digits from EDIT #1 for clean final screenshot by backspacing them? Keep exact record!
+    edit1_after_abort = fixture.read_edit1_text()
+    assert len(edit1_after_abort) < len(expected_final) + 16, (
+        f"Delayed typing did not abort mid-string after focus switch: {edit1_after_abort!r}"
     )
 
-    err_hk, blocked_hk = client.call_tool(
-        "hotkey",
-        {"window_id": window_id, "keys": "Alt+Tab", "focus_policy": "background_message_only"},
-    )
+    err_hk, blocked_hk = client.call_tool("hotkey", {"window_id": window_id, "keys": "Alt+Tab"})
     assert err_hk and blocked_hk["error"]["code"] == "SHORTCUT_BLOCKED", blocked_hk
 
     return {
         "unfocused_rejection_code": unfocused_res["error"]["code"],
-        "focused_edit_hwnd_hex": f"0x{fixture.state['edit_hwnd']:08X}",
-        "unmodified_edit_text": fixture.read_edit_text(),
+        "focused_edit1_hwnd_hex": f"0x{fixture.state['edit1_hwnd']:08X}",
+        "focused_edit2_hwnd_hex": f"0x{fixture.state['edit2_hwnd']:08X}",
+        "unmodified_edit1_before_switch": expected_final,
+        "unmodified_edit1_after_focus_switch_abort": edit1_after_abort,
+        "unmodified_edit2_leaked_text": fixture.read_edit2_text(),
+        "focus_switch_abort_code": shift_res["error"]["code"],
         "blocked_hotkey_code": blocked_hk["error"]["code"],
     }
 
 
-def _verify_overlay_and_screenshots(
+def _verify_overlay_timeout_and_screenshots(
     client: McpStdioClient, fixture: _LiveSmokeWindowFixture, window_id: str, out_dir: Path
 ) -> dict[str, Any]:
     # 1. Live always-on-top magenta (#EC4899) overlapping window regression.
@@ -765,10 +829,11 @@ def _verify_overlay_and_screenshots(
     _, _, occ_rgb = decode_png_rgb(Path(pw_occ_shot["path"]).read_bytes())
     assert bytes((236, 72, 153)) not in occ_rgb, "Overlay pixels leaked into PrintWindow capture!"
 
-    # 2. Window-scoped WGC mode under overlay: either isolates cleanly with zero overlay or fails closed cleanly.
+    # 2. Window-scoped WGC mode under overlay with a unique per-run probe filename.
+    wgc_probe_name = f"smoke_wgc_probe_{secrets.token_hex(4)}.png"
     err_wgc, wgc_res = client.call_tool(
         "capture_screenshot",
-        {"window_id": window_id, "filename": "smoke_wgc_probe.png", "capture_mode": "wgc"},
+        {"window_id": window_id, "filename": wgc_probe_name, "capture_mode": "wgc"},
     )
     if not err_wgc:
         _, _, wgc_rgb = decode_png_rgb(Path(wgc_res["path"]).read_bytes())
@@ -776,12 +841,32 @@ def _verify_overlay_and_screenshots(
         wgc_outcome = {"status": "captured_isolated", "method": wgc_res["capture_method"]}
     else:
         assert wgc_res["error"]["code"] == "ISOLATED_CAPTURE_UNAVAILABLE", wgc_res
-        assert not (out_dir / "smoke_wgc_probe.png").exists()
+        assert not (out_dir / wgc_probe_name).exists()
         wgc_outcome = {"status": "failed_closed", "error_code": wgc_res["error"]["code"]}
 
     fixture.hide_overlay()
 
-    # 3. Clean full PNG and cropped PNG via default window-scoped auto mode.
+    # 3. Live hung-window bounded PrintWindow timeout recovery (stdio must remain responsive!).
+    fixture.freeze_ui_thread()
+    t0 = time.monotonic()
+    try:
+        err_hung, hung_res = client.call_tool(
+            "capture_screenshot",
+            {
+                "window_id": window_id,
+                "filename": f"smoke_hung_{secrets.token_hex(4)}.png",
+                "capture_mode": "print_window",
+            },
+        )
+        hung_elapsed_s = round(time.monotonic() - t0, 3)
+        ping_after_hung = client.request("ping")
+    finally:
+        fixture.unfreeze_ui_thread()
+    assert err_hung and hung_res["error"]["code"] == "CAPTURE_TIMEOUT", hung_res
+    assert hung_elapsed_s < 2.0, f"Bounded PrintWindow took too long on hung window: {hung_elapsed_s}s"
+    assert ping_after_hung.get("result") == {}, ping_after_hung
+
+    # 4. Clean full PNG and cropped PNG via default window-scoped auto mode after recovery.
     err_full, full_shot = client.call_tool(
         "capture_screenshot",
         {"window_id": window_id, "filename": "smoke_full.png"},
@@ -811,6 +896,11 @@ def _verify_overlay_and_screenshots(
         "occlusion_regression_verified": {
             "print_window_under_overlay_isolated": True,
             "wgc_under_overlay": wgc_outcome,
+        },
+        "hung_window_timeout_verified": {
+            "error_code": hung_res["error"]["code"],
+            "elapsed_seconds": hung_elapsed_s,
+            "stdio_responsive_immediately_after": True,
         },
         "full_screenshot": {
             "path": full_shot["path"],
@@ -842,7 +932,9 @@ def run_live_smoke(screenshot_dir: Path | None = None) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with _LiveSmokeWindowFixture() as fixture:
-        with McpStdioClient(server_args=["--screenshot-dir", str(out_dir)]) as client:
+        with McpStdioClient(
+            server_args=["--screenshot-dir", str(out_dir), "--print-window-timeout", "0.35"]
+        ) as client:
             init_resp = client.initialize()
             tools_resp = client.request("tools/list")
             tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
@@ -850,11 +942,11 @@ def run_live_smoke(screenshot_dir: Path | None = None) -> dict[str, Any]:
             target_win, denial_codes = _verify_discovery_and_denial(client, fixture)
             window_id = target_win["window_id"]
             pointer_report = _verify_background_pointer_and_scroll(client, fixture, window_id)
-            keyboard_report = _verify_background_unmodified_edit(client, fixture, window_id)
-            capture_report = _verify_overlay_and_screenshots(client, fixture, window_id, out_dir)
+            keyboard_report = _verify_background_unmodified_edits(client, fixture, window_id)
+            capture_report = _verify_overlay_timeout_and_screenshots(client, fixture, window_id, out_dir)
 
             err_safety, safety_status = client.call_tool("get_safety_status", {})
-            assert not err_safety and safety_status["safety"]["total_session_actions"] >= 5, safety_status
+            assert not err_safety and safety_status["safety"]["total_session_actions"] >= 6, safety_status
 
             return {
                 "ok": True,
@@ -871,7 +963,7 @@ def run_live_smoke(screenshot_dir: Path | None = None) -> dict[str, Any]:
                 "denied_spoof_hwnd_hex": f"0x{fixture.state['denied_hwnd']:08X}",
                 "allowlist_rejections_verified": denial_codes,
                 "native_win32_background_pointer_verified": pointer_report,
-                "native_win32_unmodified_edit_verified": keyboard_report,
+                "native_win32_unmodified_edits_verified": keyboard_report,
                 **capture_report,
                 "safety_actions_recorded": safety_status["safety"]["total_session_actions"],
             }

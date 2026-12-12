@@ -12,6 +12,7 @@ import shlex
 import tempfile
 from typing import Any
 from urllib.parse import urlparse
+import urllib.request
 
 _PY_LAUNCHER_VER_RE = re.compile(r"^-\d+(?:\.\d+)?(?:-(?:32|64))?$", re.IGNORECASE)
 _PY_VALUE_OPTS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
@@ -216,18 +217,9 @@ def is_modloader_picker_cmdline(cmdline: str, *, expected_app_path: Path | None 
     return False
 
 
-def parse_isolated_browser_cmdline(cmdline: str) -> tuple[str, str] | None:
-    """Extract (app_url, user_data_dir) from an isolated Mod Loader Chromium --app launch."""
-    tokens = [t.strip('"') for t in split_windows_cmdline(cmdline)]
-    app_url = ""
-    user_data_dir = ""
-    for tok in tokens[1:]:
-        lower = tok.lower()
-        if lower.startswith("--app="):
-            app_url = tok[6:]
-        elif lower.startswith("--user-data-dir="):
-            user_data_dir = tok[16:]
-    if not app_url or not user_data_dir:
+def parse_loopback_app_url(app_url: str) -> tuple[int, str] | None:
+    """Validate an isolated Mod Loader localhost URL and return (port, normalized_url)."""
+    if not app_url or not isinstance(app_url, str):
         return None
     try:
         parsed = urlparse(app_url)
@@ -241,6 +233,50 @@ def parse_isolated_browser_cmdline(cmdline: str) -> tuple[str, str] | None:
         or parsed.password is not None
         or port is None
         or not (1 <= port <= 65535)
+        or not parsed.path
+        or parsed.path == "/"
     ):
+        return None
+    return int(port), app_url
+
+
+def fetch_live_loader_session(app_url: str, *, timeout_s: float = 0.5) -> dict[str, Any] | None:
+    """Query the live ModLoader/app.py LocalServer automation attestation over loopback (proxy-free)."""
+    parsed = parse_loopback_app_url(app_url)
+    if parsed is None:
+        return None
+    port, clean_url = parsed
+    endpoint = clean_url.rstrip("/") + "/api/automation-session"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        endpoint,
+        headers={"Host": f"127.0.0.1:{port}", "Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=max(0.05, timeout_s)) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            raw = resp.read(65536)
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def parse_isolated_browser_cmdline(cmdline: str) -> tuple[str, str] | None:
+    """Extract (app_url, user_data_dir) from an isolated Mod Loader Chromium --app launch."""
+    tokens = [t.strip('"') for t in split_windows_cmdline(cmdline)]
+    app_url = ""
+    user_data_dir = ""
+    for tok in tokens[1:]:
+        lower = tok.lower()
+        if lower.startswith("--app="):
+            app_url = tok[6:]
+        elif lower.startswith("--user-data-dir="):
+            user_data_dir = tok[16:]
+    if not app_url or not user_data_dir:
+        return None
+    if parse_loopback_app_url(app_url) is None:
         return None
     return app_url, user_data_dir

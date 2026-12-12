@@ -2,6 +2,7 @@
 from .allowlist import (
     DEFAULT_ALLOWLIST_RULES,
     FORBIDDEN_CLASSES,
+    GAME_EXE_SHA256,
     HARNESS_PROP_NAME,
     HARNESS_PROP_VALUE,
     WindowAllowlist,
@@ -50,7 +51,7 @@ from .png_codec import bgra_to_rgb, crop_rgb, decode_png_rgb, encode_png_rgb, in
 from .safety import SafetyConfig, SafetyGuard
 from .server import McpServer, TOOL_DEFINITIONS
 from .service import CrusaderGuiService
-from .wgc_capture import is_wgc_supported
+from .wgc_capture import is_wgc_supported, validate_wgc_crop_rect
 
 __all__ = [
     "AllowlistDeniedError",
@@ -67,6 +68,7 @@ __all__ = [
     "FORBIDDEN_CLASSES",
     "FocusPolicy",
     "FocusPolicyError",
+    "GAME_EXE_SHA256",
     "GuiMcpError",
     "HARNESS_PROP_NAME",
     "HARNESS_PROP_VALUE",
@@ -106,5 +108,6 @@ __all__ = [
     "resolve_client_point",
     "resolve_crop_region",
     "screen_to_virtual_desktop_abs",
+    "validate_wgc_crop_rect",
     "verify_game_install_exe",
 ]

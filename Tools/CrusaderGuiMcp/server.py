@@ -24,7 +24,7 @@ else:
     from .win32_backend import Win32WindowBackend
 
 SERVER_NAME = "crusader-gui-mcp"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
@@ -45,9 +45,9 @@ _COORDINATE_SPACE_SCHEMA = {
 
 _FOCUS_POLICY_SCHEMA = {
     "type": "string",
-    "enum": ["verify_allowlisted", "activate_allowlisted", "background_message_only"],
-    "default": "verify_allowlisted",
-    "description": "Focus handling policy. 'verify_allowlisted' requires target already foreground; 'activate_allowlisted' activates allowlisted window first; 'background_message_only' posts Win32 messages without changing focus.",
+    "enum": ["background_message_only", "verify_allowlisted", "activate_allowlisted"],
+    "default": "background_message_only",
+    "description": "Focus handling policy. Defaults to strictly window-bound 'background_message_only' (PostMessageW to verified HWND/focused child). Foreground SendInput policies ('verify_allowlisted', 'activate_allowlisted') are disabled by default and require --allow-foreground-sendinput.",
 }
 
 _MOUSE_BUTTON_SCHEMA = {
@@ -59,7 +59,7 @@ _MOUSE_BUTTON_SCHEMA = {
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "list_game_windows",
-        "description": "List ONLY allowlisted Crusader DE (verified native DLL SHA-256 or pinned --game-exe), Crusader Mod Loader browser & native picker windows (verified via kernel PPID and command line), and explicit test harness windows with stable handle IDs, PID, title, client rect, DPI scale, foreground/minimized state, and monitor info.",
+        "description": "List ONLY allowlisted Crusader DE (verified running EXE + Steam install + native DLL SHA-256, or pinned --game-exe), Crusader Mod Loader browser & native picker windows (attested live by kernel-TCP-verified ModLoader/app.py), and explicit test harness windows, plus any unsupported Mod Loader fallback notices.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -396,8 +396,8 @@ class McpServer:
                 "content": [{"type": "text", "text": json.dumps(exc.to_dict(), indent=2, ensure_ascii=True)}],
                 "isError": True,
             }
-        except UnicodeError as exc:
-            err = ValidationError(f"Invalid Unicode input: {exc}")
+        except (UnicodeError, OverflowError, ValueError) as exc:
+            err = ValidationError(f"Invalid argument value: {exc}")
             return {
                 "content": [{"type": "text", "text": json.dumps(err.to_dict(), indent=2, ensure_ascii=True)}],
                 "isError": True,
@@ -479,9 +479,9 @@ class McpServer:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                     "instructions": (
-                        "CrusaderGuiMcp enforces a strict kernel-verified HWND allowlist (Stronghold Crusader Definitive Edition, "
-                        "active Crusader Mod Loader browser and native picker windows owned by ModLoader/app.py, and explicitly marked test harness windows). "
-                        "Call list_game_windows first, use window-scoped capture_screenshot (PrintWindow / WGC), and respect focus_policy and kill-switch limits."
+                        "CrusaderGuiMcp enforces a strict executable-hash and live TCP-attested HWND allowlist (Stronghold Crusader Definitive Edition, "
+                        "active Crusader Mod Loader browser & picker sessions attested by ModLoader/app.py, and explicitly marked test harness windows). "
+                        "Call list_game_windows first; input defaults to strictly window-bound background_message_only unless started with --allow-foreground-sendinput."
                     ),
                 },
             }
@@ -614,6 +614,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional explicit Stronghold Crusader Definitive Edition.exe path to pin for crusader_de.",
     )
     parser.add_argument(
+        "--game-exe-sha256",
+        type=str,
+        default=None,
+        help="Optional SHA-256 hex digest required for the running game executable (defaults to verified Crusader DE EXE digest).",
+    )
+    parser.add_argument(
+        "--allow-foreground-sendinput",
+        action="store_true",
+        default=False,
+        help="Explicitly allow global desktop-stream SendInput policies ('verify_allowlisted' / 'activate_allowlisted') for interactive Direct3D/Unity testing (disabled by default).",
+    )
+    parser.add_argument(
+        "--print-window-timeout",
+        type=float,
+        default=1.5,
+        help="Maximum seconds to wait for synchronous PrintWindow before falling back or failing with CAPTURE_TIMEOUT (default: 1.5).",
+    )
+    parser.add_argument(
         "--loader-sessions-dir",
         type=Path,
         default=None,
@@ -714,6 +732,7 @@ def main(argv: list[str] | None = None) -> int:
     allowlist = WindowAllowlist(
         extra_rules=extra_rules,
         expected_game_exe=args.game_exe,
+        expected_game_exe_sha256=args.game_exe_sha256,
         expected_loader_app=args.loader_app_script,
         sessions_dir=args.loader_sessions_dir,
     )
@@ -725,12 +744,13 @@ def main(argv: list[str] | None = None) -> int:
             kill_switch_file=args.kill_switch_file or default_kill_switch_file(),
         )
     )
-    backend = Win32WindowBackend()
+    backend = Win32WindowBackend(print_window_timeout_s=args.print_window_timeout)
     service = CrusaderGuiService(
         backend,
         allowlist=allowlist,
         safety=safety,
         screenshot_dir=args.screenshot_dir or default_screenshot_dir(),
+        allow_foreground_sendinput=args.allow_foreground_sendinput,
     )
     server = McpServer(service)
     run_stdio_server(server)
