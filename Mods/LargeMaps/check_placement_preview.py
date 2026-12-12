@@ -5,10 +5,14 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from probe import compile_engine, wide_environment
+import Shared.game as _shared_game
 from Shared.game import GAME_NAME, NATIVE_SHA256, find_game
+
+NO_WINDOW = getattr(_shared_game, "NO_WINDOW", getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 PLACEMENT_RADIUS = 12
 PLACEMENT_SIDE = PLACEMENT_RADIUS * 2 + 1
@@ -3154,17 +3158,62 @@ def validate_width_comparison(widths_data):
     return len(errors) == 0, errors
 
 
+def _emit_output(text, stream=None, *, end="", flush=False):
+    """Write console text without failing on narrow strict encodings; reuse Shared.game.emit_output when available."""
+    target = sys.stdout if stream is None else stream
+    if target is None:
+        return
+    shared_emit = getattr(_shared_game, "emit_output", None)
+    if callable(shared_emit):
+        try:
+            shared_emit(text, target, end=end, flush=flush)
+            return
+        except UnicodeEncodeError:
+            pass
+    output = str(text) + end
+    if not output:
+        return
+    try:
+        target.write(output)
+    except UnicodeEncodeError:
+        encoding = getattr(target, "encoding", None) or "ascii"
+        try:
+            target.write(output.encode(encoding, errors="replace").decode(encoding))
+        except UnicodeEncodeError:
+            target.write(output.encode("ascii", errors="replace").decode("ascii"))
+    if flush and hasattr(target, "flush"):
+        target.flush()
+
+
+def _as_bytes(chunk):
+    if not chunk:
+        return b""
+    if isinstance(chunk, bytes):
+        return chunk
+    if isinstance(chunk, bytearray):
+        return bytes(chunk)
+    return str(chunk).encode("utf-8", errors="replace")
+
+
 def run_phase(exe, data, work, width, phase, log_file):
     try:
-        proc = subprocess.run([exe, data, work, f"match-{width}-{phase}"], cwd=work,
-                              env=wide_environment(), timeout=180, capture_output=True)
-        code, log = proc.returncode, proc.stdout + proc.stderr
+        proc = subprocess.run(
+            [exe, data, work, f"match-{width}-{phase}"],
+            cwd=work,
+            env=wide_environment(),
+            timeout=180,
+            capture_output=True,
+            creationflags=NO_WINDOW,
+        )
+        code = proc.returncode
+        log = _as_bytes(proc.stdout) + _as_bytes(proc.stderr)
     except subprocess.TimeoutExpired as error:
-        code, log = 124, (error.stdout or b"") + (error.stderr or b"") + b"\nFixture timed out.\n"
+        code = 124
+        log = _as_bytes(error.stdout) + _as_bytes(error.stderr) + b"\nFixture timed out.\n"
     log_file.write_bytes(log)
-    print(f"{width} {phase}: {code}", flush=True)
+    _emit_output(f"{width} {phase}: {code}", sys.stdout, end="\n", flush=True)
     if log:
-        print(log.decode(errors="replace").strip(), flush=True)
+        _emit_output(log.decode("utf-8", errors="replace").strip(), sys.stdout, end="\n", flush=True)
     return code
 
 

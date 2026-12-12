@@ -1,20 +1,26 @@
 """Unit tests for Mods/LargeMaps/check_placement_preview.py and PlacementFootprintProbe.cs."""
 import ast
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from typing import Optional
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "Mods/LargeMaps"))
 
 import check_placement_preview as preview
+import Shared.game as shared_game
 from Shared.game import GAME_NAME, framework_dir
+
+NO_WINDOW = getattr(shared_game, "NO_WINDOW", getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 TILES_HEADER = "\t".join(preview.REQUIRED_TILE_COLUMNS)
@@ -2984,12 +2990,18 @@ class PlacementPreviewTests(unittest.TestCase):
                 check=True,
                 capture_output=True,
                 text=True,
+                creationflags=NO_WINDOW,
             )
 
             def run_scenario(name, *, expect_abrupt_exit=False):
                 sdir = root / name
                 sdir.mkdir()
-                proc = subprocess.run([str(exe), name, str(sdir)], capture_output=True, text=True)
+                proc = subprocess.run(
+                    [str(exe), name, str(sdir)],
+                    capture_output=True,
+                    text=True,
+                    creationflags=NO_WINDOW,
+                )
                 if expect_abrupt_exit:
                     self.assertNotEqual(proc.returncode, 0, f"{name} should exit abruptly without stack unwinding")
                 else:
@@ -3623,6 +3635,255 @@ class PlacementPreviewTests(unittest.TestCase):
                 ),
                 [],
             )
+
+    def test_placement_runner_subprocess_zero_flash_ast_contract(self):
+        """Integration overlap finding: check_placement_preview.py must use NO_WINDOW and routed stdio on every subprocess launch."""
+        expected_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.assertEqual(preview.NO_WINDOW, expected_flag)
+        if os.name == "nt":
+            self.assertEqual(preview.NO_WINDOW, subprocess.CREATE_NO_WINDOW)
+            self.assertNotEqual(preview.NO_WINDOW, 0)
+
+        source_path = ROOT / "Mods/LargeMaps/check_placement_preview.py"
+        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+        calls = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess"
+                and node.func.attr in ("run", "Popen")
+            ):
+                calls.append(node)
+        self.assertGreaterEqual(len(calls), 1, "Expected at least one subprocess call in check_placement_preview.py")
+        for call in calls:
+            kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+            self.assertIn("creationflags", kw_map, f"line {call.lineno}: missing creationflags")
+            cf = kw_map["creationflags"]
+            self.assertTrue(
+                isinstance(cf, ast.Name) and cf.id == "NO_WINDOW",
+                f"line {call.lineno}: creationflags must reference NO_WINDOW",
+            )
+            capture_true = isinstance(kw_map.get("capture_output"), ast.Constant) and kw_map["capture_output"].value is True
+            self.assertTrue(
+                capture_true or ("stdout" in kw_map and "stderr" in kw_map),
+                f"line {call.lineno}: subprocess call must capture or route stdout/stderr",
+            )
+            for text_kw in ("text", "universal_newlines"):
+                val = kw_map.get(text_kw)
+                if isinstance(val, ast.Constant) and val.value is True:
+                    self.assertIn("encoding", kw_map, f"line {call.lineno}: {text_kw}=True requires explicit encoding")
+
+    def test_run_phase_encoding_safe_relay_and_no_window_under_strict_cp1252(self):
+        """Integration overlap blocking & related findings: strict cp1252 redirected stdout and NO_WINDOW survive failing and timed-out children."""
+        expected_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        stdout_non_cp1252 = "diag failed \u2603 \u4e2d ".encode("utf-8") + b"\x93\xff\n"
+        stderr_non_cp1252 = "native err \u2717 \U0001f525\n".encode("utf-8")
+
+        # 1. Direct run_phase: failing child with non-cp1252 stdout+stderr under strict cp1252 stream
+        #    and timeout child with non-cp1252 stdout+stderr both preserve raw bytes, exit codes, and NO_WINDOW.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            log_fail = work / "fail.log"
+            log_timeout = work / "timeout.log"
+            seen_flags = []
+
+            def fake_subproc_fail(cmd, **kwargs):
+                seen_flags.append((kwargs.get("creationflags"), kwargs.get("capture_output")))
+                return subprocess.CompletedProcess(cmd, 7, stdout_non_cp1252, stderr_non_cp1252)
+
+            strict_buf = io.BytesIO()
+            strict_out = io.TextIOWrapper(strict_buf, encoding="cp1252", errors="strict")
+            with mock.patch.object(preview.subprocess, "run", side_effect=fake_subproc_fail), \
+                    mock.patch.object(sys, "stdout", strict_out):
+                rc = preview.run_phase("EditorProbe.exe", "data", work, 1600, "stockpile-valid", log_fail)
+            strict_out.flush()
+            self.assertEqual(rc, 7)
+            self.assertEqual(log_fail.read_bytes(), stdout_non_cp1252 + stderr_non_cp1252)
+            self.assertEqual(seen_flags, [(expected_flag, True)])
+            relayed = strict_buf.getvalue().decode("cp1252")
+            self.assertIn("1600 stockpile-valid: 7", relayed)
+            self.assertIn("diag failed", relayed)
+
+            def fake_subproc_timeout(cmd, **kwargs):
+                raise subprocess.TimeoutExpired(cmd, 180, output=stdout_non_cp1252, stderr=stderr_non_cp1252)
+
+            timeout_buf = io.BytesIO()
+            timeout_out = io.TextIOWrapper(timeout_buf, encoding="cp1252", errors="strict")
+            with mock.patch.object(preview.subprocess, "run", side_effect=fake_subproc_timeout), \
+                    mock.patch.object(sys, "stdout", timeout_out):
+                rc_to = preview.run_phase("EditorProbe.exe", "data", work, 1600, "stockpile-valid", log_timeout)
+            timeout_out.flush()
+            self.assertEqual(rc_to, 124)
+            self.assertEqual(
+                log_timeout.read_bytes(),
+                stdout_non_cp1252 + stderr_non_cp1252 + b"\nFixture timed out.\n",
+            )
+            self.assertIn("1600 stockpile-valid: 124", timeout_buf.getvalue().decode("cp1252"))
+
+        # 2. Reuse Shared.game.emit_output when available, and stay safe on strict streams with encoding=None.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            log_shared = work / "shared.log"
+            emitted = []
+
+            def spy_emit(text, stream=None, *, end="", flush=False):
+                emitted.append((text, stream, end, flush))
+
+            def fake_subproc_ok(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 2, stdout_non_cp1252, stderr_non_cp1252)
+
+            with mock.patch.object(shared_game, "emit_output", side_effect=spy_emit, create=True), \
+                    mock.patch.object(preview.subprocess, "run", side_effect=fake_subproc_ok):
+                rc_shared = preview.run_phase("EditorProbe.exe", "data", work, 800, "stockpile-valid", log_shared)
+            self.assertEqual(rc_shared, 2)
+            self.assertEqual(log_shared.read_bytes(), stdout_non_cp1252 + stderr_non_cp1252)
+            self.assertEqual(len(emitted), 2)
+            self.assertEqual(emitted[0][0], "800 stockpile-valid: 2")
+            self.assertIn("diag failed", emitted[1][0])
+
+            class StrictAsciiNoEncodingStream:
+                encoding = None
+
+                def __init__(self):
+                    self.parts = []
+
+                def write(self, data):
+                    data.encode("ascii")
+                    self.parts.append(data)
+                    return len(data)
+
+                def flush(self):
+                    pass
+
+            no_enc_stream = StrictAsciiNoEncodingStream()
+            had_shared_emit = hasattr(shared_game, "emit_output")
+            orig_shared_emit = getattr(shared_game, "emit_output", None)
+            try:
+                if had_shared_emit:
+                    delattr(shared_game, "emit_output")
+                with mock.patch.object(preview.subprocess, "run", side_effect=fake_subproc_ok), \
+                        mock.patch.object(sys, "stdout", no_enc_stream):
+                    rc_no_enc = preview.run_phase("EditorProbe.exe", "data", work, 800, "stockpile-valid", work / "noenc.log")
+            finally:
+                if had_shared_emit:
+                    setattr(shared_game, "emit_output", orig_shared_emit)
+            self.assertEqual(rc_no_enc, 2)
+            self.assertIn("800 stockpile-valid: 2", "".join(no_enc_stream.parts))
+
+        # 3. End-to-end measure_stock and measure (control failure + comparison failure) with real run_phase
+        #    under strict cp1252 stdout: exit code, raw TSVs, raw logs, NO_WINDOW, and placement-result.json survive.
+        for mode in ("measure_stock_control_fail", "measure_control_fail", "measure_comparison_fail"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                game = write_fake_game(root)
+                out = root / "out"
+                launch_flags = []
+
+                def fake_compile(data, work, expanded=False, navigation=False, width=1600):
+                    exe = work / f"EditorProbe-{width}.exe"
+                    exe.write_bytes(b"fake-exe")
+                    return exe
+
+                def fake_subprocess_run(cmd, *, cwd=None, env=None, timeout=None, capture_output=False, creationflags=None, **extra):
+                    launch_flags.append((creationflags, capture_output))
+                    work = Path(cwd)
+                    tag = str(cmd[3])
+                    _, width_s, phase = tag.split("-", 2)
+                    width = int(width_s)
+                    if phase == "write":
+                        (work / "six-keeps.map").write_bytes(b"map")
+                        return subprocess.CompletedProcess(cmd, 0, b"wrote map\n", b"")
+                    if mode in ("measure_stock_control_fail", "measure_control_fail") and phase == "stockpile-valid":
+                        write_case_artifacts(
+                            work, "stockpile-valid", width=800, passed=False, occupied=False,
+                            preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
+                            stock_preview=0, stock_hover_struct=0, stock_struct=0,
+                            failure_reason="Simulated strict-stdout failure.",
+                        )
+                        return subprocess.CompletedProcess(cmd, 3, stdout_non_cp1252, stderr_non_cp1252)
+                    if mode == "measure_comparison_fail" and width == 1600 and phase == "stockpile-valid":
+                        write_case_artifacts(
+                            work, "stockpile-valid", width=1600, passed=False, occupied=False,
+                            preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
+                            stock_preview=25, stock_hover_struct=0, stock_struct=0,
+                            failure_reason="Wide 1600 unrelocated preview.",
+                        )
+                        return subprocess.CompletedProcess(cmd, 5, stdout_non_cp1252, stderr_non_cp1252)
+                    if phase == "stockpile-valid":
+                        write_case_artifacts(
+                            work, "stockpile-valid", width=width, passed=True, occupied=False,
+                            stock_preview=25 if width == 800 else 0,
+                            stock_struct=16 if width == 800 else 0,
+                        )
+                        return subprocess.CompletedProcess(cmd, 0, b"ok\n", b"")
+                    if phase == "stockpile-occupied":
+                        write_case_artifacts(
+                            work, "stockpile-occupied", width=width, passed=True, occupied=True,
+                            preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
+                            stock_preview=0, stock_hover_struct=0, stock_struct=0,
+                        )
+                        return subprocess.CompletedProcess(cmd, 0, b"ok\n", b"")
+                    mapper, mapper_size, struct_type = SEAM_CASE_SPECS[phase]
+                    write_case_artifacts(
+                        work, phase, width=width, mapper=mapper, mapper_size=mapper_size,
+                        struct_type=struct_type, extended_hover=True,
+                        passed=True, occupied=False,
+                        preview_tiles=mapper_size * mapper_size,
+                        stock_preview=(mapper_size * mapper_size) if width == 800 else 0,
+                        stock_struct=16 if width == 800 else 0,
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, b"ok\n", b"")
+
+                strict_buf = io.BytesIO()
+                strict_out = io.TextIOWrapper(strict_buf, encoding="cp1252", errors="strict")
+                old_sha = preview.NATIVE_SHA256
+                preview.NATIVE_SHA256 = hashlib.sha256(b"stub-dll").hexdigest()
+                try:
+                    with mock.patch.object(preview.subprocess, "run", side_effect=fake_subprocess_run), \
+                            mock.patch.object(sys, "stdout", strict_out):
+                        if mode == "measure_stock_control_fail":
+                            rc = preview.measure_stock(out, game, compiler=fake_compile)
+                        else:
+                            rc = preview.measure(out, game, compiler=fake_compile)
+                finally:
+                    preview.NATIVE_SHA256 = old_sha
+                strict_out.flush()
+
+                self.assertEqual(rc, 1)
+                self.assertTrue(launch_flags, "Expected at least one helper subprocess launch")
+                self.assertTrue(
+                    all(cf == expected_flag and cap is True for cf, cap in launch_flags),
+                    f"Unexpected launch flags: {launch_flags}",
+                )
+                result_path = out / "placement-result.json"
+                self.assertTrue(result_path.is_file(), f"{mode}: placement-result.json missing")
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+                if mode == "measure_stock_control_fail":
+                    self.assertFalse(payload["controls_valid"])
+                    self.assertEqual(payload["phases"]["stockpile-valid"]["exit_code"], 3)
+                    self.assertEqual((out / "stockpile-valid.log").read_bytes(), stdout_non_cp1252 + stderr_non_cp1252)
+                    self.assertTrue((out / "stockpile-valid-tiles.tsv").is_file())
+                    self.assertTrue((out / "stockpile-valid-summary.tsv").is_file())
+                elif mode == "measure_control_fail":
+                    self.assertFalse(payload["controls_valid"])
+                    self.assertFalse(payload["comparison_executed"])
+                    self.assertEqual(payload["stock_controls"]["phases"]["stockpile-valid"]["exit_code"], 3)
+                    ctrl_dir = out / "stock-control"
+                    self.assertEqual((ctrl_dir / "stockpile-valid.log").read_bytes(), stdout_non_cp1252 + stderr_non_cp1252)
+                    self.assertTrue((ctrl_dir / "stockpile-valid-tiles.tsv").is_file())
+                    self.assertTrue((ctrl_dir / "stockpile-valid-summary.tsv").is_file())
+                else:
+                    self.assertTrue(payload["controls_valid"])
+                    self.assertTrue(payload["comparison_executed"])
+                    self.assertFalse(payload["comparison_valid"])
+                    self.assertEqual(payload["widths"]["1600"]["exit_codes"]["stockpile-valid"], 5)
+                    self.assertEqual(payload["widths"]["1600"]["phases"]["stockpile-valid"]["exit_code"], 5)
+                    w1600_dir = out / "1600"
+                    self.assertEqual((w1600_dir / "stockpile-valid.log").read_bytes(), stdout_non_cp1252 + stderr_non_cp1252)
+                    self.assertTrue((w1600_dir / "stockpile-valid-tiles.tsv").is_file())
+                    self.assertTrue((w1600_dir / "stockpile-valid-summary.tsv").is_file())
 
 
 if __name__ == "__main__":

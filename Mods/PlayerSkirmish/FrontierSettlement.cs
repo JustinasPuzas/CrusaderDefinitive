@@ -19,15 +19,19 @@ public sealed unsafe partial class Captain
 
     private sealed class SettlementRequest
     {
-        public int X, Y, Expires, RawStatus;
+        public int X, Y, Expires, RawStatus, GoldCost;
         public string Name;
-        public bool InitialRecruit;
+        public bool InitialRecruit, CopperOrchard, CopperInn;
         public HashSet<uint> Existing;
+
+        public bool AcceptsRawFailure { get { return InitialRecruit || CopperOrchard || CopperInn; } }
 
         public bool Matches(Building building, int type)
         {
             return building.Type == type && !Existing.Contains(building.Serial) &&
-                Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 4;
+                (CopperOrchard ? building.X == X - OrchardOriginOffset && building.Y == Y - OrchardOriginOffset :
+                    CopperInn ? building.X == X - InnFootprintRadius && building.Y == Y - InnFootprintRadius :
+                    Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 4);
         }
     }
 
@@ -43,13 +47,17 @@ public sealed unsafe partial class Captain
             if (built == null) {
                 if (request.InitialRecruit)
                     DeferInitialRecruitSite(type,request.X,request.Y,hud->game_time);
+                if (request.CopperOrchard)
+                    orchardTimeouts[EstateCell(request.X,request.Y)] = hud->game_time;
+                if (request.CopperInn)
+                    innTimeouts[EstateCell(request.X,request.Y)] = hud->game_time;
                 EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +
-                    (request.InitialRecruit ? " after raw status " + request.RawStatus : ""));
+                    (request.AcceptsRawFailure ? " after raw status " + request.RawStatus : ""));
             } else {
                 estateRetries.Remove(type);
                 Log(tick,"Estate seat "+seat+" observed "+request.Name+" at native "+hud->game_time+
                     " for "+request.X+","+request.Y+" as structure "+built.Id+" serial "+built.Serial+
-                    (request.InitialRecruit ? ", submitted raw status " + request.RawStatus : "") + ".");
+                    (request.AcceptsRawFailure ? ", submitted raw status " + request.RawStatus : "") + ".");
             }
         }
         if (hud->game_time >= nextWildlifeSurvey) {
@@ -87,6 +95,9 @@ public sealed unsafe partial class Captain
     private bool TryFrontierSettlementBuild(Plan plan, int tick, E.PlayStateReturnData* hud, List<Building> own,
         Battlefield board, int x, int y, string why, bool initialRecruit = false)
     {
+        if (!CopperTimberBuildAllowed(plan, hud)) return false;
+        int goldCost = frontierName == "The Copper Rider" ? MapperGoldCost(plan.Building.Mapper) : 0;
+        if (goldCost > 0 && !CopperCanSpend(hud, goldCost)) return false;
         // The human build menu calls the same managed availability check.
         bool permitted = E.IsMapperAvailable((int)plan.Building.Mapper);
         var recruitTrace = TraceCopperRecruitPlacement(plan,hud,own,board,x,y,permitted);
@@ -112,13 +123,16 @@ public sealed unsafe partial class Captain
         LogEstateOrder(tick,hud,plan.Name,(int)plan.Building.Mapper,x,y,why+
             ", native mapper allowed, raw status "+status+", population "+hud->population+"/"+hud->housing_cap);
         // The synchronized call can return -1 before a paid building enters the owned table.
-        if (status < 0 && !initialRecruit) {
+        bool copperOrchard = CopperOrchardPlacement(plan.Type);
+        bool copperInn = CopperInnPlacement(plan.Type);
+        if (status < 0 && !initialRecruit && !copperOrchard && !copperInn) {
             EstateBuildMiss(plan,tick,hud,"native placement response "+status);
             return true;
         }
         settlementRequests[plan.Type] = new SettlementRequest {
             X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing, Name = plan.Name,
-            InitialRecruit = initialRecruit, RawStatus = status
+            InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, RawStatus = status,
+            GoldCost = goldCost
         };
         ReserveWorkplace(plan, hud->game_time);
         return true;

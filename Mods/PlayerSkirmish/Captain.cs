@@ -229,6 +229,24 @@ public sealed unsafe partial class Captain
                     ", initial recruiting 5x5, obstructed rim tiles " + site.RimObstructions,true)) return;
                 continue;
             }
+            if (CopperOrchardPlacement(p.Type)) {
+                string why;
+                if (!FindCopperOrchardSite(p,own,buildings,out x,out y,out why)) {
+                    EstateBuildMiss(p,tick,hud,"no clear fertile orchard site linked to an owned granary");
+                    continue;
+                }
+                if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
+                continue;
+            }
+            if (CopperInnPlacement(p.Type)) {
+                string why;
+                if (!FindCopperInnSite(p,own,buildings,out x,out y,out why)) {
+                    EstateBuildMiss(p,tick,hud,"no clear 5x5 inn site with dry keep approach");
+                    continue;
+                }
+                if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
+                continue;
+            }
             if (p.Type==10) {
                 var piles=own.Where(z=>z.Type==10).ToList();
                 if(piles.Count==0) continue;
@@ -351,7 +369,19 @@ public sealed unsafe partial class Captain
     public void Step(int tick, E.PlayStateReturnData* hud, Battlefield board, int* selected)
     {
         ObserveCopperRecruitPlacement(hud,board);
-        if(frontierName!=null)ObserveReplayEconomy(hud);
+        if(frontierName!=null) {
+            ObserveReplayEconomy(hud);
+            if(frontierName=="The Copper Rider") {
+                bool awaitFirst=regularHireRequested && !firstRegularHireObserved && hud->game_time<=regularHireWindowEnd;
+                bool awaitDebit=pendingHireGold>0 && hud->game_time<=pendingHireExpires;
+                if(awaitFirst || awaitDebit) {
+                    var score=GameWorld.ReadScore();
+                    ObserveRegularHireCompletion(hud->game_time,score.troops_produced[seat]);
+                } else if(pendingHireGold>0 && hud->game_time>pendingHireExpires) {
+                    ObserveRegularHireCompletion(hud->game_time,pendingHireBaseTroops);
+                }
+            }
+        }
         if(peaceActive && hud->game_time>=peaceEndClock) {
             peaceActive=false;
             openStart=frontierName==null && !prebuilt;
