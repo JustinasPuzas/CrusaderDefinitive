@@ -6,7 +6,7 @@ using Crusader.Game;
 
 public sealed unsafe partial class Captain
 {
-    private const int ReplayWall=-25,ReplayStair=-27,ReplayMoat=-1;
+    private const int ReplayWall=-WallMapper,ReplayCrenellatedWall=-(int)Enums.eMappers.MAPPER_CRENAL,ReplayStair=-StairMapper,ReplayLowWall=-28,ReplayMoat=-1;
     private bool recordMatch;
     private HashSet<long> lastPlans=new HashSet<long>(),lastStanding=new HashSet<long>();
     private readonly HashSet<long> surveyedTiles=new HashSet<long>();
@@ -85,7 +85,7 @@ public sealed unsafe partial class Captain
     {
         var current=board.WorkerRecords(employers);
         var previous=workerPositions;workerPositions=new Dictionary<uint,int>();
-        var fires=sites.Where(b=>b.Type==55).ToDictionary(b=>b.Id);
+        var fires=sites.Where(b=>b.Type==Campground).ToDictionary(b=>b.Id);
         foreach(var w in current) {
             int owner=(int)w[0],type=(int)w[1],x=(int)w[2],y=(int)w[3];
             uint serial=(uint)w[4];int before;
@@ -94,7 +94,7 @@ public sealed unsafe partial class Captain
                 if(before!=position)w[6]=1;
                 else {
                     Building fire;
-                    bool waiting=type==1 && w[5]==0 && fires.TryGetValue((int)w[9],out fire) && fire.Owner==owner &&
+                    bool waiting=type==Peasant && w[5]==0 && fires.TryGetValue((int)w[9],out fire) && fire.Owner==owner &&
                         fire.Serial==(uint)w[10] && Math.Abs(fire.X-x)<=6 && Math.Abs(fire.Y-y)<=6;
                     w[6]=waiting ? 2 : 3;
                 }
@@ -102,7 +102,7 @@ public sealed unsafe partial class Captain
             if(w[8]>0 && w[5]>0)w[6]=w[6]==1 ? 7 : 8;
             // Woodcutters have a verified role-specific work cycle. The same
             // native action number can have a different meaning for another job.
-            if(type==3 && w[5]>0) {
+            if(type==WoodcutterWorker && w[5]>0) {
                 if(w[7]==1)w[6]=4;
                 if(w[7]==3)w[6]=5;
                 if(w[7]==4)w[6]=6;
@@ -132,8 +132,8 @@ public sealed unsafe partial class Captain
     {
         if(t.structure_layer!=0 || t.height_layer<=t.default_height_layer || (t.logic_layer&0x100)==0)return 0;
         if((t.logic_layer&0x800)!=0)return ReplayStair;
-        if((t.logic_layer&0x200)!=0)return -26;
-        if((t.logic_layer&0x10000)!=0)return -28;
+        if((t.logic_layer&0x200)!=0)return ReplayCrenellatedWall;
+        if((t.logic_layer&0x10000)!=0)return ReplayLowWall;
         return ReplayWall;
     }
 
@@ -203,17 +203,17 @@ public sealed unsafe partial class Captain
     private void PlotPlan(HashSet<long> plans,Site site)
     {
         int mapper=site.Mapper,x=site.X,y=site.Y;
-        if(mapper==27) {
+        if(mapper==StairMapper) {
             int dx=Math.Sign(site.EndX-x),dy=Math.Sign(site.EndY-y);
             int length=Math.Max(Math.Abs(site.EndX-x),Math.Abs(site.EndY-y));
             for(int i=0;i<=length;i++)plans.Add(ReplaySite(seat,ReplayStair,x+i*dx,y+i*dy));
-        } else if(mapper==25)plans.Add(ReplaySite(seat,ReplayWall,x,y));
-        else if(mapper==144 || mapper==145)plans.Add(ReplaySite(seat,46,x-2,y-2));
+        } else if(mapper==WallMapper)plans.Add(ReplaySite(seat,ReplayWall,x,y));
+        else if(IsStoneGateMapper(mapper))plans.Add(ReplaySite(seat,InnerGate,x-2,y-2));
         else if(CastleTowerMapper(mapper)) {
             // The tower tool's cursor is inside the footprint. Map to the
             // native building origin used in the observed building census.
-            int offset=mapper==110 ? 1 : mapper==113 || mapper==114 ? 3 : 2;
-            plans.Add(ReplaySite(seat,74+mapper-110,x-offset,y-offset));
+            int offset=mapper==LookoutTowerMapper ? 1 : mapper==SquareTowerMapper || mapper==RoundTowerMapper ? 3 : 2;
+            plans.Add(ReplaySite(seat,TowerStructureForMapper(mapper),x-offset,y-offset));
         }
     }
 
@@ -241,7 +241,7 @@ public sealed unsafe partial class Captain
         RecordMasonry(tick);
         var standing=new HashSet<long>();
         foreach(var b in board.Buildings().Where(b=>b.Owner>=1 && b.Owner<=8 && (replayWorldPublisher || b.Owner==seat))) {
-            if(!replayNames.ContainsKey(b.Owner) && b.Type>=40 && b.Type<=44)
+            if(!replayNames.ContainsKey(b.Owner) && IsKeep(b.Type))
                 replayNames[b.Owner]=b.Owner==seat && frontierName!=null ? frontierName : "Seat "+b.Owner;
             long key=ReplaySite(b.Owner,b.Type,b.X,b.Y);
             uint previous;

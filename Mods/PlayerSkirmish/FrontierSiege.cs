@@ -51,14 +51,14 @@ public sealed unsafe partial class Captain
     private bool batteryFormationReady;
     private readonly HashSet<uint> breachParty=new HashSet<uint>();
 
-    private static int SiegeCrewSize(Soldier piece) {return piece.Type==40 ? 3 : 2;}
+    private static int SiegeCrewSize(Soldier piece) {return piece.Type==FieldTrebuchet ? 3 : 2;}
     private static int ShotDistance(int x,int y,int a,int b)
     {int dx=x-a,dy=y-b;return (int)Math.Ceiling(Math.Sqrt(dx*dx+dy*dy));}
-    private static int BombardRange(Soldier piece) {return piece.Type==40 ? 78 : 58;}
+    private static int BombardRange(Soldier piece) {return piece.Type==FieldTrebuchet ? 78 : 58;}
     private static bool BreachInfantry(Soldier unit)
-    {return unit.Type==24 || FormationHeavy(unit) || unit.Type==Sapper || unit.Type==85;}
+    {return unit.Type==Spearman || FormationHeavy(unit) || unit.Type==Sapper || unit.Type==BedouinDemolisher;}
     private static bool BatteryHeavy(Soldier unit) {return FormationHeavy(unit);}
-    private static bool BatteryShooter(Soldier unit) {return Ranged(unit.Type) || unit.Type==82;}
+    private static bool BatteryShooter(Soldier unit) {return Ranged(unit.Type) || unit.Type==BedouinSkirmisher;}
 
     private bool SiegeGround(int x,int y)
     {
@@ -81,7 +81,7 @@ public sealed unsafe partial class Captain
             let x=lead.X+dx let y=lead.Y+dy let span=Math.Max(Math.Abs(dx),Math.Abs(dy))
             where span>=4 && SupportDistance(x,y,x0,y0)<=12 && SiegeBuildGround(x,y) &&
                 SiegeGround(x-2,y) && SiegeGround(x+2,y) && SiegeGround(x,y-2) && SiegeGround(x,y+2) &&
-                !ours.Any(u=>u.Distance(x,y)<(u.Type==39 || u.Type==40?5:3)) &&
+                !ours.Any(u=>u.Distance(x,y)<(u.Type==FieldCatapult || u.Type==FieldTrebuchet?5:3)) &&
                 !foes.Any(u=>FieldSoldier(u) && u.Distance(x,y)<24)
             orderby Math.Abs(span-6),SupportDistance(x,y,x0,y0),x,y select new[]{x,y}).FirstOrDefault();
     }
@@ -102,8 +102,8 @@ public sealed unsafe partial class Captain
         Order(tick,"Screen battery site",new[]{piece},x,y,new int[0]);nextBattery=tick+1800;return true;
     }
 
-    private static bool GuardArcher(Soldier u) {return u.Type==23 || u.Type==22 || u.Type==Bow || u.Type==Sling;}
-    private static bool FieldSoldier(Soldier u) {return SupportFighter(u) && u.Type!=71 && u.Type!=79;}
+    private static bool GuardArcher(Soldier u) {return u.Type==Crossbowman || u.Type==Archer || u.Type==Bow || u.Type==Sling;}
+    private static bool FieldSoldier(Soldier u) {return SupportFighter(u) && u.Type!=SupportSlave && u.Type!=BedouinHealer;}
     private int HomeDefenders(int size)
     {
         return Math.Max(12,Math.Max((size+4)/5,frontierThreat+12));
@@ -116,7 +116,7 @@ public sealed unsafe partial class Captain
         foreach(var group in ours.GroupBy(u=>u.Type)) frontierRoster[group.Key]=group.Count();
         frontierThreat=troops.Count(u=>Opposes(u.Owner) && (FieldSoldier(u) || Siege(u.Type)) && u.Distance(home.X,home.Y)<45);
         var mounts=new HashSet<uint>(ours.Where(u=>u.Type==MountedBallista).Select(u=>u.Serial));
-        freeFieldEngineers=ours.Count(u=>u.Type==30 && EngineerAvailable(u,tick) &&
+        freeFieldEngineers=ours.Count(u=>u.Type==Engineer && EngineerAvailable(u,tick) &&
             !(assignedTowerCrew.ContainsKey(u.Serial) && mounts.Contains(assignedTowerCrew[u.Serial])) &&
             !assignedSiegeCrew.ContainsKey(u.Serial) && !FrontierMoatReserved(u));
         var enemyKeep=enemy;
@@ -146,7 +146,7 @@ public sealed unsafe partial class Captain
             !frontierColumn.Contains(u.Serial) && !batteryScreen.Contains(u.Serial) && !breachParty.Contains(u.Serial) &&
             !resourcePatrol.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !GateApproachReserved(u) &&
             !RiderManeuverReserved(u)).ToList();
-        var guards=available.Where(GuardArcher).OrderBy(u=>u.Type==23?0:u.Type==Sling?2:1)
+        var guards=available.Where(GuardArcher).OrderBy(u=>u.Type==Crossbowman?0:u.Type==Sling?2:1)
             .ThenBy(u=>u.Distance(home.X+3,home.Y+3)).ThenBy(u=>u.Serial).Take(quota).ToList();
         // Never send every foot soldier out with the guns. Keep a blocking line
         // behind the gate, in addition to the shooters; leave a field escort too.
@@ -160,10 +160,10 @@ public sealed unsafe partial class Captain
     private void SurveyAssassinOpening(int tick,List<Soldier> troops,List<Building> sites)
     {
         var settlement=sites.Where(b=>b.Owner==enemy.Owner).ToList();
-        int industry=settlement.Count(b=>FrontierResourceBuilding(b) || b.Type==17 || b.Type==26);
+        int industry=settlement.Count(b=>FrontierResourceBuilding(b) || b.Type==Bakery || b.Type==Market);
         enemyIndustryPeak=Math.Max(industry,enemyIndustryPeak);
         int defenders=troops.Count(u=>u.Owner==enemy.Owner && (FieldSoldier(u) || Siege(u.Type)) && u.Distance(enemy.X,enemy.Y)<=62);
-        bool canHire=settlement.Any(b=>b.Type==8 || b.Type==9 || b.Type==108);
+        bool canHire=settlement.Any(b=>b.Type==MercenaryPost || b.Type==StoneBarracks || b.Type==BedouinStockade);
         bool siegeDamage=enemyIndustryPeak-industry>=3 && industry*2<=enemyIndustryPeak &&
             troops.Count(u=>(u.Owner==seat || alliedLords.Contains(u.Owner)) && FieldSoldier(u) && u.Distance(enemy.X,enemy.Y)<=65)>=12;
         // Judge visible hiring sites and lost production. A briefly empty keep
@@ -187,69 +187,69 @@ public sealed unsafe partial class Captain
             RecruitWorkforceEmergency(tick,hud);
             return;
         }
-        int total=frontierRoster.Where(k=>k.Key!=30 && k.Key!=31 && k.Key!=32 && k.Key!=60).Sum(k=>k.Value);
+        int total=frontierRoster.Where(k=>!IsNonCombatSupportUnit(k.Key)).Sum(k=>k.Value);
         int reserve=hud->total_food<20 ? 300 : hud->total_food<40 ? 225 : 160;
-        int fighters=frontierRoster.Where(pair=>pair.Key>=22 && pair.Key<=28 || pair.Key>=70 && pair.Key<=85 &&
-            pair.Key!=71 && pair.Key!=79).Sum(pair=>pair.Value);
+        int fighters=frontierRoster.Where(pair=>pair.Key>=Archer && pair.Key<=Knight || pair.Key>=Bow && pair.Key<=BedouinDemolisher &&
+            pair.Key!=SupportSlave && pair.Key!=BedouinHealer).Sum(pair=>pair.Value);
         // Maintain a small paid garrison when a short truce leaves little cash.
         if(fighters<8 && hud->total_food>=25) reserve=Math.Min(reserve,35);
         if(frontierThreat>=7 && hud->total_food>=25)reserve=Math.Min(reserve,75);
         // Pay for a field piece before spending the entire treasury on infantry.
-        if(frontierThreat<5 && hud->total_food>=25 && Count(counts,24)>0 && freeFieldEngineers>=2 &&
-            Count(frontierRoster,39)+Count(frontierRoster,40)<2) reserve+=240;
+        if(frontierThreat<5 && hud->total_food>=25 && Count(counts,EngineersGuild)>0 && freeFieldEngineers>=2 &&
+            Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet)<2) reserve+=240;
         int paidSupplyReserve=CopperPaidSupplyReserve(hud);
         if(paidSupplyReserve>reserve) reserve=paidSupplyReserve;
         int funds=hud->gold-reserve;
         if(funds<10) return;
         int guard=HomeDefenders(total);
-        bool crossbows=Count(counts,9)>0 && hud->resources[18]>0 && hud->resources[23]>0;
-        int melee=Count(frontierRoster,25)+Count(frontierRoster,27)+Count(frontierRoster,Sword)+Count(frontierRoster,80);
+        bool crossbows=Count(counts,StoneBarracks)>0 && hud->resources[GoodCrossbows]>0 && hud->resources[GoodLeatherArmour]>0;
+        int melee=Count(frontierRoster,Pikeman)+Count(frontierRoster,Swordsman)+Count(frontierRoster,Sword)+Count(frontierRoster,BedouinEunuch);
         // Against visible armour, staff the blocking line while the crossbows are
         // recruiting. Otherwise a productive fletcher can consume every new peasant.
         int wantedLine=Math.Max(3,Math.Min((guard+2)/3,(heavyEnemies+2)/3));
         if(heavyEnemies>=5 && melee<wantedLine && tick%30==0) {
-            if(Count(counts,9)>0 && hud->resources[20]>0 && hud->resources[24]>0 && funds>=20) {
-                RecruitFrontierUnit(tick,hud,(Enums.eChimps)25);return;
+            if(Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 && funds>=20) {
+                RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_PIKEMAN);return;
             }
-            if(Count(counts,108)>0 && funds>=100) {
+            if(Count(counts,BedouinStockade)>0 && funds>=100) {
                 RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH);return;
             }
-            if(Count(counts,8)>0 && funds>=80) {RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sword);return;}
+            if(Count(counts,MercenaryPost)>0 && funds>=80) {RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sword);return;}
         }
-        if(crossbows && Count(frontierRoster,23)<guard &&
+        if(crossbows && Count(frontierRoster,Crossbowman)<guard &&
             (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_XBOWMAN);return;
         }
-        if(Count(counts,108)>0 && frontierLord!=null && frontierLord.Health<frontierLord.MaxHealth &&
-            Count(frontierRoster,79)<2 && funds>110) {
+        if(Count(counts,BedouinStockade)>0 && frontierLord!=null && frontierLord.Health<frontierLord.MaxHealth &&
+            Count(frontierRoster,BedouinHealer)<2 && funds>110) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_HEALER);return;
         }
-        if(Count(counts,24)>0 && Count(frontierRoster,MountedBallista)>0 && Count(frontierRoster,30)<2 &&
+        if(Count(counts,EngineersGuild)>0 && Count(frontierRoster,MountedBallista)>0 && Count(frontierRoster,Engineer)<2 &&
             funds>=35 && (frontierHomeGuard.Count>=4 || frontierThreat>=5)) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER);return;
         }
-        if(tick>=nextEngineerHire && frontierThreat<5 && fighters>=18 && Count(counts,24)>0 &&
-            freeFieldEngineers<3 && Count(frontierRoster,39)+Count(frontierRoster,40)<2 &&
+        if(tick>=nextEngineerHire && frontierThreat<5 && fighters>=18 && Count(counts,EngineersGuild)>0 &&
+            freeFieldEngineers<3 && Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet)<2 &&
             (designatedEngineer==0 || designatedEngineer==seat) && hud->total_food>=35 && hud->gold>=300) {
             if(RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER))
                 nextEngineerHire=tick+100;
             return;
         }
-        if(FrontierShieldCrewNeeded>0 && tick-lastShieldCrewSurvey<=200 && frontierThreat<5 && Count(counts,24)>0 &&
+        if(FrontierShieldCrewNeeded>0 && tick-lastShieldCrewSurvey<=200 && frontierThreat<5 && Count(counts,EngineersGuild)>0 &&
             funds>=100 && hud->total_food>=35 && tick%50==0) {
             if(RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER))
                 FrontierShieldCrewNeeded--;
             return;
         }
         if(RecruitFrontierMoat(tick,hud))return;
-        if(Count(counts,8)==0) {
-            if(Count(counts,9)>0 && hud->resources[(int)Enums.Goods.STORED_BOWS]>0)
+        if(Count(counts,MercenaryPost)==0) {
+            if(Count(counts,StoneBarracks)>0 && hud->resources[GoodBows]>0)
                 RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER);
-            else if(Count(counts,108)>0 && funds>=25)
-                RecruitFrontierUnit(tick,hud,(Enums.eChimps)(funds>=40 && tick%20==0 ? 78 : 82));
+            else if(Count(counts,BedouinStockade)>0 && funds>=25)
+                RecruitFrontierUnit(tick,hud,(Enums.eChimps)(funds>=40 && tick%20==0 ? CamelLancer : BedouinSkirmisher));
             return;
         }
-        int shooters=Count(frontierRoster,23)+Count(frontierRoster,22)+ownMix[0]+ownMix[1];
+        int shooters=Count(frontierRoster,Crossbowman)+Count(frontierRoster,Archer)+ownMix[0]+ownMix[1];
         int type=0;
         // Skirmishers throw replenishing spears but do little in close combat
         // against a column of pikemen and swordsmen. Keep a paid melee reserve.
@@ -258,34 +258,34 @@ public sealed unsafe partial class Captain
             type=Sword;
         else if(shooters<guard && (tick%30!=0 || frontierThreat>=5))
             type=funds>=85 ? Bow : Sling;
-        else if(Count(counts,24)>0 && funds>420 && Count(frontierRoster,30)<(specialty==FrontierLords.Specialty.Siege?12:8))
-            type=30;
+        else if(Count(counts,EngineersGuild)>0 && funds>420 && Count(frontierRoster,Engineer)<(specialty==FrontierLords.Specialty.Siege?12:8))
+            type=Engineer;
         else if(tick%40==0) type=FrontierSupportRecruitType(hud);
-        if(type==0 && Count(counts,9)>0 && hud->resources[20]>0 && hud->resources[24]>0)
-            type=25;
+        if(type==0 && Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0)
+            type=Pikeman;
         // The team leader's chosen focus allocates discretionary recruits after the
         // keep, engineer crew and allied siege escort have had first call on supplies.
         if(type==0 && tick%40==0) {
             if(focus=="mobile" && funds>=80) type=Horse;
             else if(focus=="ranged" && funds>=75) type=Bow;
-            else if(focus=="ranged" && Count(counts,108)>0 && funds>=25) type=82;
-            else if(focus=="heavy" && Count(counts,108)>0 && funds>=40) type=78;
+            else if(focus=="ranged" && Count(counts,BedouinStockade)>0 && funds>=25) type=BedouinSkirmisher;
+            else if(focus=="heavy" && Count(counts,BedouinStockade)>0 && funds>=40) type=CamelLancer;
         }
         if(type==0) {
             if(funds<65) {
                 // A stockade skirmisher carries a shield, the camel lancer can engage armoured troops.
-                if(Count(counts,108)>0 && funds>=40 && Count(frontierRoster,78)<Math.Max(8,frontierFoes/3)) type=78;
-                else if(Count(counts,108)>0 && funds>=25) type=82;
+                if(Count(counts,BedouinStockade)>0 && funds>=40 && Count(frontierRoster,CamelLancer)<Math.Max(8,frontierFoes/3)) type=CamelLancer;
+                else if(Count(counts,BedouinStockade)>0 && funds>=25) type=BedouinSkirmisher;
                 else if(shooters<guard || frontierThreat>=5) type=Sling;
                 else return;
             }
             else if(frontierThreat>=8 && funds>=85 && shooters<guard+16) type=Bow;
             else if(funds>140 && tick%50==0 && ownMix[2]<(specialty==FrontierLords.Specialty.Cavalry?32:12)) type=Horse;
-            else if(Count(counts,108)>0 && Count(frontierRoster,Sapper)<Math.Min(38,8+frontierFoes/4) && tick%30==0) type=Sapper;
-            else if(Count(counts,108)>0 && tick%70==0 && Count(frontierRoster,85)<10) type=85;
+            else if(Count(counts,BedouinStockade)>0 && Count(frontierRoster,Sapper)<Math.Min(38,8+frontierFoes/4) && tick%30==0) type=Sapper;
+            else if(Count(counts,BedouinStockade)>0 && tick%70==0 && Count(frontierRoster,BedouinDemolisher)<10) type=BedouinDemolisher;
             else if(tick%40==0 && ownMix[1]<guard+25) type=paidSupplyReserve>0 && funds<75 ? Sling : Bow;
             else if(assassinOpening && Count(frontierRoster,Assassin)<12 && funds>=80) type=Assassin;
-            else if(Count(counts,108)>0 && Count(frontierRoster,78)<Math.Max(8,fighters/4)) type=78;
+            else if(Count(counts,BedouinStockade)>0 && Count(frontierRoster,CamelLancer)<Math.Max(8,fighters/4)) type=CamelLancer;
             else if(specialty==FrontierLords.Specialty.Cavalry && funds>=85 && ownMix[2]<Math.Max(8,fighters/4)) type=Horse;
             else type=funds>=100 && Count(frontierRoster,Sword)<fighters/3 ? Sword : (paidSupplyReserve>0 && funds<75 ? Sling : Bow);
         }
@@ -317,7 +317,7 @@ public sealed unsafe partial class Captain
                 closeVolleyUntil[u.Serial]<=tick)).ToList();
             foreach(var attacker in threats.OrderBy(u=>closeVolleyTargets.ContainsKey(u.Serial) && closeVolleyTargets[u.Serial]>tick?1:0)
                 .ThenBy(u=>u.Distance(frontierLord.X,frontierLord.Y)).ThenBy(u=>u.Health).ThenBy(u=>u.Serial)) {
-                var bow=eligible.Where(u=>u.Distance(attacker.X,attacker.Y)<=18).OrderByDescending(u=>u.Type==23)
+                var bow=eligible.Where(u=>u.Distance(attacker.X,attacker.Y)<=18).OrderByDescending(u=>u.Type==Crossbowman)
                     .ThenBy(u=>u.Distance(attacker.X,attacker.Y)).ThenBy(u=>u.Serial).Take(8).ToList();
                 if(bow.Count<3)continue;
                 Order(tick,"Castle close volley",bow,attacker.X,attacker.Y,new[]{attacker.Id});
@@ -330,7 +330,7 @@ public sealed unsafe partial class Captain
         // A wounded lord can withdraw behind surviving defenders. Prefer a safe
         // home or allied keep and avoid sending him toward the opposing siege.
         var havens=buildings.Where(b=>(b.Owner==seat || frontierBuilders.Contains(b.Owner)) &&
-                (b.Type>=40 && b.Type<=44 || TeamEnclosure.Gate(b.Type)))
+                (IsKeep(b.Type) || TeamEnclosure.Gate(b.Type)))
             .Select(b=>new[]{b.X+3,b.Y+3}).Concat(guards.Select(u=>new[]{u.X,u.Y}))
             .Where(pos=>frontierLord.Distance(pos[0],pos[1])>=8 && frontierLord.Distance(pos[0],pos[1])<=90)
             .Where(pos=>enemies.All(u=>u.Distance(pos[0],pos[1])>=12))
@@ -353,13 +353,15 @@ public sealed unsafe partial class Captain
 
     // Reproduce the normal selection, engineer build button and placement gesture.
     // The native build can still fail because of gold, space, range or a lost crew.
+    // Low-level DLL_TroopSelection cursor-selection hooks remain here (parallel to
+    // Shared/Game/TroopOrder.cs); all GameAction and MapAction calls route through PlayerOrders.
     private bool AdvanceSiegePlacement(int tick,E.PlayStateReturnData* hud)
     {
         if(siegeCrew==null) return false;
         int phase=tick-placementTick;
         fixed(int* group=siegeCrew) {
             if(phase==0) {
-                E.DLL_GameAction((int)Enums.GameActionCommand.CloseTroopsPanel,0,0,0);
+                playerOrders.CloseTroopsPanel();
                 E.DLL_TroopSelection(1,false,false,0,null,false,false,0,null,10,10,false,siegeCrew.Length,group);
             }
             if(phase==1 || phase==2)
@@ -367,12 +369,12 @@ public sealed unsafe partial class Captain
             if(siegeBuild==Enums.GameActionCommand.Troops_AttackHere) {
                 if(phase==2) {MouseX=siegeX;MouseY=siegeY;}
                 if(phase==4) {
-                    E.DLL_GameAction((int)Enums.GameActionCommand.Troops_ChangeStance,-1,(int)Enums.eMappers.MAPPER_STANCE_STAND,0);
+                    playerOrders.SetTroopStance(Enums.eMappers.MAPPER_STANCE_STAND);
                     if(siegeRecharge) {
-                        E.DLL_GameAction((int)Enums.GameActionCommand.AmmoRecharge,0,0,0);
+                        playerOrders.RechargeSiegeAmmo();
                         nextAmmoCheck=tick+1200;
                     }
-                    E.DLL_GameAction((int)Enums.GameActionCommand.Troops_AttackHere,0,0,0);
+                    playerOrders.OrderAttackHere();
                 }
                 if(phase==5 || phase==8)E.DLL_TroopSelection(0,false,false,0,null,false,false,0,null,220,220,false,0,null);
                 if(phase==6 || phase==7)E.DLL_TroopSelection(0,phase==6,phase==7,0,null,false,false,0,null,220,220,false,0,null);
@@ -380,7 +382,7 @@ public sealed unsafe partial class Captain
                 return true;
             }
             if(phase==4) {
-                siegeMapper=E.DLL_GameAction((int)siegeBuild,0,0,0);
+                siegeMapper=playerOrders.RequestSiegeBuild(siegeBuild);
                 if(siegeMapper<=0) {
                     if(siegeBuild==Enums.GameActionCommand.EngBuild_Catapult || siegeBuild==Enums.GameActionCommand.EngBuild_Trebuchet)
                         Log(tick,"Native siege build command unavailable after crew selection; waiting before retry.");
@@ -390,9 +392,9 @@ public sealed unsafe partial class Captain
             }
             if(phase==6) {
                 LogEstateOrder(tick,hud,"siege equipment",siegeMapper,siegeX,siegeY,"crew deployment site");
-                E.DLL_StartMapAction(siegeMapper);
+                playerOrders.BeginMapTool((Enums.eMappers)siegeMapper);
             }
-            if(phase>=8 && phase<=10) E.DLL_MapAction(siegeMapper,siegeX,siegeY,0,seat,true,false,phase-7);
+            if(phase>=8 && phase<=10) playerOrders.StepMapTool((Enums.eMappers)siegeMapper,siegeX,siegeY,phase-7);
             if(phase>=13) {siegeCrew=null;siegeRecharge=false; MouseX=MouseY=-1;}
         }
         return true;
@@ -412,7 +414,7 @@ public sealed unsafe partial class Captain
         if(batteryChosen>0 && (batteryChosen>tick || frontierMarching || screenRoute!=null || batteryScreen.Count>0))return true;
         var forts=sites.Where(b=>b.Owner==keep.Owner && (TeamEnclosure.Tower(b.Type) || TeamEnclosure.Gate(b.Type))).ToList();
         if(forts.Count==0)return false;
-        bool heavyTowers=forts.Any(f=>f.Type==77 || f.Type==78);
+        bool heavyTowers=forts.Any(f=>f.Type==SquareTower || f.Type==RoundTower);
         int standOff=heavyTowers?74:54;
         int best=int.MaxValue,bx=0,by=0;
         for(int dx=-104;dx<=104;dx+=8)for(int dy=-104;dy<=104;dy+=8) {
@@ -444,7 +446,7 @@ public sealed unsafe partial class Captain
     private bool OperateBattery(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud)
     {
         if(peaceActive || frontierThreat>=Math.Max(7,frontierHomeGuard.Count/2))return false;
-        var guns=ours.Where(u=>u.Type==39 || u.Type==40).OrderBy(u=>u.Serial).ToList();
+        var guns=ours.Where(u=>u.Type==FieldCatapult || u.Type==FieldTrebuchet).OrderBy(u=>u.Serial).ToList();
         var live=new HashSet<uint>(ours.Select(u=>u.Serial));
         if(pendingSiegeBuilders!=null) {
             var built=guns.FirstOrDefault(g=>g.Type==pendingSiegeType && g.Distance(pendingSiegeX,pendingSiegeY)<=5 && !staffedSiegePieces.Contains(g.Serial));
@@ -467,7 +469,7 @@ public sealed unsafe partial class Captain
                 assignedSiegeCrew.Remove(serial);
             else crewBusyUntil[serial]=tick+3000;
         }
-        var crew=ours.Where(u=>u.Type==30 && !assignedSiegeCrew.ContainsKey(u.Serial) && EngineerAvailable(u,tick) &&
+        var crew=ours.Where(u=>u.Type==Engineer && !assignedSiegeCrew.ContainsKey(u.Serial) && EngineerAvailable(u,tick) &&
             (!assignedTowerCrew.ContainsKey(u.Serial) || !ours.Any(g=>g.Type==MountedBallista && g.Serial==assignedTowerCrew[u.Serial]))).ToList();
         if(designatedEngineer>0 && designatedEngineer!=seat && guns.Count==0)return false;
         if(tick<nextSiteReview && guns.Count==0)return false;
@@ -529,7 +531,7 @@ public sealed unsafe partial class Captain
             // mapper. Complete its ordinary ground right-click after selection.
             siegeCrew=new[]{piece.Id};siegeX=target.X+3;siegeY=target.Y+3;placementTick=tick;
             siegeBuild=Enums.GameActionCommand.Troops_AttackHere;
-            siegeRecharge=hud->resources[(int)Enums.Goods.STORED_STONE_BLOCKS]>=10 && tick>=nextAmmoCheck;
+            siegeRecharge=hud->resources[GoodStone]>=10 && tick>=nextAmmoCheck;
             Log(tick,"Bombard fortification: native attack-here with "+piece.Type+" at "+siegeX+","+siegeY+"; target health "+target.Health+".");
             AdvanceSiegePlacement(tick,hud);
             siegeFireReview[piece.Serial]=tick+1800;nextBombard=tick+100;return true;
@@ -568,7 +570,7 @@ public sealed unsafe partial class Captain
             if(place!=null) {
                 int x=place[0],y=place[1];
                 foreach(var man in builders)crewBusyUntil[man.Serial]=tick+700;
-                pendingSiegeBuilders=builders.Select(u=>u.Serial).ToList();pendingSiegeType=39;
+                pendingSiegeBuilders=builders.Select(u=>u.Serial).ToList();pendingSiegeType=FieldCatapult;
                 pendingSiegeX=x;pendingSiegeY=y;pendingSiegeTick=tick;
                 siegeCrew=builders.Select(u=>u.Id).ToArray();siegeX=x;siegeY=y;placementTick=tick;
                 siegeBuild=Enums.GameActionCommand.EngBuild_Catapult;AdvanceSiegePlacement(tick,hud);nextBattery=tick+2400;
@@ -609,7 +611,7 @@ public sealed unsafe partial class Captain
             // Keep mobile artillery one verified waypoint behind its screen.
             // Its engineers stay assigned while the native piece moves.
             var follow=screenRoute[Math.Max(0,screenLeg-1)];
-            var mobile=guns.FirstOrDefault(g=>g.Type==39 && g.Distance(follow[0],follow[1])>8 &&
+            var mobile=guns.FirstOrDefault(g=>g.Type==FieldCatapult && g.Distance(follow[0],follow[1])>8 &&
                 assignedSiegeCrew.Count(pair=>pair.Value==g.Serial)>=2);
             if(mobile!=null && tick>=nextBattery && (screenLeg>0 || escorts.Count(u=>u.Distance(follow[0],follow[1])<=10)>=quorum)) {
                 if(MoveBatteryPiece(tick,mobile,follow[0],follow[1]))return true;
@@ -621,8 +623,8 @@ public sealed unsafe partial class Captain
         // Catapults are mobile; trebuchets must be built at the final firing site.
         // Give available engineers a turn to advance and assemble a stationary
         // battery even while a mobile catapult is still on a long approach.
-        foreach(var gun in guns.Where(g=>g.Type==39 && g.Distance(batteryX,batteryY)>10 &&
-            (crew.Count<3 || guns.Any(u=>u.Type==40) || (tick/1800)%2==0))) {
+        foreach(var gun in guns.Where(g=>g.Type==FieldCatapult && g.Distance(batteryX,batteryY)>10 &&
+            (crew.Count<3 || guns.Any(u=>u.Type==FieldTrebuchet) || (tick/1800)%2==0))) {
             List<int[]> route;
             if(!mobileBatteryRoute.TryGetValue(gun.Serial,out route)) {
                 route=FindGateRoute(gun.X,gun.Y,batteryX,batteryY,sites.Where(b=>b.Owner==enemy.Owner &&
@@ -639,7 +641,7 @@ public sealed unsafe partial class Captain
         var near=crew.Where(u=>u.Distance(batteryX,batteryY)<13).OrderBy(u=>u.Distance(batteryX,batteryY)).ThenBy(u=>u.Serial).ToList();
         int range=sites.Where(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)))
             .Select(b=>ShotDistance(batteryX,batteryY,b.X+3,b.Y+3)).DefaultIfEmpty(100).Min();
-        bool trebuchet=range>54 || guns.Any(g=>g.Type==39);
+        bool trebuchet=range>54 || guns.Any(g=>g.Type==FieldCatapult);
         int needed=trebuchet?3:2;
         if(near.Count>=needed) {
             var builders=near.Take(needed).ToList();
@@ -647,7 +649,7 @@ public sealed unsafe partial class Captain
             if(pad!=null) {
                 int x=pad[0],y=pad[1];
                 foreach(var man in builders)crewBusyUntil[man.Serial]=tick+700;
-                pendingSiegeBuilders=builders.Select(u=>u.Serial).ToList();pendingSiegeType=trebuchet?40:39;
+                pendingSiegeBuilders=builders.Select(u=>u.Serial).ToList();pendingSiegeType=trebuchet?FieldTrebuchet:FieldCatapult;
                 pendingSiegeX=x;pendingSiegeY=y;pendingSiegeTick=tick;
                 siegeCrew=builders.Select(u=>u.Id).ToArray();siegeX=x;siegeY=y;placementTick=tick;
                 siegeBuild=trebuchet?Enums.GameActionCommand.EngBuild_Trebuchet:Enums.GameActionCommand.EngBuild_Catapult;
@@ -671,7 +673,7 @@ public sealed unsafe partial class Captain
         if(tick<peaceEndTick)return false;
         if(tick>=nextOutpostSurvey) {
             nextOutpostSurvey=tick+1400;resourceUndefended=0;
-            var industry=sites.Where(b=>b.Owner==seat && (b.Type==5 || b.Type==20 || b.Type==30 || b.Type==32)
+            var industry=sites.Where(b=>b.Owner==seat && FrontierResourceBuilding(b)
                 && Math.Max(Math.Abs(home.X-b.X),Math.Abs(home.Y-b.Y))>28).ToList();
             var danger=foes.Where(u=>FieldSoldier(u) || Siege(u.Type)).ToList();
             var hub=industry.Select(b=>new {site=b, value=industry.Count(k=>Math.Max(Math.Abs(k.X-b.X),Math.Abs(k.Y-b.Y))<24),
@@ -682,7 +684,7 @@ public sealed unsafe partial class Captain
         }
         if(resourceUndefended==0) {resourcePatrol.Clear();return false;}
         var forts=sites.Where(CastleOwnFort).ToList();
-        var patrol=ours.Where(u=>(Ranged(u.Type)||u.Type==25) && !frontierColumn.Contains(u.Serial) &&
+        var patrol=ours.Where(u=>(Ranged(u.Type)||u.Type==Pikeman) && !frontierColumn.Contains(u.Serial) &&
                 !frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !castlePosting.Contains(u.Serial) &&
                 !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) && !towerWatch.Contains(u.Serial) &&
                 !batteryScreen.Contains(u.Serial) && !FrontierSupportReserved(u) && !GateApproachReserved(u) &&
@@ -776,8 +778,8 @@ public sealed unsafe partial class Captain
     private bool ProtectOwnBattery(int tick,List<Soldier> ours,List<Soldier> foes)
     {
         if(peaceActive)return false;
-        var train=ours.Where(u=>(u.Type==30 || u.Type==39 || u.Type==40) && u.Distance(home.X,home.Y)>55)
-            .OrderByDescending(u=>u.Type!=30).ThenBy(u=>u.Distance(enemy.X,enemy.Y)).ThenBy(u=>u.Serial).FirstOrDefault();
+        var train=ours.Where(u=>(u.Type==Engineer || u.Type==FieldCatapult || u.Type==FieldTrebuchet) && u.Distance(home.X,home.Y)>55)
+            .OrderByDescending(u=>u.Type!=Engineer).ThenBy(u=>u.Distance(enemy.X,enemy.Y)).ThenBy(u=>u.Serial).FirstOrDefault();
         if(frontierThreat>=8 || coverOwner>0) {batteryScreen.Clear();screeningUntil=0;batteryFormationReady=false;return false;}
         if(train==null) {
             if(tick>=screeningUntil)batteryScreen.Clear();

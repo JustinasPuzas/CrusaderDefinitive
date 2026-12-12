@@ -32,51 +32,51 @@ public sealed unsafe partial class Captain
         lastStoneSurvey=tick;
         nextStoneReview=tick+1200;
         int pending=curtain==null ? 0 : curtain.Where(p=>!p.Confirmed)
-            .Sum(p=>p.Mapper==25 ? 1 : p.Mapper==27 ? 6 : p.Mapper==113 ? 35 : 10);
+            .Sum(p=>p.Mapper==WallMapper ? 1 : p.Mapper==StairMapper ? 6 : p.Mapper==SquareTowerMapper ? 35 : 10);
         pending+=FrontierResourceStoneDemand;
         if(frontierEarlyPost!=null)pending+=frontierEarlyPost.Where(p=>!p.Confirmed)
-            .Sum(p=>p.Mapper==(int)Enums.eMappers.MAPPER_TOWER4 ? 35 : p.Mapper==27 ? 6 : 1);
+            .Sum(p=>p.Mapper==SquareTowerMapper ? 35 : p.Mapper==StairMapper ? 6 : 1);
         bool repairs=allyDefenses.Values.Any(a=>a.Helping);
-        frontierStoneTarget=StoneRequirement(pending,repairs,Count(frontierRoster,39)+Count(frontierRoster,40));
-        if(hud->resources[4]<frontierStoneTarget/2 && pending>0) {
+        frontierStoneTarget=StoneRequirement(pending,repairs,Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet));
+        if(hud->resources[GoodStone]<frontierStoneTarget/2 && pending>0) {
             if(stoneShortSince==0)stoneShortSince=tick;
         } else stoneShortSince=0;
         int extra=stoneShortSince>0 && tick-stoneShortSince>=6000 ? 2 : 0;
         int capacity=Math.Max(1,hud->population/22);
         int basic=specialty==FrontierLords.Specialty.Siege ? 4 : 3;
         frontierQuarryGoal=Math.Min(capacity,basic+extra+2*growthStage);
-        var quarries=own.Where(b=>b.Type==20).ToList();
+        var quarries=own.Where(b=>b.Type==Quarry).ToList();
         var oxService=QuarryOxService(own);
-        frontierOxGoal=own.Count(b=>b.Type==4)+quarries.Sum(b=>Math.Max(0,QuarryOxNeed(b,own)-Count(oxService,b.Id)));
+        frontierOxGoal=own.Count(b=>b.Type==OxTether)+quarries.Sum(b=>Math.Max(0,QuarryOxNeed(b,own)-Count(oxService,b.Id)));
         if(tick>=nextStoneSiteRefresh) {
             stoneSiteTries.Clear();nextStoneSiteRefresh=tick+24000;
         }
-        Log(tick,"Stone supply "+hud->resources[4]+"/"+frontierStoneTarget+
-            ", quarries "+quarries.Count+", ox tethers "+own.Count(b=>b.Type==4)+".");
+        Log(tick,"Stone supply "+hud->resources[GoodStone]+"/"+frontierStoneTarget+
+            ", quarries "+quarries.Count+", ox tethers "+own.Count(b=>b.Type==OxTether)+".");
     }
 
     private int FrontierSupplyGoal(Plan plan,int normal)
     {
         if(frontierName==null)return normal;
         if(plan.Type==Hunter)return SettlementBuildPolicy.HuntingGoal(normal,localDeer,hunterAvailable);
-        if(plan.Type==20)return frontierQuarryGoal;
-        if(plan.Type==4)return frontierOxGoal;
+        if(plan.Type==Quarry)return frontierQuarryGoal;
+        if(plan.Type==OxTether)return frontierOxGoal;
         return normal;
     }
 
     private bool StoneIndustryAffordable(Plan plan,E.PlayStateReturnData* hud)
     {
-        if(frontierName==null || plan.Type!=20 && plan.Type!=4)return true;
+        if(frontierName==null || plan.Type!=Quarry && plan.Type!=OxTether)return true;
         if(frontierThreat>=6)return false;
         // Establish the first export chain before imposing the expansion budget.
         // Workers arrive over time, so a temporarily empty peasant pool cannot
         // prevent the settlement from constructing its first productive industry.
-        if(plan.Type==20 && hud->resources[2]<20)return false;
-        if(plan.Type==4 && hud->resources[2]<5)return false;
-        if(plan.Type==20 && Count(counts,20)<2)return hud->gold>60;
-        if(plan.Type==4 && Count(counts,4)<2*Count(counts,20))return hud->gold>20;
-        return hud->total_food>=20 && hud->gold>(plan.Type==20?300:100) &&
-            hud->peasants_available_for_troops>=(plan.Type==20?3:1);
+        if(plan.Type==Quarry && hud->resources[GoodWood]<20)return false;
+        if(plan.Type==OxTether && hud->resources[GoodWood]<5)return false;
+        if(plan.Type==Quarry && Count(counts,Quarry)<2)return hud->gold>60;
+        if(plan.Type==OxTether && Count(counts,OxTether)<2*Count(counts,Quarry))return hud->gold>20;
+        return hud->total_food>=20 && hud->gold>(plan.Type==Quarry?300:100) &&
+            hud->peasants_available_for_troops>=(plan.Type==Quarry?3:1);
     }
 
     private struct QuarryCandidate
@@ -86,7 +86,7 @@ public sealed unsafe partial class Captain
 
     private StoneHaulSurvey SurveyStoneHaul(List<Building> buildings)
     {
-        var stores=buildings.Where(b=>b.Owner==seat && b.Type==10).ToList();
+        var stores=buildings.Where(b=>b.Owner==seat && b.Type==Stockpile).ToList();
         var gates=buildings.Where(b=>TeamEnclosure.Gate(b.Type) &&
             (b.Owner==seat || alliedLords.Contains(b.Owner)) && !closedWorkerGates.ContainsKey(b.Id)).ToList();
         return new StoneHaulSurvey(mineralTerrain,
@@ -117,14 +117,14 @@ public sealed unsafe partial class Captain
         if(ground.structure_layer!=0 || TeamEnclosure.Wall(ground) ||
             (ground.logic_layer&(MoatFlag|PlannedMoatFlag))!=0 || FrontierMineralReserved(plan.Type,x,y))return false;
         why="no matching local resource";
-        if(plan.Type==20 && (ground.town_stone_value<=0 || (ground.logic_layer&StoneHaulSurvey.StoneFlag)==0))
+        if(plan.Type==Quarry && (ground.town_stone_value<=0 || (ground.logic_layer&StoneHaulSurvey.StoneFlag)==0))
             return false;
         why="no owned stockpile for stone haul";
-        var store=own.Where(b=>b.Type==10).OrderBy(b=>SupportDistance(x,y,b.X,b.Y)).FirstOrDefault();
+        var store=own.Where(b=>b.Type==Stockpile).OrderBy(b=>SupportDistance(x,y,b.X,b.Y)).FirstOrDefault();
         if(store==null)return false;
         int distance=SupportDistance(home.X,home.Y,x,y);
         why="keep distance "+distance+", stockpile "+store.Id+" at distance "+SupportDistance(x,y,store.X,store.Y)+
-            (plan.Type==20 ? ", mineral deposit, surveyed quarry footprint and haul route" :
+            (plan.Type==Quarry ? ", mineral deposit, surveyed quarry footprint and haul route" :
                 ", surveyed ox tether footprint and haul route");
         return true;
     }
@@ -164,7 +164,7 @@ public sealed unsafe partial class Captain
     {
         int tick=Count(lastTrial,plan.Type);
         if(tick<Count(mineralRetryAfter,plan.Type))return false;
-        if(plan.Type==20) {
+        if(plan.Type==Quarry) {
             var survey=SurveyStoneHaul(buildings);
             int qx,qy;
             if(SelectQuarrySite(home,cells,survey,(px,py)=>StoneHaulCandidate(plan,buildings,px,py),out qx,out qy)) {
@@ -174,7 +174,7 @@ public sealed unsafe partial class Captain
             mineralRetryAfter[plan.Type]=tick+1200;
             return false;
         }
-        const int half=2;
+        int half=plan.Type==IronMine?2:3;
         foreach(int cell in cells) {
             int key=plan.Type*640000+cell;
             if(Count(stoneSiteTries,key)>=2)continue;
@@ -204,7 +204,7 @@ public sealed unsafe partial class Captain
 
     private int QuarryOxNeed(Building quarry,List<Building> own)
     {
-        int distance=own.Where(b=>b.Type==10).Select(b=>SupportDistance(b.X,b.Y,quarry.X,quarry.Y))
+        int distance=own.Where(b=>b.Type==Stockpile).Select(b=>SupportDistance(b.X,b.Y,quarry.X,quarry.Y))
             .DefaultIfEmpty(SupportDistance(home.X,home.Y,quarry.X,quarry.Y)).Min();
         // Native 30,000-tick trials delivered192/180 stone with three handlers
         // versus144/120 with two at short/long haul distances. The fourth had a
@@ -216,8 +216,8 @@ public sealed unsafe partial class Captain
     private Dictionary<int,int> QuarryOxService(List<Building> own)
     {
         var result=new Dictionary<int,int>();
-        var quarries=own.Where(b=>b.Type==20).ToList();
-        foreach(var tether in own.Where(b=>b.Type==4)) {
+        var quarries=own.Where(b=>b.Type==Quarry).ToList();
+        foreach(var tether in own.Where(b=>b.Type==OxTether)) {
             var nearest=quarries.Where(b=>SupportDistance(tether.X,tether.Y,b.X,b.Y)<=16)
                 .OrderBy(b=>SupportDistance(tether.X,tether.Y,b.X,b.Y)).ThenBy(b=>b.Id).FirstOrDefault();
             if(nearest!=null)result[nearest.Id]=Count(result,nearest.Id)+1;
@@ -227,7 +227,7 @@ public sealed unsafe partial class Captain
 
     private bool FrontierMineralReserved(int type,int x,int y)
     {
-        if(frontierName==null || type==5 || type==20)return false;
+        if(frontierName==null || type==IronMine || type==Quarry)return false;
         // Leave the resource patch and its building footprint available to mines.
         for(int dx=-3;dx<=3;dx++)for(int dy=-3;dy<=3;dy++) {
             if(!GameWorld.ContainsCoordinate(x+dx,y+dy))continue;
@@ -243,7 +243,7 @@ public sealed unsafe partial class Captain
     {
         x=y=0;
         var service=QuarryOxService(own);
-        var quarries=own.Where(b=>b.Type==20)
+        var quarries=own.Where(b=>b.Type==Quarry)
             .Select(b=>new {site=b,served=Count(service,b.Id),need=oxNeed(b)})
             .Where(b=>b.served<b.need).OrderBy(b=>(double)b.served/b.need).ThenBy(b=>b.site.Id).ToList();
         foreach(var quarry in quarries)
@@ -251,7 +251,7 @@ public sealed unsafe partial class Captain
             if(Math.Abs(dx)!=radius && Math.Abs(dy)!=radius)continue;
             int px=quarry.site.X+dx,py=quarry.site.Y+dy;
             if(!GameWorld.ContainsCoordinate(px,py) || mineralReserved(px,py) || reserved(px,py))continue;
-            var nearest=own.Where(b=>b.Type==20).OrderBy(b=>SupportDistance(px,py,b.X,b.Y)).ThenBy(b=>b.Id).First();
+            var nearest=own.Where(b=>b.Type==Quarry).OrderBy(b=>SupportDistance(px,py,b.X,b.Y)).ThenBy(b=>b.Id).First();
             if(nearest.Id!=quarry.site.Id)continue;
             if(candidateAllowed!=null && !candidateAllowed(px,py) || !survey.Tether(px,py,quarry.site))continue;
             x=px;y=py;return true;
@@ -264,7 +264,7 @@ public sealed unsafe partial class Captain
         var survey=SurveyStoneHaul(buildings);
         int ox,oy;
         if(!SelectOxTetherSite(own,survey,
-            (px,py)=>FrontierMineralReserved(4,px,py),
+            (px,py)=>FrontierMineralReserved(OxTether,px,py),
             (px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py),
             (px,py)=>StoneHaulCandidate(plan,buildings,px,py),
             q=>QuarryOxNeed(q,own),out ox,out oy))return false;
@@ -274,18 +274,17 @@ public sealed unsafe partial class Captain
 
     private const int FrontierWoodReserve=200;
     private int forgeCount,allyIronBuffer;
-    private readonly int[] marketRequests=new int[25];
+    private readonly int[] marketRequests=new int[(int)Goods.Count];
 
     private void SurveyFrontierMarket(List<Building> own,E.PlayStateReturnData* hud)
     {
         if(frontierName==null)return;
-        forgeCount=own.Count(b=>b.Type==(int)Enums.eStructs.STRUCT_ARMOURERS_WORKSHOP ||
-            b.Type==(int)Enums.eStructs.STRUCT_BLACKSMITHS_WORKSHOP);
+        forgeCount=own.Count(b=>b.Type==Armourer || b.Type==Blacksmith);
         Array.Clear(marketRequests,0,marketRequests.Length);
         foreach(int id in alliedLords) {
             if(hud->lord_alive[id-1]==0 || hud->teams[seat-1]<=0 || hud->teams[id-1]!=hud->teams[seat-1])continue;
             int good=hud->skirmish_player_requesting_type[id];
-            if(good>=1 && good<25)marketRequests[good]+=Math.Max(0,Math.Min(25,(int)hud->skirmish_player_requesting_amount[id]));
+            if(good>(int)Goods.STORED_NULL && good<(int)Goods.Count)marketRequests[good]+=Math.Max(0,Math.Min(25,(int)hud->skirmish_player_requesting_amount[id]));
         }
     }
 
@@ -293,7 +292,7 @@ public sealed unsafe partial class Captain
     {
         int forges=5*forgeCount;
         if(forgingForTeam)forges=Math.Max(10,forges);
-        return forges+allyIronBuffer+marketRequests[(int)Goods.STORED_IRON_INGOTS];
+        return forges+allyIronBuffer+marketRequests[GoodIron];
     }
 
     private int MarketBatch(E.PlayStateReturnData* hud,int good)
@@ -308,8 +307,8 @@ public sealed unsafe partial class Captain
         int foodFloor=Math.Max(FrontierBreadTarget(frontierName,baseTarget,hud->population),hud->population);
         if(frontierThreat>=5)foodFloor+=Math.Max(20,hud->population/3);
         int request=0,best=0,surplus=0;
-        for(int good=10;good<=13;good++)request+=marketRequests[good];
-        for(int good=10;good<=13;good++) {
+        for(int good=GoodBread;good<=GoodFruit;good++)request+=marketRequests[good];
+        for(int good=GoodBread;good<=GoodFruit;good++) {
             int free=hud->resources[good]-marketRequests[good]-5;
             int batch=MarketBatch(hud,good);
             if(free>=batch && free>surplus && hud->total_food>=foodFloor+request+batch) {best=good;surplus=free;}
@@ -319,21 +318,20 @@ public sealed unsafe partial class Captain
 
     private void ExportFrontierSurplus(E.PlayStateReturnData* hud)
     {
-        if(frontierName==null || Count(counts,26)==0)return;
-        int iron=(int)Goods.STORED_IRON_INGOTS,wood=(int)Goods.STORED_WOOD_PLANKS;
-        if(CanExport(hud,iron,FrontierIronReserve()))playerOrders.Sell((Goods)iron);
-        if(CanExport(hud,wood,FrontierWoodReserve+marketRequests[wood]))playerOrders.Sell((Goods)wood);
+        if(frontierName==null || Count(counts,Market)==0)return;
+        if(CanExport(hud,GoodIron,FrontierIronReserve()))playerOrders.Sell(Goods.STORED_IRON_INGOTS);
+        if(CanExport(hud,GoodWood,FrontierWoodReserve+marketRequests[GoodWood]))playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
         int food=SurplusFood(hud);
         if(food!=0)playerOrders.Sell((Goods)food);
     }
 
     private bool TradeFrontierStone(int tick,E.PlayStateReturnData* hud)
     {
-        if(frontierName==null || Count(counts,26)==0 || tick<nextStoneTrade)return false;
-        int stone=hud->resources[4],target=frontierStoneTarget;
+        if(frontierName==null || Count(counts,Market)==0 || tick<nextStoneTrade)return false;
+        int stone=hud->resources[GoodStone],target=frontierStoneTarget;
         bool foodEmergency=hud->total_food<25 && hud->gold<160;
-        int liquidReserve=target+marketRequests[4];
-        if(CanExport(hud,4,liquidReserve+(foodEmergency ? 0 : 10))) {
+        int liquidReserve=target+marketRequests[GoodStone];
+        if(CanExport(hud,GoodStone,liquidReserve+(foodEmergency ? 0 : 10))) {
             playerOrders.Sell(Goods.STORED_STONE_BLOCKS);nextStoneTrade=tick+300;return true;
         }
         bool postPaid=peaceActive && frontierEarlyPost!=null && frontierEarlyPost.All(site=>site.Confirmed);
@@ -342,7 +340,7 @@ public sealed unsafe partial class Captain
         if(stone>=target-5 || hud->total_food<30 || hud->popularity<50 ||
             postPaid && stone>=15 && hud->gold<1500)return false;
         int reserve=StoneCashReserve(peaceActive,hud->population,hud->total_food,frontierThreat);
-        if(peaceActive && (Count(counts,22)==0 || Count(counts,17)<2))reserve=Math.Max(reserve,900);
+        if(peaceActive && (Count(counts,Inn)==0 || Count(counts,Bakery)<2))reserve=Math.Max(reserve,900);
         if(peaceActive && shared!=null && ringStage>0) {
             // The first firing post has already been paid for. Finance the long
             // curtain from domestic deliveries until there is also money for the army.
@@ -353,7 +351,7 @@ public sealed unsafe partial class Captain
             reserve=Math.Max(reserve,1500+hud->population*8);
         if(resourcePerimeter!=null && FrontierResourceStoneDemand>0 && frontierThreat==0)
             reserve=Math.Max(reserve,ResourceArmyCashReserve(hud));
-        if(hud->gold>reserve+Math.Max(100,(int)hud->trade_buy_costs[(int)Goods.STORED_STONE_BLOCKS]) &&
+        if(hud->gold>reserve+Math.Max(100,(int)hud->trade_buy_costs[GoodStone]) &&
             TryBuyFrontierGoods(hud,Goods.STORED_STONE_BLOCKS,reserve)) {
             nextStoneTrade=tick+300;
             if(tick-lastStoneTradeLog>=2400) {
@@ -374,11 +372,11 @@ public sealed unsafe partial class Captain
     {
         if(workshopOpened==0)return false;
         int age=tick-workshopOpened;
-        if(age==3 && hud->in_structure_type==12 && ownFletchers.Contains(hud->in_structure) &&
-            hud->weapon_being_made_next!=(int)Goods.STORED_CROSSBOWS)
-            E.DLL_GameAction((int)Enums.GameActionCommand.SetNextWeaponMade,hud->in_structure,(int)Goods.STORED_CROSSBOWS,0);
+        if(age==3 && hud->in_structure_type==Fletcher && ownFletchers.Contains(hud->in_structure) &&
+            hud->weapon_being_made_next!=GoodCrossbows)
+            playerOrders.SetNextWeaponMade(hud->in_structure,Goods.STORED_CROSSBOWS);
         if(age>=6) {
-            E.DLL_SetAppMode((int)Enums.AppModes.APP_MODE_MAIN_GAME,0);
+            playerOrders.CloseBuilding();
             workshopOpened=0;
         }
         return true;
@@ -387,12 +385,11 @@ public sealed unsafe partial class Captain
     private bool CheckFletcher(int tick,List<Building> own,E.PlayStateReturnData* hud)
     {
         if(frontierName==null || tick<nextWorkshopAudit || orderPhase!=0 || drawing!=null || closeKeep!=0 ||
-            hud->resources[18]>=20 || frontierThreat>=6)return false;
+            hud->resources[GoodCrossbows]>=20 || frontierThreat>=6)return false;
         nextWorkshopAudit=tick+2200;
-        ownFletchers=new HashSet<int>(own.Where(b=>b.Type==12).Select(b=>b.Id));
+        ownFletchers=new HashSet<int>(own.Where(b=>b.Type==Fletcher).Select(b=>b.Id));
         if(ownFletchers.Count==0)return false;
-        E.DLL_GameAction((int)Enums.GameActionCommand.SelectBuildingType,12,0,0);
-        E.DLL_SetAppMode((int)Enums.AppModes.APP_MODE_IN_BUILDING,(int)Enums.InBuildingModes.INSIDE_FLETCHERS_WORKSHOP);
+        playerOrders.OpenBuilding(Enums.eStructs.STRUCT_FLETCHERS_WORKSHOP,Enums.InBuildingModes.INSIDE_FLETCHERS_WORKSHOP);
         workshopOpened=tick;return true;
     }
 
@@ -492,9 +489,9 @@ public sealed unsafe partial class Captain
         // every other timber-consuming build (ordinary or castle-service) must leave >= 40 wood,
         // and while Copper still lacks its first mercenary post before first hire, non-recruiting
         // builds also preserve the post's native wood cost so recovery reaches a legal build.
-        if(existingCount==0 && (type==3 || type==19 || type==26))return true;
+        if(existingCount==0 && (type==Woodcutter || type==Granary || type==Market))return true;
         int floor=CopperTimberFloor;
-        if(needsFirstPost && !(existingCount==0 && (type==8 || type==108)))
+        if(needsFirstPost && !(existingCount==0 && (type==MercenaryPost || type==BedouinStockade)))
             floor+=CopperMissingRecruitWoodCost(true);
         return wood-woodCost>=floor;
     }
@@ -503,34 +500,34 @@ public sealed unsafe partial class Captain
     {
         if(frontierName!="The Copper Rider")return true;
         bool protectedWindow=CopperTimberProtected(hud->game_time);
-        bool needsFirstPost=!firstRegularHireObserved && Count(counts,8)==0;
+        bool needsFirstPost=!firstRegularHireObserved && Count(counts,MercenaryPost)==0;
         return CopperTimberBuildAllowed(frontierName,plan.Type,MapperWoodCost(plan.Building.Mapper),
             Count(counts,plan.Type),timberOutput.Delivered,timberOutput.Stalled(hud->game_time),
-            protectedWindow,hud->resources[2],needsFirstPost);
+            protectedWindow,hud->resources[GoodWood],needsFirstPost);
     }
 
     private bool FrontierBuildAllowed(Plan plan,E.PlayStateReturnData* hud)
     {
         if(!FrontierEconomyActive) return true;
         if(plan.Goal==0) return false;
-        if(closeWorkforceThreat>=7 && (plan.Type==8 || plan.Type==108) && Count(counts,plan.Type)==0)return true;
+        if(closeWorkforceThreat>=7 && (plan.Type==MercenaryPost || plan.Type==BedouinStockade) && Count(counts,plan.Type)==0)return true;
         if(!CopperTimberBuildAllowed(plan,hud))return false;
-        if(plan.Type==22) {
-            if(!InnResourcesReady(Count(counts,22)==0,hud->population,hud->gold,hud->resources[2]))return false;
+        if(plan.Type==Inn) {
+            if(!InnResourcesReady(Count(counts,Inn)==0,hud->population,hud->gold,hud->resources[GoodWood]))return false;
         }
-        if(!peaceActive && hud->total_food<20 && plan.Type!=19 && plan.Type!=26 &&
-            plan.Type!=32 && plan.Type!=30 && plan.Type!=34 && plan.Type!=17 && plan.Type!=10 &&
+        if(!peaceActive && hud->total_food<20 && plan.Type!=Granary && plan.Type!=Market &&
+            plan.Type!=Orchard && plan.Type!=WheatFarm && plan.Type!=Mill && plan.Type!=Bakery && plan.Type!=Stockpile &&
             !workforce.FirstFoodOrTimber(plan.Type) &&
             !(plan.Type==Hovel && SettlementBuildPolicy.NeedsHousing(hud->population,hud->housing_cap)))return false;
         // Let the food and export workers earn the workshops' construction budget.
-        if(plan.Type==33 && (hud->population<45 || hud->total_food<30))return false;
-        if(plan.Type==16 && (Count(counts,33)<2 || Count(counts,11)==0 || hud->total_food<35))return false;
+        if(plan.Type==DairyFarm && (hud->population<45 || hud->total_food<30))return false;
+        if(plan.Type==Tanner && (Count(counts,DairyFarm)<2 || Count(counts,Armoury)==0 || hud->total_food<35))return false;
         // The first armoury and barracks must be affordable in a settlement
         // that never banks 1,400 gold. Barracks construction consumes stone.
-        bool militarySite=plan.Type==11 || plan.Type==9 || plan.Type==12 || plan.Type==15;
-        int operatingCash=plan.Type==9 ? 200 : plan.Type==11 ? 300 : 600;
+        bool militarySite=plan.Type==Armoury || plan.Type==StoneBarracks || plan.Type==Fletcher || plan.Type==Armourer;
+        int operatingCash=plan.Type==StoneBarracks ? 200 : plan.Type==Armoury ? 300 : 600;
         if(militarySite && (hud->gold<operatingCash || hud->total_food<35 || hud->population<45))return false;
-        if(plan.Type==17 && hud->resources[16]<8 && Count(counts,17)>=Math.Max(2,2*Count(counts,30)))
+        if(plan.Type==Bakery && hud->resources[GoodFlour]<8 && Count(counts,Bakery)>=Math.Max(2,2*Count(counts,WheatFarm)))
             return false;
         return true;
     }
@@ -691,22 +688,22 @@ public sealed unsafe partial class Captain
     private bool RunFrontierEconomy(int tick,E.PlayStateReturnData* hud)
     {
         if(!FrontierEconomyActive) return false;
-        if(Count(counts,26)==0) return true;
-        int wood=hud->resources[2],gold=hud->gold;
-        if(Count(counts,22)>0 && hud->resources[(int)Goods.STORED_FOOD_ALE]<3 &&
-            gold>150+hud->trade_buy_costs[(int)Goods.STORED_FOOD_ALE] && tick%300==0)
+        if(Count(counts,Market)==0) return true;
+        int wood=hud->resources[GoodWood],gold=hud->gold;
+        if(Count(counts,Inn)>0 && hud->resources[GoodAle]<3 &&
+            gold>150+hud->trade_buy_costs[GoodAle] && tick%300==0)
             TryBuyFrontierGoods(hud,Goods.STORED_FOOD_ALE,150);
         bool famine=hud->total_food<15;
         ExportFrontierSurplus(hud);
         // After the granary is destroyed there is nowhere to store purchased bread.
         // The replacement costs five wood. The market and stockpile can still work.
-        bool missingGranary=hadGranary && Count(counts,19)==0;
+        bool missingGranary=hadGranary && Count(counts,Granary)==0;
         int foodTarget=specialty==FrontierLords.Specialty.Food ? 120 : 80;
-        bool needsFirstPost=frontierName=="The Copper Rider" && !firstRegularHireObserved && Count(counts,8)==0;
+        bool needsFirstPost=frontierName=="The Copper Rider" && !firstRegularHireObserved && Count(counts,MercenaryPost)==0;
         int pendingDebits=frontierName=="The Copper Rider" ? PendingGoldDebits(hud->game_time) : 0;
         int woodQuote=GoodBuyQuote(hud,Goods.STORED_WOOD_PLANKS);
         int breadQuote=GoodBuyQuote(hud,Goods.STORED_FOOD_BREAD);
-        bool wantWood=ShouldBuyFrontierWood(frontierName,missingGranary,Count(counts,10)>0,
+        bool wantWood=ShouldBuyFrontierWood(frontierName,missingGranary,Count(counts,Stockpile)>0,
             workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),
             CopperTimberProtected(hud->game_time),wood,gold,hud->total_food,hud->population,
             needsFirstPost,woodQuote,pendingDebits);
@@ -721,25 +718,24 @@ public sealed unsafe partial class Captain
             TryBuyFrontierGoods(hud,Goods.STORED_WOOD_PLANKS,woodEmergency ? 0 : woodFloor,woodEmergency);
         }
         bool armed=specialty==FrontierLords.Specialty.Armour || specialty==FrontierLords.Specialty.Siege || forgingForTeam;
-        for(int good=17;good<=24;good++) {
-            bool crossbowSupply=good==18 || good==23;
+        for(int good=GoodBows;good<=GoodMetalArmour;good++) {
+            bool crossbowSupply=good==GoodCrossbows || good==GoodLeatherArmour;
             int bowReserve=peaceActive ? Math.Max(20,hud->population/4) : 20;
-            int reserve=famine ? crossbowSupply ? 5 : 0 : crossbowSupply ? bowReserve : armed && Count(counts,11)>0 ? 15 : 0;
+            int reserve=famine ? crossbowSupply ? 5 : 0 : crossbowSupply ? bowReserve : armed && Count(counts,Armoury)>0 ? 15 : 0;
             if(CanExport(hud,good,reserve+marketRequests[good])) playerOrders.Sell((Goods)good);
         }
         // Leave Copper's opening cash available for food until the granary has a buffer.
         int equipmentFood=FrontierEquipmentFoodFloor(frontierName,peaceActive,foodTarget,hud->population);
-        if(Count(counts,11)>0 && Count(counts,9)>0 && hud->total_food>=equipmentFood) {
-            int bows=(int)Goods.STORED_CROSSBOWS,armour=(int)Goods.STORED_LEATHER_ARMOUR;
-            int crossbows=hud->resources[bows],leather=hud->resources[armour];
+        if(Count(counts,Armoury)>0 && Count(counts,StoneBarracks)>0 && hud->total_food>=equipmentFood) {
+            int crossbows=hud->resources[GoodCrossbows],leather=hud->resources[GoodLeatherArmour];
             int goal=peaceActive ? Math.Max(15,hud->population/4) : 10;
             int reserve=peaceActive ? 650 : hud->total_food<50 ? 240 : 160;
             // Small paired purchases keep paid crossbowmen available after
             // the first siege. Pay the native quote and leave recruitment cash.
-            if(leather<goal && leather<=crossbows && gold>reserve+hud->trade_buy_costs[armour])
+            if(leather<goal && leather<=crossbows && gold>reserve+hud->trade_buy_costs[GoodLeatherArmour])
                 TryBuyFrontierGoods(hud,Goods.STORED_LEATHER_ARMOUR,reserve);
-            else if(crossbows<goal && crossbows<=leather && gold>reserve+hud->trade_buy_costs[bows] &&
-                (Count(counts,12)==0 || crossbows<5 || peaceActive && gold>1600))
+            else if(crossbows<goal && crossbows<=leather && gold>reserve+hud->trade_buy_costs[GoodCrossbows] &&
+                (Count(counts,Fletcher)==0 || crossbows<5 || peaceActive && gold>1600))
                 TryBuyFrontierGoods(hud,Goods.STORED_CROSSBOWS,reserve);
         }
         if(hud->resources[(int)Goods.STORED_RAW_HOPS]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
@@ -750,20 +746,19 @@ public sealed unsafe partial class Captain
 
         // A working mill can turn one grain shipment into several batches
         // of bread. Fund one batch at a time before the remaining flour runs out.
-        int wheat=(int)Goods.STORED_RAW_WHEAT,flour=(int)Goods.STORED_FLOUR;
         int wheatFloor=hud->total_food<25 ? 35 : 150;
-        if(!missingGranary && Count(counts,34)>0 && Count(counts,17)>=3 && tick>=nextWheatPurchase &&
-            hud->resources[wheat]<3 && hud->resources[flour]<8 && hud->total_food<foodTarget+60 &&
-            gold>wheatFloor+hud->trade_buy_costs[wheat] &&
+        if(!missingGranary && Count(counts,Mill)>0 && Count(counts,Bakery)>=3 && tick>=nextWheatPurchase &&
+            hud->resources[GoodWheat]<3 && hud->resources[GoodFlour]<8 && hud->total_food<foodTarget+60 &&
+            gold>wheatFloor+hud->trade_buy_costs[GoodWheat] &&
             TryBuyFrontierGoods(hud,Goods.STORED_RAW_WHEAT,wheatFloor))
             nextWheatPurchase=tick+600;
         int rations=hud->total_food<40 || gold<1200 ? 2 : hud->total_food<110 ? 3 : 4;
         if(hud->rationing!=rations) {
-            var granary=new Battlefield().Buildings().FirstOrDefault(b=>b.Owner==seat && b.Type==19);
-            if(granary!=null) E.DLL_GameAction((int)Enums.GameActionCommand.SetRationing,granary.Id,rations,0);
+            var granary=new Battlefield().Buildings().FirstOrDefault(b=>b.Owner==seat && b.Type==Granary);
+            if(granary!=null) playerOrders.SetRationing(granary,rations);
         }
         SetFrontierTax(tick,hud);
-        if(!hasEconomy && hud->population>=15 && Count(counts,3)>=2 && hud->total_food>0) {
+        if(!hasEconomy && hud->population>=15 && Count(counts,Woodcutter)>=2 && hud->total_food>0) {
             hasEconomy=true;
             Log(tick,"Food and export economy established with a military reserve.");
         }
