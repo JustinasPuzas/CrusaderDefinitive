@@ -329,6 +329,7 @@ internal static class GateCodes
     internal const string ControlFailed = "control_failed";
     internal const string ElevationMismatch = "elevation_mismatch";
     internal const string InsufficientResources = "insufficient_resources";
+    internal const string PadBlocked = "pad_blocked";
     internal const string UnstableStock = "unstable_stock";
     internal const string SupplyUnfunded = "supply_unfunded";
     internal const string PrerequisiteIncomplete = "prerequisite_incomplete";
@@ -438,15 +439,25 @@ internal static class ForwardPadControl
             window.After.Clock >= window.Before.Clock + MinControlClockAdvance;
     }
 
+    internal static bool HasOrderedSupplyStages(SupplyReport report)
+    {
+        return report != null &&
+            report.Before != null &&
+            report.AfterMarket != null &&
+            report.AfterClear != null &&
+            report.After != null &&
+            report.Before.Clock <= report.AfterMarket.Clock &&
+            report.AfterMarket.Clock <= report.AfterClear.Clock &&
+            report.AfterClear.Clock <= report.After.Clock;
+    }
+
     internal static bool IsTopUpFunded(SupplyReport topUp, int requiredStone)
     {
-        return topUp != null &&
+        return HasOrderedSupplyStages(topUp) &&
             topUp.Funded &&
             topUp.FundedStone &&
             topUp.QuietAfterSupply &&
             topUp.TargetStone >= requiredStone &&
-            topUp.Before != null &&
-            topUp.After != null &&
             topUp.Before.Stone < requiredStone &&
             topUp.After.Stone > topUp.Before.Stone &&
             topUp.After.Clock > topUp.Before.Clock &&
@@ -460,7 +471,7 @@ internal static class ForwardPadControl
             return GateDecision.Deny(GateCodes.SupplyUnfunded, "missing supply report before near-hovel");
         if (!supply.QuietAfterSupply)
             return GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize after supply");
-        if (supply.Before == null || supply.After == null || supply.Before.Clock > supply.After.Clock)
+        if (!HasOrderedSupplyStages(supply))
             return GateDecision.Deny(GateCodes.SupplyUnfunded, "supply report is missing valid chronological snapshots");
         int minWood = Math.Max(supply.MinWood, ForwardPadSupply.DefaultMinWood);
         if (!supply.FundedWood || current == null || current.Clock < supply.After.Clock || current.Wood < minWood) {
@@ -477,7 +488,7 @@ internal static class ForwardPadControl
             return GateDecision.Deny(GateCodes.SupplyUnfunded, "missing supply report before near-tower");
         if (!supply.QuietAfterSupply)
             return GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize after supply");
-        if (supply.Before == null || supply.After == null || supply.Before.Clock > supply.After.Clock)
+        if (!HasOrderedSupplyStages(supply))
             return GateDecision.Deny(GateCodes.SupplyUnfunded, "supply report is missing valid chronological snapshots");
         int targetStone = Math.Max(supply.TargetStone, ForwardPadSupply.DefaultTargetStone);
         if (!supply.Funded || !supply.FundedStone || current == null ||

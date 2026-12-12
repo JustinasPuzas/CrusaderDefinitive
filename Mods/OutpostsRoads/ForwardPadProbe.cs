@@ -208,26 +208,38 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                 Pad = Survey(x, y, grass)
             };
             Placements.Add(placement);
-            if (placement.Pad.Blocked != 0) return placement;
+            if (placement.Pad.Blocked != 0) {
+                placement.GateCode = GateCodes.PadBlocked;
+                placement.GateReason = String.Format("pad was blocked ({0} blocked tiles)", placement.Pad.Blocked);
+                placement.Before = ReadStock();
+                placement.Observed = new Building[0];
+                return placement;
+            }
 
             placement.IdleBefore = ReadStock();
             Advance(BuildTicks);
             placement.Before = ReadStock();
             if (!placement.Before.SameResources(placement.IdleBefore) ||
-                placement.Before.Clock <= placement.IdleBefore.Clock)
+                placement.Before.Clock <= placement.IdleBefore.Clock) {
+                placement.GateCode = GateCodes.UnstableStock;
+                placement.GateReason = placement.Before.Clock <= placement.IdleBefore.Clock
+                    ? "pre-placement idle clock did not advance"
+                    : "stocks drifted during pre-placement idle window";
+                placement.Observed = new Building[0];
                 return placement;
+            }
             SubmitAndReadback(placement, option, x, y);
             return placement;
         }
 
-        internal Placement Gated(string name, string role, int[] point, string code, string reason, bool grass = false)
+        internal Placement Gated(string name, string role, int[] point, GateDecision decision, bool grass = false)
         {
             var option = BuildOption.Find(name);
             var placement = new Placement {
                 Role = role,
                 Name = name,
-                GateCode = code,
-                GateReason = reason,
+                GateCode = decision != null ? decision.Code : null,
+                GateReason = decision != null ? decision.Reason : null,
                 Seat = Seat,
                 Requested = point,
                 ExpectedType = (int)option.Structure,
@@ -539,7 +551,13 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         ControlCheck nearTowerControl = null;
         WorkerRoute route = null;
 
-        if (initialQuiet) {
+        if (!initialQuiet) {
+            var unstable = GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize before supply");
+            match.Gated("hovel", "near-hovel", hovels[index].Point, unstable);
+            match.Gated("tower", "near-tower", towers[index].Point, unstable);
+            match.Gated("hovel", "forward-hovel", ForwardHovel, unstable);
+            match.Gated("tower", "forward-tower", ForwardTower, unstable);
+        } else {
             var reservedForStockpile = new[] {
                 hovels[index].Point, towers[index].Point, granaries[index].Point,
                 markets[index].Point, ForwardHovel, ForwardTower, OrchardPad
@@ -552,19 +570,25 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                 ForwardPadSupply.DefaultTrimWoodCap);
             quietStock = supply.QuietAfterSupply;
 
-            if (quietStock) {
+            if (!quietStock) {
+                string reason = !String.IsNullOrEmpty(supply.FailureReason)
+                    ? supply.FailureReason : "stocks did not stabilize after supply";
+                var unstable = GateDecision.Deny(GateCodes.UnstableStock, reason);
+                match.Gated("hovel", "near-hovel", hovels[index].Point, unstable);
+                match.Gated("tower", "near-tower", towers[index].Point, unstable);
+                match.Gated("hovel", "forward-hovel", ForwardHovel, unstable);
+                match.Gated("tower", "forward-tower", ForwardTower, unstable);
+            } else {
                 var nearHovelDecision = ForwardPadControl.CanAttemptNearHovel(supply, match.ReadStock());
                 Placement nearHovel = nearHovelDecision.Allowed
                     ? match.Place("hovel", "near-hovel", hovels[index].Point)
-                    : match.Gated("hovel", "near-hovel", hovels[index].Point,
-                        nearHovelDecision.Code, nearHovelDecision.Reason);
+                    : match.Gated("hovel", "near-hovel", hovels[index].Point, nearHovelDecision);
                 nearHovelControl = VerifyControl(nearHovel, PaidResource.Wood);
 
                 var nearTowerDecision = ForwardPadControl.CanAttemptNearTower(supply, match.ReadStock());
                 Placement nearTower = nearTowerDecision.Allowed
                     ? match.Place("tower", "near-tower", towers[index].Point)
-                    : match.Gated("tower", "near-tower", towers[index].Point,
-                        nearTowerDecision.Code, nearTowerDecision.Reason);
+                    : match.Gated("tower", "near-tower", towers[index].Point, nearTowerDecision);
                 nearTowerControl = VerifyControl(nearTower, PaidResource.Stone);
 
                 bool topUpReady = true;
@@ -583,8 +607,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                         nearHovelControl, match.ReadStock(), PaidResource.Wood, forwardHovelElevation);
                 Placement forwardHovelPlacement = hovelDecision.Allowed
                     ? match.Place("hovel", "forward-hovel", ForwardHovel)
-                    : match.Gated("hovel", "forward-hovel", ForwardHovel,
-                        hovelDecision.Code, hovelDecision.Reason);
+                    : match.Gated("hovel", "forward-hovel", ForwardHovel, hovelDecision);
 
                 // Compare the forward tower pad only after funded stone, a passing near-home
                 // tower control, matching elevation, and an earlier completed forward hovel window.
@@ -603,7 +626,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                 if (towerDecision.Allowed) {
                     match.Place("tower", "forward-tower", ForwardTower);
                 } else {
-                    match.Gated("tower", "forward-tower", ForwardTower, towerDecision.Code, towerDecision.Reason);
+                    match.Gated("tower", "forward-tower", ForwardTower, towerDecision);
                 }
 
                 if (quietStock) {
