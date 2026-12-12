@@ -19,7 +19,15 @@ import webbrowser
 import zipfile
 
 from manager import Installation, check_game, detect_loader_game, import_mod
-from lobby_sync import inspect_pending_sessions, remember_pending_session, restore, session_blocking_issues, trusted_hosts
+from lobby_sync import (
+    ZipDirectoryTooLargeError,
+    inspect_pending_sessions,
+    open_bounded_zip,
+    remember_pending_session,
+    restore,
+    session_blocking_issues,
+    trusted_hosts,
+)
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Shared.loader_session import (
     PICKER_TITLES,
@@ -37,7 +45,36 @@ from Mods.LargeMaps.landscapes import STEAM_SCENARIOS, WIDE_LANDSCAPES
 
 LOADER_POLICY = ("default-src 'self'; object-src 'none'; base-uri 'none'; "
                  "frame-ancestors 'none'; form-action 'none'")
+MAX_MODPAGE_ASSET_BYTES = 32 * 1024 * 1024
+MAX_MODPAGE_ZIP_CD_BYTES = 2 * 1024 * 1024
+MAX_MODPAGE_ZIP_ENTRIES = 16384
+MODPAGE_CHUNK_BYTES = 64 * 1024
+# Only STORED and DEFLATED enforce per-chunk output limits in CPython's ZipExtFile._read1;
+# BZIP2 and LZMA decompress full blocks without an output cap before clipping.
+SUPPORTED_MODPAGE_COMPRESSIONS = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 WEB = Path(__file__).resolve().parent / "web"
+
+
+class _AssetTooLargeError(ValueError):
+    pass
+
+
+class _UnsupportedAssetEncodingError(ValueError):
+    pass
+
+
+def _read_bounded(stream, limit):
+    chunks = []
+    total = 0
+    while True:
+        chunk = stream.read(min(MODPAGE_CHUNK_BYTES, limit - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise _AssetTooLargeError("Page asset is too large.")
+        chunks.append(chunk)
+    return b"".join(chunks)
 ACTIONS = {
     "Enabled": "disable", "Disabled": "enable", "Available": "enable", "Ready": "run",
     "Mixed": "enable", "Update available": "enable", "Incomplete": "locations",
@@ -402,16 +439,32 @@ class Handler(BaseHTTPRequestHandler):
             asset = unquote(encoded, errors="strict")
             parts = safe_parts(asset)
             if source.suffix.lower() == ".zip" and source.is_file():
-                with zipfile.ZipFile(source) as archive:
+                with open_bounded_zip(
+                    source,
+                    max_cd_bytes=MAX_MODPAGE_ZIP_CD_BYTES,
+                    max_entries=MAX_MODPAGE_ZIP_ENTRIES,
+                ) as archive:
                     info = archive.getinfo("modpage/" + asset)
-                    if info.file_size > 256 * 1024 * 1024:
-                        raise ValueError("Page asset is too large.")
-                    data = archive.read(info)
+                    if info.compress_type not in SUPPORTED_MODPAGE_COMPRESSIONS:
+                        raise _UnsupportedAssetEncodingError("Unsupported mod page compression method.")
+                    if info.file_size > MAX_MODPAGE_ASSET_BYTES or (
+                        info.compress_type == zipfile.ZIP_STORED and info.compress_size > MAX_MODPAGE_ASSET_BYTES
+                    ):
+                        raise _AssetTooLargeError("Page asset is too large.")
+                    with archive.open(info) as stream:
+                        data = _read_bounded(stream, MAX_MODPAGE_ASSET_BYTES)
             else:
                 path = source.joinpath(*parts)
                 if path.resolve() != path.absolute() or not path.is_file():
                     raise FileNotFoundError(asset)
-                data = path.read_bytes()
+                if path.stat().st_size > MAX_MODPAGE_ASSET_BYTES:
+                    raise _AssetTooLargeError("Page asset is too large.")
+                with path.open("rb") as stream:
+                    data = _read_bounded(stream, MAX_MODPAGE_ASSET_BYTES)
+        except (_AssetTooLargeError, ZipDirectoryTooLargeError):
+            return self.json({"error": "Mod page asset is too large."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        except _UnsupportedAssetEncodingError:
+            return self.json({"error": "Unsupported mod page compression method."}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
         except (OSError, KeyError, ValueError, RuntimeError, zipfile.BadZipFile):
             return self.json({"error": "Mod page asset not found."}, 404)
         origin = self.server.origin

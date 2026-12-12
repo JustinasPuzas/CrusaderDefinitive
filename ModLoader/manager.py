@@ -2,12 +2,17 @@
 from contextlib import contextmanager, ExitStack
 import configparser
 import ctypes
+from ctypes import wintypes
 import hashlib
+import io
+import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
+import struct
 import subprocess
-import sys
 import tempfile
 import uuid
 import zipfile
@@ -28,6 +33,102 @@ DATA = GAME_NAME + "_Data"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOADER_EXTRA_MANAGED = tuple(dict.fromkeys((*captain.EXTRA_MANAGED, *editor_plugin.EXTRA_MANAGED)))
 FRONTIER_MARKER_FILES = captain.FRONTIER_MARKER_FILES
+MAX_MIGRATION_BACKUPS = 5
+MIGRATION_COMPLETED = ".completed"
+MAX_VERIFIED_FILE_BYTES = 64 * 1024 * 1024
+MAX_CONTROLLER_BINARY_BYTES = 16 * 1024 * 1024
+MIGRATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ACTIVE_CONTROLLER_PREFIX = ("bepinex", "plugins", "captainduel")
+PARKED_CONTROLLER_PREFIX = (STORE.casefold(), "disabled", "captain", "bepinex", "plugins", "captainduel")
+# Immutable release digests for static Frontier controller assets (both clean LF
+# Git blobs and clean CRLF Windows checkouts as archived by build_releases.py).
+VERIFIED_STOCK_CONTROLLER_HASHES = {
+    "adviser.py": frozenset({
+        "1f62facba36156cf412f81c5d044cefd9e39b0c31e8b278ea1dca09032de4ece",  # prior LF
+        "476281e15b3d48c6c492941b74e92c3cbd9dc287d8d95c6d4eac8e558e5ad037",  # prior CRLF
+        "e0adc894a7dd772c729d91c408db6c9695a5326175b600cc237e0c497d733132",  # LF
+        "7b217a273dff092e54ed5c3669d60e744aab06d629b5ef3b8547f1df52e5e753",  # CRLF
+    }),
+    "replay.html": frozenset({
+        "b00b80fd0a5012d21faa6a805a77c7f444637b48f091e0c40046f86ea349ede3",  # LF
+        "bca080717cb647e56922de1508054cc0bbd0446dc5fba932d078bc0cbff9426e",  # CRLF
+    }),
+}
+# Independently verified immutable PE/CLI normalized release output digests for
+# Frontier controller binaries compiled from clean LF or CRLF checkouts against
+# Windows Crusader DE 2.8.2 + BepInEx 5.4.23.4 (zeroing only COFF TimeDateStamp,
+# #GUID MVID, and its matching <PrivateImplementationDetails>{MVID} string).
+VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
+    "captainduel.dll": frozenset({
+        "eb227a944cccdcaeba0325e180551be4d8ca40a2d9b86ea3785251b602f9c28e",  # prior 2.8.2 release
+        "53ac8207f66704e78ef93e4544754731f1018b44caa2fa6c115c999a0b7cc345",  # authenticated-lobby release
+        "fdd0837e023093b1059fe7bc482b622fbba1370d4e002251fe8acff1383551ae",  # combined copper/adviser release
+    }),
+    "captainpeer.exe": frozenset({
+        "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
+        "affb6850e7c909e154df019a8625b37bf9bdaee6f30a747d085a074a04eb3bd6",  # authenticated-lobby release
+        "4f728a3d6999fbccdcfd446049bb5e37ae9966f8be87272af534e16659e31700",  # combined copper/adviser release
+    }),
+}
+
+TH32CS_SNAPPROCESS = 0x00000002
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259
+ERROR_NO_MORE_FILES = 18
+ERROR_HANDLE_EOF = 38
+ERROR_INVALID_PARAMETER = 87
+ERROR_INSUFFICIENT_BUFFER = 122
+ERROR_MORE_DATA = 234
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+MAX_PROCESS_PATH = 32768
+GENERIC_READ = 0x80000000
+DELETE_ACCESS = 0x00010000
+FILE_SHARE_READ = 0x00000001
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+FILE_DISPOSITION_INFO_CLASS = 4
+FILE_STREAM_INFO_CLASS = 7
+MAX_STREAM_INFO_BYTES = 65536
+FILE_NOTIFY_CHANGE_NAMESPACE = 0x00000001 | 0x00000002  # FILE_NAME | DIR_NAME (synchronous NTFS namespace changes)
+WAIT_TIMEOUT = 0x00000102
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", wintypes.FILETIME),
+        ("ftLastAccessTime", wintypes.FILETIME),
+        ("ftLastWriteTime", wintypes.FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
+
+
+class _FILE_DISPOSITION_INFO(ctypes.Structure):
+    _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
 
 
 def detect_loader_game(profile=None):
@@ -123,19 +224,844 @@ def check_game(game):
         raise ValueError("Select the installation folder containing " + GAME_EXE + ".")
 
 
+def _kernel32_process_api():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel.Process32FirstW.restype = wintypes.BOOL
+    kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel.Process32NextW.restype = wintypes.BOOL
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
+
+
+def _normalize_win32_path(raw):
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\"):
+        return raw[4:]
+    return raw
+
+
+def _query_process_image_path(kernel, pid):
+    """Return Path for running PID, False if PID already exited, or None if path is inaccessible."""
+    handle = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        if ctypes.get_last_error() == ERROR_INVALID_PARAMETER:
+            return False
+        return None
+    try:
+        size = 1024
+        while True:
+            buf = ctypes.create_unicode_buffer(size)
+            length = wintypes.DWORD(size)
+            if kernel.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(length)):
+                return Path(_normalize_win32_path(buf.value))
+            err = ctypes.get_last_error()
+            if err == ERROR_INSUFFICIENT_BUFFER and size < MAX_PROCESS_PATH:
+                size = min(size * 2, MAX_PROCESS_PATH)
+                continue
+            exit_code = wintypes.DWORD(0)
+            if kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != STILL_ACTIVE:
+                return False
+            return None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def running_process_paths(exe_name=GAME_EXE):
+    """Enumerate running processes matching exe_name using native Win32 APIs (zero console flash)."""
+    kernel = _kernel32_process_api()
+    snapshot = kernel.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    paths = []
+    target = exe_name.casefold()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel.Process32FirstW(snapshot, ctypes.byref(entry)):
+            err = ctypes.get_last_error()
+            if err == ERROR_NO_MORE_FILES:
+                return paths
+            raise ctypes.WinError(err)
+        while True:
+            if entry.szExeFile.casefold() == target:
+                image = _query_process_image_path(kernel, entry.th32ProcessID)
+                if image is not False:
+                    paths.append(image)
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if not kernel.Process32NextW(snapshot, ctypes.byref(entry)):
+                err = ctypes.get_last_error()
+                if err == ERROR_NO_MORE_FILES:
+                    break
+                raise ctypes.WinError(err)
+    finally:
+        kernel.CloseHandle(snapshot)
+    return paths
+
+
+def _same_executable_path(first, second):
+    try:
+        left = os.path.normcase(os.path.realpath(first))
+        right = os.path.normcase(os.path.realpath(second))
+    except OSError:
+        left = os.path.normcase(os.path.abspath(first))
+        right = os.path.normcase(os.path.abspath(second))
+    return left == right
+
+
 def require_closed(game=None):
     # Filter by executable path when an isolated installation is specified, or match any
     # running Crusader process when game is None (shared default Windows player profile).
-    shell = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    script = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-              "Get-Process -Name '" + GAME_NAME + "' -ErrorAction SilentlyContinue | "
-              "ForEach-Object { if ($_.Path) { $_.Path } else { '?' } }\nexit 0")
-    result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
-                            capture_output=True, encoding="utf-8", check=True, creationflags=NO_WINDOW)
     target = None if game is None else Path(game) / GAME_EXE
-    for name in result.stdout.splitlines():
-        if name == "?" or target is None or Path(name) == target:
+    for image in running_process_paths(GAME_EXE):
+        if target is None or image is None or _same_executable_path(image, target):
             raise ValueError("Close Crusader, then try again. The game loads mods at startup.")
+
+
+def is_reparse_point(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) or os.path.islink(path)
+
+
+def _win32_file_lock_api():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileTransactedW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE, wintypes.HANDLE,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    kernel.CreateFileTransactedW.restype = wintypes.HANDLE
+    kernel.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    kernel.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    kernel.ReadFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    kernel.ReadFile.restype = wintypes.BOOL
+    kernel.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    kernel.SetFileInformationByHandle.restype = wintypes.BOOL
+    kernel.FindFirstChangeNotificationW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+    kernel.FindFirstChangeNotificationW.restype = wintypes.HANDLE
+    kernel.FindCloseChangeNotification.argtypes = [wintypes.HANDLE]
+    kernel.FindCloseChangeNotification.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
+
+
+def _win32_ktm_api():
+    ktm = ctypes.WinDLL("ktmw32", use_last_error=True)
+    ktm.CreateTransaction.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+    ]
+    ktm.CreateTransaction.restype = wintypes.HANDLE
+    ktm.CommitTransaction.argtypes = [wintypes.HANDLE]
+    ktm.CommitTransaction.restype = wintypes.BOOL
+    ktm.RollbackTransaction.argtypes = [wintypes.HANDLE]
+    ktm.RollbackTransaction.restype = wintypes.BOOL
+    return ktm
+
+
+def _has_only_default_data_stream(kernel, hf, info):
+    """Return True iff the open regular-file handle has ONLY the unnamed ::$DATA stream."""
+    expected_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+    size = 4096
+    while True:
+        buf = ctypes.create_string_buffer(size)
+        if kernel.GetFileInformationByHandleEx(hf, FILE_STREAM_INFO_CLASS, buf, size):
+            break
+        err = ctypes.get_last_error()
+        if err == ERROR_MORE_DATA and size < MAX_STREAM_INFO_BYTES:
+            size = min(size * 2, MAX_STREAM_INFO_BYTES)
+            continue
+        return False
+    raw = buf.raw
+    next_off, name_len, stream_size, _ = struct.unpack_from("<IIqq", raw, 0)
+    if next_off != 0 or name_len <= 0 or (name_len % 2) != 0 or 24 + name_len > size:
+        return False
+    try:
+        stream_name = raw[24:24 + name_len].decode("utf-16-le", errors="strict")
+    except UnicodeDecodeError:
+        return False
+    return stream_name == "::$DATA" and stream_size == expected_size
+
+
+def _dir_has_no_data_streams(kernel, hd):
+    """Return True iff the open directory handle has NO NTFS data streams (ERROR_HANDLE_EOF)."""
+    buf = ctypes.create_string_buffer(256)
+    if kernel.GetFileInformationByHandleEx(hd, FILE_STREAM_INFO_CLASS, buf, 256):
+        return False
+    return ctypes.get_last_error() == ERROR_HANDLE_EOF
+
+
+def open_locked_readonly_handle(path, kernel=None):
+    """Open a regular non-reparse file read-only on Windows with FILE_SHARE_READ only (blocks concurrent writes/deletes)."""
+    if os.name != "nt":
+        raise OSError("Windows file locking is unavailable.")
+    if is_reparse_point(path):
+        raise OSError("Refusing to open reparse point: " + str(path))
+    if kernel is None:
+        kernel = _win32_file_lock_api()
+    hf = kernel.CreateFileW(
+        str(path),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if not hf or hf == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not kernel.GetFileInformationByHandle(hf, ctypes.byref(info)):
+        err = ctypes.get_last_error()
+        kernel.CloseHandle(hf)
+        raise ctypes.WinError(err)
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
+        kernel.CloseHandle(hf)
+        raise OSError("Path is not a regular file: " + str(path))
+    return hf, info
+
+
+class DeleteTransaction:
+    """Windows KTM/NTFS transacted deletion guard: isolates files & dirs non-destructively until CommitTransaction."""
+
+    def __init__(self, *, kernel=None, ktm=None):
+        self.kernel = kernel
+        self.ktm = ktm
+        self.tx = None
+        self._open_files = []
+        self._open_dirs = []
+        self._committed = False
+
+    def __enter__(self):
+        if os.name != "nt":
+            raise OSError("Windows transactional deletion is unavailable.")
+        if self.kernel is None:
+            self.kernel = _win32_file_lock_api()
+        if self.ktm is None:
+            self.ktm = _win32_ktm_api()
+        tx = self.ktm.CreateTransaction(None, None, 0, 0, 0, 0, "CrusaderModLoaderCleanup")
+        if not tx or tx == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.tx = tx
+        return self
+
+    def _close_file_handle(self, hf):
+        for i, (open_hf, _) in enumerate(self._open_files):
+            if open_hf == hf:
+                self._open_files.pop(i)
+                break
+        self.kernel.CloseHandle(hf)
+
+    def _close_dir_handle(self, hd):
+        for i, (_, open_hd) in enumerate(self._open_dirs):
+            if open_hd == hd:
+                self._open_dirs.pop(i)
+                break
+        self.kernel.CloseHandle(hd)
+
+    def _close_all_handles(self):
+        while self._open_files:
+            hf, _ = self._open_files.pop()
+            self.kernel.CloseHandle(hf)
+        while self._open_dirs:
+            _, hd = self._open_dirs.pop()
+            self.kernel.CloseHandle(hd)
+
+    def __exit__(self, *exc):
+        self._close_all_handles()
+        if self.tx is not None:
+            tx = self.tx
+            self.tx = None
+            try:
+                if not self._committed:
+                    self.ktm.RollbackTransaction(tx)
+            finally:
+                self.kernel.CloseHandle(tx)
+
+    def open_file(self, path):
+        """Open a regular single-link default-stream-only file inside the transaction (blocks ADS/hardlinks/writes)."""
+        if self.tx is None:
+            raise OSError("DeleteTransaction is not active.")
+        if is_reparse_point(path):
+            raise OSError("Refusing to open reparse point: " + str(path))
+        hf = self.kernel.CreateFileTransactedW(
+            str(path),
+            GENERIC_READ | DELETE_ACCESS,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+            self.tx,
+            None,
+            None,
+        )
+        if not hf or hf == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not self.kernel.GetFileInformationByHandle(hf, ctypes.byref(info)):
+            err = ctypes.get_last_error()
+            self.kernel.CloseHandle(hf)
+            raise ctypes.WinError(err)
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
+            self.kernel.CloseHandle(hf)
+            raise OSError("Path is not a regular file: " + str(path))
+        if info.nNumberOfLinks != 1:
+            self.kernel.CloseHandle(hf)
+            raise OSError("Refusing to delete hardlinked file: " + str(path))
+        if not _has_only_default_data_stream(self.kernel, hf, info):
+            self.kernel.CloseHandle(hf)
+            raise OSError("Refusing to delete file with extra or unverifiable NTFS streams: " + str(path))
+        entry = (hf, info)
+        self._open_files.append(entry)
+        return entry
+
+    def open_dir(self, path):
+        """Open a non-reparse stream-free directory inside the transaction (blocks concurrent dir ADS)."""
+        if self.tx is None:
+            raise OSError("DeleteTransaction is not active.")
+        if is_reparse_point(path):
+            raise OSError("Refusing to open reparse point: " + str(path))
+        hd = self.kernel.CreateFileTransactedW(
+            str(path),
+            GENERIC_READ | DELETE_ACCESS,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+            self.tx,
+            None,
+            None,
+        )
+        if not hd or hd == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not self.kernel.GetFileInformationByHandle(hd, ctypes.byref(info)):
+            err = ctypes.get_last_error()
+            self.kernel.CloseHandle(hd)
+            raise ctypes.WinError(err)
+        if not (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) or (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT):
+            self.kernel.CloseHandle(hd)
+            raise OSError("Path is not a regular directory: " + str(path))
+        if not _dir_has_no_data_streams(self.kernel, hd):
+            self.kernel.CloseHandle(hd)
+            raise OSError("Refusing to delete directory with extra or unverifiable NTFS streams: " + str(path))
+        entry = (Path(path), hd)
+        self._open_dirs.append(entry)
+        return entry
+
+    def _verify_file_in_transaction(self, hf, orig_info):
+        fresh = _BY_HANDLE_FILE_INFORMATION()
+        if not self.kernel.GetFileInformationByHandle(hf, ctypes.byref(fresh)):
+            return False
+        if fresh.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
+            return False
+        if fresh.nNumberOfLinks != 1:
+            return False
+        if orig_info is not None and (
+            fresh.nFileSizeHigh != orig_info.nFileSizeHigh or fresh.nFileSizeLow != orig_info.nFileSizeLow
+        ):
+            return False
+        return _has_only_default_data_stream(self.kernel, hf, fresh)
+
+    def commit_delete(self, *, files=(), dirs=(), watch=None):
+        """Re-verify all preservation checks before marking dispositions inside tx, then CommitTransaction atomically."""
+        if self.tx is None or self._committed:
+            return False
+        target_files = [item if isinstance(item, tuple) else (item, None) for item in files]
+        target_dirs = list(dirs)
+        if not target_files and not target_dirs:
+            return False
+
+        # Phase 1 (100% non-destructive): re-verify watch, files, and directories BEFORE any DeleteFile=1.
+        if watch is not None and not directory_watch_clean(self.kernel, watch):
+            return False
+        for hf, orig_info in target_files:
+            if not self._verify_file_in_transaction(hf, orig_info):
+                return False
+        checked_dirs = set()
+        for _, hd in list(self._open_dirs) + target_dirs:
+            if hd not in checked_dirs:
+                if not _dir_has_no_data_streams(self.kernel, hd):
+                    return False
+                checked_dirs.add(hd)
+
+        # Phase 2: stage transacted dispositions inside tx (uncommitted; KTM rolls back on failure or process kill).
+        mark = _FILE_DISPOSITION_INFO(DeleteFile=1)
+        for hf, _ in target_files:
+            if not self.kernel.SetFileInformationByHandle(
+                hf, FILE_DISPOSITION_INFO_CLASS, ctypes.byref(mark), ctypes.sizeof(mark),
+            ):
+                return False
+            self._close_file_handle(hf)
+
+        if watch is not None and not directory_watch_clean(self.kernel, watch):
+            return False
+
+        ordered_dirs = sorted(target_dirs, key=lambda item: len(item[0].parts), reverse=True)
+        for _, hd in ordered_dirs:
+            if not self.kernel.SetFileInformationByHandle(
+                hd, FILE_DISPOSITION_INFO_CLASS, ctypes.byref(mark), ctypes.sizeof(mark),
+            ):
+                return False
+            self._close_dir_handle(hd)
+
+        # Close any remaining non-deleted handles (e.g. preserved parent dirs) before committing tx.
+        self._close_all_handles()
+
+        # Phase 3: single atomic kernel commit point.
+        if not self.ktm.CommitTransaction(self.tx):
+            return False
+        self._committed = True
+        return True
+
+
+def open_locked_readonly_stream(path):
+    """Open a regular non-reparse file read-only while blocking concurrent writes/deletes on Windows."""
+    if os.name != "nt":
+        return Path(path).open("rb")
+    import msvcrt
+
+    kernel = _win32_file_lock_api()
+    hf, _ = open_locked_readonly_handle(path, kernel=kernel)
+    try:
+        fd = msvcrt.open_osfhandle(hf, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(hf)
+        raise
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_locked_handle_bytes(kernel, hf, info, *, max_bytes=MAX_VERIFIED_FILE_BYTES):
+    """Read exact bytes from an open locked Win32 file handle up to max_bytes, returning None on error."""
+    file_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+    if file_size > max_bytes:
+        return None
+    chunks = []
+    read_buf = ctypes.create_string_buffer(65536)
+    total = 0
+    nread = wintypes.DWORD(0)
+    while True:
+        if not kernel.ReadFile(hf, read_buf, 65536, ctypes.byref(nread), None):
+            return None
+        if not nread.value:
+            break
+        total += nread.value
+        if total > max_bytes:
+            return None
+        chunks.append(read_buf.raw[:nread.value])
+    return b"".join(chunks)
+
+
+def watch_directory_tree(kernel, stack, path, *, subtree=True):
+    """Open a Win32 directory namespace change notification handle and register cleanup on stack."""
+    hn = kernel.FindFirstChangeNotificationW(str(path), bool(subtree), FILE_NOTIFY_CHANGE_NAMESPACE)
+    if not hn or hn == INVALID_HANDLE_VALUE:
+        return None
+    stack.callback(kernel.FindCloseChangeNotification, hn)
+    return hn
+
+
+def directory_watch_clean(kernel, hn):
+    """Return True iff the directory change notification handle has never fired."""
+    return hn is not None and kernel.WaitForSingleObject(hn, 0) == WAIT_TIMEOUT
+
+
+def remove_empty_dirs_bottom_up(dirs, *, kernel=None):
+    """Remove only empty stream-free non-reparse directories deepest-first via KTM transactions (never rmtree)."""
+    if os.name != "nt":
+        return
+    if kernel is None:
+        try:
+            kernel = _win32_file_lock_api()
+        except OSError:
+            return
+    for folder in sorted(set(dirs), key=lambda p: len(p.parts), reverse=True):
+        try:
+            with DeleteTransaction(kernel=kernel) as txn:
+                dir_entry = txn.open_dir(folder)
+                txn.commit_delete(dirs=[dir_entry])
+        except OSError:
+            continue
+
+
+class _DuplicateJsonKeyError(ValueError):
+    pass
+
+
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateJsonKeyError("Duplicate JSON key.")
+        result[key] = value
+    return result
+
+
+def _loads_strict_json(raw_bytes):
+    return json.loads(raw_bytes, object_pairs_hook=_reject_duplicate_json_keys)
+
+
+def _normalized_cli_assembly_sha256(data):
+    """Return SHA-256 of a PE32/PE32+ .NET assembly with only COFF TimeDateStamp, #GUID MVID, and matching PrivateImplementationDetails MVID zeroed."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 0x100 or len(data) > MAX_CONTROLLER_BINARY_BYTES:
+        return None
+    if data[:2] != b"MZ":
+        return None
+    try:
+        pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+        if pe_off < 0x40 or pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+            return None
+        _machine, num_sections, _ts, _sym, _nsym, opt_size, _chars = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+        opt_off = pe_off + 24
+        if opt_size < 224 or opt_off + opt_size > len(data):
+            return None
+        magic = struct.unpack_from("<H", data, opt_off)[0]
+        if magic == 0x10B:  # PE32
+            dd_off = opt_off + 96
+            num_rva = struct.unpack_from("<I", data, opt_off + 92)[0]
+        elif magic == 0x20B:  # PE32+
+            dd_off = opt_off + 112
+            num_rva = struct.unpack_from("<I", data, opt_off + 108)[0]
+        else:
+            return None
+        if num_rva <= 14 or dd_off + 15 * 8 > opt_off + opt_size:
+            return None
+        clr_rva, clr_size = struct.unpack_from("<II", data, dd_off + 14 * 8)
+        if not clr_rva or clr_size < 72:
+            return None
+        sec_off = opt_off + opt_size
+        sec_end = sec_off + num_sections * 40
+        if num_sections == 0 or sec_end > len(data):
+            return None
+        sections = []
+        for i in range(num_sections):
+            vsize, va, raw_size, raw_ptr = struct.unpack_from("<IIII", data, sec_off + i * 40 + 8)
+            sections.append((va, raw_ptr, raw_size))
+
+        def rva_to_off(rva, size):
+            for va, raw_ptr, raw_size in sections:
+                if va <= rva and (rva - va) + size <= raw_size:
+                    off = raw_ptr + (rva - va)
+                    if off >= sec_end and off + size <= len(data):
+                        return off
+            return None
+
+        clr_off = rva_to_off(clr_rva, 72)
+        if clr_off is None:
+            return None
+        meta_rva, meta_size = struct.unpack_from("<II", data, clr_off + 8)
+        meta_off = rva_to_off(meta_rva, meta_size)
+        if meta_off is None or meta_size < 20 or data[meta_off:meta_off + 4] != b"BSJB":
+            return None
+        ver_len = struct.unpack_from("<I", data, meta_off + 12)[0]
+        pos = meta_off + 16 + ((ver_len + 3) & ~3)
+        meta_end = meta_off + meta_size
+        if pos + 4 > meta_end:
+            return None
+        _flags, num_streams = struct.unpack_from("<HH", data, pos)
+        pos += 4
+        streams = {}
+        for _ in range(num_streams):
+            if pos + 8 > meta_end:
+                return None
+            s_off, s_size = struct.unpack_from("<II", data, pos)
+            pos += 8
+            end = data.find(b"\x00", pos, meta_end)
+            if end < 0:
+                return None
+            s_name = data[pos:end].decode("ascii", errors="strict")
+            if s_name in streams or s_off + s_size > meta_size:
+                return None
+            streams[s_name] = (meta_off + s_off, s_size)
+            rel_next = (end - meta_off) + 1
+            pos = meta_off + ((rel_next + 3) & ~3)
+
+        if "#GUID" not in streams or "#Strings" not in streams:
+            return None
+        guid_off, guid_size = streams["#GUID"]
+        str_off, str_size = streams["#Strings"]
+        if guid_size != 16:
+            return None
+        if not (guid_off + guid_size <= str_off or str_off + str_size <= guid_off):
+            return None
+
+        mvid_bytes = bytes(data[guid_off:guid_off + 16])
+        mvid_ascii = str(uuid.UUID(bytes_le=mvid_bytes)).upper().encode("ascii")
+        strings_slice = bytes(data[str_off:str_off + str_size])
+        prefix = b"<PrivateImplementationDetails>{"
+        needle = prefix + mvid_ascii + b"}\x00"
+        first = strings_slice.find(needle)
+        if first < 0 or strings_slice.find(needle, first + 1) >= 0:
+            return None
+
+        normalized = bytearray(data)
+        normalized[pe_off + 8:pe_off + 12] = b"\x00\x00\x00\x00"
+        normalized[guid_off:guid_off + 16] = b"\x00" * 16
+        uid_off = str_off + first + len(prefix)
+        normalized[uid_off:uid_off + 36] = b"00000000-0000-0000-0000-000000000000"
+        return hashlib.sha256(normalized).hexdigest()
+    except (struct.error, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _is_verified_controller_file(file_cf, data):
+    """Return True iff data matches an independently verified immutable Frontier controller release digest."""
+    static_allowed = VERIFIED_STOCK_CONTROLLER_HASHES.get(file_cf)
+    if static_allowed:
+        return hashlib.sha256(data).hexdigest() in static_allowed
+    compiled_allowed = VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES.get(file_cf)
+    if compiled_allowed:
+        normalized_sha = _normalized_cli_assembly_sha256(data)
+        return normalized_sha is not None and normalized_sha in compiled_allowed
+    return False
+
+
+def _stock_lord_manifests():
+    """Return verified immutable (filename_cf, sha256) manifests per retired lord from the pinned Six Keeps release."""
+    import steam_scenarios
+
+    retired_cf = {name.casefold() for name in RETIRED_LORDS}
+    bundle = steam_scenarios.BUNDLE
+    try:
+        if not bundle.is_file() or is_reparse_point(bundle):
+            return {}
+        payload = bundle.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != steam_scenarios.RELEASE:
+            return {}
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            infos = archive.infolist()
+            raw_names = [info.filename for info in infos]
+            if len(raw_names) != len(set(raw_names)):
+                return {}
+            file_members = {info.filename for info in infos if not info.is_dir()}
+            if "manifest.json" not in file_members:
+                return {}
+            raw_manifest = _loads_strict_json(archive.read("manifest.json"))
+            if not isinstance(raw_manifest, dict):
+                return {}
+            grouped = {}
+            seen_names = {}
+            manifest_retired = set()
+            for member, digest in raw_manifest.items():
+                if not isinstance(member, str) or not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+                    return {}
+                if member not in file_members:
+                    return {}
+                parts = member.split("/")
+                if len(parts) >= 3 and parts[0].casefold() == "profile" and parts[1].casefold() == "customlords":
+                    lord_cf = parts[2].casefold()
+                    if lord_cf in retired_cf:
+                        if len(parts) != 4 or parts[0] != "profile" or parts[1] != "CustomLords" or not parts[2] or not parts[3]:
+                            return {}
+                        file_cf = parts[3].casefold()
+                        lord_seen = seen_names.setdefault(lord_cf, set())
+                        if file_cf in lord_seen:
+                            return {}
+                        lord_seen.add(file_cf)
+                        manifest_retired.add(member)
+                        grouped.setdefault(lord_cf, set()).add((file_cf, digest))
+            archive_retired = set()
+            for member in file_members:
+                parts = member.split("/")
+                if len(parts) >= 3 and parts[0].casefold() == "profile" and parts[1].casefold() == "customlords":
+                    if parts[2].casefold() in retired_cf:
+                        archive_retired.add(member)
+            if archive_retired != manifest_retired:
+                return {}
+            for member in manifest_retired:
+                if hashlib.sha256(archive.read(member)).hexdigest() != raw_manifest[member]:
+                    return {}
+    except (OSError, KeyError, ValueError, RecursionError, zipfile.BadZipFile):
+        return {}
+    return {lord_cf: {frozenset(entries)} for lord_cf, entries in grouped.items() if entries}
+
+
+def _mark_migration_completed(game, profile, backup_id):
+    if not isinstance(backup_id, str) or not MIGRATION_ID_RE.fullmatch(backup_id):
+        return
+    for base in (game, profile):
+        migration_dir = base / STORE / "frontier-migrations" / backup_id
+        try:
+            if not migration_dir.is_dir() or is_reparse_point(migration_dir) or migration_dir.resolve() != migration_dir:
+                continue
+            marker = migration_dir / MIGRATION_COMPLETED
+            if is_reparse_point(marker):
+                continue
+            if marker.is_file() and marker.read_bytes() == b"completed\n":
+                continue
+            with tempfile.NamedTemporaryFile(dir=migration_dir, delete=False) as stream:
+                temp = Path(stream.name)
+            try:
+                temp.write_bytes(b"completed\n")
+                os.replace(temp, marker)
+            finally:
+                temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _lock_and_verify_game_migration(entry, txn):
+    """Lock and verify every file and directory in a completed game migration inside txn, returning (files, dirs) or None."""
+    walk_failed = False
+
+    def on_error(_err):
+        nonlocal walk_failed
+        walk_failed = True
+
+    allowed_dir_prefixes = {
+        ACTIVE_CONTROLLER_PREFIX[:i] for i in range(len(ACTIVE_CONTROLLER_PREFIX) + 1)
+    } | {
+        PARKED_CONTROLLER_PREFIX[:i] for i in range(len(PARKED_CONTROLLER_PREFIX) + 1)
+    }
+    seen_layouts = set()
+    completed_seen = False
+    files_checked = 0
+    locked_handles = []
+    dir_entries = []
+    try:
+        for current, dirs, files in os.walk(entry, followlinks=False, onerror=on_error):
+            if walk_failed:
+                return None
+            current_path = Path(current)
+            if is_reparse_point(current_path):
+                return None
+            rel_dir = tuple(p.casefold() for p in current_path.relative_to(entry).parts)
+            if rel_dir not in allowed_dir_prefixes:
+                return None
+            dir_entries.append(txn.open_dir(current_path))
+            for d in dirs:
+                if is_reparse_point(current_path / d):
+                    return None
+                if rel_dir + (d.casefold(),) not in allowed_dir_prefixes:
+                    return None
+            for filename in files:
+                file_path = current_path / filename
+                if is_reparse_point(file_path):
+                    return None
+                hf, info = txn.open_file(file_path)
+                locked_handles.append((hf, info))
+                if rel_dir == () and filename == MIGRATION_COMPLETED:
+                    data = read_locked_handle_bytes(txn.kernel, hf, info, max_bytes=64)
+                    if data != b"completed\n":
+                        return None
+                    completed_seen = True
+                    continue
+                rel_parts = rel_dir + (filename.casefold(),)
+                if len(rel_parts) == len(ACTIVE_CONTROLLER_PREFIX) + 1 and rel_parts[:-1] == ACTIVE_CONTROLLER_PREFIX:
+                    seen_layouts.add("active")
+                elif len(rel_parts) == len(PARKED_CONTROLLER_PREFIX) + 1 and rel_parts[:-1] == PARKED_CONTROLLER_PREFIX:
+                    seen_layouts.add("parked")
+                else:
+                    return None
+                data = read_locked_handle_bytes(txn.kernel, hf, info, max_bytes=MAX_CONTROLLER_BINARY_BYTES)
+                if data is None or not _is_verified_controller_file(rel_parts[-1], data):
+                    return None
+                files_checked += 1
+    except OSError:
+        return None
+    if walk_failed or not completed_seen or files_checked == 0 or len(seen_layouts) != 1:
+        return None
+    return locked_handles, dir_entries
+
+
+def _lock_and_verify_profile_migration(entry, stock_lords, txn):
+    """Lock and verify every file and directory in a completed profile migration inside txn, returning (files, dirs) or None."""
+    walk_failed = False
+
+    def on_error(_err):
+        nonlocal walk_failed
+        walk_failed = True
+
+    lord_dirs_seen = set()
+    lord_files = {}
+    completed_seen = False
+    locked_handles = []
+    dir_entries = []
+    try:
+        for current, dirs, files in os.walk(entry, followlinks=False, onerror=on_error):
+            if walk_failed:
+                return None
+            current_path = Path(current)
+            if is_reparse_point(current_path):
+                return None
+            rel_dir = tuple(p.casefold() for p in current_path.relative_to(entry).parts)
+            if len(rel_dir) > 2 or (len(rel_dir) >= 1 and rel_dir[0] != "customlords"):
+                return None
+            dir_entries.append(txn.open_dir(current_path))
+            if len(rel_dir) == 2:
+                lord_dirs_seen.add(rel_dir[1])
+            for d in dirs:
+                if is_reparse_point(current_path / d):
+                    return None
+                child_rel = rel_dir + (d.casefold(),)
+                if len(child_rel) > 2 or child_rel[0] != "customlords":
+                    return None
+            for filename in files:
+                file_path = current_path / filename
+                if is_reparse_point(file_path):
+                    return None
+                hf, info = txn.open_file(file_path)
+                locked_handles.append((hf, info))
+                if rel_dir == () and filename == MIGRATION_COMPLETED:
+                    data = read_locked_handle_bytes(txn.kernel, hf, info, max_bytes=64)
+                    if data != b"completed\n":
+                        return None
+                    completed_seen = True
+                    continue
+                if len(rel_dir) != 2 or rel_dir[0] != "customlords":
+                    return None
+                lord_cf = rel_dir[1]
+                if lord_cf not in stock_lords:
+                    return None
+                data = read_locked_handle_bytes(txn.kernel, hf, info)
+                if data is None:
+                    return None
+                file_hash = hashlib.sha256(data).hexdigest()
+                lord_files.setdefault(lord_cf, set()).add((filename.casefold(), file_hash))
+    except OSError:
+        return None
+    if walk_failed or not completed_seen or not lord_dirs_seen or set(lord_files) != lord_dirs_seen:
+        return None
+    if not all(frozenset(items) in stock_lords.get(lord_cf, ()) for lord_cf, items in lord_files.items()):
+        return None
+    return locked_handles, dir_entries
 
 
 def runtime_files(game, loader=None):
@@ -267,6 +1193,7 @@ class Installation:
         from lobby_sync import require_profile_transaction_ready
         require_profile_transaction_ready(self, check_closed=require_closed)
         with ExitStack() as cleanup:
+            self._last_migration_id = None
             moves = self._stage_change(mod, enable, cleanup)
             completed = []
             try:
@@ -285,6 +1212,74 @@ class Installation:
                 for src, dest in reversed(completed):
                     dest.rename(src)
                 raise
+            if mod.key == "frontier-lords":
+                _mark_migration_completed(self.game, self.profile, self._last_migration_id)
+                try:
+                    self.prune_frontier_migrations(preserve_id=self._last_migration_id)
+                except OSError:
+                    pass
+
+    def prune_frontier_migrations(self, max_backups=MAX_MIGRATION_BACKUPS, preserve_id=None):
+        """Retain bounded completed verified-release frontier-migrations backups using atomic handle-bound deletion."""
+        if max_backups < 0:
+            raise ValueError("max_backups must be non-negative.")
+        if os.name != "nt":
+            return 0
+        try:
+            kernel = _win32_file_lock_api()
+        except OSError:
+            return 0
+        stock_lords = None
+        removed = 0
+        for area, base in (("game", self.game), ("lords", self.profile)):
+            root = base / STORE / "frontier-migrations"
+            try:
+                if not root.is_dir() or root.resolve() != root or is_reparse_point(root):
+                    continue
+                entries = list(root.iterdir())
+            except OSError:
+                continue
+            if area == "lords" and stock_lords is None:
+                stock_lords = _stock_lord_manifests()
+            candidates = []
+            for entry in entries:
+                if not MIGRATION_ID_RE.fullmatch(entry.name) or entry.name == preserve_id:
+                    continue
+                try:
+                    if not entry.is_dir() or is_reparse_point(entry) or entry.resolve() != entry:
+                        continue
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                candidates.append((mtime, entry.name, entry))
+            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            try:
+                preserved_here = bool(preserve_id and (root / preserve_id).is_dir())
+            except OSError:
+                preserved_here = False
+            keep_other = max(0, max_backups - (1 if preserved_here else 0))
+            verified_seen = 0
+            for _, _, entry in candidates:
+                try:
+                    with ExitStack() as watch_stack, DeleteTransaction(kernel=kernel) as txn:
+                        watch = watch_directory_tree(kernel, watch_stack, entry, subtree=True)
+                        if watch is None:
+                            continue
+                        if area == "lords":
+                            verified = _lock_and_verify_profile_migration(entry, stock_lords, txn)
+                        else:
+                            verified = _lock_and_verify_game_migration(entry, txn)
+                        if verified is None or not directory_watch_clean(kernel, watch):
+                            continue
+                        verified_seen += 1
+                        if verified_seen <= keep_other:
+                            continue
+                        locked_handles, dir_entries = verified
+                        if txn.commit_delete(files=locked_handles, dirs=dir_entries, watch=watch):
+                            removed += 1
+                except OSError:
+                    continue
+        return removed
 
     def _stage_change(self, mod, enable, cleanup):
         if mod.key == "frontier-lords":
@@ -386,6 +1381,7 @@ class Installation:
         moves = []
         staging = {}
         backup_id = uuid.uuid4().hex
+        self._last_migration_id = backup_id
 
         def staged(area, name, data):
             if area not in staging:
