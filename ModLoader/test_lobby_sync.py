@@ -911,48 +911,46 @@ class LobbySyncTest(unittest.TestCase):
         self.assertTrue((self.guest.game / SYNC / "sessions" / token_unver / "after/Remote.dll").is_file())
         self.assertTrue((self.guest.profile / SYNC / "sessions" / token_unver / "after/RemoteLord/Keep.aivjson").is_file())
 
-        # 5. Late named NTFS stream added AFTER open_locked_delete_handle (using FILE_SHARE_DELETE)
-        # on a standalone lobby download MUST be caught behind the DELETE_PENDING barrier, rolled back
-        # with DeleteFile=0, and preserved across restore() and prune_sessions(max_sessions=0).
+        # 5. Non-destructive KTM isolation blocks concurrent ADS creation (even with FILE_SHARE_DELETE)
+        # on a standalone lobby download BEFORE DeleteFile=1 is ever set, and an active pre-existing ADS
+        # writer preserves the download across restore() and prune_sessions(max_sessions=0).
         apply_pack(self.guest, self.file, sig)
         token_late = json.loads(session_file(self.guest).read_bytes())["token"]
         late_after_dll = self.guest.game / SYNC / "sessions" / token_late / "after/Remote.dll"
-        real_kernel.WriteFile.argtypes = [
-            ctypes.wintypes.HANDLE, ctypes.c_void_p, ctypes.wintypes.DWORD,
-            ctypes.POINTER(ctypes.wintypes.DWORD), ctypes.c_void_p,
-        ]
-        real_kernel.WriteFile.restype = ctypes.wintypes.BOOL
-        real_lobby_dispose = lobby_sync.dispose_locked_handles
-        late_injected = {"done": False}
+        real_open_file = manager.DeleteTransaction.open_file
+        real_commit = manager.DeleteTransaction.commit_delete
+        late_probe = {"txn": None, "checked": False, "ads_blocked": False}
 
-        def attach_late_stream_before_dispose(handle_entries, **kwargs):
-            if not late_injected["done"] and late_after_dll.is_file():
-                late_injected["done"] = True
+        def track_target_open(txn_self, path):
+            res = real_open_file(txn_self, path)
+            if Path(path) == late_after_dll:
+                late_probe["txn"] = txn_self
+            return res
+
+        def probe_standalone_ads_blocked(txn_self, *args, **kwargs):
+            if txn_self is late_probe["txn"] and not late_probe["checked"]:
+                late_probe["checked"] = True
                 h = real_kernel.CreateFileW(
                     str(late_after_dll) + ":late_lobby_ads", 0x40000000, 0x1 | 0x2 | 0x4, None, 2, 0, None,
                 )
-                self.assertTrue(h and h != manager.INVALID_HANDLE_VALUE)
-                nw = ctypes.wintypes.DWORD(0)
-                payload = b"late-stream-on-standalone-dll"
-                self.assertTrue(real_kernel.WriteFile(h, payload, len(payload), ctypes.byref(nw), None))
-                real_kernel.CloseHandle(h)
-            return real_lobby_dispose(handle_entries, **kwargs)
+                if h and h != manager.INVALID_HANDLE_VALUE:
+                    real_kernel.CloseHandle(h)
+                else:
+                    late_probe["ads_blocked"] = True
+            return real_commit(txn_self, *args, **kwargs)
 
-        with mock.patch.object(lobby_sync, "dispose_locked_handles", side_effect=attach_late_stream_before_dispose):
+        with mock.patch.object(manager.DeleteTransaction, "open_file", track_target_open), \
+                mock.patch.object(manager.DeleteTransaction, "commit_delete", probe_standalone_ads_blocked):
             restore(self.guest)
-        self.assertTrue(late_injected["done"])
-        self.assertEqual(late_after_dll.read_bytes(), b"remote-dll")
-        with open(str(late_after_dll) + ":late_lobby_ads", "rb") as stream:
-            self.assertEqual(stream.read(), b"late-stream-on-standalone-dll")
-        # Subsequent prune MUST keep late_after_dll intact while reclaiming clean token_unver (game + profile)
-        # and token_late's clean profile session.
-        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 3)
+        self.assertTrue(late_probe["checked"])
+        self.assertTrue(late_probe["ads_blocked"])
+        self.assertFalse(late_after_dll.exists())
+        # Subsequent prune reclaims clean token_unver (game + profile) and token_late (game + profile).
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 4)
         self.assertFalse((self.guest.game / SYNC / "sessions" / token_unver).exists())
         self.assertFalse((self.guest.profile / SYNC / "sessions" / token_unver).exists())
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token_late).exists())
         self.assertFalse((self.guest.profile / SYNC / "sessions" / token_late).exists())
-        self.assertEqual(late_after_dll.read_bytes(), b"remote-dll")
-        with open(str(late_after_dll) + ":late_lobby_ads", "rb") as stream:
-            self.assertEqual(stream.read(), b"late-stream-on-standalone-dll")
 
         # 6. Malformed/deeply-nested/cross-area v2 .completed manifests fail closed and preserve the session.
         bad_session = self.guest.profile / SYNC / "sessions" / ("7" * 32)
@@ -961,11 +959,182 @@ class LobbySyncTest(unittest.TestCase):
             (b"[" * 3000) + (b"]" * 3000),
             b'{"version": 2, "version": 2, "units": []}',
             b'{"version": 2, "units": [{"area": "plugins", "name": "WrongStore.dll", "files": {"": "' + (b"a" * 64) + b'"}}]}',
+            b'{"version": 2, "units": [{"area": "maps", "name": "Bad.map", "files": {"nested.txt": "' + (b"a" * 64) + b'"}}]}',
             b'{corrupt',
         ):
             self.put(bad_session / SESSION_COMPLETED, bad_marker)
             self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
             self.assertTrue(bad_session.is_dir())
+
+    def test_restore_failed_completed_marker_recovers_and_avoids_replaying_live_moves(self):
+        self.put(self.guest.game / "BepInEx/plugins/Mine.dll", b"mine")
+        self.put(self.host.game / "BepInEx/plugins/Remote.dll", b"remote-dll")
+        self.put(self.host.profile / "CustomLords/RemoteLord/RemoteLord.lordjson", b'{"name":"Remote"}')
+        sig, _ = write_pack(self.host, self.file)
+
+        # Case 1: Transient PermissionError writing .completed during restore() while after/Remote.dll
+        # is transiently locked -> fallback completed-<token>.json persists expected hashes before
+        # session.json unlinks, and subsequent prune_sessions() recovers and reclaims after/Remote.dll.
+        apply_pack(self.guest, self.file, sig)
+        token1 = json.loads(session_file(self.guest).read_bytes())["token"]
+        after_dll1 = self.guest.game / SYNC / "sessions" / token1 / "after/Remote.dll"
+        fallback1 = self.guest.game / SYNC / f"completed-{token1}.json"
+        real_atomic = lobby_sync.atomic
+        real_discard = lobby_sync._discard_unchanged_unit_copy
+
+        def deny_completed_marker(target, data):
+            if Path(target).name == SESSION_COMPLETED:
+                raise PermissionError("transient marker write failure")
+            return real_atomic(target, data)
+
+        def lock_after_dll(copy_path, expected_files, kernel):
+            if copy_path == after_dll1:
+                with after_dll1.open("r+b"):
+                    return real_discard(copy_path, expected_files, kernel)
+            return real_discard(copy_path, expected_files, kernel)
+
+        with mock.patch.object(lobby_sync, "atomic", side_effect=deny_completed_marker), \
+                mock.patch.object(lobby_sync, "_discard_unchanged_unit_copy", side_effect=lock_after_dll):
+            restore(self.guest)
+
+        self.assertFalse(session_file(self.guest).exists())
+        self.assertTrue(fallback1.is_file())
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token1 / SESSION_COMPLETED).exists())
+        self.assertEqual((self.guest.game / "BepInEx/plugins/Mine.dll").read_bytes(), b"mine")
+        self.assertFalse((self.guest.game / "BepInEx/plugins/Remote.dll").exists())
+        self.assertEqual(after_dll1.read_bytes(), b"remote-dll")
+        local_sig, _ = write_pack(self.guest, self.root / "local-after-marker-fail.zip")
+        self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], local_sig)
+
+        # While .completed write still fails, prune_sessions preserves the fallback journal and session.
+        with mock.patch.object(lobby_sync, "atomic", side_effect=deny_completed_marker):
+            self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
+        self.assertTrue(fallback1.is_file())
+        self.assertTrue(after_dll1.is_file())
+
+        # Once marker write access returns, prune_sessions replays the fallback journal into .completed,
+        # removes completed-<token>.json, reclaims after/Remote.dll, and prunes both game & profile sessions.
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 2)
+        self.assertFalse(fallback1.exists())
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token1).exists())
+        self.assertFalse((self.guest.profile / SYNC / "sessions" / token1).exists())
+
+        # Case 2: Both .completed AND completed-<token>.json writes fail during restore() (or process
+        # interruption right after restored=True is written): session.json stays with restored=True,
+        # describe()/snapshot() reflect the local baseline, and retrying restore() NEVER replays live
+        # moves even if the player installs a new local plugin with the same filename.
+        apply_pack(self.guest, self.file, sig)
+        token2 = json.loads(session_file(self.guest).read_bytes())["token"]
+        after_dll2 = self.guest.game / SYNC / "sessions" / token2 / "after/Remote.dll"
+
+        def deny_all_completion_writes(target, data):
+            name = Path(target).name
+            if name == SESSION_COMPLETED or name.startswith("completed-"):
+                raise PermissionError("transient storage denial")
+            return real_atomic(target, data)
+
+        def lock_after_dll2(copy_path, expected_files, kernel):
+            if copy_path == after_dll2:
+                with after_dll2.open("r+b"):
+                    return real_discard(copy_path, expected_files, kernel)
+            return real_discard(copy_path, expected_files, kernel)
+
+        with mock.patch.object(lobby_sync, "atomic", side_effect=deny_all_completion_writes), \
+                mock.patch.object(lobby_sync, "_discard_unchanged_unit_copy", side_effect=lock_after_dll2):
+            restore(self.guest)
+
+        self.assertTrue(session_file(self.guest).is_file())
+        self.assertTrue(json.loads(session_file(self.guest).read_bytes()).get("restored"))
+        self.assertEqual([u[1] for u in describe(self.guest)], ["Mine.dll"])
+        self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], local_sig)
+
+        # Player installs a brand-new local Remote.dll before recovery runs.
+        new_local_remote = self.put(self.guest.game / "BepInEx/plugins/Remote.dll", b"player-new-local-mod")
+        restore(self.guest)
+        self.assertFalse(session_file(self.guest).exists())
+        self.assertEqual(new_local_remote.read_bytes(), b"player-new-local-mod")
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 2)
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token2).exists())
+        self.assertFalse((self.guest.profile / SYNC / "sessions" / token2).exists())
+        new_local_remote.unlink()
+
+        # Case 3: Direct prune_sessions() recovers an interrupted restored=True session.json atomically.
+        apply_pack(self.guest, self.file, sig)
+        token3 = json.loads(session_file(self.guest).read_bytes())["token"]
+        after_dll3 = self.guest.game / SYNC / "sessions" / token3 / "after/Remote.dll"
+
+        def lock_after_dll3(copy_path, expected_files, kernel):
+            if copy_path == after_dll3:
+                with after_dll3.open("r+b"):
+                    return real_discard(copy_path, expected_files, kernel)
+            return real_discard(copy_path, expected_files, kernel)
+
+        with mock.patch.object(lobby_sync, "atomic", side_effect=deny_all_completion_writes), \
+                mock.patch.object(lobby_sync, "_discard_unchanged_unit_copy", side_effect=lock_after_dll3):
+            restore(self.guest)
+        self.assertTrue(session_file(self.guest).is_file())
+        self.assertTrue(after_dll3.is_file())
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 2)
+        self.assertFalse(session_file(self.guest).exists())
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token3).exists())
+        self.assertFalse((self.guest.profile / SYNC / "sessions" / token3).exists())
+
+    def test_near_limit_wide_six_keeps_session_retains_completion_hashes_and_prunes(self):
+        from Shared.game import NATIVE_SHA256
+
+        # 248 ordinary profile lords + 4 bundled Six Keeps profile lords + 5 map previews = 257 profile
+        # units (> wire MAX_UNITS = 256), while the normal post-apply snapshot holds 248 + 4 = 252 units.
+        for i in range(248):
+            lord_name = f"WideLord{i:03d}"
+            self.put(
+                self.host.profile / "CustomLords" / lord_name / f"{lord_name}.lordjson",
+                f'{{"id":{i}}}'.encode("utf-8"),
+            )
+        with mock.patch.object(lobby_sync, "build_id", return_value=NATIVE_SHA256), \
+                steam_scenarios.Release() as release:
+            release.enable_host(self.host)
+            snapshot(self.host)
+            host_state = self.host.game / SYNC
+            wide_sig = (host_state / "wide-offer.txt").read_text(encoding="utf-8").strip()
+            apply_pack(self.guest, host_state / "wide.zip", wide_sig)
+            snapshot(self.guest)
+            guest_state = self.guest.game / SYNC
+            self.assertEqual((guest_state / "wide-offer.txt").read_text(encoding="utf-8").strip(), wide_sig)
+            token = json.loads(session_file(self.guest).read_bytes())["token"]
+            session_units = json.loads(session_file(self.guest).read_bytes())["units"]
+            profile_units = [u for u in session_units if u["area"] in ("lords", "maps")]
+            self.assertEqual(len(profile_units), 257)
+
+            # Transiently lock both one ordinary lord copy and one bundled map preview during restore().
+            locked_lord_dir = self.guest.profile / SYNC / "sessions" / token / "after/WideLord247"
+            locked_lord_file = locked_lord_dir / "WideLord247.lordjson"
+            locked_map = self.guest.profile / SYNC / "sessions" / token / "maps/after/Six Keeps Crossing 1600.map"
+            real_discard = lobby_sync._discard_unchanged_unit_copy
+
+            def lock_profile_copies(copy_path, expected_files, kernel):
+                if copy_path == locked_lord_dir:
+                    with locked_lord_file.open("r+b"):
+                        return real_discard(copy_path, expected_files, kernel)
+                if copy_path == locked_map:
+                    with locked_map.open("r+b"):
+                        return real_discard(copy_path, expected_files, kernel)
+                return real_discard(copy_path, expected_files, kernel)
+
+            with mock.patch.object(lobby_sync, "_discard_unchanged_unit_copy", side_effect=lock_profile_copies):
+                restore(self.guest)
+
+            # Profile .completed MUST be v2 JSON with all 257 units (never degraded to legacy 0-unit marker).
+            marker = self.guest.profile / SYNC / "sessions" / token / SESSION_COMPLETED
+            marker_doc = json.loads(marker.read_bytes())
+            self.assertEqual(marker_doc["version"], 2)
+            self.assertEqual(len(marker_doc["units"]), 257)
+            self.assertTrue(locked_lord_file.is_file())
+            self.assertTrue(locked_map.is_file())
+
+            # Once transient locks clear, prune_sessions() reclaims both deferred copies and the entire session.
+            self.assertEqual(prune_sessions(self.guest, max_sessions=0), 2)
+            self.assertFalse((self.guest.game / SYNC / "sessions" / token).exists())
+            self.assertFalse((self.guest.profile / SYNC / "sessions" / token).exists())
 
     def test_lobby_sync_cs_guard_trust_quoting_and_offer_validation(self):
         csc = framework_dir() / "csc.exe"

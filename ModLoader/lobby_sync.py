@@ -13,11 +13,10 @@ import uuid
 import zipfile
 
 from manager import (
-    DATA, GAME_EXE, NO_WINDOW, STORE, _loads_strict_json, _win32_file_lock_api, check_game,
-    close_dir_handles, directory_watch_clean, dispose_locked_dir_handles, dispose_locked_handles,
-    exclusive, is_reparse_point, open_locked_delete_handle, open_locked_dir_delete_handle,
-    open_locked_readonly_handle, open_locked_readonly_stream, read_locked_handle_bytes,
-    remove_empty_dirs_bottom_up, require_closed, runtime_files, watch_directory_tree,
+    DATA, DeleteTransaction, GAME_EXE, NO_WINDOW, STORE, _loads_strict_json, _win32_file_lock_api,
+    check_game, directory_watch_clean, exclusive, is_reparse_point, open_locked_readonly_handle,
+    open_locked_readonly_stream, read_locked_handle_bytes, remove_empty_dirs_bottom_up,
+    require_closed, runtime_files, watch_directory_tree,
 )
 from Shared.game import NATIVE_SHA256, framework_dir
 import steam_scenarios as scenarios
@@ -29,10 +28,15 @@ SYNC = Path(STORE) / "lobby"
 LIMIT = 256 * 1024 * 1024
 MAX_FILES = 4096
 MAX_UNITS = 256
+MAX_SCENARIO_UNITS = 16
+MAX_SCENARIO_FILES = 128
+MAX_COMPLETED_UNITS = MAX_UNITS + MAX_SCENARIO_UNITS
+MAX_COMPLETED_FILES = MAX_FILES + MAX_SCENARIO_FILES
 MAX_LOBBY_ZIP_CD_BYTES = 2 * 1024 * 1024
 MAX_RETAINED_SESSIONS = 5
 SESSION_COMPLETED = ".completed"
-MAX_COMPLETED_MANIFEST_BYTES = 2 * 1024 * 1024
+MAX_COMPLETED_MANIFEST_BYTES = 4 * 1024 * 1024
+COMPLETED_JOURNAL_RE = re.compile(r"^completed-([0-9a-f]{32})\.json$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 _ZIP_EOCD_SIG = b"PK\x05\x06"
@@ -263,7 +267,7 @@ def describe(install, folder=LIBRARY):
     session = session_file(install)
     if session.is_file():
         record = json.loads(session.read_bytes())
-        if "units" in record:
+        if not record.get("restored") and "units" in record:
             roots = local_roots(install)
             return [(u["area"], u["name"], child(roots[u["area"]], u["name"]), [f for f in u["files"] if f])
                     for u in record["units"]]
@@ -348,54 +352,90 @@ def write_pack(install, target, folder=LIBRARY, scenario=None):
     return digest(raw), units
 
 
-def validate_manifest(raw):
-    if len(raw) > 2 * 1024 * 1024:
-        raise ValueError("Lobby manifest is too large.")
-    manifest = json.loads(raw)
-    sha = re.compile("[0-9a-f]{64}")
-    if (not isinstance(manifest, dict) or manifest.get("version") not in (1, 2) or
-        not isinstance(manifest.get("build"), str) or not sha.fullmatch(manifest["build"]) or
-        not isinstance(manifest.get("units"), list) or len(manifest["units"]) > MAX_UNITS):
+def _validate_units(units, *, allowed_areas, max_units, max_files, allow_scenario_plugin=False):
+    if not isinstance(units, list) or len(units) > max_units:
         raise ValueError("Unsupported lobby pack.")
-    if manifest["version"] == 2:
-        if manifest.get("scenario") != scenarios.RELEASE or manifest["build"] != NATIVE_SHA256:
-            raise ValueError("Install the same Steam loader release as the host for this 1600 scenario.")
-    elif "scenario" in manifest:
-        raise ValueError("Unsupported lobby scenario.")
+    allowed_set = set(allowed_areas)
     seen = set()
     count = 0
-    for unit in manifest["units"]:
+    validated = []
+    for unit in units:
         if not isinstance(unit, dict) or not all(k in unit for k in ("area", "name", "files")):
             raise ValueError("Invalid lobby unit.")
         area, name, files = unit["area"], unit["name"], unit["files"]
         if not isinstance(area, str) or not isinstance(name, str):
             raise ValueError("Invalid lobby unit.")
         valid_name(area, name)
-        if area == "maps" or (area == "plugins" and name.casefold() == scenarios.PLUGIN.casefold()):
+        if area not in allowed_set:
+            if area == "maps":
+                raise ValueError("Six Keeps files must come from the local Steam loader release.")
+            raise ValueError("Invalid lobby unit.")
+        if not allow_scenario_plugin and area == "plugins" and name.casefold() == scenarios.PLUGIN.casefold():
             raise ValueError("Six Keeps files must come from the local Steam loader release.")
         key = (area, name.casefold())
         if key in seen or not isinstance(files, dict) or not files:
             raise ValueError("Invalid or duplicate lobby mod.")
         seen.add(key)
         count += len(files)
-        paths = {f.casefold() for f in files}
-        if count > MAX_FILES or len(paths) != len(files):
+        if count > max_files:
             raise ValueError("Too many or duplicate lobby files.")
-        if "" in files and (len(files) != 1 or area != "plugins" or not name.lower().endswith(".dll")):
+        if area == "maps" and set(files) != {""}:
+            raise ValueError("Expected a standalone map file.")
+        if "" in files and (
+            len(files) != 1
+            or (area == "plugins" and not name.lower().endswith(".dll"))
+            or (area == "maps" and not name.lower().endswith(".map"))
+            or area == "lords"
+        ):
             raise ValueError("Expected a standalone plugin DLL.")
+        paths = set()
+        clean_files = {}
         for f, h in files.items():
+            if not isinstance(f, str):
+                raise ValueError("Invalid lobby unit.")
+            f_cf = f.casefold()
+            if f_cf in paths:
+                raise ValueError("Too many or duplicate lobby files.")
+            paths.add(f_cf)
             if f:
                 parts = safe_parts(f)
                 if parts[-1].casefold() == "captain-install.json":
                     raise ValueError("A lobby pack cannot supply local installer receipts.")
                 if parts[-1].casefold() == BRIDGE.casefold():
                     raise ValueError("A lobby pack cannot supply the sync bridge.")
-                if any("/".join(parts[:i]).casefold() in paths for i in range(1, len(parts))):
-                    raise ValueError("File and directory names collide.")
                 if area == "lords" and (len(parts) != 1 or Path(f).suffix.lower() not in LORD_EXTENSIONS):
                     raise ValueError("Unexpected custom lord file.")
-            if not isinstance(h, str) or not sha.fullmatch(h):
+            if not isinstance(h, str) or not SHA256_RE.fullmatch(h):
                 raise ValueError("Invalid file hash.")
+            clean_files[f] = h
+        for f in clean_files:
+            if f:
+                parts = f.split("/")
+                if any("/".join(parts[:i]).casefold() in paths for i in range(1, len(parts))):
+                    raise ValueError("File and directory names collide.")
+        validated.append({"area": area, "name": name, "files": clean_files})
+    return validated
+
+
+def validate_manifest(raw):
+    if len(raw) > 2 * 1024 * 1024:
+        raise ValueError("Lobby manifest is too large.")
+    manifest = json.loads(raw)
+    if (not isinstance(manifest, dict) or manifest.get("version") not in (1, 2) or
+        not isinstance(manifest.get("build"), str) or not SHA256_RE.fullmatch(manifest["build"])):
+        raise ValueError("Unsupported lobby pack.")
+    if manifest["version"] == 2:
+        if manifest.get("scenario") != scenarios.RELEASE or manifest["build"] != NATIVE_SHA256:
+            raise ValueError("Install the same Steam loader release as the host for this 1600 scenario.")
+    elif "scenario" in manifest:
+        raise ValueError("Unsupported lobby scenario.")
+    _validate_units(
+        manifest.get("units"),
+        allowed_areas=("plugins", "lords"),
+        max_units=MAX_UNITS,
+        max_files=MAX_FILES,
+        allow_scenario_plugin=False,
+    )
     return manifest
 
 
@@ -476,61 +516,23 @@ def unit_paths(install, unit, token):
     return live, child(base / "before", name), child(base / "after", name), child(base / "new", name)
 
 
+def _completed_fallback_file(install, token):
+    if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+        raise ValueError("Invalid lobby session token.")
+    return child(install.game, SYNC / f"completed-{token}.json")
+
+
 def _validate_completed_units(units, allowed_areas):
-    if not isinstance(units, list) or len(units) > MAX_UNITS:
+    try:
+        return _validate_units(
+            units,
+            allowed_areas=allowed_areas,
+            max_units=MAX_COMPLETED_UNITS,
+            max_files=MAX_COMPLETED_FILES,
+            allow_scenario_plugin=True,
+        )
+    except ValueError:
         return None
-    allowed_set = set(allowed_areas)
-    seen = set()
-    total_files = 0
-    validated = []
-    for unit in units:
-        if not isinstance(unit, dict) or not all(k in unit for k in ("area", "name", "files")):
-            return None
-        area, name, files = unit["area"], unit["name"], unit["files"]
-        if not isinstance(area, str) or not isinstance(name, str) or area not in allowed_set:
-            return None
-        try:
-            valid_name(area, name)
-        except ValueError:
-            return None
-        key = (area, name.casefold())
-        if key in seen or not isinstance(files, dict) or not files:
-            return None
-        seen.add(key)
-        total_files += len(files)
-        if total_files > MAX_FILES:
-            return None
-        paths = set()
-        clean_files = {}
-        if "" in files and (
-            len(files) != 1
-            or (area == "plugins" and not name.lower().endswith(".dll"))
-            or (area == "maps" and not name.lower().endswith(".map"))
-            or area == "lords"
-        ):
-            return None
-        for rel, h in files.items():
-            if not isinstance(rel, str) or not isinstance(h, str) or not SHA256_RE.fullmatch(h):
-                return None
-            rel_cf = rel.casefold()
-            if rel_cf in paths:
-                return None
-            paths.add(rel_cf)
-            if rel:
-                try:
-                    parts = safe_parts(rel)
-                except ValueError:
-                    return None
-                if area == "lords" and (len(parts) != 1 or Path(rel).suffix.lower() not in LORD_EXTENSIONS):
-                    return None
-            clean_files[rel] = h
-        for rel in clean_files:
-            if rel:
-                parts = rel.split("/")
-                if any("/".join(parts[:i]).casefold() in paths for i in range(1, len(parts))):
-                    return None
-        validated.append({"area": area, "name": name, "files": clean_files})
-    return validated
 
 
 def _read_completed_manifest(raw, allowed_areas):
@@ -550,17 +552,38 @@ def _read_completed_manifest(raw, allowed_areas):
     return _validate_completed_units(doc["units"], allowed_areas)
 
 
+def _read_completed_fallback(raw, expected_token):
+    """Parse durable fallback completion journal completed-<token>.json; return validated units or None."""
+    if raw is None or len(raw) > MAX_COMPLETED_MANIFEST_BYTES:
+        return None
+    try:
+        doc = _loads_strict_json(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(doc, dict) or set(doc) != {"version", "token", "units"}:
+        return None
+    if type(doc["version"]) is not int or doc["version"] != 2 or doc["token"] != expected_token:
+        return None
+    return _validate_completed_units(doc["units"], ("plugins", "lords", "maps"))
+
+
 def _mark_session_completed(install, token, units=()):
+    """Persist per-store v2 .completed manifests for existing session dirs; return True iff every existing store succeeded."""
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
-        return
+        return False
     unit_list = list(units) if isinstance(units, (list, tuple)) else []
+    all_ok = True
     for root_base, allowed_areas in ((install.game, ("plugins",)), (install.profile, ("lords", "maps"))):
         session_dir = root_base / SYNC / "sessions" / token
         try:
+            if not session_dir.exists():
+                continue
             if not session_dir.is_dir() or is_reparse_point(session_dir) or session_dir.resolve() != session_dir:
+                all_ok = False
                 continue
             marker = session_dir / SESSION_COMPLETED
             if is_reparse_point(marker):
+                all_ok = False
                 continue
             filtered = [u for u in unit_list if isinstance(u, dict) and u.get("area") in allowed_areas]
             validated = _validate_completed_units(filtered, allowed_areas)
@@ -575,7 +598,81 @@ def _mark_session_completed(install, token, units=()):
                     payload = b"completed\n"
             atomic(marker, payload)
         except (OSError, ValueError):
-            pass
+            all_ok = False
+    return all_ok
+
+
+def _persist_completed_fallback(install, token, units):
+    """Persist durable fallback completion journal completed-<token>.json before dropping session.json."""
+    try:
+        validated = _validate_completed_units(list(units) if isinstance(units, (list, tuple)) else [], ("plugins", "lords", "maps"))
+        if validated is None:
+            return False
+        payload = json.dumps(
+            {"version": 2, "token": token, "units": validated},
+            ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+        ).encode()
+        if len(payload) > MAX_COMPLETED_MANIFEST_BYTES:
+            return False
+        target = _completed_fallback_file(install, token)
+        if is_reparse_point(target):
+            return False
+        atomic(target, payload)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _finalize_restored_session_file(install, record_path, expected_token, kernel):
+    """Recover an already-restored session.json by writing per-store .completed manifests before removing it."""
+    try:
+        with DeleteTransaction(kernel=kernel) as txn:
+            hf, info = txn.open_file(record_path)
+            raw = read_locked_handle_bytes(kernel, hf, info, max_bytes=MAX_COMPLETED_MANIFEST_BYTES)
+            if raw is None:
+                return False
+            record = _loads_strict_json(raw)
+            if (
+                not isinstance(record, dict)
+                or record.get("restored") is not True
+                or record.get("token") != expected_token
+            ):
+                return False
+            units = record.get("units") if isinstance(record.get("units"), list) else []
+            if not _mark_session_completed(install, expected_token, units):
+                return False
+            return txn.commit_delete(files=[(hf, info)])
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return False
+
+
+def _recover_completed_fallback_journals(install, protected_tokens, kernel):
+    """Replay durable completed-<token>.json fallback journals into per-store .completed markers before deleting them."""
+    try:
+        sync_dir = child(install.game, SYNC)
+        if not sync_dir.is_dir() or sync_dir.resolve() != sync_dir or is_reparse_point(sync_dir):
+            return
+        entries = list(sync_dir.iterdir())
+    except (OSError, ValueError):
+        return
+    for entry in entries:
+        match = COMPLETED_JOURNAL_RE.fullmatch(entry.name)
+        if not match:
+            continue
+        token = match.group(1)
+        if token in protected_tokens:
+            continue
+        try:
+            if not entry.is_file() or is_reparse_point(entry) or entry.resolve() != entry:
+                continue
+            with DeleteTransaction(kernel=kernel) as txn:
+                hf, info = txn.open_file(entry)
+                raw = read_locked_handle_bytes(kernel, hf, info, max_bytes=MAX_COMPLETED_MANIFEST_BYTES)
+                units = _read_completed_fallback(raw, token)
+                if units is not None and _mark_session_completed(install, token, units):
+                    txn.commit_delete(files=[(hf, info)])
+        except (OSError, ValueError):
+            continue
 
 
 def _retry_completed_session_units(session_dir, allowed_areas, kernel):
@@ -608,8 +705,8 @@ def _retry_completed_session_units(session_dir, allowed_areas, kernel):
     return True
 
 
-def _lock_and_verify_completed_session(session_dir, allowed_areas, kernel, file_stack, dir_entries):
-    """Lock empty allowed directories and .completed in a completed session dir; preserve any remaining files or extra dirs."""
+def _lock_and_verify_completed_session(session_dir, allowed_areas, txn):
+    """Lock empty allowed directories and .completed in a completed session dir inside txn; preserve remaining files/extra dirs."""
     walk_failed = False
 
     def on_error(_err):
@@ -621,6 +718,7 @@ def _lock_and_verify_completed_session(session_dir, allowed_areas, kernel, file_
         ("maps",), ("maps", "before"), ("maps", "after"), ("maps", "new"),
     }
     marker_entry = None
+    dir_entries = []
     staging_dir_entries = []
     try:
         for current, dirs, files in os.walk(session_dir, followlinks=False, onerror=on_error):
@@ -632,8 +730,7 @@ def _lock_and_verify_completed_session(session_dir, allowed_areas, kernel, file_
             rel = tuple(p.casefold() for p in current_path.relative_to(session_dir).parts)
             if rel not in allowed_dirs:
                 return None
-            hd = open_locked_dir_delete_handle(current_path, kernel=kernel)
-            entry_pair = (current_path, hd)
+            entry_pair = txn.open_dir(current_path)
             dir_entries.append(entry_pair)
             if rel in {("new",), ("maps", "new")}:
                 staging_dir_entries.append(entry_pair)
@@ -647,9 +744,8 @@ def _lock_and_verify_completed_session(session_dir, allowed_areas, kernel, file_
                 if is_reparse_point(file_path):
                     return None
                 if rel == () and name == SESSION_COMPLETED:
-                    hf, info = open_locked_delete_handle(file_path, kernel=kernel)
-                    file_stack.callback(kernel.CloseHandle, hf)
-                    raw = read_locked_handle_bytes(kernel, hf, info, max_bytes=MAX_COMPLETED_MANIFEST_BYTES)
+                    hf, info = txn.open_file(file_path)
+                    raw = read_locked_handle_bytes(txn.kernel, hf, info, max_bytes=MAX_COMPLETED_MANIFEST_BYTES)
                     if _read_completed_manifest(raw, allowed_areas) is None:
                         return None
                     marker_entry = (hf, info)
@@ -660,87 +756,78 @@ def _lock_and_verify_completed_session(session_dir, allowed_areas, kernel, file_
         return None
     if walk_failed or marker_entry is None:
         return None
-    return marker_entry, staging_dir_entries
+    return marker_entry, dir_entries, staging_dir_entries
 
 
 def _discard_unchanged_unit_copy(copy_path, expected_files, kernel):
-    """Atomically verify and delete an unchanged lobby unit copy (after/ or new/) via two-phase DELETE_PENDING handles."""
+    """Atomically verify and delete an unchanged lobby unit copy (after/ or new/) inside a Windows KTM transaction."""
     if is_reparse_point(copy_path) or copy_path.resolve() != copy_path:
         return
     if copy_path.is_file():
         if set(expected_files) != {""}:
             return
-        with ExitStack() as stack:
-            hf, info = open_locked_delete_handle(copy_path, kernel=kernel)
-            stack.callback(kernel.CloseHandle, hf)
+        with DeleteTransaction(kernel=kernel) as txn:
+            hf, info = txn.open_file(copy_path)
             data = read_locked_handle_bytes(kernel, hf, info, max_bytes=LIMIT)
             if data is not None and digest(data) == expected_files[""]:
-                dispose_locked_handles([(hf, info)], kernel=kernel)
+                txn.commit_delete(files=[(hf, info)])
         return
     if not copy_path.is_dir():
         return
-    with ExitStack() as dir_stack:
+    with ExitStack() as watch_stack, DeleteTransaction(kernel=kernel) as txn:
+        watch = watch_directory_tree(kernel, watch_stack, copy_path, subtree=True)
+        if watch is None:
+            return
+        walk_failed = False
+
+        def on_error(_err):
+            nonlocal walk_failed
+            walk_failed = True
+
+        allowed_dirs = {()}
+        for rel_key in expected_files:
+            if rel_key:
+                parts = rel_key.split("/")[:-1]
+                for i in range(1, len(parts) + 1):
+                    allowed_dirs.add(tuple(p.casefold() for p in parts[:i]))
         dir_entries = []
-        dir_stack.callback(close_dir_handles, kernel, dir_entries)
-        should_delete = False
-        with ExitStack() as file_stack:
-            watch = watch_directory_tree(kernel, file_stack, copy_path, subtree=True)
-            if watch is None:
+        locked_handles = []
+        seen_names = set()
+        for current, dirs, files in os.walk(copy_path, followlinks=False, onerror=on_error):
+            if walk_failed:
                 return
-            walk_failed = False
-
-            def on_error(_err):
-                nonlocal walk_failed
-                walk_failed = True
-
-            allowed_dirs = {()}
-            for rel_key in expected_files:
-                if rel_key:
-                    parts = rel_key.split("/")[:-1]
-                    for i in range(1, len(parts) + 1):
-                        allowed_dirs.add(tuple(p.casefold() for p in parts[:i]))
-            locked_handles = []
-            seen_names = set()
-            for current, dirs, files in os.walk(copy_path, followlinks=False, onerror=on_error):
-                if walk_failed:
-                    return
-                current_path = Path(current)
-                if is_reparse_point(current_path):
-                    return
-                rel_dir = tuple(p.casefold() for p in current_path.relative_to(copy_path).parts)
-                if rel_dir not in allowed_dirs:
-                    return
-                hd = open_locked_dir_delete_handle(current_path, kernel=kernel)
-                dir_entries.append((current_path, hd))
-                for name in dirs:
-                    if is_reparse_point(current_path / name):
-                        return
-                    if rel_dir + (name.casefold(),) not in allowed_dirs:
-                        return
-                for name in files:
-                    file_path = current_path / name
-                    if is_reparse_point(file_path) or file_path.resolve() != file_path:
-                        return
-                    rel = file_path.relative_to(copy_path).as_posix()
-                    if rel not in expected_files:
-                        return
-                    hf, info = open_locked_delete_handle(file_path, kernel=kernel)
-                    file_stack.callback(kernel.CloseHandle, hf)
-                    data = read_locked_handle_bytes(kernel, hf, info, max_bytes=LIMIT)
-                    if data is None or digest(data) != expected_files[rel]:
-                        return
-                    seen_names.add(rel)
-                    locked_handles.append((hf, info))
-            if walk_failed or seen_names != set(expected_files) or not directory_watch_clean(kernel, watch):
+            current_path = Path(current)
+            if is_reparse_point(current_path):
                 return
-            if dispose_locked_handles(locked_handles, kernel=kernel, dir_entries=dir_entries, watch=watch):
-                should_delete = True
-        if should_delete:
-            dispose_locked_dir_handles(dir_entries, kernel=kernel)
+            rel_dir = tuple(p.casefold() for p in current_path.relative_to(copy_path).parts)
+            if rel_dir not in allowed_dirs:
+                return
+            dir_entries.append(txn.open_dir(current_path))
+            for name in dirs:
+                if is_reparse_point(current_path / name):
+                    return
+                if rel_dir + (name.casefold(),) not in allowed_dirs:
+                    return
+            for name in files:
+                file_path = current_path / name
+                if is_reparse_point(file_path) or file_path.resolve() != file_path:
+                    return
+                rel = file_path.relative_to(copy_path).as_posix()
+                if rel not in expected_files:
+                    return
+                hf, info = txn.open_file(file_path)
+                data = read_locked_handle_bytes(kernel, hf, info, max_bytes=LIMIT)
+                if data is None or digest(data) != expected_files[rel]:
+                    return
+                seen_names.add(rel)
+                locked_handles.append((hf, info))
+        if walk_failed or seen_names != set(expected_files) or not directory_watch_clean(kernel, watch):
+            return
+        txn.commit_delete(files=locked_handles, dirs=dir_entries, watch=watch)
 
 
 def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=()):
-    """Prune positively completed old sessions/<token>/ folders using atomic handle-bound deletion."""
+    """Prune positively completed old sessions/<token>/ folders using atomic KTM-transacted deletion."""
     if max_sessions < 0:
         raise ValueError("max_sessions must be non-negative.")
     if os.name != "nt":
@@ -753,13 +840,28 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=
     try:
         record_path = session_file(install)
         if record_path.exists():
-            record = json.loads(record_path.read_bytes())
+            if is_reparse_point(record_path):
+                return 0
+            with ExitStack() as session_stack:
+                shf, sinfo = open_locked_readonly_handle(record_path, kernel=kernel)
+                session_stack.callback(kernel.CloseHandle, shf)
+                sraw = read_locked_handle_bytes(kernel, shf, sinfo, max_bytes=MAX_COMPLETED_MANIFEST_BYTES)
+            if sraw is None:
+                return 0
+            record = _loads_strict_json(sraw)
             token = record.get("token") if isinstance(record, dict) else None
             if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
                 return 0
-            protected_tokens.add(token)
-    except (OSError, ValueError):
+            if record.get("restored") is True:
+                if token not in protected_tokens:
+                    if not _finalize_restored_session_file(install, record_path, token, kernel):
+                        protected_tokens.add(token)
+            else:
+                protected_tokens.add(token)
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
         return 0
+
+    _recover_completed_fallback_journals(install, protected_tokens, kernel)
 
     removed = 0
     for root_base, allowed_areas in ((install.game, ("plugins",)), (install.profile, ("lords", "maps"))):
@@ -786,39 +888,24 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=
         for _, _, entry in candidates:
             if not _retry_completed_session_units(entry, allowed_areas, kernel):
                 continue
-            with ExitStack() as dir_stack:
-                dir_entries = []
-                dir_stack.callback(close_dir_handles, kernel, dir_entries)
-                dispose_staging_only = None
-                delete_whole_session = False
-                with ExitStack() as file_stack:
-                    watch = watch_directory_tree(kernel, file_stack, entry, subtree=True)
+            try:
+                with ExitStack() as watch_stack, DeleteTransaction(kernel=kernel) as txn:
+                    watch = watch_directory_tree(kernel, watch_stack, entry, subtree=True)
                     if watch is None:
                         continue
-                    verified = _lock_and_verify_completed_session(entry, allowed_areas, kernel, file_stack, dir_entries)
+                    verified = _lock_and_verify_completed_session(entry, allowed_areas, txn)
                     if verified is None or not directory_watch_clean(kernel, watch):
                         continue
                     verified_seen += 1
-                    marker_entry, staging_dir_entries = verified
+                    marker_entry, dir_entries, staging_dir_entries = verified
                     if verified_seen <= max_sessions:
-                        if staging_dir_entries and directory_watch_clean(kernel, watch):
-                            dispose_staging_only = staging_dir_entries
+                        if staging_dir_entries:
+                            txn.commit_delete(dirs=staging_dir_entries, watch=watch)
                     else:
-                        if directory_watch_clean(kernel, watch) and dispose_locked_handles(
-                            [marker_entry], kernel=kernel, dir_entries=dir_entries, watch=watch,
-                        ):
-                            delete_whole_session = True
-                if dispose_staging_only is not None:
-                    staging_handles = {hd for _, hd in dispose_staging_only}
-                    dir_entries[:] = [item for item in dir_entries if item[1] not in staging_handles]
-                    dispose_locked_dir_handles(dispose_staging_only, kernel=kernel)
-                elif delete_whole_session:
-                    dispose_locked_dir_handles(dir_entries, kernel=kernel)
-                    try:
-                        if not entry.exists():
+                        if txn.commit_delete(files=[marker_entry], dirs=dir_entries, watch=watch):
                             removed += 1
-                    except OSError:
-                        pass
+            except OSError:
+                continue
     return removed
 
 
@@ -837,21 +924,30 @@ def restore_locked(install, *, prune=True):
     token = record.get("token") if isinstance(record, dict) else None
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
         raise ValueError("Invalid lobby session record.")
-    for unit in reversed(record["changes"]):
-        live, before, after, pending = unit_paths(install, unit, token)
-        if before.exists() or (not unit["original"] and not pending.exists()):
-            if live.exists() and not after.exists():
-                after.parent.mkdir(parents=True, exist_ok=True)
-                live.rename(after)
-            if before.exists():
-                before.rename(live)
-        # Keep changes made to lobby files in "after". Retrying restoration
-        # must never move an already restored original.
-    path.unlink()
-    # Discard unchanged downloads and unmoved staging copies atomically on locked
-    # handles using the session manifest. Isolate all post-unlink path resolution,
-    # probing, and cleanup errors so restore() can always refresh the offer.
+    if not record.get("restored"):
+        for unit in reversed(record["changes"]):
+            live, before, after, pending = unit_paths(install, unit, token)
+            if before.exists() or (not unit["original"] and not pending.exists()):
+                if live.exists() and not after.exists():
+                    after.parent.mkdir(parents=True, exist_ok=True)
+                    live.rename(after)
+                if before.exists():
+                    before.rename(live)
+            # Keep changes made to lobby files in "after". Retrying restoration
+            # must never move an already restored original.
+        # Persist restored=True atomically BEFORE writing completion markers or unlinking
+        # session.json so an interruption or retry never replays already-committed live moves.
+        record["restored"] = True
+        atomic(path, json.dumps(record, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode())
     units = record.get("units") if isinstance(record.get("units"), list) else []
+    # Persist completion state and expected hashes recoverably BEFORE unlinking session.json.
+    markers_saved = _mark_session_completed(install, token, units)
+    completion_persisted = markers_saved or _persist_completed_fallback(install, token, units)
+    if completion_persisted:
+        path.unlink()
+    # Discard unchanged downloads and unmoved staging copies atomically via KTM
+    # transactions using the session manifest. Isolate all post-commit path resolution,
+    # probing, and cleanup errors so restore() can always refresh the offer.
     kernel = None
     if os.name == "nt":
         try:
@@ -883,7 +979,6 @@ def restore_locked(install, *, prune=True):
                 remove_empty_dirs_bottom_up(empty_staging_dirs, kernel=kernel)
             except OSError:
                 pass
-    _mark_session_completed(install, token, units)
     if prune:
         _best_effort_prune_sessions(install)
 
@@ -1046,6 +1141,13 @@ def prepare(install):
     check_game(install.game)
     with exclusive(install.profile):
         require_closed(install.game)
+        record_path = session_file(install)
+        if record_path.is_file():
+            try:
+                if _loads_strict_json(record_path.read_bytes()).get("restored") is True:
+                    restore_locked(install, prune=False)
+            except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+                pass
         with tempfile.TemporaryDirectory(prefix="crusader-lobby-") as tmp:
             stage = Path(tmp)
             runtime = runtime_files(install.game)

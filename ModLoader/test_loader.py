@@ -1014,7 +1014,8 @@ class LoaderTest(unittest.TestCase):
         self.assertEqual((p_race_lord / "March Gate.aivjson").read_bytes(), marshal_castle)
         self.assertEqual((p_race_lord / "EditedCastle.aivjson").read_bytes(), b'{"saved":"mid-prune"}')
 
-        # 4. dispose_locked_handles() rolls back DeleteFile=0 on earlier handles if a later handle fails.
+        # 4. DeleteTransaction rolls back cleanly on partial SetFileInformationByHandle failure
+        # AND on hard process termination (TerminateProcess) before CommitTransaction.
         f1 = self.root / "rollback-one.bin"
         f2 = self.root / "rollback-two.bin"
         f1.write_bytes(b"keep-one")
@@ -1034,15 +1035,52 @@ class LoaderTest(unittest.TestCase):
                 return real_kernel.SetFileInformationByHandle(hf, cls_id, ptr, size)
 
         proxy = PartialFailKernel()
-        with ExitStack() as stack:
-            hf1, info1 = manager.open_locked_delete_handle(f1, kernel=real_kernel)
-            stack.callback(real_kernel.CloseHandle, hf1)
-            hf2, info2 = manager.open_locked_delete_handle(f2, kernel=real_kernel)
-            stack.callback(real_kernel.CloseHandle, hf2)
-            self.assertFalse(manager.dispose_locked_handles([(hf1, info1), (hf2, info2)], kernel=proxy))
-        self.assertEqual(calls["set_info"], 3)  # mark #1, fail #2, unmark #1
+        with manager.DeleteTransaction(kernel=proxy) as txn:
+            e1 = txn.open_file(f1)
+            e2 = txn.open_file(f2)
+            self.assertFalse(txn.commit_delete(files=[e1, e2]))
+        self.assertEqual(calls["set_info"], 2)  # mark #1, fail #2 -> KTM rolls back #1 automatically
         self.assertEqual(f1.read_bytes(), b"keep-one")
         self.assertEqual(f2.read_bytes(), b"keep-two")
+
+        # Hard TerminateProcess AFTER DeleteFile=1 is staged inside tx (before CommitTransaction):
+        # Windows KTM MUST roll back the uncommitted transaction and preserve both file and dir intact.
+        kill_dir = self.root / "kill-rollback-dir"
+        kill_dir.mkdir()
+        kill_file = kill_dir / "stock.bin"
+        kill_file.write_bytes(b"must-survive-kill")
+        kill_script = (
+            "import ctypes, sys, time\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(ROOT / 'ModLoader')!r})\n"
+            "import manager\n"
+            "with manager.DeleteTransaction() as txn:\n"
+            "    d = txn.open_dir(Path(sys.argv[1]))\n"
+            "    f = txn.open_file(Path(sys.argv[2]))\n"
+            "    mark = manager._FILE_DISPOSITION_INFO(DeleteFile=1)\n"
+            "    assert txn.kernel.SetFileInformationByHandle(f[0], manager.FILE_DISPOSITION_INFO_CLASS, ctypes.byref(mark), ctypes.sizeof(mark))\n"
+            "    txn._close_file_handle(f[0])\n"
+            "    assert txn.kernel.SetFileInformationByHandle(d[1], manager.FILE_DISPOSITION_INFO_CLASS, ctypes.byref(mark), ctypes.sizeof(mark))\n"
+            "    txn._close_dir_handle(d[1])\n"
+            "    print('ARMED', flush=True)\n"
+            "    time.sleep(30)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", kill_script, str(kill_dir), str(kill_file)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "ARMED")
+            proc.kill()
+            proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertTrue(kill_dir.is_dir())
+        self.assertEqual(kill_file.read_bytes(), b"must-survive-kill")
 
         # 5. Stock game and profile backup files carrying NTFS alternate data streams (non-empty or 0-byte)
         # MUST be preserved along with their named streams.
@@ -1099,82 +1137,94 @@ class LoaderTest(unittest.TestCase):
         self.assertTrue(g_zero_ads_root.is_dir())
         self.assertTrue(g_dir_ads_root.is_dir())
 
-        # 8. Late NTFS alternate data streams added AFTER open_locked_delete_handle / open_locked_dir_delete_handle
-        # using FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE MUST be caught behind the DELETE_PENDING
-        # barrier and rolled back with DeleteFile=0 (preserving both files, directories, and late streams).
+        # 8. Non-destructive KTM transactional isolation blocks late NTFS ADS creation (even with
+        # FILE_SHARE_READ|WRITE|DELETE) and hardlink creation BEFORE DeleteFile=1 is ever set,
+        # rejects pre-existing active open ADS writers, and rolls back atomically on late child files.
         real_kernel.WriteFile.argtypes = [
             ctypes.wintypes.HANDLE, ctypes.c_void_p, ctypes.wintypes.DWORD,
             ctypes.POINTER(ctypes.wintypes.DWORD), ctypes.c_void_p,
         ]
         real_kernel.WriteFile.restype = ctypes.wintypes.BOOL
 
-        def attach_late_ads(target, stream_name, data, *, keep_open=False):
+        def try_create_ads(target, stream_name):
             h = real_kernel.CreateFileW(
                 f"{target}:{stream_name}", 0x40000000, 0x1 | 0x2 | 0x4, None, 2, 0, None,
             )
-            self.assertTrue(h and h != manager.INVALID_HANDLE_VALUE)
-            if data:
-                nw = ctypes.wintypes.DWORD(0)
-                self.assertTrue(real_kernel.WriteFile(h, data, len(data), ctypes.byref(nw), None))
-            if keep_open:
-                return h
-            real_kernel.CloseHandle(h)
-            return None
+            err = ctypes.get_last_error()
+            if h and h != manager.INVALID_HANDLE_VALUE:
+                real_kernel.CloseHandle(h)
+                return True, 0
+            return False, err
 
-        # 8a. Late named stream attached to a verified stock Frontier file AFTER open_locked_delete_handle.
-        g_late_file_root, g_late_file_ctrl = make_verified_game_backup("8" * 32)
-        real_dispose = manager.dispose_locked_handles
-        injected_file_ads = {"done": False}
+        # 8a. While DeleteTransaction holds a Frontier backup open (before DeleteFile=1), external
+        # file ADS, directory ADS, and os.link() are ALL kernel-blocked non-destructively.
+        g_iso_root, g_iso_ctrl = make_verified_game_backup("8" * 32)
+        real_commit = manager.DeleteTransaction.commit_delete
+        isolation = {"checked": False, "file_ads_blocked": False, "dir_ads_blocked": False, "link_blocked": False}
 
-        def inject_file_ads_before_dispose(handle_entries, **kwargs):
-            if not injected_file_ads["done"]:
-                injected_file_ads["done"] = True
-                attach_late_ads(g_late_file_ctrl / "adviser.py", "late_note", b"saved-after-open")
-            return real_dispose(handle_entries, **kwargs)
+        def probe_isolation_before_commit(txn_self, *args, **kwargs):
+            if not isolation["checked"]:
+                isolation["checked"] = True
+                ok_f, _ = try_create_ads(g_iso_ctrl / "adviser.py", "late_note")
+                ok_d, _ = try_create_ads(g_iso_root, "late_dir_note")
+                isolation["file_ads_blocked"] = not ok_f
+                isolation["dir_ads_blocked"] = not ok_d
+                try:
+                    os.link(str(g_iso_ctrl / "adviser.py"), str(self.root / "late-hardlink.py"))
+                except OSError:
+                    isolation["link_blocked"] = True
+            return real_commit(txn_self, *args, **kwargs)
 
-        with mock.patch.object(manager, "dispose_locked_handles", side_effect=inject_file_ads_before_dispose):
-            self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
-        self.assertTrue(injected_file_ads["done"])
-        self.assertEqual((g_late_file_ctrl / "CaptainDuel.dll").read_bytes(), stock_ctrl["CaptainDuel.dll"])
-        with open(str(g_late_file_ctrl / "adviser.py") + ":late_note", "rb") as stream:
-            self.assertEqual(stream.read(), b"saved-after-open")
+        with mock.patch.object(manager.DeleteTransaction, "commit_delete", probe_isolation_before_commit):
+            self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 1)
+        self.assertTrue(isolation["checked"])
+        self.assertTrue(isolation["file_ads_blocked"])
+        self.assertTrue(isolation["dir_ads_blocked"])
+        self.assertTrue(isolation["link_blocked"])
+        self.assertFalse(g_iso_root.exists())
 
-        # 8b. Still-open 0-byte late named stream attached AFTER open_locked_delete_handle rolls back DeleteFile=0.
+        # 8b. Pre-existing active open 0-byte ADS writer causes DeleteTransaction.open_file() to fail
+        # immediately (ERROR_TRANSACTIONAL_CONFLICT) before DeleteFile=1 is ever set.
         late_open_file = self.root / "late-open-ads.bin"
         late_open_file.write_bytes(b"stock-primary")
-        with ExitStack() as stack:
-            hf_open, info_open = manager.open_locked_delete_handle(late_open_file, kernel=real_kernel)
-            stack.callback(real_kernel.CloseHandle, hf_open)
-            h_open_ads = attach_late_ads(late_open_file, "open_zero_ads", b"", keep_open=True)
-            stack.callback(real_kernel.CloseHandle, h_open_ads)
-            self.assertFalse(manager.dispose_locked_handles([(hf_open, info_open)], kernel=real_kernel))
+        h_open_ads = real_kernel.CreateFileW(
+            f"{late_open_file}:open_zero_ads", 0x40000000, 0x1 | 0x2 | 0x4, None, 2, 0, None,
+        )
+        self.assertTrue(h_open_ads and h_open_ads != manager.INVALID_HANDLE_VALUE)
+        try:
+            with manager.DeleteTransaction(kernel=real_kernel) as txn, self.assertRaises(OSError):
+                txn.open_file(late_open_file)
+        finally:
+            real_kernel.CloseHandle(h_open_ads)
         self.assertEqual(late_open_file.read_bytes(), b"stock-primary")
 
-        # 8c. Late named stream attached to a locked directory AFTER open_locked_dir_delete_handle:
-        # (i) before file disposal -> preserves entire backup; (ii) before dir disposal -> rolls back dir DeleteFile=0.
-        g_late_dir_root, g_late_dir_ctrl = make_verified_game_backup("9" * 32)
-        injected_dir_ads = {"done": False}
+        # 8c. Late child created inside a backup directory right before dir disposition fails with
+        # ERROR_DIR_NOT_EMPTY inside tx and rolls back ALL previously staged file deletions atomically.
+        late_child_dir = self.root / "late-child-rollback"
+        late_child_dir.mkdir()
+        orig_child = late_child_dir / "orig.bin"
+        orig_child.write_bytes(b"original-stock-bytes")
+        with manager.DeleteTransaction(kernel=real_kernel) as txn:
+            d_entry = txn.open_dir(late_child_dir)
+            f_entry = txn.open_file(orig_child)
+            (late_child_dir / "user_late.txt").write_bytes(b"late-user-file")
+            self.assertFalse(txn.commit_delete(files=[f_entry], dirs=[d_entry], watch=None))
+        self.assertEqual(orig_child.read_bytes(), b"original-stock-bytes")
+        self.assertEqual((late_child_dir / "user_late.txt").read_bytes(), b"late-user-file")
 
-        def inject_dir_ads_before_dispose(handle_entries, **kwargs):
-            if not injected_dir_ads["done"]:
-                injected_dir_ads["done"] = True
-                attach_late_ads(g_late_dir_root, "late_dir_note", b"dir-saved-after-open")
-            return real_dispose(handle_entries, **kwargs)
-
-        with mock.patch.object(manager, "dispose_locked_handles", side_effect=inject_dir_ads_before_dispose):
-            self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
-        self.assertTrue(injected_dir_ads["done"])
-        self.assertEqual((g_late_dir_ctrl / "CaptainDuel.dll").read_bytes(), stock_ctrl["CaptainDuel.dll"])
-        with open(str(g_late_dir_root) + ":late_dir_note", "rb") as stream:
-            self.assertEqual(stream.read(), b"dir-saved-after-open")
-
-        empty_late_dir = self.root / "empty-late-dir-ads"
-        empty_late_dir.mkdir()
-        hd_empty = manager.open_locked_dir_delete_handle(empty_late_dir, kernel=real_kernel)
-        attach_late_ads(empty_late_dir, "late_empty_dir_note", b"keep-empty-dir")
-        manager.dispose_locked_dir_handles([(empty_late_dir, hd_empty)], kernel=real_kernel)
-        self.assertTrue(empty_late_dir.is_dir())
-        with open(str(empty_late_dir) + ":late_empty_dir_note", "rb") as stream:
+        # 8d. Empty directory with open DeleteTransaction blocks concurrent dir ADS creation, and
+        # pre-existing dir ADS is preserved by remove_empty_dirs_bottom_up().
+        empty_iso_dir = self.root / "empty-iso-dir"
+        empty_iso_dir.mkdir()
+        with manager.DeleteTransaction(kernel=real_kernel) as txn:
+            txn.open_dir(empty_iso_dir)
+            ok_ed, _ = try_create_ads(empty_iso_dir, "blocked_dir_ads")
+            self.assertFalse(ok_ed)
+        with open(str(empty_iso_dir) + ":saved_dir_note", "wb") as stream:
+            stream.write(b"keep-empty-dir")
+        manager.remove_empty_dirs_bottom_up([empty_iso_dir], kernel=real_kernel)
+        self.assertTrue(empty_iso_dir.is_dir())
+        with open(str(empty_iso_dir) + ":saved_dir_note", "rb") as stream:
             self.assertEqual(stream.read(), b"keep-empty-dir")
 
 
