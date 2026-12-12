@@ -51,6 +51,34 @@ internal sealed unsafe class WideMapSections : IDisposable
     private readonly int[,] scratchFields={{0x52fa,9000000},{0x5311,100000},{0x8806,9000000},{0x8820,100000},{0x8da9,100000}};
     private bool scratchBound;
 
+    internal const uint PatchProtection = 0x04; // PAGE_READWRITE
+    internal delegate bool ProtectMemory(IntPtr address, UIntPtr bytes, uint protection, out uint original);
+    internal delegate bool FlushCode(IntPtr process, IntPtr address, UIntPtr size);
+
+    // Both the standalone save probe and the expanded runtime patch code pages.
+    internal static void WriteCodeRegion(IntPtr code, UIntPtr length, Action write)
+    {
+        WriteCodeRegion(code, length, write, VirtualProtect, FlushInstructionCache);
+    }
+
+    internal static void WriteCodeRegion(IntPtr code, UIntPtr length, Action write, ProtectMemory protect, FlushCode flush)
+    {
+        if (write == null) throw new ArgumentNullException("write");
+        if (protect == null) throw new ArgumentNullException("protect");
+        if (flush == null) throw new ArgumentNullException("flush");
+        uint previous, ignored;
+        if (!protect(code, length, PatchProtection, out previous))
+            throw new IOException("Cannot patch private code pages.");
+        try { write(); }
+        finally
+        {
+            bool restored = protect(code, length, previous, out ignored);
+            bool flushed = flush(new IntPtr(-1), code, length);
+            if (!restored || !flushed)
+                throw new IOException("Cannot seal private engine code.");
+        }
+    }
+
     private void ResizeFileBuffers(bool wide)
     {
         // These operands are the two allocations in both file routines and the
@@ -64,16 +92,10 @@ internal sealed unsafe class WideMapSections : IDisposable
             int expected=wide ? scratchFields[i,1] : (i==0 || i==2 ? aggregate : section);
             if(*(int*)(image+scratchFields[i,0])!=expected) throw new InvalidDataException("Unexpected native save buffer size.");
         }
-        uint old,ignored;
-        if(!VirtualProtect(start,length,0x40,out old)) throw new IOException("Cannot configure file buffers.");
-        try {
+        WriteCodeRegion(start, length, delegate {
             for(int i=0;i<scratchFields.GetLength(0);i++)
                 *(int*)(image+scratchFields[i,0])=wide ? (i==0 || i==2 ? aggregate : section) : scratchFields[i,1];
-        }
-        finally {
-            VirtualProtect(start,length,old,out ignored);
-            FlushInstructionCache(new IntPtr(-1),start,length);
-        }
+        });
         scratchBound=wide;
     }
 
