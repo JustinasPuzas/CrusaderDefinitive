@@ -17,9 +17,6 @@ from Shared.game import (
     ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW,
     api_sources, emit_output, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
 )
-from Mods.PlayerSkirmish.adviser import (
-    _format_foreground_locked_chat, _read_json_dict,
-)
 
 
 def build_parser():
@@ -53,6 +50,7 @@ def read_adviser_error(adviser_root, parent_pid, launch_id):
             return None
     except OSError:
         return None
+    from Mods.PlayerSkirmish.adviser import _format_foreground_locked_chat, _read_json_dict
     for pattern in ("*/error.json", "*/team-*/error.json"):
         for path in adviser_root.glob(pattern):
             payload = _read_json_dict(path)

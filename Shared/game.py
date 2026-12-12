@@ -253,11 +253,12 @@ def _is_managed_install(game):
             and _is_file(data / "Managed/Assembly-CSharp.dll"))
 
 
-def _is_valid_install(game, extra_managed=()):
+def _is_valid_install(game, extra_managed=(), required_files=()):
     data = game / (GAME_NAME + "_Data")
     required = tuple(MANAGED) + tuple(extra_managed)
     return (_is_managed_install(game)
             and all(_is_file(data / "Managed" / (name + ".dll")) for name in required)
+            and all(_is_file(game / rel) for rel in required_files)
             and _is_file(data / "Plugins/x86_64/CrusaderDE.dll"))
 
 
@@ -321,26 +322,28 @@ def _iter_libraries():
         yield _LEGACY_FALLBACK
 
 
-def find_game(*, extra_managed=()):
+def find_game(*, extra_managed=(), required_files=()):
     first = None
     partial = None
     for library in _iter_libraries():
         candidate = library / "steamapps/common" / GAME_NAME
         if first is None:
             first = candidate
-        if _is_valid_install(candidate, extra_managed=extra_managed):
+        if _is_valid_install(candidate, extra_managed=extra_managed, required_files=required_files):
             return candidate
         if partial is None and _is_managed_install(candidate):
             partial = candidate
     return partial if partial is not None else first
 
 
-def find_installed_game(relative_paths, *, extra_managed=()):
+def find_game_matches(relative_files):
     matches = []
     seen = set()
     for library in _iter_libraries():
         candidate = library / "steamapps/common" / GAME_NAME
-        if any(_is_file(candidate / rel) or _is_dir(candidate / rel) for rel in relative_paths):
+        if not _is_managed_install(candidate):
+            continue
+        if any(_is_file(candidate / rel) for rel in relative_files):
             try:
                 key = os.path.normcase(str(candidate.resolve()))
             except OSError:
@@ -348,12 +351,21 @@ def find_installed_game(relative_paths, *, extra_managed=()):
             if key not in seen:
                 seen.add(key)
                 matches.append(candidate)
+    return matches
+
+
+def find_installed_game(relative_files, *, extra_managed=(), required_files=(), command_hint=None):
+    matches = find_game_matches(relative_files)
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
         paths = ", ".join(str(p) for p in matches)
-        raise ValueError("Multiple game installations contain this mod; pass --game to choose one: " + paths)
-    return find_game(extra_managed=extra_managed)
+        if command_hint:
+            hint = f' Run: {command_hint} --game "{matches[0]}"'
+        else:
+            hint = " Pass --game to choose one."
+        raise ValueError(f"Multiple game installations contain this mod ({paths}).{hint}")
+    return find_game(extra_managed=extra_managed, required_files=required_files)
 
 
 def default_profile():

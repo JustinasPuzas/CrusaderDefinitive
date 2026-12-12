@@ -16,6 +16,10 @@ from Shared.game import (
 
 PLUGIN = Path("BepInEx/plugins/CaptainDuel")
 PLUGIN_FILES = ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py", "replay.html")
+ACTIVE_PLUGIN_FILES = tuple(PLUGIN / name for name in PLUGIN_FILES)
+EXISTING_PLUGIN_FILES = ACTIVE_PLUGIN_FILES + tuple(
+    Path(".crusader-mod-loader/disabled/captain") / PLUGIN / name for name in PLUGIN_FILES
+)
 EXTRA_MANAGED = ("UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule", "com.rlabrecque.steamworks.net")
 PACKAGE_VERSION = re.search(r'const string PackageVersion = "([0-9]+\.[0-9]+\.[0-9]+)";',
                             (HERE / "DuelWire.cs").read_text(encoding="utf-8")).group(1)
@@ -80,9 +84,17 @@ def main():
         if args.game:
             game = args.game.resolve()
         elif args.remove:
-            game = find_installed_game((PLUGIN,), extra_managed=EXTRA_MANAGED).resolve()
+            game = find_installed_game(
+                ACTIVE_PLUGIN_FILES,
+                extra_managed=EXTRA_MANAGED,
+                command_hint="py -3 -B .\\Mods\\CaptainDuel\\setup.py --remove",
+            ).resolve()
         else:
-            game = find_game(extra_managed=EXTRA_MANAGED).resolve()
+            game = find_installed_game(
+                EXISTING_PLUGIN_FILES,
+                extra_managed=EXTRA_MANAGED,
+                command_hint="py -3 -B .\\Mods\\CaptainDuel\\setup.py",
+            ).resolve()
         if args.remove:
             remove(game)
         else:

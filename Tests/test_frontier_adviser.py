@@ -978,6 +978,33 @@ with (folder/'started.txt').open('a') as marker:
             if added_path and modloader_dir in sys.path:
                 sys.path.remove(modloader_dir)
 
+    def test_play_py_defers_adviser_import_when_localappdata_missing(self):
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("LOCALAPPDATA", "CAPTAIN_ADVISER_DIR")}
+        help_res = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "Mods/PlayerSkirmish/play.py"), "--help"],
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--terra", help_res.stdout)
+
+        probe = subprocess.run(
+            [
+                sys.executable, "-B", "-c",
+                f"import sys; sys.path.insert(0, {str(ROOT)!r}); "
+                "from Mods.PlayerSkirmish import play; "
+                "assert 'Mods.PlayerSkirmish.adviser' not in sys.modules; "
+                "assert play.read_adviser_error(None, 123, 'launch') is None; "
+                "assert 'Mods.PlayerSkirmish.adviser' not in sys.modules; "
+                "from Mods.PlayerSkirmish import adviser; "
+                "assert adviser.ROOT is not None; print('DEFERRED_OK')",
+            ],
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertIn("DEFERRED_OK", probe.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

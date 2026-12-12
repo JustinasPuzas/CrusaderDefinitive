@@ -2086,86 +2086,97 @@ class GameApiTest(unittest.TestCase):
                         mock.patch.object(shared_game, "_LEGACY_FALLBACK", missing_legacy):
                     self.assertEqual(shared_game.find_game(extra_managed=extra_refs), partial_extra, label)
 
-            # Verify EVERY extra-managed entry point forwards its EXTRA_MANAGED to find_game(), selects
-            # fallback consistently for BOTH install and --remove, and rejects ambiguous multi-copy --remove.
+            # Verify EVERY extra-managed entry point forwards its requirements to find_game(),
+            # selects fallback consistently for install & --remove, handles BepInEx core deps for
+            # editor_plugin, uses real park/restore + shipped wrapper for Captain removal, and
+            # upgrades the existing Frontier copy from ModLoader/app.py:main().
             native_hash = __import__("hashlib").sha256(b"native").hexdigest()
+            shutil_mod = __import__("shutil")
+
+            # Seed real BepInEx 5.4.23.4 core refs on expected_legacy so real editor_plugin.compile_plugin
+            # dependency checks AND real ModLoader runtime_files checks succeed there.
+            from Shared.bepinex import get_loader as _get_bep_loader
+            bep_payloads = _get_bep_loader()
+            for core_name in editor_plugin_mod.CORE_REFS:
+                core_file = expected_legacy / "BepInEx/core" / core_name
+                core_file.parent.mkdir(parents=True, exist_ok=True)
+                core_file.write_bytes(bep_payloads["game", "BepInEx/core/" + core_name])
+
+            missing_bepinex = root / "MissingBepInExForEditorMain"
+            no_bep_game = make_install(missing_bepinex)  # Has EXE + native + ALL Managed DLLs, NO BepInEx!
+            missing_harmony = root / "MissingHarmonyForEditorMain"
+            no_harm_game = make_install(missing_harmony)
+            (no_harm_game / "BepInEx/core").mkdir(parents=True, exist_ok=True)
+            (no_harm_game / "BepInEx/core/BepInEx.dll").write_bytes(b"bep")
             missing_imgui = root / "MissingImGuiForEditorMain"
             partial_editor_game = make_install(missing_imgui, omit_managed=("UnityEngine.IMGUIModule",))
-            seen_data = []
-            def stub_compile_editor(data, core, asm):
-                seen_data.append(data)
-                asm.write_bytes(b"editor-dll")
-            with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[missing_imgui]), \
+            for core_name in editor_plugin_mod.CORE_REFS:
+                p = partial_editor_game / "BepInEx/core" / core_name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"core-dll")
+
+            # Exercise REAL editor_plugin.compile_plugin reference validation (stubbing only subprocess.run).
+            seen_editor_cmds = []
+            def stub_editor_csc(cmd, *a, **kw):
+                seen_editor_cmds.append(list(cmd))
+                out_flag = next(arg for arg in cmd if arg.startswith("/out:"))
+                Path(out_flag[5:]).write_bytes(b"editor-dll")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            for label, preferred_lib in (
+                ("missing BepInEx", missing_bepinex),
+                ("missing 0Harmony", missing_harmony),
+                ("missing UnityEngine.IMGUIModule", missing_imgui),
+            ):
+                seen_editor_cmds.clear()
+                with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[preferred_lib]), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
+                        mock.patch.object(editor_plugin_mod, "NATIVE_SHA256", native_hash), \
+                        mock.patch.object(subprocess, "run", side_effect=stub_editor_csc), \
+                        mock.patch.object(sys, "stdout", io.StringIO()):
+                    with mock.patch.object(sys, "argv", ["editor_plugin.py", "--install"]):
+                        editor_plugin_mod.main()
+                    legacy_editor_dll = expected_legacy / "BepInEx/plugins/LargeTerrainEditor.dll"
+                    self.assertEqual(len(seen_editor_cmds), 1, label)
+                    self.assertIn("/r:" + str(expected_legacy.resolve() / "BepInEx/core/BepInEx.dll"), seen_editor_cmds[0], label)
+                    self.assertIn("/r:" + str(expected_legacy.resolve() / "BepInEx/core/0Harmony.dll"), seen_editor_cmds[0], label)
+                    self.assertTrue(legacy_editor_dll.is_file(), label)
+                    # Uninstalled-game remnant in a third library (no EXE/Assembly-CSharp) must NOT cause ambiguity.
+                    remnant_lib = root / "RemovedGameRemnant"
+                    remnant_dll = remnant_lib / "steamapps/common" / GAME_NAME / "BepInEx/plugins/LargeTerrainEditor.dll"
+                    remnant_dll.parent.mkdir(parents=True, exist_ok=True)
+                    remnant_dll.write_bytes(b"remnant")
+                    with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[remnant_lib, preferred_lib]):
+                        with mock.patch.object(sys, "argv", ["editor_plugin.py", "--remove"]):
+                            editor_plugin_mod.main()
+                    self.assertFalse(legacy_editor_dll.exists(), f"{label}: automatic --remove left plugin active")
+                    remnant_dll.unlink()
+
+            # Ambiguous multi-copy --remove across two real game copies MUST require explicit --game with runnable hint.
+            legacy_editor_dll = expected_legacy / "BepInEx/plugins/LargeTerrainEditor.dll"
+            partial_editor_dll = no_bep_game / "BepInEx/plugins/LargeTerrainEditor.dll"
+            legacy_editor_dll.parent.mkdir(parents=True, exist_ok=True)
+            legacy_editor_dll.write_bytes(b"dll-a")
+            partial_editor_dll.parent.mkdir(parents=True, exist_ok=True)
+            partial_editor_dll.write_bytes(b"dll-b")
+            with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[missing_bepinex]), \
                     mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                     mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
-                    mock.patch.object(editor_plugin_mod, "NATIVE_SHA256", native_hash), \
-                    mock.patch.object(editor_plugin_mod, "compile_plugin", side_effect=stub_compile_editor), \
                     mock.patch.object(sys, "stdout", io.StringIO()):
-                with mock.patch.object(sys, "argv", ["editor_plugin.py", "--install"]):
-                    editor_plugin_mod.main()
-                legacy_editor_dll = expected_legacy / "BepInEx/plugins/LargeTerrainEditor.dll"
-                partial_editor_dll = partial_editor_game / "BepInEx/plugins/LargeTerrainEditor.dll"
-                self.assertEqual(seen_data, [expected_legacy.resolve() / (GAME_NAME + "_Data")])
-                self.assertTrue(legacy_editor_dll.is_file())
-                self.assertFalse(partial_editor_dll.exists())
-                # Automatic --remove MUST target the exact same fallback install and remove the active plugin.
-                with mock.patch.object(sys, "argv", ["editor_plugin.py", "--remove"]):
-                    editor_plugin_mod.main()
-                self.assertFalse(legacy_editor_dll.exists(), "Automatic --remove left LargeTerrainEditor.dll active on fallback")
-                # Ambiguous multi-copy --remove MUST require explicit --game.
-                legacy_editor_dll.parent.mkdir(parents=True, exist_ok=True)
-                legacy_editor_dll.write_bytes(b"dll-a")
-                partial_editor_dll.parent.mkdir(parents=True, exist_ok=True)
-                partial_editor_dll.write_bytes(b"dll-b")
                 with mock.patch.object(sys, "argv", ["editor_plugin.py", "--remove"]):
                     with self.assertRaises(ValueError) as cm:
                         editor_plugin_mod.main()
                 self.assertIn("Multiple game installations", str(cm.exception))
+                self.assertIn("editor_plugin.py --remove --game", str(cm.exception))
                 with mock.patch.object(sys, "argv", ["editor_plugin.py", "--remove", "--game", str(expected_legacy)]):
                     editor_plugin_mod.main()
                 self.assertFalse(legacy_editor_dll.exists())
                 self.assertTrue(partial_editor_dll.is_file())
                 partial_editor_dll.unlink()
 
-            missing_sw = root / "MissingSteamworksForSetupMain"
-            partial_sw_game = make_install(missing_sw, omit_managed=("com.rlabrecque.steamworks.net",))
-            seen_setup_install = []
-            seen_setup_remove = []
-            def stub_setup_install(game, loader):
-                seen_setup_install.append(game)
-                (game / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
-                (game / captain_setup.PLUGIN / "CaptainDuel.dll").write_bytes(b"dll")
-            def stub_setup_remove(game):
-                seen_setup_remove.append(game)
-                if (game / captain_setup.PLUGIN).exists():
-                    __import__("shutil").rmtree(game / captain_setup.PLUGIN)
-            with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[missing_sw]), \
-                    mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
-                    mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
-                    mock.patch.object(captain_setup, "install", side_effect=stub_setup_install), \
-                    mock.patch.object(captain_setup, "remove", side_effect=stub_setup_remove):
-                with mock.patch.object(sys, "argv", ["setup.py"]):
-                    captain_setup.main()
-                self.assertEqual(seen_setup_install, [expected_legacy.resolve()])
-                self.assertTrue((expected_legacy / captain_setup.PLUGIN / "CaptainDuel.dll").is_file())
-                with mock.patch.object(sys, "argv", ["setup.py", "--remove"]):
-                    captain_setup.main()
-                self.assertEqual(seen_setup_remove, [expected_legacy.resolve()])
-                self.assertFalse((expected_legacy / captain_setup.PLUGIN).exists())
-                # Ambiguous multi-copy --remove MUST exit with a clear --game message.
-                (expected_legacy / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
-                (partial_sw_game / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
-                with mock.patch.object(sys, "argv", ["setup.py", "--remove"]):
-                    with self.assertRaises(SystemExit) as cm:
-                        captain_setup.main()
-                self.assertIn("Multiple game installations", str(cm.exception))
-                with mock.patch.object(sys, "argv", ["setup.py", "--remove", "--game", str(expected_legacy)]):
-                    captain_setup.main()
-                self.assertEqual(seen_setup_remove[-1], expected_legacy.resolve())
-                __import__("shutil").rmtree(partial_sw_game / captain_setup.PLUGIN)
-
-            # Verify documented Mod Loader entry point (ModLoader/app.py:main -> Installation.change)
-            # applies the shared Steam dependency fallback AND preserves the native fingerprint check.
+            # Real Captain install / remove park behavior (NO stubbing of setup.remove), empty-dir / remnant
+            # filtering, multi-copy disambiguation, AND shipped Remove Captain Duel.cmd argument forwarding.
             modloader_dir = str(ROOT / "ModLoader")
             added_ml = modloader_dir not in sys.path
             if added_ml:
@@ -2175,11 +2186,100 @@ class GameApiTest(unittest.TestCase):
                 import manager as loader_manager
                 from packages import frontier_lords
 
-                captured_installs = []
+                missing_sw = root / "MissingSteamworksForSetupMain"
+                partial_sw_game = make_install(missing_sw, omit_managed=("com.rlabrecque.steamworks.net",))
+                setup_profile_home = root / "setup_userprofile"
+                setup_profile_home.mkdir()
+                fl_mod = frontier_lords(ROOT / "CustomLords")
+
+                def stub_real_frontier_build(data, files, stage):
+                    self.assertTrue((data / "Managed/com.rlabrecque.steamworks.net.dll").is_file())
+                    for fname in captain_setup.PLUGIN_FILES:
+                        files["game", (captain_setup.PLUGIN / fname).as_posix()] = b"built-245"
+
+                with mock.patch.dict(os.environ, {"USERPROFILE": str(setup_profile_home)}), \
+                        mock.patch.object(shared_game, "_steam_registry_roots", return_value=[missing_sw]), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
+                        mock.patch.object(loader_manager, "require_closed"), \
+                        mock.patch.object(loader_manager, "NATIVE_SHA256", native_hash), \
+                        mock.patch.object(loader_manager.captain, "build", side_effect=stub_real_frontier_build), \
+                        mock.patch.object(sys, "stdout", io.StringIO()):
+                    # 1. Install picks expected_legacy and creates real active CaptainDuel plugin files.
+                    with mock.patch.object(sys, "argv", ["setup.py"]):
+                        captain_setup.main()
+                    active_legacy_plugin = expected_legacy / captain_setup.PLUGIN
+                    self.assertTrue((active_legacy_plugin / "CaptainDuel.dll").is_file())
+                    self.assertFalse((partial_sw_game / captain_setup.PLUGIN).exists())
+
+                    # 2. Empty leftover CaptainDuel dir on preferred copy + remnant file in an uninstalled game dir
+                    #    MUST NOT make removal ambiguous — real setup.remove parks expected_legacy's plugin!
+                    (partial_sw_game / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
+                    remnant_cap_lib = root / "RemovedCaptainGame"
+                    remnant_cap_dll = remnant_cap_lib / "steamapps/common" / GAME_NAME / captain_setup.PLUGIN / "CaptainDuel.dll"
+                    remnant_cap_dll.parent.mkdir(parents=True, exist_ok=True)
+                    remnant_cap_dll.write_bytes(b"remnant")
+                    with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[remnant_cap_lib, missing_sw]):
+                        with mock.patch.object(sys, "argv", ["setup.py", "--remove"]):
+                            captain_setup.main()
+                    self.assertFalse(active_legacy_plugin.exists())
+                    parked_legacy = expected_legacy / loader_manager.STORE / "disabled/captain" / captain_setup.PLUGIN
+                    self.assertTrue((parked_legacy / "CaptainDuel.dll").is_file(), "Real remove must park plugin files")
+                    (partial_sw_game / captain_setup.PLUGIN).rmdir()
+                    remnant_cap_dll.unlink()
+
+                    # 3. Re-enable restores the parked copy; having real active plugin files in TWO valid games
+                    #    exits with a runnable command, and shipped Remove Captain Duel.cmd forwards --game!
+                    with mock.patch.object(sys, "argv", ["setup.py"]):
+                        captain_setup.main()
+                    self.assertTrue((active_legacy_plugin / "CaptainDuel.dll").is_file())
+                    (partial_sw_game / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
+                    (partial_sw_game / captain_setup.PLUGIN / "CaptainDuel.dll").write_bytes(b"other-active")
+                    with mock.patch.object(sys, "argv", ["setup.py", "--remove"]):
+                        with self.assertRaises(SystemExit) as cm:
+                            captain_setup.main()
+                    self.assertIn("Multiple game installations", str(cm.exception))
+                    self.assertIn("setup.py --remove --game", str(cm.exception))
+
+                    # Exercise the ACTUAL shipped Remove Captain Duel.cmd batch wrapper with --game!
+                    if os.name == "nt":
+                        cmd_env = dict(os.environ, USERPROFILE=str(setup_profile_home))
+                        cmd_line = f'cmd.exe /d /s /c ""{ROOT / "Remove Captain Duel.cmd"}" --game "{expected_legacy}""'
+                        cmd_res = subprocess.run(
+                            cmd_line,
+                            input="\r\n", text=True, capture_output=True, env=cmd_env, timeout=30,
+                            creationflags=NO_WINDOW,
+                        )
+                        self.assertEqual(cmd_res.returncode, 0, cmd_res.stdout + "\n" + cmd_res.stderr)
+                        self.assertFalse(active_legacy_plugin.exists(), "Remove Captain Duel.cmd did not forward --game")
+                        self.assertTrue((parked_legacy / "CaptainDuel.dll").is_file())
+                        self.assertTrue((partial_sw_game / captain_setup.PLUGIN / "CaptainDuel.dll").is_file())
+                    else:
+                        with mock.patch.object(sys, "argv", ["setup.py", "--remove", "--game", str(expected_legacy)]):
+                            captain_setup.main()
+                    shutil_mod.rmtree(partial_sw_game / captain_setup.PLUGIN)
+                    shutil_mod.rmtree(expected_legacy / loader_manager.STORE)
+                    for rel in ("winhttp.dll", "doorstop_config.ini", "BepInEx/core", "BepInEx/plugins"):
+                        p = expected_legacy / rel
+                        if p.is_dir():
+                            shutil_mod.rmtree(p)
+                        elif p.is_file():
+                            p.unlink()
+                    for core_name in editor_plugin_mod.CORE_REFS:
+                        cf = expected_legacy / "BepInEx/core" / core_name
+                        cf.parent.mkdir(parents=True, exist_ok=True)
+                        cf.write_bytes(b"core-dll")
+
+                # Verify documented Mod Loader entry point (ModLoader/app.py:main -> LibraryWindow -> Installation)
+                # for: (a) two complete copies where F: already holds Frontier 2.4.4 (auto-selects F: & upgrades it!),
+                # (b) two complete copies BOTH holding Frontier (asks user to select game before Enable/Update!),
+                # (c) fresh enable Steam dependency fallback when preferred copy lacks Steamworks, and
+                # (d) native SHA256 fingerprint preservation on a complete preferred copy with unsupported hash.
+                captured_windows = []
                 class CaptureServer:
                     url = "http://127.0.0.1:0"
                     def __init__(self, window):
-                        captured_installs.append(window.install)
+                        captured_windows.append(window)
                     def __enter__(self):
                         return self
                     def __exit__(self, exc_type, exc, tb):
@@ -2187,6 +2287,85 @@ class GameApiTest(unittest.TestCase):
                     def serve_window(self):
                         pass
 
+                # (a) Two COMPLETE copies: preferred registry copy is clean; F: holds Frontier 2.4.4.
+                clean_reg_lib = root / "CompleteCleanRegistrySteam"
+                clean_reg_game = make_install(clean_reg_lib)
+                f_old_lib = root / "CompleteLegacyWith244"
+                f_old_game = make_install(f_old_lib)
+                shared_prof_home = root / "shared_ml_home"
+                shared_prof = shared_prof_home / "AppData/LocalLow/Firefly Studios" / GAME_NAME
+                for index, unit in enumerate(fl_mod.units):
+                    if unit.area != "lords":
+                        continue
+                    lord_dir = shared_prof / "CustomLords" / unit.name
+                    lord_dir.mkdir(parents=True, exist_ok=True)
+                    for fname in unit.files:
+                        shutil_mod.copyfile(fl_mod.roster[index] / fname, lord_dir / fname)
+                f_old_plugin = f_old_game / captain_setup.PLUGIN
+                f_old_plugin.mkdir(parents=True, exist_ok=True)
+                for fname in captain_setup.PLUGIN_FILES:
+                    (f_old_plugin / fname).write_bytes(b"old-244-" + fname.encode())
+                # Empty leftover CaptainDuel dir in clean_reg_game must NOT confuse auto-detection.
+                (clean_reg_game / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
+
+                captured_windows.clear()
+                with mock.patch.dict(os.environ, {"USERPROFILE": str(shared_prof_home)}), \
+                        mock.patch.object(shared_game, "_steam_registry_roots", return_value=[clean_reg_lib]), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_old_lib), \
+                        mock.patch.object(loader_app, "LocalServer", CaptureServer), \
+                        mock.patch.object(sys, "argv", ["app.py", "--no-browser"]), \
+                        mock.patch.object(sys, "stdout", io.StringIO()):
+                    loader_app.main()
+                self.assertEqual(len(captured_windows), 1)
+                win = captured_windows[0]
+                self.assertEqual(win.install.game, f_old_game.resolve())
+                self.assertIsNone(win.selection_issue)
+                new_ver = tuple(map(int, captain_setup.PLUGIN_VERSION.split(".")))
+                with mock.patch.object(loader_manager, "require_closed"), \
+                        mock.patch.object(loader_manager, "NATIVE_SHA256", native_hash), \
+                        mock.patch.object(loader_manager, "file_version",
+                                          side_effect=lambda p: new_ver if p.read_bytes() == b"built-245" else (2, 4, 4, 0)), \
+                        mock.patch.object(loader_manager.captain, "build", side_effect=stub_real_frontier_build):
+                    st = win.state()
+                    self.assertTrue(st["valid"])
+                    fl_entry = next(m for m in st["mods"] if m["key"] == "frontier-lords")
+                    self.assertEqual(fl_entry["status"], "Update available")
+                    self.assertEqual(fl_entry["action"], "enable")
+                    win.action({"action": "enable", "key": "frontier-lords"})
+                    self.assertEqual((f_old_plugin / "CaptainDuel.dll").read_bytes(), b"built-245")
+                    self.assertFalse((clean_reg_game / captain_setup.PLUGIN / "CaptainDuel.dll").exists())
+                    self.assertEqual(win.install.status(fl_mod), "Enabled")
+
+                # (b) Two COMPLETE copies BOTH contain Frontier files -> Mod Loader prompts Select game
+                #     and refuses Enable/Update until user explicitly chooses a game folder.
+                (clean_reg_game / captain_setup.PLUGIN / "CaptainDuel.dll").write_bytes(b"reg-244")
+                captured_windows.clear()
+                with mock.patch.dict(os.environ, {"USERPROFILE": str(shared_prof_home)}), \
+                        mock.patch.object(shared_game, "_steam_registry_roots", return_value=[clean_reg_lib]), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_old_lib), \
+                        mock.patch.object(loader_app, "LocalServer", CaptureServer), \
+                        mock.patch.object(sys, "argv", ["app.py", "--no-browser"]), \
+                        mock.patch.object(sys, "stdout", io.StringIO()):
+                    loader_app.main()
+                ambig_win = captured_windows[0]
+                self.assertIsNotNone(ambig_win.selection_issue)
+                ambig_state = ambig_win.state()
+                self.assertFalse(ambig_state["valid"])
+                self.assertTrue(any("Multiple Crusader installations" in msg for msg in ambig_state["issues"]))
+                fl_ambig = next(m for m in ambig_state["mods"] if m["key"] == "frontier-lords")
+                self.assertEqual(fl_ambig["status"], "Select game")
+                self.assertEqual(fl_ambig["action"], "folder")
+                with self.assertRaises(ValueError):
+                    ambig_win.action({"action": "enable", "key": "frontier-lords"})
+                ambig_win.action({"action": "folder", "path": str(f_old_game)})
+                self.assertIsNone(ambig_win.selection_issue)
+                self.assertEqual(ambig_win.install.game, f_old_game.resolve())
+                self.assertTrue(ambig_win.state()["valid"])
+
+                # (c) Fresh install with NO existing Frontier: preferred lacks Steamworks -> falls back to expected_legacy.
+                captured_windows.clear()
                 with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[missing_sw]), \
                         mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                         mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
@@ -2194,34 +2373,14 @@ class GameApiTest(unittest.TestCase):
                         mock.patch.object(sys, "argv", ["app.py", "--no-browser"]), \
                         mock.patch.object(sys, "stdout", io.StringIO()):
                     loader_app.main()
-                self.assertEqual(len(captured_installs), 1)
-                self.assertEqual(captured_installs[0].game, expected_legacy)
+                self.assertEqual(captured_windows[0].install.game, expected_legacy.resolve())
+                self.assertIsNone(captured_windows[0].selection_issue)
 
-                # Fresh enable on that Mod Loader Installation passes expected_legacy's complete _Data
-                # (with com.rlabrecque.steamworks.net.dll present) into captain.build.
-                seen_loader_build_data = []
-                def stub_loader_build(data, files, stage):
-                    seen_loader_build_data.append(data)
-                    self.assertTrue((data / "Managed/com.rlabrecque.steamworks.net.dll").is_file())
-                    for fname in captain_setup.PLUGIN_FILES:
-                        files["game", (captain_setup.PLUGIN / fname).as_posix()] = b"built"
-                loader_profile = root / "loader_profile"
-                mod_inst = loader_manager.Installation(captured_installs[0].game, loader_profile)
-                fl_mod = frontier_lords(ROOT / "CustomLords")
-                with mock.patch.object(loader_manager, "require_closed"), \
-                        mock.patch.object(loader_manager, "NATIVE_SHA256", native_hash), \
-                        mock.patch.object(loader_manager.captain, "build", side_effect=stub_loader_build):
-                    mod_inst.change(fl_mod, True)
-                self.assertEqual(seen_loader_build_data, [expected_legacy / (GAME_NAME + "_Data")])
-                # Clean up staged Frontier files in expected_legacy so later subtests see a clean install.
-                with mock.patch.object(loader_manager, "require_closed"):
-                    mod_inst.change(fl_mod, False)
-
-                # Preferred install WITH all required DLLs + unsupported native hash is still selected by
-                # ModLoader/app.py:main() and rejected by Installation.change()'s native fingerprint check.
+                # (d) Preferred install WITH all required DLLs + unsupported native hash is still selected by
+                #     ModLoader/app.py:main() and rejected by Installation.change()'s native fingerprint check.
                 other_ml_steam = root / "OtherBuildForModLoader"
                 other_ml_game = make_install(other_ml_steam, native_bytes=b"unsupported-ml-build")
-                captured_installs.clear()
+                captured_windows.clear()
                 with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[other_ml_steam]), \
                         mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                         mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
@@ -2229,8 +2388,8 @@ class GameApiTest(unittest.TestCase):
                         mock.patch.object(sys, "argv", ["app.py", "--no-browser"]), \
                         mock.patch.object(sys, "stdout", io.StringIO()):
                     loader_app.main()
-                self.assertEqual(captured_installs[0].game, other_ml_game)
-                bad_inst = loader_manager.Installation(captured_installs[0].game, root / "loader_profile_bad")
+                self.assertEqual(captured_windows[0].install.game, other_ml_game.resolve())
+                bad_inst = loader_manager.Installation(captured_windows[0].install.game, root / "loader_profile_bad")
                 with mock.patch.object(loader_manager, "require_closed"), \
                         mock.patch.object(loader_manager, "NATIVE_SHA256", native_hash):
                     with self.assertRaises(ValueError) as cm:
@@ -2282,15 +2441,25 @@ class GameApiTest(unittest.TestCase):
                 fmp_mod.main()
             self.assertEqual(seen_fmp_data, [expected_legacy / (GAME_NAME + "_Data")])
 
-            # 4e. A preferred install WITH all required MANAGED DLLs and CrusaderDE.dll (even an unsupported build
-            #     fingerprint) is still selected so callers' supported-build SHA256 fingerprint checks run.
+            # 4e. A preferred install WITH all required MANAGED DLLs, BepInEx core refs, and CrusaderDE.dll
+            #     (even an unsupported build fingerprint) is still selected so callers' SHA256 checks run.
             other_build_steam = root / "OtherBuildSteam"
             other_build_game = make_install(other_build_steam, native_bytes=b"different-build-bytes")
+            for core_name in editor_plugin_mod.CORE_REFS:
+                cf = other_build_game / "BepInEx/core" / core_name
+                cf.parent.mkdir(parents=True, exist_ok=True)
+                cf.write_bytes(b"core-dll")
             with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[other_build_steam]), \
                     mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                     mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library):
                 self.assertEqual(shared_game.find_game(), other_build_game)
-                self.assertEqual(shared_game.find_game(extra_managed=editor_plugin_mod.EXTRA_MANAGED), other_build_game)
+                self.assertEqual(
+                    shared_game.find_game(
+                        extra_managed=editor_plugin_mod.EXTRA_MANAGED,
+                        required_files=editor_plugin_mod.REQUIRED_FILES,
+                    ),
+                    other_build_game,
+                )
             err_buf = io.StringIO()
             with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[other_build_steam]), \
                     mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \

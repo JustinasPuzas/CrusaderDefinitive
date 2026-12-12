@@ -15,11 +15,13 @@ from Shared.game import (
 )
 
 EXTRA_MANAGED = ("UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule")
+CORE_REFS = ("BepInEx.dll", "0Harmony.dll")
+REQUIRED_FILES = tuple("BepInEx/core/" + name for name in CORE_REFS)
 
 
 def compile_plugin(data, core, assembly):
     managed = data / "Managed"
-    references = [core / "BepInEx.dll", core / "0Harmony.dll"]
+    references = [core / name for name in CORE_REFS]
     references += [managed / (name + ".dll") for name in (*MANAGED, *EXTRA_MANAGED)]
     for reference in references:
         if not reference.is_file():
@@ -47,9 +49,14 @@ def main():
     if args.game:
         game = args.game.resolve()
     elif args.remove:
-        game = find_installed_game((plugin_rel,), extra_managed=EXTRA_MANAGED).resolve()
+        game = find_installed_game(
+            (plugin_rel,),
+            extra_managed=EXTRA_MANAGED,
+            required_files=REQUIRED_FILES,
+            command_hint="py -3 -B .\\Mods\\LargeMaps\\editor_plugin.py --remove",
+        ).resolve()
     else:
-        game = find_game(extra_managed=EXTRA_MANAGED).resolve()
+        game = find_game(extra_managed=EXTRA_MANAGED, required_files=REQUIRED_FILES).resolve()
     target = game / plugin_rel
     if args.remove:
         target.unlink(missing_ok=True)

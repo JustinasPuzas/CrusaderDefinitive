@@ -18,7 +18,7 @@ from Mods.CaptainDuel import setup as captain
 from Mods.LargeMaps import editor_plugin
 from Mods.LargeMaps.editor_plugin import compile_plugin
 from Shared.bepinex import get_loader
-from Shared.game import GAME_NAME, NATIVE_SHA256, default_profile, find_game
+from Shared.game import GAME_NAME, NATIVE_SHA256, default_profile, find_game, find_game_matches
 
 
 STORE = ".crusader-mod-loader"
@@ -26,6 +26,29 @@ GAME_EXE = GAME_NAME + ".exe"
 DATA = GAME_NAME + "_Data"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOADER_EXTRA_MANAGED = tuple(dict.fromkeys((*captain.EXTRA_MANAGED, *editor_plugin.EXTRA_MANAGED)))
+FRONTIER_MARKER_FILES = tuple(
+    prefix + name
+    for prefix in (
+        "BepInEx/plugins/CaptainDuel/",
+        STORE + "/disabled/captain/BepInEx/plugins/CaptainDuel/",
+    )
+    for name in captain.PLUGIN_FILES
+)
+
+
+def detect_loader_game():
+    existing = find_game_matches(FRONTIER_MARKER_FILES)
+    if len(existing) == 1:
+        return existing[0], None
+    if len(existing) > 1:
+        paths = ", ".join(str(p) for p in existing)
+        issue = (
+            "Multiple Crusader installations contain Frontier Lords ("
+            + paths
+            + "). Use Settings -> Choose game folder... to select which installation to manage."
+        )
+        return existing[0], issue
+    return find_game(extra_managed=LOADER_EXTRA_MANAGED), None
 
 
 def file_version(path):
