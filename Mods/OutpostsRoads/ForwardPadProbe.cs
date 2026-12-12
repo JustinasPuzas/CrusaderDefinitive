@@ -254,33 +254,36 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                     var beforeIds = new HashSet<int>(Board.Buildings().Select(b => b.Id));
                     var before = ReadStock();
                     int requestTick = Tick;
+                    var troops = Board.Army(true).Where(u => u.Distance(point[0], point[1]) <= 12)
+                        .Select(u => u.Owner).ToArray();
                     Orders.Build(option, point[0], point[1]);
                     Advance(BuildTicks);
                     var after = ReadStock();
                     var observed = Board.Buildings().Where(b => !beforeIds.Contains(b.Id) &&
                         Distance(point[0], point[1], b.X, b.Y) <= 5).ToArray();
-                    var built = observed.SingleOrDefault(b => b.Owner == Seat && b.Type == (int)option.Structure);
-                    if (built != null) {
-                        string role = Placements.Any(p => p.Role == "supply-stockpile")
-                            ? "supply-stockpile-" + (Placements.Count(p => p.Role.StartsWith("supply-stockpile")) + 1)
-                            : "supply-stockpile";
-                        Placements.Add(new Placement {
-                            Role = role,
-                            Name = "stockpile",
-                            Seat = Seat,
-                            Requested = point,
-                            ExpectedType = (int)option.Structure,
-                            RequestTick = requestTick,
-                            Submitted = true,
-                            Pad = pad,
-                            Before = before,
-                            After = after,
-                            Observed = observed,
-                            Building = built,
-                            Footprint = Footprint(built)
-                        });
+                    var matching = observed.Where(b => b.Owner == Seat && b.Type == (int)option.Structure).ToArray();
+                    var built = matching.Length == 1 && observed.Length == 1 ? matching[0] : null;
+                    string role = Placements.Any(p => p.Role == "supply-stockpile")
+                        ? "supply-stockpile-" + (Placements.Count(p => p.Role.StartsWith("supply-stockpile")) + 1)
+                        : "supply-stockpile";
+                    Placements.Add(new Placement {
+                        Role = role,
+                        Name = "stockpile",
+                        Seat = Seat,
+                        Requested = point,
+                        ExpectedType = (int)option.Structure,
+                        RequestTick = requestTick,
+                        Submitted = true,
+                        Pad = pad,
+                        TroopsWithin12 = troops,
+                        Before = before,
+                        After = after,
+                        Observed = observed,
+                        Building = built,
+                        Footprint = built != null ? Footprint(built) : null
+                    });
+                    if (built != null)
                         return true;
-                    }
                 }
             }
             return false;
@@ -341,26 +344,36 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             "StockpileGoods IDs do not match Enums.Goods.");
     }
 
+    private static PlacementWindow ToWindow(Placement placement)
+    {
+        if (placement == null) return null;
+        return new PlacementWindow {
+            Submitted = placement.Submitted,
+            RequestTick = placement.RequestTick,
+            IdleBefore = placement.IdleBefore,
+            Before = placement.Before,
+            After = placement.After
+        };
+    }
+
     private static ControlCheck VerifyControl(Placement placement, PaidResource required)
     {
-        return ForwardPadControl.VerifyControl(
-            placement.Seat,
-            placement.ExpectedType,
-            placement.Submitted,
-            placement.RequestTick,
-            placement.Pad != null ? placement.Pad.Blocked : -1,
-            placement.Requested,
-            placement.Building != null,
-            placement.Building != null ? placement.Building.Owner : 0,
-            placement.Building != null ? placement.Building.Type : 0,
-            placement.Building != null ? placement.Building.X : 0,
-            placement.Building != null ? placement.Building.Y : 0,
-            placement.Observed != null ? placement.Observed.Length : -1,
-            placement.Footprint,
-            placement.IdleBefore,
-            placement.Before,
-            placement.After,
-            required);
+        return ForwardPadControl.VerifyControl(new ControlEvidence {
+            Seat = placement.Seat,
+            ExpectedType = placement.ExpectedType,
+            Window = ToWindow(placement),
+            PadBlocked = placement.Pad != null ? placement.Pad.Blocked : -1,
+            PadElevation = placement.Pad != null ? placement.Pad.Elevation : 0,
+            Requested = placement.Requested,
+            HasBuilding = placement.Building != null,
+            BuildingOwner = placement.Building != null ? placement.Building.Owner : 0,
+            BuildingType = placement.Building != null ? placement.Building.Type : 0,
+            BuildingX = placement.Building != null ? placement.Building.X : 0,
+            BuildingY = placement.Building != null ? placement.Building.Y : 0,
+            ObservedCount = placement.Observed != null ? placement.Observed.Length : -1,
+            Footprint = placement.Footprint,
+            Required = required
+        });
     }
 
     private static int Distance(int x, int y, int otherX, int otherY)
@@ -415,18 +428,23 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         }
     }
 
-    private static Site[] NearSites(Building[] keeps, int[][] offsets, params Site[][] reservedGroups)
+    private static Site[] NearSites(
+        Building[] keeps, int[][] offsets, int? requiredElevation, params Site[][] reservedGroups)
     {
+        Site[] fallback = null;
         foreach (int[] offset in offsets) {
             var result = keeps.Select((keep, index) => new Site(new[] {
                 keep.X + offset[0] * (index == 0 ? -1 : 1), keep.Y + offset[1]
             })).ToArray();
             bool ok = true;
+            bool elevationMatched = true;
             for (int index = 0; index < result.Length && ok; index++) {
                 if (result[index].Pad.Blocked != 0) {
                     ok = false;
                     break;
                 }
+                if (requiredElevation.HasValue && result[index].Pad.Elevation != requiredElevation.Value)
+                    elevationMatched = false;
                 if (reservedGroups != null) {
                     foreach (var group in reservedGroups) {
                         if (group == null) continue;
@@ -438,9 +456,11 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                     }
                 }
             }
-            if (ok) return result;
+            if (!ok) continue;
+            if (elevationMatched) return result;
+            if (fallback == null) fallback = result;
         }
-        return null;
+        return fallback;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -487,17 +507,20 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         Require(keeps.Length == 2 && keeps[0].Owner == 1 && keeps[1].Owner == 2 &&
             keeps.All(b => Distance(b.X, b.Y, KeepX[b.Owner - 1], KeepY) <= 5), "Wrong native keep positions.");
 
-        // Both replicas survey before either sends orders. Choose the first
-        // matched pair that clears the whole footprint on both sides.
-        var hovels = NearSites(keeps, new[] {new[] {14, 20}, new[] {23, 20}, new[] {23, 10}, new[] {0, 24}});
-        var towers = NearSites(keeps, new[] {new[] {0, -18}, new[] {10, -20}, new[] {16, -22}}, hovels);
-        var granaries = NearSites(keeps, new[] {new[] {0, 32}, new[] {-8, 32}, new[] {0, 40}}, hovels, towers);
-        var markets = NearSites(keeps, new[] {
-            new[] {16, -4}, new[] {22, -6}, new[] {24, 0}, new[] {28, -4}, new[] {26, -12}, new[] {26, 12}
-        }, hovels, towers, granaries);
+        // Survey the fixed forward pads first so near-home controls prefer pads at
+        // the same elevation before either replica sends orders.
         var forwardHovel = new Site(ForwardHovel);
         var forwardTower = new Site(ForwardTower);
         var orchardSite = new Site(OrchardPad, true);
+        var hovels = NearSites(keeps, new[] {new[] {14, 20}, new[] {23, 20}, new[] {23, 10}, new[] {0, 24}},
+            forwardHovel.Pad.Elevation);
+        var towers = NearSites(keeps, new[] {new[] {0, -18}, new[] {10, -20}, new[] {16, -22}},
+            forwardTower.Pad.Elevation, hovels);
+        var granaries = NearSites(keeps, new[] {new[] {0, 32}, new[] {-8, 32}, new[] {0, 40}},
+            null, hovels, towers);
+        var markets = NearSites(keeps, new[] {
+            new[] {16, -4}, new[] {22, -6}, new[] {24, 0}, new[] {28, -4}, new[] {26, -12}, new[] {26, 12}
+        }, null, hovels, towers, granaries);
         WriteReport(work, "game-terrain.json", new {
             keeps, hovels, towers, granaries, markets, forwardHovel, forwardTower, orchardSite
         });
@@ -563,23 +586,22 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
 
                 // The central hovel comes before the tower in both fresh matches.
                 string hovelGate = null;
+                int forwardHovelElevation = Survey(ForwardHovel[0], ForwardHovel[1], false).Elevation;
                 Placement forwardHovelPlacement = (quietStock && ForwardPadControl.CanCompareForward(
-                    nearHovelControl, match.ReadStock(), PaidResource.Wood, out hovelGate))
+                    nearHovelControl, match.ReadStock(), PaidResource.Wood, forwardHovelElevation, out hovelGate))
                     ? match.Place("hovel", "forward-hovel", ForwardHovel)
                     : match.Gated("hovel", "forward-hovel", ForwardHovel,
                         quietStock ? hovelGate : "stocks did not stabilize before forward-hovel");
 
                 // Compare the forward tower pad only after funded stone, a passing near-home
-                // tower control, and an earlier completed forward hovel placement window.
+                // tower control, matching elevation, and an earlier completed forward hovel window.
                 string towerGate = null;
+                int forwardTowerElevation = Survey(ForwardTower[0], ForwardTower[1], false).Elevation;
                 if (quietStock && topUpReady && ForwardPadControl.CanCompareForwardTower(
                     nearTowerControl,
-                    forwardHovelPlacement.Submitted,
-                    forwardHovelPlacement.RequestTick,
-                    forwardHovelPlacement.IdleBefore,
-                    forwardHovelPlacement.Before,
-                    forwardHovelPlacement.After,
+                    ToWindow(forwardHovelPlacement),
                     match.ReadStock(),
+                    forwardTowerElevation,
                     out towerGate)) {
                     match.Place("tower", "forward-tower", ForwardTower);
                 } else {

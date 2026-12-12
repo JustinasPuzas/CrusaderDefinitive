@@ -330,11 +330,32 @@ internal enum PaidResource
     Stone
 }
 
+internal sealed class PlacementWindow
+{
+    public bool Submitted;
+    public int RequestTick;
+    public StockSnapshot IdleBefore, Before, After;
+}
+
+internal sealed class ControlEvidence
+{
+    public int Seat, ExpectedType;
+    public PlacementWindow Window;
+    public int PadBlocked, PadElevation;
+    public int[] Requested;
+    public bool HasBuilding;
+    public int BuildingOwner, BuildingType, BuildingX, BuildingY;
+    public int ObservedCount;
+    public int[][] Footprint;
+    public PaidResource Required;
+}
+
 internal sealed class ControlCheck
 {
     public bool Passed;
     public string Reason;
     public int RequestTick, IdleClockBefore, ClockBefore, ClockAfter;
+    public int PadElevation;
     public int GoldDebit, WoodDebit, StoneDebit;
     public int FootprintTiles;
     public bool FootprintValid;
@@ -377,20 +398,16 @@ internal static class ForwardPadControl
         return anchored;
     }
 
-    internal static bool HasCompletedWindow(
-        bool submitted,
-        int requestTick,
-        StockSnapshot idleBefore,
-        StockSnapshot before,
-        StockSnapshot after)
+    internal static bool HasCompletedWindow(PlacementWindow window)
     {
-        return submitted &&
-            requestTick > 0 &&
-            idleBefore != null &&
-            before != null &&
-            after != null &&
-            before.Clock > idleBefore.Clock &&
-            after.Clock >= before.Clock + MinControlClockAdvance;
+        return window != null &&
+            window.Submitted &&
+            window.RequestTick > 0 &&
+            window.IdleBefore != null &&
+            window.Before != null &&
+            window.After != null &&
+            window.Before.Clock > window.IdleBefore.Clock &&
+            window.After.Clock >= window.Before.Clock + MinControlClockAdvance;
     }
 
     internal static bool IsTopUpFunded(SupplyReport topUp, int requiredStone)
@@ -460,26 +477,22 @@ internal static class ForwardPadControl
 
     internal static bool CanCompareForwardTower(
         ControlCheck nearTowerControl,
-        bool forwardHovelSubmitted,
-        int forwardHovelRequestTick,
-        StockSnapshot forwardHovelIdleBefore,
-        StockSnapshot forwardHovelBefore,
-        StockSnapshot forwardHovelAfter,
+        PlacementWindow forwardHovelWindow,
         StockSnapshot currentStock,
+        int forwardPadElevation,
         out string gateReason)
     {
-        if (!CanCompareForward(nearTowerControl, currentStock, PaidResource.Stone, out gateReason))
+        if (!CanCompareForward(nearTowerControl, currentStock, PaidResource.Stone, forwardPadElevation, out gateReason))
             return false;
-        if (!forwardHovelSubmitted) {
+        if (forwardHovelWindow == null || !forwardHovelWindow.Submitted) {
             gateReason = "forward-hovel was not submitted before forward-tower";
             return false;
         }
-        if (!HasCompletedWindow(forwardHovelSubmitted, forwardHovelRequestTick,
-            forwardHovelIdleBefore, forwardHovelBefore, forwardHovelAfter)) {
+        if (!HasCompletedWindow(forwardHovelWindow)) {
             gateReason = "forward-hovel did not complete a valid placement window before forward-tower";
             return false;
         }
-        if (currentStock.Clock < forwardHovelAfter.Clock) {
+        if (currentStock.Clock < forwardHovelWindow.After.Clock) {
             gateReason = "current clock precedes forward-hovel completion";
             return false;
         }
@@ -487,45 +500,36 @@ internal static class ForwardPadControl
         return true;
     }
 
-    internal static ControlCheck VerifyControl(
-        int seat,
-        int expectedType,
-        bool submitted,
-        int requestTick,
-        int padBlocked,
-        int[] requested,
-        bool hasBuilding,
-        int buildingOwner,
-        int buildingType,
-        int buildingX,
-        int buildingY,
-        int observedCount,
-        int[][] footprint,
-        StockSnapshot idleBefore,
-        StockSnapshot before,
-        StockSnapshot after,
-        PaidResource required)
+    internal static ControlCheck VerifyControl(ControlEvidence evidence)
     {
+        if (evidence == null) {
+            return new ControlCheck { Reason = "missing control evidence" };
+        }
+        var window = evidence.Window;
+        var idleBefore = window != null ? window.IdleBefore : null;
+        var before = window != null ? window.Before : null;
+        var after = window != null ? window.After : null;
         var check = new ControlCheck {
-            RequestTick = requestTick,
+            RequestTick = window != null ? window.RequestTick : 0,
             IdleClockBefore = idleBefore != null ? idleBefore.Clock : -1,
             ClockBefore = before != null ? before.Clock : -1,
             ClockAfter = after != null ? after.Clock : -1,
-            FootprintTiles = footprint != null ? footprint.Length : 0
+            PadElevation = evidence.PadElevation,
+            FootprintTiles = evidence.Footprint != null ? evidence.Footprint.Length : 0
         };
-        if (!submitted) {
+        if (window == null || !window.Submitted) {
             check.Reason = "placement was not submitted";
             return check;
         }
-        if (requestTick <= 0) {
+        if (window.RequestTick <= 0) {
             check.Reason = "missing positive request tick";
             return check;
         }
-        if (padBlocked != 0) {
+        if (evidence.PadBlocked != 0) {
             check.Reason = "placement pad was blocked";
             return check;
         }
-        if (requested == null || requested.Length != 2) {
+        if (evidence.Requested == null || evidence.Requested.Length != 2) {
             check.Reason = "missing requested pad coordinates";
             return check;
         }
@@ -537,26 +541,27 @@ internal static class ForwardPadControl
             check.Reason = "pre-placement idle window was unstable";
             return check;
         }
-        if (!HasCompletedWindow(submitted, requestTick, idleBefore, before, after)) {
+        if (!HasCompletedWindow(window)) {
             check.Reason = "native clock did not advance through placement window";
             return check;
         }
         check.GoldDebit = before.Gold - after.Gold;
         check.WoodDebit = before.Wood - after.Wood;
         check.StoneDebit = before.Stone - after.Stone;
-        if (!hasBuilding || observedCount != 1) {
+        if (!evidence.HasBuilding || evidence.ObservedCount != 1) {
             check.Reason = "no single matching building observed";
             return check;
         }
-        if (buildingOwner != seat) {
+        if (evidence.BuildingOwner != evidence.Seat) {
             check.Reason = "building owner does not match acting seat";
             return check;
         }
-        if (buildingType != expectedType) {
+        if (evidence.BuildingType != evidence.ExpectedType) {
             check.Reason = "building type does not match requested structure";
             return check;
         }
-        check.FootprintValid = FootprintMatchesPad(footprint, requested, buildingX, buildingY);
+        check.FootprintValid = FootprintMatchesPad(
+            evidence.Footprint, evidence.Requested, evidence.BuildingX, evidence.BuildingY);
         if (!check.FootprintValid) {
             check.Reason = "building origin or footprint failed placement pad tolerance";
             return check;
@@ -571,11 +576,11 @@ internal static class ForwardPadControl
                 return check;
             }
         }
-        if (required == PaidResource.Stone && check.StoneDebit <= 0) {
+        if (evidence.Required == PaidResource.Stone && check.StoneDebit <= 0) {
             check.Reason = "no native stone debit recorded for tower";
             return check;
         }
-        if (required == PaidResource.Wood && check.WoodDebit <= 0) {
+        if (evidence.Required == PaidResource.Wood && check.WoodDebit <= 0) {
             check.Reason = "no native wood debit recorded for hovel";
             return check;
         }
@@ -587,10 +592,16 @@ internal static class ForwardPadControl
         ControlCheck control,
         StockSnapshot currentStock,
         PaidResource required,
+        int forwardPadElevation,
         out string gateReason)
     {
         if (control == null || !control.Passed) {
             gateReason = "near-home control did not pass: " + (control == null ? "missing" : control.Reason);
+            return false;
+        }
+        if (forwardPadElevation != control.PadElevation) {
+            gateReason = String.Format("forward pad elevation ({0}) differs from near-home control ({1})",
+                forwardPadElevation, control.PadElevation);
             return false;
         }
         if (currentStock == null) {

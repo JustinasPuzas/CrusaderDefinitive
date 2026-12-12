@@ -346,15 +346,39 @@ internal static class ForwardPadControlTests
         Require(!missingSupply && reason.Contains("supply"), "Missing supply must gate near tower.");
     }
 
+    private static ControlEvidence TowerEvidence(
+        int seat, int x, int y, StockSnapshot idle, StockSnapshot before, StockSnapshot after)
+    {
+        return new ControlEvidence {
+            Seat = seat,
+            ExpectedType = 74,
+            Window = new PlacementWindow {
+                Submitted = true,
+                RequestTick = 512,
+                IdleBefore = idle,
+                Before = before,
+                After = after
+            },
+            PadBlocked = 0,
+            PadElevation = 8,
+            Requested = new[] { x, y },
+            HasBuilding = true,
+            BuildingOwner = seat,
+            BuildingType = 74,
+            BuildingX = x,
+            BuildingY = y,
+            ObservedCount = 1,
+            Footprint = TowerFootprint(x, y),
+            Required = PaidResource.Stone
+        };
+    }
+
     private static void TestCanCompareForwardTowerRequiresCompletedHovelWindow()
     {
-        var req = new[] { 340, 380 };
-        var fp = TowerFootprint(340, 380);
         var idle = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500 };
         var before = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 512 };
         var after = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 524 };
-        var passed = ForwardPadControl.VerifyControl(
-            1, 74, true, 512, 0, req, true, 1, 74, 340, 380, 1, fp, idle, before, after, PaidResource.Stone);
+        var passed = ForwardPadControl.VerifyControl(TowerEvidence(1, 340, 380, idle, before, after));
 
         var hovelIdle = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 530 };
         var hovelBefore = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 542 };
@@ -362,153 +386,155 @@ internal static class ForwardPadControlTests
         var hovelAfterOk = new StockSnapshot { Gold = 5000, Wood = 29, Stone = 20, Clock = 554 };
         var currentOk = new StockSnapshot { Gold = 5000, Wood = 29, Stone = 20, Clock = 556 };
         var currentEarly = new StockSnapshot { Gold = 5000, Wood = 29, Stone = 20, Clock = 550 };
+        var validHovel = new PlacementWindow {
+            Submitted = true, RequestTick = 542, IdleBefore = hovelIdle, Before = hovelBefore, After = hovelAfterOk
+        };
 
         string reason;
         Require(!ForwardPadControl.CanCompareForwardTower(
-            passed, false, 0, hovelIdle, hovelBefore, hovelAfterOk, currentOk, out reason)
+            passed, new PlacementWindow { Submitted = false }, currentOk, 8, out reason)
             && reason.Contains("forward-hovel"),
             "Forward tower must be withheld when forward hovel was not submitted.");
         Require(!ForwardPadControl.CanCompareForwardTower(
-            passed, true, 542, hovelIdle, hovelBefore, null, currentOk, out reason)
+            passed, new PlacementWindow { Submitted = true, RequestTick = 542, IdleBefore = hovelIdle, Before = hovelBefore, After = null },
+            currentOk, 8, out reason)
             && reason.Contains("window"),
             "Forward tower must be withheld when forward hovel is missing After snapshot.");
         Require(!ForwardPadControl.CanCompareForwardTower(
-            passed, true, 542, hovelIdle, hovelBefore, hovelAfterShort, currentOk, out reason)
+            passed, new PlacementWindow { Submitted = true, RequestTick = 542, IdleBefore = hovelIdle, Before = hovelBefore, After = hovelAfterShort },
+            currentOk, 8, out reason)
             && reason.Contains("window"),
             "Forward tower must be withheld when forward hovel did not complete a 6-clock window.");
         Require(!ForwardPadControl.CanCompareForwardTower(
-            passed, true, 542, hovelBefore, hovelBefore, hovelAfterOk, currentOk, out reason)
+            passed, new PlacementWindow { Submitted = true, RequestTick = 542, IdleBefore = hovelBefore, Before = hovelBefore, After = hovelAfterOk },
+            currentOk, 8, out reason)
             && reason.Contains("window"),
             "Forward tower must be withheld when forward hovel idle clock did not advance.");
         Require(!ForwardPadControl.CanCompareForwardTower(
-            passed, true, 0, hovelIdle, hovelBefore, hovelAfterOk, currentOk, out reason)
+            passed, new PlacementWindow { Submitted = true, RequestTick = 0, IdleBefore = hovelIdle, Before = hovelBefore, After = hovelAfterOk },
+            currentOk, 8, out reason)
             && reason.Contains("window"),
             "Forward tower must be withheld when forward hovel lacks a positive RequestTick.");
         Require(!ForwardPadControl.CanCompareForwardTower(
-            passed, true, 542, hovelIdle, hovelBefore, hovelAfterOk, currentEarly, out reason)
+            passed, validHovel, currentEarly, 8, out reason)
             && reason.Contains("precedes"),
             "Forward tower must be withheld if current clock precedes forward-hovel completion.");
+        Require(!ForwardPadControl.CanCompareForwardTower(
+            passed, validHovel, currentOk, 12, out reason)
+            && reason.Contains("elevation"),
+            "Forward tower must be withheld when forward pad elevation differs from near-home control.");
         Require(ForwardPadControl.CanCompareForwardTower(
-            passed, true, 542, hovelIdle, hovelBefore, hovelAfterOk, currentOk, out reason) && reason == null,
-            "Forward tower should proceed when near tower passed, forward hovel completed its window, and stone suffices.");
+            passed, validHovel, currentOk, 8, out reason) && reason == null,
+            "Forward tower should proceed when near tower passed, elevation matches, forward hovel completed its window, and stone suffices.");
     }
 
     private static void TestVerifyControlRequiresStoneDebitAndOwnership()
     {
-        var req = new[] { 460, 380 };
-        var fp = TowerFootprint(460, 380);
         var idle = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500 };
         var before = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 512 };
         var after = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 524 };
 
-        var ok = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 460, 380, 1, fp, idle, before, after, PaidResource.Stone);
-        Require(ok.Passed && ok.StoneDebit == 10 && ok.FootprintTiles == 9 && ok.FootprintValid,
+        var ok = ForwardPadControl.VerifyControl(TowerEvidence(2, 460, 380, idle, before, after));
+        Require(ok.Passed && ok.StoneDebit == 10 && ok.FootprintTiles == 9 && ok.FootprintValid && ok.PadElevation == 8,
             "Expected valid paid tower control.");
 
-        var zeroStone = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 460, 380, 1, fp, idle, before,
-            new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 524 }, PaidResource.Stone);
+        var zeroStone = ForwardPadControl.VerifyControl(TowerEvidence(2, 460, 380, idle, before,
+            new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 524 }));
         Require(!zeroStone.Passed, "Tower with zero stone debit must fail.");
 
-        var woodInsteadOfStone = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 460, 380, 1, fp, idle, before,
-            new StockSnapshot { Gold = 5000, Wood = 25, Stone = 30, Clock = 524 }, PaidResource.Stone);
+        var woodInsteadOfStone = ForwardPadControl.VerifyControl(TowerEvidence(2, 460, 380, idle, before,
+            new StockSnapshot { Gold = 5000, Wood = 25, Stone = 30, Clock = 524 }));
         Require(!woodInsteadOfStone.Passed, "Tower with only wood debit and zero stone debit must fail.");
 
-        var wrongOwner = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 1, 74, 460, 380, 1, fp, idle, before, after, PaidResource.Stone);
-        Require(!wrongOwner.Passed, "Tower owned by wrong seat must fail.");
+        var wrongOwnerEv = TowerEvidence(2, 460, 380, idle, before, after);
+        wrongOwnerEv.BuildingOwner = 1;
+        Require(!ForwardPadControl.VerifyControl(wrongOwnerEv).Passed, "Tower owned by wrong seat must fail.");
 
-        var emptyFootprint = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 460, 380, 1, new int[0][], idle, before, after, PaidResource.Stone);
-        Require(!emptyFootprint.Passed, "Tower with empty footprint must fail.");
+        var emptyFpEv = TowerEvidence(2, 460, 380, idle, before, after);
+        emptyFpEv.Footprint = new int[0][];
+        Require(!ForwardPadControl.VerifyControl(emptyFpEv).Passed, "Tower with empty footprint must fail.");
 
-        var driftedStockpile = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 460, 380, 1, fp,
+        var driftedStockpile = ForwardPadControl.VerifyControl(TowerEvidence(2, 460, 380,
             new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Hops = 5, Clock = 500 },
-            before, after, PaidResource.Stone);
+            before, after));
         Require(!driftedStockpile.Passed, "Unstable idle stockpile good must fail control.");
 
-        var unrelatedDriftAfter = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 460, 380, 1, fp,
+        var unrelatedDriftAfter = ForwardPadControl.VerifyControl(TowerEvidence(2, 460, 380,
             idle, before,
-            new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Iron = 4, Clock = 524 },
-            PaidResource.Stone);
+            new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Iron = 4, Clock = 524 }));
         Require(!unrelatedDriftAfter.Passed, "Unrelated stockpile drift during placement must fail control.");
     }
 
     private static void TestVerifyControlEnforcesGeometryPadAndTick()
     {
-        var req = new[] { 460, 380 };
-        var fp = TowerFootprint(460, 380);
         var idle = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500 };
         var before = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 512 };
         var after = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 524 };
 
-        var driftedOrigin = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 466, 380, 1, TowerFootprint(466, 380),
-            idle, before, after, PaidResource.Stone);
+        var driftedEv = TowerEvidence(2, 460, 380, idle, before, after);
+        driftedEv.BuildingX = 466;
+        driftedEv.Footprint = TowerFootprint(466, 380);
+        var driftedOrigin = ForwardPadControl.VerifyControl(driftedEv);
         Require(!driftedOrigin.Passed && !driftedOrigin.FootprintValid,
             "Building origin > 5 tiles off requested pad must fail control.");
 
-        var offPadCell = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 460, 380, 1,
-            new[] { new[] { 460, 380 }, new[] { 468, 380 } },
-            idle, before, after, PaidResource.Stone);
+        var offPadEv = TowerEvidence(2, 460, 380, idle, before, after);
+        offPadEv.Footprint = new[] { new[] { 460, 380 }, new[] { 468, 380 } };
+        var offPadCell = ForwardPadControl.VerifyControl(offPadEv);
         Require(!offPadCell.Passed && !offPadCell.FootprintValid,
             "Footprint cell > 5 tiles off requested pad must fail control.");
 
-        var detachedCell = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 463, 380, 1,
-            new[] { new[] { 460, 380 } },
-            idle, before, after, PaidResource.Stone);
+        var detachedEv = TowerEvidence(2, 460, 380, idle, before, after);
+        detachedEv.BuildingX = 463;
+        detachedEv.Footprint = new[] { new[] { 460, 380 } };
+        var detachedCell = ForwardPadControl.VerifyControl(detachedEv);
         Require(!detachedCell.Passed && !detachedCell.FootprintValid,
             "Footprint not anchored within 1 tile of building origin must fail control.");
 
-        var duplicateCell = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 460, 380, 1,
-            new[] { new[] { 460, 380 }, new[] { 460, 380 } },
-            idle, before, after, PaidResource.Stone);
+        var dupEv = TowerEvidence(2, 460, 380, idle, before, after);
+        dupEv.Footprint = new[] { new[] { 460, 380 }, new[] { 460, 380 } };
+        var duplicateCell = ForwardPadControl.VerifyControl(dupEv);
         Require(!duplicateCell.Passed && !duplicateCell.FootprintValid,
             "Duplicate footprint cells must fail control.");
 
-        var blockedPad = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 1, req, true, 2, 74, 460, 380, 1, fp,
-            idle, before, after, PaidResource.Stone);
-        Require(!blockedPad.Passed, "Blocked pad must fail control.");
+        var blockedEv = TowerEvidence(2, 460, 380, idle, before, after);
+        blockedEv.PadBlocked = 1;
+        Require(!ForwardPadControl.VerifyControl(blockedEv).Passed, "Blocked pad must fail control.");
 
-        var extraObserved = ForwardPadControl.VerifyControl(
-            2, 74, true, 512, 0, req, true, 2, 74, 460, 380, 2, fp,
-            idle, before, after, PaidResource.Stone);
-        Require(!extraObserved.Passed, "Multiple observed structures must fail control.");
+        var extraObsEv = TowerEvidence(2, 460, 380, idle, before, after);
+        extraObsEv.ObservedCount = 2;
+        Require(!ForwardPadControl.VerifyControl(extraObsEv).Passed, "Multiple observed structures must fail control.");
 
-        var missingTick = ForwardPadControl.VerifyControl(
-            2, 74, true, 0, 0, req, true, 2, 74, 460, 380, 1, fp,
-            idle, before, after, PaidResource.Stone);
-        Require(!missingTick.Passed, "Non-positive RequestTick must fail control.");
+        var missingTickEv = TowerEvidence(2, 460, 380, idle, before, after);
+        missingTickEv.Window.RequestTick = 0;
+        Require(!ForwardPadControl.VerifyControl(missingTickEv).Passed, "Non-positive RequestTick must fail control.");
     }
 
     private static void TestCanCompareForwardGatesOnControlAndRemainingStone()
     {
-        var req = new[] { 340, 380 };
-        var fp = TowerFootprint(340, 380);
         var idle = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500 };
         var before = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 512 };
         var after = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 524 };
-        var passed = ForwardPadControl.VerifyControl(
-            1, 74, true, 512, 0, req, true, 1, 74, 340, 380, 1, fp, idle, before, after, PaidResource.Stone);
+        var passed = ForwardPadControl.VerifyControl(TowerEvidence(1, 340, 380, idle, before, after));
         string reason;
-        Require(ForwardPadControl.CanCompareForward(passed, after, PaidResource.Stone, out reason) && reason == null,
-            "Expected forward comparison allowed when control passed and 20 >= 10 stone.");
+        Require(ForwardPadControl.CanCompareForward(passed, after, PaidResource.Stone, 8, out reason) && reason == null,
+            "Expected forward comparison allowed when control passed, elevation matches, and 20 >= 10 stone.");
+
+        Require(!ForwardPadControl.CanCompareForward(passed, after, PaidResource.Stone, 12, out reason) && reason.Contains("elevation"),
+            "Expected forward comparison gated when forward pad elevation differs from near-home control.");
 
         var lowStone = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 9, Clock = 524 };
-        Require(!ForwardPadControl.CanCompareForward(passed, lowStone, PaidResource.Stone, out reason) && reason.Contains("stone"),
+        Require(!ForwardPadControl.CanCompareForward(passed, lowStone, PaidResource.Stone, 8, out reason) && reason.Contains("stone"),
             "Expected forward comparison gated when remaining stone < control cost.");
 
-        var failedControl = ForwardPadControl.VerifyControl(
-            1, 74, false, 0, 0, req, false, 0, 0, 0, 0, 0, null, idle, before, before, PaidResource.Stone);
-        Require(!ForwardPadControl.CanCompareForward(failedControl, before, PaidResource.Stone, out reason) && reason.Contains("control"),
+        var failedEv = TowerEvidence(1, 340, 380, idle, before, before);
+        failedEv.Window.Submitted = false;
+        failedEv.Window.RequestTick = 0;
+        failedEv.HasBuilding = false;
+        failedEv.ObservedCount = 0;
+        failedEv.Footprint = null;
+        var failedControl = ForwardPadControl.VerifyControl(failedEv);
+        Require(!ForwardPadControl.CanCompareForward(failedControl, before, PaidResource.Stone, 8, out reason) && reason.Contains("control"),
             "Expected forward comparison gated when control failed.");
     }
 
