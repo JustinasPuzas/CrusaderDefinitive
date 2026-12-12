@@ -516,9 +516,8 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
         if(Cooperative) E.DLL_SetMPRandSeed(Seed());
         var d=LoadMultiplayer("six-keeps.map");
         if(d.multiplayerMap!=1) throw new IOException("Skirmish launch failed.");
-        if(!Cooperative || LocalSeat==1) E.StartMultiplayerGame(false);
-        E.DLL_SetMPRandSeed(Seed());
-        if(Cooperative) E.DLL_StartMultiplayerGameSynced();
+        if(d.mapSize!=width) throw new InvalidDataException("Unexpected map size: "+d.mapSize);
+        if(d.playerID!=LocalSeat) throw new InvalidDataException("The engine opened a different human seat.");
         Console.WriteLine("Loaded lord registrations: {0}, {1}, {2}, {3}, {4}, {5}.",
             d.computer_register0,d.computer_register1,d.computer_register2,d.computer_register3,d.computer_register4,d.computer_register5);
 #if WIDE_PLAY
@@ -529,7 +528,9 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
                     throw new InvalidDataException("Unexpected lord at seat "+(i+1));
         }
 #endif
-        if(d.playerID!=LocalSeat) throw new InvalidDataException("The engine opened a different human seat.");
+        if(!Cooperative || LocalSeat==1) E.StartMultiplayerGame(false);
+        E.DLL_SetMPRandSeed(Seed());
+        if(Cooperative) E.DLL_StartMultiplayerGameSynced();
 #if WIDE_RUNTIME
         if(width>800) WidePathProbe.RebuildNavigation();
 #endif

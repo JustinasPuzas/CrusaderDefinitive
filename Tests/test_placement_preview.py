@@ -119,6 +119,8 @@ def summary_row(
     funds_after=(1185, 10000, 150, 0),
     center=(137613, 0, 0, 8, 8, 0x8000, 2, 0, 0),
     stock_readback=(750, 2, 0, 1),
+    observed_stock=1,
+    watched_readback=(0, 0, 0),
 ):
     return "\t".join([
         _fmt(case), _fmt(attempt), _fmt(checkpoint),
@@ -142,6 +144,8 @@ def summary_row(
         *_fmt_funds(funds_after),
         *(_fmt(v) for v in center),
         *(_fmt(v) for v in stock_readback),
+        _fmt(observed_stock),
+        *(_fmt(v) for v in watched_readback),
     ])
 
 
@@ -162,14 +166,14 @@ def build_case_rows(
     funds_after=(1185, 10000, 150, 0),
     added_buildings=None, added_matching=1,
     initial_stockpiles=None,
-    failure_reason="", stock_preview=2, stock_hover_struct=0, stock_struct=1,
+    failure_reason="", stock_preview=2, stock_hover_struct=0, stock_struct=None,
     include_hover=True, include_click=True, include_click_after_tick_stage=True,
     include_placed_stage=True, include_activation_stages=True,
     funds_settled=True, starting_state_valid=None,
     click_skipped_reason="", checkpoint="final", attempt=1,
     before_overrides=None, activation_overrides=None,
     preview_offsets_override=None, placed_offsets_override=None,
-    click_after_tick_overrides=None,
+    click_immediate_overrides=None, click_after_tick_overrides=None,
     paint_stockpiles_in_before=True,
     cx_override=None, cy_override=None, vx_override=None, vy_override=None,
     final_only=False,
@@ -315,10 +319,19 @@ def build_case_rows(
         cell["structure"] = 55
     effective_placed_count = len(set(placed_positions))
 
+    if stock_struct is None:
+        stock_struct = 0 if (occupied or placed_tiles <= 0 or width != 800) else 1
+
     if include_click:
+        if click_immediate_overrides is not None:
+            imm_ov = {k: dict(v) for k, v in base_ov.items()}
+            for k, v in click_immediate_overrides.items():
+                imm_ov.setdefault(k, {}).update(v)
+        else:
+            imm_ov = base_ov
         t_rows.extend(_stage_grid_rows(
             case, mapper, "click-immediate", cx, cy, vx, vy, -1,
-            attempt=attempt, center_struct=base_struct, base_logic=base_logic, overrides=base_ov,
+            attempt=attempt, center_struct=base_struct, base_logic=base_logic, overrides=imm_ov,
         ))
         if include_click_after_tick_stage:
             if click_after_tick_overrides is not None:
@@ -339,6 +352,14 @@ def build_case_rows(
             case, mapper, "placed", cx, cy, vx, vy, -1,
             attempt=attempt, center_struct=base_struct, base_logic=base_logic, overrides=placed_ov,
         ))
+
+    if click_immediate_overrides is not None:
+        imm_struct_changes = sum(
+            1 for pos, cell in click_immediate_overrides.items()
+            if "structure" in cell and cell["structure"] != base_ov.get(pos, {}).get("structure", base_struct if pos == (0, 0) else 0)
+        )
+    else:
+        imm_struct_changes = 0
 
     if click_after_tick_overrides is not None:
         tick_struct_changes = sum(
@@ -376,14 +397,20 @@ def build_case_rows(
             cp_added = added_buildings
             cp_added_matching = added_matching
             cp_stock_click = stock_struct
+            cp_obs_stock = stock_struct
         elif at_or_after_click_imm:
             cp_added = ""
             cp_added_matching = 0
             cp_stock_click = 0
+            cp_obs_stock = 0
         else:
             cp_added = ""
             cp_added_matching = None
             cp_stock_click = None
+            cp_obs_stock = stock_hover_struct if at_or_after_act else None
+        cp_obs_watched = 0 if at_or_after_act else None
+        cp_watched_hover = 0 if at_or_after_act else None
+        cp_watched_click = 0 if at_or_after_click_imm else None
         return summary_row(
             case, attempt=attempt, checkpoint=cp_name, width=width,
             mapper=mapper, mapper_size=mapper_size if at_or_after_act else None,
@@ -413,7 +440,7 @@ def build_case_rows(
             preview_restored_imm=effective_preview_count if at_or_after_res_imm else None,
             preview_restored=effective_preview_count if at_or_after_res else None,
             hover_mutated=(stock_hover_struct > 0) if at_or_after_act else None,
-            click_imm_changes=0 if at_or_after_click_imm else None,
+            click_imm_changes=imm_struct_changes if at_or_after_click_imm else None,
             click_after_tick_changes=tick_struct_changes if at_or_after_click_tick else None,
             settled_changes=effective_placed_count if at_or_after_placed else None,
             committed_tiles=effective_placed_count if at_or_after_placed else None,
@@ -430,6 +457,8 @@ def build_case_rows(
                 stock_hover_struct if at_or_after_act else None,
                 cp_stock_click,
             ),
+            observed_stock=cp_obs_stock,
+            watched_readback=(cp_obs_watched, cp_watched_hover, cp_watched_click),
         )
 
     if final_only or checkpoint != "final" or not (include_hover and include_click and include_placed_stage):
@@ -463,7 +492,7 @@ def write_seam_phase_artifacts(
         failure_reason="" if passed else f"Width {width} {case_name} failed.",
         stock_preview=2 if width != 3200 else 5,
         stock_hover_struct=0,
-        stock_struct=1 if width == 800 else (0 if width == 1600 else 4),
+        stock_struct=(1 if width == 800 else 0) if passed else (0 if width == 1600 else 4),
         final_only=final_only,
     )
     all_tiles = [TILES_HEADER, *t_rows]
@@ -506,6 +535,7 @@ internal static unsafe class EngineInterface
     internal static List<Crusader.Game.Building> LiveBuildings = new List<Crusader.Game.Building>();
     internal static int Clock = 1150, Gold = 10000, Wood = 150, Stone = 0;
     internal static Dictionary<long, int> PlacedTiles = new Dictionary<long, int>();
+    internal static Dictionary<long, int> WallTiles = new Dictionary<long, int>();
     internal static bool HoverActive = false;
     internal static int HoverX = -1, HoverY = -1;
 
@@ -518,6 +548,7 @@ internal static unsafe class EngineInterface
         HoverCalls = 0; ClickCalls = 0; TickCalls = 0; StartActionCalls = 0; TileReadCalls = 0;
         MutatedRelocatedStructure = 0;
         PlacedTiles.Clear();
+        WallTiles.Clear();
         HoverActive = false; HoverX = -1; HoverY = -1;
         Clock = 1150; Gold = 10000; Wood = 150; Stone = 0;
         LiveBuildings = new List<Crusader.Game.Building>
@@ -529,6 +560,14 @@ internal static unsafe class EngineInterface
             LiveBuildings.RemoveAll(b => b.Type == 10);
         else
             PlacedTiles[TileKey(372, 373)] = 6;
+        if (scenario == "hovel-neighbor-blocker-at-plus2")
+        {
+            // Place walls and structure blockers at offset (+2,0) and (0,+2) from BOTH hovel-west-of-seam candidates (388,410) and (388,415).
+            WallTiles[TileKey(388 + 2, 410)] = 5;
+            PlacedTiles[TileKey(388, 410 + 2)] = 88;
+            WallTiles[TileKey(388 + 2, 415)] = 5;
+            PlacedTiles[TileKey(388, 415 + 2)] = 88;
+        }
         ZeroStockBuffers();
     }
 
@@ -618,6 +657,30 @@ internal static unsafe class EngineInterface
                 PlacedTiles[TileKey(388, 410)] = 88;
                 LiveBuildings.Add(new Crusader.Game.Building { Id = 99, Type = 10, Owner = 1, X = x, Y = y });
             }
+            else if (Scenario == "valid-plus-transient-stock-write" && ClickCalls == 1)
+            {
+                int newId = 56;
+                LiveBuildings.Add(new Crusader.Game.Building { Id = newId, Type = 10, Owner = 1, X = x, Y = y });
+                PlacedTiles[TileKey(x, y)] = newId;
+                PlacedTiles[TileKey(x + 1, y)] = newId;
+                MutateStockStructure(250, 77);
+            }
+            else if (Scenario == "valid-plus-transient-in-footprint-relocated" && ClickCalls == 1)
+            {
+                int newId = 56;
+                LiveBuildings.Add(new Crusader.Game.Building { Id = newId, Type = 10, Owner = 1, X = x, Y = y });
+                PlacedTiles[TileKey(x, y)] = newId;
+                PlacedTiles[TileKey(x + 1, y)] = newId;
+                PlacedTiles[TileKey(x - 1, y)] = 77;
+            }
+            else if (Scenario == "valid-plus-reused-building-slot" && ClickCalls == 1)
+            {
+                LiveBuildings.Add(new Crusader.Game.Building { Id = 56, Type = 1, Owner = 1, X = x + 1, Y = y });
+            }
+            else if (Scenario == "interrupt-click-watched-write" && ClickCalls == 1)
+            {
+                PlacedTiles[TileKey(388, 410)] = 99;
+            }
             else if (Scenario == "failed-click-stock-corruption" && mapper == 52)
             {
                 // Mimic 3200 stockpile-near-home: writes 4 stock structure tiles and 0 relocated tiles!
@@ -629,7 +692,8 @@ internal static unsafe class EngineInterface
             }
             else if (Scenario == "missing-home-stockpile" || Scenario == "normal" ||
                      Scenario == "seam-taint-isolation" || Scenario == "timber-spend-then-activation-abort" ||
-                     Scenario == "single-seam-clean" || Scenario == "interrupt-click-settle")
+                     Scenario == "single-seam-clean" || Scenario == "interrupt-click-settle" ||
+                     Scenario == "hovel-neighbor-blocker-at-plus2")
             {
                 int newId = 55 + ClickCalls;
                 int bType = mapper == 52 ? 10 : (mapper == 54 ? 1 : 19);
@@ -650,7 +714,9 @@ internal static unsafe class EngineInterface
         info->mapOfset = y * 800 + x;
         info->height_layer = 8; info->default_height_layer = 8;
         info->logic_layer = 0x8000; info->logic2_layer = 2;
-        info->wall_gfx_layer = 0; info->organism_layer = 0;
+        int wallVal;
+        info->wall_gfx_layer = WallTiles.TryGetValue(TileKey(x, y), out wallVal) ? wallVal : 0;
+        info->organism_layer = 0;
         info->gfx_layer = 10; info->alpha_gfx_layer = 0;
         info->construction_gfx_layer = (HoverActive && Math.Abs(x - HoverX) <= 1 && Math.Abs(y - HoverY) <= 1) ? 42 : 0;
         int placedId;
@@ -737,6 +803,19 @@ internal sealed unsafe partial class WideMatchProbe
             EngineInterface.PlacedTiles.Remove(((long)388 << 32) | 410u);
             EngineInterface.LiveBuildings.RemoveAll(b => b.Id == 99);
         }
+        if (EngineInterface.Scenario == "valid-plus-transient-stock-write" && EngineInterface.ClickCalls == 1)
+            EngineInterface.MutateStockStructure(250, 0);
+        if (EngineInterface.Scenario == "valid-plus-transient-in-footprint-relocated" && EngineInterface.ClickCalls == 1)
+            EngineInterface.PlacedTiles.Remove(((long)(mx - 1) << 32) | (uint)my);
+        if (EngineInterface.Scenario == "valid-plus-reused-building-slot" && EngineInterface.ClickCalls == 1)
+        {
+            EngineInterface.LiveBuildings.RemoveAll(b => b.Id == 56);
+            EngineInterface.LiveBuildings.Add(new Crusader.Game.Building { Id = 56, Type = 10, Owner = 1, X = mx, Y = my });
+            EngineInterface.PlacedTiles[((long)mx << 32) | (uint)my] = 56;
+            EngineInterface.PlacedTiles[((long)(mx + 1) << 32) | (uint)my] = 56;
+        }
+        if (EngineInterface.Scenario == "interrupt-click-watched-write" && EngineInterface.ClickCalls == 1)
+            EngineInterface.KillAbruptly();
         if (EngineInterface.Scenario == "interrupt-click-settle" && EngineInterface.ClickCalls == 1 && EngineInterface.TickCalls >= 38)
             EngineInterface.KillAbruptly();
     }
@@ -788,7 +867,7 @@ internal sealed unsafe partial class WideMatchProbe
                 try { probe.CheckStockpileControl(true); }
                 catch (Exception ex) { Console.WriteLine("CAUGHT:" + ex.Message); }
             }
-            else if (scenario == "single-seam-clean")
+            else if (scenario == "single-seam-clean" || scenario == "hovel-neighbor-blocker-at-plus2")
             {
                 probe.CheckSingleSeamCase("hovel-west-of-seam");
             }
@@ -797,7 +876,11 @@ internal sealed unsafe partial class WideMatchProbe
                      scenario == "remote-relocated-write-during-activation" ||
                      scenario == "failed-click-stock-corruption" ||
                      scenario == "seam-transient-click-taint" ||
-                     scenario == "fallback-attempt-33-remote-write")
+                     scenario == "fallback-attempt-33-remote-write" ||
+                     scenario == "valid-plus-transient-stock-write" ||
+                     scenario == "valid-plus-transient-in-footprint-relocated" ||
+                     scenario == "valid-plus-reused-building-slot" ||
+                     scenario == "interrupt-click-watched-write")
             {
                 try { probe.CheckPlacementFootprints(); }
                 catch (Exception ex) { Console.WriteLine("CAUGHT:" + ex.Message); }
@@ -1765,8 +1848,154 @@ class PlacementPreviewTests(unittest.TestCase):
                 self.assertFalse(report["comparison_executed"])
                 self.assertTrue(len(report["control_errors"]) >= 1)
 
+    def test_round6_positive_transient_writes_observed_diffs_and_size4_clearance(self):
+        """QA Round 6 Findings 1-3: reject transient in-footprint tick-1 tiles, dropped/excess observed stock diffs, watched click diffs, duplicate building IDs, and unify size-4 [-2..+1] clearance bounds."""
+        negative_scenarios = (
+            "positive_tick1_extra_in_footprint_foreign_id",
+            "positive_tick1_extra_in_footprint_same_id_cleared",
+            "positive_click_immediate_transient_tile_reverted",
+            "positive_observed_stock_drop_with_peak_retained",
+            "positive_observed_stock_exceeds_local_count",
+            "positive_watched_click_nonzero",
+            "positive_duplicate_building_id_slot_reuse",
+        )
+        for scenario in negative_scenarios:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                game = write_fake_game(root)
+                out = root / "out"
+
+                def fake_compile(data, work, expanded=False, navigation=False, width=1600):
+                    exe = work / f"EditorProbe-{width}.exe"
+                    exe.write_bytes(b"fake-exe")
+                    return exe
+
+                def fake_run(exe, data, work, width, phase, log_file):
+                    log_file.write_text(f"{width} {phase}\n", encoding="utf-8")
+                    if phase == "write":
+                        (work / "six-keeps.map").write_bytes(b"map")
+                        return 0
+                    if phase == "stockpile-valid":
+                        kwargs = dict(width=800, passed=True, occupied=False)
+                        if scenario == "positive_tick1_extra_in_footprint_foreign_id":
+                            kwargs["click_after_tick_overrides"] = {
+                                (-2, -2): {"structure": 55},
+                                (-1, -2): {"structure": 77},
+                            }
+                        elif scenario == "positive_tick1_extra_in_footprint_same_id_cleared":
+                            kwargs["click_after_tick_overrides"] = {
+                                (-2, -2): {"structure": 55},
+                                (-1, -2): {"structure": 55},
+                            }
+                        elif scenario == "positive_click_immediate_transient_tile_reverted":
+                            kwargs["click_immediate_overrides"] = {(-1, -2): {"structure": 55}}
+                        elif scenario == "positive_duplicate_building_id_slot_reuse":
+                            kwargs["added_buildings"] = "55:1:1@371,368;55:10:1@370,368"
+                            kwargs["added_matching"] = 1
+                        t_rows, s_rows = build_case_rows("stockpile-valid", **kwargs)
+                        if scenario == "positive_observed_stock_drop_with_peak_retained":
+                            for idx, line in enumerate(s_rows):
+                                parts = line.split("\t")
+                                cp = parts[SUMMARY_COL_IDX["checkpoint"]]
+                                if cp == "click-immediate":
+                                    parts[SUMMARY_COL_IDX["observedStockStructureChanges"]] = "1"
+                                    parts[SUMMARY_COL_IDX["stockStructureChanges"]] = "1"
+                                    s_rows[idx] = "\t".join(parts)
+                                elif cp in ("click-after-tick", "final"):
+                                    parts[SUMMARY_COL_IDX["observedStockStructureChanges"]] = "0"
+                                    parts[SUMMARY_COL_IDX["stockStructureChanges"]] = "1"
+                                    s_rows[idx] = "\t".join(parts)
+                        elif scenario == "positive_observed_stock_exceeds_local_count":
+                            for idx, line in enumerate(s_rows):
+                                parts = line.split("\t")
+                                cp = parts[SUMMARY_COL_IDX["checkpoint"]]
+                                if cp in ("click-after-tick", "final"):
+                                    parts[SUMMARY_COL_IDX["observedStockStructureChanges"]] = "2"
+                                    parts[SUMMARY_COL_IDX["stockStructureChanges"]] = "2"
+                                    s_rows[idx] = "\t".join(parts)
+                        elif scenario == "positive_watched_click_nonzero":
+                            for idx, line in enumerate(s_rows):
+                                parts = line.split("\t")
+                                cp = parts[SUMMARY_COL_IDX["checkpoint"]]
+                                if cp in ("click-immediate", "click-after-tick", "final"):
+                                    parts[SUMMARY_COL_IDX["observedWatchedStructureChanges"]] = "1"
+                                    parts[SUMMARY_COL_IDX["watchedClickStructureChanges"]] = "1"
+                                    s_rows[idx] = "\t".join(parts)
+                        (work / "placement-tiles.tsv").write_text("\n".join([TILES_HEADER, *t_rows]) + "\n", encoding="utf-8")
+                        (work / "placement-summary.tsv").write_text("\n".join([SUMMARY_HEADER, *s_rows]) + "\n", encoding="utf-8")
+                        return 0
+                    if phase == "stockpile-occupied":
+                        write_case_artifacts(
+                            work, "stockpile-occupied", width=800, passed=True, occupied=True,
+                            preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
+                            stock_preview=0, stock_hover_struct=0, stock_struct=0,
+                        )
+                        return 0
+                    raise AssertionError(f"Comparison should not run for {scenario}: {width} {phase}")
+
+                old_sha = preview.NATIVE_SHA256
+                preview.NATIVE_SHA256 = hashlib.sha256(b"stub-dll").hexdigest()
+                try:
+                    rc = preview.measure(out, game, runner=fake_run, compiler=fake_compile)
+                finally:
+                    preview.NATIVE_SHA256 = old_sha
+
+                self.assertEqual(rc, 1)
+                report = json.loads((out / "placement-result.json").read_text(encoding="utf-8"))
+                self.assertFalse(report["controls_valid"])
+                self.assertFalse(report["comparison_executed"])
+                self.assertTrue(len(report["control_errors"]) >= 1)
+
+        # Finding 3: size-4 hovel and granary sites allow [-2..+1]; blockers at (+2,0), (0,+2), (+2,+2) MUST NOT mark footprint blocked.
+        for case_name, (mapper, mapper_size, struct_type) in (
+            ("hovel-west-of-seam", (54, 4, 1)),
+            ("granary-east-of-seam", (80, 4, 19)),
+        ):
+            with self.subTest(size4_clear_case=case_name), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                write_case_artifacts(
+                    work, case_name, width=800, passed=True, occupied=False, extended_hover=True,
+                    mapper=mapper, mapper_size=mapper_size, struct_type=struct_type,
+                    before_overrides={(2, 0): {"wall": 5}, (0, 2): {"structure": 88}, (2, 2): {"organism": 3}},
+                )
+                cases, errs = preview.summarize_with_errors(work / "placement-tiles.tsv", work / "placement-summary.tsv")
+                self.assertEqual(errs, [])
+                case = cases[case_name]
+                self.assertTrue(case["tile_state"]["raw_clear_footprint"])
+                self.assertEqual(case["tile_state"]["footprint_blocked_tiles"], [])
+                ev_errs = preview._validate_case_evidence(
+                    case, 800, case_name,
+                    require_pass=True, expected_occupied=False, require_adjacent=False,
+                    extended_hover=True, expected_mapper=mapper,
+                )
+                self.assertEqual(ev_errs, [])
+                out_errs = preview._validate_case_outcome(
+                    case, case_name, occupied=False, extended_hover=True,
+                    expected_structure_type=struct_type, require_adjacent=False,
+                )
+                self.assertEqual(out_errs, [])
+
+            with self.subTest(size4_blocked_case=case_name), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                write_case_artifacts(
+                    work, case_name, width=800, passed=True, occupied=False, extended_hover=True,
+                    mapper=mapper, mapper_size=mapper_size, struct_type=struct_type,
+                    before_overrides={(1, 0): {"wall": 5}},
+                )
+                cases, errs = preview.summarize_with_errors(work / "placement-tiles.tsv", work / "placement-summary.tsv")
+                self.assertEqual(errs, [])
+                case = cases[case_name]
+                self.assertFalse(case["tile_state"]["raw_clear_footprint"])
+                self.assertEqual(case["tile_state"]["footprint_blocked_tiles"], [[1, 0]])
+                ev_errs = preview._validate_case_evidence(
+                    case, 800, case_name,
+                    require_pass=True, expected_occupied=False, require_adjacent=False,
+                    extended_hover=True, expected_mapper=mapper,
+                )
+                self.assertTrue(any("blocked tiles" in e or "clear_footprint" in e for e in ev_errs))
+
     def test_csharp_sampler_guards_bounds_activation_flushing_and_phase_isolation(self):
-        """QA Rounds 2-5: compile real PlacementFootprintProbe.cs against a 23-scenario x64 C# stub with abrupt OS process kills."""
+        """QA Rounds 2-6: compile real PlacementFootprintProbe.cs against a 28-scenario x64 C# stub with abrupt OS process kills."""
         csc = framework_dir() / "csc.exe"
         if not csc.is_file():
             self.skipTest(".NET Framework csc.exe is unavailable")
@@ -2064,13 +2293,21 @@ class PlacementPreviewTests(unittest.TestCase):
             )
             self.assertTrue(any("outside permitted [-2..2]" in e for e in out_errs))
 
-            # 20. Finding 2A (round 5): Occupied click transiently writes stock tile that clears on tick 1 -> MUST fail and preserve stock write count.
+            # 20. Finding 2A (round 5) + Finding 2 (round 6): Occupied click transiently writes stock tile that clears on tick 1 -> MUST fail, preserve individual 1->0->0 observed stock diffs, and retain peak=1.
             counts, cases, errs, _ = run_scenario("occupied-transient-click-stock")
             self.assertEqual(errs, [])
             occ_tr = cases["stockpile-occupied"]
             self.assertFalse(occ_tr["passed"])
             self.assertEqual(occ_tr["stock_buffer_readback"]["click_structure_changes"], 1)
+            self.assertEqual(occ_tr["stock_buffer_readback"]["observed_structure_changes"], 0)
             self.assertIn("changed stock structure layer (1 immediate, 0 afterTick, 0 settled)", occ_tr["failure_reason"])
+            occ_by_cp = {rec["checkpoint"]: rec for rec in occ_tr["checkpoint_records"]}
+            self.assertEqual(occ_by_cp["click-immediate"]["stock_buffer_readback"]["observed_structure_changes"], 1)
+            self.assertEqual(occ_by_cp["click-immediate"]["stock_buffer_readback"]["click_structure_changes"], 1)
+            self.assertEqual(occ_by_cp["click-after-tick"]["stock_buffer_readback"]["observed_structure_changes"], 0)
+            self.assertEqual(occ_by_cp["click-after-tick"]["stock_buffer_readback"]["click_structure_changes"], 1)
+            self.assertEqual(occ_by_cp["final"]["stock_buffer_readback"]["observed_structure_changes"], 0)
+            self.assertEqual(occ_by_cp["final"]["stock_buffer_readback"]["click_structure_changes"], 1)
 
             # 21. Finding 2B (round 5) + abrupt process kill: Abrupt exit on tick 1 after occupied click stock write preserves non-blank click-immediate stock count on disk!
             counts, cases, errs, _ = run_scenario("interrupt-click-first-tick", expect_abrupt_exit=True)
@@ -2114,6 +2351,95 @@ class PlacementPreviewTests(unittest.TestCase):
                 self.assertFalse(cases[isolated]["passed"])
                 self.assertFalse(cases[isolated]["collection"]["hover_collected"])
                 self.assertFalse(cases[isolated]["collection"]["click_collected"])
+
+            # 24. Finding 1A + 2 (round 6): Valid placement + transient stock write (1 immediate -> 0 tick 1) MUST fail, preserve 1->0->0 individual observations with peak=1, and taint/isolate all 3 later seam cases!
+            counts, cases, errs, _ = run_scenario("valid-plus-transient-stock-write")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 4)
+            self.assertEqual(counts["clicks"], 1)
+            vts = cases["stockpile-near-home"]
+            self.assertFalse(vts["passed"])
+            self.assertIn("transient or unexpected stock structure cells", vts["failure_reason"])
+            vts_by_cp = {rec["checkpoint"]: rec for rec in vts["checkpoint_records"]}
+            self.assertEqual(vts_by_cp["click-immediate"]["stock_buffer_readback"]["observed_structure_changes"], 1)
+            self.assertEqual(vts_by_cp["click-immediate"]["stock_buffer_readback"]["click_structure_changes"], 1)
+            self.assertEqual(vts_by_cp["click-after-tick"]["stock_buffer_readback"]["observed_structure_changes"], 0)
+            self.assertEqual(vts_by_cp["click-after-tick"]["stock_buffer_readback"]["click_structure_changes"], 1)
+            self.assertEqual(vts_by_cp["final"]["stock_buffer_readback"]["observed_structure_changes"], 0)
+            self.assertEqual(vts_by_cp["final"]["stock_buffer_readback"]["click_structure_changes"], 1)
+            for isolated in ("hovel-west-of-seam", "hovel-east-of-seam", "granary-east-of-seam"):
+                self.assertEqual(cases[isolated]["checkpoint"], "setup-failed")
+                self.assertFalse(cases[isolated]["passed"])
+                self.assertFalse(cases[isolated]["collection"]["hover_collected"])
+                self.assertFalse(cases[isolated]["collection"]["click_collected"])
+
+            # 25. Finding 1B (round 6): Valid placement + transient in-footprint relocated write (ID 77 at (-1,0), cleared on tick 1) MUST fail and taint/isolate all 3 later seam cases!
+            counts, cases, errs, _ = run_scenario("valid-plus-transient-in-footprint-relocated")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 4)
+            self.assertEqual(counts["clicks"], 1)
+            vtr = cases["stockpile-near-home"]
+            self.assertFalse(vtr["passed"])
+            self.assertIn("transient or foreign relocated tile writes", vtr["failure_reason"])
+            for isolated in ("hovel-west-of-seam", "hovel-east-of-seam", "granary-east-of-seam"):
+                self.assertEqual(cases[isolated]["checkpoint"], "setup-failed")
+                self.assertFalse(cases[isolated]["passed"])
+                self.assertFalse(cases[isolated]["collection"]["hover_collected"])
+                self.assertFalse(cases[isolated]["collection"]["click_collected"])
+
+            # 26. Finding 1C (round 6): Building slot reuse (slot 56 created as Type=1 at (x+1,y) then replaced by valid Type=10 at (x,y) on tick 1) MUST preserve prior metadata without overwriting, fail, and isolate all 3 later seam cases!
+            counts, cases, errs, _ = run_scenario("valid-plus-reused-building-slot")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 4)
+            self.assertEqual(counts["clicks"], 1)
+            vrs = cases["stockpile-near-home"]
+            self.assertFalse(vrs["passed"])
+            self.assertIn("slot reused with changed metadata", vrs["failure_reason"])
+            self.assertEqual(len(vrs["buildings"]["added"]), 2)
+            self.assertEqual([b["type"] for b in vrs["buildings"]["added"]], [1, 10])
+            for isolated in ("hovel-west-of-seam", "hovel-east-of-seam", "granary-east-of-seam"):
+                self.assertEqual(cases[isolated]["checkpoint"], "setup-failed")
+                self.assertFalse(cases[isolated]["passed"])
+                self.assertFalse(cases[isolated]["collection"]["hover_collected"])
+                self.assertFalse(cases[isolated]["collection"]["click_collected"])
+
+            # 27. Finding 2 (round 6) + abrupt OS process kill: Click writes watched tile (388,410) then kills abruptly during tick 1 -> flushed click-immediate row preserves observedWatchedStructureChanges=1 and watchedClickStructureChanges=1!
+            counts, cases, errs, _ = run_scenario("interrupt-click-watched-write", expect_abrupt_exit=True)
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["clicks"], 1)
+            w_kill = cases["stockpile-near-home"]
+            self.assertEqual(w_kill["checkpoint"], "click-immediate")
+            self.assertEqual(w_kill["watched_readback"]["observed_structure_changes"], 1)
+            self.assertEqual(w_kill["watched_readback"]["click_structure_changes"], 1)
+            self.assertTrue(w_kill["stage_completeness"]["click-immediate"]["complete_grid"])
+            self.assertIsNone(w_kill["placed"])
+
+            # 28. Finding 3 (round 6): Size-4 hovel with blockers at (+2,0) and (0,+2) from BOTH candidates stays eligible on attempt 1, hovers, clicks, and passes BOTH C# and Python validation!
+            counts, cases, errs, _ = run_scenario("hovel-neighbor-blocker-at-plus2")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 4)
+            self.assertEqual(counts["clicks"], 1)
+            hb = cases["hovel-west-of-seam"]
+            self.assertTrue(hb["passed"])
+            self.assertEqual(hb["attempts"], 1)
+            self.assertTrue(hb["starting_state"]["clear_footprint"])
+            self.assertTrue(hb["tile_state"]["raw_clear_footprint"])
+            self.assertEqual(hb["tile_state"]["footprint_blocked_tiles"], [])
+            self.assertEqual(
+                preview._validate_case_evidence(
+                    hb, 800, "hovel-west-of-seam",
+                    require_pass=True, expected_occupied=False, require_adjacent=False,
+                    extended_hover=True, expected_mapper=54,
+                ),
+                [],
+            )
+            self.assertEqual(
+                preview._validate_case_outcome(
+                    hb, "hovel-west-of-seam", occupied=False, extended_hover=True,
+                    expected_structure_type=1, require_adjacent=False,
+                ),
+                [],
+            )
 
 
 if __name__ == "__main__":
