@@ -17,7 +17,7 @@ internal static class CopperOrchardPlacementChecks
             return File.Exists(path) ? Assembly.LoadFrom(path) : null;
         };
         Run();
-        Console.WriteLine("PASS: 10x10 exact terrain/oasis suitability, post-placement shed/apple-tree/wild-tree/gatehouse/detour routing, timeout rotation, readback, inn 5x5/20-wood gate, pop-scaled bread/Copper-scoped timber+food service recovery and equipment food floor.");
+        Console.WriteLine("PASS: 10x10 exact terrain/oasis suitability, post-placement shed/apple-tree/wild-tree/gatehouse/detour routing, timeout rotation, readback, inn 5x5/20-wood gate, missing-post timber recovery, paid-food hire cash guard, and grouped/transfer replay settlement.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -28,10 +28,28 @@ public sealed unsafe partial class Captain
 {
     internal static void CheckCopperOrchardPlacement()
     {
+        CheckOrchardFootprintPredicate();
+        CheckOrchardRoutingAndPostPlacement();
+        CheckOrchardAndInnReadbackAndPlacement();
+        CheckBreadAndPaidFoodService();
+        CheckCopperTimberReserveAndMissingPost();
+        CheckCopperPaidSupplyHireCashGuard();
+        CheckReplayTradeSettlementMatching();
+    }
+
+    private static E.LogicDebugInfo FertileTile()
+    {
+        return new E.LogicDebugInfo {
+            town_oasis=25, height_layer=8, default_height_layer=8,
+            path_connection_layer=1, path_linkage_layer=255, logic_layer=0x8000, logic2_layer=0x80
+        };
+    }
+
+    private static void CheckOrchardFootprintPredicate()
+    {
         var firstCliff=new E.LogicDebugInfo { town_oasis=6, logic_layer=32896, height_layer=8, default_height_layer=8 };
         var secondCliff=new E.LogicDebugInfo { town_oasis=3, logic_layer=128, height_layer=130, default_height_layer=130 };
-        var fertile=new E.LogicDebugInfo { town_oasis=25, height_layer=8, default_height_layer=8,
-            path_connection_layer=1, path_linkage_layer=255, logic_layer=0x8000, logic2_layer=0x80 };
+        var fertile=FertileTile();
         var lush=fertile;
         lush.logic2_layer=0x10;
         var grassEdge=fertile;
@@ -143,7 +161,18 @@ public sealed unsafe partial class Captain
         stand[EstateCell(598,439)]=shrub;
         CheckOrchard(OrchardFootprintClear(597,439,terrain,unreserved),"admit natively cleared trees and shrubs across the 10x10 plot");
         CheckOrchard(!OrchardGround(marked),"keep the dry route tree guard");
-        stand.Clear();
+    }
+
+    private static void CheckOrchardRoutingAndPostPlacement()
+    {
+        var fertile=FertileTile();
+        Func<int,int,bool> unreserved=(x,y)=>false;
+        var drySand=new E.LogicDebugInfo { height_layer=8, default_height_layer=8, path_connection_layer=1,
+            path_linkage_layer=255, logic_layer=0x8000, logic2_layer=0x00 };
+        var wallBlock=new E.LogicDebugInfo { height_layer=220, default_height_layer=8, wall_gfx_layer=1,
+            path_connection_layer=0, path_linkage_layer=0, logic_layer=0x0100 };
+        var noClosed=new int[0];
+        int sx, sy, sdist;
 
         // Full selector checks: detached granary rim, legal detour around an eastern blocker
         // (5 tiles east of cursor, outside 10x10), route radius bound, reciprocal links,
@@ -155,24 +184,13 @@ public sealed unsafe partial class Captain
         var selGate=new Building { Id=301, Owner=1, Type=46, X=115, Y=120 };
         var selOwn=new List<Building>{selKeep,selDoor,selCamp,selGranary,selGate};
         var selTiles=new Dictionary<int,E.LogicDebugInfo>();
-        var drySand=new E.LogicDebugInfo { height_layer=8, default_height_layer=8, path_connection_layer=1,
-            path_linkage_layer=255, logic_layer=0x8000, logic2_layer=0x00 };
-        var wallBlock=new E.LogicDebugInfo { height_layer=220, default_height_layer=8, wall_gfx_layer=1,
-            path_connection_layer=0, path_linkage_layer=0, logic_layer=0x0100 };
-        // Keep body (120..126, 120..126), attached door (123,127), ground-level campfire (123,128).
         for(int kx=120;kx<=126;kx++)for(int ky=120;ky<=126;ky++)
             selTiles[EstateCell(kx,ky)]=new E.LogicDebugInfo { structure_layer=3, height_layer=220, default_height_layer=8, path_connection_layer=1, path_linkage_layer=0 };
         selTiles[EstateCell(123,127)]=new E.LogicDebugInfo { structure_layer=5, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=255 };
         selTiles[EstateCell(123,128)]=new E.LogicDebugInfo { structure_layer=7, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=255 };
-        // Granary (130..133, 120..123) with native link=0.
         for(int gx=130;gx<=133;gx++)for(int gy=120;gy<=123;gy++)
             selTiles[EstateCell(gx,gy)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=0 };
-        // Place a solid north-south curtain wall at x=115 (y=90..155) with gatehouse 301 at (115,120).
-        // Put the ONLY fertile 10x10 orchard west of the wall at cursor (105,120) -> plot [100..109, 115..124].
-        // Also place a blocker at (110,120) — 5 tiles east of cursor (105,120) toward the due-east granary (130,120),
-        // which used to trip the straight-lane EstateApproach check despite a clear detour around (110,120).
         for(int wy=90;wy<=155;wy++)selTiles[EstateCell(115,wy)]=wallBlock;
-        // Close top/bottom so the ONLY crossing across x=115 is gatehouse 301 at (115,120).
         for(int wx=90;wx<=115;wx++) { selTiles[EstateCell(wx,90)]=wallBlock; selTiles[EstateCell(wx,155)]=wallBlock; }
         for(int wy=90;wy<=155;wy++)selTiles[EstateCell(90,wy)]=wallBlock;
         var openGateTile=new E.LogicDebugInfo { structure_layer=301, height_layer=220, default_height_layer=8,
@@ -180,8 +198,7 @@ public sealed unsafe partial class Captain
         selTiles[EstateCell(115,120)]=openGateTile;
         selTiles[EstateCell(110,120)]=wallBlock; // 5 tiles east of cursor (105,120), outside 10x10 [100..109]
         for(int ox=100;ox<110;ox++)for(int oy=115;oy<125;oy++)selTiles[EstateCell(ox,oy)]=fertile;
-        // Also seal off the granary's north rim (130..133, 119) into an isolated pocket containing a closer orchard at (136,113)
-        // [131..140, 108..117] that has NO connection back to the keep worker ingress.
+        // Seal granary's north rim (130..133, 119) into an isolated pocket with closer orchard (136,113).
         for(int wx=129;wx<=145;wx++)selTiles[EstateCell(wx,105)]=wallBlock;
         for(int wy=105;wy<=119;wy++) { selTiles[EstateCell(129,wy)]=wallBlock; selTiles[EstateCell(145,wy)]=wallBlock; }
         for(int wx=134;wx<=145;wx++)selTiles[EstateCell(wx,120)]=wallBlock;
@@ -190,8 +207,6 @@ public sealed unsafe partial class Captain
             E.LogicDebugInfo c;
             return selTiles.TryGetValue(EstateCell(x,y),out c) ? c : drySand;
         };
-        var noClosed=new int[0];
-        int sx, sy, sdist;
         var selTimeouts=new Dictionary<int,int>();
         CheckOrchard(SelectCopperOrchardSite(selKeep,30,selOwn,selOwn,noClosed,selTimeouts,selRead,unreserved,null,out sx,out sy,out sdist) &&
             sx==105 && sy==120,
@@ -206,7 +221,6 @@ public sealed unsafe partial class Captain
         CheckOrchard(!SelectCopperOrchardSite(selKeep,30,selOwn,selOwn,noClosed,selTimeouts,selRead,unreserved,null,out sx,out sy,out sdist),
             "selector must require reciprocal links across passages");
         selTiles[EstateCell(115,120)]=openGateTile;
-        // Directional granary linkage pointing only into the detached north pocket must not seed keep-side delivery.
         for(int gx=130;gx<=133;gx++)for(int gy=120;gy<=123;gy++)
             selTiles[EstateCell(gx,gy)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=1 };
         CheckOrchard(!SelectCopperOrchardSite(selKeep,30,selOwn,selOwn,noClosed,selTimeouts,selRead,unreserved,null,out sx,out sy,out sdist),
@@ -266,10 +280,7 @@ public sealed unsafe partial class Captain
             EstateCell(sx,sy)==cursors[1],
             "rotate again when the oldest candidate times out at the cap");
 
-        // Post-placement route-sealing regression: the 3x3 shed [100..102, 115..117] of cursor (105,120)
-        // plugs the sole 3-tile-wide corridor between keep (west) and granary rim (110,116) (east).
-        // Before placement the 7-step route appears open, but occupying the nine shed cells severs keep
-        // ingress from the granary approach. Selector must reject (105,120) until an alternate bypass exists.
+        // Post-placement 3x3 shed corridor-sealing, non-shadowing sibling, and wild-tree vs trunk traversal.
         var sealKeep=new Building { Id=3, Owner=1, Type=41, X=88, Y=113 };
         var sealDoor=new Building { Id=5, Owner=1, Type=73, X=95, Y=116 };
         var sealGranary=new Building { Id=191, Owner=1, Type=19, X=111, Y=115 };
@@ -280,13 +291,10 @@ public sealed unsafe partial class Captain
         sealTiles[EstateCell(95,116)]=new E.LogicDebugInfo { structure_layer=5, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=255 };
         for(int gx=111;gx<=114;gx++)for(int gy=115;gy<=118;gy++)
             sealTiles[EstateCell(gx,gy)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=0 };
-        // Build a sealed canyon enclosing the keep (x=86..99) on the west and the granary (x=103..116) on the east,
-        // with the ONLY bridge across x=100..102 at y=115..117 (exact 3x3 shed of cursor (105,120)).
         for(int wx=85;wx<=117;wx++) { sealTiles[EstateCell(wx,110)]=wallBlock; sealTiles[EstateCell(wx,126)]=wallBlock; }
         for(int wy=110;wy<=126;wy++) { sealTiles[EstateCell(85,wy)]=wallBlock; sealTiles[EstateCell(117,wy)]=wallBlock; }
         for(int wy=110;wy<=114;wy++)for(int wx=100;wx<=102;wx++)sealTiles[EstateCell(wx,wy)]=wallBlock;
         for(int wy=118;wy<=126;wy++)sealTiles[EstateCell(99,wy)]=wallBlock;
-        // Put the fertile 10x10 plot [100..109, 115..124] (cursor (105,120), shed [100..102, 115..117]).
         for(int ox=100;ox<110;ox++)for(int oy=115;oy<125;oy++)sealTiles[EstateCell(ox,oy)]=fertile;
         Func<int,int,E.LogicDebugInfo> sealRead=(x,y)=>{
             E.LogicDebugInfo c;
@@ -294,15 +302,10 @@ public sealed unsafe partial class Captain
         };
         CheckOrchard(!SelectCopperOrchardSite(sealKeep,35,sealOwn,sealOwn,noClosed,new Dictionary<int,int>(),sealRead,unreserved,null,out sx,out sy,out sdist),
             "reject orchard cursor whose 3x3 shed severs the sole keep-to-granary corridor");
-        // Opening a separate north bypass at y=112 restores keep-to-granary reachability with the shed occupied.
         for(int wx=100;wx<=102;wx++)sealTiles.Remove(EstateCell(wx,112));
         CheckOrchard(SelectCopperOrchardSite(sealKeep,35,sealOwn,sealOwn,noClosed,new Dictionary<int,int>(),sealRead,unreserved,null,out sx,out sy,out sdist) &&
             sx==105 && sy==120 && sdist==7,
             "accept orchard cursor once an alternate bypass preserves keep-to-granary reachability");
-        // Re-close the bypass and extend the fertile strip 1 tile south to y=125 so cursor (105,121)
-        // [shed 100..102, 116..118] leaves y=115 open above the shed, while higher-oasis cursor (105,120)
-        // [shed 100..102, 115..117] still plugs the sole corridor (y=115..117 between walls at y=114 and (99,118..126)).
-        // Both cursors share exits (103,116) and (103,117); the sealing cursor must not shadow the valid sibling.
         for(int wx=100;wx<=102;wx++)sealTiles[EstateCell(wx,112)]=wallBlock;
         for(int ox=100;ox<110;ox++)sealTiles[EstateCell(ox,125)]=fertile;
         var highOasis=fertile; highOasis.town_oasis=40;
@@ -310,9 +313,6 @@ public sealed unsafe partial class Captain
         CheckOrchard(SelectCopperOrchardSite(sealKeep,35,sealOwn,sealOwn,noClosed,new Dictionary<int,int>(),sealRead,unreserved,null,out sx,out sy,out sdist) &&
             sx==105 && sy==121,
             "reject higher-oasis sealing cursor (105,120) and select non-sealing sibling (105,121) leaving y=115 open");
-        // Wild forest trees with open path_linkage_layer are natively walkable (and off-shed plot trees are
-        // cleared by mapper 72): a live tree at (100,115) on the sole surviving route outside (105,121)'s
-        // shed must still admit (105,121), whereas an impassable trunk (link==0) must reject it.
         var liveWildTree=fertile;
         liveWildTree.logic_layer=0x9000;
         liveWildTree.organism_layer=2916;
@@ -336,10 +336,7 @@ public sealed unsafe partial class Captain
         CheckOrchard(!SelectCopperOrchardSite(sealKeep,35,sealOwn,sealOwn,noClosed,new Dictionary<int,int>(),sealRead,unreserved,null,out sx,out sy,out sdist),
             "reject orchard cursor when an impassable link=0 trunk blocks the sole surviving approach");
 
-        // Planted apple-tree corridor sealing regression: mapper 72 plants 8 impassable apple tree trunks
-        // (link=0) at relative (1,5),(1,9),(5,1),(5,5),(5,9),(9,1),(9,5),(9,9). If (ox+5,oy+9)=(315,304)
-        // plugs the sole crossing between the north keep/orchard half and the south granary half, the
-        // selector must reject cursor (315,300) even though the 3x3 shed [310..312,295..297] sits clear.
+        // Planted apple-tree corridor sealing & exact post-placement detour distance.
         var appleKeep=new Building { Id=3, Owner=1, Type=41, X=298, Y=294 };
         var appleDoor=new Building { Id=5, Owner=1, Type=73, X=305, Y=297 };
         var appleGranary=new Building { Id=191, Owner=1, Type=19, X=314, Y=308 };
@@ -359,7 +356,7 @@ public sealed unsafe partial class Captain
             appleTiles[EstateCell(295,wy)]=wallBlock;
             appleTiles[EstateCell(325,wy)]=wallBlock;
         }
-        appleTiles.Remove(EstateCell(315,305)); // sole crossing directly south of apple tree (315,304) = (ox+5,oy+9)
+        appleTiles.Remove(EstateCell(315,305));
         for(int ox=310;ox<320;ox++)for(int oy=295;oy<305;oy++)appleTiles[EstateCell(ox,oy)]=fertile;
         Func<int,int,E.LogicDebugInfo> appleRead=(x,y)=>{
             E.LogicDebugInfo c;
@@ -367,12 +364,11 @@ public sealed unsafe partial class Captain
         };
         CheckOrchard(!SelectCopperOrchardSite(appleKeep,35,appleOwn,appleOwn,noClosed,new Dictionary<int,int>(),appleRead,unreserved,null,out sx,out sy,out sdist),
             "reject orchard cursor whose newly planted apple tree trunk (ox+5,oy+9) severs the sole keep-to-granary crossing");
-        appleTiles.Remove(EstateCell(316,305)); // open adjacent tile south of non-apple tile (316,304)
+        appleTiles.Remove(EstateCell(316,305));
         CheckOrchard(SelectCopperOrchardSite(appleKeep,35,appleOwn,appleOwn,noClosed,new Dictionary<int,int>(),appleRead,unreserved,null,out sx,out sy,out sdist) &&
             sx==315 && sy==300,
             "accept orchard cursor once an adjacent crossing avoids the planted apple tree trunk");
-        // Verify exact post-placement detour distance when planted apple trees (ox+5,oy+1) and (ox+9,oy+1)
-        // lie directly on the straight line between a granary rim and the shed exit (preDist=7 -> postDist=8).
+
         var detKeep=new Building { Id=3, Owner=1, Type=41, X=390, Y=300 };
         var detDoor=new Building { Id=5, Owner=1, Type=73, X=397, Y=303 };
         var detGranary=new Building { Id=191, Owner=1, Type=19, X=411, Y=299 };
@@ -386,10 +382,6 @@ public sealed unsafe partial class Captain
             for(int gy=299;gy<=302;gy++)
                 detTiles[EstateCell(gx,gy)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=1 };
         }
-        // Sole valid granary approach is West from (411,301) -> (410,301); plot is [400..409, 300..309] (cursor (405,305)).
-        // Planted apple trees at (405,301) and (409,301) block y=301; wall along y=299..300 north of the plot? Keep plot clear:
-        // shed is [400..402, 300..302], so exit (403,301) has preDist 7 from (410,301) along y=301, while sidestepping
-        // via y=300 reaches exit (403,300) in 8 steps (exact postDist == 8, not stale preDist == 7).
         detTiles[EstateCell(411,301)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=64 };
         for(int ox=400;ox<410;ox++)for(int oy=300;oy<310;oy++)detTiles[EstateCell(ox,oy)]=fertile;
         Func<int,int,E.LogicDebugInfo> detRead=(x,y)=>{
@@ -411,8 +403,6 @@ public sealed unsafe partial class Captain
         rimTiles[EstateCell(203,203)]=new E.LogicDebugInfo { structure_layer=5, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=255 };
         for(int gx=209;gx<=214;gx++)rimTiles[EstateCell(gx,195)]=wallBlock;
         for(int gy=195;gy<=200;gy++) { rimTiles[EstateCell(209,gy)]=wallBlock; rimTiles[EstateCell(214,gy)]=wallBlock; }
-        // Granary at (210..213, 196..199) with directional link South ONLY from (211,199) -> (211,200),
-        // which lies inside the 3x3 shed [210..212, 200..202] of cursor (215,205).
         for(int gx=210;gx<=213;gx++)for(int gy=196;gy<=199;gy++)
             rimTiles[EstateCell(gx,gy)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=1 };
         rimTiles[EstateCell(211,199)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=16 };
@@ -423,12 +413,15 @@ public sealed unsafe partial class Captain
         };
         CheckOrchard(!SelectCopperOrchardSite(rimKeep,35,rimOwn,rimOwn,noClosed,new Dictionary<int,int>(),rimRead,unreserved,null,out sx,out sy,out sdist),
             "reject orchard cursor whose 3x3 shed occupies the granary's sole valid approach tile");
-        // Opening a second valid granary approach at (213,199) -> (213,200) outside the 3x3 shed [210..212, 200..202] admits (215,205).
         rimTiles[EstateCell(213,199)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=16 };
         CheckOrchard(SelectCopperOrchardSite(rimKeep,35,rimOwn,rimOwn,noClosed,new Dictionary<int,int>(),rimRead,unreserved,null,out sx,out sy,out sdist) &&
             sx==215 && sy==205 && sdist==0,
             "accept orchard cursor when a second valid granary approach remains open beside the shed");
+    }
 
+    private static void CheckOrchardAndInnReadbackAndPlacement()
+    {
+        Func<int,int,bool> unreserved=(x,y)=>false;
         var request=new SettlementRequest {
             CopperOrchard=true, RawStatus=-1, X=597, Y=439, Existing=new HashSet<uint>{5}
         };
@@ -438,67 +431,6 @@ public sealed unsafe partial class Captain
         request.CopperOrchard=false;
         CheckOrchard(request.Matches(new Building { Type=32, X=596, Y=438, Serial=6 },32),"retain the usual readback for other lords");
 
-        CheckOrchard(FrontierEquipmentFoodFloor("The Copper Rider",true,80,32)==80,
-            "defer the baseline's early equipment purchase with 41 food");
-        CheckOrchard(FrontierEquipmentFoodFloor("The Copper Rider",true,80,95)==95,
-            "cover the town population before peaceful equipment imports");
-        CheckOrchard(FrontierEquipmentFoodFloor("The Copper Rider",false,80,32)==35 &&
-            FrontierEquipmentFoodFloor("Bellfounder",true,80,32)==35,
-            "retain the regular equipment food floor after peace and for other lords");
-        CheckOrchard(FrontierBreadBudget("The Copper Rider",19,47)==40 &&
-            FrontierBreadBudget("The Copper Rider",44,47)==200 &&
-            FrontierBreadBudget("The Copper Rider",51,47)==200 &&
-            FrontierBreadBudget("The Copper Rider",52,47)==2200,
-            "keep Copper bread purchases funding a buffer above population for stalled-route service");
-        CheckOrchard(FrontierBreadBudget("Bellfounder",44,47)==2200,
-            "retain the regular 40-food bread threshold for other lords");
-        // Live bread purchase decision above population 80 (pop 95, food 80, gold 1000).
-        CheckOrchard(FrontierBreadTarget("The Copper Rider",80,95)==100 &&
-            FrontierBreadTarget("Bellfounder",80,95)==80,
-            "scale Copper bread target to population + 5 above 80 while preserving other lords");
-        CheckOrchard(ShouldBuyFrontierBread("The Copper Rider",false,80,80,95,1000) &&
-            ShouldBuyFrontierBread("The Copper Rider",false,99,80,95,1000) &&
-            !ShouldBuyFrontierBread("The Copper Rider",false,100,80,95,1000) &&
-            !ShouldBuyFrontierBread("The Copper Rider",false,80,80,95,200) &&
-            !ShouldBuyFrontierBread("The Copper Rider",true,80,80,95,1000) &&
-            !ShouldBuyFrontierBread("Bellfounder",false,80,80,95,1000),
-            "buy Copper bread past 80 food up to population + 5 while respecting cash and granary gates");
-        // Live food service decision: stalled local producer, Copper-only staffed zero-delivery
-        // PaidSupply recovery, unchanged baseline for other lords (e.g., Bellfounder), and workforce reserve checks.
-        CheckOrchard(!FoodSupplyServed("The Copper Rider",true,true,true,true,10000,-1,-1,1000,80,95) &&
-            FoodSupplyServed("The Copper Rider",true,true,true,true,10000,-1,-1,1000,95,95),
-            "require food >= population when Copper local deliveries stall");
-        CheckOrchard(FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,1000,100,95),
-            "allow demonstrated paid supply to serve Copper's staffed producer with zero deliveries yet");
-        CheckOrchard(!FoodSupplyServed("The Bellfounder",true,false,false,true,10000,8000,9500,1000,100,95) &&
-            !FoodSupplyServed("Bellfounder",true,false,false,true,10000,8000,9500,1000,100,95),
-            "keep staffed zero-delivery paid fallback scoped to Copper without changing other Frontier lords");
-        CheckOrchard(FoodSupplyServed("The Bellfounder",false,false,false,true,10000,8000,9500,1000,100,95) &&
-            FoodSupplyServed("The Bellfounder",true,true,false,true,10000,-1,-1,1000,40,95) &&
-            !FoodSupplyServed("The Bellfounder",true,true,true,true,10000,-1,-1,1000,80,95) &&
-            FoodSupplyServed("The Bellfounder",true,true,true,true,10000,-1,-1,1000,95,95),
-            "preserve baseline unstaffed paid supply and delivered/stalled food service for other Frontier lords");
-        CheckOrchard(!FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,150,100,95) &&
-            !FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,1000,94,95) &&
-            !FoodSupplyServed("The Copper Rider",true,false,false,true,10000,-1,9500,1000,100,95) &&
-            !FoodSupplyServed("The Copper Rider",true,false,false,false,10000,8000,9500,1000,100,95),
-            "reject Copper paid-supply recovery when cash, food stock, purchase recency, or market/granary is missing");
-        var wf=new Crusader.Game.WorkforceBudget();
-        wf.Observe(3,0,1,1);
-        wf.Observe(32,0,0,1); // core vacancy
-        CheckOrchard(!wf.MayHireRegular(20,0,true,true),"demonstrated food service cannot bypass core vacancies");
-        var wfReady=new Crusader.Game.WorkforceBudget();
-        wfReady.Observe(3,0,1,1);
-        wfReady.Observe(32,0,1,1);
-        CheckOrchard(!wfReady.MayHireRegular(2,0,true,true) && wfReady.MayHireRegular(3,0,true,true),
-            "demonstrated food service still honors worker reserve");
-        bool bellfounderFood=FoodSupplyServed("The Bellfounder",true,false,false,true,10000,8000,9500,1000,100,95);
-        bool copperFood=FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,1000,100,95);
-        CheckOrchard(!wfReady.CoreReady(true,bellfounderFood) && !wfReady.MayHireRegular(8,0,true,bellfounderFood) &&
-            wfReady.CoreReady(true,copperFood) && wfReady.MayHireRegular(8,0,true,copperFood),
-            "staffed zero-delivery paid supply keeps Bellfounder blocked while serving Copper with reserve intact");
-
-        // Copper opening inn placement: 5x5 flat clear linked ground and 20-wood affordability.
         var innGround=new E.LogicDebugInfo { height_layer=8, default_height_layer=8,
             path_connection_layer=1, path_linkage_layer=255, logic_layer=0x8000 };
         var innBlocked=new Dictionary<int,E.LogicDebugInfo>();
@@ -528,14 +460,76 @@ public sealed unsafe partial class Captain
         CheckOrchard(innRequest.Matches(new Building { Type=22, X=646, Y=443, Serial=7338907 },22),"match paid inn offset after raw -1");
         CheckOrchard(!innRequest.Matches(new Building { Type=22, X=646, Y=443, Serial=12 },22),"ignore an existing inn serial");
         CheckOrchard(!innRequest.Matches(new Building { Type=22, X=648, Y=445, Serial=99 },22),"ignore an unshifted inn coordinate");
+    }
 
-        // Copper-scoped timber haul-stall recovery and opening-to-first-hire timber protection:
-        // reproduces cand_1234_r2, castle-service spend at 71,991, and post-bell 72,001 pre-hire guard.
+    private static void CheckBreadAndPaidFoodService()
+    {
+        CheckOrchard(FrontierEquipmentFoodFloor("The Copper Rider",true,80,32)==80,
+            "defer the baseline's early equipment purchase with 41 food");
+        CheckOrchard(FrontierEquipmentFoodFloor("The Copper Rider",true,80,95)==95,
+            "cover the town population before peaceful equipment imports");
+        CheckOrchard(FrontierEquipmentFoodFloor("The Copper Rider",false,80,32)==35 &&
+            FrontierEquipmentFoodFloor("Bellfounder",true,80,32)==35,
+            "retain the regular equipment food floor after peace and for other lords");
+        CheckOrchard(FrontierBreadBudget("The Copper Rider",19,47)==40 &&
+            FrontierBreadBudget("The Copper Rider",44,47)==200 &&
+            FrontierBreadBudget("The Copper Rider",51,47)==200 &&
+            FrontierBreadBudget("The Copper Rider",52,47)==2200,
+            "keep Copper bread purchases funding a buffer above population for stalled-route service");
+        CheckOrchard(FrontierBreadBudget("Bellfounder",44,47)==2200,
+            "retain the regular 40-food bread threshold for other lords");
+        CheckOrchard(FrontierBreadTarget("The Copper Rider",80,95)==100 &&
+            FrontierBreadTarget("Bellfounder",80,95)==80,
+            "scale Copper bread target to population + 5 above 80 while preserving other lords");
+        CheckOrchard(ShouldBuyFrontierBread("The Copper Rider",false,80,80,95,1000) &&
+            ShouldBuyFrontierBread("The Copper Rider",false,99,80,95,1000) &&
+            !ShouldBuyFrontierBread("The Copper Rider",false,100,80,95,1000) &&
+            !ShouldBuyFrontierBread("The Copper Rider",false,80,80,95,200) &&
+            !ShouldBuyFrontierBread("The Copper Rider",true,80,80,95,1000) &&
+            !ShouldBuyFrontierBread("Bellfounder",false,80,80,95,1000),
+            "buy Copper bread past 80 food up to population + 5 while respecting cash and granary gates");
+        CheckOrchard(!FoodSupplyServed("The Copper Rider",true,true,true,true,10000,-1,-1,1000,80,95) &&
+            FoodSupplyServed("The Copper Rider",true,true,true,true,10000,-1,-1,1000,95,95),
+            "require food >= population when Copper local deliveries stall");
+        CheckOrchard(FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,1000,100,95),
+            "allow demonstrated paid supply to serve Copper's staffed producer with zero deliveries yet");
+        CheckOrchard(!FoodSupplyServed("The Bellfounder",true,false,false,true,10000,8000,9500,1000,100,95) &&
+            !FoodSupplyServed("Bellfounder",true,false,false,true,10000,8000,9500,1000,100,95),
+            "keep staffed zero-delivery paid fallback scoped to Copper without changing other Frontier lords");
+        CheckOrchard(FoodSupplyServed("The Bellfounder",false,false,false,true,10000,8000,9500,1000,100,95) &&
+            FoodSupplyServed("The Bellfounder",true,true,false,true,10000,-1,-1,1000,40,95) &&
+            !FoodSupplyServed("The Bellfounder",true,true,true,true,10000,-1,-1,1000,80,95) &&
+            FoodSupplyServed("The Bellfounder",true,true,true,true,10000,-1,-1,1000,95,95),
+            "preserve baseline unstaffed paid supply and delivered/stalled food service for other Frontier lords");
+        CheckOrchard(!FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,150,100,95) &&
+            !FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,1000,94,95) &&
+            !FoodSupplyServed("The Copper Rider",true,false,false,true,10000,-1,9500,1000,100,95) &&
+            !FoodSupplyServed("The Copper Rider",true,false,false,false,10000,8000,9500,1000,100,95),
+            "reject Copper paid-supply recovery when cash, food stock, purchase recency, or market/granary is missing");
+        var wf=new Crusader.Game.WorkforceBudget();
+        wf.Observe(3,0,1,1);
+        wf.Observe(32,0,0,1);
+        CheckOrchard(!wf.MayHireRegular(20,0,true,true),"demonstrated food service cannot bypass core vacancies");
+        var wfReady=new Crusader.Game.WorkforceBudget();
+        wfReady.Observe(3,0,1,1);
+        wfReady.Observe(32,0,1,1);
+        CheckOrchard(!wfReady.MayHireRegular(2,0,true,true) && wfReady.MayHireRegular(3,0,true,true),
+            "demonstrated food service still honors worker reserve");
+        bool bellfounderFood=FoodSupplyServed("The Bellfounder",true,false,false,true,10000,8000,9500,1000,100,95);
+        bool copperFood=FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,1000,100,95);
+        CheckOrchard(!wfReady.CoreReady(true,bellfounderFood) && !wfReady.MayHireRegular(8,0,true,bellfounderFood) &&
+            wfReady.CoreReady(true,copperFood) && wfReady.MayHireRegular(8,0,true,copperFood),
+            "staffed zero-delivery paid supply keeps Bellfounder blocked while serving Copper with reserve intact");
+    }
+
+    private static void CheckCopperTimberReserveAndMissingPost()
+    {
         CheckOrchard(MapperWoodCost(Enums.eMappers.MAPPER_FLETCHER)==20 &&
             MapperWoodCost(Enums.eMappers.MAPPER_MILL)==20 &&
             MapperWoodCost(Enums.eMappers.MAPPER_INN)==20 &&
             MapperWoodCost(Enums.eMappers.MAPPER_BAKER)==10 &&
             MapperWoodCost(Enums.eMappers.MAPPER_BARRACKS_WOOD)==10 &&
+            MapperWoodCost(Enums.eMappers.MAPPER_BEDOUIN_STOCKADE)==10 &&
             MapperWoodCost(Enums.eMappers.MAPPER_WHEATFARM)==15 &&
             MapperWoodCost(Enums.eMappers.MAPPER_HOVEL)==6 &&
             MapperWoodCost(Enums.eMappers.MAPPER_APPLEFARM)==5 &&
@@ -543,6 +537,15 @@ public sealed unsafe partial class Captain
             MapperWoodCost(Enums.eMappers.MAPPER_BARRACKS_STONE)==0 &&
             MapperWoodCost(Enums.eMappers.MAPPER_STORES)==0,
             "read exact native wood costs from GameData.getStructureMapperCosts");
+        CheckOrchard(MapperGoldCost(Enums.eMappers.MAPPER_INN)==100 &&
+            MapperGoldCost(Enums.eMappers.MAPPER_FLETCHER)==100 &&
+            MapperGoldCost(Enums.eMappers.MAPPER_ENGINEERS_GUILD)==100 &&
+            MapperGoldCost(Enums.eMappers.MAPPER_BARRACKS_WOOD)==0 &&
+            MapperGoldCost(Enums.eMappers.MAPPER_BARRACKS_STONE)==0,
+            "read exact native gold costs from GameData.getStructureMapperCosts");
+        CheckOrchard(CopperMissingRecruitWoodCost(true)==10 && CopperMissingRecruitWoodCost(false)==0 &&
+            CopperTimberWoodTarget(true)==50 && CopperTimberWoodTarget(false)==46,
+            "align Copper wood recovery target with missing mercenary post native wood cost");
         CheckOrchard(!CopperTimberProtectionWindow(72001,66000,false) &&
             CopperTimberProtectionWindow(72001,66001,false) &&
             CopperTimberProtectionWindow(72001,71991,false) &&
@@ -566,11 +569,11 @@ public sealed unsafe partial class Captain
             !ShouldBuyFrontierWood("The Copper Rider",false,false,true,true,true,false,19,985,64,56) &&
             ShouldBuyFrontierWood("The Copper Rider",true,true,false,false,false,false,4,30,10,20),
             "enforce Copper wood recovery cash, food-priority, stockpile and missing-granary guards");
-        CheckOrchard(!ShouldBuyFrontierWood("The Bellfounder",false,true,true,true,true,true,19,985,64,56) &&
-            !ShouldBuyFrontierWood("Bellfounder",false,true,true,true,true,true,19,985,64,56) &&
-            ShouldBuyFrontierWood("The Bellfounder",false,true,true,true,true,true,14,301,64,56) &&
-            !ShouldBuyFrontierWood("The Bellfounder",false,true,true,true,true,true,14,300,64,56),
-            "keep staffed-stall wood recovery strictly Copper-scoped without altering other Frontier lords");
+        CheckOrchard(!ShouldBuyFrontierWood("The Bellfounder",false,true,true,true,true,true,19,985,64,56,true) &&
+            !ShouldBuyFrontierWood("Bellfounder",false,true,true,true,true,true,34,985,64,56,true) &&
+            ShouldBuyFrontierWood("The Bellfounder",false,true,true,true,true,true,14,301,64,56,true) &&
+            !ShouldBuyFrontierWood("The Bellfounder",false,true,true,true,true,true,14,300,64,56,true),
+            "keep staffed-stall and missing-post wood recovery strictly Copper-scoped without altering other Frontier lords");
         CheckOrchard(!CopperTimberBuildAllowed("The Copper Rider",12,20,0,true,true,false,59) &&
             CopperTimberBuildAllowed("The Copper Rider",12,20,0,true,true,false,60) &&
             !CopperTimberBuildAllowed("The Copper Rider",34,20,0,true,false,true,46) &&
@@ -589,8 +592,14 @@ public sealed unsafe partial class Captain
             CopperTimberBuildAllowed("The Copper Rider",3,3,0,true,true,true,3) &&
             !CopperTimberBuildAllowed("The Copper Rider",3,3,1,true,true,true,42) &&
             CopperTimberBuildAllowed("The Copper Rider",12,20,0,true,false,false,25) &&
-            CopperTimberBuildAllowed("The Bellfounder",12,20,0,true,true,true,25),
+            CopperTimberBuildAllowed("The Bellfounder",12,20,0,true,true,true,25,true),
             "preserve Copper's 40-wood timber floor by actual wood cost across all builds while allowing zero-wood and missing survival structures");
+        var wf=new Crusader.Game.WorkforceBudget();
+        wf.Observe(3,0,1,1);
+        wf.Observe(32,0,0,1);
+        var wfReady=new Crusader.Game.WorkforceBudget();
+        wfReady.Observe(3,0,1,1);
+        wfReady.Observe(32,0,1,1);
         bool timberBlocked=TimberSupplyServed(true,true,true,true,72001,-1,-1,985,19);
         bool timberRecovered=TimberSupplyServed(true,true,true,true,72001,-1,-1,985,46);
         CheckOrchard(!timberBlocked && !wfReady.MayHireRegular(24,0,timberBlocked,true) &&
@@ -603,7 +612,7 @@ public sealed unsafe partial class Captain
         var cap = CreateTestCaptain("The Copper Rider");
         cap.SetPeaceMinutes(30);
         cap.counts[19] = 1; cap.counts[26] = 1; cap.counts[10] = 1;
-        cap.counts[9] = 1; cap.counts[11] = 1; cap.counts[3] = 4; cap.counts[32] = 9;
+        cap.counts[8] = 1; cap.counts[9] = 1; cap.counts[11] = 1; cap.counts[3] = 4; cap.counts[32] = 9;
         cap.workforce.Observe(3, 0, 1, 1);
         cap.workforce.Observe(32, 0, 1, 1);
         cap.timberOutput.Observe(69000, 100, true);
@@ -621,8 +630,6 @@ public sealed unsafe partial class Captain
             !cap.TryFrontierSettlementBuild(new Plan("mill", 1, 30), 71990, &hud, dummyOwn, null, 650, 440, "castle service") &&
             !cap.TryFrontierSettlementBuild(new Plan("bakery", 2, 30), 71990, &hud, dummyOwn, null, 650, 440, "castle service"),
             "block castle-service and ordinary builds from spending through Copper's 40-wood reserve at the shared submission boundary");
-        // Advance across the peace bell with fresh delivery at 69,700 (not stalled at 72,001, stalls at 72,100):
-        // protection must hold through first paid regular hire, ignore emergency/unsettled hires, and clear after paid regular hire.
         cap.timberOutput.Observe(69700, 108, true);
         cap.peaceActive = false;
         hud.game_time = 72001;
@@ -631,154 +638,109 @@ public sealed unsafe partial class Captain
             !cap.TryFrontierSettlementBuild(new Plan("fletcher", 2, 30), 72000, &hud, dummyOwn, null, 650, 440, "post-bell before hire") &&
             cap.FrontierTimberServed(&hud),
             "retain Copper timber reserve across bell 72,001 before first paid regular hire");
-        // Low-stock market recovery stays active across the bell before first paid regular hire.
         CheckOrchard(ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,false,
                 cap.CopperTimberProtected(72001),35,500,64,46),
             "keep Copper wood market recovery active across the bell until first paid regular hire");
-        // Emergency defender increment without regular request does not clear opening protection.
         cap.ObserveRegularHireCompletion(72002, 1);
         CheckOrchard(!cap.firstRegularHireObserved && cap.CopperTimberProtected(72002),
             "do not clear opening protection on an emergency hire without a regular hire request");
-        // Unsettled regular hire request does not clear opening protection.
         cap.ObserveRegularHireRequest(72001, 1);
         cap.ObserveRegularHireCompletion(72002, 1);
         CheckOrchard(!cap.firstRegularHireObserved && cap.CopperTimberProtected(72002),
             "do not clear opening protection before native troops_produced confirms the paid regular hire");
-        // Native troops_produced increment within settlement window confirms first paid regular hire.
         cap.ObserveRegularHireCompletion(72002, 2);
         hud.game_time = 72002;
         CheckOrchard(cap.firstRegularHireObserved && !cap.CopperTimberProtected(72002) &&
             cap.FrontierBuildAllowed(new Plan("fletcher", 2, 30), &hud),
             "release opening-window build restriction once the first paid regular hire settles while timber is fresh");
-        hud.game_time = 72100; // now stalled again: timberStalled still protects the 40-wood floor!
+        hud.game_time = 72100;
         CheckOrchard(cap.timberOutput.Stalled(72100) &&
             !cap.TryFrontierSettlementBuild(new Plan("fletcher", 2, 30), 72100, &hud, dummyOwn, null, 650, 440, "stalled post-hire") &&
             cap.FrontierTimberServed(&hud) &&
             cap.workforce.MayHireRegular(24, 0, cap.FrontierTimberServed(&hud), true),
             "continue protecting Copper's 40-wood floor whenever timber stalls after the bell");
 
-        // Provision scheduling: stagger Copper's simultaneous wood + bread orders across 50-tick economy updates
-        // while keeping food urgent priority and leaving other Frontier lords unchanged.
-        bool lastBread = false, buyWood, buyBread;
-        SelectFrontierProvisionOrders("The Copper Rider", true, true, 56, 56, ref lastBread, out buyWood, out buyBread);
-        CheckOrchard(buyBread && !buyWood && lastBread,
-            "stagger Copper simultaneous wood and bread needs by prioritizing bread on the first turn");
-        SelectFrontierProvisionOrders("The Copper Rider", true, true, 61, 56, ref lastBread, out buyWood, out buyBread);
-        CheckOrchard(buyWood && !buyBread && !lastBread,
-            "alternate to wood on the next Copper turn when both provisions remain needed and food is safe");
-        SelectFrontierProvisionOrders("The Copper Rider", true, true, 50, 56, ref lastBread, out buyWood, out buyBread);
-        CheckOrchard(buyBread && !buyWood && lastBread,
-            "always prioritize Copper bread over wood when food drops below population");
-        SelectFrontierProvisionOrders("The Bellfounder", true, true, 56, 56, ref lastBread, out buyWood, out buyBread);
-        CheckOrchard(buyWood && buyBread,
-            "leave provision scheduling unchanged for other Frontier lords");
+        // QA Finding 1 regression: missing first mercenary post recovery path from 34 wood -> 54 wood -> post build -> first paid hire.
+        var capPost = CreateTestCaptain("The Copper Rider");
+        capPost.SetPeaceMinutes(30);
+        capPost.counts[19] = 1; capPost.counts[26] = 1; capPost.counts[10] = 1;
+        capPost.counts[3] = 2; capPost.counts[32] = 6; // counts[8]==0, counts[9]==0, counts[108]==0
+        capPost.workforce.Observe(3, 0, 1, 1);
+        capPost.workforce.Observe(32, 0, 1, 1);
+        capPost.timberOutput.Observe(68000, 80, true);
+        capPost.timberOutput.Observe(68500, 84, true); // previously productive, stalled in late peace
+        capPost.foodOutput.Observe(68000, 60, true);
+        capPost.foodOutput.Observe(71500, 68, true); // fresh local food service
+        var postHud = default(E.PlayStateReturnData);
+        postHud.game_time = 71800;
+        postHud.gold = 985;
+        postHud.total_food = 60;
+        postHud.population = 56;
+        postHud.resources[2] = 34;
+        postHud.peasants_available_for_troops = 24;
+        var postPlan = new Plan("post", 1, 30);
+        var hovelPlan = new Plan("hovel", 8, 30);
+        var orchardPlan = new Plan("orchard", 12, 30);
+        var fletcherPlan = new Plan("fletcher", 1, 30);
+        // Simulate 5-wood market recovery batches from 34: must advance 34 -> 39 -> 44 -> 49 -> 54 (not stall at 49).
+        int[] expectedWood = { 39, 44, 49, 54 };
+        for (int step = 0; step < expectedWood.Length; step++) {
+            bool needsPost = !capPost.firstRegularHireObserved && Count(capPost.counts, 8) == 0;
+            CheckOrchard(needsPost && ShouldBuyFrontierWood(capPost.frontierName, false, true, true, true,
+                capPost.timberOutput.Stalled(postHud.game_time), capPost.CopperTimberProtected(postHud.game_time),
+                postHud.resources[2], postHud.gold, postHud.total_food, postHud.population, needsPost),
+                "continue buying 5-wood recovery batches until stock covers 40-wood floor plus 10-wood post cost");
+            postHud.resources[2] += 5;
+            postHud.gold -= 20;
+            postHud.game_time += 50;
+            CheckOrchard(postHud.resources[2] == expectedWood[step], "track 5-wood batch step " + expectedWood[step]);
+            if (postHud.resources[2] == 49) {
+                CheckOrchard(!capPost.FrontierBuildAllowed(postPlan, &postHud) &&
+                    !capPost.TryFrontierSettlementBuild(postPlan, postHud.game_time, &postHud, dummyOwn, null, 650, 440, "post at 49") &&
+                    !capPost.FrontierBuildAllowed(hovelPlan, &postHud) &&
+                    !capPost.FrontierBuildAllowed(orchardPlan, &postHud),
+                    "still block post and non-post builds at 49 wood while missing first post");
+            }
+        }
+        // At 54 wood: recovery stops, non-post builds remain blocked from sawtoothing below 50,
+        // and the missing first mercenary post IS allowed by both FrontierBuildAllowed and CopperTimberBuildAllowed.
+        CheckOrchard(!ShouldBuyFrontierWood(capPost.frontierName, false, true, true, true,
+                capPost.timberOutput.Stalled(postHud.game_time), capPost.CopperTimberProtected(postHud.game_time),
+                postHud.resources[2], postHud.gold, postHud.total_food, postHud.population, true) &&
+            !capPost.FrontierBuildAllowed(hovelPlan, &postHud) &&
+            !capPost.TryFrontierSettlementBuild(hovelPlan, postHud.game_time, &postHud, dummyOwn, null, 650, 440, "hovel blocked for post") &&
+            !capPost.FrontierBuildAllowed(orchardPlan, &postHud) &&
+            !capPost.FrontierBuildAllowed(fletcherPlan, &postHud) &&
+            capPost.CopperTimberBuildAllowed(postPlan, &postHud) &&
+            capPost.FrontierBuildAllowed(postPlan, &postHud),
+            "at 54 wood preserve 10 wood for the missing first mercenary post while blocking non-post builds");
+        // Apply native 10-wood post debit (54 -> 44 >= 40) and observe post ownership: peace, stone, timber, food and workforce gates stay intact.
+        postHud.resources[2] -= MapperWoodCost(postPlan.Building.Mapper);
+        capPost.counts[8] = 1;
+        CheckOrchard(postHud.resources[2] == 44 &&
+            capPost.peaceActive && CastleServicePolicy.StoneReserve(Count(capPost.counts, 9) > 0) == 15 &&
+            capPost.FrontierTimberServed(&postHud) && capPost.FrontierFoodServed(&postHud) &&
+            capPost.workforce.MayHireRegular(24, 0, capPost.FrontierTimberServed(&postHud), capPost.FrontierFoodServed(&postHud)),
+            "building the first mercenary post leaves >= 40 wood and qualifies timber, food and workforce while keeping peace and 15-stone reserve intact");
+        // Cross peace bell and settle first paid regular hire -> protection releases cleanly.
+        capPost.peaceActive = false;
+        postHud.game_time = 72001;
+        capPost.ObserveRegularHireRequest(72001, 0);
+        capPost.ObserveRegularHireCompletion(72002, 1);
+        postHud.game_time = 72002;
+        postHud.gold -= UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW, &postHud);
+        postHud.peasants_available_for_troops -= 1;
+        CheckOrchard(capPost.firstRegularHireObserved && !capPost.CopperTimberProtected(72002) &&
+            capPost.FrontierTimberServed(&postHud) && capPost.FrontierFoodServed(&postHud) &&
+            capPost.workforce.MayHireRegular(postHud.peasants_available_for_troops, 0,
+                capPost.FrontierTimberServed(&postHud), capPost.FrontierFoodServed(&postHud)),
+            "complete missing-post recovery through first paid regular hire and release opening protection");
 
-        // Grouped settlement corroboration in ReplayEconomy: concurrent wood + bread on the same frame
-        // must corroborate BOTH receipts without double-counting, restoring Copper's zero-local-delivery paid fallback
-        // while preserving Bellfounder invariance and rejecting ambiguous/confounded settlements.
-        var capPay = CreateTestCaptain("The Copper Rider");
-        capPay.SetPeaceMinutes(30);
-        capPay.counts[19] = 1; capPay.counts[26] = 1; capPay.counts[10] = 1;
-        capPay.workforce.Observe(3, 0, 1, 1);
-        capPay.workforce.Observe(32, 0, 1, 1); // staffed orchard, ZERO local food deliveries
-        capPay.timberOutput.Observe(68000, 100, true);
-        capPay.timberOutput.Observe(68500, 104, true); // delivered and stalled by 71,800
-        var phud = default(E.PlayStateReturnData);
-        phud.game_time = 71800;
-        phud.gold = 985;
-        phud.population = 56;
-        phud.total_food = 51;
-        phud.resources[10] = 51;
-        phud.resources[2] = 35;
-        phud.trade_buy_amounts[10] = 5; phud.trade_buy_costs[10] = 40;
-        phud.trade_buy_amounts[2] = 5; phud.trade_buy_costs[2] = 20;
-        capPay.ObserveReplayEconomy(&phud);
-        // First paired settlement at 71,801 -> 71,802 (+5 wood -20g, +5 bread -40g, aggregate -60g).
-        phud.game_time = 71801;
-        capPay.ObserveReplayEconomy(&phud);
-        capPay.RecordMarketOrder(Enums.Goods.STORED_WOOD_PLANKS, true);
-        capPay.RecordMarketOrder(Enums.Goods.STORED_FOOD_BREAD, true);
-        phud.game_time = 71802;
-        phud.resources[2] += 5;
-        phud.resources[10] += 5;
-        phud.total_food += 5;
-        phud.gold -= 60;
-        capPay.ObserveReplayEconomy(&phud);
-        CheckOrchard(capPay.lastFoodBuy == 71802 && capPay.lastWoodBuy == 71802 &&
-            capPay.previousFoodBuy == -1 && capPay.pendingTrades.Count == 0,
-            "corroborate first concurrent wood and bread settlement on a shared frame");
-        // Verify ledger recording attributes individual quotes (-20 and -40, summing to -60) without double-counting.
-        var capLedger = CreateTestCaptain("The Copper Rider");
-        capLedger.recordMatch = true;
-        capLedger.economyClock = 71801;
-        capLedger.economyGold = 985;
-        capLedger.priorStocks[2] = 35;
-        capLedger.priorStocks[10] = 51;
-        capLedger.buyAmounts[2] = 5; capLedger.buyPrices[2] = 20;
-        capLedger.buyAmounts[10] = 5; capLedger.buyPrices[10] = 40;
-        capLedger.RecordMarketOrder(Enums.Goods.STORED_WOOD_PLANKS, true);
-        capLedger.RecordMarketOrder(Enums.Goods.STORED_FOOD_BREAD, true);
-        capLedger.SettleReplayOrders(&phud, false);
-        CheckOrchard(capLedger.economyLedger.Count == 2 &&
-            (int)capLedger.economyLedger[0].GetType().GetProperty("goldDelta").GetValue(capLedger.economyLedger[0], null) == -20 &&
-            (int)capLedger.economyLedger[1].GetType().GetProperty("goldDelta").GetValue(capLedger.economyLedger[1], null) == -40,
-            "record attributable per-trade gold deltas (-20 and -40) in economy ledger without double-counting aggregate -60");
-        // Second paired settlement at 71,901 -> 71,902 (+5 wood -20g, +5 bread -40g, aggregate -60g).
-        phud.game_time = 71900;
-        capPay.ObserveReplayEconomy(&phud);
-        phud.game_time = 71901;
-        capPay.ObserveReplayEconomy(&phud);
-        capPay.RecordMarketOrder(Enums.Goods.STORED_WOOD_PLANKS, true);
-        capPay.RecordMarketOrder(Enums.Goods.STORED_FOOD_BREAD, true);
-        phud.game_time = 71902;
-        phud.resources[2] += 5; // wood 45 >= 40
-        phud.resources[10] += 5; // bread 61
-        phud.total_food += 5; // food 61 >= 56
-        phud.gold -= 60; // gold 865 >= 200
-        capPay.ObserveReplayEconomy(&phud);
-        CheckOrchard(capPay.previousFoodBuy == 71802 && capPay.lastFoodBuy == 71902 &&
-            capPay.previousWoodBuy == 71802 && capPay.lastWoodBuy == 71902 &&
-            capPay.FrontierFoodServed(&phud) && capPay.FrontierTimberServed(&phud) &&
-            capPay.workforce.MayHireRegular(24, 0, capPay.FrontierTimberServed(&phud), capPay.FrontierFoodServed(&phud)),
-            "qualify Copper paid food fallback and timber recovery with zero local food deliveries across grouped settlements");
-        // Verify Bellfounder remains blocked under identical confirmed receipts with zero local deliveries.
-        capPay.frontierName = "The Bellfounder";
-        CheckOrchard(!capPay.FrontierFoodServed(&phud) &&
-            !capPay.workforce.MayHireRegular(24, 0, capPay.FrontierTimberServed(&phud), capPay.FrontierFoodServed(&phud)),
-            "keep staffed zero-delivery paid fallback Copper-only even after grouped receipt confirmation");
-
-        // Anti-double-counting and ambiguity guards for MatchSettledReplayTrades:
-        var dupBread = new List<ReplayTrade> {
-            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 },
-            new ReplayTrade { Kind="buy", Issued=101, Good=10, Quantity=5, QuotedGold=-40 }
-        };
-        CheckOrchard(MatchSettledReplayTrades(dupBread, 102, true, false, -40, g => g == 10 ? 5 : 0).Count == 0,
-            "reject duplicate same-good pending orders to prevent double-counting one stock delta");
-        var ambigQuotes = new List<ReplayTrade> {
-            new ReplayTrade { Kind="buy", Issued=100, Good=2, Quantity=5, QuotedGold=-20 },
-            new ReplayTrade { Kind="buy", Issued=100, Good=11, Quantity=5, QuotedGold=-20 }
-        };
-        CheckOrchard(MatchSettledReplayTrades(ambigQuotes, 101, true, false, -20, g => (g == 2 || g == 11) ? 5 : 0).Count == 0,
-            "reject ambiguous equal-quote subsets when only one trade's gold delta occurred");
-        var noisyFrame = new List<ReplayTrade> {
-            new ReplayTrade { Kind="buy", Issued=100, Good=2, Quantity=5, QuotedGold=-20 },
-            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 }
-        };
-        CheckOrchard(MatchSettledReplayTrades(noisyFrame, 101, true, false, -90, g => (g == 2 || g == 10) ? 5 : 0).Count == 0,
-            "reject grouped orders when an unrelated gold debit confounds the frame total");
-        var singleGift = new List<ReplayTrade> {
-            new ReplayTrade { Kind="transfer", Issued=100, Good=2, OtherSeat=2, Quantity=5, QuotedGold=0 }
-        };
-        CheckOrchard(MatchSettledReplayTrades(singleGift, 101, true, false, 0, g => g == 2 ? -5 : 0).Count == 1,
-            "preserve single transfer corroboration when unambiguous");
-
-        // End-to-end low-stock recovery timeline across the peace bell (71,750 -> 72,051) with zero local food deliveries,
-        // villager consumption, and stalled timber starting at wood=20: castle-service fletcher stays blocked at low wood,
-        // staggered wood + bread buys recover both supplies across the bell without masking receipts, and regular hire qualifies.
+        // End-to-end low-stock recovery timeline across the peace bell (71,750 -> 72,101) with zero local food deliveries.
         var capSim = CreateTestCaptain("The Copper Rider");
         capSim.SetPeaceMinutes(30);
         capSim.counts[19] = 1; capSim.counts[26] = 1; capSim.counts[10] = 1;
-        capSim.counts[9] = 1; capSim.counts[11] = 1; capSim.counts[3] = 4; capSim.counts[32] = 9;
+        capSim.counts[8] = 1; capSim.counts[9] = 1; capSim.counts[11] = 1; capSim.counts[3] = 4; capSim.counts[32] = 9;
         capSim.workforce.Observe(3, 0, 1, 1);
         capSim.workforce.Observe(32, 0, 1, 1); // staffed orchard, zero local deliveries
         capSim.timberOutput.Observe(68000, 100, true);
@@ -795,8 +757,8 @@ public sealed unsafe partial class Captain
         shud.trade_buy_amounts[2] = 5; shud.trade_buy_costs[2] = 20;
         capSim.ObserveReplayEconomy(&shud);
         for (int t = 71750; t <= 72100; t += 50) {
-            if (t > 71750) { shud.resources[10] -= 2; shud.total_food -= 2; } // ongoing villager ration consumption
-            if (t > 72000) capSim.peaceActive = false; // crosses peace bell before first regular hire
+            if (t > 71750) { shud.resources[10] -= 2; shud.total_food -= 2; }
+            if (t > 72000) capSim.peaceActive = false;
             shud.game_time = t;
             capSim.ObserveReplayEconomy(&shud);
             CheckOrchard(!capSim.TryFrontierSettlementBuild(new Plan("fletcher", 2, 30), t, &shud, dummyOwn, null, 650, 440, "low-stock castle service"),
@@ -823,6 +785,306 @@ public sealed unsafe partial class Captain
             "recover low wood and paid bread receipts across the bell while guarding pre-hire construction");
     }
 
+    private static void CheckCopperPaidSupplyHireCashGuard()
+    {
+        // Verify offline-safe native troop gold costs match GameData.getChimpGoldCost.
+        CheckOrchard(UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER) == 12 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN) == 20 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_SPEARMAN) == 8 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_PIKEMAN) == 20 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_SWORDSMAN) == 40 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ENGINEER) == 30 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW) == 75 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SLAVE) == 5 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SLINGER) == 12 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN) == 80 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER) == 40 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_HEALER) == 100 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_SKIRMISHER) == 25 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH) == 100 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_LADDERMAN, 6, 120) == 6 &&
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH, 6, 120) == 120,
+            "match exact native troop gold costs");
+
+        // QA Finding 2 exact counterexample: Copper with zero local food deliveries, staffed orchard,
+        // 2 qualifying bread receipts, food 60 at pop 56, 24 available workers, 0 fighters, and 200 gold.
+        var cap = CreateTestCaptain("The Copper Rider");
+        cap.SetPeaceMinutes(30);
+        cap.peaceActive = false;
+        cap.counts[8] = 1; cap.counts[19] = 1; cap.counts[26] = 1; cap.counts[10] = 1;
+        cap.counts[3] = 2; cap.counts[32] = 4;
+        cap.workforce.Observe(3, 0, 1, 1);
+        cap.workforce.Observe(32, 0, 1, 1); // staffed orchard, ZERO local deliveries
+        cap.timberOutput.Observe(69000, 100, true);
+        cap.timberOutput.Observe(71500, 108, true); // fresh local timber
+        cap.previousFoodBuy = 71802;
+        cap.lastFoodBuy = 71902;
+        var hud = default(E.PlayStateReturnData);
+        hud.game_time = 72001;
+        hud.gold = 200;
+        hud.population = 56;
+        hud.total_food = 60;
+        hud.resources[2] = 60;
+        hud.peasants_available_for_troops = 24;
+
+        CheckOrchard(cap.FrontierFoodServed(&hud) && cap.FrontierTimberServed(&hud) &&
+            cap.workforce.MayHireRegular(24, 0, true, true) &&
+            cap.CopperPaidSupplyActive(&hud) && cap.CopperPaidSupplyReserve(&hud) == 200,
+            "detect active paid-food fallback requiring 200 operating cash reserve");
+
+        // Real RecruitFrontier and RecruitFrontierUnit MUST refuse to issue any order at gold=200
+        // (returning cleanly without P/Invoke or setting regularHireRequested), keeping food service true.
+        cap.RecruitFrontier(72000, &hud);
+        CheckOrchard(!cap.regularHireRequested && cap.nextFrontierHire == 0 && cap.FrontierFoodServed(&hud),
+            "block low-garrison ordinary recruitment at 200 gold when Copper relies on paid food supply");
+        CheckOrchard(!cap.RecruitFrontierUnit(72000, &hud, Enums.eChimps.CHIMP_TYPE_ARAB_BOW) &&
+            !cap.RecruitFrontierUnit(72000, &hud, Enums.eChimps.CHIMP_TYPE_ARAB_SLINGER) &&
+            !cap.regularHireRequested && cap.FrontierFoodServed(&hud),
+            "enforce paid-food operating reserve at the RecruitFrontierUnit order boundary");
+
+        // Exact cash boundaries (Sling 12g: 211 rejected, 212 allowed; ArabBow 75g: 274 rejected, 275 allowed).
+        hud.gold = 211;
+        CheckOrchard(!cap.RecruitFrontierUnit(72000, &hud, Enums.eChimps.CHIMP_TYPE_ARAB_SLINGER) &&
+            !CopperRegularHirePreservesPaidSupply("The Copper Rider", false, true, 211, 0, 12) &&
+            CopperRegularHirePreservesPaidSupply("The Copper Rider", false, true, 212, 0, 12) &&
+            !CopperRegularHirePreservesPaidSupply("The Copper Rider", false, true, 274, 0, 75) &&
+            CopperRegularHirePreservesPaidSupply("The Copper Rider", false, true, 275, 0, 75),
+            "require post-hire cash >= 200 at exact unit gold cost boundaries");
+
+        // Verify food service AND regular workforce eligibility remain true BOTH before and after 75g ArabBow debit.
+        hud.gold = 275;
+        CheckOrchard(cap.FrontierFoodServed(&hud) &&
+            cap.workforce.MayHireRegular(hud.peasants_available_for_troops, 0, cap.FrontierTimberServed(&hud), cap.FrontierFoodServed(&hud)) &&
+            CopperRegularHirePreservesPaidSupply(cap.frontierName, false, cap.CopperPaidSupplyActive(&hud),
+                hud.gold, cap.PendingGoldDebits(hud.game_time), UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW, &hud)),
+            "approve 75-gold Arab bowman at 275 gold with paid food service active");
+        cap.ObserveRegularHireRequest(72001, 0);
+        hud.game_time = 72002;
+        hud.gold -= UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW, &hud); // 275 -> 200
+        hud.peasants_available_for_troops -= 1; // 24 -> 23
+        cap.ObserveRegularHireCompletion(72002, 1);
+        CheckOrchard(hud.gold == 200 && cap.firstRegularHireObserved &&
+            cap.FrontierFoodServed(&hud) && cap.FrontierTimberServed(&hud) &&
+            cap.workforce.MayHireRegular(hud.peasants_available_for_troops, 0, cap.FrontierTimberServed(&hud), cap.FrontierFoodServed(&hud)),
+            "keep paid food service and workforce eligibility intact after the 75-gold first ordinary hire settles");
+
+        // Pending gold debits (same-tick pending bread buy -40g and pending inn build -100g) must be accounted for.
+        hud.game_time = 72001;
+        hud.gold = 275;
+        cap.pendingTrades.Add(new ReplayTrade { Kind="buy", Issued=72001, Good=10, Quantity=5, QuotedGold=-40 });
+        CheckOrchard(cap.PendingGoldDebits(72001) == 40 && cap.CopperPaidSupplyReserve(&hud) == 240 &&
+            !cap.RecruitFrontierUnit(72000, &hud, Enums.eChimps.CHIMP_TYPE_ARAB_BOW) &&
+            CopperRegularHirePreservesPaidSupply(cap.frontierName, false, cap.CopperPaidSupplyActive(&hud),
+                hud.gold, cap.PendingGoldDebits(72001), UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SLINGER, &hud)),
+            "subtract pending market buy debits before approving ordinary hires under paid food service");
+        // Expired pending trade (> 16 ticks old) must not inflate PendingGoldDebits.
+        CheckOrchard(cap.PendingGoldDebits(72020) == 0, "ignore expired pending trades in PendingGoldDebits");
+        cap.pendingTrades.Clear();
+
+        cap.settlementRequests[22] = new SettlementRequest {
+            X=648, Y=445, Expires=72081, GoldCost=100, Name="inn", Existing=new HashSet<uint>()
+        };
+        CheckOrchard(cap.PendingGoldDebits(72001) == 100 && cap.CopperPaidSupplyReserve(&hud) == 300 &&
+            !cap.RecruitFrontierUnit(72000, &hud, Enums.eChimps.CHIMP_TYPE_ARAB_SLINGER),
+            "subtract pending gold-costing building debits before approving ordinary hires under paid food service");
+        cap.settlementRequests.Clear();
+
+        // Gold-costing building (100g inn) at shared build boundary must not break active paid-food reserve at 250g.
+        hud.gold = 250;
+        CheckOrchard(!cap.TryFrontierSettlementBuild(new Plan("inn", 1, 30), 72000, &hud, new List<Building>(), null, 648, 445, "inn vs paid reserve"),
+            "prevent a 100-gold building at the shared build boundary from breaking Copper's 200-gold paid-food reserve");
+
+        // When local food production is healthy, CopperPaidSupplyActive is false so 200-gold reserve does not apply.
+        cap.foodOutput.Observe(70000, 40, true);
+        cap.foodOutput.Observe(71500, 48, true);
+        hud.gold = 200;
+        CheckOrchard(!cap.CopperPaidSupplyActive(&hud) && cap.CopperPaidSupplyReserve(&hud) == 0 &&
+            CopperRegularHirePreservesPaidSupply(cap.frontierName, false, false, 200, 0, 75),
+            "do not impose paid-supply 200-gold hire cap when local food delivery already serves Copper");
+
+        // Other Frontier lords (Bellfounder) remain completely unaffected.
+        var capBell = CreateTestCaptain("The Bellfounder");
+        capBell.counts[19] = 1; capBell.counts[26] = 1;
+        capBell.previousFoodBuy = 71802; capBell.lastFoodBuy = 71902;
+        CheckOrchard(!capBell.CopperPaidSupplyActive(&hud) && capBell.CopperPaidSupplyReserve(&hud) == 0 &&
+            CopperRegularHirePreservesPaidSupply("The Bellfounder", false, true, 200, 0, 75),
+            "keep paid-supply hire cash guard strictly Copper-scoped");
+    }
+
+    private static void CheckReplayTradeSettlementMatching()
+    {
+        // Provision scheduling: stagger Copper's simultaneous wood + bread orders across 50-tick economy updates
+        // while keeping food urgent priority and leaving other Frontier lords unchanged.
+        bool lastBread = false, buyWood, buyBread;
+        SelectFrontierProvisionOrders("The Copper Rider", true, true, 56, 56, ref lastBread, out buyWood, out buyBread);
+        CheckOrchard(buyBread && !buyWood && lastBread,
+            "stagger Copper simultaneous wood and bread needs by prioritizing bread on the first turn");
+        SelectFrontierProvisionOrders("The Copper Rider", true, true, 61, 56, ref lastBread, out buyWood, out buyBread);
+        CheckOrchard(buyWood && !buyBread && !lastBread,
+            "alternate to wood on the next Copper turn when both provisions remain needed and food is safe");
+        SelectFrontierProvisionOrders("The Copper Rider", true, true, 50, 56, ref lastBread, out buyWood, out buyBread);
+        CheckOrchard(buyBread && !buyWood && lastBread,
+            "always prioritize Copper bread over wood when food drops below population");
+        SelectFrontierProvisionOrders("The Bellfounder", true, true, 56, 56, ref lastBread, out buyWood, out buyBread);
+        CheckOrchard(buyWood && buyBread,
+            "leave provision scheduling unchanged for other Frontier lords");
+
+        // Grouped settlement corroboration in ReplayEconomy: concurrent wood + bread on the same frame
+        // must corroborate BOTH receipts without double-counting, restoring Copper's zero-local-delivery paid fallback
+        // while preserving Bellfounder invariance.
+        var capPay = CreateTestCaptain("The Copper Rider");
+        capPay.SetPeaceMinutes(30);
+        capPay.counts[19] = 1; capPay.counts[26] = 1; capPay.counts[10] = 1;
+        capPay.workforce.Observe(3, 0, 1, 1);
+        capPay.workforce.Observe(32, 0, 1, 1); // staffed orchard, ZERO local food deliveries
+        capPay.timberOutput.Observe(68000, 100, true);
+        capPay.timberOutput.Observe(68500, 104, true); // delivered and stalled by 71,800
+        var phud = default(E.PlayStateReturnData);
+        phud.game_time = 71800;
+        phud.gold = 985;
+        phud.population = 56;
+        phud.total_food = 51;
+        phud.resources[10] = 51;
+        phud.resources[2] = 35;
+        phud.trade_buy_amounts[10] = 5; phud.trade_buy_costs[10] = 40;
+        phud.trade_buy_amounts[2] = 5; phud.trade_buy_costs[2] = 20;
+        capPay.ObserveReplayEconomy(&phud);
+        phud.game_time = 71801;
+        capPay.ObserveReplayEconomy(&phud);
+        capPay.RecordMarketOrder(Enums.Goods.STORED_WOOD_PLANKS, true);
+        capPay.RecordMarketOrder(Enums.Goods.STORED_FOOD_BREAD, true);
+        phud.game_time = 71802;
+        phud.resources[2] += 5;
+        phud.resources[10] += 5;
+        phud.total_food += 5;
+        phud.gold -= 60;
+        capPay.ObserveReplayEconomy(&phud);
+        CheckOrchard(capPay.lastFoodBuy == 71802 && capPay.lastWoodBuy == 71802 &&
+            capPay.previousFoodBuy == -1 && capPay.pendingTrades.Count == 0,
+            "corroborate first concurrent wood and bread settlement on a shared frame");
+        var capLedger = CreateTestCaptain("The Copper Rider");
+        capLedger.recordMatch = true;
+        capLedger.economyClock = 71801;
+        capLedger.economyGold = 985;
+        capLedger.priorStocks[2] = 35;
+        capLedger.priorStocks[10] = 51;
+        capLedger.buyAmounts[2] = 5; capLedger.buyPrices[2] = 20;
+        capLedger.buyAmounts[10] = 5; capLedger.buyPrices[10] = 40;
+        capLedger.RecordMarketOrder(Enums.Goods.STORED_WOOD_PLANKS, true);
+        capLedger.RecordMarketOrder(Enums.Goods.STORED_FOOD_BREAD, true);
+        capLedger.SettleReplayOrders(&phud, false);
+        CheckOrchard(capLedger.economyLedger.Count == 2 &&
+            (int)capLedger.economyLedger[0].GetType().GetProperty("goldDelta").GetValue(capLedger.economyLedger[0], null) == -20 &&
+            (int)capLedger.economyLedger[1].GetType().GetProperty("goldDelta").GetValue(capLedger.economyLedger[1], null) == -40,
+            "record attributable per-trade gold deltas (-20 and -40) in economy ledger without double-counting aggregate -60");
+        phud.game_time = 71900;
+        capPay.ObserveReplayEconomy(&phud);
+        phud.game_time = 71901;
+        capPay.ObserveReplayEconomy(&phud);
+        capPay.RecordMarketOrder(Enums.Goods.STORED_WOOD_PLANKS, true);
+        capPay.RecordMarketOrder(Enums.Goods.STORED_FOOD_BREAD, true);
+        phud.game_time = 71902;
+        phud.resources[2] += 5;
+        phud.resources[10] += 5;
+        phud.total_food += 5;
+        phud.gold -= 60;
+        capPay.ObserveReplayEconomy(&phud);
+        CheckOrchard(capPay.previousFoodBuy == 71802 && capPay.lastFoodBuy == 71902 &&
+            capPay.previousWoodBuy == 71802 && capPay.lastWoodBuy == 71902 &&
+            capPay.FrontierFoodServed(&phud) && capPay.FrontierTimberServed(&phud) &&
+            capPay.workforce.MayHireRegular(24, 0, capPay.FrontierTimberServed(&phud), capPay.FrontierFoodServed(&phud)),
+            "qualify Copper paid food fallback and timber recovery with zero local food deliveries across grouped settlements");
+        capPay.frontierName = "The Bellfounder";
+        CheckOrchard(!capPay.FrontierFoodServed(&phud) &&
+            !capPay.workforce.MayHireRegular(24, 0, capPay.FrontierTimberServed(&phud), capPay.FrontierFoodServed(&phud)),
+            "keep staffed zero-delivery paid fallback Copper-only even after grouped receipt confirmation");
+
+        // Anti-double-counting, competing-explanation, and transfer preservation guards for MatchSettledReplayTrades:
+        var dupBread = new List<ReplayTrade> {
+            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 },
+            new ReplayTrade { Kind="buy", Issued=101, Good=10, Quantity=5, QuotedGold=-40 }
+        };
+        CheckOrchard(MatchSettledReplayTrades(dupBread, 102, true, false, -40, g => g == 10 ? 5 : 0).Count == 0,
+            "reject duplicate same-good pending orders to prevent double-counting one stock delta");
+        var ambigQuotes = new List<ReplayTrade> {
+            new ReplayTrade { Kind="buy", Issued=100, Good=2, Quantity=5, QuotedGold=-20 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=11, Quantity=5, QuotedGold=-20 }
+        };
+        CheckOrchard(MatchSettledReplayTrades(ambigQuotes, 101, true, false, -20, g => (g == 2 || g == 11) ? 5 : 0).Count == 0,
+            "reject ambiguous equal-quote subsets when only one trade's gold delta occurred");
+        var noisyFrame = new List<ReplayTrade> {
+            new ReplayTrade { Kind="buy", Issued=100, Good=2, Quantity=5, QuotedGold=-20 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 }
+        };
+        CheckOrchard(MatchSettledReplayTrades(noisyFrame, 101, true, false, -90, g => (g == 2 || g == 10) ? 5 : 0).Count == 0,
+            "reject grouped orders when an unrelated gold debit confounds the frame total");
+        var singleGift = new List<ReplayTrade> {
+            new ReplayTrade { Kind="transfer", Issued=100, Good=2, OtherSeat=2, Quantity=5, QuotedGold=0 }
+        };
+        CheckOrchard(MatchSettledReplayTrades(singleGift, 101, true, false, 0, g => g == 2 ? -5 : 0).Count == 1,
+            "preserve single transfer corroboration when unambiguous");
+        // QA Finding 3a: outgoing grain transfer alongside failed-gold bread buy at goldDelta=0 must preserve transfer.
+        var giftWithFailedBread = new List<ReplayTrade> {
+            new ReplayTrade { Kind="transfer", Issued=100, Good=9, OtherSeat=2, Quantity=3, QuotedGold=0 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 }
+        };
+        var giftSettled = MatchSettledReplayTrades(giftWithFailedBread, 101, true, false, 0,
+            g => g == 9 ? -3 : g == 10 ? 5 : 0);
+        CheckOrchard(giftSettled.Count == 1 && giftSettled[0].Kind == "transfer" && giftSettled[0].Good == 9,
+            "preserve corroborated outgoing transfer when an unrelated pending market buy fails its gold check");
+        // QA Finding 3b: duplicate same-good bread buys must remain competing explanations against an equal-quote buy.
+        var dupBreadAndEqualOther = new List<ReplayTrade> {
+            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 },
+            new ReplayTrade { Kind="buy", Issued=101, Good=10, Quantity=5, QuotedGold=-40 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=2, Quantity=5, QuotedGold=-40 }
+        };
+        CheckOrchard(MatchSettledReplayTrades(dupBreadAndEqualOther, 102, true, false, -40,
+            g => (g == 10 || g == 2) ? 5 : 0).Count == 0,
+            "carry duplicate same-good market orders as competing explanations against equal-quote orders");
+        // Duplicate same-good bread (-40) + distinct wood (-20): -20 uniquely confirms wood; -60 stays ambiguous (0).
+        var dupBreadAndDistinctWood = new List<ReplayTrade> {
+            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 },
+            new ReplayTrade { Kind="buy", Issued=101, Good=10, Quantity=5, QuotedGold=-40 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=2, Quantity=5, QuotedGold=-20 }
+        };
+        var distinctWoodSettled = MatchSettledReplayTrades(dupBreadAndDistinctWood, 102, true, false, -20,
+            g => (g == 10 || g == 2) ? 5 : 0);
+        CheckOrchard(distinctWoodSettled.Count == 1 && distinctWoodSettled[0].Good == 2 &&
+            MatchSettledReplayTrades(dupBreadAndDistinctWood, 102, true, false, -60,
+                g => (g == 10 || g == 2) ? 5 : 0).Count == 0,
+            "allow a uniquely priced distinct-good order while rejecting ambiguous duplicate-good sums");
+        // Same-good transfer vs market sell conflict rejected at both +30 and 0, without dropping unrelated stone transfer.
+        var sameGoodConflictWithStone = new List<ReplayTrade> {
+            new ReplayTrade { Kind="transfer", Issued=100, Good=9, OtherSeat=2, Quantity=3, QuotedGold=0 },
+            new ReplayTrade { Kind="sell", Issued=100, Good=9, Quantity=3, QuotedGold=30 },
+            new ReplayTrade { Kind="transfer", Issued=100, Good=4, OtherSeat=3, Quantity=5, QuotedGold=0 }
+        };
+        var conflictAt30 = MatchSettledReplayTrades(sameGoodConflictWithStone, 101, true, false, 30,
+            g => g == 9 ? -3 : g == 4 ? -5 : 0);
+        var conflictAt0 = MatchSettledReplayTrades(sameGoodConflictWithStone, 101, true, false, 0,
+            g => g == 9 ? -3 : g == 4 ? -5 : 0);
+        CheckOrchard(conflictAt30.Count == 1 && conflictAt30[0].Good == 4 &&
+            conflictAt0.Count == 1 && conflictAt0[0].Good == 4,
+            "reject same-good transfer/market conflicts while preserving unrelated unambiguous transfers");
+        // Distinct-good transfer + matching market buy settle together cleanly; multiple transfers survive failed bread buy.
+        var giftAndValidBuy = new List<ReplayTrade> {
+            new ReplayTrade { Kind="transfer", Issued=100, Good=9, OtherSeat=2, Quantity=3, QuotedGold=0 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 }
+        };
+        CheckOrchard(MatchSettledReplayTrades(giftAndValidBuy, 101, true, false, -40,
+            g => g == 9 ? -3 : g == 10 ? 5 : 0).Count == 2,
+            "corroborate distinct-good transfer and matching market buy settling on the same frame");
+        var twoGiftsAndFailedBuy = new List<ReplayTrade> {
+            new ReplayTrade { Kind="transfer", Issued=100, Good=9, OtherSeat=2, Quantity=3, QuotedGold=0 },
+            new ReplayTrade { Kind="transfer", Issued=100, Good=4, OtherSeat=3, Quantity=5, QuotedGold=0 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 }
+        };
+        var twoGiftsSettled = MatchSettledReplayTrades(twoGiftsAndFailedBuy, 101, true, false, 0,
+            g => g == 9 ? -3 : g == 4 ? -5 : g == 10 ? 5 : 0);
+        CheckOrchard(twoGiftsSettled.Count == 2 && twoGiftsSettled.All(t => t.Kind == "transfer"),
+            "preserve multiple distinct-good transfers when an unrelated market buy fails its gold check");
+    }
+
     private static Captain CreateTestCaptain(string lord)
     {
         var cap = (Captain)FormatterServices.GetUninitializedObject(typeof(Captain));
@@ -832,7 +1094,13 @@ public sealed unsafe partial class Captain
         set("playerOrders", orders);
         set("seat", 1);
         set("frontierName", lord);
+        set("home", new Building { Id = 1, Owner = 1, Type = 40, X = 100, Y = 100 });
         set("counts", new Dictionary<int, int>());
+        set("frontierRoster", new Dictionary<int, int>());
+        set("supportCounts", new Dictionary<int, int>());
+        set("frontierMoat", new List<MoatCell>());
+        set("frontierHomeGuard", new HashSet<uint>());
+        set("ownMix", new int[5]);
         set("events", new List<object>());
         set("settlementRequests", new Dictionary<int, SettlementRequest>());
         set("estateRetries", new Dictionary<int, EstateRetry>());

@@ -129,7 +129,7 @@ public sealed unsafe partial class Captain {
     private bool FundLayerServices(int tick,E.PlayStateReturnData* hud) {
         if(frontierName==null || InnerLayer==null || Count(counts,26)==0 || Count(counts,9)>0 || tick<nextLayerServiceStone || hud->resources[4]>=15 || hud->total_food<20)return false;
         int quote=hud->trade_buy_costs[4];
-        if(quote<=0 || hud->gold<300+quote)return false;
+        if(quote<=0 || hud->gold<Math.Max(300,CopperPaidSupplyReserve(hud))+quote)return false;
         playerOrders.Buy(Enums.Goods.STORED_STONE_BLOCKS);nextLayerServiceStone=tick+300;
         ServiceDiagnostic(tick,"barracks","funding","buy native stone batch for protected first 15-stone service allocation",hud);return true;
     }

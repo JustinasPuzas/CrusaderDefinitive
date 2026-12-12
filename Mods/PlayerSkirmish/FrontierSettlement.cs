@@ -19,7 +19,7 @@ public sealed unsafe partial class Captain
 
     private sealed class SettlementRequest
     {
-        public int X, Y, Expires, RawStatus;
+        public int X, Y, Expires, RawStatus, GoldCost;
         public string Name;
         public bool InitialRecruit, CopperOrchard, CopperInn;
         public HashSet<uint> Existing;
@@ -96,6 +96,11 @@ public sealed unsafe partial class Captain
         Battlefield board, int x, int y, string why, bool initialRecruit = false)
     {
         if (!CopperTimberBuildAllowed(plan, hud)) return false;
+        int goldCost = frontierName == "The Copper Rider" ? MapperGoldCost(plan.Building.Mapper) : 0;
+        if (goldCost > 0) {
+            int paidReserve = CopperPaidSupplyReserve(hud);
+            if (paidReserve > 0 && hud->gold - goldCost < paidReserve) return false;
+        }
         // The human build menu calls the same managed availability check.
         bool permitted = E.IsMapperAvailable((int)plan.Building.Mapper);
         var recruitTrace = TraceCopperRecruitPlacement(plan,hud,own,board,x,y,permitted);
@@ -129,7 +134,8 @@ public sealed unsafe partial class Captain
         }
         settlementRequests[plan.Type] = new SettlementRequest {
             X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing, Name = plan.Name,
-            InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, RawStatus = status
+            InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, RawStatus = status,
+            GoldCost = goldCost
         };
         ReserveWorkplace(plan, hud->game_time);
         return true;

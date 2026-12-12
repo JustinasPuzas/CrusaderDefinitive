@@ -54,66 +54,117 @@ public sealed unsafe partial class Captain
             quantity, goldDelta = gold, status };
     }
 
-    // Corroborate one or more distinct-good orders settling on the same continuous frame:
-    // each matched order must be the sole matching pending order for its good on this frame,
-    // and matched market orders must form the unique non-empty subset whose quoted gold deltas
-    // sum to the exact frame gold delta (preventing ambiguity and double-counting).
+    private int PendingGoldDebits(int clock)
+    {
+        int debits = 0;
+        for (int i = 0; i < pendingTrades.Count; i++)
+        {
+            ReplayTrade trade = pendingTrades[i];
+            if (trade.Issued <= clock && clock - trade.Issued <= TradeObservationWindow && trade.QuotedGold < 0)
+                debits += -trade.QuotedGold;
+        }
+        foreach (var request in settlementRequests.Values)
+        {
+            if (clock <= request.Expires && request.GoldCost > 0)
+                debits += request.GoldCost;
+        }
+        return debits;
+    }
+
+    // Corroborate orders settling on the same continuous frame:
+    // - Every stock-matching market order (including duplicate same-good orders) remains a
+    //   competing explanation in the gold-sum attribution, choosing at most one order per good.
+    //   Market orders are credited only when a unique non-empty combination sums to goldDelta
+    //   and no chosen good has a competing stock-matching transfer.
+    // - Transfers (which move no gold) are corroborated when unambiguous for their good and not
+    //   competing with a matched or ambiguous market order on the same good, even when an
+    //   unrelated pending market order fails its gold check on the same frame.
     private static List<ReplayTrade> MatchSettledReplayTrades(IList<ReplayTrade> pending,
         int clock, bool continuous, bool monthChanged, int goldDelta, Func<int, int> stockDelta)
     {
         var settled = new List<ReplayTrade>();
         if (!continuous || monthChanged || pending == null || pending.Count == 0) return settled;
 
-        var byGood = new Dictionary<int, List<ReplayTrade>>();
+        var marketByGood = new Dictionary<int, List<ReplayTrade>>();
+        var transferByGood = new Dictionary<int, List<ReplayTrade>>();
+        int totalMarketCandidates = 0;
         for (int i = 0; i < pending.Count; i++)
         {
             ReplayTrade trade = pending[i];
             if (clock - trade.Issued > TradeObservationWindow || trade.Quantity <= 0) continue;
             int expectedStock = trade.Kind == "buy" ? trade.Quantity : -trade.Quantity;
             if (stockDelta(trade.Good) != expectedStock) continue;
-            if (trade.Kind != "transfer" && trade.QuotedGold == 0) continue;
-            List<ReplayTrade> group;
-            if (!byGood.TryGetValue(trade.Good, out group)) byGood[trade.Good] = group = new List<ReplayTrade>();
-            group.Add(trade);
-        }
-
-        var marketCandidates = new List<ReplayTrade>();
-        var transferCandidates = new List<ReplayTrade>();
-        foreach (var group in byGood.Values)
-        {
-            if (group.Count != 1) continue;
-            ReplayTrade trade = group[0];
-            if (trade.Kind == "transfer") transferCandidates.Add(trade);
-            else marketCandidates.Add(trade);
-        }
-
-        if (marketCandidates.Count > 0 && marketCandidates.Count <= 12)
-        {
-            int limit = 1 << marketCandidates.Count;
-            int winningMask = 0, matches = 0;
-            for (int mask = 1; mask < limit; mask++)
+            if (trade.Kind == "transfer")
             {
-                int sum = 0;
-                for (int bit = 0; bit < marketCandidates.Count; bit++)
-                    if ((mask & (1 << bit)) != 0) sum += marketCandidates[bit].QuotedGold;
-                if (sum == goldDelta)
-                {
-                    winningMask = mask;
-                    matches++;
-                    if (matches > 1) break;
-                }
+                List<ReplayTrade> group;
+                if (!transferByGood.TryGetValue(trade.Good, out group))
+                    transferByGood[trade.Good] = group = new List<ReplayTrade>();
+                group.Add(trade);
             }
-            if (matches == 1)
+            else if (trade.QuotedGold != 0)
             {
-                for (int bit = 0; bit < marketCandidates.Count; bit++)
-                    if ((winningMask & (1 << bit)) != 0) settled.Add(marketCandidates[bit]);
+                List<ReplayTrade> group;
+                if (!marketByGood.TryGetValue(trade.Good, out group))
+                    marketByGood[trade.Good] = group = new List<ReplayTrade>();
+                group.Add(trade);
+                totalMarketCandidates++;
             }
         }
 
-        if (settled.Count == 0 && marketCandidates.Count == 0 && transferCandidates.Count == 1)
-            settled.Add(transferCandidates[0]);
+        int marketMatches = 0;
+        List<ReplayTrade> winningMarket = null;
+        if (marketByGood.Count > 0 && totalMarketCandidates <= 12)
+        {
+            var groups = new List<List<ReplayTrade>>(marketByGood.Values);
+            var current = new List<ReplayTrade>(groups.Count);
+            SearchMarketSettlements(groups, 0, 0, goldDelta, current, ref marketMatches, ref winningMarket);
+        }
+        else if (marketByGood.Count > 0)
+        {
+            marketMatches = 2;
+        }
+
+        if (marketMatches == 1 && winningMarket != null)
+        {
+            bool conflict = false;
+            for (int i = 0; i < winningMarket.Count; i++)
+                if (transferByGood.ContainsKey(winningMarket[i].Good)) { conflict = true; break; }
+            if (!conflict)
+                for (int i = 0; i < winningMarket.Count; i++)
+                    settled.Add(winningMarket[i]);
+        }
+
+        foreach (var entry in transferByGood)
+        {
+            if (entry.Value.Count == 1 && !marketByGood.ContainsKey(entry.Key))
+                settled.Add(entry.Value[0]);
+        }
 
         return settled;
+    }
+
+    private static void SearchMarketSettlements(List<List<ReplayTrade>> groups, int index,
+        int sum, int goldDelta, List<ReplayTrade> current, ref int matches, ref List<ReplayTrade> winning)
+    {
+        if (matches > 1) return;
+        if (index == groups.Count)
+        {
+            if (current.Count > 0 && sum == goldDelta)
+            {
+                matches++;
+                if (matches == 1) winning = new List<ReplayTrade>(current);
+            }
+            return;
+        }
+        SearchMarketSettlements(groups, index + 1, sum, goldDelta, current, ref matches, ref winning);
+        var group = groups[index];
+        for (int i = 0; i < group.Count && matches <= 1; i++)
+        {
+            current.Add(group[i]);
+            SearchMarketSettlements(groups, index + 1, sum + group[i].QuotedGold, goldDelta,
+                current, ref matches, ref winning);
+            current.RemoveAt(current.Count - 1);
+        }
     }
 
     // Compare adjacent observations at settlement. Income can arrive between

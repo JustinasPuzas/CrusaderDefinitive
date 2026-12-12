@@ -656,6 +656,32 @@ public sealed unsafe partial class Captain
         }
     }
 
+    private static bool LocalTimberServed(bool timberStaffed,bool delivered,bool stalled,int wood)
+    {
+        return timberStaffed && delivered && (!stalled || wood >= CopperTimberFloor);
+    }
+
+    private static bool LocalFoodServed(bool foodStaffed,bool delivered,bool stalled,int totalFood,int population)
+    {
+        return foodStaffed && delivered && (!stalled || totalFood >= Math.Max(25,population));
+    }
+
+    private static bool CopperReliesOnPaidSupply(string lord,bool timberStaffed,bool timberDelivered,bool timberStalled,int wood,
+        bool foodStaffed,bool foodDelivered,bool foodStalled,int totalFood,int population)
+    {
+        if (lord != "The Copper Rider") return false;
+        return !LocalFoodServed(foodStaffed,foodDelivered,foodStalled,totalFood,population) ||
+            !LocalTimberServed(timberStaffed,timberDelivered,timberStalled,wood);
+    }
+
+    private bool CopperPaidSupplyActive(E.PlayStateReturnData* hud)
+    {
+        if (frontierName != "The Copper Rider") return false;
+        return CopperReliesOnPaidSupply(frontierName,
+            workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),hud->resources[2],
+            workforce.FoodStaffed,foodOutput.Delivered,foodOutput.Stalled(hud->game_time),hud->total_food,hud->population);
+    }
+
     private bool FrontierTimberServed(E.PlayStateReturnData* hud)
     {
         return TimberSupplyServed(workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),
@@ -666,7 +692,7 @@ public sealed unsafe partial class Captain
         int clock,int previousBuy,int lastBuy,int gold,int wood)
     {
         if (timberStaffed)
-            return delivered && (!stalled || wood >= 40);
+            return LocalTimberServed(true,delivered,stalled,wood);
         return hasMarket && WorkforceBudget.PaidSupply(clock,previousBuy,lastBuy,gold,wood,16);
     }
 
@@ -682,7 +708,7 @@ public sealed unsafe partial class Captain
     {
         int desired=Math.Max(25,population);
         if(foodStaffed) {
-            if(delivered && (!stalled || totalFood>=desired))return true;
+            if(LocalFoodServed(true,delivered,stalled,totalFood,population))return true;
             if(lord!="The Copper Rider")return false;
         }
         return hasMarketAndGranary &&
