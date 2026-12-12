@@ -197,6 +197,8 @@ public sealed unsafe partial class Captain
         // Pay for a field piece before spending the entire treasury on infantry.
         if(frontierThreat<5 && hud->total_food>=25 && Count(counts,24)>0 && freeFieldEngineers>=2 &&
             Count(frontierRoster,39)+Count(frontierRoster,40)<2) reserve+=240;
+        int paidSupplyReserve=CopperPaidSupplyReserve(hud);
+        if(paidSupplyReserve>reserve) reserve=paidSupplyReserve;
         int funds=hud->gold-reserve;
         if(funds<10) return;
         int guard=HomeDefenders(total);
@@ -214,7 +216,8 @@ public sealed unsafe partial class Captain
             }
             if(Count(counts,8)>0 && funds>=80) {RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sword);return;}
         }
-        if(crossbows && Count(frontierRoster,23)<guard) {
+        if(crossbows && Count(frontierRoster,23)<guard &&
+            (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_XBOWMAN);return;
         }
         if(Count(counts,108)>0 && frontierLord!=null && frontierLord.Health<frontierLord.MaxHealth &&
@@ -228,13 +231,15 @@ public sealed unsafe partial class Captain
         if(tick>=nextEngineerHire && frontierThreat<5 && fighters>=18 && Count(counts,24)>0 &&
             freeFieldEngineers<3 && Count(frontierRoster,39)+Count(frontierRoster,40)<2 &&
             (designatedEngineer==0 || designatedEngineer==seat) && hud->total_food>=35 && hud->gold>=300) {
-            RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER);
-            nextEngineerHire=tick+100;return;
+            if(RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER))
+                nextEngineerHire=tick+100;
+            return;
         }
         if(FrontierShieldCrewNeeded>0 && tick-lastShieldCrewSurvey<=200 && frontierThreat<5 && Count(counts,24)>0 &&
             funds>=100 && hud->total_food>=35 && tick%50==0) {
-            FrontierShieldCrewNeeded--;
-            RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER);return;
+            if(RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER))
+                FrontierShieldCrewNeeded--;
+            return;
         }
         if(RecruitFrontierMoat(tick,hud))return;
         if(Count(counts,8)==0) {
@@ -278,11 +283,11 @@ public sealed unsafe partial class Captain
             else if(funds>140 && tick%50==0 && ownMix[2]<(specialty==FrontierLords.Specialty.Cavalry?32:12)) type=Horse;
             else if(Count(counts,108)>0 && Count(frontierRoster,Sapper)<Math.Min(38,8+frontierFoes/4) && tick%30==0) type=Sapper;
             else if(Count(counts,108)>0 && tick%70==0 && Count(frontierRoster,85)<10) type=85;
-            else if(tick%40==0 && ownMix[1]<guard+25) type=Bow;
+            else if(tick%40==0 && ownMix[1]<guard+25) type=paidSupplyReserve>0 && funds<75 ? Sling : Bow;
             else if(assassinOpening && Count(frontierRoster,Assassin)<12 && funds>=80) type=Assassin;
             else if(Count(counts,108)>0 && Count(frontierRoster,78)<Math.Max(8,fighters/4)) type=78;
             else if(specialty==FrontierLords.Specialty.Cavalry && funds>=85 && ownMix[2]<Math.Max(8,fighters/4)) type=Horse;
-            else type=funds>=100 && Count(frontierRoster,Sword)<fighters/3 ? Sword : Bow;
+            else type=funds>=100 && Count(frontierRoster,Sword)<fighters/3 ? Sword : (paidSupplyReserve>0 && funds<75 ? Sling : Bow);
         }
         RecruitFrontierUnit(tick,hud,(Enums.eChimps)type);
     }

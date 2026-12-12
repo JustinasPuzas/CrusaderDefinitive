@@ -129,8 +129,8 @@ public sealed unsafe partial class Captain {
     private bool FundLayerServices(int tick,E.PlayStateReturnData* hud) {
         if(frontierName==null || InnerLayer==null || Count(counts,26)==0 || Count(counts,9)>0 || tick<nextLayerServiceStone || hud->resources[4]>=15 || hud->total_food<20)return false;
         int quote=hud->trade_buy_costs[4];
-        if(quote<=0 || hud->gold<300+quote)return false;
-        playerOrders.Buy(Enums.Goods.STORED_STONE_BLOCKS);nextLayerServiceStone=tick+300;
+        if(quote<=0 || hud->gold<300+quote || !TryBuyFrontierGoods(hud,Enums.Goods.STORED_STONE_BLOCKS,300))return false;
+        nextLayerServiceStone=tick+300;
         ServiceDiagnostic(tick,"barracks","funding","buy native stone batch for protected first 15-stone service allocation",hud);return true;
     }
     private bool BuildLayerServices(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings,Battlefield board) {
@@ -145,6 +145,7 @@ public sealed unsafe partial class Captain {
             if(breach && name=="barracks")continue; // the next stone job repairs the observed breach
             if(!CastleServicePolicy.CanBuild(name,hud->resources[2],hud->resources[4],hud->gold,hud->total_food)) {ServiceDiagnostic(tick,name,"waiting","service resource floors not met",hud);continue;}
             int x=home.X,y=home.Y;var plan=new Plan(name,target,40);
+            if(!CopperTimberBuildAllowed(plan,hud)) {ServiceDiagnostic(tick,name,"waiting","preserving Copper timber reserve",hud);continue;}
             if(!EstateBuildReady(plan,hud) || !WorkforceMayBuild(plan,hud))continue;
             if(!LayerPlacement(plan,buildings,ref x,ref y)) {ServiceDiagnostic(tick,name,"waiting","no clear named or alternate service cursor",hud);continue;}
             string why;
