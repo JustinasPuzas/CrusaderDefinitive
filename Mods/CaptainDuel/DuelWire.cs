@@ -45,6 +45,7 @@ internal sealed class DuelFrameStream : Stream
 
     internal bool IsAuthenticated { get { return authEnabled; } }
     internal Action BeforeInnerRead { get; set; }
+    internal Action BeforeInnerWrite { get; set; }
     public override bool CanRead { get { return inner.CanRead; } }
     public override bool CanSeek { get { return false; } }
     public override bool CanWrite { get { return inner.CanWrite; } }
@@ -115,6 +116,8 @@ internal sealed class DuelFrameStream : Stream
         WriteInt32LE(sendFrameBuf, 0, writeLen);
         byte[] tag = ComputeFrameTag(sendMac, macHeader, sendSeq, sendFrameBuf, 4, writeLen);
         Buffer.BlockCopy(tag, 0, sendFrameBuf, 4 + writeLen, MacSize);
+        Action beforeWrite = BeforeInnerWrite;
+        if (beforeWrite != null) beforeWrite();
         inner.Write(sendFrameBuf, 0, 4 + writeLen + MacSize);
         sendSeq++;
         writeLen = 0;
@@ -299,6 +302,10 @@ internal sealed class DuelWire : IDisposable
     internal void SetReadGuard(Action beforeRead)
     {
         frameStream.BeforeInnerRead = beforeRead;
+    }
+    internal void SetWriteGuard(Action beforeWrite)
+    {
+        frameStream.BeforeInnerWrite = beforeWrite;
     }
     internal void Timeout(int milliseconds) { client.ReceiveTimeout = milliseconds; }
     internal void WriteBlock(byte[] bytes)

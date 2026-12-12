@@ -54,7 +54,6 @@ internal sealed class PrivateLobby : IDisposable
     private readonly List<int> handshakeSendTimeouts=new List<int>();
     private TcpListener listener;
     private TcpClient reservedClient;
-    private TcpClient committingClient;
     private DuelWire connected;
     private IPEndPoint boundEndPoint;
     private readonly byte[] mapHash;
@@ -77,16 +76,19 @@ internal sealed class PrivateLobby : IDisposable
     private int failedHandshakes;
     private int rejectedByRateLimit;
     private bool runExited;
-    private bool committingWire;
     internal Func<long> ClockProvider { get; set; }
     internal Action BeforeAcceptTcpClient { get; set; }
     internal Action BeforeSendClientAuth { get; set; }
     internal Action BeforeSendServerAck { get; set; }
     internal Action BeforeFinalHandoff { get; set; }
+    internal Action BeforeSendHostCommit { get; set; }
+    internal Action AfterSendHostCommit { get; set; }
 
     internal IPEndPoint BoundEndPoint { get { lock(gate) { return boundEndPoint; } } }
     internal int BoundPort { get { lock(gate) { return boundEndPoint == null ? 0 : boundEndPoint.Port; } } }
     internal int ActiveHandshakes { get { lock(gate) { return activeHandshakes; } } }
+    internal bool HasReservedClient { get { lock(gate) { return reservedClient != null; } } }
+    internal bool HasConnectedWire { get { lock(gate) { return connected != null; } } }
     internal int FailedHandshakes { get { return Thread.VolatileRead(ref failedHandshakes); } }
     internal int RejectedByRateLimit { get { return Thread.VolatileRead(ref rejectedByRateLimit); } }
     internal int GlobalCooldownTriggers { get { return Thread.VolatileRead(ref globalCooldownTriggers); } }
@@ -712,6 +714,34 @@ internal sealed class PrivateLobby : IDisposable
                     secret,GuestToHostKeyLabel,TeamMatch.Protocol,HandshakeVersion,mapHash,hostNonce,guestNonce);
                 WriteBytesWithDeadline(client,wire,handshakeStartMs,PackServerAck(serverProof));
                 wire.EnableAuthentication(hostToGuestKey,guestToHostKey);
+
+                var handoffHook=BeforeFinalHandoff;
+                if(handoffHook!=null) handoffHook();
+
+                // Keep reservedClient and keep the listener running through the authenticated
+                // HostCommit send. Derive and enforce the remaining budget + ownership inside
+                // DuelFrameStream.EmitFrame right before inner.Write (after HMAC frame prep)
+                // so any pre-send expiry or send I/O failure resolves cleanly under gate,
+                // releases reservedClient, and leaves both endpoints uncommitted and retryable.
+                wire.SetWriteGuard(delegate {
+                    var commitHook=BeforeSendHostCommit;
+                    if(commitHook!=null) commitHook();
+                    int commitRemaining=RemainingDeadlineMs(handshakeStartMs);
+                    lock(gate) {
+                        if(Closed || Ready || !ReferenceEquals(reservedClient,client))
+                            throw new ObjectDisposedException("PrivateLobby");
+                    }
+                    client.SendTimeout=commitRemaining;
+                    RecordHandshakeSendTimeout(commitRemaining);
+                });
+                try {
+                    wire.Output.Write(HostCommitToken);
+                    wire.Output.Flush();
+                } finally {
+                    wire.SetWriteGuard(null);
+                }
+                var afterCommitHook=AfterSendHostCommit;
+                if(afterCommitHook!=null) afterCommitHook();
             } else {
                 int hostProtocol=ReadInt32WithDeadline(wire,handshakeStartMs);
                 byte hostVersion=ReadByteWithDeadline(wire,handshakeStartMs);
@@ -739,31 +769,30 @@ internal sealed class PrivateLobby : IDisposable
                 wire.EnableAuthentication(guestToHostKey,hostToGuestKey);
 
                 // Guest must not publish Ready until receiving the host's authenticated
-                // post-commit frame (seq 0 under hostToGuestKey).
+                // commitment frame (seq 0 under hostToGuestKey).
                 byte[] commit=ReadExactWithDeadline(wire,HostCommitToken.Length,handshakeStartMs);
                 if(!DuelWire.ConstantTimeEquals(commit,HostCommitToken)) return false;
+
+                var handoffHook=BeforeFinalHandoff;
+                if(handoffHook!=null) handoffHook();
             }
 
-            var handoffHook=BeforeFinalHandoff;
-            if(handoffHook!=null) handoffHook();
-
-            int commitRemaining=0;
             lock(gate) {
                 if(Closed || Ready || (IsHost && !ReferenceEquals(reservedClient,client))) {
                     return false;
                 }
-                if(GetElapsedMs()-handshakeStartMs>=handshakeDeadlineMs) {
+                // On the host, inner.Write(HostCommitToken) has already succeeded under the
+                // remaining-budget SendTimeout enforced right before inner.Write. Once that
+                // authenticated commitment is on the wire, completing handoff (unless externally
+                // Closed) is the consistent terminal outcome with the guest rather than aborting
+                // and stranding the guest with a committed Ready socket. On the guest, no
+                // post-commit frame was emitted, so enforce the elapsed deadline here too.
+                if(!IsHost && GetElapsedMs()-handshakeStartMs>=handshakeDeadlineMs) {
                     throw new IOException("Lobby handshake deadline exceeded.");
                 }
-                if(IsHost) {
-                    commitRemaining=RemainingDeadlineMs(handshakeStartMs);
-                    reservedClient=null;
-                    committingWire=true;
-                    committingClient=client;
-                } else {
-                    wire.Timeout(30000);
-                    client.SendTimeout=8000;
-                }
+                if(IsHost) reservedClient=null;
+                wire.Timeout(30000);
+                client.SendTimeout=8000;
                 connected=wire;
                 handedOff=true;
                 recordFailure=false;
@@ -777,39 +806,8 @@ internal sealed class PrivateLobby : IDisposable
                 if(toStop!=null){try { toStop.Stop(); } catch { }}
                 for(int i=0;i<toClose.Count;i++) SafeClose(toClose[i]);
                 Monitor.PulseAll(gate);
+                return true;
             }
-
-            if(IsHost) {
-                try {
-                    client.SendTimeout=commitRemaining;
-                    RecordHandshakeSendTimeout(commitRemaining);
-                    // Emit seq-0 authenticated commitment frame in one DuelFrameStream write
-                    // strictly AFTER committing connected + Ready under gate; Take() waits
-                    // on committingWire until this send completes.
-                    wire.Output.Write(HostCommitToken);
-                    wire.Output.Flush();
-                    lock(gate) {
-                        if(!Closed && ReferenceEquals(connected,wire)) {
-                            wire.Timeout(30000);
-                            client.SendTimeout=8000;
-                        }
-                    }
-                }
-                catch(IOException) { }
-                catch(SocketException) { }
-                catch(ObjectDisposedException) { }
-                finally {
-                    bool disposeAfterCommit=false;
-                    lock(gate) {
-                        committingWire=false;
-                        committingClient=null;
-                        if(Closed && !ReferenceEquals(connected,wire)) disposeAfterCommit=true;
-                        Monitor.PulseAll(gate);
-                    }
-                    if(disposeAfterCommit) wire.Dispose();
-                }
-            }
-            return true;
         } finally {
             if(reserved && !handedOff) {
                 lock(gate) {
@@ -842,20 +840,13 @@ internal sealed class PrivateLobby : IDisposable
         if(listener!=null){try { listener.Stop(); } catch { } listener=null;}
         foreach(var pending in pendingClients) SafeClose(pending);
         pendingClients.Clear();
-        if(committingWire) {
-            SafeClose(committingClient);
-            connected=null;
-        } else if(connected!=null) {
-            connected.Dispose();
-            connected=null;
-        }
+        if(connected!=null){connected.Dispose();connected=null;}
         Monitor.PulseAll(gate);
     }
 
     internal DuelWire Take()
     {
         lock(gate) {
-            while(committingWire && !Closed) Monitor.Wait(gate);
             var wire=connected;
             connected=null;
             reservedClient=null;

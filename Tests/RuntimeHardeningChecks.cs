@@ -1610,8 +1610,9 @@ internal static class PrivateLobbyHardeningChecks
     {
         byte[] map = MakeMapHash(139);
 
-        // 1a. Every serialized handshake message issues a single bounded write using the exact shrinking remaining budget:
-        //     host writes Challenge (2000ms), ServerAck (800ms), and HostCommit (300ms); guest writes ClientAuth (700ms).
+        // 1a. Every serialized handshake message issues a single bounded write using the exact shrinking remaining budget,
+        //     including elapsed time after reservation/BeforeFinalHandoff reflected right at EmitFrame's inner.Write boundary:
+        //     host writes Challenge (2000ms), ServerAck (800ms), and HostCommit (150ms); guest writes ClientAuth (700ms).
         long hostNow1 = 1000, guestNow1 = 5000;
         using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 2000))
         {
@@ -1622,7 +1623,12 @@ internal static class PrivateLobbyHardeningChecks
             };
             host.BeforeFinalHandoff = delegate
             {
-                Interlocked.Exchange(ref hostNow1, 2700); // 1700ms elapsed -> 300ms remaining for HostCommit.
+                Interlocked.Exchange(ref hostNow1, 2600); // 1600ms elapsed before frame prep.
+            };
+            host.BeforeSendHostCommit = delegate
+            {
+                // Elapsed time AFTER reservation and AFTER HMAC frame prep right at inner.Write boundary -> 150ms remaining.
+                Interlocked.Exchange(ref hostNow1, 2850);
             };
             host.Begin();
             Require(host.WaitUntilListening(3000), "send-budget host did not bind");
@@ -1639,8 +1645,8 @@ internal static class PrivateLobbyHardeningChecks
                     "send-budget host/guest did not complete within remaining budgets");
 
                 int[] hostTimeouts = host.HandshakeSendTimeouts;
-                Require(hostTimeouts.Length == 3 && hostTimeouts[0] == 2000 && hostTimeouts[1] == 800 && hostTimeouts[2] == 300,
-                    "host must emit 3 single-buffer handshake writes with shrinking budgets [2000,800,300], got [" +
+                Require(hostTimeouts.Length == 3 && hostTimeouts[0] == 2000 && hostTimeouts[1] == 800 && hostTimeouts[2] == 150,
+                    "host must emit 3 single-buffer handshake writes with shrinking budgets [2000,800,150], got [" +
                     string.Join(",", Array.ConvertAll(hostTimeouts, delegate(int v) { return v.ToString(); })) + "]");
                 int[] guestTimeouts = guest.HandshakeSendTimeouts;
                 Require(guestTimeouts.Length == 1 && guestTimeouts[0] == 700,
@@ -1774,6 +1780,144 @@ internal static class PrivateLobbyHardeningChecks
                     gw.WriteBlock(pong);
                     gw.Output.Flush();
                     Require(BytesEqual(hw.ReadBlock(), pong), "guest2->host payload failed after pre-commit recovery");
+                }
+            }
+        }
+
+        // 3b. Controlled I/O failure during final HostCommit send (inside EmitFrame right before inner.Write):
+        //     host must still hold reservedClient without publishing Ready or stopping listener,
+        //     resolve failure under gate releasing reservedClient with no connected wire,
+        //     guest1 must close without becoming Ready, and retry guest2 must succeed end-to-end.
+        long now3b = 1000;
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 2000))
+        {
+            int commitSendAttempts = 0;
+            bool observedReservedBeforeSend = false;
+            host.ClockProvider = delegate { return Interlocked.Read(ref now3b); };
+            host.BeforeSendHostCommit = delegate
+            {
+                if (Interlocked.Increment(ref commitSendAttempts) == 1)
+                {
+                    observedReservedBeforeSend = host.HasReservedClient && !host.Ready && !host.HasConnectedWire;
+                    throw new IOException("simulated HostCommit socket write failure");
+                }
+            };
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "commit-send-failure host did not bind");
+
+            using (var guest1 = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
+            {
+                guest1.Begin();
+                WaitUntil(delegate { return host.FailedHandshakes == 1 && host.ActiveHandshakes == 0 && guest1.Closed; }, 3000,
+                    "final HostCommit send failure did not unwind host and guest1 cleanly");
+                Require(observedReservedBeforeSend,
+                    "host must hold reservedClient and keep Ready/connected unpublished until HostCommit send succeeds");
+                Require(!host.Ready && !host.Closed && !host.HasReservedClient && !host.HasConnectedWire,
+                    "failed HostCommit send must release reservation, leave connected null, and keep listener open");
+                Require(!guest1.Ready && guest1.Closed,
+                    "guest1 must NOT publish Ready when HostCommit send fails");
+            }
+
+            Interlocked.Exchange(ref now3b, 2000);
+            using (var guest2 = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
+            {
+                guest2.Begin();
+                WaitUntil(delegate { return host.Ready && guest2.Ready; }, 3000,
+                    "retry guest2 did not succeed after HostCommit send failure");
+                Require(host.HasConnectedWire && !host.HasReservedClient,
+                    "host must hold published connected wire with cleared reservation on successful retry");
+                using (var hw = host.Take())
+                using (var gw = guest2.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "retry guest2 after HostCommit send failure must get authenticated wire");
+                    byte[] ping = Encoding.ASCII.GetBytes("retry-after-commit-io-failure");
+                    hw.WriteBlock(ping);
+                    hw.Output.Flush();
+                    Require(BytesEqual(gw.ReadBlock(), ping), "host->guest2 payload failed after commit send recovery");
+                    byte[] pong = Encoding.ASCII.GetBytes("retry-commit-io-ack");
+                    gw.WriteBlock(pong);
+                    gw.Output.Flush();
+                    Require(BytesEqual(hw.ReadBlock(), pong), "guest2->host payload failed after commit send recovery");
+                }
+            }
+        }
+
+        // 3c. Controlled deadline expiry right at the actual HostCommit inner.Write boundary (after HMAC frame prep):
+        //     must fail before inner.Write (0 commit bytes emitted), leave both endpoints unready, and allow retry.
+        long now3c = 1000;
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 500))
+        {
+            int commitBoundaryAttempts = 0;
+            host.ClockProvider = delegate { return Interlocked.Read(ref now3c); };
+            host.BeforeSendHostCommit = delegate
+            {
+                if (Interlocked.Increment(ref commitBoundaryAttempts) == 1)
+                {
+                    Interlocked.Exchange(ref now3c, 1500); // Elapsed during frame prep right before inner.Write!
+                }
+            };
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "commit-boundary-expiry host did not bind");
+
+            using (var guest1 = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
+            {
+                guest1.Begin();
+                WaitUntil(delegate { return host.FailedHandshakes == 1 && host.ActiveHandshakes == 0 && guest1.Closed; }, 3000,
+                    "HostCommit send-boundary expiry did not fail both endpoints");
+                Require(!host.Ready && !host.Closed && !host.HasReservedClient && !host.HasConnectedWire,
+                    "send-boundary expiry must release reservation and keep host open for retry");
+                Require(!guest1.Ready && guest1.Closed,
+                    "guest1 must NOT publish Ready when HostCommit expires before inner.Write");
+                Require(host.HandshakeSendTimeouts.Length == 2,
+                    "send-boundary expiry must abort before recording/issuing HostCommit write (writes=" + host.HandshakeSendTimeouts.Length + ")");
+            }
+
+            Interlocked.Exchange(ref now3c, 2000);
+            using (var guest2 = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
+            {
+                guest2.Begin();
+                WaitUntil(delegate { return host.Ready && guest2.Ready; }, 3000,
+                    "retry guest2 did not recover after send-boundary expiry");
+                using (var hw = host.Take())
+                using (var gw = guest2.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "retry guest2 after send-boundary expiry must get authenticated wire");
+                }
+            }
+        }
+
+        // 3d. Defined consistent terminal outcome on post-send overrun:
+        //     once inner.Write(HostCommit) succeeds within its bounded SendTimeout, advancing the clock past
+        //     deadline before handoff lock acquisition completes handoff consistently with the guest (never stranding guest).
+        long now3d = 1000;
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 500))
+        {
+            host.ClockProvider = delegate { return Interlocked.Read(ref now3d); };
+            host.AfterSendHostCommit = delegate
+            {
+                Interlocked.Exchange(ref now3d, 1500); // Overrun strictly AFTER inner.Write(HostCommit) returned!
+            };
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "post-send-overrun host did not bind");
+
+            using (var guest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
+            {
+                guest.Begin();
+                WaitUntil(delegate { return host.Ready && guest.Ready; }, 3000,
+                    "post-send overrun must resolve consistently with both host and guest Ready");
+                Require(host.Ready && !host.Closed && host.HasConnectedWire && !host.HasReservedClient,
+                    "host must finish committed handoff after authenticated HostCommit was emitted on wire");
+                using (var hw = host.Take())
+                using (var gw = guest.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "post-send overrun committed handoff must yield live authenticated wires");
+                    byte[] msg = Encoding.ASCII.GetBytes("post-send-overrun-consistent-ok");
+                    hw.WriteBlock(msg);
+                    hw.Output.Flush();
+                    Require(BytesEqual(gw.ReadBlock(), msg), "post-send overrun roundtrip failed");
                 }
             }
         }
