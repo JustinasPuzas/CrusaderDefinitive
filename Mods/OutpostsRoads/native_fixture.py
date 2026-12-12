@@ -15,7 +15,21 @@ from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, default_
 
 BASELINE_MAP_SHA256 = "f9245bf11325c7faafae1d5a2d5f429713f897765c2584d909bc70e5bd01ab49"
 PLACEMENT_TYPES = ("hovel", "tower")
+STOCKPILE_EXTRA_KEYS = ("WoodLogs", "Hops", "Iron", "PitchRaw", "PitchRefined", "Wheat", "Ale", "Flour")
+TOWER_STRUCTURE_TYPE = 74
+HOVEL_STRUCTURE_TYPE = 1
 NATIVE_TIMEOUT = 180
+
+
+def fixture_sources():
+    here = Path(__file__).resolve().parent
+    return [
+        here / "ForwardPadProbe.cs",
+        here / "ForwardPadSession.cs",
+        here / "ForwardPadControl.cs",
+        ROOT / "Mods/LargeMaps/NativeMapSession.cs",
+        *api_sources(online=True),
+    ]
 
 
 def digest(path):
@@ -28,9 +42,7 @@ def save_json(path, data):
 
 
 def compile_fixture(output, data):
-    here = Path(__file__).resolve().parent
-    inputs = [here / "ForwardPadProbe.cs", here / "ForwardPadSession.cs",
-              ROOT / "Mods/LargeMaps/NativeMapSession.cs", *api_sources(online=True)]
+    inputs = fixture_sources()
     framework = framework_dir()
     references = [framework / "System.Web.Extensions.dll",
                   *(data / "Managed" / (name + ".dll") for name in MANAGED)]
@@ -73,25 +85,68 @@ def debit(placement, start="Before", end="After"):
     return tuple(placement[start][key] - placement[end][key] for key in keys)
 
 
+def stockpile_unchanged(start_stock, end_stock):
+    return all(start_stock.get(key, 0) == end_stock.get(key, 0) for key in STOCKPILE_EXTRA_KEYS)
+
+
+def valid_footprint(footprint):
+    if not isinstance(footprint, list) or not footprint:
+        return False
+    seen = set()
+    for cell in footprint:
+        if not (isinstance(cell, list) and len(cell) == 2 and all(isinstance(v, int) for v in cell)):
+            return False
+        seen.add((cell[0], cell[1]))
+    return len(seen) == len(footprint)
+
+
+def required_resource_index(placement):
+    expected = placement.get("ExpectedType")
+    role = placement.get("Role", "")
+    name = placement.get("Name", "")
+    if expected == TOWER_STRUCTURE_TYPE or name == "tower" or role.endswith("-tower"):
+        return 2
+    if expected == HOVEL_STRUCTURE_TYPE or name == "hovel" or role.endswith("-hovel"):
+        return 1
+    return None
+
+
 def paid(placement):
-    building = placement["Building"]
+    if not placement or not placement.get("Submitted"):
+        return False
+    idle = placement.get("IdleBefore")
+    before = placement.get("Before")
+    after = placement.get("After")
+    building = placement.get("Building")
+    if not (idle and before and after and building is not None):
+        return False
+    cost = debit(placement)
+    required_index = required_resource_index(placement)
+    resource_paid = cost[required_index] > 0 if required_index is not None else any(cost)
     return (
-        building is not None
-        and building["Owner"] == placement["Seat"]
+        building["Owner"] == placement["Seat"]
         and building["Type"] == placement["ExpectedType"]
-        and bool(placement["Footprint"])
-        and placement["After"]["Clock"] >= placement["Before"]["Clock"] + 6
+        and valid_footprint(placement.get("Footprint"))
+        and before["Clock"] > idle["Clock"]
+        and after["Clock"] >= before["Clock"] + 6
         and debit(placement, "IdleBefore", "Before") == (0, 0, 0)
-        and all(amount >= 0 for amount in debit(placement))
-        and any(debit(placement))
+        and stockpile_unchanged(idle, before)
+        and stockpile_unchanged(before, after)
+        and all(amount >= 0 for amount in cost)
+        and resource_paid
     )
 
 
 def assess(control, forward):
-    if not paid(control):
+    if not control or not paid(control):
         return "inconclusive: matched near-home placement or debit failed"
     cost = debit(control)
-    if not forward["Submitted"]:
+    if not forward:
+        return "inconclusive: forward placement was not attempted"
+    if not forward.get("Submitted"):
+        gate_reason = (forward.get("GateReason") or "").lower()
+        if "insufficient" in gate_reason or "fewer resources" in gate_reason:
+            return "inconclusive: fewer resources than the matched near-home cost"
         return "inconclusive: pad was blocked or resource reading was unstable"
     if forward["Pad"]["Elevation"] != control["Pad"]["Elevation"]:
         return "inconclusive: pad elevation differs from control"
@@ -104,9 +159,79 @@ def assess(control, forward):
     if paid(forward) and debit(forward) == cost:
         return "accepted at matched debit"
     if (not forward["Observed"] and debit(forward) == (0, 0, 0)
-            and debit(forward, "IdleBefore", "Before") == (0, 0, 0)):
+            and debit(forward, "IdleBefore", "Before") == (0, 0, 0)
+            and stockpile_unchanged(forward["IdleBefore"], forward["Before"])
+            and stockpile_unchanged(forward["Before"], forward["After"])):
         return "rejected on this pad without debit"
     return "inconclusive: readback or debit differs from control"
+
+
+def summarize_supply(supply):
+    if not supply:
+        return None
+    before = supply.get("Before") or {}
+    after = supply.get("After") or {}
+    return {
+        "targetStone": supply.get("TargetStone"),
+        "minWood": supply.get("MinWood"),
+        "marketRequired": supply.get("MarketRequired"),
+        "marketPlaced": supply.get("MarketPlaced"),
+        "fundedStone": bool(supply.get("FundedStone")),
+        "fundedWood": bool(supply.get("FundedWood")),
+        "funded": bool(supply.get("Funded")),
+        "quietAfterSupply": bool(supply.get("QuietAfterSupply")),
+        "usedFullWoodClearFallback": bool(supply.get("UsedFullWoodClearFallback")),
+        "usedAdjacentStockpileFallback": bool(supply.get("UsedAdjacentStockpileFallback")),
+        "adjacentStockpilePlaced": bool(supply.get("AdjacentStockpilePlaced")),
+        "unusedSellOrders": supply.get("UnusedSellOrders", 0),
+        "woodSellOrders": supply.get("WoodSellOrders", 0),
+        "stoneBuyOrders": supply.get("StoneBuyOrders", 0),
+        "woodBuyOrders": supply.get("WoodBuyOrders", 0),
+        "clearedGoods": supply.get("ClearedGoods") or {},
+        "stalledGoods": supply.get("StalledGoods") or [],
+        "stoneBefore": before.get("Stone"),
+        "stoneAfter": after.get("Stone"),
+        "woodBefore": before.get("Wood"),
+        "woodAfter": after.get("Wood"),
+        "goldBefore": before.get("Gold"),
+        "goldAfter": after.get("Gold"),
+        "gotMarket": after.get("GotMarket"),
+        "stoneBuyCost": after.get("StoneBuyCost"),
+        "stoneBuyAmount": after.get("StoneBuyAmount"),
+        "stockpileCount": after.get("StockpileCount"),
+        "failureReason": supply.get("FailureReason"),
+    }
+
+
+def summarize_placement(placement, twin_buildings):
+    if not placement:
+        return None
+    building = placement.get("Building")
+    footprint = placement.get("Footprint") or []
+    before = placement.get("Before")
+    after = placement.get("After")
+    return {
+        "role": placement["Role"],
+        "passed": paid(placement),
+        "submitted": bool(placement.get("Submitted")),
+        "gateReason": placement.get("GateReason"),
+        "building": building,
+        "ownerMatchesSeat": bool(building and building["Owner"] == placement["Seat"]),
+        "footprint": footprint,
+        "footprintTiles": len(footprint),
+        "stoneBefore": before["Stone"] if before else None,
+        "stoneAfter": after["Stone"] if after else None,
+        "stoneDebit": (before["Stone"] - after["Stone"]) if (before and after) else None,
+        "woodBefore": before["Wood"] if before else None,
+        "woodAfter": after["Wood"] if after else None,
+        "woodDebit": (before["Wood"] - after["Wood"]) if (before and after) else None,
+        "goldBefore": before["Gold"] if before else None,
+        "goldAfter": after["Gold"] if after else None,
+        "goldDebit": (before["Gold"] - after["Gold"]) if (before and after) else None,
+        "replicaMatched": bool(
+            building and any(building_identity(b) == building_identity(building) for b in twin_buildings)
+        ),
+    }
 
 
 def read_json(path):
@@ -149,27 +274,56 @@ def read_results(output):
         terrain = read_json(active / "game-terrain.json")
         if terrain != read_json(passive / "game-terrain.json"):
             raise ValueError(f"Independent native terrain surveys disagree in pair {seat}.")
-        if not row["quietStock"]:
-            summaries.append({"seat": seat, "forward": {name: "inconclusive: stocks did not stabilize"
-                              for name in PLACEMENT_TYPES}, "workerRoute": False})
-            scenarios.append(terrain)
-            continue
-        orders = {p["Role"]: p for p in row["placements"]}
-        findings = {name: assess(orders[f"near-{name}"], orders[f"forward-{name}"])
-                    for name in PLACEMENT_TYPES}
-        for p in orders.values():
-            building = p["Building"]
+        for p in row["placements"]:
+            building = p.get("Building")
             if building and not any(building_identity(b) == building_identity(building) for b in twin["buildings"]):
                 raise ValueError(f"Seat {seat} placement {p['Role']} missing on the other replica.")
+        orders = {p["Role"]: p for p in row["placements"]}
+        supply = summarize_supply(row.get("supply"))
+        controls = {name: summarize_placement(orders.get(f"near-{name}"), twin["buildings"])
+                    for name in PLACEMENT_TYPES}
+        forward_details = {name: summarize_placement(orders.get(f"forward-{name}"), twin["buildings"])
+                           for name in PLACEMENT_TYPES}
+        if not row["quietStock"]:
+            summaries.append({
+                "seat": seat,
+                "supply": supply,
+                "controls": controls,
+                "forward": {name: "inconclusive: stocks did not stabilize" for name in PLACEMENT_TYPES},
+                "forwardDetails": forward_details,
+                "workerRoute": False,
+            })
+            scenarios.append(terrain)
+            continue
+        for name in PLACEMENT_TYPES:
+            control = orders.get(f"near-{name}")
+            forward = orders.get(f"forward-{name}")
+            if forward and forward.get("Submitted") and not (control and paid(control)):
+                raise ValueError(f"Forward {name} was submitted without a passing near-home {name} control.")
+        fwd_hovel = orders.get("forward-hovel")
+        fwd_tower = orders.get("forward-tower")
+        if (fwd_hovel and fwd_tower and fwd_hovel.get("Submitted") and fwd_tower.get("Submitted")
+                and fwd_hovel.get("RequestTick") is not None and fwd_tower.get("RequestTick") is not None
+                and fwd_hovel["RequestTick"] >= fwd_tower["RequestTick"]):
+            raise ValueError(f"Forward hovel must precede forward tower in pair {seat}.")
+        findings = {name: assess(orders.get(f"near-{name}"), orders.get(f"forward-{name}"))
+                    for name in PLACEMENT_TYPES}
         route = row["route"]
-        summaries.append({
+        orchard = (orders.get("route-orchard") or {}).get("Building")
+        granary = (orders.get("route-granary") or {}).get("Building")
+        summary = {
             "seat": seat,
+            "supply": supply,
+            "controls": controls,
             "forward": findings,
-            "workerRoute": observed_route(route, orders["route-orchard"]["Building"],
-                                           orders["route-granary"]["Building"]),
+            "forwardDetails": forward_details,
+            "workerRoute": observed_route(route, orchard, granary),
             "workerSerial": route["Serial"] if route else None,
             "routeSamples": len(route["Samples"]) if route else 0,
-        })
+        }
+        if row.get("towerTopUp"):
+            summary["towerTopUp"] = summarize_supply(row["towerTopUp"])
+        summaries.append(summary)
         scenarios.append(terrain)
     if scenarios[0] != scenarios[1]:
         raise ValueError("Matched starts or pads differ between the two fresh pairs.")

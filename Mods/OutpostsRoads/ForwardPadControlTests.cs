@@ -1,0 +1,323 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+// Pure-C# tests for ForwardPadControl.cs. No game DLL is referenced or loaded.
+internal static class ForwardPadControlTests
+{
+    private sealed class FakeStockpilePort : ISupplyPort
+    {
+        internal int PadCapacity = 48;
+        internal int PadsPerStockpile = 4;
+        internal int StockpileCount = 1;
+        internal bool MarketBuilt;
+        internal bool AllowMarket = true;
+        internal bool AllowAdjacentStockpile = true;
+        internal bool QuietSucceeds = true;
+        internal bool BlockStoneUntilWoodZero;
+        internal bool BlockStoneUntilExtraStockpile;
+        internal bool IgnoreStoneBuys;
+        internal bool StallHopsSell;
+        internal int Gold = 10000;
+        internal int Clock = 200;
+        internal readonly Dictionary<int, int> Goods = new Dictionary<int, int>();
+        internal readonly List<string> Log = new List<string>();
+
+        internal FakeStockpilePort()
+        {
+            Goods[StockpileGoods.WoodPlanks] = 0;
+            Goods[StockpileGoods.StoneBlocks] = 0;
+            Goods[StockpileGoods.RawHops] = 0;
+            Goods[StockpileGoods.IronIngots] = 0;
+            Goods[StockpileGoods.PitchRaw] = 0;
+            Goods[StockpileGoods.PitchRefined] = 0;
+            Goods[StockpileGoods.RawWheat] = 0;
+            Goods[StockpileGoods.Ale] = 0;
+            Goods[StockpileGoods.Flour] = 0;
+            Goods[StockpileGoods.WoodLogs] = 0;
+        }
+
+        private int Get(int id)
+        {
+            int v;
+            return Goods.TryGetValue(id, out v) ? v : 0;
+        }
+
+        private int OccupiedPads()
+        {
+            int total = 0;
+            foreach (var kv in Goods) {
+                if (kv.Value > 0)
+                    total += (kv.Value + PadCapacity - 1) / PadCapacity;
+            }
+            return total;
+        }
+
+        private int TotalPads()
+        {
+            return StockpileCount * PadsPerStockpile;
+        }
+
+        public StockSnapshot ReadStock()
+        {
+            return new StockSnapshot {
+                Gold = Gold,
+                Wood = Get(StockpileGoods.WoodPlanks),
+                Stone = Get(StockpileGoods.StoneBlocks),
+                WoodLogs = Get(StockpileGoods.WoodLogs),
+                Hops = Get(StockpileGoods.RawHops),
+                Iron = Get(StockpileGoods.IronIngots),
+                PitchRaw = Get(StockpileGoods.PitchRaw),
+                PitchRefined = Get(StockpileGoods.PitchRefined),
+                Wheat = Get(StockpileGoods.RawWheat),
+                Ale = Get(StockpileGoods.Ale),
+                Flour = Get(StockpileGoods.Flour),
+                Population = 8,
+                FreePeasants = 8,
+                Clock = Clock,
+                GotMarket = MarketBuilt,
+                StoneBuyCost = 70,
+                StoneBuyAmount = 5,
+                StartingGoodsLevel = 3,
+                StockpileCount = StockpileCount
+            };
+        }
+
+        public bool WaitForQuietStock()
+        {
+            Clock += 192;
+            Log.Add("wait-quiet");
+            return QuietSucceeds;
+        }
+
+        public bool PlaceMarket()
+        {
+            Clock += 24;
+            Log.Add("place-market");
+            if (!AllowMarket || Get(StockpileGoods.WoodPlanks) < 5) return false;
+            Goods[StockpileGoods.WoodPlanks] -= 5;
+            MarketBuilt = true;
+            return true;
+        }
+
+        public bool PlaceAdjacentStockpile()
+        {
+            Clock += 12;
+            Log.Add("place-stockpile");
+            if (!AllowAdjacentStockpile) return false;
+            StockpileCount++;
+            return true;
+        }
+
+        public void Sell(int goodsId)
+        {
+            Clock += 12;
+            Log.Add("sell:" + goodsId);
+            if (!MarketBuilt) return;
+            if (StallHopsSell && goodsId == StockpileGoods.RawHops) return;
+            int current = Get(goodsId);
+            if (current <= 0) return;
+            int sold = Math.Min(5, current);
+            Goods[goodsId] = current - sold;
+            Gold += sold * 4;
+        }
+
+        public void Buy(int goodsId)
+        {
+            Clock += 12;
+            Log.Add("buy:" + goodsId);
+            if (!MarketBuilt) return;
+            if (goodsId == StockpileGoods.StoneBlocks) {
+                if (IgnoreStoneBuys) return;
+                if (BlockStoneUntilWoodZero && Get(StockpileGoods.WoodPlanks) > 0) return;
+                if (BlockStoneUntilExtraStockpile && StockpileCount < 2) return;
+            }
+            int batch = 5;
+            int cost = goodsId == StockpileGoods.StoneBlocks ? 70 : 20;
+            if (Gold < cost) return;
+            int current = Get(goodsId);
+            int padsBefore = OccupiedPads();
+            int padsWithGood = current > 0 ? (current + PadCapacity - 1) / PadCapacity : 0;
+            int padsAfterGood = (current + batch + PadCapacity - 1) / PadCapacity;
+            if (padsBefore - padsWithGood + padsAfterGood > TotalPads()) return;
+            Goods[goodsId] = current + batch;
+            Gold -= cost;
+        }
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    public static int Main()
+    {
+        TestFullWoodStockpileTrimsAndFundsStone();
+        TestMixedStartingGoodsClearedBeforeStonePurchase();
+        TestFullWoodClearFallbackWhenTrimNotEnough();
+        TestAdjacentStockpileFallbackWhenClearingBlocked();
+        TestUnfundedStoneReportsFailureAndStops();
+        TestStallGuardStopsUnresponsiveSell();
+        TestTopUpStoneWhenNearTowerCostExceedsRemainder();
+        TestVerifyControlRequiresStoneDebitAndOwnership();
+        TestCanCompareForwardGatesOnControlAndRemainingStone();
+        TestAdjacentStockpileCandidatesAvoidReservedPads();
+        Console.WriteLine("All 10 ForwardPadControl pure-C# checks passed.");
+        return 0;
+    }
+
+    private static void TestFullWoodStockpileTrimsAndFundsStone()
+    {
+        var port = new FakeStockpilePort();
+        port.Goods[StockpileGoods.WoodPlanks] = 192; // 4 full pads of 48 wood!
+        var report = ForwardPadSupply.Fund(port, 30, 30, 35);
+        Require(report.MarketRequired && report.MarketPlaced, "Expected market to be placed.");
+        Require(report.Funded && report.FundedStone && report.FundedWood, "Expected supply to succeed.");
+        Require(report.After.Stone >= 30, "Expected at least 30 stone, got " + report.After.Stone);
+        Require(report.After.Wood >= 30 && report.After.Wood <= 35, "Expected wood trimmed into [30,35], got " + report.After.Wood);
+        Require(report.WoodSellOrders > 0 && report.StoneBuyOrders >= 6, "Expected wood sells and stone buys.");
+        Require(!report.UsedFullWoodClearFallback && !report.UsedAdjacentStockpileFallback, "Should not need fallbacks.");
+    }
+
+    private static void TestMixedStartingGoodsClearedBeforeStonePurchase()
+    {
+        var port = new FakeStockpilePort();
+        port.Goods[StockpileGoods.WoodPlanks] = 40;
+        port.Goods[StockpileGoods.RawHops] = 12;
+        port.Goods[StockpileGoods.IronIngots] = 10;
+        port.Goods[StockpileGoods.PitchRaw] = 8; // 4 pads occupied (Wood, Hops, Iron, Pitch)
+        var report = ForwardPadSupply.Fund(port, 30, 30, 35);
+        Require(report.Funded && report.After.Stone >= 30 && report.After.Wood >= 30,
+            "Expected clearing unused stockpile goods to free pads for stone.");
+        Require(report.After.Hops == 0 && report.After.Iron == 0 && report.After.PitchRaw == 0,
+            "Expected unused stockpile goods cleared to zero.");
+        Require(report.ClearedGoods["Hops"] == 12 && report.ClearedGoods["Iron"] == 10 && report.ClearedGoods["PitchRaw"] == 8,
+            "Expected cleared goods amounts logged.");
+        Require(!report.UsedAdjacentStockpileFallback, "Should not need extra stockpile.");
+    }
+
+    private static void TestFullWoodClearFallbackWhenTrimNotEnough()
+    {
+        var port = new FakeStockpilePort();
+        port.Goods[StockpileGoods.WoodPlanks] = 60;
+        port.BlockStoneUntilWoodZero = true;
+        var report = ForwardPadSupply.Fund(port, 30, 30, 35);
+        Require(report.UsedFullWoodClearFallback, "Expected full-wood-clear fallback to activate.");
+        Require(report.Funded && report.After.Stone >= 30 && report.After.Wood >= 30,
+            "Expected stone funded and wood replenished after full-wood-clear fallback.");
+        Require(report.WoodBuyOrders >= 6, "Expected wood replenished back to >= 30.");
+    }
+
+    private static void TestAdjacentStockpileFallbackWhenClearingBlocked()
+    {
+        var port = new FakeStockpilePort();
+        port.Goods[StockpileGoods.WoodPlanks] = 40;
+        port.BlockStoneUntilExtraStockpile = true;
+        var report = ForwardPadSupply.Fund(port, 30, 30, 35);
+        Require(report.UsedAdjacentStockpileFallback && report.AdjacentStockpilePlaced,
+            "Expected adjacent stockpile fallback to succeed.");
+        Require(report.Funded && report.After.Stone >= 30 && report.After.Wood >= 30,
+            "Expected stone and wood funded after adjacent stockpile fallback.");
+    }
+
+    private static void TestUnfundedStoneReportsFailureAndStops()
+    {
+        var port = new FakeStockpilePort();
+        port.Goods[StockpileGoods.WoodPlanks] = 40;
+        port.IgnoreStoneBuys = true;
+        var report = ForwardPadSupply.Fund(port, 30, 30, 35);
+        Require(!report.Funded && !report.FundedStone, "Expected unfunded supply when stone stays at 0.");
+        Require(report.After.Stone == 0, "Expected stone still 0.");
+        Require(!String.IsNullOrEmpty(report.FailureReason), "Expected diagnostic failure reason.");
+        Require(report.StoneBuyOrders <= 10, "Expected stall guards to avoid burning excessive frames; got " + report.StoneBuyOrders);
+    }
+
+    private static void TestStallGuardStopsUnresponsiveSell()
+    {
+        var port = new FakeStockpilePort();
+        port.Goods[StockpileGoods.WoodPlanks] = 80;
+        port.Goods[StockpileGoods.RawHops] = 5;
+        port.StallHopsSell = true;
+        var report = ForwardPadSupply.Fund(port, 30, 30, 35);
+        Require(report.StalledGoods.Contains("Hops"), "Expected stalled hops clear recorded.");
+        Require(report.Funded && report.After.Stone >= 30, "Expected wood trim still freed pads for stone.");
+    }
+
+    private static void TestTopUpStoneWhenNearTowerCostExceedsRemainder()
+    {
+        var port = new FakeStockpilePort();
+        port.MarketBuilt = true;
+        port.Goods[StockpileGoods.WoodPlanks] = 30;
+        port.Goods[StockpileGoods.StoneBlocks] = 5;
+        var report = ForwardPadSupply.TopUpStone(port, 15, true);
+        Require(report.Funded && report.After.Stone >= 15, "Expected stone top-up to reach 15.");
+        Require(report.QuietAfterSupply, "Expected quiet stock wait after top-up.");
+    }
+
+    private static void TestVerifyControlRequiresStoneDebitAndOwnership()
+    {
+        var idle = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500 };
+        var before = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 512 };
+        var after = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 524 };
+
+        var ok = ForwardPadControl.VerifyControl(2, 74, true, true, 2, 74, 9, idle, before, after, PaidResource.Stone);
+        Require(ok.Passed && ok.StoneDebit == 10 && ok.FootprintTiles == 9, "Expected valid paid tower control.");
+
+        var zeroStone = ForwardPadControl.VerifyControl(2, 74, true, true, 2, 74, 9, idle, before,
+            new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 524 }, PaidResource.Stone);
+        Require(!zeroStone.Passed, "Tower with zero stone debit must fail.");
+
+        var woodInsteadOfStone = ForwardPadControl.VerifyControl(2, 74, true, true, 2, 74, 9, idle, before,
+            new StockSnapshot { Gold = 5000, Wood = 25, Stone = 30, Clock = 524 }, PaidResource.Stone);
+        Require(!woodInsteadOfStone.Passed, "Tower with only wood debit and zero stone debit must fail.");
+
+        var wrongOwner = ForwardPadControl.VerifyControl(2, 74, true, true, 1, 74, 9, idle, before, after, PaidResource.Stone);
+        Require(!wrongOwner.Passed, "Tower owned by wrong seat must fail.");
+
+        var emptyFootprint = ForwardPadControl.VerifyControl(2, 74, true, true, 2, 74, 0, idle, before, after, PaidResource.Stone);
+        Require(!emptyFootprint.Passed, "Tower with empty footprint must fail.");
+
+        var driftedStockpile = ForwardPadControl.VerifyControl(2, 74, true, true, 2, 74, 9,
+            new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Hops = 5, Clock = 500 },
+            before, after, PaidResource.Stone);
+        Require(!driftedStockpile.Passed, "Unstable idle stockpile good must fail control.");
+
+        var unrelatedDriftAfter = ForwardPadControl.VerifyControl(2, 74, true, true, 2, 74, 9,
+            idle, before,
+            new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Iron = 4, Clock = 524 },
+            PaidResource.Stone);
+        Require(!unrelatedDriftAfter.Passed, "Unrelated stockpile drift during placement must fail control.");
+    }
+
+    private static void TestCanCompareForwardGatesOnControlAndRemainingStone()
+    {
+        var idle = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500 };
+        var before = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 512 };
+        var after = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 524 };
+        var passed = ForwardPadControl.VerifyControl(1, 74, true, true, 1, 74, 9, idle, before, after, PaidResource.Stone);
+        string reason;
+        Require(ForwardPadControl.CanCompareForward(passed, after, PaidResource.Stone, out reason) && reason == null,
+            "Expected forward comparison allowed when control passed and 20 >= 10 stone.");
+
+        var lowStone = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 9, Clock = 524 };
+        Require(!ForwardPadControl.CanCompareForward(passed, lowStone, PaidResource.Stone, out reason) && reason.Contains("stone"),
+            "Expected forward comparison gated when remaining stone < control cost.");
+
+        var failedControl = ForwardPadControl.VerifyControl(1, 74, false, false, 0, 0, 0, idle, before, before, PaidResource.Stone);
+        Require(!ForwardPadControl.CanCompareForward(failedControl, before, PaidResource.Stone, out reason) && reason.Contains("control"),
+            "Expected forward comparison gated when control failed.");
+    }
+
+    private static void TestAdjacentStockpileCandidatesAvoidReservedPads()
+    {
+        var reserved = new[] { new[] { 351, 394 }, new[] { 344, 382 } };
+        var candidates = ForwardPadControl.AdjacentStockpileCandidates(350, 354, 397, 401, reserved, 10);
+        Require(candidates.Length > 0, "Expected non-empty adjacent stockpile candidates.");
+        foreach (var pt in candidates) {
+            foreach (var r in reserved) {
+                int dist = Math.Max(Math.Abs(pt[0] - r[0]), Math.Abs(pt[1] - r[1]));
+                Require(dist >= 10, "Candidate too close to reserved pad: " + pt[0] + "," + pt[1]);
+            }
+        }
+    }
+}

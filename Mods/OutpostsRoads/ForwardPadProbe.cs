@@ -14,7 +14,7 @@ using E = EngineInterface;
 internal sealed unsafe class ForwardPadProbe : NativeMapSession
 {
     private const int Width = 800, Seed = 615, BuildTicks = 12, RouteTicks = 8000;
-    private const int StockWindow = 64, StockWindows = 40, FrameLimit = 16000;
+    private const int StockWindow = 64, StockWindows = 40, FrameLimit = 20000;
     private static readonly int[] ForwardHovel = {400, 409};
     private static readonly int[] ForwardTower = {400, 389};
     private static readonly int[] OrchardPad = {400, 432};
@@ -132,13 +132,44 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             }
         }
 
+        internal StockSnapshot ReadStock()
+        {
+            var eco = Economy;
+            bool gotMarket;
+            int stoneBuyCost, stoneBuyAmount, startingGoodsLevel;
+            Sim.ReadTradeInfo(out gotMarket, out stoneBuyCost, out stoneBuyAmount, out startingGoodsLevel);
+            int stockpiles = Board.Buildings().Count(b => b.Owner == Seat &&
+                b.Type == (int)Enums.eStructs.STRUCT_GOODS_YARD);
+            return new StockSnapshot {
+                Gold = eco.Gold,
+                Wood = eco.Stock(Enums.Goods.STORED_WOOD_PLANKS),
+                Stone = eco.Stock(Enums.Goods.STORED_STONE_BLOCKS),
+                WoodLogs = eco.Stock(Enums.Goods.STORED_WOOD_LOGS),
+                Hops = eco.Stock(Enums.Goods.STORED_RAW_HOPS),
+                Iron = eco.Stock(Enums.Goods.STORED_IRON_INGOTS),
+                PitchRaw = eco.Stock(Enums.Goods.STORED_PITCH_RAW),
+                PitchRefined = eco.Stock(Enums.Goods.STORED_PITCH_REFINED),
+                Wheat = eco.Stock(Enums.Goods.STORED_RAW_WHEAT),
+                Ale = eco.Stock(Enums.Goods.STORED_FOOD_ALE),
+                Flour = eco.Stock(Enums.Goods.STORED_FLOUR),
+                Population = eco.Population,
+                FreePeasants = eco.FreePeasants,
+                Clock = eco.Clock,
+                GotMarket = gotMarket,
+                StoneBuyCost = stoneBuyCost,
+                StoneBuyAmount = stoneBuyAmount,
+                StartingGoodsLevel = startingGoodsLevel,
+                StockpileCount = stockpiles
+            };
+        }
+
         internal bool WaitForQuietStock()
         {
             int quiet = 0;
-            var prior = Stock.Read(Economy);
+            var prior = ReadStock();
             for (int i = 0; i < StockWindows; i++) {
                 Advance(StockWindow);
-                var current = Stock.Read(Economy);
+                var current = ReadStock();
                 if (current.Clock > prior.Clock && current.SameResources(prior)) {
                     if (++quiet == 3) return true;
                 } else {
@@ -161,9 +192,9 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             if (placement.Pad.Blocked != 0) return placement;
 
             var beforeIds = new HashSet<int>(Board.Buildings().Select(b => b.Id));
-            placement.IdleBefore = Stock.Read(Economy);
+            placement.IdleBefore = ReadStock();
             Advance(BuildTicks);
-            placement.Before = Stock.Read(Economy);
+            placement.Before = ReadStock();
             if (!placement.Before.SameResources(placement.IdleBefore) ||
                 placement.Before.Clock <= placement.IdleBefore.Clock)
                 return placement;
@@ -173,7 +204,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             Orders.Build(option, x, y);
             placement.Submitted = true;
             Advance(BuildTicks);
-            placement.After = Stock.Read(Economy);
+            placement.After = ReadStock();
             var observed = Board.Buildings().Where(b => !beforeIds.Contains(b.Id) && b.Type == placement.ExpectedType &&
                 Distance(x, y, b.X, b.Y) <= 5).ToArray();
             placement.Observed = observed;
@@ -182,6 +213,98 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                 placement.Footprint = Footprint(placement.Building);
             return placement;
         }
+
+        internal Placement Gated(string name, string role, int[] point, string reason, bool grass = false)
+        {
+            var option = BuildOption.Find(name);
+            var placement = new Placement {
+                Role = role,
+                Name = name,
+                GateReason = reason,
+                Seat = Seat,
+                Requested = point,
+                ExpectedType = (int)option.Structure,
+                Submitted = false,
+                Pad = Survey(point[0], point[1], grass),
+                Before = ReadStock(),
+                Observed = new Building[0]
+            };
+            Placements.Add(placement);
+            return placement;
+        }
+
+        internal bool TryPlaceAdjacentStockpile(int[][] reservedPoints)
+        {
+            var option = BuildOption.Find("stockpile");
+            var existing = Board.Buildings()
+                .Where(b => b.Owner == Seat && b.Type == (int)option.Structure)
+                .OrderBy(b => b.Id)
+                .ToArray();
+            foreach (var yard in existing) {
+                var cells = Footprint(yard);
+                int minX = cells.Length > 0 ? cells.Min(c => c[0]) : yard.X;
+                int maxX = cells.Length > 0 ? cells.Max(c => c[0]) : yard.X + 4;
+                int minY = cells.Length > 0 ? cells.Min(c => c[1]) : yard.Y;
+                int maxY = cells.Length > 0 ? cells.Max(c => c[1]) : yard.Y + 4;
+                foreach (var point in ForwardPadControl.AdjacentStockpileCandidates(
+                    minX, maxX, minY, maxY, reservedPoints, 10)) {
+                    var pad = Survey(point[0], point[1], false, true, 2);
+                    if (pad.Blocked != 0) continue;
+                    var beforeIds = new HashSet<int>(Board.Buildings().Select(b => b.Id));
+                    var before = ReadStock();
+                    int requestTick = Tick;
+                    Orders.Build(option, point[0], point[1]);
+                    Advance(BuildTicks);
+                    var after = ReadStock();
+                    var observed = Board.Buildings().Where(b => !beforeIds.Contains(b.Id) &&
+                        b.Type == (int)option.Structure && Distance(point[0], point[1], b.X, b.Y) <= 5).ToArray();
+                    var built = observed.SingleOrDefault(b => b.Owner == Seat);
+                    if (built != null) {
+                        string role = Placements.Any(p => p.Role == "supply-stockpile")
+                            ? "supply-stockpile-" + (Placements.Count(p => p.Role.StartsWith("supply-stockpile")) + 1)
+                            : "supply-stockpile";
+                        Placements.Add(new Placement {
+                            Role = role,
+                            Name = "stockpile",
+                            Seat = Seat,
+                            Requested = point,
+                            ExpectedType = (int)option.Structure,
+                            RequestTick = requestTick,
+                            Submitted = true,
+                            Pad = pad,
+                            Before = before,
+                            After = after,
+                            Observed = observed,
+                            Building = built,
+                            Footprint = Footprint(built)
+                        });
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    private sealed class MatchSupplyPort : ISupplyPort
+    {
+        private readonly Match match;
+        private readonly int[] marketPoint;
+        private readonly int[][] reservedPoints;
+
+        internal MatchSupplyPort(Match match, int[] marketPoint, int[][] reservedPoints)
+        {
+            this.match = match;
+            this.marketPoint = marketPoint;
+            this.reservedPoints = reservedPoints;
+        }
+
+        public StockSnapshot ReadStock() { return match.ReadStock(); }
+        public bool WaitForQuietStock() { return match.WaitForQuietStock(); }
+        public bool PlaceMarket() { return match.Place("market", "supply", marketPoint).Building != null; }
+        public bool PlaceAdjacentStockpile() { return match.TryPlaceAdjacentStockpile(reservedPoints); }
+        public void Sell(int goodsId) { match.Orders.Sell((Enums.Goods)goodsId); match.Advance(BuildTicks); }
+        public void Buy(int goodsId) { match.Orders.Buy((Enums.Goods)goodsId); match.Advance(BuildTicks); }
     }
 
     private sealed class Pad
@@ -189,34 +312,48 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         public int Radius, Blocked, Elevation, MissingGrass, Obstructed, Disconnected;
     }
 
-    private sealed class Stock
-    {
-        public int Gold, Wood, Stone, Population, FreePeasants, Clock;
-        internal bool SameResources(Stock other)
-        {
-            return Gold == other.Gold && Wood == other.Wood && Stone == other.Stone;
-        }
-        internal static Stock Read(PlayerEconomy eco)
-        {
-            return new Stock {
-                Gold = eco.Gold, Wood = eco.Stock(Enums.Goods.STORED_WOOD_PLANKS),
-                Stone = eco.Stock(Enums.Goods.STORED_STONE_BLOCKS), Population = eco.Population,
-                FreePeasants = eco.FreePeasants, Clock = eco.Clock
-            };
-        }
-    }
-
     private sealed class Placement
     {
-        public string Role, Name;
+        public string Role, Name, GateReason;
         public int Seat, ExpectedType, RequestTick;
         public int[] Requested, TroopsWithin12;
         public bool Submitted;
         public Pad Pad;
-        public Stock IdleBefore, Before, After;
+        public StockSnapshot IdleBefore, Before, After;
         public Building Building;
         public Building[] Observed;
         public int[][] Footprint;
+    }
+
+    private static void VerifyGoodsIds()
+    {
+        Require((int)Enums.Goods.STORED_WOOD_LOGS == StockpileGoods.WoodLogs &&
+            (int)Enums.Goods.STORED_WOOD_PLANKS == StockpileGoods.WoodPlanks &&
+            (int)Enums.Goods.STORED_RAW_HOPS == StockpileGoods.RawHops &&
+            (int)Enums.Goods.STORED_STONE_BLOCKS == StockpileGoods.StoneBlocks &&
+            (int)Enums.Goods.STORED_IRON_INGOTS == StockpileGoods.IronIngots &&
+            (int)Enums.Goods.STORED_PITCH_RAW == StockpileGoods.PitchRaw &&
+            (int)Enums.Goods.STORED_PITCH_REFINED == StockpileGoods.PitchRefined &&
+            (int)Enums.Goods.STORED_RAW_WHEAT == StockpileGoods.RawWheat &&
+            (int)Enums.Goods.STORED_FOOD_ALE == StockpileGoods.Ale &&
+            (int)Enums.Goods.STORED_FLOUR == StockpileGoods.Flour,
+            "StockpileGoods IDs do not match Enums.Goods.");
+    }
+
+    private static ControlCheck VerifyControl(Placement placement, PaidResource required)
+    {
+        return ForwardPadControl.VerifyControl(
+            placement.Seat,
+            placement.ExpectedType,
+            placement.Submitted,
+            placement.Building != null,
+            placement.Building != null ? placement.Building.Owner : 0,
+            placement.Building != null ? placement.Building.Type : 0,
+            placement.Footprint != null ? placement.Footprint.Length : 0,
+            placement.IdleBefore,
+            placement.Before,
+            placement.After,
+            required);
     }
 
     private static int Distance(int x, int y, int otherX, int otherY)
@@ -224,9 +361,8 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         return Math.Max(Math.Abs(x - otherX), Math.Abs(y - otherY));
     }
 
-    private static Pad Survey(int x, int y, bool grass, bool requirePath = true)
+    private static Pad Survey(int x, int y, bool grass, bool requirePath = true, int radius = 4)
     {
-        const int radius = 4;
         E.LogicDebugInfo centre;
         Require(GameWorld.TryReadTile(x, y, out centre), "Pad centre outside the stock map.");
         var pad = new Pad { Radius = radius, Elevation = centre.default_height_layer };
@@ -272,17 +408,30 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         }
     }
 
-    private static Site[] NearSites(Building[] keeps, int[][] offsets, int[][] reserved = null)
+    private static Site[] NearSites(Building[] keeps, int[][] offsets, params Site[][] reservedGroups)
     {
-        Site[] result = null;
         foreach (int[] offset in offsets) {
-            result = keeps.Select((keep, index) => new Site(new[] {
+            var result = keeps.Select((keep, index) => new Site(new[] {
                 keep.X + offset[0] * (index == 0 ? -1 : 1), keep.Y + offset[1]
             })).ToArray();
-            if (result.Select((site, index) => site.Pad.Blocked == 0 &&
-                (reserved == null || Distance(site.Point[0], site.Point[1], reserved[index][0], reserved[index][1]) >= 14))
-                .All(ok => ok))
-                return result;
+            bool ok = true;
+            for (int index = 0; index < result.Length && ok; index++) {
+                if (result[index].Pad.Blocked != 0) {
+                    ok = false;
+                    break;
+                }
+                if (reservedGroups != null) {
+                    foreach (var group in reservedGroups) {
+                        if (group == null) continue;
+                        if (Distance(result[index].Point[0], result[index].Point[1],
+                            group[index].Point[0], group[index].Point[1]) < 14) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ok) return result;
         }
         return null;
     }
@@ -297,6 +446,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
 
     private static void RunMatch(string data, string work, string map, int seat, int actingSeat, ForwardPadSession session)
     {
+        VerifyGoodsIds();
         E.sendPath(Path.Combine(data, "StreamingAssets"), Path.Combine(work, "auto.sav"), work);
         GameBuild.RequireSupportedModule();
         var setup = E.initMultiplayerGame(false, new byte[0]);
@@ -333,18 +483,18 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         // Both replicas survey before either sends orders. Choose the first
         // matched pair that clears the whole footprint on both sides.
         var hovels = NearSites(keeps, new[] {new[] {14, 20}, new[] {23, 20}, new[] {23, 10}, new[] {0, 24}});
-        var towers = NearSites(keeps, new[] {new[] {0, -18}, new[] {10, -20}, new[] {16, -22}});
-        var granaries = hovels == null ? null : NearSites(keeps,
-            new[] {new[] {0, 32}, new[] {-8, 32}, new[] {0, 40}},
-            hovels.Select(h => h.Point).ToArray());
-        var markets = NearSites(keeps, new[] {new[] {16, -4}, new[] {22, -6}, new[] {24, 0}});
+        var towers = NearSites(keeps, new[] {new[] {0, -18}, new[] {10, -20}, new[] {16, -22}}, hovels);
+        var granaries = NearSites(keeps, new[] {new[] {0, 32}, new[] {-8, 32}, new[] {0, 40}}, hovels, towers);
+        var markets = NearSites(keeps, new[] {
+            new[] {16, -4}, new[] {22, -6}, new[] {24, 0}, new[] {28, -4}, new[] {26, -12}, new[] {26, 12}
+        }, hovels, towers, granaries);
         var forwardHovel = new Site(ForwardHovel);
         var forwardTower = new Site(ForwardTower);
         var orchardSite = new Site(OrchardPad, true);
         WriteReport(work, "game-terrain.json", new {
             keeps, hovels, towers, granaries, markets, forwardHovel, forwardTower, orchardSite
         });
-        Require(hovels != null && towers != null && granaries != null &&
+        Require(hovels != null && towers != null && granaries != null && markets != null &&
             forwardHovel.Pad.Blocked == 0 && forwardTower.Pad.Blocked == 0 && orchardSite.Pad.Blocked == 0,
             "Live terrain preflight found no complete set of clear pads.");
 
@@ -361,42 +511,91 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         }
 
         int index = seat - 1;
-        Stock startingStock = Stock.Read(match.Economy);
-        bool quietStock = match.WaitForQuietStock();
-        if (quietStock && markets != null &&
-            (Stock.Read(match.Economy).Stone < 24 || Stock.Read(match.Economy).Wood < 40)) {
-            var market = match.Place("market", "supply", markets[index].Point);
-            if (market.Building != null) {
-                for (int i = 0; i < 24 && Stock.Read(match.Economy).Stone < 24; i++) {
-                    match.Orders.Buy(Enums.Goods.STORED_STONE_BLOCKS);
-                    match.Advance(BuildTicks);
-                }
-                for (int i = 0; i < 24 && Stock.Read(match.Economy).Wood < 40; i++) {
-                    match.Orders.Buy(Enums.Goods.STORED_WOOD_PLANKS);
-                    match.Advance(BuildTicks);
-                }
-                quietStock = match.WaitForQuietStock();
-            }
-        }
+        StockSnapshot startingStock = match.ReadStock();
+        bool initialQuiet = match.WaitForQuietStock();
+        bool quietStock = initialQuiet;
+        SupplyReport supply = null;
+        SupplyReport towerTopUp = null;
+        ControlCheck nearHovelControl = null;
+        ControlCheck nearTowerControl = null;
         WorkerRoute route = null;
-        if (quietStock) {
-            match.Place("hovel", "near-hovel", hovels[index].Point);
-            match.Place("tower", "near-tower", towers[index].Point);
-            // The central hovel comes before the tower in both fresh matches.
-            match.Place("hovel", "forward-hovel", ForwardHovel);
-            match.Place("tower", "forward-tower", ForwardTower);
-            var granary = match.Place("granary", "route-granary", granaries[index].Point).Building;
-            var orchard = match.Place("orchard", "route-orchard", OrchardPad, true).Building;
-            if (granary != null && orchard != null)
-                route = TraceRoute(match, orchard, granary);
+
+        if (initialQuiet) {
+            var reservedForStockpile = new[] {
+                hovels[index].Point, towers[index].Point, granaries[index].Point,
+                markets[index].Point, ForwardHovel, ForwardTower, OrchardPad
+            };
+            var supplyPort = new MatchSupplyPort(match, markets[index].Point, reservedForStockpile);
+            supply = ForwardPadSupply.Fund(
+                supplyPort,
+                ForwardPadSupply.DefaultTargetStone,
+                ForwardPadSupply.DefaultMinWood,
+                ForwardPadSupply.DefaultTrimWoodCap);
+            quietStock = supply.QuietAfterSupply;
+
+            if (quietStock) {
+                Placement nearHovel = match.ReadStock().Wood >= ForwardPadControl.MinNearHovelWood
+                    ? match.Place("hovel", "near-hovel", hovels[index].Point)
+                    : match.Gated("hovel", "near-hovel", hovels[index].Point,
+                        "insufficient native wood after supply");
+                nearHovelControl = VerifyControl(nearHovel, PaidResource.Wood);
+
+                Placement nearTower = match.ReadStock().Stone >= ForwardPadControl.MinNearTowerStone
+                    ? match.Place("tower", "near-tower", towers[index].Point)
+                    : match.Gated("tower", "near-tower", towers[index].Point,
+                        "insufficient native stone after supply");
+                nearTowerControl = VerifyControl(nearTower, PaidResource.Stone);
+
+                if (nearTowerControl.Passed && match.ReadStock().Stone < nearTowerControl.StoneDebit) {
+                    towerTopUp = ForwardPadSupply.TopUpStone(
+                        supplyPort, nearTowerControl.StoneDebit, supply.MarketPlaced);
+                    quietStock = towerTopUp.QuietAfterSupply;
+                }
+
+                // The central hovel comes before the tower in both fresh matches.
+                string hovelGate = null;
+                if (quietStock && ForwardPadControl.CanCompareForward(
+                    nearHovelControl, match.ReadStock(), PaidResource.Wood, out hovelGate)) {
+                    match.Place("hovel", "forward-hovel", ForwardHovel);
+                } else {
+                    match.Gated("hovel", "forward-hovel", ForwardHovel,
+                        quietStock ? hovelGate : "stocks did not stabilize before forward-hovel");
+                }
+
+                // Compare the forward tower pad only after the near-home tower control passes.
+                string towerGate = null;
+                if (quietStock && ForwardPadControl.CanCompareForward(
+                    nearTowerControl, match.ReadStock(), PaidResource.Stone, out towerGate)) {
+                    match.Place("tower", "forward-tower", ForwardTower);
+                } else {
+                    match.Gated("tower", "forward-tower", ForwardTower,
+                        quietStock ? towerGate : "stocks did not stabilize before forward-tower");
+                }
+
+                if (quietStock) {
+                    var granary = match.Place("granary", "route-granary", granaries[index].Point).Building;
+                    var orchard = match.Place("orchard", "route-orchard", OrchardPad, true).Building;
+                    if (granary != null && orchard != null)
+                        route = TraceRoute(match, orchard, granary);
+                }
+            }
         }
         match.Advance(64);
         session.Step(finish: true);
-        WriteReport(work, "seat-" + seat + ".json", new {seed = Seed, width = Width, seat, actingSeat,
-            loaded.playerID, keeps, startingStock, quietStock, finalTick = session.Frame, clock = session.Clock,
-            placements = match.Placements, buildings = match.Board.Buildings(), route});
-        Console.WriteLine("Seat {0}: {1} placements logged. Orchard to granary: {2}.",
-            seat, match.Placements.Count, route != null && route.Completed);
+        WriteReport(work, "seat-" + seat + ".json", new {
+            seed = Seed, width = Width, seat, actingSeat,
+            loaded.playerID, keeps, startingStock, quietStock,
+            supply, towerTopUp, nearHovelControl, nearTowerControl,
+            finalTick = session.Frame, clock = session.Clock,
+            placements = match.Placements, buildings = match.Board.Buildings(), route
+        });
+        Console.WriteLine(
+            "Seat {0}: {1} placements logged. Stone funded: {2}. Near tower passed: {3} (stone debit {4}). Orchard to granary: {5}.",
+            seat, match.Placements.Count,
+            supply != null && supply.FundedStone,
+            nearTowerControl != null && nearTowerControl.Passed,
+            nearTowerControl != null ? nearTowerControl.StoneDebit : 0,
+            route != null && route.Completed);
     }
 
     private static void WriteReport(string work, string filename, object report)

@@ -1,0 +1,489 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+// Engine-independent stone supply and control-gating logic for ForwardPadProbe.
+internal static class StockpileGoods
+{
+    internal const int WoodLogs = 1;
+    internal const int WoodPlanks = 2;
+    internal const int RawHops = 3;
+    internal const int StoneBlocks = 4;
+    internal const int IronIngots = 6;
+    internal const int PitchRaw = 7;
+    internal const int PitchRefined = 8;
+    internal const int RawWheat = 9;
+    internal const int Ale = 14;
+    internal const int Flour = 16;
+
+    internal static readonly int[] Unused = {
+        RawHops, PitchRaw, PitchRefined, IronIngots, RawWheat, Flour, Ale, WoodLogs
+    };
+
+    internal static string Name(int goodsId)
+    {
+        switch (goodsId) {
+        case WoodLogs: return "WoodLogs";
+        case WoodPlanks: return "Wood";
+        case RawHops: return "Hops";
+        case StoneBlocks: return "Stone";
+        case IronIngots: return "Iron";
+        case PitchRaw: return "PitchRaw";
+        case PitchRefined: return "PitchRefined";
+        case RawWheat: return "Wheat";
+        case Ale: return "Ale";
+        case Flour: return "Flour";
+        default: return "Good" + goodsId;
+        }
+    }
+}
+
+internal sealed class StockSnapshot
+{
+    public int Gold, Wood, Stone;
+    public int WoodLogs, Hops, Iron, PitchRaw, PitchRefined, Wheat, Ale, Flour;
+    public int Population, FreePeasants, Clock;
+    public bool GotMarket;
+    public int StoneBuyCost, StoneBuyAmount, StartingGoodsLevel, StockpileCount;
+
+    internal int StockOf(int goodsId)
+    {
+        switch (goodsId) {
+        case StockpileGoods.WoodLogs: return WoodLogs;
+        case StockpileGoods.WoodPlanks: return Wood;
+        case StockpileGoods.RawHops: return Hops;
+        case StockpileGoods.StoneBlocks: return Stone;
+        case StockpileGoods.IronIngots: return Iron;
+        case StockpileGoods.PitchRaw: return PitchRaw;
+        case StockpileGoods.PitchRefined: return PitchRefined;
+        case StockpileGoods.RawWheat: return Wheat;
+        case StockpileGoods.Ale: return Ale;
+        case StockpileGoods.Flour: return Flour;
+        default: return 0;
+        }
+    }
+
+    internal bool SameResources(StockSnapshot other)
+    {
+        return other != null &&
+            Gold == other.Gold &&
+            Wood == other.Wood &&
+            Stone == other.Stone &&
+            WoodLogs == other.WoodLogs &&
+            Hops == other.Hops &&
+            Iron == other.Iron &&
+            PitchRaw == other.PitchRaw &&
+            PitchRefined == other.PitchRefined &&
+            Wheat == other.Wheat &&
+            Ale == other.Ale &&
+            Flour == other.Flour;
+    }
+}
+
+internal interface ISupplyPort
+{
+    StockSnapshot ReadStock();
+    bool WaitForQuietStock();
+    bool PlaceMarket();
+    bool PlaceAdjacentStockpile();
+    void Sell(int goodsId);
+    void Buy(int goodsId);
+}
+
+internal sealed class SupplyReport
+{
+    public int TargetStone, MinWood, TrimWoodCap;
+    public bool MarketRequired, MarketPlaced;
+    public bool UsedFullWoodClearFallback, UsedAdjacentStockpileFallback, AdjacentStockpilePlaced;
+    public bool QuietAfterSupply, FundedStone, FundedWood, Funded;
+    public int UnusedSellOrders, WoodSellOrders, StoneBuyOrders, WoodBuyOrders;
+    public Dictionary<string, int> ClearedGoods = new Dictionary<string, int>();
+    public List<string> StalledGoods = new List<string>();
+    public StockSnapshot Before, AfterMarket, AfterClear, After;
+    public string FailureReason;
+}
+
+internal static class ForwardPadSupply
+{
+    internal const int DefaultTargetStone = 30;
+    internal const int DefaultMinWood = 30;
+    internal const int DefaultTrimWoodCap = 35;
+    private const int StallLimit = 2;
+    private const int MaxUnusedSellsPerGood = 40;
+    private const int MaxWoodSells = 64;
+    private const int MaxBuysPerPass = 24;
+
+    internal static SupplyReport Fund(ISupplyPort port, int targetStone, int minWood, int trimWoodCap)
+    {
+        if (port == null) throw new ArgumentNullException("port");
+        var report = new SupplyReport {
+            TargetStone = targetStone,
+            MinWood = minWood,
+            TrimWoodCap = trimWoodCap,
+            Before = port.ReadStock()
+        };
+
+        if (report.Before.Stone >= targetStone && report.Before.Wood >= minWood) {
+            report.MarketRequired = false;
+            report.MarketPlaced = report.Before.GotMarket;
+            report.AfterMarket = report.Before;
+            report.AfterClear = report.Before;
+            report.After = report.Before;
+            report.QuietAfterSupply = true;
+            report.FundedStone = true;
+            report.FundedWood = true;
+            report.Funded = true;
+            return report;
+        }
+
+        report.MarketRequired = true;
+        report.MarketPlaced = report.Before.GotMarket || port.PlaceMarket();
+        report.AfterMarket = port.ReadStock();
+        if (!report.MarketPlaced) {
+            report.AfterClear = report.AfterMarket;
+            report.After = report.AfterMarket;
+            report.FailureReason = "market placement failed before stone supply";
+            return report;
+        }
+
+        ClearUnusedStockpileGoods(port, report);
+        SellWoodDownTo(port, trimWoodCap, report);
+        report.AfterClear = port.ReadStock();
+
+        BuyUntil(port, StockpileGoods.StoneBlocks, targetStone, report, true);
+
+        if (port.ReadStock().Stone < targetStone && port.ReadStock().Wood > 0) {
+            report.UsedFullWoodClearFallback = true;
+            SellWoodDownTo(port, 0, report);
+            BuyUntil(port, StockpileGoods.StoneBlocks, targetStone, report, true);
+        }
+
+        if (port.ReadStock().Stone < targetStone) {
+            report.UsedAdjacentStockpileFallback = true;
+            report.AdjacentStockpilePlaced = port.PlaceAdjacentStockpile();
+            if (report.AdjacentStockpilePlaced)
+                BuyUntil(port, StockpileGoods.StoneBlocks, targetStone, report, true);
+        }
+
+        if (port.ReadStock().Wood < minWood)
+            BuyUntil(port, StockpileGoods.WoodPlanks, minWood, report, false);
+
+        report.QuietAfterSupply = port.WaitForQuietStock();
+        report.After = port.ReadStock();
+        report.FundedStone = report.After.Stone >= targetStone;
+        report.FundedWood = report.After.Wood >= minWood;
+        report.Funded = report.QuietAfterSupply && report.FundedStone && report.FundedWood;
+
+        if (!report.Funded) {
+            if (!report.FundedStone) {
+                report.FailureReason = String.Format(
+                    "native stone remained at {0} after supply (target {1}, gotMarket={2}, stoneBuyCost={3}, stoneBuyAmount={4}, stockpiles={5})",
+                    report.After.Stone, targetStone, report.After.GotMarket,
+                    report.After.StoneBuyCost, report.After.StoneBuyAmount, report.After.StockpileCount);
+            } else if (!report.FundedWood) {
+                report.FailureReason = String.Format(
+                    "native wood remained at {0} after supply (target {1})",
+                    report.After.Wood, minWood);
+            } else {
+                report.FailureReason = "stocks did not stabilize after supply";
+            }
+        }
+        return report;
+    }
+
+    internal static SupplyReport TopUpStone(ISupplyPort port, int requiredStone, bool marketAlreadyPlaced)
+    {
+        if (port == null) throw new ArgumentNullException("port");
+        var report = new SupplyReport {
+            TargetStone = requiredStone,
+            Before = port.ReadStock()
+        };
+        if (report.Before.Stone >= requiredStone) {
+            report.MarketRequired = false;
+            report.MarketPlaced = marketAlreadyPlaced || report.Before.GotMarket;
+            report.AfterMarket = report.Before;
+            report.AfterClear = report.Before;
+            report.After = report.Before;
+            report.QuietAfterSupply = true;
+            report.FundedStone = true;
+            report.FundedWood = true;
+            report.Funded = true;
+            return report;
+        }
+
+        report.MarketRequired = !marketAlreadyPlaced && !report.Before.GotMarket;
+        report.MarketPlaced = marketAlreadyPlaced || report.Before.GotMarket || port.PlaceMarket();
+        report.AfterMarket = port.ReadStock();
+        if (!report.MarketPlaced) {
+            report.AfterClear = report.AfterMarket;
+            report.After = report.AfterMarket;
+            report.FailureReason = "market unavailable for stone top-up";
+            return report;
+        }
+
+        BuyUntil(port, StockpileGoods.StoneBlocks, requiredStone, report, true);
+        if (port.ReadStock().Stone < requiredStone) {
+            ClearUnusedStockpileGoods(port, report);
+            report.AfterClear = port.ReadStock();
+            BuyUntil(port, StockpileGoods.StoneBlocks, requiredStone, report, true);
+        }
+        if (port.ReadStock().Stone < requiredStone) {
+            report.UsedAdjacentStockpileFallback = true;
+            report.AdjacentStockpilePlaced = port.PlaceAdjacentStockpile();
+            if (report.AdjacentStockpilePlaced)
+                BuyUntil(port, StockpileGoods.StoneBlocks, requiredStone, report, true);
+        }
+        if (report.AfterClear == null) report.AfterClear = port.ReadStock();
+
+        report.QuietAfterSupply = port.WaitForQuietStock();
+        report.After = port.ReadStock();
+        report.FundedStone = report.After.Stone >= requiredStone;
+        report.FundedWood = true;
+        report.Funded = report.QuietAfterSupply && report.FundedStone;
+        if (!report.Funded) {
+            report.FailureReason = !report.FundedStone
+                ? String.Format("native stone top-up remained at {0} (required {1})", report.After.Stone, requiredStone)
+                : "stocks did not stabilize after stone top-up";
+        }
+        return report;
+    }
+
+    private static void ClearUnusedStockpileGoods(ISupplyPort port, SupplyReport report)
+    {
+        foreach (int goodsId in StockpileGoods.Unused) {
+            int start = port.ReadStock().StockOf(goodsId);
+            if (start <= 0) continue;
+            string name = StockpileGoods.Name(goodsId);
+            int stalled = 0;
+            int current = start;
+            for (int i = 0; i < MaxUnusedSellsPerGood && current > 0; i++) {
+                port.Sell(goodsId);
+                report.UnusedSellOrders++;
+                int after = port.ReadStock().StockOf(goodsId);
+                if (after < current) {
+                    stalled = 0;
+                } else if (++stalled >= StallLimit) {
+                    if (!report.StalledGoods.Contains(name))
+                        report.StalledGoods.Add(name);
+                    break;
+                }
+                current = after;
+            }
+            int cleared = start - current;
+            if (cleared > 0) {
+                int existing;
+                report.ClearedGoods[name] = report.ClearedGoods.TryGetValue(name, out existing)
+                    ? existing + cleared : cleared;
+            }
+        }
+    }
+
+    private static void SellWoodDownTo(ISupplyPort port, int cap, SupplyReport report)
+    {
+        int start = port.ReadStock().Wood;
+        if (start <= cap) return;
+        int stalled = 0;
+        int current = start;
+        for (int i = 0; i < MaxWoodSells && current > cap; i++) {
+            port.Sell(StockpileGoods.WoodPlanks);
+            report.WoodSellOrders++;
+            int after = port.ReadStock().Wood;
+            if (after < current) {
+                stalled = 0;
+            } else if (++stalled >= StallLimit) {
+                if (!report.StalledGoods.Contains("Wood"))
+                    report.StalledGoods.Add("Wood");
+                break;
+            }
+            current = after;
+        }
+        int cleared = start - current;
+        if (cleared > 0) {
+            int existing;
+            report.ClearedGoods["Wood"] = report.ClearedGoods.TryGetValue("Wood", out existing)
+                ? existing + cleared : cleared;
+        }
+    }
+
+    private static void BuyUntil(ISupplyPort port, int goodsId, int target, SupplyReport report, bool isStone)
+    {
+        int stalled = 0;
+        int current = port.ReadStock().StockOf(goodsId);
+        for (int i = 0; i < MaxBuysPerPass && current < target; i++) {
+            port.Buy(goodsId);
+            if (isStone) report.StoneBuyOrders++;
+            else report.WoodBuyOrders++;
+            int after = port.ReadStock().StockOf(goodsId);
+            if (after > current) {
+                stalled = 0;
+            } else if (++stalled >= StallLimit) {
+                break;
+            }
+            current = after;
+        }
+    }
+}
+
+internal enum PaidResource
+{
+    Wood,
+    Stone
+}
+
+internal sealed class ControlCheck
+{
+    public bool Passed;
+    public string Reason;
+    public int GoldDebit, WoodDebit, StoneDebit;
+    public int FootprintTiles;
+}
+
+internal static class ForwardPadControl
+{
+    internal const int MinControlClockAdvance = 6;
+    internal const int MinNearTowerStone = 10;
+    internal const int MinNearHovelWood = 6;
+
+    internal static ControlCheck VerifyControl(
+        int seat,
+        int expectedType,
+        bool submitted,
+        bool hasBuilding,
+        int buildingOwner,
+        int buildingType,
+        int footprintTiles,
+        StockSnapshot idleBefore,
+        StockSnapshot before,
+        StockSnapshot after,
+        PaidResource required)
+    {
+        var check = new ControlCheck { FootprintTiles = footprintTiles };
+        if (!submitted) {
+            check.Reason = "placement was not submitted";
+            return check;
+        }
+        if (idleBefore == null || before == null || after == null) {
+            check.Reason = "missing before/after resource snapshots";
+            return check;
+        }
+        if (!before.SameResources(idleBefore) || before.Clock <= idleBefore.Clock) {
+            check.Reason = "pre-placement idle window was unstable";
+            return check;
+        }
+        if (after.Clock < before.Clock + MinControlClockAdvance) {
+            check.Reason = "native clock did not advance through placement window";
+            return check;
+        }
+        check.GoldDebit = before.Gold - after.Gold;
+        check.WoodDebit = before.Wood - after.Wood;
+        check.StoneDebit = before.Stone - after.Stone;
+        if (!hasBuilding) {
+            check.Reason = "no matching building observed";
+            return check;
+        }
+        if (buildingOwner != seat) {
+            check.Reason = "building owner does not match acting seat";
+            return check;
+        }
+        if (buildingType != expectedType) {
+            check.Reason = "building type does not match requested structure";
+            return check;
+        }
+        if (footprintTiles <= 0) {
+            check.Reason = "empty building footprint";
+            return check;
+        }
+        if (check.GoldDebit < 0 || check.WoodDebit < 0 || check.StoneDebit < 0) {
+            check.Reason = "negative resource debit during placement window";
+            return check;
+        }
+        foreach (int goodsId in StockpileGoods.Unused) {
+            if (before.StockOf(goodsId) != after.StockOf(goodsId)) {
+                check.Reason = "unrelated stockpile good changed during placement window";
+                return check;
+            }
+        }
+        if (required == PaidResource.Stone && check.StoneDebit <= 0) {
+            check.Reason = "no native stone debit recorded for tower";
+            return check;
+        }
+        if (required == PaidResource.Wood && check.WoodDebit <= 0) {
+            check.Reason = "no native wood debit recorded for hovel";
+            return check;
+        }
+        check.Passed = true;
+        return check;
+    }
+
+    internal static bool CanCompareForward(
+        ControlCheck control,
+        StockSnapshot currentStock,
+        PaidResource required,
+        out string gateReason)
+    {
+        if (control == null || !control.Passed) {
+            gateReason = "near-home control did not pass: " + (control == null ? "missing" : control.Reason);
+            return false;
+        }
+        if (currentStock == null) {
+            gateReason = "missing current stock snapshot";
+            return false;
+        }
+        int neededGold = control.GoldDebit;
+        int neededWood = control.WoodDebit;
+        int neededStone = control.StoneDebit;
+        if (required == PaidResource.Stone && currentStock.Stone < neededStone) {
+            gateReason = String.Format("insufficient native stone ({0} < {1})", currentStock.Stone, neededStone);
+            return false;
+        }
+        if (required == PaidResource.Wood && currentStock.Wood < neededWood) {
+            gateReason = String.Format("insufficient native wood ({0} < {1})", currentStock.Wood, neededWood);
+            return false;
+        }
+        if (currentStock.Gold < neededGold || currentStock.Wood < neededWood || currentStock.Stone < neededStone) {
+            gateReason = "fewer resources than the matched near-home cost";
+            return false;
+        }
+        gateReason = null;
+        return true;
+    }
+
+    internal static int[][] AdjacentStockpileCandidates(
+        int minX,
+        int maxX,
+        int minY,
+        int maxY,
+        int[][] reservedPoints,
+        int minReservedDistance)
+    {
+        int midX = (minX + maxX) / 2;
+        int midY = (minY + maxY) / 2;
+        var raw = new[] {
+            new[] { midX, minY - 3 }, new[] { minX, minY - 3 }, new[] { midX - 1, minY - 3 }, new[] { midX + 1, minY - 3 },
+            new[] { midX, maxY + 3 }, new[] { minX, maxY + 3 }, new[] { midX - 1, maxY + 3 }, new[] { midX + 1, maxY + 3 },
+            new[] { minX - 3, midY }, new[] { minX - 3, minY }, new[] { minX - 3, midY - 1 }, new[] { minX - 3, midY + 1 },
+            new[] { maxX + 3, midY }, new[] { maxX + 3, minY }, new[] { maxX + 3, midY - 1 }, new[] { maxX + 3, midY + 1 }
+        };
+        var seen = new HashSet<long>();
+        var result = new List<int[]>();
+        foreach (var pt in raw) {
+            int x = pt[0], y = pt[1];
+            if (x < 10 || x > 790 || y < 10 || y > 790) continue;
+            long key = ((long)x << 16) | (uint)y;
+            if (!seen.Add(key)) continue;
+            bool clear = true;
+            if (reservedPoints != null) {
+                foreach (var r in reservedPoints) {
+                    if (r == null || r.Length < 2) continue;
+                    int dist = Math.Max(Math.Abs(x - r[0]), Math.Abs(y - r[1]));
+                    if (dist < minReservedDistance) {
+                        clear = false;
+                        break;
+                    }
+                }
+            }
+            if (clear) result.Add(pt);
+        }
+        return result.ToArray();
+    }
+}

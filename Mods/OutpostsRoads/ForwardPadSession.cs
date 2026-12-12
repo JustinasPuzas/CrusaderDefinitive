@@ -101,6 +101,17 @@ internal sealed unsafe class ForwardPadSession : IDisposable
         fixed (byte* s = state) return new PlayerEconomy((E.PlayStateReturnData*)s);
     }
 
+    internal void ReadTradeInfo(out bool gotMarket, out int stoneBuyCost, out int stoneBuyAmount, out int startingGoodsLevel)
+    {
+        fixed (byte* s = state) {
+            var hud = (E.PlayStateReturnData*)s;
+            gotMarket = hud->gotMarket != 0;
+            stoneBuyCost = hud->trade_buy_costs[(int)Enums.Goods.STORED_STONE_BLOCKS];
+            stoneBuyAmount = hud->trade_buy_amounts[(int)Enums.Goods.STORED_STONE_BLOCKS];
+            startingGoodsLevel = hud->starting_goods_level;
+        }
+    }
+
     public void Dispose()
     {
         socket.Close();
