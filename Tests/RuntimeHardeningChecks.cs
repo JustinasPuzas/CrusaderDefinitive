@@ -749,7 +749,7 @@ internal static class PrivateLobbyHardeningChecks
             int proxyPort = ((IPEndPoint)proxy.LocalEndpoint).Port;
             var captured = new MemoryStream();
             var capLock = new object();
-            int tamperNextHostFrame = 0;
+            int tamperByteCountdown = -1;
             TcpClient proxyIn = null, proxyOut = null;
 
             var proxyThread = new Thread((ThreadStart)delegate
@@ -771,9 +771,22 @@ internal static class PrivateLobbyHardeningChecks
                                 int n = src.Read(buf, 0, buf.Length);
                                 if (n <= 0) break;
                                 lock (capLock) { if (captured.Length < 4096) captured.Write(buf, 0, n); }
-                                if (isHostToGuest && n > 6 && Interlocked.CompareExchange(ref tamperNextHostFrame, 0, 1) == 1)
+                                if (isHostToGuest)
                                 {
-                                    buf[5] ^= 0x40;
+                                    // Target a known frame byte regardless of how TCP splits reads.
+                                    int remaining = Thread.VolatileRead(ref tamperByteCountdown);
+                                    if (remaining >= 0)
+                                    {
+                                        if (remaining < n)
+                                        {
+                                            buf[remaining] ^= 0x40;
+                                            Interlocked.Exchange(ref tamperByteCountdown, -1);
+                                        }
+                                        else
+                                        {
+                                            Interlocked.Exchange(ref tamperByteCountdown, remaining - n);
+                                        }
+                                    }
                                 }
                                 dst.Write(buf, 0, n);
                                 dst.Flush();
@@ -850,13 +863,15 @@ internal static class PrivateLobbyHardeningChecks
                     guestWire.Output.Flush();
                     Require(BytesEqual(hostWire.ReadBlock(), large), "multi-chunk authenticated block roundtrip failed");
 
-                    // 4. Live MITM bit-flip on next OrderBatch frame must be rejected before dispatch.
-                    Interlocked.Exchange(ref tamperNextHostFrame, 1);
+                    // 4. Live MITM bit-flip at known payload byte #5 of next OrderBatch frame regardless of TCP chunking.
+                    Interlocked.Exchange(ref tamperByteCountdown, 5);
                     hostWire.WriteBlock(packedHost);
                     hostWire.Output.Flush();
                     bool liveTamperRejected = false;
                     try { guestWire.ReadBlock(); }
                     catch (InvalidDataException) { liveTamperRejected = true; }
+                    Require(Thread.VolatileRead(ref tamperByteCountdown) == -1,
+                        "live MITM tamper fixture must flip target byte regardless of TCP chunk boundaries");
                     Require(liveTamperRejected, "live MITM frame tampering over TCP must throw InvalidDataException");
                 }
             }
@@ -1096,6 +1111,286 @@ internal static class PrivateLobbyHardeningChecks
         }
     }
 
+    private static TcpListener StartRelay(IPAddress upstreamBindIp, int hostPort, ManualResetEvent clientAuthReady, ManualResetEvent releaseClientAuth, out Thread relayThread)
+    {
+        var relay = new TcpListener(IPAddress.Loopback, 0);
+        relay.Start(1);
+        relayThread = new Thread((ThreadStart)delegate
+        {
+            TcpClient inbound = null, outbound = null;
+            try
+            {
+                inbound = relay.AcceptTcpClient();
+                outbound = new TcpClient(new IPEndPoint(upstreamBindIp, 0));
+                outbound.Connect(IPAddress.Loopback, hostPort);
+                var sIn = inbound.GetStream();
+                var sOut = outbound.GetStream();
+
+                // Forward ServerHello (37 bytes), hold ClientAuth (69 bytes) until barrier releases, then pump both directions.
+                Action<Stream, Stream, byte[], int> readExact = delegate(Stream s, Stream dst, byte[] b, int count)
+                {
+                    int off = 0;
+                    while (off < count)
+                    {
+                        int n = s.Read(b, off, count - off);
+                        if (n <= 0) throw new EndOfStreamException();
+                        off += n;
+                    }
+                    if (dst != null) { dst.Write(b, 0, count); dst.Flush(); }
+                };
+
+                var hello = new byte[37];
+                readExact(sOut, sIn, hello, hello.Length);
+                var auth = new byte[69];
+                readExact(sIn, null, auth, auth.Length);
+                if (clientAuthReady != null) clientAuthReady.Set();
+                if (releaseClientAuth != null) releaseClientAuth.WaitOne(5000);
+                sOut.Write(auth, 0, auth.Length);
+                sOut.Flush();
+
+                Action<Stream, Stream> pump = delegate(Stream src, Stream dst)
+                {
+                    var buf = new byte[4096];
+                    try
+                    {
+                        for (;;)
+                        {
+                            int n = src.Read(buf, 0, buf.Length);
+                            if (n <= 0) break;
+                            dst.Write(buf, 0, n);
+                            dst.Flush();
+                        }
+                    }
+                    catch { }
+                };
+                var t1 = new Thread((ThreadStart)delegate { pump(sIn, sOut); }) { IsBackground = true };
+                var t2 = new Thread((ThreadStart)delegate { pump(sOut, sIn); }) { IsBackground = true };
+                t1.Start(); t2.Start();
+                t1.Join(4000); t2.Join(4000);
+            }
+            catch { }
+            finally
+            {
+                relay.Stop();
+                if (inbound != null) try { inbound.Close(); } catch { }
+                if (outbound != null) try { outbound.Close(); } catch { }
+            }
+        }) { IsBackground = true };
+        relayThread.Start();
+        return relay;
+    }
+
+    private static void TestConcurrentValidJoinsSelectExactlyOne()
+    {
+        byte[] map = MakeMapHash(103);
+
+        // 1. Two concurrent valid guests from distinct loopback IPs synchronized at a barrier:
+        //    exactly one guest becomes Ready and exchanges authenticated frames with host;
+        //    the losing guest receives false and finishes with Ready == false && Closed == true.
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 3000))
+        using (var ready1 = new ManualResetEvent(false))
+        using (var ready2 = new ManualResetEvent(false))
+        using (var releaseBoth = new ManualResetEvent(false))
+        {
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "concurrent-join host did not bind");
+
+            Thread rt1, rt2;
+            var relay1 = StartRelay(IPAddress.Parse("127.0.0.1"), host.BoundPort, ready1, releaseBoth, out rt1);
+            var relay2 = StartRelay(IPAddress.Parse("127.0.0.2"), host.BoundPort, ready2, releaseBoth, out rt2);
+            int port1 = ((IPEndPoint)relay1.LocalEndpoint).Port;
+            int port2 = ((IPEndPoint)relay2.LocalEndpoint).Port;
+
+            using (var g1 = new PrivateLobby(false, "127.0.0.1", host.Code, map, port1, 5, 20, 500, 3000))
+            using (var g2 = new PrivateLobby(false, "127.0.0.1", host.Code, map, port2, 5, 20, 500, 3000))
+            {
+                g1.Begin();
+                g2.Begin();
+                Require(ready1.WaitOne(3000) && ready2.WaitOne(3000), "both concurrent valid guests did not reach ClientAuth barrier");
+                releaseBoth.Set();
+
+                WaitUntil(delegate { return host.Ready && (g1.Ready || g1.Closed) && (g2.Ready || g2.Closed); },
+                    4000, "concurrent valid joins did not resolve");
+
+                Require(g1.Ready ^ g2.Ready,
+                    "exactly one concurrent valid guest must become Ready (g1=" + g1.Ready + ", g2=" + g2.Ready + ")");
+                var winner = g1.Ready ? g1 : g2;
+                var loser = g1.Ready ? g2 : g1;
+                Require(!loser.Ready && loser.Closed, "losing concurrent guest must fail cleanly and close");
+
+                using (var hw = host.Take())
+                using (var gw = winner.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "host and winning concurrent guest must obtain authenticated wires");
+                    byte[] msg = Encoding.ASCII.GetBytes("winner-authenticated-payload");
+                    hw.WriteBlock(msg);
+                    hw.Output.Flush();
+                    Require(BytesEqual(gw.ReadBlock(), msg), "winning concurrent guest wire roundtrip failed");
+                }
+            }
+            rt1.Join(2000);
+            rt2.Join(2000);
+        }
+
+        // 2. Deterministic reservation contention + reservation release on ack failure.
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 3000))
+        using (var ackEntered = new ManualResetEvent(false))
+        using (var ackRelease = new ManualResetEvent(false))
+        {
+            int ackCalls = 0;
+            host.BeforeSendServerAck = delegate
+            {
+                if (Interlocked.Increment(ref ackCalls) == 1)
+                {
+                    ackEntered.Set();
+                    ackRelease.WaitOne(3000);
+                    throw new IOException("simulated reply failure after reservation");
+                }
+            };
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "reservation-release host did not bind");
+
+            Thread rt2;
+            var relay2 = StartRelay(IPAddress.Parse("127.0.0.2"), host.BoundPort, null, null, out rt2);
+            int port2 = ((IPEndPoint)relay2.LocalEndpoint).Port;
+
+            using (var g1 = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 3000))
+            using (var g2 = new PrivateLobby(false, "127.0.0.1", host.Code, map, port2, 5, 20, 500, 3000))
+            {
+                g1.Begin();
+                Require(ackEntered.WaitOne(3000), "first valid guest did not reserve match slot");
+
+                // While g1 holds the reservation (before host sends ack), g2 with a valid invite must be rejected immediately.
+                g2.Begin();
+                WaitUntil(delegate { return g2.Closed; }, 3000, "second guest rejected while first holds reservation");
+                Require(!g2.Ready, "second guest must NOT become Ready while first guest holds reservation");
+
+                // Now let g1's ack fail -> host must release the reservation so a third valid guest can succeed!
+                ackRelease.Set();
+                WaitUntil(delegate { return g1.Closed; }, 3000, "first guest closed after simulated ack failure");
+                Require(!g1.Ready && !host.Ready && !host.Closed, "host must stay open after releasing failed reservation");
+
+                Thread rt3;
+                var relay3 = StartRelay(IPAddress.Parse("127.0.0.3"), host.BoundPort, null, null, out rt3);
+                int port3 = ((IPEndPoint)relay3.LocalEndpoint).Port;
+                using (var g3 = new PrivateLobby(false, "127.0.0.1", host.Code, map, port3, 5, 20, 500, 3000))
+                {
+                    g3.Begin();
+                    WaitUntil(delegate { return host.Ready && g3.Ready; }, 3000, "third guest succeeded after reservation release");
+                    using (var hw = host.Take())
+                    using (var gw = g3.Take())
+                    {
+                        Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                            "guest after released reservation must get authenticated wire");
+                    }
+                }
+                rt3.Join(2000);
+            }
+            rt2.Join(2000);
+        }
+    }
+
+    private static void TestGlobalBurstWindowSpacedVsBurstAndRecovery()
+    {
+        byte[] map = MakeMapHash(127);
+
+        // 1. Spaced failures across distinct IPs must expire from the sliding window and NEVER trigger global cooldown.
+        //    Then a true burst within globalBurstWindowMs triggers cooldown, and a valid guest arriving during cooldown recovers cleanly.
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 180, 2000, 3, 140))
+        {
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "burst-window host did not bind");
+            int port = host.BoundPort;
+
+            for (int i = 0; i < 4; i++)
+            {
+                var ip = IPAddress.Parse("127.0.0." + (20 + i));
+                using (var bad = new TcpClient(new IPEndPoint(ip, 0)))
+                {
+                    bad.Connect(IPAddress.Loopback, port);
+                    bad.Close();
+                }
+                int expected = i + 1;
+                WaitUntil(delegate { return host.FailedHandshakes >= expected; }, 2000, "spaced failure " + expected);
+                if (i < 3) Thread.Sleep(85); // At most 2 failures inside any 140ms window (< limit 3).
+            }
+            Require(host.GlobalCooldownTriggers == 0,
+                "spaced failures must NOT trigger global burst cooldown (triggers=" + host.GlobalCooldownTriggers + ")");
+
+            // Wait for window to clear, then send a true burst of 3 rapid failures from distinct IPs.
+            Thread.Sleep(170);
+            for (int i = 0; i < 3; i++)
+            {
+                var ip = IPAddress.Parse("127.0.0." + (30 + i));
+                using (var bad = new TcpClient(new IPEndPoint(ip, 0)))
+                {
+                    bad.Connect(IPAddress.Loopback, port);
+                    bad.Close();
+                }
+            }
+            WaitUntil(delegate { return host.GlobalCooldownTriggers >= 1; }, 2000, "true burst triggers global cooldown");
+            Require(host.IsGlobalCooldownActive, "global cooldown should be active immediately after burst");
+
+            // Valid invited guest arriving DURING the active global cooldown recovers cleanly without being rejected.
+            using (var guest = new PrivateLobby(false, "127.0.0.1", host.Code, map, port, 5, 20, 180, 2000, 3, 140))
+            {
+                guest.Begin();
+                WaitUntil(delegate { return host.Ready && guest.Ready; }, 3000, "valid guest joins through burst cooldown recovery");
+                using (var hw = host.Take())
+                using (var gw = guest.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "valid guest recovering through global cooldown must get authenticated wire");
+                    hw.Output.Write(424242);
+                    hw.Output.Flush();
+                    Require(gw.Input.ReadInt32() == 424242, "recovered guest wire exchange failed");
+                }
+            }
+        }
+
+        // 2. Listener already blocked in AcceptTcpClient when global cooldown triggers:
+        //    a clean valid guest accepted during cooldown must wait out cooldown and succeed (not be closed).
+        using (var host2 = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 180, 2000, 2, 500))
+        {
+            host2.Begin();
+            Require(host2.WaitUntilListening(3000), "in-accept-cooldown host did not bind");
+            int port = host2.BoundPort;
+
+            // Connect 2 clients that hold open briefly so the accept loop is already back inside AcceptTcpClient when both drop.
+            var cA = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.40"), 0));
+            var cB = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.41"), 0));
+            try
+            {
+                cA.Connect(IPAddress.Loopback, port);
+                cB.Connect(IPAddress.Loopback, port);
+                Thread.Sleep(50);
+            }
+            finally
+            {
+                cA.Close();
+                cB.Close();
+            }
+
+            WaitUntil(delegate { return host2.GlobalCooldownTriggers >= 1; }, 2000, "in-accept global cooldown triggered");
+            Require(host2.IsGlobalCooldownActive, "in-accept global cooldown must be active before valid guest connects");
+
+            using (var guest = new PrivateLobby(false, "127.0.0.1", host2.Code, map, port, 5, 20, 180, 2000, 2, 500))
+            {
+                guest.Begin();
+                WaitUntil(delegate { return host2.Ready && guest.Ready; }, 3000, "in-accept guest recovered through cooldown");
+                Require(host2.RejectedByRateLimit == 0,
+                    "clean guest arriving while AcceptTcpClient is blocked must NOT be rejected by global cooldown");
+                using (var hw = host2.Take())
+                using (var gw = guest.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "in-accept recovered guest must get authenticated wire");
+                }
+            }
+        }
+    }
+
     public static int Main()
     {
         TestConstantTimeEquals();
@@ -1106,7 +1401,9 @@ internal static class PrivateLobbyHardeningChecks
         TestOverallHandshakeDeadlineBlocksTrickleAttacker();
         TestConcurrentStallingPeerDoesNotBlockInvitedPeer();
         TestPerIpQuarantinePreservesInvitedPeerAndRecovers();
-        Console.WriteLine("PASS: PrivateLobby constant-time check, CSPRNG secret, bind address, overall deadline, concurrent availability, per-IP quarantine/recovery, mutual auth, and HMAC OrderBatch framing verified.");
+        TestConcurrentValidJoinsSelectExactlyOne();
+        TestGlobalBurstWindowSpacedVsBurstAndRecovery();
+        Console.WriteLine("PASS: PrivateLobby constant-time check, CSPRNG secret, bind address, overall deadline, concurrent reservation/availability, expiring burst recovery, per-IP quarantine/recovery, mutual auth, and HMAC OrderBatch framing verified.");
         return 0;
     }
 }
