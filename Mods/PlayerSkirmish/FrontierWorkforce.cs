@@ -14,14 +14,34 @@ public sealed unsafe partial class Captain
     private int defendersAtKeep;
     private bool regularHireRequested, firstRegularHireObserved;
     private int regularHireBaseTroops = -1, regularHireWindowEnd = -1;
+    private int pendingHireGold, pendingHireBaseTroops = -1, pendingHireExpires = -1;
 
-    private void ObserveRegularHireRequest(int clock, int nativeTroopsProduced)
+    private void ObserveHireGoldDebit(int clock, int nativeTroopsProduced, int goldCost)
     {
-        if (firstRegularHireObserved) return;
-        if (!regularHireRequested || clock > regularHireWindowEnd)
-            regularHireBaseTroops = nativeTroopsProduced;
-        regularHireRequested = true;
-        regularHireWindowEnd = clock + HireSettlementTicks;
+        if (goldCost <= 0) return;
+        if (pendingHireGold <= 0 || clock > pendingHireExpires) {
+            pendingHireGold = goldCost;
+            pendingHireBaseTroops = nativeTroopsProduced;
+        } else {
+            pendingHireGold += goldCost;
+        }
+        pendingHireExpires = clock + HireSettlementTicks;
+    }
+
+    private int PendingHireGoldDebit(int clock)
+    {
+        return pendingHireGold > 0 && clock <= pendingHireExpires ? pendingHireGold : 0;
+    }
+
+    private void ObserveRegularHireRequest(int clock, int nativeTroopsProduced, int goldCost = 0)
+    {
+        if (!firstRegularHireObserved) {
+            if (!regularHireRequested || clock > regularHireWindowEnd)
+                regularHireBaseTroops = nativeTroopsProduced;
+            regularHireRequested = true;
+            regularHireWindowEnd = clock + HireSettlementTicks;
+        }
+        ObserveHireGoldDebit(clock, nativeTroopsProduced, goldCost);
     }
 
     private void ObserveRegularHireCompletion(int clock, int nativeTroopsProduced)
@@ -29,6 +49,11 @@ public sealed unsafe partial class Captain
         if (regularHireRequested && !firstRegularHireObserved &&
             clock <= regularHireWindowEnd && nativeTroopsProduced > regularHireBaseTroops)
             firstRegularHireObserved = true;
+        if (pendingHireGold > 0 && (clock > pendingHireExpires || nativeTroopsProduced > pendingHireBaseTroops)) {
+            pendingHireGold = 0;
+            pendingHireExpires = -1;
+            pendingHireBaseTroops = -1;
+        }
     }
 
     private void SurveyWorkforce(int tick,E.PlayStateReturnData* hud,Battlefield board,List<Building> own)
@@ -135,6 +160,23 @@ public sealed unsafe partial class Captain
         return hud == null ? UnitGoldCost(type) : UnitGoldCost(type, hud->laddermanCost, hud->eunuchCost);
     }
 
+    private static bool CopperSpendAllowed(string lord, bool paidSupplyActive, int gold, int pendingGoldDebits,
+        int cost, int operatingFloor = 0, bool allowEmergency = false)
+    {
+        if (lord != "The Copper Rider") return true;
+        int remaining = gold - pendingGoldDebits - Math.Max(0, cost);
+        if (allowEmergency) return remaining >= 0;
+        int floor = paidSupplyActive ? Math.Max(operatingFloor, WorkforceBudget.OperatingCashReserve) : operatingFloor;
+        return remaining >= floor;
+    }
+
+    private bool CopperCanSpend(E.PlayStateReturnData* hud, int cost, int operatingFloor = 0, bool allowEmergency = false)
+    {
+        if (frontierName != "The Copper Rider") return true;
+        return CopperSpendAllowed(frontierName, CopperPaidSupplyActive(hud), hud->gold,
+            PendingGoldDebits(hud->game_time), cost, operatingFloor, allowEmergency);
+    }
+
     private int CopperPaidSupplyReserve(E.PlayStateReturnData* hud)
     {
         if (!CopperPaidSupplyActive(hud)) return 0;
@@ -145,17 +187,22 @@ public sealed unsafe partial class Captain
         bool paidSupplyActive, int gold, int pendingGoldDebits, int unitGoldCost)
     {
         if (emergency || lord != "The Copper Rider" || !paidSupplyActive) return true;
-        return gold - pendingGoldDebits - unitGoldCost >= WorkforceBudget.OperatingCashReserve;
+        return CopperSpendAllowed(lord, true, gold, pendingGoldDebits, unitGoldCost, 0, false);
     }
 
     private bool RecruitFrontierUnit(int tick,E.PlayStateReturnData* hud,Enums.eChimps type,bool emergency=false)
     {
-        if (!CopperRegularHirePreservesPaidSupply(frontierName, emergency, CopperPaidSupplyActive(hud),
-            hud->gold, PendingGoldDebits(hud->game_time), UnitGoldCost(type, hud)))
+        bool paidSupplyActive = CopperPaidSupplyActive(hud);
+        int unitCost = frontierName == "The Copper Rider" ? UnitGoldCost(type, hud) : 0;
+        if (!CopperRegularHirePreservesPaidSupply(frontierName, emergency, paidSupplyActive,
+            hud->gold, PendingGoldDebits(hud->game_time), unitCost))
             return false;
-        if (!emergency && frontierName == "The Copper Rider" && !firstRegularHireObserved) {
+        if (frontierName == "The Copper Rider" && ((!emergency && !firstRegularHireObserved) || (paidSupplyActive && unitCost > 0))) {
             var score = GameWorld.ReadScore();
-            ObserveRegularHireRequest(hud->game_time, score.troops_produced[seat]);
+            if (!emergency)
+                ObserveRegularHireRequest(hud->game_time, score.troops_produced[seat], unitCost);
+            else
+                ObserveHireGoldDebit(hud->game_time, score.troops_produced[seat], unitCost);
         }
         playerOrders.Recruit(type,1);
         nextFrontierHire=hud->game_time+HireSettlementTicks;

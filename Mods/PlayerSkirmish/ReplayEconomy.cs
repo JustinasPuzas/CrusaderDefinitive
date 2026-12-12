@@ -30,7 +30,7 @@ public sealed unsafe partial class Captain
 
     private void RecordReplayGift(int otherSeat, int good, int quantity)
     {
-        if (economyClock < 0 || economyFailed || good <= 0 || good >= EconomyGoods) return;
+        if (economyClock < 0 || good <= 0 || good >= EconomyGoods) return;
         QueueReplayTrade("transfer", good, otherSeat, quantity, 0);
     }
 
@@ -68,6 +68,7 @@ public sealed unsafe partial class Captain
             if (clock <= request.Expires && request.GoldCost > 0)
                 debits += request.GoldCost;
         }
+        debits += PendingHireGoldDebit(clock);
         return debits;
     }
 
@@ -76,9 +77,9 @@ public sealed unsafe partial class Captain
     //   competing explanation in the gold-sum attribution, choosing at most one order per good.
     //   Market orders are credited only when a unique non-empty combination sums to goldDelta
     //   and no chosen good has a competing stock-matching transfer.
-    // - Transfers (which move no gold) are corroborated when unambiguous for their good and not
-    //   competing with a matched or ambiguous market order on the same good, even when an
-    //   unrelated pending market order fails its gold check on the same frame.
+    // - Transfers (which move no gold) are corroborated when unambiguous for their good and no
+    //   gold-compatible market assignment uses that good (if goldDelta != 0 has zero compatible
+    //   market explanations or exceeds the search cap, all pending market goods stay conservative).
     private static List<ReplayTrade> MatchSettledReplayTrades(IList<ReplayTrade> pending,
         int clock, bool continuous, bool monthChanged, int goldDelta, Func<int, int> stockDelta)
     {
@@ -113,15 +114,19 @@ public sealed unsafe partial class Captain
 
         int marketMatches = 0;
         List<ReplayTrade> winningMarket = null;
+        var marketUsedGoods = new HashSet<int>();
         if (marketByGood.Count > 0 && totalMarketCandidates <= 12)
         {
             var groups = new List<List<ReplayTrade>>(marketByGood.Values);
             var current = new List<ReplayTrade>(groups.Count);
-            SearchMarketSettlements(groups, 0, 0, goldDelta, current, ref marketMatches, ref winningMarket);
+            SearchMarketSettlements(groups, 0, 0, goldDelta, current, ref marketMatches, ref winningMarket, marketUsedGoods);
+            if (goldDelta != 0 && marketMatches == 0)
+                marketUsedGoods.UnionWith(marketByGood.Keys);
         }
         else if (marketByGood.Count > 0)
         {
             marketMatches = 2;
+            marketUsedGoods.UnionWith(marketByGood.Keys);
         }
 
         if (marketMatches == 1 && winningMarket != null)
@@ -136,7 +141,7 @@ public sealed unsafe partial class Captain
 
         foreach (var entry in transferByGood)
         {
-            if (entry.Value.Count == 1 && !marketByGood.ContainsKey(entry.Key))
+            if (entry.Value.Count == 1 && !marketUsedGoods.Contains(entry.Key))
                 settled.Add(entry.Value[0]);
         }
 
@@ -144,25 +149,26 @@ public sealed unsafe partial class Captain
     }
 
     private static void SearchMarketSettlements(List<List<ReplayTrade>> groups, int index,
-        int sum, int goldDelta, List<ReplayTrade> current, ref int matches, ref List<ReplayTrade> winning)
+        int sum, int goldDelta, List<ReplayTrade> current, ref int matches,
+        ref List<ReplayTrade> winning, HashSet<int> usedGoods)
     {
-        if (matches > 1) return;
         if (index == groups.Count)
         {
             if (current.Count > 0 && sum == goldDelta)
             {
                 matches++;
                 if (matches == 1) winning = new List<ReplayTrade>(current);
+                for (int i = 0; i < current.Count; i++) usedGoods.Add(current[i].Good);
             }
             return;
         }
-        SearchMarketSettlements(groups, index + 1, sum, goldDelta, current, ref matches, ref winning);
+        SearchMarketSettlements(groups, index + 1, sum, goldDelta, current, ref matches, ref winning, usedGoods);
         var group = groups[index];
-        for (int i = 0; i < group.Count && matches <= 1; i++)
+        for (int i = 0; i < group.Count; i++)
         {
             current.Add(group[i]);
             SearchMarketSettlements(groups, index + 1, sum + group[i].QuotedGold, goldDelta,
-                current, ref matches, ref winning);
+                current, ref matches, ref winning, usedGoods);
             current.RemoveAt(current.Count - 1);
         }
     }
@@ -182,7 +188,7 @@ public sealed unsafe partial class Captain
             ReplayTrade match = settled[i];
             bool gift = match.Kind == "transfer";
             if (match.Kind == "buy" && frontierName != null) ObserveProvisionPurchase(match.Good, hud->game_time);
-            if (recordMatch)
+            if (recordMatch && !economyFailed)
                 economyLedger.Add(TradeEvidence(match, hud->game_time, gift ? "dispatched" : "observed",
                     Math.Abs(hud->resources[match.Good] - priorStocks[match.Good]), gift ? (int?)null : match.QuotedGold));
             pendingTrades.Remove(match);
@@ -191,50 +197,50 @@ public sealed unsafe partial class Captain
         {
             ReplayTrade trade = pendingTrades[i];
             if (continuous && !monthChanged && hud->game_time - trade.Issued < TradeObservationWindow) { i++; continue; }
-            if (recordMatch) economyLedger.Add(TradeEvidence(trade, trade.Issued, "requested", null, null));
+            if (recordMatch && !economyFailed) economyLedger.Add(TradeEvidence(trade, trade.Issued, "requested", null, null));
             pendingTrades.RemoveAt(i);
         }
     }
 
     internal void ObserveReplayEconomy(E.PlayStateReturnData* hud, bool forceSample = false)
     {
-        if ((!recordMatch && frontierName==null) || economyFailed || hud == null) return;
+        if ((!recordMatch && frontierName==null) || hud == null) return;
+        bool first = economyClock < 0;
+        int clock = hud->game_time;
+        if (clock < economyClock || (clock == economyClock && (!forceSample || clock == sampleClock || economyFailed))) return;
+        bool monthChanged = !first && (economyMonth != hud->month || economyYear != hud->year);
+        bool taxChanged = !first && economyTax != hud->tax_rate;
+        if (clock != economyClock)
+        {
+            if (first) playerOrders.TradeSubmitted = RecordMarketOrder;
+            else
+            {
+                int goldDelta = hud->gold - economyGold;
+                int foodDelta = hud->total_food - priorFood;
+                observedGoldIn += Math.Max(0, goldDelta);
+                observedGoldOut += Math.Max(0, -goldDelta);
+                observedFoodIn += Math.Max(0, foodDelta);
+                observedFoodOut += Math.Max(0, -foodDelta);
+                SettleReplayOrders(hud, monthChanged);
+            }
+            for (int i = 0; i < EconomyGoods; i++)
+            {
+                priorStocks[i] = hud->resources[i];
+                buyAmounts[i] = hud->trade_buy_amounts[i];
+                sellAmounts[i] = hud->trade_sell_amounts[i];
+                buyPrices[i] = hud->trade_buy_costs[i];
+                sellPrices[i] = hud->trade_sell_costs[i];
+            }
+            economyClock = clock;
+            economyGold = hud->gold;
+            priorFood = hud->total_food;
+            economyMonth = hud->month;
+            economyYear = hud->year;
+            economyTax = hud->tax_rate;
+        }
+        if (!recordMatch || economyFailed || !first && !forceSample && !monthChanged && !taxChanged && clock - sampleClock < EconomySampleInterval) return;
         try
         {
-            bool first = economyClock < 0;
-            int clock = hud->game_time;
-            if (clock < economyClock || (clock == economyClock && (!forceSample || clock == sampleClock))) return;
-            bool monthChanged = !first && (economyMonth != hud->month || economyYear != hud->year);
-            bool taxChanged = !first && economyTax != hud->tax_rate;
-            if (clock != economyClock)
-            {
-                if (first) playerOrders.TradeSubmitted = RecordMarketOrder;
-                else
-                {
-                    int goldDelta = hud->gold - economyGold;
-                    int foodDelta = hud->total_food - priorFood;
-                    observedGoldIn += Math.Max(0, goldDelta);
-                    observedGoldOut += Math.Max(0, -goldDelta);
-                    observedFoodIn += Math.Max(0, foodDelta);
-                    observedFoodOut += Math.Max(0, -foodDelta);
-                    SettleReplayOrders(hud, monthChanged);
-                }
-                for (int i = 0; i < EconomyGoods; i++)
-                {
-                    priorStocks[i] = hud->resources[i];
-                    buyAmounts[i] = hud->trade_buy_amounts[i];
-                    sellAmounts[i] = hud->trade_sell_amounts[i];
-                    buyPrices[i] = hud->trade_buy_costs[i];
-                    sellPrices[i] = hud->trade_sell_costs[i];
-                }
-                economyClock = clock;
-                economyGold = hud->gold;
-                priorFood = hud->total_food;
-                economyMonth = hud->month;
-                economyYear = hud->year;
-                economyTax = hud->tax_rate;
-            }
-            if (!recordMatch || !first && !forceSample && !monthChanged && !taxChanged && clock - sampleClock < EconomySampleInterval) return;
             var score = GameWorld.ReadScore();
             var counters = ReplayCounters(&score, seat);
             economySamples.Add(new { tick = clock, seat, year = economyYear, month = economyMonth,
@@ -254,7 +260,6 @@ public sealed unsafe partial class Captain
         catch (Exception error)
         {
             economyFailed = true;
-            playerOrders.TradeSubmitted = null;
             Console.Error.WriteLine("Economy recording stopped: " + error.Message);
         }
     }

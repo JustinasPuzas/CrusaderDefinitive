@@ -313,9 +313,7 @@ public sealed unsafe partial class Captain
         if(Count(counts,9)==0 || Count(counts,11)==0)return false;
         if(hud->resources[(int)Enums.Goods.STORED_SPEARS]==0) {
             if(Count(counts,26)==0)return false;
-            int paidReserve=CopperPaidSupplyReserve(hud);
-            if(paidReserve>0 && hud->gold-hud->trade_buy_costs[(int)Enums.Goods.STORED_SPEARS]<paidReserve)return false;
-            playerOrders.Buy(Enums.Goods.STORED_SPEARS);return true;
+            return TryBuyFrontierGoods(hud,Enums.Goods.STORED_SPEARS);
         }
         return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_SPEARMAN);
     }

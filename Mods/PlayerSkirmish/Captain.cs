@@ -371,9 +371,15 @@ public sealed unsafe partial class Captain
         ObserveCopperRecruitPlacement(hud,board);
         if(frontierName!=null) {
             ObserveReplayEconomy(hud);
-            if(frontierName=="The Copper Rider" && regularHireRequested && !firstRegularHireObserved && hud->game_time<=regularHireWindowEnd) {
-                var score=GameWorld.ReadScore();
-                ObserveRegularHireCompletion(hud->game_time,score.troops_produced[seat]);
+            if(frontierName=="The Copper Rider") {
+                bool awaitFirst=regularHireRequested && !firstRegularHireObserved && hud->game_time<=regularHireWindowEnd;
+                bool awaitDebit=pendingHireGold>0 && hud->game_time<=pendingHireExpires;
+                if(awaitFirst || awaitDebit) {
+                    var score=GameWorld.ReadScore();
+                    ObserveRegularHireCompletion(hud->game_time,score.troops_produced[seat]);
+                } else if(pendingHireGold>0 && hud->game_time>pendingHireExpires) {
+                    ObserveRegularHireCompletion(hud->game_time,pendingHireBaseTroops);
+                }
             }
         }
         if(peaceActive && hud->game_time>=peaceEndClock) {

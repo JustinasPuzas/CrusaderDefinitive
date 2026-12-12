@@ -97,10 +97,7 @@ public sealed unsafe partial class Captain
     {
         if (!CopperTimberBuildAllowed(plan, hud)) return false;
         int goldCost = frontierName == "The Copper Rider" ? MapperGoldCost(plan.Building.Mapper) : 0;
-        if (goldCost > 0) {
-            int paidReserve = CopperPaidSupplyReserve(hud);
-            if (paidReserve > 0 && hud->gold - goldCost < paidReserve) return false;
-        }
+        if (goldCost > 0 && !CopperCanSpend(hud, goldCost)) return false;
         // The human build menu calls the same managed availability check.
         bool permitted = E.IsMapperAvailable((int)plan.Building.Mapper);
         var recruitTrace = TraceCopperRecruitPlacement(plan,hud,own,board,x,y,permitted);

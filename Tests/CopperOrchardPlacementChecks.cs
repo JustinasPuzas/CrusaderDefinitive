@@ -485,9 +485,46 @@ public sealed unsafe partial class Captain
             ShouldBuyFrontierBread("The Copper Rider",false,99,80,95,1000) &&
             !ShouldBuyFrontierBread("The Copper Rider",false,100,80,95,1000) &&
             !ShouldBuyFrontierBread("The Copper Rider",false,80,80,95,200) &&
+            !ShouldBuyFrontierBread("The Copper Rider",false,50,80,50,201,40,0) &&
+            !ShouldBuyFrontierBread("The Copper Rider",false,50,80,50,239,40,0) &&
+            ShouldBuyFrontierBread("The Copper Rider",false,50,80,50,240,40,0) &&
+            !ShouldBuyFrontierBread("The Copper Rider",false,50,80,50,260,40,40) &&
+            ShouldBuyFrontierBread("The Copper Rider",false,50,80,50,280,40,40) &&
+            ShouldBuyFrontierBread("The Copper Rider",false,19,80,50,120,40,0) &&
+            ShouldBuyFrontierBread("The Copper Rider",false,19,80,50,40,40,0) &&
+            !ShouldBuyFrontierBread("The Copper Rider",false,19,80,50,50,40,20) &&
             !ShouldBuyFrontierBread("The Copper Rider",true,80,80,95,1000) &&
-            !ShouldBuyFrontierBread("Bellfounder",false,80,80,95,1000),
-            "buy Copper bread past 80 food up to population + 5 while respecting cash and granary gates");
+            !ShouldBuyFrontierBread("Bellfounder",false,80,80,95,1000) &&
+            ShouldBuyFrontierBread("Bellfounder",false,30,80,50,201,40,0),
+            "buy Copper bread past 80 food up to population + 5 with post-debit cash floor, pending debits and emergency policy");
+        // QA Finding 1 (Bram #2920) end-to-end: at 201 gold, 50 food, pop 50, 2 recent bread receipts
+        // and staffed zero-delivery orchard, operating bread order must be blocked so gold stays >= 200.
+        var capBread = CreateTestCaptain("The Copper Rider");
+        capBread.counts[19] = 1; capBread.counts[26] = 1; capBread.counts[10] = 1;
+        capBread.workforce.Observe(3, 0, 1, 1);
+        capBread.workforce.Observe(32, 0, 1, 1);
+        capBread.previousFoodBuy = 71802; capBread.lastFoodBuy = 71902;
+        var breadHud = default(E.PlayStateReturnData);
+        breadHud.game_time = 72001; breadHud.gold = 201; breadHud.population = 50; breadHud.total_food = 50;
+        breadHud.trade_buy_costs[(int)Enums.Goods.STORED_FOOD_BREAD] = 40;
+        breadHud.trade_buy_costs[(int)Enums.Goods.STORED_FOOD_ALE] = 100;
+        CheckOrchard(capBread.FrontierFoodServed(&breadHud) &&
+            !ShouldBuyFrontierBread(capBread.frontierName, false, breadHud.total_food, 80, breadHud.population,
+                breadHud.gold, GoodBuyQuote(&breadHud, Enums.Goods.STORED_FOOD_BREAD), capBread.PendingGoldDebits(breadHud.game_time)) &&
+            !capBread.TryBuyFrontierGoods(&breadHud, Enums.Goods.STORED_FOOD_BREAD,
+                FrontierBreadBudget(capBread.frontierName, breadHud.total_food, breadHud.population), false) &&
+            capBread.FrontierFoodServed(&breadHud) &&
+            capBread.workforce.MayHireRegular(24, 0, true, capBread.FrontierFoodServed(&breadHud)),
+            "block Copper operating bread order at 201 gold so paid food service stays true for ordinary recruitment");
+        // At 240 gold with 0 pending debits bread is allowed (240 - 40 = 200); with a pending 100g ale order at 330g it is blocked.
+        breadHud.gold = 240;
+        CheckOrchard(capBread.CopperCanSpend(&breadHud, 40, 200, false),
+            "allow Copper operating bread at exact 240 gold leaving 200 operating reserve");
+        breadHud.gold = 330;
+        capBread.pendingTrades.Add(new ReplayTrade { Kind="buy", Issued=72001, Good=(int)Enums.Goods.STORED_FOOD_ALE, Quantity=5, QuotedGold=-100 });
+        CheckOrchard(!capBread.TryBuyFrontierGoods(&breadHud, Enums.Goods.STORED_FOOD_BREAD, 200, false),
+            "account for same-tick pending ale debit before submitting Copper operating bread order");
+        capBread.pendingTrades.Clear();
         CheckOrchard(!FoodSupplyServed("The Copper Rider",true,true,true,true,10000,-1,-1,1000,80,95) &&
             FoodSupplyServed("The Copper Rider",true,true,true,true,10000,-1,-1,1000,95,95),
             "require food >= population when Copper local deliveries stall");
@@ -561,14 +598,17 @@ public sealed unsafe partial class Captain
             !ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,false,true,46,985,64,56) &&
             !ShouldBuyFrontierWood("The Copper Rider",false,true,true,false,true,false,19,985,64,56),
             "recover Copper wood stock up to 46 only after woodcutters have delivered and either stall or enter protected window");
-        CheckOrchard(!ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,39,220,64,56) &&
-            ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,39,221,64,56) &&
-            !ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,40,250,64,56) &&
-            ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,40,251,64,56) &&
+        CheckOrchard(!ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,39,219,64,56) &&
+            ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,39,220,64,56) &&
+            !ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,39,240,64,56,false,20,21) &&
+            ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,39,240,64,56,false,20,20) &&
+            !ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,40,249,64,56) &&
+            ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,40,250,64,56) &&
             !ShouldBuyFrontierWood("The Copper Rider",false,true,true,true,true,false,19,985,55,56) &&
             !ShouldBuyFrontierWood("The Copper Rider",false,false,true,true,true,false,19,985,64,56) &&
-            ShouldBuyFrontierWood("The Copper Rider",true,true,false,false,false,false,4,30,10,20),
-            "enforce Copper wood recovery cash, food-priority, stockpile and missing-granary guards");
+            ShouldBuyFrontierWood("The Copper Rider",true,true,false,false,false,false,4,30,10,20) &&
+            !ShouldBuyFrontierWood("The Copper Rider",true,true,false,false,false,false,4,30,10,20,false,20,20),
+            "enforce Copper wood recovery post-debit cash, pending-debit, food-priority, stockpile and missing-granary guards");
         CheckOrchard(!ShouldBuyFrontierWood("The Bellfounder",false,true,true,true,true,true,19,985,64,56,true) &&
             !ShouldBuyFrontierWood("Bellfounder",false,true,true,true,true,true,34,985,64,56,true) &&
             ShouldBuyFrontierWood("The Bellfounder",false,true,true,true,true,true,14,301,64,56,true) &&
@@ -902,6 +942,91 @@ public sealed unsafe partial class Captain
             CopperRegularHirePreservesPaidSupply(cap.frontierName, false, false, 200, 0, 75),
             "do not impose paid-supply 200-gold hire cap when local food delivery already serves Copper");
 
+        // QA Finding 2 (Bram #2920): stalled local orchard with food == pop (50) and 230 gold
+        // must keep paid-supply cash reserve active through the haul stall and reject 75g Arab bowman.
+        var capStall = CreateTestCaptain("The Copper Rider");
+        capStall.SetPeaceMinutes(30);
+        capStall.peaceActive = false;
+        capStall.counts[8] = 1; capStall.counts[19] = 1; capStall.counts[26] = 1; capStall.counts[10] = 1;
+        capStall.counts[3] = 2; capStall.counts[32] = 4;
+        capStall.workforce.Observe(3, 0, 1, 1);
+        capStall.workforce.Observe(32, 0, 1, 1);
+        capStall.timberOutput.Observe(69000, 100, true);
+        capStall.timberOutput.Observe(71500, 108, true); // fresh timber
+        capStall.foodOutput.Observe(68000, 40, true);
+        capStall.foodOutput.Observe(69000, 44, true); // prior output, stalled by 72,001
+        capStall.previousFoodBuy = 71802;
+        capStall.lastFoodBuy = 71902;
+        var stallHud = default(E.PlayStateReturnData);
+        stallHud.game_time = 72001;
+        stallHud.gold = 230;
+        stallHud.population = 50;
+        stallHud.total_food = 50;
+        stallHud.resources[2] = 60;
+        stallHud.peasants_available_for_troops = 24;
+        stallHud.trade_buy_costs[(int)Enums.Goods.STORED_FOOD_BREAD] = 40;
+        stallHud.trade_buy_costs[(int)Enums.Goods.STORED_WOOD_PLANKS] = 20;
+        CheckOrchard(capStall.foodOutput.Stalled(72001) &&
+            capStall.CopperPaidSupplyActive(&stallHud) &&
+            capStall.CopperPaidSupplyReserve(&stallHud) == 200 &&
+            !capStall.RecruitFrontierUnit(72000, &stallHud, Enums.eChimps.CHIMP_TYPE_ARAB_BOW),
+            "keep Copper paid-supply cash guard active during local food haul stall even when stock == population");
+        // Replenishing stock above population (50 -> 55) while orchard remains stalled must NOT disable the guard.
+        stallHud.total_food = 55;
+        CheckOrchard(capStall.CopperPaidSupplyActive(&stallHud) &&
+            !capStall.RecruitFrontierUnit(72000, &stallHud, Enums.eChimps.CHIMP_TYPE_ARAB_BOW),
+            "keep Copper paid-supply cash guard active after bread replenishment while local orchard remains stalled");
+        // At 275 gold, 75g Arab bowman is allowed and its unsettled hire debit must guard concurrent spending through settlement.
+        stallHud.gold = 275;
+        CheckOrchard(CopperRegularHirePreservesPaidSupply(capStall.frontierName, false, capStall.CopperPaidSupplyActive(&stallHud),
+            stallHud.gold, capStall.PendingGoldDebits(stallHud.game_time), UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW, &stallHud)),
+            "approve 75-gold hire at 275 gold during food haul stall");
+        capStall.ObserveRegularHireRequest(72001, 0, UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW, &stallHud));
+        CheckOrchard(capStall.PendingGoldDebits(72001) == 75 &&
+            capStall.CopperPaidSupplyReserve(&stallHud) == 275 &&
+            !capStall.TryBuyFrontierGoods(&stallHud, Enums.Goods.STORED_FOOD_BREAD, 200, false) &&
+            !capStall.TryBuyFrontierGoods(&stallHud, Enums.Goods.STORED_WOOD_PLANKS, 200, false) &&
+            !capStall.TryFrontierSettlementBuild(new Plan("inn", 1, 30), 72001, &stallHud, new List<Building>(), null, 648, 445, "inn during pending hire") &&
+            !capStall.RecruitFrontierUnit(72001, &stallHud, Enums.eChimps.CHIMP_TYPE_ARAB_SLINGER),
+            "include unsettled regular hire gold cost in PendingGoldDebits to guard concurrent spending through settlement");
+        stallHud.game_time = 72002;
+        stallHud.gold -= 75;
+        stallHud.peasants_available_for_troops -= 1;
+        capStall.ObserveRegularHireCompletion(72002, 1);
+        CheckOrchard(capStall.firstRegularHireObserved && capStall.PendingGoldDebits(72002) == 0 &&
+            stallHud.gold == 200 && capStall.FrontierFoodServed(&stallHud) &&
+            capStall.workforce.MayHireRegular(stallHud.peasants_available_for_troops, 0,
+                capStall.FrontierTimberServed(&stallHud), capStall.FrontierFoodServed(&stallHud)),
+            "clear pending hire gold debit on native settlement while keeping paid food service and workforce intact");
+        // Fresh local food output resumes -> stall guard releases cleanly (and stalled timber with wood >= 40 also activates guard).
+        capStall.foodOutput.Observe(72100, 48, true);
+        stallHud.game_time = 72101;
+        CheckOrchard(!capStall.CopperPaidSupplyActive(&stallHud) && capStall.CopperPaidSupplyReserve(&stallHud) == 0,
+            "release paid-supply cash guard once fresh local food and timber output both resume");
+        stallHud.game_time = 74001; // timberOutput last at 71,500 -> stalled despite wood == 60
+        CheckOrchard(capStall.timberOutput.Stalled(74001) && capStall.CopperPaidSupplyActive(&stallHud) &&
+            capStall.CopperPaidSupplyReserve(&stallHud) == 200,
+            "keep paid-supply cash guard active during a local timber haul stall even when wood >= 40");
+
+        // Maintainability resilience: a replay recording failure (economyFailed=true) must not disable live
+        // PendingGoldDebits or ObserveProvisionPurchase settlement tracking.
+        var capResilient = CreateTestCaptain("The Copper Rider");
+        capResilient.recordMatch = true;
+        capResilient.economyFailed = true;
+        var rhud = default(E.PlayStateReturnData);
+        rhud.game_time = 1000; rhud.gold = 500; rhud.resources[10] = 40;
+        rhud.trade_buy_amounts[10] = 5; rhud.trade_buy_costs[10] = 40;
+        capResilient.ObserveReplayEconomy(&rhud);
+        capResilient.RecordMarketOrder(Enums.Goods.STORED_FOOD_BREAD, true);
+        CheckOrchard(capResilient.playerOrders.TradeSubmitted != null &&
+            capResilient.PendingGoldDebits(1000) == 40,
+            "keep live TradeSubmitted callback and PendingGoldDebits working even if replay sample recording fails");
+        rhud.game_time = 1001; rhud.gold = 460; rhud.resources[10] = 45;
+        capResilient.ObserveReplayEconomy(&rhud);
+        CheckOrchard(capResilient.lastFoodBuy == 1001 && capResilient.PendingGoldDebits(1001) == 0 &&
+            capResilient.economyLedger.Count == 0,
+            "settle live provision receipts after replay recording failure without writing partial replay ledger");
+
         // Other Frontier lords (Bellfounder) remain completely unaffected.
         var capBell = CreateTestCaptain("The Bellfounder");
         capBell.counts[19] = 1; capBell.counts[26] = 1;
@@ -1053,7 +1178,8 @@ public sealed unsafe partial class Captain
             MatchSettledReplayTrades(dupBreadAndDistinctWood, 102, true, false, -60,
                 g => (g == 10 || g == 2) ? 5 : 0).Count == 0,
             "allow a uniquely priced distinct-good order while rejecting ambiguous duplicate-good sums");
-        // Same-good transfer vs market sell conflict rejected at both +30 and 0, without dropping unrelated stone transfer.
+        // Same-good transfer vs market sell conflict: rejected at +30 (compatible sale) and +50 (unexplained
+        // non-zero goldDelta), confirmed at 0 (zero goldDelta excludes the +30 sale), always keeping stone transfer.
         var sameGoodConflictWithStone = new List<ReplayTrade> {
             new ReplayTrade { Kind="transfer", Issued=100, Good=9, OtherSeat=2, Quantity=3, QuotedGold=0 },
             new ReplayTrade { Kind="sell", Issued=100, Good=9, Quantity=3, QuotedGold=30 },
@@ -1061,11 +1187,14 @@ public sealed unsafe partial class Captain
         };
         var conflictAt30 = MatchSettledReplayTrades(sameGoodConflictWithStone, 101, true, false, 30,
             g => g == 9 ? -3 : g == 4 ? -5 : 0);
-        var conflictAt0 = MatchSettledReplayTrades(sameGoodConflictWithStone, 101, true, false, 0,
+        var conflictAt50 = MatchSettledReplayTrades(sameGoodConflictWithStone, 101, true, false, 50,
+            g => g == 9 ? -3 : g == 4 ? -5 : 0);
+        var excludedAt0 = MatchSettledReplayTrades(sameGoodConflictWithStone, 101, true, false, 0,
             g => g == 9 ? -3 : g == 4 ? -5 : 0);
         CheckOrchard(conflictAt30.Count == 1 && conflictAt30[0].Good == 4 &&
-            conflictAt0.Count == 1 && conflictAt0[0].Good == 4,
-            "reject same-good transfer/market conflicts while preserving unrelated unambiguous transfers");
+            conflictAt50.Count == 1 && conflictAt50[0].Good == 4 &&
+            excludedAt0.Count == 2 && excludedAt0.All(t => t.Kind == "transfer"),
+            "reject same-good transfer/market conflicts when the sale is compatible or gold is confounded, confirm when excluded");
         // Distinct-good transfer + matching market buy settle together cleanly; multiple transfers survive failed bread buy.
         var giftAndValidBuy = new List<ReplayTrade> {
             new ReplayTrade { Kind="transfer", Issued=100, Good=9, OtherSeat=2, Quantity=3, QuotedGold=0 },
@@ -1083,6 +1212,39 @@ public sealed unsafe partial class Captain
             g => g == 9 ? -3 : g == 4 ? -5 : g == 10 ? 5 : 0);
         CheckOrchard(twoGiftsSettled.Count == 2 && twoGiftsSettled.All(t => t.Kind == "transfer"),
             "preserve multiple distinct-good transfers when an unrelated market buy fails its gold check");
+        // QA Finding 3 (Bram #2920): 5-wood gift + 5-wood sale (+20) + 5-bread buy (-40) at goldDelta=-40
+        // uniquely corroborates both the bread buy and the wood gift because gold attribution rules out the wood sale.
+        var giftWithExcludedSale = new List<ReplayTrade> {
+            new ReplayTrade { Kind="transfer", Issued=100, Good=2, OtherSeat=2, Quantity=5, QuotedGold=0 },
+            new ReplayTrade { Kind="sell", Issued=100, Good=2, Quantity=5, QuotedGold=20 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 }
+        };
+        var excludedSaleSettled = MatchSettledReplayTrades(giftWithExcludedSale, 101, true, false, -40,
+            g => g == 2 ? -5 : g == 10 ? 5 : 0);
+        CheckOrchard(excludedSaleSettled.Count == 2 &&
+            excludedSaleSettled.Any(t => t.Kind == "buy" && t.Good == 10) &&
+            excludedSaleSettled.Any(t => t.Kind == "transfer" && t.Good == 2),
+            "confirm transfer when gold attribution rules out its same-good market competitor");
+        // Retaining ambiguity: if a second compatible market assignment (+20 wood sell + -60 stone buy == -40)
+        // uses wood, suppress both the ambiguous market orders AND the competing wood transfer.
+        var giftWithCompetingCombo = new List<ReplayTrade> {
+            new ReplayTrade { Kind="transfer", Issued=100, Good=2, OtherSeat=2, Quantity=5, QuotedGold=0 },
+            new ReplayTrade { Kind="sell", Issued=100, Good=2, Quantity=5, QuotedGold=20 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-40 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=4, Quantity=5, QuotedGold=-60 }
+        };
+        CheckOrchard(MatchSettledReplayTrades(giftWithCompetingCombo, 101, true, false, -40,
+            g => g == 2 ? -5 : (g == 10 || g == 4) ? 5 : 0).Count == 0,
+            "suppress transfer when any compatible market assignment uses its same-good competitor");
+        // Zero-sum market cancellation (+20 wood sell + -20 bread buy == 0) competes with wood transfer at goldDelta=0.
+        var giftWithZeroSumPair = new List<ReplayTrade> {
+            new ReplayTrade { Kind="transfer", Issued=100, Good=2, OtherSeat=2, Quantity=5, QuotedGold=0 },
+            new ReplayTrade { Kind="sell", Issued=100, Good=2, Quantity=5, QuotedGold=20 },
+            new ReplayTrade { Kind="buy", Issued=100, Good=10, Quantity=5, QuotedGold=-20 }
+        };
+        CheckOrchard(MatchSettledReplayTrades(giftWithZeroSumPair, 101, true, false, 0,
+            g => g == 2 ? -5 : g == 10 ? 5 : 0).Count == 0,
+            "suppress transfer and market orders when a zero-sum market pair competes at goldDelta 0");
     }
 
     private static Captain CreateTestCaptain(string lord)

@@ -635,8 +635,10 @@ public sealed unsafe partial class Captain
         var good=Enums.Goods.STORED_WOOD_PLANKS;
         int stock=hud->resources[(int)good], pads=Count(counts,10);
         int price=hud->trade_buy_costs[(int)good], amount=hud->trade_buy_amounts[(int)good];
-        if (!timberImport.MayRequest(hud->game_time,lastWoodBuy,stock,pads,hud->gold,
+        int availableGold = frontierName == "The Copper Rider" ? hud->gold - PendingGoldDebits(hud->game_time) : hud->gold;
+        if (!timberImport.MayRequest(hud->game_time,lastWoodBuy,stock,pads,availableGold,
             price,amount,FrontierWoodReserve)) return false;
+        if (!CopperCanSpend(hud, price, WorkforceBudget.OperatingCashReserve)) return false;
 
         timberImport.Requested(hud->game_time,stock,pads);
         playerOrders.Buy(good);
@@ -666,20 +668,24 @@ public sealed unsafe partial class Captain
         return foodStaffed && delivered && (!stalled || totalFood >= Math.Max(25,population));
     }
 
-    private static bool CopperReliesOnPaidSupply(string lord,bool timberStaffed,bool timberDelivered,bool timberStalled,int wood,
-        bool foodStaffed,bool foodDelivered,bool foodStalled,int totalFood,int population)
+    private static bool CopperReliesOnPaidSupply(string lord,bool timberStaffed,bool timberDelivered,bool timberStalled,
+        bool foodStaffed,bool foodDelivered,bool foodStalled)
     {
         if (lord != "The Copper Rider") return false;
-        return !LocalFoodServed(foodStaffed,foodDelivered,foodStalled,totalFood,population) ||
-            !LocalTimberServed(timberStaffed,timberDelivered,timberStalled,wood);
+        // Keep the paid-supply operating cash reserve active whenever local food or timber
+        // is not actively flowing (unstaffed, zero deliveries, or stalled in a haul gap),
+        // even if temporary stock replenishment lifts stock to or above population.
+        bool freshLocalFood = foodStaffed && foodDelivered && !foodStalled;
+        bool freshLocalTimber = timberStaffed && timberDelivered && !timberStalled;
+        return !freshLocalFood || !freshLocalTimber;
     }
 
     private bool CopperPaidSupplyActive(E.PlayStateReturnData* hud)
     {
         if (frontierName != "The Copper Rider") return false;
         return CopperReliesOnPaidSupply(frontierName,
-            workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),hud->resources[2],
-            workforce.FoodStaffed,foodOutput.Delivered,foodOutput.Stalled(hud->game_time),hud->total_food,hud->population);
+            workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),
+            workforce.FoodStaffed,foodOutput.Delivered,foodOutput.Stalled(hud->game_time));
     }
 
     private bool FrontierTimberServed(E.PlayStateReturnData* hud)
