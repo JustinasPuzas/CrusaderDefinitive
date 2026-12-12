@@ -8,12 +8,28 @@ import sys
 import time
 
 from lobby_sync import (
-    SYNC, apply_pack, atomic, child, prepare, prepare_locked,
+    REJOIN_ACK_FILE, REJOIN_FILE, REJOIN_SESSION_FILE, SYNC,
+    apply_pack, atomic, child, clear_launch_reservation_locked,
+    prepare, prepare_locked, read_rejoin_ack, reserve_launch_locked,
     restore_matching_session, session_matches,
 )
 from manager import Installation, exclusive, require_closed
 
 _DEFAULT_PREPARE = prepare
+STARTUP_TIMEOUT = 120
+STARTUP_POLL = 0.25
+
+
+def _clear_own_reservation(install, token):
+    for attempt in range(20):
+        try:
+            with exclusive(install.profile):
+                clear_launch_reservation_locked(install, expected_token=token)
+            return
+        except ValueError as error:
+            if attempt == 19 or "Another mod operation" not in str(error):
+                raise
+            time.sleep(0.1)
 
 
 def _restore_own_session(install, session, *, cleanup_files=()):
@@ -66,9 +82,12 @@ def main():
     try:
         wait_for_game(args.pid, 120000)
         session = apply_pack(install, archive, args.hash, check_closed=require_closed)
+        session_record = json.loads(session)
+        token = session_record["token"]
         folder = install.game / SYNC
-        started = folder / "rejoin-process.txt"
-        rejoin = folder / "rejoin.txt"
+        started = folder / REJOIN_ACK_FILE
+        rejoin = folder / REJOIN_FILE
+        rejoin_session = folder / REJOIN_SESSION_FILE
         try:
             with exclusive(install.profile):
                 if not session_matches(install, session):
@@ -79,31 +98,39 @@ def main():
                     prepare(install)
                 if not session_matches(install, session):
                     raise ValueError("Lobby session changed before Crusader started.")
-                offer = "wide-offer.txt" if json.loads(session).get("scenario") else "offer.txt"
+                offer = "wide-offer.txt" if session_record.get("scenario") else "offer.txt"
                 signature = (folder / offer).read_text(encoding="utf-8").splitlines()[0]
                 if signature != args.hash:
                     raise ValueError("The installed mods differ from the host's offer.")
                 started.unlink(missing_ok=True)
                 atomic(rejoin, str(args.lobby).encode())
-                # Launch via Steam while holding exclusive(profile) so Restore or another helper
-                # cannot remove the overlay or replace rejoin.txt before launch handoff completes.
+                atomic(rejoin_session, token.encode("ascii"))
+                reserve_launch_locked(install, token, args.lobby, ttl=STARTUP_TIMEOUT + 10)
+                # Hold exclusive(profile) and the session-bound launch reservation so Restore
+                # or another helper cannot modify the overlay or rejoin markers before Crusader
+                # acknowledges this exact session token.
                 import os
                 os.startfile("steam://rungameid/3024040")
-            deadline = time.monotonic() + 120
-            while time.monotonic() < deadline:
+            pid = None
+            deadline = time.monotonic() + STARTUP_TIMEOUT
+            while True:
+                pid = read_rejoin_ack(folder, args.lobby, token)
+                if pid is not None:
+                    break
                 if not session_matches(install, session):
                     return
-                if started.is_file():
-                    text = started.read_text(encoding="utf-8-sig").split()
-                    if len(text) == 2 and text[0] == str(args.lobby):
-                        pid = int(text[1])
-                        break
-                time.sleep(0.25)
-            else:
-                raise ValueError("Steam did not start the synced game in time. "
-                                 "Close Crusader and use Restore my mods in the loader.")
+                if time.monotonic() >= deadline:
+                    with exclusive(install.profile):
+                        pid = read_rejoin_ack(folder, args.lobby, token)
+                        if pid is not None:
+                            clear_launch_reservation_locked(install, expected_token=token)
+                            break
+                    raise ValueError("Steam did not start the synced game in time. "
+                                     "Close Crusader and use Restore my mods in the loader.")
+                time.sleep(STARTUP_POLL)
+            _clear_own_reservation(install, token)
         except Exception:
-            _restore_own_session(install, session, cleanup_files=(rejoin,))
+            _restore_own_session(install, session, cleanup_files=(rejoin, rejoin_session))
             raise
         # Restore only this session. A second lobby may restart this process and
         # hand off to its own helper before the first helper wakes up.

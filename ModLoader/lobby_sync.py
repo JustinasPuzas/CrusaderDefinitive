@@ -1,5 +1,6 @@
 """Prepare a reproducible lobby pack and temporarily activate it on a guest PC."""
 from collections import namedtuple
+import ctypes
 import hashlib
 import json
 import os
@@ -25,6 +26,11 @@ from packages import LIBRARY, ROOT, LORD_EXTENSIONS, library, safe_parts
 
 BRIDGE = "CrusaderLobbySync.dll"
 SYNC = LOBBY_SESSION_FILE.parent
+REJOIN_FILE = "rejoin.txt"
+REJOIN_SESSION_FILE = "rejoin-session.txt"
+REJOIN_ACK_FILE = "rejoin-process.txt"
+LAUNCH_RESERVATION_FILE = "launch-reservation.json"
+OFFER_FILES = ("out.zip", "offer.txt", "wide.zip", "wide-offer.txt", "wide-maps.txt")
 LIMIT = 256 * 1024 * 1024
 MAX_FILES = 4096
 MAX_UNITS = 256
@@ -166,36 +172,39 @@ def write_pack(install, target, folder=LIBRARY, scenario=None):
     return digest(raw), units
 
 
-def validate_manifest(raw):
-    if len(raw) > 2 * 1024 * 1024:
-        raise ValueError("Lobby manifest is too large.")
-    manifest = json.loads(raw)
-    sha = re.compile("[0-9a-f]{64}")
-    if (not isinstance(manifest, dict) or manifest.get("version") not in (1, 2) or
-        not isinstance(manifest.get("build"), str) or not sha.fullmatch(manifest["build"]) or
-        not isinstance(manifest.get("units"), list) or len(manifest["units"]) > MAX_UNITS):
+def _validate_units(units, *, allow_local_scenario=False):
+    max_units = MAX_UNITS + 64 if allow_local_scenario else MAX_UNITS
+    max_files = MAX_FILES + 256 if allow_local_scenario else MAX_FILES
+    if not isinstance(units, list) or len(units) > max_units:
         raise ValueError("Unsupported lobby pack.")
-    if manifest["version"] == 2:
-        if manifest.get("scenario") != scenarios.RELEASE or manifest["build"] != NATIVE_SHA256:
-            raise ValueError("Install the same Steam loader release as the host for this 1600 scenario.")
-    elif "scenario" in manifest:
-        raise ValueError("Unsupported lobby scenario.")
+    sha = re.compile("[0-9a-f]{64}")
     seen = set()
     count = 0
-    for unit in manifest["units"]:
-        area, name, files = unit["area"], unit["name"], unit["files"]
+    for unit in units:
+        if not isinstance(unit, dict):
+            raise ValueError("Invalid or duplicate lobby mod.")
+        area, name, files = unit.get("area"), unit.get("name"), unit.get("files")
+        if not isinstance(area, str) or not isinstance(name, str):
+            raise ValueError("Invalid lobby mod destination.")
         valid_name(area, name)
-        if area == "maps" or (area == "plugins" and name.casefold() == scenarios.PLUGIN.casefold()):
+        if not allow_local_scenario and (
+            area == "maps" or (area == "plugins" and name.casefold() == scenarios.PLUGIN.casefold())
+        ):
             raise ValueError("Six Keeps files must come from the local Steam loader release.")
         key = (area, name.casefold())
         if key in seen or not isinstance(files, dict) or not files:
             raise ValueError("Invalid or duplicate lobby mod.")
+        if any(not isinstance(f, str) for f in files):
+            raise ValueError("Invalid lobby file path.")
         seen.add(key)
         count += len(files)
         paths = {f.casefold() for f in files}
-        if count > MAX_FILES or len(paths) != len(files):
+        if count > max_files or len(paths) != len(files):
             raise ValueError("Too many or duplicate lobby files.")
-        if "" in files and (len(files) != 1 or area != "plugins" or not name.lower().endswith(".dll")):
+        if area == "maps":
+            if list(files) != [""]:
+                raise ValueError("Expected a single scenario map file.")
+        elif "" in files and (len(files) != 1 or area != "plugins" or not name.lower().endswith(".dll")):
             raise ValueError("Expected a standalone plugin DLL.")
         for f, h in files.items():
             if f:
@@ -210,6 +219,23 @@ def validate_manifest(raw):
                     raise ValueError("Unexpected custom lord file.")
             if not isinstance(h, str) or not sha.fullmatch(h):
                 raise ValueError("Invalid file hash.")
+
+
+def validate_manifest(raw):
+    if len(raw) > 2 * 1024 * 1024:
+        raise ValueError("Lobby manifest is too large.")
+    manifest = json.loads(raw)
+    sha = re.compile("[0-9a-f]{64}")
+    if (not isinstance(manifest, dict) or manifest.get("version") not in (1, 2) or
+        not isinstance(manifest.get("build"), str) or not sha.fullmatch(manifest["build"]) or
+        not isinstance(manifest.get("units"), list) or len(manifest["units"]) > MAX_UNITS):
+        raise ValueError("Unsupported lobby pack.")
+    if manifest["version"] == 2:
+        if manifest.get("scenario") != scenarios.RELEASE or manifest["build"] != NATIVE_SHA256:
+            raise ValueError("Install the same Steam loader release as the host for this 1600 scenario.")
+    elif "scenario" in manifest:
+        raise ValueError("Unsupported lobby scenario.")
+    _validate_units(manifest["units"], allow_local_scenario=False)
     return manifest
 
 
@@ -223,7 +249,7 @@ def snapshot(install, stage=None, completed=None):
     pending = stage / "new"
     _snapshot(install, pending)
     location.mkdir(parents=True, exist_ok=True)
-    for name in ("out.zip", "offer.txt", "wide.zip", "wide-offer.txt", "wide-maps.txt"):
+    for name in OFFER_FILES:
         active, replacement = location / name, pending / name
         if active.exists():
             backup = stage / name
@@ -306,63 +332,76 @@ def _probe_game_session(game):
 
 
 def _read_ledger(profile):
-    """Return (next_seq, entries, error_message). Distinguishes absent ledger from unreadable/malformed."""
+    """Return (next_seq, entries, deferred_offers, error_message). Distinguishes absent ledger from unreadable/malformed."""
     path = active_sessions_file(profile)
     try:
         st = os.stat(path)
     except FileNotFoundError:
-        return 1, [], None
+        return 1, [], [], None
     except OSError as exc:
-        return 1, [], f"Lobby recovery ledger {path} cannot be accessed ({exc})."
+        return 1, [], [], f"Lobby recovery ledger {path} cannot be accessed ({exc})."
     if not stat.S_ISREG(st.st_mode):
-        return 1, [], f"Lobby recovery ledger {path} is not a regular file."
+        return 1, [], [], f"Lobby recovery ledger {path} is not a regular file."
     try:
         data = json.loads(path.read_bytes())
     except (OSError, ValueError, UnicodeError, RecursionError) as exc:
-        return 1, [], f"Lobby recovery ledger {path} is unreadable or damaged ({exc})."
+        return 1, [], [], f"Lobby recovery ledger {path} is unreadable or damaged ({exc})."
 
     next_seq = 1
     entries = []
     if isinstance(data, list):
         for item in data:
             if not (isinstance(item, str) and item.strip()):
-                return 1, [], f"Lobby recovery ledger {path} contains an invalid game entry."
+                return 1, [], [], f"Lobby recovery ledger {path} contains an invalid game entry."
             entries.append({"game": item, "token": None, "sequence": None})
-        return next_seq, entries, None
+        return next_seq, entries, [], None
 
     if not isinstance(data, dict) or not isinstance(data.get("sessions"), list):
-        return 1, [], f"Lobby recovery ledger {path} has an invalid structure."
+        return 1, [], [], f"Lobby recovery ledger {path} has an invalid structure."
     if "next_sequence" in data:
         if type(data["next_sequence"]) is not int or data["next_sequence"] <= 0:
-            return 1, [], f"Lobby recovery ledger {path} has an invalid sequence counter."
+            return 1, [], [], f"Lobby recovery ledger {path} has an invalid sequence counter."
         next_seq = data["next_sequence"]
     for item in data["sessions"]:
         if not isinstance(item, dict):
-            return 1, [], f"Lobby recovery ledger {path} contains a malformed session entry."
+            return 1, [], [], f"Lobby recovery ledger {path} contains a malformed session entry."
         game_str = item.get("game")
         if not (isinstance(game_str, str) and game_str.strip()):
-            return 1, [], f"Lobby recovery ledger {path} contains an invalid game path."
+            return 1, [], [], f"Lobby recovery ledger {path} contains an invalid game path."
         token = item.get("token")
         if token is not None and not (isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token)):
-            return 1, [], f"Lobby recovery ledger {path} contains an invalid session token."
+            return 1, [], [], f"Lobby recovery ledger {path} contains an invalid session token."
         seq = item.get("sequence")
         if seq is not None and (type(seq) is not int or seq <= 0):
-            return 1, [], f"Lobby recovery ledger {path} contains an invalid session sequence."
+            return 1, [], [], f"Lobby recovery ledger {path} contains an invalid session sequence."
         if seq is not None and seq >= next_seq:
             next_seq = seq + 1
         entries.append({"game": game_str, "token": token, "sequence": seq})
-    return next_seq, entries, None
+    deferred = []
+    if "deferred_offers" in data:
+        raw_deferred = data["deferred_offers"]
+        if not isinstance(raw_deferred, list):
+            return 1, [], [], f"Lobby recovery ledger {path} has an invalid deferred offer list."
+        for item in raw_deferred:
+            if not (isinstance(item, str) and item.strip()):
+                return 1, [], [], f"Lobby recovery ledger {path} contains an invalid deferred offer path."
+            deferred.append(item)
+    return next_seq, entries, deferred, None
 
 
-def _write_ledger(profile, next_seq, entries):
+def _write_ledger(profile, next_seq, entries, deferred_offers=()):
     path = active_sessions_file(profile)
-    if not entries:
+    deferred = list(deferred_offers)
+    if not entries and not deferred:
         try:
             path.unlink(missing_ok=True)
         except OSError:
             pass
         return
-    atomic(path, json.dumps({"next_sequence": max(1, int(next_seq)), "sessions": entries}).encode())
+    payload = {"next_sequence": max(1, int(next_seq)), "sessions": entries}
+    if deferred:
+        payload["deferred_offers"] = deferred
+    atomic(path, json.dumps(payload).encode())
 
 
 def _norm_game_str(path):
@@ -372,16 +411,23 @@ def _norm_game_str(path):
         return os.path.normpath(str(path))
 
 
-def _update_ledger(profile, target_game, *, add_entry=None):
-    next_seq, entries, ledger_err = _read_ledger(profile)
+def _update_ledger(
+    profile,
+    target_game=None,
+    *,
+    add_entry=None,
+    remove_session=False,
+    add_deferred=(),
+    remove_deferred=(),
+):
+    next_seq, entries, deferred, ledger_err = _read_ledger(profile)
     if ledger_err:
         raise ValueError(ledger_err)
-    target = _norm_game_str(target_game)
-    target_key = os.path.normcase(target)
+    target_key = os.path.normcase(_norm_game_str(target_game)) if target_game is not None else None
     kept = []
     for entry in entries:
         entry_game = _norm_game_str(entry["game"])
-        if os.path.normcase(entry_game) == target_key:
+        if target_key is not None and (remove_session or add_entry is not None) and os.path.normcase(entry_game) == target_key:
             continue
         # Retain pending, unavailable, and unreadable entries; prune ONLY confirmed cleared installs.
         if _probe_game_session(entry_game) == "cleared":
@@ -392,7 +438,20 @@ def _update_ledger(profile, target_game, *, add_entry=None):
         seq = add_entry.get("sequence")
         if type(seq) is int and seq >= next_seq:
             next_seq = seq + 1
-    _write_ledger(profile, next_seq, kept)
+
+    drop_deferred = {os.path.normcase(_norm_game_str(p)) for p in remove_deferred}
+    if add_entry is not None and target_key is not None:
+        drop_deferred.add(target_key)
+    kept_deferred = []
+    seen_deferred = set()
+    for path in list(deferred) + list(add_deferred):
+        norm = _norm_game_str(path)
+        key = os.path.normcase(norm)
+        if key in drop_deferred or key in seen_deferred:
+            continue
+        seen_deferred.add(key)
+        kept_deferred.append(norm)
+    _write_ledger(profile, next_seq, kept, kept_deferred)
 
 
 def _record_active_session(install, token, sequence):
@@ -404,7 +463,25 @@ def _record_active_session(install, token, sequence):
 
 
 def _clear_active_session(install):
-    _update_ledger(install.profile, install.game)
+    _update_ledger(install.profile, install.game, remove_session=True)
+
+
+def _record_deferred_offer(profile, game):
+    _update_ledger(profile, add_deferred=(game,))
+
+
+def _clear_deferred_offers(profile, games):
+    if not games:
+        return
+    _update_ledger(profile, remove_deferred=games)
+
+
+def _is_deferred_offer(profile, game):
+    _, _, deferred, ledger_err = _read_ledger(profile)
+    if ledger_err:
+        return False
+    target_key = os.path.normcase(_norm_game_str(game))
+    return any(os.path.normcase(_norm_game_str(p)) == target_key for p in deferred)
 
 
 def _read_session_record(game):
@@ -433,26 +510,10 @@ def _read_session_record(game):
         except ValueError as exc:
             return None, f"Lobby sync journal {path} contains an invalid unit name ({exc})."
     if "units" in data:
-        units = data["units"]
-        if not isinstance(units, list):
-            return None, f"Lobby sync journal {path} has an invalid unit manifest list."
-        for unit in units:
-            if not isinstance(unit, dict):
-                return None, f"Lobby sync journal {path} contains a malformed unit manifest entry."
-            area, name, files = unit.get("area"), unit.get("name"), unit.get("files")
-            if area not in ("plugins", "lords", "maps") or not isinstance(name, str) or not isinstance(files, dict):
-                return None, f"Lobby sync journal {path} contains an invalid unit manifest entry."
-            try:
-                valid_name(area, name)
-                for rel, digest_hex in files.items():
-                    if not isinstance(rel, str):
-                        raise ValueError("invalid relative file path")
-                    if rel:
-                        safe_parts(rel)
-                    if not (isinstance(digest_hex, str) and re.fullmatch("[0-9a-f]{64}", digest_hex)):
-                        raise ValueError("invalid file hash")
-            except ValueError as exc:
-                return None, f"Lobby sync journal {path} contains an invalid unit manifest ({exc})."
+        try:
+            _validate_units(data["units"], allow_local_scenario=True)
+        except ValueError as exc:
+            return None, f"Lobby sync journal {path} contains an invalid unit manifest ({exc})."
     if "scenario" in data and data["scenario"] is not None and not isinstance(data["scenario"], str):
         return None, f"Lobby sync journal {path} has an invalid scenario identifier."
     seq = data.get("sequence")
@@ -480,7 +541,7 @@ def remember_pending_session(install):
         if rec is not None and not rec_err:
             token = rec["token"]
             seq = rec.get("sequence")
-    _, existing, ledger_err = _read_ledger(install.profile)
+    _, existing, _, ledger_err = _read_ledger(install.profile)
     if ledger_err:
         return
     for entry in existing:
@@ -490,7 +551,7 @@ def remember_pending_session(install):
     with exclusive(install.profile):
         if _probe_game_session(install.game) not in ("pending", "unreadable"):
             return
-        if _read_ledger(install.profile)[2]:
+        if _read_ledger(install.profile)[3]:
             return
         _record_active_session(install, token, seq)
 
@@ -551,7 +612,7 @@ def inspect_pending_sessions(install=None, *, profile=None):
         inspect_candidate(install.game)
 
     if resolved_profile is not None:
-        _, entries, ledger_err = _read_ledger(resolved_profile)
+        _, entries, _, ledger_err = _read_ledger(resolved_profile)
         if ledger_err:
             add_unresolved(ledger_err)
         for entry in entries:
@@ -695,13 +756,156 @@ def profile_consumer_games(install, extra_games=()):
     return games
 
 
-def require_profile_closed(install, extra_games=(), *, check_closed=None):
-    """Ensure the selected copy and every game installation sharing install.profile is closed."""
+def _pid_is_alive(pid):
+    if type(pid) is not int or pid <= 0:
+        return False
+    if os.name == "nt":
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | SYNCHRONIZE (0x00100000)
+        handle = kernel.OpenProcess(0x00101000, False, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            if err == 87:  # ERROR_INVALID_PARAMETER -> process does not exist
+                return False
+            if err == 5:   # ERROR_ACCESS_DENIED -> process exists
+                return True
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            if kernel.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return kernel.WaitForSingleObject(ctypes.c_void_p(handle), 0) == 0x00000102
+        finally:
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def read_rejoin_ack(folder, lobby, token):
+    """Return acknowledged Crusader PID iff rejoin-process.txt matches both lobby ID and session token."""
+    started = Path(folder) / REJOIN_ACK_FILE
+    try:
+        text = started.read_text(encoding="utf-8-sig").split()
+    except (OSError, UnicodeError):
+        return None
+    if len(text) != 3 or text[0] != str(lobby) or text[2] != token:
+        return None
+    try:
+        pid = int(text[1])
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def launch_reservation_file(game):
+    return child(Path(game), SYNC / LAUNCH_RESERVATION_FILE)
+
+
+def reserve_launch_locked(install, token, lobby, *, helper_pid=None, ttl=130.0):
+    """Record a session-bound Steam restart reservation while holding exclusive(install.profile)."""
+    if not (isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token)):
+        raise ValueError("Invalid lobby session token.")
+    pid = os.getpid() if helper_pid is None else int(helper_pid)
+    payload = {
+        "token": token,
+        "lobby": int(lobby),
+        "helper_pid": pid,
+        "expires_at": time.time() + float(ttl),
+    }
+    atomic(launch_reservation_file(install.game), json.dumps(payload).encode())
+
+
+def clear_launch_reservation_locked(install, *, expected_token=None):
+    """Clear the Steam restart reservation if absent or matching expected_token."""
+    path = launch_reservation_file(install.game)
+    if expected_token is not None:
+        try:
+            data = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            return
+        if not isinstance(data, dict) or data.get("token") != expected_token:
+            return
+    path.unlink(missing_ok=True)
+
+
+def active_launch_reservation(game, *, ignore_token=None):
+    """Return the active reservation dict if Steam restart for game is still awaiting Unity acknowledgement."""
+    if _probe_game_session(game) != "pending":
+        return None
+    path = Path(game) / SYNC / LAUNCH_RESERVATION_FILE
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"Lobby launch reservation {path} cannot be accessed ({exc}).")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Lobby launch reservation {path} is not a regular file.")
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
+        raise ValueError(f"Lobby launch reservation {path} is unreadable or damaged ({exc}).")
+    if not isinstance(data, dict):
+        raise ValueError(f"Lobby launch reservation {path} has an invalid structure.")
+    token = data.get("token")
+    lobby = data.get("lobby")
+    helper_pid = data.get("helper_pid")
+    expires_at = data.get("expires_at")
+    if (not (isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token))
+            or type(lobby) is not int or lobby <= 0
+            or type(helper_pid) is not int or helper_pid <= 0
+            or not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool)):
+        raise ValueError(f"Lobby launch reservation {path} contains invalid fields.")
+    if ignore_token is not None and token == ignore_token:
+        return None
+    rec, rec_err = _read_session_record(game)
+    if rec_err or rec is None or rec["token"] != token:
+        return None
+    if read_rejoin_ack(Path(game) / SYNC, lobby, token) is not None:
+        return None
+    if time.time() >= float(expires_at) or not _pid_is_alive(helper_pid):
+        return None
+    return data
+
+
+def require_no_active_launch_reservation(install, extra_games=(), *, ignore_game=None, ignore_token=None):
+    """Block recovery or replacement while any game copy sharing install.profile awaits Steam restart ack."""
+    ignore_key = os.path.normcase(_norm_game_str(ignore_game)) if ignore_game is not None else None
+    for game in profile_consumer_games(install, extra_games):
+        tok = ignore_token if (ignore_key is not None and os.path.normcase(_norm_game_str(game)) == ignore_key) else None
+        if active_launch_reservation(game, ignore_token=tok) is not None:
+            raise ValueError(
+                f"Steam is still starting Crusader for the lobby sync session in {game}. "
+                "Wait for Crusader to open and close it before changing or restoring mods."
+            )
+
+
+def require_profile_closed(
+    install,
+    extra_games=(),
+    *,
+    check_closed=None,
+    ignore_launch_game=None,
+    ignore_launch_token=None,
+):
+    """Ensure the selected copy and every game installation sharing install.profile is closed and not awaiting launch."""
     checker = require_closed if check_closed is None else check_closed
     for game in profile_consumer_games(install, extra_games):
         checker(game)
     if _matches_default_profile(install.profile):
         checker(None)
+    require_no_active_launch_reservation(
+        install,
+        extra_games=extra_games,
+        ignore_game=ignore_launch_game,
+        ignore_token=ignore_launch_token,
+    )
 
 
 def require_no_pending_sessions(
@@ -777,24 +981,69 @@ def session_matches(install, expected_session):
         return False
 
 
-def _refresh_restored_snapshots(targets):
+def _invalidate_offers(install):
+    """Remove published lobby offers so a copy cannot advertise a temporary or stale profile."""
+    location = child(install.game, SYNC)
+    for name in OFFER_FILES:
+        (location / name).unlink(missing_ok=True)
+
+
+def _deferred_refresh_targets(install, base_targets=(), *, exclude_game=None):
+    """Combine restored targets with profile-tracked deferred offer copies, returning (refresh_targets, stale_paths)."""
+    exclude_key = os.path.normcase(_norm_game_str(exclude_game)) if exclude_game is not None else None
+    targets = []
+    seen = set()
+    for target in base_targets:
+        key = os.path.normcase(_norm_game_str(target.game))
+        if key == exclude_key or key in seen:
+            continue
+        seen.add(key)
+        targets.append(target)
+    _, _, deferred, ledger_err = _read_ledger(install.profile)
+    stale = []
+    if not ledger_err:
+        for game_str in deferred:
+            norm = _norm_game_str(game_str)
+            key = os.path.normcase(norm)
+            if key == exclude_key or key in seen:
+                continue
+            path = Path(norm)
+            try:
+                is_game = stat.S_ISREG(os.stat(path / GAME_EXE).st_mode)
+            except OSError:
+                is_game = False
+            if not is_game:
+                stale.append(norm)
+                continue
+            seen.add(key)
+            targets.append(install if path == install.game else Installation(path, install.profile))
+    return targets, stale
+
+
+def _refresh_restored_snapshots(targets, *, profile=None):
     """Rebuild lobby offers only after all pending journals have been unwound."""
     for target in targets:
         native = target.game / DATA / "Plugins/x86_64/CrusaderDE.dll"
         if not native.is_file():
-            location = child(target.game, SYNC)
-            for name in ("out.zip", "offer.txt", "wide.zip", "wide-offer.txt", "wide-maps.txt"):
-                (location / name).unlink(missing_ok=True)
-            continue
-        snapshot(target)
+            _invalidate_offers(target)
+        else:
+            snapshot(target)
+        if profile is not None:
+            _clear_deferred_offers(profile, (target.game,))
 
 
-def restore_locked(install, *, state=None):
+def restore_locked(install, *, state=None, cleanup_files=(), ignore_launch_token=None):
     if _require_accessible_session_status(install) == "cleared":
         _clear_active_session(install)
         return
     current_state = inspect_pending_sessions(install) if state is None else state
     _require_clean_recovery_state(current_state, unavailable_action="restoring")
+    require_no_active_launch_reservation(
+        install,
+        extra_games=current_state.available,
+        ignore_game=install.game if ignore_launch_token is not None else None,
+        ignore_token=ignore_launch_token,
+    )
     if current_state.available and current_state.available[0] != install.game:
         raise ValueError(
             "Restore the newer lobby sync session in " + str(current_state.available[0])
@@ -803,6 +1052,13 @@ def restore_locked(install, *, state=None):
     record, rec_err = _read_session_record(install.game)
     if rec_err:
         raise ValueError(rec_err)
+    # Remove rejoin markers and launch reservation BEFORE moving files or unlinking session.json
+    # so a Windows sharing error (WinError 32) retains the journal and keeps recovery retryable.
+    lobby_dir = child(install.game, SYNC)
+    for marker in (REJOIN_FILE, REJOIN_SESSION_FILE, LAUNCH_RESERVATION_FILE, REJOIN_ACK_FILE):
+        (lobby_dir / marker).unlink(missing_ok=True)
+    for extra in cleanup_files:
+        Path(extra).unlink(missing_ok=True)
     path = session_file(install)
     for unit in reversed(record["changes"]):
         live, before, after, pending = unit_paths(install, unit, record["token"])
@@ -815,7 +1071,6 @@ def restore_locked(install, *, state=None):
         # Keep changes made to lobby files in "after". Retrying restoration
         # must never move an already restored original.
     path.unlink()
-    (install.game / SYNC / "rejoin.txt").unlink(missing_ok=True)
     _clear_active_session(install)
     # Discard unchanged downloads. Keep only session copies with player edits.
     for unit in record.get("units", []):
@@ -846,7 +1101,12 @@ def restore(install, *, check_closed=None):
         ]
         for target in targets:
             restore_locked(target)
-        _refresh_restored_snapshots(targets)
+        refresh_targets, stale_deferred = _deferred_refresh_targets(install, targets)
+        for target in refresh_targets:
+            _invalidate_offers(target)
+        _refresh_restored_snapshots(refresh_targets, profile=install.profile)
+        if stale_deferred:
+            _clear_deferred_offers(install.profile, stale_deferred)
 
 
 def restore_matching_session(install, expected_session, *, cleanup_files=(), check_closed=None):
@@ -856,12 +1116,31 @@ def restore_matching_session(install, expected_session, *, cleanup_files=(), che
             return False
         if session_file(install).read_bytes() != expected_session:
             return False
-        for path in cleanup_files:
-            Path(path).unlink(missing_ok=True)
+        try:
+            parsed = json.loads(expected_session)
+            expected_token = parsed.get("token") if isinstance(parsed, dict) else None
+        except (ValueError, UnicodeError, RecursionError):
+            expected_token = None
         state = inspect_pending_sessions(install)
-        require_profile_closed(install, extra_games=state.available, check_closed=check_closed)
-        restore_locked(install, state=state)
-        _refresh_restored_snapshots([install])
+        require_profile_closed(
+            install,
+            extra_games=state.available,
+            check_closed=check_closed,
+            ignore_launch_game=install.game,
+            ignore_launch_token=expected_token,
+        )
+        restore_locked(install, state=state, cleanup_files=cleanup_files, ignore_launch_token=expected_token)
+        remaining = inspect_pending_sessions(install)
+        if remaining.available or remaining.unavailable or remaining.unresolved:
+            _invalidate_offers(install)
+            _record_deferred_offer(install.profile, install.game)
+        else:
+            refresh_targets, stale_deferred = _deferred_refresh_targets(install, [install])
+            for target in refresh_targets:
+                _invalidate_offers(target)
+            _refresh_restored_snapshots(refresh_targets, profile=install.profile)
+            if stale_deferred:
+                _clear_deferred_offers(install.profile, stale_deferred)
         return True
 
 
@@ -920,35 +1199,51 @@ def apply_pack(install, archive_path, expected, *, check_closed=None):
                 require_profile_closed(install, extra_games=prior_state.available, check_closed=check_closed)
                 _require_clean_recovery_state(prior_state, unavailable_action="changing mods")
                 restored_others = []
+                unwound_self = False
                 for prior_game in prior_state.available:
                     prior_install = install if prior_game == install.game else Installation(prior_game, install.profile)
                     restore_locked(prior_install)
-                    if prior_game != install.game:
+                    if prior_game == install.game:
+                        unwound_self = True
+                    else:
                         restored_others.append(prior_install)
-                _refresh_restored_snapshots(restored_others)
-                local = {(a, n.casefold()): n for a, n, _, _ in describe(install)}
-                if not official:
-                    local.pop(("plugins", scenarios.PLUGIN.casefold()), None)
-                changes = []
-                for key in sorted(set(local) | set(wanted)):
-                    u = wanted.get(key)
-                    name = u["name"] if u else local[key]
-                    unit = {"area": key[0], "name": name}
-                    live, _, _, _ = unit_paths(install, unit, token)
-                    if live.exists() and key not in local and key[0] != "maps":
-                        raise ValueError("A local file or folder already uses " + str(live))
-                    unit["original"] = live.exists()
-                    changes.append(unit)
-                sequence, _, ledger_err = _read_ledger(install.profile)
-                if ledger_err:
-                    raise ValueError(ledger_err)
-                session_bytes = json.dumps({"token": token, "changes": changes, "units": list(wanted.values()),
-                                            "scenario": manifest.get("scenario"),
-                                            "sequence": sequence,
-                                            "created_at_ns": time.time_ns()}).encode()
-                atomic(session_file(install), session_bytes)
-                _record_active_session(install, token, sequence)
+                install_needs_refresh = unwound_self or _is_deferred_offer(install.profile, install.game)
+                if install_needs_refresh:
+                    _invalidate_offers(install)
+                    _record_deferred_offer(install.profile, install.game)
+                other_refresh, stale_deferred = _deferred_refresh_targets(
+                    install, restored_others, exclude_game=install.game
+                )
+                for target in other_refresh:
+                    _invalidate_offers(target)
+                _refresh_restored_snapshots(other_refresh, profile=install.profile)
+                if stale_deferred:
+                    _clear_deferred_offers(install.profile, stale_deferred)
+                session_written = False
                 try:
+                    local = {(a, n.casefold()): n for a, n, _, _ in describe(install)}
+                    if not official:
+                        local.pop(("plugins", scenarios.PLUGIN.casefold()), None)
+                    changes = []
+                    for key in sorted(set(local) | set(wanted)):
+                        u = wanted.get(key)
+                        name = u["name"] if u else local[key]
+                        unit = {"area": key[0], "name": name}
+                        live, _, _, _ = unit_paths(install, unit, token)
+                        if live.exists() and key not in local and key[0] != "maps":
+                            raise ValueError("A local file or folder already uses " + str(live))
+                        unit["original"] = live.exists()
+                        changes.append(unit)
+                    sequence, _, _, ledger_err = _read_ledger(install.profile)
+                    if ledger_err:
+                        raise ValueError(ledger_err)
+                    session_bytes = json.dumps({"token": token, "changes": changes, "units": list(wanted.values()),
+                                                "scenario": manifest.get("scenario"),
+                                                "sequence": sequence,
+                                                "created_at_ns": time.time_ns()}).encode()
+                    atomic(session_file(install), session_bytes)
+                    session_written = True
+                    _record_active_session(install, token, sequence)
                     for unit in changes:
                         live, before, _, new = unit_paths(install, unit, token)
                         if unit["original"]:
@@ -958,7 +1253,14 @@ def apply_pack(install, archive_path, expected, *, check_closed=None):
                             live.parent.mkdir(parents=True, exist_ok=True)
                             new.rename(live)
                 except BaseException:
-                    restore_locked(install)
+                    if session_written:
+                        restore_locked(install)
+                    if install_needs_refresh or session_written:
+                        _invalidate_offers(install)
+                        try:
+                            _refresh_restored_snapshots([install], profile=install.profile)
+                        except Exception:
+                            pass
                     raise
                 return session_bytes
             finally:
@@ -1006,6 +1308,8 @@ def prepare_locked(install, *, check_closed=None):
             with scenarios.Release() as release:
                 release.add_markers(install)
         snapshot(install)
+        if _is_deferred_offer(install.profile, install.game):
+            _clear_deferred_offers(install.profile, (install.game,))
 
 
 def prepare(install, *, check_closed=None):
