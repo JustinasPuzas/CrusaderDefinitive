@@ -145,6 +145,7 @@ public sealed unsafe partial class Captain {
             if(breach && name=="barracks")continue; // the next stone job repairs the observed breach
             if(!CastleServicePolicy.CanBuild(name,hud->resources[2],hud->resources[4],hud->gold,hud->total_food)) {ServiceDiagnostic(tick,name,"waiting","service resource floors not met",hud);continue;}
             int x=home.X,y=home.Y;var plan=new Plan(name,target,40);
+            if(!CopperTimberBuildAllowed(plan,hud)) {ServiceDiagnostic(tick,name,"waiting","preserving Copper timber reserve",hud);continue;}
             if(!EstateBuildReady(plan,hud) || !WorkforceMayBuild(plan,hud))continue;
             if(!LayerPlacement(plan,buildings,ref x,ref y)) {ServiceDiagnostic(tick,name,"waiting","no clear named or alternate service cursor",hud);continue;}
             string why;

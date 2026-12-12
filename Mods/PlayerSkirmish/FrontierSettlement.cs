@@ -48,9 +48,9 @@ public sealed unsafe partial class Captain
                 if (request.InitialRecruit)
                     DeferInitialRecruitSite(type,request.X,request.Y,hud->game_time);
                 if (request.CopperOrchard)
-                    orchardTimeouts[OrchardCell(request.X,request.Y)] = hud->game_time;
+                    orchardTimeouts[EstateCell(request.X,request.Y)] = hud->game_time;
                 if (request.CopperInn)
-                    innTimeouts[OrchardCell(request.X,request.Y)] = hud->game_time;
+                    innTimeouts[EstateCell(request.X,request.Y)] = hud->game_time;
                 EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +
                     (request.AcceptsRawFailure ? " after raw status " + request.RawStatus : ""));
             } else {
@@ -95,6 +95,7 @@ public sealed unsafe partial class Captain
     private bool TryFrontierSettlementBuild(Plan plan, int tick, E.PlayStateReturnData* hud, List<Building> own,
         Battlefield board, int x, int y, string why, bool initialRecruit = false)
     {
+        if (!CopperTimberBuildAllowed(plan, hud)) return false;
         // The human build menu calls the same managed availability check.
         bool permitted = E.IsMapperAvailable((int)plan.Building.Mapper);
         var recruitTrace = TraceCopperRecruitPlacement(plan,hud,own,board,x,y,permitted);

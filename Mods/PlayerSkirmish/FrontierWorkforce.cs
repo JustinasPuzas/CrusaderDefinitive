@@ -12,6 +12,24 @@ public sealed unsafe partial class Captain
     private int nextStaffSurvey, nextWorkforceLog, nextWorkplaceIssue, workforceCommitted,
         nextFrontierHire, nextEmergencyHire;
     private int defendersAtKeep;
+    private bool regularHireRequested, firstRegularHireObserved;
+    private int regularHireBaseTroops = -1, regularHireWindowEnd = -1;
+
+    private void ObserveRegularHireRequest(int clock, int nativeTroopsProduced)
+    {
+        if (firstRegularHireObserved) return;
+        if (!regularHireRequested || clock > regularHireWindowEnd)
+            regularHireBaseTroops = nativeTroopsProduced;
+        regularHireRequested = true;
+        regularHireWindowEnd = clock + HireSettlementTicks;
+    }
+
+    private void ObserveRegularHireCompletion(int clock, int nativeTroopsProduced)
+    {
+        if (regularHireRequested && !firstRegularHireObserved &&
+            clock <= regularHireWindowEnd && nativeTroopsProduced > regularHireBaseTroops)
+            firstRegularHireObserved = true;
+    }
 
     private void SurveyWorkforce(int tick,E.PlayStateReturnData* hud,Battlefield board,List<Building> own)
     {
@@ -82,6 +100,10 @@ public sealed unsafe partial class Captain
 
     private void RecruitFrontierUnit(int tick,E.PlayStateReturnData* hud,Enums.eChimps type,bool emergency=false)
     {
+        if (!emergency && !firstRegularHireObserved) {
+            var score = GameWorld.ReadScore();
+            ObserveRegularHireRequest(hud->game_time, score.troops_produced[seat]);
+        }
         playerOrders.Recruit(type,1);
         nextFrontierHire=hud->game_time+HireSettlementTicks;
         Log(tick,"Estate seat "+seat+", keep owner "+home.Owner+", native "+hud->game_time+

@@ -369,7 +369,13 @@ public sealed unsafe partial class Captain
     public void Step(int tick, E.PlayStateReturnData* hud, Battlefield board, int* selected)
     {
         ObserveCopperRecruitPlacement(hud,board);
-        if(frontierName!=null)ObserveReplayEconomy(hud);
+        if(frontierName!=null) {
+            ObserveReplayEconomy(hud);
+            if(regularHireRequested && !firstRegularHireObserved && hud->game_time<=regularHireWindowEnd) {
+                var score=GameWorld.ReadScore();
+                ObserveRegularHireCompletion(hud->game_time,score.troops_produced[seat]);
+            }
+        }
         if(peaceActive && hud->game_time>=peaceEndClock) {
             peaceActive=false;
             openStart=frontierName==null && !prebuilt;

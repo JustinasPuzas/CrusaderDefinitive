@@ -54,34 +54,86 @@ public sealed unsafe partial class Captain
             quantity, goldDelta = gold, status };
     }
 
+    // Corroborate one or more distinct-good orders settling on the same continuous frame:
+    // each matched order must be the sole matching pending order for its good on this frame,
+    // and matched market orders must form the unique non-empty subset whose quoted gold deltas
+    // sum to the exact frame gold delta (preventing ambiguity and double-counting).
+    private static List<ReplayTrade> MatchSettledReplayTrades(IList<ReplayTrade> pending,
+        int clock, bool continuous, bool monthChanged, int goldDelta, Func<int, int> stockDelta)
+    {
+        var settled = new List<ReplayTrade>();
+        if (!continuous || monthChanged || pending == null || pending.Count == 0) return settled;
+
+        var byGood = new Dictionary<int, List<ReplayTrade>>();
+        for (int i = 0; i < pending.Count; i++)
+        {
+            ReplayTrade trade = pending[i];
+            if (clock - trade.Issued > TradeObservationWindow || trade.Quantity <= 0) continue;
+            int expectedStock = trade.Kind == "buy" ? trade.Quantity : -trade.Quantity;
+            if (stockDelta(trade.Good) != expectedStock) continue;
+            if (trade.Kind != "transfer" && trade.QuotedGold == 0) continue;
+            List<ReplayTrade> group;
+            if (!byGood.TryGetValue(trade.Good, out group)) byGood[trade.Good] = group = new List<ReplayTrade>();
+            group.Add(trade);
+        }
+
+        var marketCandidates = new List<ReplayTrade>();
+        var transferCandidates = new List<ReplayTrade>();
+        foreach (var group in byGood.Values)
+        {
+            if (group.Count != 1) continue;
+            ReplayTrade trade = group[0];
+            if (trade.Kind == "transfer") transferCandidates.Add(trade);
+            else marketCandidates.Add(trade);
+        }
+
+        if (marketCandidates.Count > 0 && marketCandidates.Count <= 12)
+        {
+            int limit = 1 << marketCandidates.Count;
+            int winningMask = 0, matches = 0;
+            for (int mask = 1; mask < limit; mask++)
+            {
+                int sum = 0;
+                for (int bit = 0; bit < marketCandidates.Count; bit++)
+                    if ((mask & (1 << bit)) != 0) sum += marketCandidates[bit].QuotedGold;
+                if (sum == goldDelta)
+                {
+                    winningMask = mask;
+                    matches++;
+                    if (matches > 1) break;
+                }
+            }
+            if (matches == 1)
+            {
+                for (int bit = 0; bit < marketCandidates.Count; bit++)
+                    if ((winningMask & (1 << bit)) != 0) settled.Add(marketCandidates[bit]);
+            }
+        }
+
+        if (settled.Count == 0 && marketCandidates.Count == 0 && transferCandidates.Count == 1)
+            settled.Add(transferCandidates[0]);
+
+        return settled;
+    }
+
     // Compare adjacent observations at settlement. Income can arrive between
-    // submission and settlement. A single exchange may corroborate only one order.
+    // submission and settlement. Distinct-good orders settling on one frame are
+    // corroborated only when their stock deltas and aggregate gold quote match uniquely.
     private void SettleReplayOrders(E.PlayStateReturnData* hud, bool monthChanged)
     {
         if (pendingTrades.Count == 0) return;
-        ReplayTrade match = null;
         bool continuous = hud->game_time == economyClock + 1;
         int goldDelta = hud->gold - economyGold;
-        if (continuous && !monthChanged)
+        var settled = MatchSettledReplayTrades(pendingTrades, hud->game_time, continuous, monthChanged,
+            goldDelta, good => hud->resources[good] - priorStocks[good]);
+        for (int i = 0; i < settled.Count; i++)
         {
-            foreach (ReplayTrade trade in pendingTrades)
-            {
-                if (hud->game_time - trade.Issued > TradeObservationWindow || trade.Quantity <= 0) continue;
-                int stockDelta = hud->resources[trade.Good] - priorStocks[trade.Good];
-                int expectedStock = trade.Kind == "buy" ? trade.Quantity : -trade.Quantity;
-                if (stockDelta != expectedStock) continue;
-                if (trade.Kind != "transfer" && (trade.QuotedGold == 0 || goldDelta != trade.QuotedGold)) continue;
-                if (match != null) { match = null; break; }
-                match = trade;
-            }
-        }
-        if (match != null)
-        {
+            ReplayTrade match = settled[i];
             bool gift = match.Kind == "transfer";
-            if (match.Kind == "buy" && frontierName != null) ObserveProvisionPurchase(match.Good,hud->game_time);
+            if (match.Kind == "buy" && frontierName != null) ObserveProvisionPurchase(match.Good, hud->game_time);
             if (recordMatch)
                 economyLedger.Add(TradeEvidence(match, hud->game_time, gift ? "dispatched" : "observed",
-                    Math.Abs(hud->resources[match.Good] - priorStocks[match.Good]), gift ? (int?)null : goldDelta));
+                    Math.Abs(hud->resources[match.Good] - priorStocks[match.Good]), gift ? (int?)null : match.QuotedGold));
             pendingTrades.Remove(match);
         }
         for (int i = 0; i < pendingTrades.Count;)
