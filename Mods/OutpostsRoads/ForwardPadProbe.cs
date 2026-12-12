@@ -164,20 +164,27 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             };
         }
 
-        internal bool WaitForQuietStock()
+        internal bool WaitForQuietStock(out StockSnapshot[] samples)
         {
             int quiet = 0;
+            var recorded = new List<StockSnapshot>();
             var prior = ReadStock();
+            recorded.Add(prior);
             for (int i = 0; i < StockWindows; i++) {
                 Advance(StockWindow);
                 var current = ReadStock();
+                recorded.Add(current);
                 if (current.Clock > prior.Clock && current.SameResources(prior)) {
-                    if (++quiet == 3) return true;
+                    if (++quiet == 3) {
+                        samples = recorded.ToArray();
+                        return true;
+                    }
                 } else {
                     quiet = 0;
                 }
                 prior = current;
             }
+            samples = recorded.ToArray();
             return false;
         }
 
@@ -306,7 +313,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         }
 
         public StockSnapshot ReadStock() { return match.ReadStock(); }
-        public bool WaitForQuietStock() { return match.WaitForQuietStock(); }
+        public bool WaitForQuietStock(out StockSnapshot[] samples) { return match.WaitForQuietStock(out samples); }
         public bool PlaceMarket() { return match.Place("market", "supply", marketPoint).Building != null; }
         public bool PlaceAdjacentStockpile() { return match.TryPlaceAdjacentStockpile(reservedPoints); }
         public void Sell(int goodsId) { match.Orders.Sell((Enums.Goods)goodsId); match.Advance(BuildTicks); }
@@ -553,7 +560,8 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
 
         int index = seat - 1;
         StockSnapshot startingStock = match.ReadStock();
-        bool initialQuiet = match.WaitForQuietStock();
+        StockSnapshot[] initialQuietSamples;
+        bool initialQuiet = match.WaitForQuietStock(out initialQuietSamples);
         bool quietStock = initialQuiet;
         SupplyReport supply = null;
         SupplyReport towerTopUp = null;
@@ -645,7 +653,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         session.Step(finish: true);
         WriteReport(work, "seat-" + seat + ".json", new {
             seed = Seed, width = Width, seat, actingSeat,
-            loaded.playerID, keeps, startingStock, quietStock,
+            loaded.playerID, keeps, startingStock, initialQuietSamples, quietStock,
             supply, towerTopUp, nearHovelControl, nearTowerControl,
             finalTick = session.Frame, clock = session.Clock,
             placements = match.Placements, buildings = match.Board.Buildings(), route
