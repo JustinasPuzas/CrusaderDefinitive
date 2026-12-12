@@ -1,13 +1,17 @@
 """Exercise the web controls against an isolated game and player profile."""
+import bz2
 from contextlib import ExitStack
 import http.client
 import io
 import json
+import lzma
 import re
 import shutil
+import struct
 from pathlib import Path
 import tempfile
 import threading
+import tracemalloc
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -190,10 +194,33 @@ class WebLibraryTests(unittest.TestCase):
         self.assertEqual(self.action("folder", path=str(self.root / "missing"))[0], 400)
         self.assertEqual(self.action("folder", path=str(self.install.game))[0], 200)
 
+    @staticmethod
+    def _write_spoofed_zip(path, compression, real_size, spoof_size):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=compression) as z:
+            z.writestr("modpage/index.html", b"ok")
+            z.writestr("modpage/bomb.bin", b"\x00" * real_size)
+        raw = bytearray(buf.getvalue())
+        marker = b"modpage/bomb.bin"
+        lfh = raw.rfind(b"PK\x03\x04", 0, raw.index(marker))
+        cdh = raw.rfind(b"PK\x01\x02", 0, raw.rindex(marker))
+        struct.pack_into("<I", raw, lfh + 22, spoof_size)
+        struct.pack_into("<I", raw, cdh + 24, spoof_size)
+        path.write_bytes(bytes(raw))
+
     def test_mod_page_asset_cap_rejects_oversized_zip_stream_and_folder_assets(self):
         self.assertLessEqual(MAX_MODPAGE_ASSET_BYTES, 32 * 1024 * 1024)
 
-        # 1. ZIP asset exceeding the real 32 MiB cap is rejected via header check with HTTP 413.
+        # 1. Supported ZIP_STORED and ZIP_DEFLATED assets within cap serve cleanly via real ZipFile.
+        normal_zip = self.root / "NormalGuide.zip"
+        with zipfile.ZipFile(normal_zip, "w") as z:
+            z.writestr("modpage/index.html", b"<h1>Stored</h1>", compress_type=zipfile.ZIP_STORED)
+            z.writestr("modpage/data.txt", b"deflated-payload" * 100, compress_type=zipfile.ZIP_DEFLATED)
+        self.server.window.pages["normal-zip"] = normal_zip
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/normal-zip/index.html"), (200, b"<h1>Stored</h1>"))
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/normal-zip/data.txt"), (200, b"deflated-payload" * 100))
+
+        # 2. Real ZIP_DEFLATED asset exceeding the 32 MiB cap is rejected before decompression with HTTP 413.
         oversized_zip = self.root / "HugeGuide.zip"
         with zipfile.ZipFile(oversized_zip, "w", compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("BepInEx/plugins/HugeGuide.dll", b"plugin")
@@ -205,29 +232,45 @@ class WebLibraryTests(unittest.TestCase):
         self.assertEqual(status, 413)
         self.assertIn("too large", payload["error"].lower())
 
-        # 2. Spoofed stream exceeding cap even when ZIP header reports small file_size is caught mid-stream.
-        spoof_zip = self.root / "SpoofGuide.zip"
-        with zipfile.ZipFile(spoof_zip, "w", compression=zipfile.ZIP_DEFLATED) as z:
-            z.writestr("BepInEx/plugins/SpoofGuide.dll", b"plugin")
-            z.writestr("modpage/index.html", b"ok")
-            z.writestr("modpage/stream.bin", b"small")
-        self.server.window.pages["spoof-zip"] = spoof_zip
-        real_open = zipfile.ZipFile.open
+        # 3. Real 20 MiB ZIP_DEFLATED bomb with spoofed small file_size header runs through real ZipFile.open
+        # and stays tightly bounded in RAM (zlib per-chunk output cap) while failing cleanly.
+        deflate_bomb = self.root / "DeflateBomb.zip"
+        self._write_spoofed_zip(deflate_bomb, zipfile.ZIP_DEFLATED, 20 * 1024 * 1024, 64)
+        self.server.window.pages["deflate-bomb"] = deflate_bomb
+        tracemalloc.start()
+        try:
+            status, _ = self.request("GET", self.server.prefix + "pages/deflate-bomb/bomb.bin")
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(status, 404)
+        self.assertLess(peak_bytes, 4 * 1024 * 1024)
 
-        def oversized_stream_open(zf, info, *args, **kwargs):
-            name = info.filename if isinstance(info, zipfile.ZipInfo) else info
-            if name == "modpage/stream.bin":
-                return io.BytesIO(b"A" * 4096)
-            return real_open(zf, info, *args, **kwargs)
-
-        with patch.object(app, "MAX_MODPAGE_ASSET_BYTES", 1024), \
-                patch.object(zipfile.ZipFile, "open", oversized_stream_open):
-            self.assertEqual(self.request("GET", self.server.prefix + "pages/spoof-zip/index.html"), (200, b"ok"))
-            status, payload = self.request("GET", self.server.prefix + "pages/spoof-zip/stream.bin")
+        # 4. Real ZIP_STORED asset with spoofed small file_size but compress_size > cap returns HTTP 413.
+        stored_spoof = self.root / "StoredSpoof.zip"
+        self._write_spoofed_zip(stored_spoof, zipfile.ZIP_STORED, 4096, 64)
+        self.server.window.pages["stored-spoof"] = stored_spoof
+        with patch.object(app, "MAX_MODPAGE_ASSET_BYTES", 1024):
+            status, payload = self.request("GET", self.server.prefix + "pages/stored-spoof/bomb.bin")
             self.assertEqual(status, 413)
             self.assertIn("too large", payload["error"].lower())
 
-        # 3. Folder-based modpage asset exceeding the cap is also rejected with HTTP 413.
+        # 5. Unbounded-decoder ZIP methods (BZIP2, LZMA) are rejected BEFORE decompression with HTTP 415,
+        # even when a 20 MiB payload is compressed to < 4 KiB with a spoofed 64-byte file_size header.
+        for comp, label, decomp_target in (
+            (zipfile.ZIP_BZIP2, "bzip2", "bz2.BZ2Decompressor"),
+            (zipfile.ZIP_LZMA, "lzma", "lzma.LZMADecompressor"),
+        ):
+            with self.subTest(compression=label):
+                bomb = self.root / f"{label}-bomb.zip"
+                self._write_spoofed_zip(bomb, comp, 20 * 1024 * 1024, 64)
+                self.server.window.pages[label + "-bomb"] = bomb
+                with patch(decomp_target, side_effect=AssertionError(label + " decoder must not run")):
+                    status, payload = self.request("GET", self.server.prefix + f"pages/{label}-bomb/bomb.bin")
+                self.assertEqual(status, 415)
+                self.assertIn("compression", payload["error"].lower())
+
+        # 6. Folder-based modpage asset exceeding the cap is also rejected with HTTP 413.
         folder_page_dir = self.root / "folder-page"
         folder_page_dir.mkdir()
         (folder_page_dir / "index.html").write_bytes(b"ok")

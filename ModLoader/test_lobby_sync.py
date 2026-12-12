@@ -297,6 +297,13 @@ class LobbySyncTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid lobby unit"):
             validate_manifest(json.dumps({"version": 1, "build": "0" * 64, "units": ["bad"]}).encode())
 
+        for comp in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            bad_comp = self.root / f"bad-comp-{comp}.zip"
+            with zipfile.ZipFile(bad_comp, "w", compression=comp) as z:
+                z.writestr("manifest.json", b"{}")
+            with self.assertRaisesRegex(ValueError, "Unsupported lobby archive compression"):
+                apply_pack(self.guest, bad_comp, "0" * 64)
+
     def test_prepare_compiles_csc_with_no_window_flag(self):
         captured = {}
 

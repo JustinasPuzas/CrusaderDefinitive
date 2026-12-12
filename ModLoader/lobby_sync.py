@@ -494,6 +494,8 @@ def apply_pack(install, archive_path, expected):
                     or "manifest.json" not in index
                     or index["manifest.json"].file_size > 2 * 1024 * 1024):
                 raise ValueError("Invalid lobby archive index.")
+            if any(item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for item in index.values()):
+                raise ValueError("Unsupported lobby archive compression.")
             with z.open(index["manifest.json"]) as stream:
                 raw = stream.read(2 * 1024 * 1024 + 1)
             if len(raw) > 2 * 1024 * 1024:

@@ -26,10 +26,17 @@ LOADER_POLICY = ("default-src 'self'; object-src 'none'; base-uri 'none'; "
                  "frame-ancestors 'none'; form-action 'none'")
 MAX_MODPAGE_ASSET_BYTES = 32 * 1024 * 1024
 MODPAGE_CHUNK_BYTES = 64 * 1024
+# Only STORED and DEFLATED enforce per-chunk output limits in CPython's ZipExtFile._read1;
+# BZIP2 and LZMA decompress full blocks without an output cap before clipping.
+SUPPORTED_MODPAGE_COMPRESSIONS = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 WEB = Path(__file__).resolve().parent / "web"
 
 
 class _AssetTooLargeError(ValueError):
+    pass
+
+
+class _UnsupportedAssetEncodingError(ValueError):
     pass
 
 
@@ -273,7 +280,11 @@ class Handler(BaseHTTPRequestHandler):
             if source.suffix.lower() == ".zip" and source.is_file():
                 with zipfile.ZipFile(source) as archive:
                     info = archive.getinfo("modpage/" + asset)
-                    if info.file_size > MAX_MODPAGE_ASSET_BYTES:
+                    if info.compress_type not in SUPPORTED_MODPAGE_COMPRESSIONS:
+                        raise _UnsupportedAssetEncodingError("Unsupported mod page compression method.")
+                    if info.file_size > MAX_MODPAGE_ASSET_BYTES or (
+                        info.compress_type == zipfile.ZIP_STORED and info.compress_size > MAX_MODPAGE_ASSET_BYTES
+                    ):
                         raise _AssetTooLargeError("Page asset is too large.")
                     with archive.open(info) as stream:
                         data = _read_bounded(stream, MAX_MODPAGE_ASSET_BYTES)
@@ -287,6 +298,8 @@ class Handler(BaseHTTPRequestHandler):
                     data = _read_bounded(stream, MAX_MODPAGE_ASSET_BYTES)
         except _AssetTooLargeError:
             return self.json({"error": "Mod page asset is too large."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        except _UnsupportedAssetEncodingError:
+            return self.json({"error": "Unsupported mod page compression method."}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
         except (OSError, KeyError, ValueError, RuntimeError, zipfile.BadZipFile):
             return self.json({"error": "Mod page asset not found."}, 404)
         origin = self.server.origin

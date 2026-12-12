@@ -1,4 +1,5 @@
 """Enable, park and restore Crusader mods in their native game locations."""
+import builtins
 from contextlib import contextmanager, ExitStack
 import configparser
 import ctypes
@@ -14,8 +15,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 import uuid
 import zipfile
+
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_ORIGINAL_OS_ENVIRON = os.environ
 
 from packages import LIBRARY, RETIRED_LORDS, frontier_lords, check_overlap, library, lord_folder, package
 
@@ -351,24 +356,147 @@ def _stock_lord_manifests():
     return {lord_cf: {frozenset(entries)} for lord_cf, entries in grouped.items() if entries}
 
 
-def _file_sha256_strict(path, *, normalize_eol=False):
-    """Return SHA-256 hex for a regular non-reparse file, or None if missing, linked, or unreadable."""
+def _read_file_strict(path):
+    """Return raw bytes for a regular non-reparse file, or None if missing, linked, or unreadable."""
     try:
         if is_reparse_point(path) or not path.is_file() or path.resolve() != path:
             return None
-        data = path.read_bytes()
-        if normalize_eol:
-            data = data.replace(b"\r\n", b"\n")
-        return hashlib.sha256(data).hexdigest()
+        return path.read_bytes()
     except OSError:
         return None
+
+
+def _file_sha256_strict(path, *, normalize_eol=False):
+    """Return SHA-256 hex for a regular non-reparse file, or None if missing, linked, or unreadable."""
+    data = _read_file_strict(path)
+    if data is None:
+        return None
+    if normalize_eol:
+        data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _const_signature(value):
+    if isinstance(value, types.CodeType):
+        return (types.CodeType, _code_signature(value))
+    if isinstance(value, tuple):
+        return (tuple, tuple(_const_signature(item) for item in value))
+    if isinstance(value, frozenset):
+        return (frozenset, frozenset(_const_signature(item) for item in value))
+    return (type(value), value)
+
+
+def _code_signature(code):
+    return (
+        code.co_argcount,
+        code.co_posonlyargcount,
+        code.co_kwonlyargcount,
+        code.co_nlocals,
+        code.co_flags,
+        code.co_code,
+        tuple(_const_signature(item) for item in code.co_consts),
+        code.co_names,
+        code.co_varnames,
+        code.co_freevars,
+        code.co_cellvars,
+    )
+
+
+def _find_compiled_function_code(source_bytes, func_name):
+    module_code = compile(
+        source_bytes.replace(b"\r\n", b"\n"),
+        "<verify>",
+        "exec",
+        optimize=sys.flags.optimize,
+    )
+    matches = [
+        item for item in module_code.co_consts
+        if isinstance(item, types.CodeType) and item.co_name == func_name
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _has_standard_builtins(namespace):
+    ns_builtins = namespace.get("__builtins__")
+    return ns_builtins is builtins or ns_builtins is builtins.__dict__
+
+
+def _loaded_builder_matches_verified(setup_bytes, game_py_bytes):
+    """Verify the in-memory captain/shared_game builder functions and globals match the verified source bytes."""
+    try:
+        expected_build = _find_compiled_function_code(setup_bytes, "build")
+        expected_api_sources = _find_compiled_function_code(game_py_bytes, "api_sources")
+        expected_framework_dir = _find_compiled_function_code(game_py_bytes, "framework_dir")
+        if expected_build is None or expected_api_sources is None or expected_framework_dir is None:
+            return False
+
+        build_fn = captain.build
+        api_fn = shared_game.api_sources
+        fw_fn = shared_game.framework_dir
+        if not (isinstance(build_fn, types.FunctionType)
+                and isinstance(api_fn, types.FunctionType)
+                and isinstance(fw_fn, types.FunctionType)):
+            return False
+
+        captain_ns = captain.__dict__
+        game_ns = shared_game.__dict__
+        if (build_fn.__globals__ is not captain_ns
+                or api_fn.__globals__ is not game_ns
+                or fw_fn.__globals__ is not game_ns):
+            return False
+        if not (_has_standard_builtins(captain_ns) and _has_standard_builtins(game_ns)):
+            return False
+        if (build_fn.__closure__ is not None or build_fn.__defaults__ is not None or build_fn.__kwdefaults__ is not None
+                or api_fn.__closure__ is not None or api_fn.__defaults__ is not None
+                or api_fn.__kwdefaults__ != {"offline": False, "online": False, "steam": False}
+                or fw_fn.__closure__ is not None or fw_fn.__defaults__ is not None or fw_fn.__kwdefaults__ is not None):
+            return False
+
+        if (_code_signature(build_fn.__code__) != _code_signature(expected_build)
+                or _code_signature(api_fn.__code__) != _code_signature(expected_api_sources)
+                or _code_signature(fw_fn.__code__) != _code_signature(expected_framework_dir)):
+            return False
+
+        if "str" in captain_ns or "sorted" in game_ns:
+            return False
+        if (captain_ns.get("framework_dir") is not fw_fn
+                or captain_ns.get("api_sources") is not api_fn
+                or captain_ns.get("subprocess") is not subprocess
+                or subprocess.run is not _ORIGINAL_SUBPROCESS_RUN
+                or not isinstance(subprocess.run, types.FunctionType)
+                or subprocess.run.__module__ != "subprocess"
+                or subprocess.run.__qualname__ != "run"
+                or game_ns.get("Path") is not Path
+                or game_ns.get("os") is not os
+                or os.environ is not _ORIGINAL_OS_ENVIRON):
+            return False
+
+        managed = captain_ns.get("MANAGED")
+        if type(managed) is not list or managed != ["Assembly-CSharp", "UnityEngine.CoreModule", "Noesis.NoesisGUI"]:
+            return False
+
+        expected_root = ROOT.resolve()
+        expected_here = (ROOT / "Mods/CaptainDuel").resolve()
+        path_type = type(expected_root)
+        captain_root = captain_ns.get("ROOT")
+        captain_here = captain_ns.get("HERE")
+        captain_plugin = captain_ns.get("PLUGIN")
+        game_root = game_ns.get("ROOT")
+        if not (type(captain_root) is path_type and captain_root.resolve() == expected_root
+                and type(captain_here) is path_type and captain_here.resolve() == expected_here
+                and type(captain_plugin) is path_type and captain_plugin == Path("BepInEx/plugins/CaptainDuel")
+                and type(game_root) is path_type and game_root.resolve() == expected_root):
+            return False
+    except (OSError, SyntaxError, ValueError, TypeError):
+        return False
+    return True
 
 
 def _controller_source_files(name_cf):
     """Return the exact input files compiled into each Frontier controller binary by Mods/CaptainDuel/setup.py.
 
-    Mods/CaptainDuel/setup.py and Shared/game.py are themselves hashed in the manifest,
-    so any change to setup.py's source inventory immediately fails closed until pins update.
+    Mods/CaptainDuel/setup.py and Shared/game.py are themselves hashed in the manifest
+    and verified against the loaded in-memory builder functions before provenance is recorded.
     """
     here = ROOT / "Mods/CaptainDuel"
     build_meta = [here / "setup.py", ROOT / "Shared/game.py"]
@@ -407,14 +535,17 @@ def _controller_source_files(name_cf):
     return None
 
 
-def _controller_source_manifest_digest(name_cf):
+def _controller_source_manifest_digest(name_cf, cached_bytes=None):
     """Return canonical-LF SHA-256 over all input source files for a compiled Frontier binary, or None on error."""
     paths = _controller_source_files(name_cf)
     if not paths:
         return None
     manifest = {}
     for path in paths:
-        digest = _file_sha256_strict(path, normalize_eol=True)
+        if cached_bytes is not None and path in cached_bytes:
+            digest = hashlib.sha256(cached_bytes[path].replace(b"\r\n", b"\n")).hexdigest()
+        else:
+            digest = _file_sha256_strict(path, normalize_eol=True)
         if digest is None:
             return None
         try:
@@ -427,12 +558,21 @@ def _controller_source_manifest_digest(name_cf):
 
 
 def _verified_controller_release_digests(game_data):
-    """Return pinned release digests iff all sources, static assets, and Managed references match an immutable release."""
+    """Return pinned release digests iff loaded builder code, sources, static assets, and Managed refs match release."""
+    setup_path = ROOT / "Mods/CaptainDuel/setup.py"
+    game_py_path = ROOT / "Shared/game.py"
+    setup_bytes = _read_file_strict(setup_path)
+    game_py_bytes = _read_file_strict(game_py_path)
+    if setup_bytes is None or game_py_bytes is None:
+        return None
+    if not _loaded_builder_matches_verified(setup_bytes, game_py_bytes):
+        return None
+    cached_bytes = {setup_path: setup_bytes, game_py_path: game_py_bytes}
     digests = {}
     for name_cf, allowed in VERIFIED_CONTROLLER_SOURCE_MANIFESTS.items():
         if not allowed:
             return None
-        digest = _controller_source_manifest_digest(name_cf)
+        digest = _controller_source_manifest_digest(name_cf, cached_bytes=cached_bytes)
         if digest is None or digest not in allowed:
             return None
         digests[name_cf] = digest
