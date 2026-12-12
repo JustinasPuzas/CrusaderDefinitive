@@ -25,8 +25,8 @@ def compile_plugin(data, core, assembly):
     folder = Path(__file__).resolve().parent
     sources = [folder / "EditorPlugin.cs", folder / "TerrainDocument.cs"]
     compiler = framework_dir() / "csc.exe"
-    with hidden_stdio() as stdio:
-        subprocess.run([str(compiler), "/nologo", "/target:library", "/unsafe", "/platform:x64",
+    with hidden_stdio(encoding="utf-8") as stdio:
+        subprocess.run([str(compiler), "/nologo", "/utf8output", "/target:library", "/unsafe", "/platform:x64",
                         "/r:System.Web.Extensions.dll", "/out:" + str(assembly)] +
                        ["/r:" + str(reference) for reference in references] +
                        [str(source) for source in sources], check=True, creationflags=NO_WINDOW, **stdio)

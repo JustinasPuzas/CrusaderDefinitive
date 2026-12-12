@@ -20,8 +20,8 @@ NAME = "The March Marshal"
 def compile_game(data, sources, target, extra_refs, library=False, defines=()):
     fw = framework_dir()
     refs = [data / "Managed" / (name + ".dll") for name in MANAGED] + extra_refs
-    with hidden_stdio() as stdio:
-        subprocess.run([str(fw / "csc.exe"), "/nologo", "/unsafe", "/optimize+", "/platform:x64",
+    with hidden_stdio(encoding="utf-8") as stdio:
+        subprocess.run([str(fw / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/optimize+", "/platform:x64",
                         "/target:" + ("library" if library else "exe"), "/out:" + str(target), *["/define:" + name for name in defines],
                         *["/r:" + str(path) for path in refs], *map(str, sources)],
                        check=True, creationflags=NO_WINDOW, **stdio)

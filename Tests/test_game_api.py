@@ -182,7 +182,8 @@ class GameApiTest(unittest.TestCase):
         ]
         for rel in swept_files:
             path = ROOT / rel
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            source_text = path.read_text(encoding="utf-8")
+            tree = ast.parse(source_text, filename=str(path))
             calls = []
             for node in ast.walk(tree):
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -220,6 +221,9 @@ class GameApiTest(unittest.TestCase):
                     routes_streams,
                     f"{rel}:{call.lineno} subprocess.{call.func.attr} must route stdout/stderr via explicit pipes or with hidden_stdio()",
                 )
+            if "csc.exe" in source_text:
+                self.assertIn("/utf8output", source_text, f"{rel} invokes csc.exe without /utf8output")
+                self.assertIn('hidden_stdio(encoding="utf-8")', source_text, f"{rel} must pair csc.exe /utf8output with hidden_stdio(encoding=\"utf-8\")")
 
     def test_hidden_stdio_preserves_nested_piped_stdout_and_stderr(self):
         launcher = (
@@ -352,18 +356,35 @@ class GameApiTest(unittest.TestCase):
         self.assertEqual(buf.getvalue(), expected)
         self.assertNotIn("\ufffd", buf.getvalue())
 
+        # 2. Deterministic ambiguous CP437 byte-pair fixture (portable across all host OEM code pages):
+        #    bytes C2 A9 are U+252C U+2310 in CP437 and must not be misdecoded as U+00A9 via UTF-8 guessing.
+        oem_buf = io.StringIO()
+        oem_read_fd, oem_write_fd = os.pipe()
+        os.close(oem_write_fd)
+        oem_chunks = iter([b"miss_caf\x82_\xc2", b"\xa9_test.cs", b""])
+
+        def oem_split_read(fd, size):
+            if fd == oem_read_fd:
+                return next(oem_chunks, b"")
+            return real_read(fd, size)
+
+        with mock.patch.object(shared_game.os, "read", side_effect=oem_split_read):
+            shared_game._pump_pipe(oem_read_fd, oem_buf, encoding="cp437")
+        self.assertEqual(oem_buf.getvalue(), "miss_caf\u00e9_\u252c\u2310_test.cs")
+        self.assertNotIn("\u00a9", oem_buf.getvalue())
+
         if os.name == "nt" and (framework_dir() / "csc.exe").is_file():
             with tempfile.TemporaryDirectory(prefix="hidden-stdio-nonascii-") as temp:
                 work = Path(temp)
-                # 2. Real Windows ConPTY: framework csc.exe missing non-ASCII + ambiguous CP437 (U+252C U+2310 -> C2 A9).
-                csc_script = work / "conpty_csc_nonascii.py"
+                # 3. Real Windows ConPTY + redirected pipes: framework csc.exe /utf8output on filename outside OEM repertoire.
+                csc_script = work / "conpty_csc_utf8.py"
                 csc_script.write_text(
                     "import subprocess, sys\n"
                     f"sys.path.insert(0, {str(ROOT)!r})\n"
                     "from Shared.game import NO_WINDOW, hidden_stdio\n"
                     "print('TTY:', sys.stdout.isatty(), sys.stderr.isatty(), flush=True)\n"
-                    "with hidden_stdio() as stdio:\n"
-                    f"    r = subprocess.run([{str(framework_dir() / 'csc.exe')!r}, '/nologo', 'miss_caf\\u00e9_\\u252c\\u2310_test.cs'], "
+                    "with hidden_stdio(encoding='utf-8') as stdio:\n"
+                    f"    r = subprocess.run([{str(framework_dir() / 'csc.exe')!r}, '/nologo', '/utf8output', 'miss_\\u20ac_\\u6f22_test.cs'], "
                     "creationflags=NO_WINDOW, **stdio)\n"
                     "print('CSC_RC:', r.returncode, flush=True)\n",
                     encoding="utf-8",
@@ -373,53 +394,110 @@ class GameApiTest(unittest.TestCase):
                 self.assertIn("TTY: True True", csc_out)
                 self.assertIn("CS2001", csc_out)
                 self.assertIn("CS2008", csc_out)
-                self.assertIn("miss_caf\u00e9_\u252c\u2310_test.cs", csc_out)
-                self.assertNotIn("\u00a9", csc_out)
+                self.assertIn("miss_\u20ac_\u6f22_test.cs", csc_out)
                 self.assertNotIn("\ufffd", csc_out)
                 self.assertIn("CSC_RC: 1", csc_out)
 
-                # 3. Real Windows ConPTY: OEM .NET Framework stdout/stderr, explicit UTF-8 Python, and explicit CP1252 Python.
-                dotnet_src = work / "NonAsciiDotNet.cs"
-                dotnet_exe = work / "NonAsciiDotNet.exe"
-                dotnet_src.write_text(
-                    'using System; class P { static void Main() { '
-                    'Console.WriteLine("DOTNET_OUT_caf\\u00e9_\\u00e4\\u00f6\\u00fc_\\u252c\\u2310"); '
-                    'Console.Error.WriteLine("DOTNET_ERR_caf\\u00e9_\\u00f1\\u00fc_\\u252c\\u2310"); } }\n',
+                # Redirected UTF-8 pipe stays aligned end-to-end with /utf8output.
+                utf8_pipe = subprocess.run(
+                    [sys.executable, "-X", "utf8", "-B", str(csc_script)],
+                    capture_output=True, text=True, encoding="utf-8",
+                    env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"),
+                    creationflags=NO_WINDOW,
+                )
+                self.assertEqual(utf8_pipe.returncode, 0, utf8_pipe.stderr)
+                self.assertIn("miss_\u20ac_\u6f22_test.cs", utf8_pipe.stdout)
+                self.assertIn("CS2001", utf8_pipe.stdout)
+
+                # Redirected CP1252 pipe transcodes UTF-8 cleanly (preserving € without UTF-8-as-CP1252 mojibake).
+                cp1252_pipe = subprocess.run(
+                    [sys.executable, "-X", "utf8=0", "-B", str(csc_script)],
+                    capture_output=True, text=True, encoding="cp1252",
+                    env=dict(os.environ, PYTHONUTF8="0", PYTHONIOENCODING="cp1252"),
+                    creationflags=NO_WINDOW,
+                )
+                self.assertEqual(cp1252_pipe.returncode, 0, cp1252_pipe.stderr)
+                self.assertIn("miss_\u20ac_?_test.cs", cp1252_pipe.stdout)
+                self.assertNotIn("\u00e2\u201a\u00ac", cp1252_pipe.stdout)
+                self.assertIn("CS2001", cp1252_pipe.stdout)
+
+                # 4. Real Windows ConPTY: explicit UTF-8 .NET stdout/stderr, explicit UTF-8 & CP1252 Python,
+                #    plus host-OEM .NET using a character representable in the actual host OEM code page.
+                dotnet_utf8_src = work / "Utf8DotNet.cs"
+                dotnet_utf8_exe = work / "Utf8DotNet.exe"
+                dotnet_utf8_src.write_text(
+                    'using System; using System.Text; class P { static void Main() { '
+                    'Console.OutputEncoding = new UTF8Encoding(false); '
+                    'Console.WriteLine("DOTNET_UTF8_OUT_\\u20ac_\\u6f22"); '
+                    'Console.Error.WriteLine("DOTNET_UTF8_ERR_\\u20ac_\\u6f22"); } }\n',
                     encoding="utf-8",
                 )
                 _run([str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/codepage:65001",
-                      "/out:" + str(dotnet_exe), str(dotnet_src)])
+                      "/out:" + str(dotnet_utf8_exe), str(dotnet_utf8_src)])
+
+                host_oem = shared_game._resolve_child_encoding(io.StringIO(), None)
+                oem_char = None
+                for candidate in ("\u00e9", "\u00fc", "\u00e4", "\u00f1", "\u0416", "\u3042"):
+                    try:
+                        if candidate.encode(host_oem).decode(host_oem) == candidate:
+                            oem_char = candidate
+                            break
+                    except UnicodeError:
+                        continue
+
+                dotnet_oem_exe = None
+                if oem_char is not None:
+                    dotnet_oem_src = work / "OemDotNet.cs"
+                    dotnet_oem_exe = work / "OemDotNet.exe"
+                    escaped = f"\\u{ord(oem_char):04x}"
+                    dotnet_oem_src.write_text(
+                        'using System; class P { static void Main() { '
+                        f'Console.WriteLine("DOTNET_OEM_OUT_{escaped}"); '
+                        f'Console.Error.WriteLine("DOTNET_OEM_ERR_{escaped}"); }} }}\n',
+                        encoding="utf-8",
+                    )
+                    _run([str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/codepage:65001",
+                          "/out:" + str(dotnet_oem_exe), str(dotnet_oem_src)])
+
                 mixed_script = work / "conpty_mixed_nonascii.py"
+                oem_lines = (
+                    "with hidden_stdio() as stdio:\n"
+                    f"    r0 = subprocess.run([{str(dotnet_oem_exe)!r}], creationflags=NO_WINDOW, **stdio)\n"
+                    if dotnet_oem_exe is not None else "r0 = type('R', (), {'returncode': 0})()\n"
+                )
                 mixed_script.write_text(
                     "import os, subprocess, sys\n"
                     f"sys.path.insert(0, {str(ROOT)!r})\n"
                     "from Shared.game import NO_WINDOW, hidden_stdio\n"
-                    "with hidden_stdio() as stdio:\n"
-                    f"    r1 = subprocess.run([{str(dotnet_exe)!r}], creationflags=NO_WINDOW, **stdio)\n"
+                    + oem_lines +
+                    "with hidden_stdio(encoding='utf-8') as stdio:\n"
+                    f"    r1 = subprocess.run([{str(dotnet_utf8_exe)!r}], creationflags=NO_WINDOW, **stdio)\n"
                     "utf8_env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')\n"
                     "with hidden_stdio(encoding='utf-8') as stdio:\n"
                     "    r2 = subprocess.run([sys.executable, '-X', 'utf8', '-B', '-c', "
-                    "'import sys; print(\"PY_OUT_caf\\u00e9_\\u20ac\"); print(\"PY_ERR_caf\\u00e9_\\u20ac\", file=sys.stderr)'], "
+                    "'import sys; print(\"PY_OUT_caf\\u00e9_\\u20ac_\\u6f22\"); print(\"PY_ERR_caf\\u00e9_\\u20ac_\\u6f22\", file=sys.stderr)'], "
                     "env=utf8_env, creationflags=NO_WINDOW, **stdio)\n"
                     "cp1252_env = dict(os.environ, PYTHONUTF8='0', PYTHONIOENCODING='cp1252')\n"
                     "with hidden_stdio(encoding='cp1252') as stdio:\n"
                     "    r3 = subprocess.run([sys.executable, '-X', 'utf8=0', '-B', '-c', "
                     "'import sys; print(\"CP1252_OUT_caf\\u00e9_\\u20ac\"); print(\"CP1252_ERR_caf\\u00e9_\\u20ac\", file=sys.stderr)'], "
                     "env=cp1252_env, creationflags=NO_WINDOW, **stdio)\n"
-                    "print('MIXED_RC:', r1.returncode, r2.returncode, r3.returncode, flush=True)\n",
+                    "print('MIXED_RC:', r0.returncode, r1.returncode, r2.returncode, r3.returncode, flush=True)\n",
                     encoding="utf-8",
                 )
                 rc, mixed_out = _run_in_conpty(mixed_script)
                 self.assertEqual(rc, 0, mixed_out)
-                self.assertIn("DOTNET_OUT_caf\u00e9_\u00e4\u00f6\u00fc_\u252c\u2310", mixed_out)
-                self.assertIn("DOTNET_ERR_caf\u00e9_\u00f1\u00fc_\u252c\u2310", mixed_out)
-                self.assertIn("PY_OUT_caf\u00e9_\u20ac", mixed_out)
-                self.assertIn("PY_ERR_caf\u00e9_\u20ac", mixed_out)
+                if oem_char is not None:
+                    self.assertIn("DOTNET_OEM_OUT_" + oem_char, mixed_out)
+                    self.assertIn("DOTNET_OEM_ERR_" + oem_char, mixed_out)
+                self.assertIn("DOTNET_UTF8_OUT_\u20ac_\u6f22", mixed_out)
+                self.assertIn("DOTNET_UTF8_ERR_\u20ac_\u6f22", mixed_out)
+                self.assertIn("PY_OUT_caf\u00e9_\u20ac_\u6f22", mixed_out)
+                self.assertIn("PY_ERR_caf\u00e9_\u20ac_\u6f22", mixed_out)
                 self.assertIn("CP1252_OUT_caf\u00e9_\u20ac", mixed_out)
                 self.assertIn("CP1252_ERR_caf\u00e9_\u20ac", mixed_out)
-                self.assertNotIn("\u00a9", mixed_out)
                 self.assertNotIn("\ufffd", mixed_out)
-                self.assertIn("MIXED_RC: 0 0 0", mixed_out)
+                self.assertIn("MIXED_RC: 0 0 0 0", mixed_out)
 
     def test_find_game_prioritizes_steam_registry_and_vdf_over_legacy_fallback(self):
         def make_install(library):

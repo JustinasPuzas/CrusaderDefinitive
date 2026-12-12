@@ -23,7 +23,7 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
     sources = ["EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs",
                "NativeWidthProbe.cs", "WideSaveProbe.cs", "WideMapSections.cs", "WideMatchProbe.cs"]
     exe = work / "EditorProbe.exe"
-    args = [str(framework_dir() / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
+    args = [str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64", "/out:" + str(exe)]
     if expanded:
         if navigation:
             from wide_path import build_path_plan as build_plan
@@ -51,7 +51,7 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
         cached = cache / key.hexdigest()[:24] / "SixKeeps.exe"
         if cached.is_file():
             return cached
-    with hidden_stdio() as stdio:
+    with hidden_stdio(encoding="utf-8") as stdio:
         subprocess.run(args + [str(p) for p in shared_sources], check=True, creationflags=NO_WINDOW, **stdio)
     if cache is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)

@@ -61,8 +61,8 @@ def _note_foreground_allow_fork_override(message):
     return (
         message
         + " Because that foreground adviser was started without --allow-fork, this match's --allow-fork flag cannot override it; "
-        + 'restart it with `"Start Terra Adviser.cmd" --allow-fork`, '
-        + "or close it and run `py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork`."
+        + 'restart it in PowerShell with: & ".\\Start Terra Adviser.cmd" --allow-fork '
+        + "(or close it and run: py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork)."
     )
 
 
@@ -165,8 +165,8 @@ def main():
         exe = work / "Captain.exe"
         refs = [framework / "System.Web.Extensions.dll"]
         refs += [data / "Managed" / (name + ".dll") for name in MANAGED]
-        cmd = [str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/optimize+", "/out:" + str(exe)]
-        with hidden_stdio() as stdio:
+        cmd = [str(framework / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64", "/optimize+", "/out:" + str(exe)]
+        with hidden_stdio(encoding="utf-8") as stdio:
             subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(p) for p in api_sources(offline=True)] + [str(p) for p in sorted(HERE.glob("*.cs"))],
                            check=True, creationflags=NO_WINDOW, **stdio)
         opponents = [("The Iron Warden", "Iron Gate"), ("The Kestrel", "Falcon Roost"), ("The Sapper", "Breach Yard")]

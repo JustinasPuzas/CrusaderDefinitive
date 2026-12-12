@@ -25,6 +25,15 @@ def _is_dir(path):
         return False
 
 
+def _normalize_encoding(encoding):
+    if not encoding:
+        return None
+    try:
+        return codecs.lookup(encoding).name
+    except LookupError:
+        return None
+
+
 def _resolve_child_encoding(target, encoding=None):
     if encoding:
         return codecs.lookup(encoding).name
@@ -32,20 +41,19 @@ def _resolve_child_encoding(target, encoding=None):
         import ctypes
         cp = ctypes.windll.kernel32.GetOEMCP()
         if cp:
-            name = "cp" + str(cp)
-            try:
-                return codecs.lookup(name).name
-            except LookupError:
-                pass
-    fallback = getattr(target, "encoding", None) or "utf-8"
-    try:
-        return codecs.lookup(fallback).name
-    except LookupError:
-        return "utf-8"
+            name = _normalize_encoding("cp" + str(cp))
+            if name:
+                return name
+    return _normalize_encoding(getattr(target, "encoding", None)) or "utf-8"
 
 
-def _write_decoded(target, text):
+def _write_decoded(target, text, *, raw_buffer=None, target_encoding=None):
     if not text:
+        return
+    if raw_buffer is not None and target_encoding:
+        raw_buffer.write(text.encode(target_encoding, errors="replace"))
+        if hasattr(raw_buffer, "flush"):
+            raw_buffer.flush()
         return
     try:
         target.write(text)
@@ -56,9 +64,11 @@ def _write_decoded(target, text):
         target.flush()
 
 
-def _pump_pipe(read_fd, target, encoding=None):
+def _pump_pipe(read_fd, target, encoding=None, *, transcode_buffer=False):
     binary_target = isinstance(target, (io.RawIOBase, io.BufferedIOBase))
     decoder = None if binary_target else codecs.getincrementaldecoder(_resolve_child_encoding(target, encoding))(errors="replace")
+    raw_buffer = getattr(target, "buffer", None) if (transcode_buffer and not binary_target) else None
+    target_encoding = _normalize_encoding(getattr(target, "encoding", None)) if raw_buffer is not None else None
     try:
         while True:
             chunk = os.read(read_fd, 4096)
@@ -70,12 +80,18 @@ def _pump_pipe(read_fd, target, encoding=None):
                     if hasattr(target, "flush"):
                         target.flush()
                 else:
-                    _write_decoded(target, decoder.decode(chunk, final=False))
+                    _write_decoded(
+                        target, decoder.decode(chunk, final=False),
+                        raw_buffer=raw_buffer, target_encoding=target_encoding,
+                    )
             except (OSError, ValueError):
                 break
         if not binary_target:
             try:
-                _write_decoded(target, decoder.decode(b"", final=True))
+                _write_decoded(
+                    target, decoder.decode(b"", final=True),
+                    raw_buffer=raw_buffer, target_encoding=target_encoding,
+                )
             except (OSError, ValueError):
                 pass
     except OSError:
@@ -106,8 +122,9 @@ def _prepare_stream(stream, write_fds, threads, encoding=None):
         fd = stream.fileno()
     except (AttributeError, OSError, ValueError):
         fd = None
+    transcode_buffer = False
     if fd is not None and fd >= 0:
-        needs_relay = False
+        is_console = False
         if os.name == "nt":
             import msvcrt
             try:
@@ -117,11 +134,18 @@ def _prepare_stream(stream, write_fds, threads, encoding=None):
             if handle in (0, -1, -2):
                 return subprocess.DEVNULL
             try:
-                needs_relay = bool(stream.isatty())
+                is_console = bool(stream.isatty())
             except (AttributeError, OSError, ValueError):
-                needs_relay = False
-            if not needs_relay and _is_console_handle(handle):
+                is_console = False
+            if not is_console and _is_console_handle(handle):
+                is_console = True
+        needs_relay = is_console
+        if not needs_relay:
+            child_enc = _resolve_child_encoding(stream, encoding)
+            stream_enc = _normalize_encoding(getattr(stream, "encoding", None))
+            if stream_enc is not None and child_enc != stream_enc:
                 needs_relay = True
+                transcode_buffer = True
         if not needs_relay:
             try:
                 stream.flush()
@@ -138,7 +162,10 @@ def _prepare_stream(stream, write_fds, threads, encoding=None):
         pass
     read_fd, write_fd = os.pipe()
     write_fds.append(write_fd)
-    worker = threading.Thread(target=_pump_pipe, args=(read_fd, stream, encoding), daemon=True)
+    worker = threading.Thread(
+        target=_pump_pipe, args=(read_fd, stream, encoding),
+        kwargs={"transcode_buffer": transcode_buffer}, daemon=True,
+    )
     worker.start()
     threads.append(worker)
     return write_fd

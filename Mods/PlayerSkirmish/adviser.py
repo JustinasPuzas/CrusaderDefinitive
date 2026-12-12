@@ -126,21 +126,21 @@ def read_launch_metadata(folder, expected_match=None):
 
 
 def _format_foreground_locked_chat(message, allow_fork_requested=False):
-    if '"Start Terra Adviser.cmd" --allow-fork' in message:
+    if '& ".\\Start Terra Adviser.cmd" --allow-fork' in message:
         return message
     if allow_fork_requested:
         return (
             message
-            + ' An already-running foreground Terra adviser ("Start Terra Adviser.cmd") owns the adviser lock '
+            + " An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
             + "and was started without --allow-fork, so this match's --allow-fork flag cannot override it. "
-            + 'Restart it with `"Start Terra Adviser.cmd" --allow-fork`, '
-            + "or close it and run `py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork`."
+            + 'Restart it in PowerShell with: & ".\\Start Terra Adviser.cmd" --allow-fork '
+            + "(or close it and run: py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork)."
         )
     return (
         message
-        + ' Note: an already-running foreground Terra adviser ("Start Terra Adviser.cmd") owns the adviser lock '
-        + 'and uses its own startup flags; restart it with `"Start Terra Adviser.cmd" --allow-fork`, '
-        + "or close it and run `py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork`."
+        + " Note: an already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
+        + 'and uses its own startup flags; restart it in PowerShell with: & ".\\Start Terra Adviser.cmd" --allow-fork '
+        + "(or close it and run: py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork)."
     )
 
 

@@ -62,8 +62,8 @@ def main():
     sources.extend(ROOT / "Mods/CaptainDuel" / (n + ".cs")
                    for n in ("DuelWire", "DuelState", "TeamMatch", "SkirmishRoster", "LobbyFrames"))
     probe = stage / "FrontierMatchProbe.exe"
-    with hidden_stdio() as stdio:
-        subprocess.run([str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(probe)]
+    with hidden_stdio(encoding="utf-8") as stdio:
+        subprocess.run([str(framework / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64", "/out:" + str(probe)]
                        + ["/r:" + str(p) for p in refs] + [str(p) for p in sources],
                        check=True, creationflags=NO_WINDOW, **stdio)
     if args.build_only:

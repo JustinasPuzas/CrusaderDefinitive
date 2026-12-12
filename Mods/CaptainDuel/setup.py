@@ -36,8 +36,8 @@ def build(data, files, stage):
         ("CaptainPeer.exe", game_refs + [fw / "System.Web.Extensions.dll"], [HERE / "Peer.cs"] + api_sources(online=True) + captain + [ROOT / "Mods/MarchMarshal" / n for n in ("Marshal.cs","PeaceClock.cs")], []),
     ]:
         output = stage / name
-        command = [str(fw / "csc.exe"), "/nologo", "/unsafe", "/optimize+", "/platform:x64", "/out:" + str(output)]
-        with hidden_stdio() as stdio:
+        command = [str(fw / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/optimize+", "/platform:x64", "/out:" + str(output)]
+        with hidden_stdio(encoding="utf-8") as stdio:
             subprocess.run(command + options + ["/r:" + str(r) for r in refs] +
                            [str(s) for s in sources + [HERE / "DuelWire.cs", HERE / "DuelState.cs", HERE / "TeamMatch.cs",
                                                        HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"]],

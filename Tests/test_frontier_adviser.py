@@ -462,8 +462,9 @@ class FrontierAdviserTest(unittest.TestCase):
                         surfaced = err_capture.getvalue()
                         self.assertIn("already has an active writer", surfaced)
                         self.assertIn("--allow-fork", surfaced)
-                        self.assertIn('"Start Terra Adviser.cmd" --allow-fork', surfaced)
-                        self.assertIn("py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork", surfaced)
+                        self.assertIn('& ".\\Start Terra Adviser.cmd" --allow-fork', surfaced)
+                        self.assertIn("py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork", surfaced)
+                        self.assertNotIn("`", surfaced)
                         invocations = log_file.read_text(encoding="utf-8").splitlines()
                         self.assertEqual(len(invocations), 1)
                         self.assertIn("resume", invocations[0])
@@ -515,8 +516,9 @@ class FrontierAdviserTest(unittest.TestCase):
                     self.assertLess(time.monotonic() - started, 15)
                     race_msg = race_err.getvalue()
                     self.assertIn("already has an active writer", race_msg)
-                    self.assertIn('"Start Terra Adviser.cmd" --allow-fork', race_msg)
-                    self.assertIn("py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork", race_msg)
+                    self.assertIn('& ".\\Start Terra Adviser.cmd" --allow-fork', race_msg)
+                    self.assertIn("py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork", race_msg)
+                    self.assertNotIn("`", race_msg)
                     self.assertIn("cannot override", race_msg)
 
                     # Also verify the exact TOCTOU order where launch.json is published before an unbound error.json
@@ -533,11 +535,24 @@ class FrontierAdviserTest(unittest.TestCase):
                     resolved = play_mod.read_adviser_error(adviser_dir, 7777, "toctou-launch")
                     self.assertIsNotNone(resolved)
                     self.assertEqual(resolved["kind"], "locked_chat")
-                    self.assertIn('"Start Terra Adviser.cmd" --allow-fork', resolved["error"])
-                    self.assertIn("py -3 -B Mods/PlayerSkirmish/play.py --terra --allow-fork", resolved["error"])
+                    self.assertIn('& ".\\Start Terra Adviser.cmd" --allow-fork', resolved["error"])
+                    self.assertIn("py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork", resolved["error"])
+                    self.assertNotIn("`", resolved["error"])
                     self.assertIn("cannot override", resolved["error"])
                     self.assertIsNone(play_mod.read_adviser_error(adviser_dir, 7777, "different-launch"))
                     self.assertIsNone(play_mod.read_adviser_error(adviser_dir, 8888, "toctou-launch"))
+
+                    # Confirm both emitted PowerShell commands parse cleanly with zero syntax errors.
+                    ps_check = (
+                        '$errs = $null; '
+                        '[void][System.Management.Automation.Language.Parser]::ParseInput('
+                        '\'& ".\\Start Terra Adviser.cmd" --allow-fork\', [ref]$null, [ref]$errs); '
+                        'if ($errs.Count -ne 0) { exit 2 }; '
+                        '[void][System.Management.Automation.Language.Parser]::ParseInput('
+                        '\'py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork\', [ref]$null, [ref]$errs); '
+                        'if ($errs.Count -ne 0) { exit 3 }'
+                    )
+                    _run(["powershell.exe", "-NoProfile", "-Command", ps_check])
                 finally:
                     fg.terminate()
                     try:

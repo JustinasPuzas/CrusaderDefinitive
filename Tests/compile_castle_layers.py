@@ -13,15 +13,15 @@ def check(out):
     data = find_game() / (GAME_NAME + "_Data")
     refs = [framework_dir() / "System.Web.Extensions.dll"] + [data / "Managed" / (n + ".dll") for n in MANAGED]
     common = list((ROOT / "Shared").glob("*.cs")) + list((ROOT / "Shared/Game").glob("*.cs")) + [ROOT / "Shared/Online/OrderBatch.cs"]
-    cmd = [str(framework_dir() / "csc.exe"), "/nologo", "/unsafe", "/platform:x64"] + ["/r:" + str(p) for p in refs]
+    cmd = [str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64"] + ["/r:" + str(p) for p in refs]
     offline = common + list((ROOT / "Shared/Offline").glob("*.cs")) + list((ROOT / "Mods/PlayerSkirmish").glob("*.cs"))
-    with hidden_stdio() as stdio:
+    with hidden_stdio(encoding="utf-8") as stdio:
         subprocess.run(cmd + ["/out:" + str(out / "PlayerMatch.exe")] + list(map(str, offline)),
                        check=True, creationflags=NO_WINDOW, **stdio)
     names = next(ast.literal_eval(n) for n in ast.walk(ast.parse((ROOT / "Mods/CaptainDuel/setup.py").read_text())) if isinstance(n, ast.List) and n.elts and isinstance(n.elts[0], ast.Constant) and n.elts[0].value == "Captain")
     assert "FrontierCastleLayers" in names
     steam = common + [ROOT / "Mods/PlayerSkirmish" / (n + ".cs") for n in names] + [ROOT / "Mods/CaptainDuel" / n for n in ("Peer.cs", "DuelWire.cs", "DuelState.cs", "TeamMatch.cs", "SkirmishRoster.cs", "LobbyFrames.cs")] + [ROOT / "Mods/MarchMarshal" / n for n in ("Marshal.cs", "PeaceClock.cs")]
-    with hidden_stdio() as stdio:
+    with hidden_stdio(encoding="utf-8") as stdio:
         subprocess.run(cmd + ["/out:" + str(out / "CaptainPeer.exe")] + list(map(str, steam)),
                        check=True, creationflags=NO_WINDOW, **stdio)
     scripts = re.findall(r'<script(?![^>]*application/json)[^>]*>(.*?)</script>', (ROOT / "Mods/PlayerSkirmish/replay.html").read_text(encoding="utf-8"), re.S)

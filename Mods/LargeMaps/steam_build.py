@@ -162,8 +162,8 @@ def compile_plugin(data, core, output, sources=None):
     refs = [core / "BepInEx.dll", core / "0Harmony.dll"]
     refs += [data / "Managed" / (s+".dll") for s in ["Assembly-CSharp","UnityEngine",
         "UnityEngine.CoreModule","UnityEngine.ImageConversionModule","UnityEngine.IMGUIModule","UnityEngine.InputLegacyModule","Noesis.NoesisGUI","com.rlabrecque.steamworks.net"]]
-    with hidden_stdio() as stdio:
-        subprocess.run([str(framework_dir()/"csc.exe"),"/nologo","/target:library","/optimize+","/out:"+str(output)] +
+    with hidden_stdio(encoding="utf-8") as stdio:
+        subprocess.run([str(framework_dir()/"csc.exe"),"/nologo","/utf8output","/target:library","/optimize+","/out:"+str(output)] +
                        ["/r:"+str(r) for r in refs] +
                        [str(p) for p in (sources or [HERE/"SteamWideLobby.cs", HERE/"SteamWideBridge.cs", HERE/"SteamWallArt.cs", HERE/"WideDefences.cs",
                                                      ROOT/"Shared/Online/SteamLobby.cs"])],
