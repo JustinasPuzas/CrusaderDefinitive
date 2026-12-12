@@ -222,34 +222,12 @@ _MODIFIER_FAMILY: dict[int, str] = {
     VK_RWIN: "win",
 }
 
-_MODIFIER_STATE_VK_PAIRS: dict[int, tuple[int, ...]] = {
-    VK_CONTROL: (VK_CONTROL, VK_LCONTROL),
-    VK_LCONTROL: (VK_CONTROL, VK_LCONTROL),
-    VK_RCONTROL: (VK_CONTROL, VK_RCONTROL),
-    VK_MENU: (VK_MENU, VK_LMENU),
-    VK_LMENU: (VK_MENU, VK_LMENU),
-    VK_RMENU: (VK_MENU, VK_RMENU),
-    VK_SHIFT: (VK_SHIFT, VK_LSHIFT),
-    VK_LSHIFT: (VK_SHIFT, VK_LSHIFT),
-    VK_RSHIFT: (VK_SHIFT, VK_RSHIFT),
-}
-
-# Single source of truth for zero-clipboard Win32 Edit control chords:
+# Single source of truth for strictly HWND-bound, zero-clipboard Win32 Edit control chords:
 # canonical_chord_sig -> (win32_message_name, msg_id, wparam, lparam)
 WIN32_EDIT_CHORDS: dict[str, tuple[str, int, int, int]] = {
     "ctrl+a": ("EM_SETSEL", 0x00B1, 0, -1),
     "ctrl+z": ("EM_UNDO", 0x00C7, 0, 0),
 }
-
-
-def modifier_family(vk: int) -> str | None:
-    return _MODIFIER_FAMILY.get(vk)
-
-
-def modifier_state_vks(spec: KeySpec) -> tuple[int, ...]:
-    """Return the Win32 GetKeyboardState/SetKeyboardState VK slots for a modifier key."""
-    return _MODIFIER_STATE_VK_PAIRS.get(spec.vk, (spec.vk,))
-
 
 _MODIFIER_ORDER: dict[str, int] = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
 

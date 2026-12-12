@@ -295,7 +295,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "hotkey",
-        "description": "Send a shortcut key or modifier chord (e.g. 'F8', 'Escape', 'Ctrl+S', 'Alt+A', 'Ctrl+Shift+S') strictly bound to the allowlisted window/thread without global SendInput. Single keys use PostMessageW; zero-clipboard Win32 Edit control chords ('Ctrl+A' -> EM_SETSEL, 'Ctrl+Z' -> EM_UNDO) send a single control message (omit hold_ms/step_delay_ms); all other modifier chords use target-thread-scoped AttachThreadInput + SetKeyboardState + PostMessageW (respecting hold_ms/step_delay_ms with per-step live revalidation and zero cross-process leakage). OS-escape chords (Alt+Tab, Ctrl+Alt+Delete, Win+*) are blocked with SHORTCUT_BLOCKED.",
+        "description": "Send a single non-modifier shortcut key (e.g. 'F8', 'Escape') via strictly HWND-bound PostMessageW, or a receiver-confirmed zero-clipboard Win32 Edit control command ('Ctrl+A' -> EM_SETSEL, 'Ctrl+Z' -> EM_UNDO via SendMessageTimeoutW; omit hold_ms/step_delay_ms). Global SendInput and AttachThreadInput are absent to preserve the strict HWND boundary: OS-escape chords fail with SHORTCUT_BLOCKED, modifier-only requests fail with MODIFIER_ONLY_HOTKEY_UNSUPPORTED, and other modifier chords without a receiver-confirmed HWND-scoped route fail closed with MODIFIER_CHORD_UNSUPPORTED.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -310,13 +310,13 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 5000,
-                    "description": "Hold duration in ms for keydown/keyup sequences (default 45). Do not pass for single-message Win32 Edit control commands (Ctrl+A / Ctrl+Z).",
+                    "description": "Hold duration in ms for single-key keydown/keyup sequences (default 45). Do not pass for single-message Win32 Edit control commands (Ctrl+A / Ctrl+Z).",
                 },
                 "step_delay_ms": {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 1000,
-                    "description": "Delay in ms between modifier/key steps (default 15). Do not pass for single-message Win32 Edit control commands (Ctrl+A / Ctrl+Z).",
+                    "description": "Step delay in ms for keydown/keyup sequences (default 15). Do not pass for single-message Win32 Edit control commands (Ctrl+A / Ctrl+Z).",
                 },
                 "focus_policy": _FOCUS_POLICY_SCHEMA,
             },

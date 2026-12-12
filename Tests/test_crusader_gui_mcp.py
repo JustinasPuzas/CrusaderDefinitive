@@ -110,10 +110,11 @@ from Tools.CrusaderGuiMcp.win32_backend import (
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     MIB_TCPROW_OWNER_PID,
     MONITORINFOEXW,
+    SMTO_ABORTIFHUNG,
+    SMTO_BLOCK,
     WM_CHAR,
-    WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
     Win32WindowBackend,
+    _EDIT_CHORD_TIMEOUT_MS,
     _PrintWindowSubprocessWorker,
 )
 
@@ -274,7 +275,7 @@ class FakeWindowBackend:
         self.on_key_callback = None
         self.on_move_callback = None
         self.fail_key_up_vks: set[int] = set()
-        self.fail_thread_chord_exc: BaseException | None = None
+        self.fail_edit_chord_exc: BaseException | None = None
 
     @property
     def active_print_window_workers(self) -> int:
@@ -445,10 +446,9 @@ class FakeWindowBackend:
         *,
         down: bool,
         target_hwnd: int | None = None,
-        alt_down: bool = False,
     ) -> None:
         target = target_hwnd if target_hwnd is not None else hwnd
-        self.events.append(("post_key", hwnd, target, key.canonical_name, key.vk, down, alt_down))
+        self.events.append(("post_key", hwnd, target, key.canonical_name, key.vk, down))
         if not down and key.vk in self.fail_key_up_vks:
             raise OSError(f"Simulated PostMessageW failure releasing {key.canonical_name}")
         if self.on_key_callback is not None:
@@ -461,30 +461,12 @@ class FakeWindowBackend:
             self.on_char_callback(ch)
 
     def post_edit_control_chord(self, hwnd: int, chord_name: str, *, target_hwnd: int) -> str:
+        if self.fail_edit_chord_exc is not None:
+            raise self.fail_edit_chord_exc
         key = chord_name.strip().lower()
         msg_name = WIN32_EDIT_CHORDS[key][0]
         self.events.append(("post_edit_control_chord", hwnd, target_hwnd, key, msg_name))
         return msg_name
-
-    def run_with_target_thread_modifiers(
-        self, hwnd: int, target_hwnd: int, expected_pid: int, modifier_specs, action
-    ):
-        if self.fail_thread_chord_exc is not None:
-            raise self.fail_thread_chord_exc
-        mod_names = [m.canonical_name for m in modifier_specs]
-        self.events.append(("thread_mods_enter", hwnd, target_hwnd, expected_pid, mod_names))
-        cleared = [False]
-
-        def _clear():
-            if not cleared[0]:
-                cleared[0] = True
-                self.events.append(("thread_mods_clear", target_hwnd))
-
-        try:
-            return action(_clear)
-        finally:
-            _clear()
-            self.events.append(("thread_mods_exit", target_hwnd))
 
 
 def _sample_windows() -> list[RawWindowRecord]:
@@ -1383,17 +1365,26 @@ class ServiceAndMcpServerTests(unittest.TestCase):
 
         status = self.service.get_safety_status()
         self.assertFalse(status["global_sendinput_enabled"])
+        self.assertFalse(status["attach_thread_input_enabled"])
         self.assertEqual(status["default_focus_policy"], "background_message_only")
         self.assertEqual(status["supported_focus_policies"], ["background_message_only", "verify_allowlisted"])
         self.assertEqual(status["input_delivery_capabilities"]["pointer"], "hwnd_post_message")
+        self.assertEqual(status["input_delivery_capabilities"]["modifier_chords"]["other_targets"], "unsupported_fail_closed")
 
         # Removed activate_allowlisted policy fails validation with zero backend calls!
         with self.assertRaises(ValidationError):
             self.service.click(window_id=self.game_wid, x=10, y=10, focus_policy="activate_allowlisted")
         self.assertEqual(self.backend.events, [])
 
-        # Global SendInput methods MUST NOT exist on Win32WindowBackend!
-        for forbidden_attr in ("send_mouse_move", "send_mouse_button", "send_key", "send_unicode_char", "activate_window"):
+        # Global SendInput and AttachThreadInput methods MUST NOT exist on Win32WindowBackend!
+        for forbidden_attr in (
+            "send_mouse_move",
+            "send_mouse_button",
+            "send_key",
+            "send_unicode_char",
+            "activate_window",
+            "run_with_target_thread_modifiers",
+        ):
             self.assertFalse(hasattr(Win32WindowBackend, forbidden_attr), forbidden_attr)
 
         for denied_hwnd in (0x00200100, 0x00200200, 0x00200210, 0x00200220, 0x00200250, 0x00200280, 0x00200300):
@@ -1491,6 +1482,51 @@ class ServiceAndMcpServerTests(unittest.TestCase):
             with self.assertRaises(PathPolicyError):
                 svc_pinned.capture_screenshot(window_id=self.game_wid, filename="after_swap.png")
             self.assertFalse((swapped_dir / "after_swap.png").exists())
+
+            # Deferred nested root: creating a legitimate intermediate dir after startup MUST succeed on first
+            # capture and then pin the created root's NTFS File ID, while turning the intermediate dir into a
+            # junction MUST fail closed!
+            late_mid = Path(self.tempdir.name) / "late_mid"
+            late_root = late_mid / "shots"
+            svc_deferred = CrusaderGuiService(
+                self.backend,
+                allowlist=self.allowlist,
+                safety=self.safety,
+                screenshot_dir=late_root,
+                sleeper=lambda s: self.clock.advance(s),
+                clock=self.clock,
+                now_utc=lambda: self.fixed_time,
+            )
+            late_mid.mkdir()  # Created legitimately between startup and first screenshot!
+            ok_late = svc_deferred.capture_screenshot(window_id=self.game_wid, filename="first_late.png")
+            self.assertTrue(Path(ok_late["path"]).is_file())
+            self.assertEqual(Path(ok_late["path"]).parent.resolve(), late_root.resolve())
+            Path(ok_late["path"]).unlink()
+            late_root.rmdir()
+            late_root.mkdir()  # Swap after first capture -> pinned File ID rejects!
+            with self.assertRaises(PathPolicyError):
+                svc_deferred.capture_screenshot(window_id=self.game_wid, filename="after_late_swap.png")
+            self.assertFalse((late_root / "after_late_swap.png").exists())
+
+            junc_mid = Path(self.tempdir.name) / "junc_mid"
+            svc_junc_mid = CrusaderGuiService(
+                self.backend,
+                allowlist=self.allowlist,
+                safety=self.safety,
+                screenshot_dir=junc_mid / "shots",
+                sleeper=lambda s: self.clock.advance(s),
+                clock=self.clock,
+                now_utc=lambda: self.fixed_time,
+            )
+            res_mid = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc_mid), str(outside_dir)],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(res_mid.returncode, 0, f"mklink /J junc_mid must succeed: {res_mid.stderr}")
+            with self.assertRaises(PathPolicyError):
+                svc_junc_mid.capture_screenshot(window_id=self.game_wid, filename="junc_mid_escape.png")
+            self.assertFalse((outside_dir / "shots" / "junc_mid_escape.png").exists())
 
         self.assertTrue(ran_symlink or ran_junction)
 
@@ -1731,19 +1767,21 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.assertEqual(dbl_ok["double_click_time_ms"], 500)
         self.assertTrue(dbl_ok["within_double_click_time"])
 
-        # 2b. Sibling control change between initial resolution and final dispatch under verify_allowlisted!
-        #     - Fresh click, move_mouse, and scroll MUST target the latest verified hit HWND (0xC2, NOT 0xC1).
+        # 2b. Latest verified hit-target routing & fail-closed verify_allowlisted ownership:
+        #     - Fresh click, move_mouse, and scroll MUST dispatch to the verified hit HWND (0xC2).
         #     - double_click MUST abort tap 2 (DOUBLE_CLICK_TARGET_CHANGED) if hit HWND changes between taps.
         #     - drag MUST preserve the initial authorized gesture_target (0xC1) across steps and release.
+        #     - Under verify_allowlisted, if hit_hwnd fails ownership check in _resolve_pointer_target,
+        #       it MUST fail closed (CHILD_TARGET_LOST) and NEVER fall back to resolve_background_target!
         self.backend.foreground_hwnd = 0x00100200
         self.backend.events.clear()
-        self.backend.hit_sequence = [(0xC1, 0x00100200), (0xC2, 0x00100200)]
+        self.backend.hit_sequence = [(0xC2, 0x00100200)]
         clk_sib = self.service.click(window_id=self.loader_wid, x=10, y=10, hold_ms=0, focus_policy="verify_allowlisted")
         self.assertEqual(clk_sib["target_hwnd_hex"], "0x000000C2")
         self.assertEqual({ev[2] for ev in self.backend.events}, {0xC2})
 
         self.backend.events.clear()
-        self.backend.hit_sequence = [(0xC1, 0x00100200), (0xC2, 0x00100200)]
+        self.backend.hit_sequence = [(0xC2, 0x00100200)]
         mv_sib = self.service.move_mouse(window_id=self.loader_wid, x=10, y=10, focus_policy="verify_allowlisted")
         self.assertEqual(mv_sib["target_hwnd_hex"], "0x000000C2")
         self.assertFalse(mv_sib["system_cursor_moved"])
@@ -1751,14 +1789,47 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.assertEqual([ev[2] for ev in self.backend.events], [0xC2])
 
         self.backend.events.clear()
-        self.backend.hit_sequence = [(0xC1, 0x00100200), (0xC2, 0x00100200)]
+        self.backend.hit_sequence = [(0xC2, 0x00100200)]
         scr_sib = self.service.scroll(window_id=self.loader_wid, delta=1, x=10, y=10, focus_policy="verify_allowlisted")
         self.assertEqual(scr_sib["target_hwnd_hex"], "0x000000C2")
         self.assertEqual([ev[2] for ev in self.backend.events], [0xC2])
 
+        # Racing ownership failure on hit_hwnd under verify_allowlisted MUST fail closed without background fallback!
+        orig_child_resolver = self.backend.child_resolver
+        orig_is_desc = self.backend.is_descendant_or_self
+        try:
+            def _forbid_bg_fallback(_hwnd, _cx, _cy):
+                raise AssertionError("verify_allowlisted must NEVER fall back to resolve_background_target")
+
+            self.backend.child_resolver = _forbid_bg_fallback
+            for op_name, op_call in (
+                ("click", lambda: self.service.click(window_id=self.loader_wid, x=10, y=10, hold_ms=0, focus_policy="verify_allowlisted")),
+                ("move_mouse", lambda: self.service.move_mouse(window_id=self.loader_wid, x=10, y=10, focus_policy="verify_allowlisted")),
+                ("scroll", lambda: self.service.scroll(window_id=self.loader_wid, delta=1, x=10, y=10, focus_policy="verify_allowlisted")),
+            ):
+                self.backend.events.clear()
+                self.backend.hit_sequence = [(0xC1, 0x00100200)]
+                desc_calls = [0]
+
+                def _race_desc(root_h, cand_h, *, expected_pid=None, _calls=desc_calls):
+                    _calls[0] += 1
+                    # Pass inside _assert_foreground_safety (call 1), then fail ownership right at _resolve_pointer_target (call 2)!
+                    if cand_h == 0xC1 and _calls[0] >= 2:
+                        return False
+                    return orig_is_desc(root_h, cand_h, expected_pid=expected_pid)
+
+                self.backend.is_descendant_or_self = _race_desc
+                with self.assertRaises(FocusPolicyError, msg=op_name) as ctx_race:
+                    op_call()
+                self.assertEqual(ctx_race.exception.code, "CHILD_TARGET_LOST", op_name)
+                self.assertEqual(self.backend.events, [], op_name)
+        finally:
+            self.backend.is_descendant_or_self = orig_is_desc
+            self.backend.child_resolver = orig_child_resolver
+
         self.backend.events.clear()
-        # Tap 1 prepare -> 0xC1, Tap 1 dispatch -> 0xC1, Tap 2 dispatch -> sibling 0xC2!
-        self.backend.hit_sequence = [(0xC1, 0x00100200), (0xC1, 0x00100200), (0xC2, 0x00100200)]
+        # Tap 1 dispatch -> 0xC1, Tap 2 dispatch -> sibling 0xC2!
+        self.backend.hit_sequence = [(0xC1, 0x00100200), (0xC2, 0x00100200)]
         with self.assertRaises(FocusPolicyError) as ctx_dbl_sib:
             self.service.double_click(
                 window_id=self.loader_wid, x=10, y=10, hold_ms=10, interval_ms=20, focus_policy="verify_allowlisted"
@@ -1769,9 +1840,8 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.assertEqual({ev[2] for ev in self.backend.events}, {0xC1})
 
         self.backend.events.clear()
-        # Drag: prepare start (0xC1), check end (0xC2), pre-down start (0xC1), step 1..2 (0xC2) -> all go to 0xC1!
+        # Drag: check end (0xC2), pre-down start (0xC1), step 1..2 (0xC2) -> all go to 0xC1!
         self.backend.hit_sequence = [
-            (0xC1, 0x00100200),
             (0xC2, 0x00100200),
             (0xC1, 0x00100200),
             (0xC2, 0x00100200),
@@ -1793,18 +1863,32 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.backend.hit_sequence.clear()
         self.backend.foreground_hwnd = 0x00100100
 
-        # 3. Target-thread & HWND-bound hotkey semantics:
-        #    - Single key (F8) succeeds via HWND-bound post_key (timing_applied=True)
-        #    - Win32 Edit control chords Ctrl+A / Ctrl+Z succeed via EM_SETSEL / EM_UNDO (timing_applied=False,
+        # 3. Strictly HWND-bound hotkey semantics (zero SendInput, zero AttachThreadInput):
+        #    - Single non-modifier key (F8) succeeds via HWND-bound post_key (timing_applied=True)
+        #    - Modifier-only inputs ('Alt', 'Ctrl', 'Ctrl+Shift') fail closed with MODIFIER_ONLY_HOTKEY_UNSUPPORTED
+        #      and post zero messages!
+        #    - Receiver-confirmed Win32 Edit commands Ctrl+A / Ctrl+Z succeed via SendMessageTimeoutW
+        #      (delivery_method='hwnd_edit_control_message_sync', receiver_confirmed=True, timing_applied=False,
         #      omitting unused hold_ms/step_delay_ms, and rejecting explicit timing arguments!)
-        #    - Ctrl+S, Alt+A, and Ctrl+Alt+S succeed via strictly target-thread-scoped AttachThreadInput+SetKeyboardState+PostMessageW!
+        #    - Unresponsive Edit command propagates TARGET_UNRESPONSIVE cleanly.
+        #    - Unsupported external modifier chords (Ctrl+S, Alt+A, Ctrl+Shift+S, or Ctrl+A on non-Edit)
+        #      fail closed with MODIFIER_CHORD_UNSUPPORTED and post zero messages!
         self.backend.events.clear()
         hk_single = self.service.hotkey(window_id=self.loader_wid, keys="F8")
         self.assertEqual(hk_single["delivery_method"], "hwnd_post_message")
         self.assertTrue(hk_single["timing_applied"])
 
+        for mod_only in ("Alt", "Ctrl", "Ctrl+Shift"):
+            self.backend.events.clear()
+            with self.assertRaises(ShortcutError, msg=mod_only) as ctx_mod_only:
+                self.service.hotkey(window_id=self.loader_wid, keys=mod_only)
+            self.assertEqual(ctx_mod_only.exception.code, "MODIFIER_ONLY_HOTKEY_UNSUPPORTED", mod_only)
+            self.assertEqual(self.backend.events, [], mod_only)
+
+        self.backend.events.clear()
         hk_edit_a = self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+A")
-        self.assertEqual(hk_edit_a["delivery_method"], "hwnd_edit_control_message")
+        self.assertEqual(hk_edit_a["delivery_method"], "hwnd_edit_control_message_sync")
+        self.assertTrue(hk_edit_a["receiver_confirmed"])
         self.assertEqual(hk_edit_a["control_message"], "EM_SETSEL")
         self.assertFalse(hk_edit_a["timing_applied"])
         self.assertNotIn("hold_ms", hk_edit_a)
@@ -1816,58 +1900,33 @@ class ServiceAndMcpServerTests(unittest.TestCase):
             self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+Z", step_delay_ms=5)
 
         hk_edit_z = self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+Z")
+        self.assertEqual(hk_edit_z["delivery_method"], "hwnd_edit_control_message_sync")
+        self.assertTrue(hk_edit_z["receiver_confirmed"])
         self.assertEqual(hk_edit_z["control_message"], "EM_UNDO")
         self.assertFalse(hk_edit_z["timing_applied"])
 
-        # Ctrl+S on focused Edit runs through target-thread-scoped chord delivery with configured delays!
-        self.backend.events.clear()
-        hk_ctrl_s = self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+S", hold_ms=30, step_delay_ms=10)
-        self.assertEqual(hk_ctrl_s["delivery_method"], "hwnd_thread_scoped_chord")
-        self.assertTrue(hk_ctrl_s["timing_applied"])
-        self.assertEqual(hk_ctrl_s["hold_ms"], 30)
-        self.assertEqual(hk_ctrl_s["step_delay_ms"], 10)
-        self.assertEqual(self.backend.events[0][0], "thread_mods_enter")
-        self.assertEqual(self.backend.events[0][4], ["ctrl"])
-        key_ev_cs = [(ev[3], ev[5], ev[6]) for ev in self.backend.events if ev[0] == "post_key"]
-        self.assertEqual(key_ev_cs, [("ctrl", True, False), ("s", True, False), ("s", False, False), ("ctrl", False, False)])
-        # Thread modifiers cleared BEFORE ctrl WM_KEYUP and exited cleanly!
-        clear_idx = next(i for i, ev in enumerate(self.backend.events) if ev[0] == "thread_mods_clear")
-        ctrl_up_idx = next(i for i, ev in enumerate(self.backend.events) if ev[0] == "post_key" and ev[3] == "ctrl" and ev[5] is False)
-        self.assertLess(clear_idx, ctrl_up_idx)
-
-        # Alt+A sets alt_down=True (WM_SYSKEYDOWN/WM_SYSKEYUP + KF_ALTDOWN) without standalone Alt tap!
-        self.backend.events.clear()
-        hk_alt_a = self.service.hotkey(window_id=self.loader_wid, keys="Alt+A", hold_ms=25, step_delay_ms=5)
-        self.assertEqual(hk_alt_a["delivery_method"], "hwnd_thread_scoped_chord")
-        key_ev_aa = [(ev[3], ev[5], ev[6]) for ev in self.backend.events if ev[0] == "post_key"]
-        self.assertEqual(key_ev_aa, [("a", True, True), ("a", False, True)])
-
-        # Ctrl+Alt+S keeps alt_down=False (matching Windows WM_KEYDOWN semantics when Ctrl+Alt are combined).
-        self.backend.events.clear()
-        self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+Alt+S")
-        key_ev_cas = [(ev[3], ev[5], ev[6]) for ev in self.backend.events if ev[0] == "post_key"]
-        self.assertEqual(key_ev_cas, [("ctrl", True, False), ("s", True, False), ("s", False, False), ("ctrl", False, False)])
-
-        # Mid-chord focus shift aborts before primary key, clears thread modifiers, and releases held modifier!
-        self.backend.events.clear()
-        self.backend.thread_focus_by_hwnd[0x00100200] = 0x001002E1
-
-        def _shift_after_ctrl_down(spec, down: bool) -> None:
-            if down and spec.canonical_name == "ctrl":
-                self.backend.thread_focus_by_hwnd[0x00100200] = 0x001002E2
-
-        self.backend.on_key_callback = _shift_after_ctrl_down
+        # Unresponsive Edit control surfaces TARGET_UNRESPONSIVE without claiming success!
+        self.backend.fail_edit_chord_exc = ShortcutError("Edit timed out", code="TARGET_UNRESPONSIVE")
         try:
-            with self.assertRaises(FocusPolicyError) as ctx_mid_chord:
-                self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+S")
-            self.assertEqual(ctx_mid_chord.exception.code, "BACKGROUND_FOCUS_CHANGED")
+            with self.assertRaises(ShortcutError) as ctx_unresp:
+                self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+A")
+            self.assertEqual(ctx_unresp.exception.code, "TARGET_UNRESPONSIVE")
         finally:
-            self.backend.on_key_callback = None
-            self.backend.thread_focus_by_hwnd[0x00100200] = 0x001002E1
-        posted_keys_abort = [(ev[3], ev[5]) for ev in self.backend.events if ev[0] == "post_key"]
-        self.assertEqual(posted_keys_abort, [("ctrl", True), ("ctrl", False)])
-        self.assertTrue(any(ev[0] == "thread_mods_clear" for ev in self.backend.events))
-        self.assertTrue(any(ev[0] == "thread_mods_exit" for ev in self.backend.events))
+            self.backend.fail_edit_chord_exc = None
+
+        # Unsupported modifier chords fail closed with MODIFIER_CHORD_UNSUPPORTED and ZERO posted messages!
+        for target_wid, chord in (
+            (self.loader_wid, "Ctrl+S"),
+            (self.loader_wid, "Alt+A"),
+            (self.loader_wid, "Ctrl+Shift+S"),
+            (self.game_wid, "Ctrl+A"),
+            (self.game_wid, "Ctrl+S"),
+        ):
+            self.backend.events.clear()
+            with self.assertRaises(ShortcutError, msg=chord) as ctx_unsup:
+                self.service.hotkey(window_id=target_wid, keys=chord)
+            self.assertEqual(ctx_unsup.exception.code, "MODIFIER_CHORD_UNSUPPORTED", chord)
+            self.assertEqual(self.backend.events, [], chord)
 
         # 4. Independent per-key release cleanup continues releasing remaining keys even if one fails!
         live_info = self.allowlist.authorize(self.backend.get_window_record(0x00100200))
@@ -1990,20 +2049,25 @@ class ServiceAndMcpServerTests(unittest.TestCase):
             wb._user32.PostMessageW = lambda hwnd, msg, wp, lp: posted.append((hwnd, msg, wp, lp)) or True
             wb.post_char(0x1234, "\U0001F3F0", target_hwnd=0x5678)
             self.assertEqual([(h, m, wp) for h, m, wp, _ in posted], [(0x5678, WM_CHAR, 0xD83C), (0x5678, WM_CHAR, 0xDFF0)])
-            posted.clear()
+
+            sent: list[tuple] = []
+            wb._user32.SendMessageTimeoutW = (
+                lambda hwnd, msg, wp, lp, flags, timeout_ms, _res: sent.append((hwnd, msg, flags, timeout_ms)) or 1
+            )
             self.assertEqual(wb.post_edit_control_chord(0x1234, "ctrl+a", target_hwnd=0x5678), "EM_SETSEL")
             self.assertEqual(wb.post_edit_control_chord(0x1234, "ctrl+z", target_hwnd=0x5678), "EM_UNDO")
             self.assertEqual(
-                [(h, m) for h, m, _, _ in posted],
-                [(0x5678, WIN32_EDIT_CHORDS["ctrl+a"][1]), (0x5678, WIN32_EDIT_CHORDS["ctrl+z"][1])],
+                sent,
+                [
+                    (0x5678, WIN32_EDIT_CHORDS["ctrl+a"][1], SMTO_ABORTIFHUNG | SMTO_BLOCK, _EDIT_CHORD_TIMEOUT_MS),
+                    (0x5678, WIN32_EDIT_CHORDS["ctrl+z"][1], SMTO_ABORTIFHUNG | SMTO_BLOCK, _EDIT_CHORD_TIMEOUT_MS),
+                ],
             )
-            posted.clear()
-            wb.post_key(0x1234, parse_key("a"), down=True, target_hwnd=0x5678, alt_down=True)
-            wb.post_key(0x1234, parse_key("a"), down=False, target_hwnd=0x5678, alt_down=True)
-            self.assertEqual([(h, m, bool(lp & (1 << 29))) for h, m, _, lp in posted], [
-                (0x5678, WM_SYSKEYDOWN, True),
-                (0x5678, WM_SYSKEYUP, True),
-            ])
+            # Timed-out / failed SendMessageTimeoutW fails closed with TARGET_UNRESPONSIVE!
+            wb._user32.SendMessageTimeoutW = lambda *_args: 0
+            with self.assertRaises(ShortcutError) as ctx_edit_to:
+                wb.post_edit_control_chord(0x1234, "ctrl+a", target_hwnd=0x5678)
+            self.assertEqual(ctx_edit_to.exception.code, "TARGET_UNRESPONSIVE")
 
 
 if __name__ == "__main__":

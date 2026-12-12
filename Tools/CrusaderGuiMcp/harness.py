@@ -195,13 +195,6 @@ _WM_APP_FREEZE = 0x8006
 _WM_APP_QUIT = 0x8007
 _WM_APP_VALIDATE = 0x8008
 _ISMEX_SEND = 0x0001
-_FVIRTKEY = 0x01
-_FSHIFT = 0x04
-_FCONTROL = 0x08
-_FALT = 0x10
-_ID_ACCEL_CTRL_S = 4101
-_ID_ACCEL_ALT_A = 4102
-_ID_ACCEL_CTRL_SHIFT_S = 4103
 _MK_LBUTTON = 0x0001
 _DT_CENTER = 0x0001
 _DT_VCENTER = 0x0004
@@ -229,14 +222,6 @@ class _WNDCLASSEXW(ctypes.Structure):
     ]
 
 
-class _ACCEL(ctypes.Structure):
-    _fields_ = [
-        ("fVirt", ctypes.c_ubyte),
-        ("key", wintypes.WORD),
-        ("cmd", wintypes.WORD),
-    ]
-
-
 class _PAINTSTRUCT(ctypes.Structure):
     _fields_ = [
         ("hdc", wintypes.HDC),
@@ -257,6 +242,7 @@ class _LiveSmokeWindowFixture:
         self._k = ctypes.WinDLL("kernel32", use_last_error=True)
         self._configure_win32()
         self._ready = threading.Event()
+        self._denied_ready = threading.Event()
         self._ack = threading.Event()
         self._freeze_started = threading.Event()
         self._unfreeze = threading.Event()
@@ -264,6 +250,7 @@ class _LiveSmokeWindowFixture:
         self._print_stall_entered = threading.Event()
         self._unblock_print_stall = threading.Event()
         self._thread: threading.Thread | None = None
+        self._denied_thread: threading.Thread | None = None
         self.state: dict[str, Any] = {
             "allowlisted_hwnd": 0,
             "child1_hwnd": 0,
@@ -277,10 +264,10 @@ class _LiveSmokeWindowFixture:
             "child1_ups": [],
             "child1_wheels": [],
             "child2_events": [],
-            "accel_commands": [],
             "wm_null_after_arm": 0,
             "synchronous_print_stall_msg": None,
             "error": None,
+            "denied_error": None,
         }
 
     def _configure_win32(self) -> None:
@@ -313,16 +300,6 @@ class _LiveSmokeWindowFixture:
         u.ValidateRect.restype = wintypes.BOOL
         u.InSendMessageEx.argtypes = [ctypes.c_void_p]
         u.InSendMessageEx.restype = wintypes.DWORD
-        u.CreateAcceleratorTableW.argtypes = [ctypes.POINTER(_ACCEL), ctypes.c_int]
-        u.CreateAcceleratorTableW.restype = wintypes.HANDLE
-        u.DestroyAcceleratorTable.argtypes = [wintypes.HANDLE]
-        u.DestroyAcceleratorTable.restype = wintypes.BOOL
-        u.TranslateAcceleratorW.argtypes = [wintypes.HWND, wintypes.HANDLE, ctypes.POINTER(wintypes.MSG)]
-        u.TranslateAcceleratorW.restype = ctypes.c_int
-        u.GetKeyState.argtypes = [ctypes.c_int]
-        u.GetKeyState.restype = ctypes.c_short
-        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
-        u.GetAsyncKeyState.restype = ctypes.c_short
         u.InvalidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
         u.InvalidateRect.restype = wintypes.BOOL
         u.SetActiveWindow.argtypes = [wintypes.HWND]
@@ -460,11 +437,15 @@ class _LiveSmokeWindowFixture:
 
     def __enter__(self) -> "_LiveSmokeWindowFixture":
         self._thread = threading.Thread(target=self._run_message_loop, daemon=True)
+        self._denied_thread = threading.Thread(target=self._run_denied_message_loop, daemon=True)
         self._thread.start()
-        if not self._ready.wait(timeout=10.0):
+        self._denied_thread.start()
+        if not self._ready.wait(timeout=10.0) or not self._denied_ready.wait(timeout=10.0):
             raise RuntimeError("Timed out starting native Win32 smoke windows")
         if self.state["error"]:
             raise RuntimeError(f"Native Win32 smoke setup failed: {self.state['error']}")
+        if self.state["denied_error"]:
+            raise RuntimeError(f"Native Win32 spoof window setup failed: {self.state['denied_error']}")
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -473,8 +454,12 @@ class _LiveSmokeWindowFixture:
         self._unfreeze.set()
         if self.state["allowlisted_hwnd"]:
             self._u.PostMessageW(self.state["allowlisted_hwnd"], _WM_APP_QUIT, 0, 0)
+        if self.state["denied_hwnd"]:
+            self._u.PostMessageW(self.state["denied_hwnd"], _WM_APP_QUIT, 0, 0)
         if self._thread is not None:
             self._thread.join(timeout=5.0)
+        if self._denied_thread is not None:
+            self._denied_thread.join(timeout=5.0)
 
     def _paint_rect(self, hdc, left: int, top: int, right: int, bottom: int, color: int) -> None:
         brush = self._g.CreateSolidBrush(color)
@@ -506,7 +491,6 @@ class _LiveSmokeWindowFixture:
         suffix = f"{os.getpid()}_{secrets.token_hex(4)}"
         main_cls = "CrusaderGuiMcpTestWindow"
         child_cls = f"CrusaderGuiMcpTestChild_{suffix}"
-        denied_cls = f"CrusaderGuiMcpDeniedWindow_{suffix}"
         overlay_cls = f"CrusaderGuiMcpOverlayWindow_{suffix}"
 
         def _main_proc(hwnd, msg, wparam, lparam):
@@ -533,19 +517,14 @@ class _LiveSmokeWindowFixture:
                     self._paint_rect(hdc, 16, 14, 464, 56, _rgb(15, 23, 42))
                     status = (
                         f"CrusaderGuiMcp Smoke | Clicks={len(self.state['child1_downs'])} "
-                        f"Accels={len(self.state['accel_commands'])} Edit1={self.read_edit1_text()}"
+                        f"Edit1={self.read_edit1_text()}"
                     )
                     self._draw_label(hdc, status, 16, 14, 464, 56, _rgb(248, 250, 252), height=15, bold=True)
                 finally:
                     u.EndPaint(hwnd, ctypes.byref(ps))
                 return 0
             if msg == _WM_COMMAND:
-                cmd_id = int(wparam & 0xFFFF)
                 notify = int((wparam >> 16) & 0xFFFF)
-                if lparam == 0 and cmd_id in (_ID_ACCEL_CTRL_S, _ID_ACCEL_ALT_A, _ID_ACCEL_CTRL_SHIFT_S):
-                    self.state["accel_commands"].append(cmd_id)
-                    u.InvalidateRect(hwnd, None, True)
-                    return 0
                 if notify == _EN_CHANGE:
                     u.InvalidateRect(hwnd, None, True)
                     return 0
@@ -584,9 +563,8 @@ class _LiveSmokeWindowFixture:
                 self._ack.set()
                 return 0
             if msg == _WM_APP_QUIT:
-                for h in (self.state["overlay_hwnd"], self.state["denied_hwnd"]):
-                    if h:
-                        u.DestroyWindow(h)
+                if self.state["overlay_hwnd"]:
+                    u.DestroyWindow(self.state["overlay_hwnd"])
                 u.DestroyWindow(hwnd)
                 return 0
             if msg == _WM_DESTROY:
@@ -661,7 +639,6 @@ class _LiveSmokeWindowFixture:
             for cls_name, cb in (
                 (main_cls, main_cb),
                 (child_cls, child_cb),
-                (denied_cls, simple_cb),
                 (overlay_cls, simple_cb),
             ):
                 wc = _WNDCLASSEXW()
@@ -711,13 +688,6 @@ class _LiveSmokeWindowFixture:
                     250, 256, 210, 38, main_hwnd, None, hinst, None,
                 )
             )
-            denied_hwnd = int(
-                u.CreateWindowExW(
-                    0, denied_cls, "Crusader Mod Loader",
-                    _WS_OVERLAPPEDWINDOW, 660, 120, 260, 140,
-                    None, None, hinst, None,
-                )
-            )
             overlay_hwnd = int(
                 u.CreateWindowExW(
                     _WS_EX_TOPMOST | _WS_EX_NOACTIVATE, overlay_cls, "Unrelated Topmost Overlay",
@@ -732,38 +702,86 @@ class _LiveSmokeWindowFixture:
                 child2_hwnd=child2,
                 edit1_hwnd=edit1_hwnd,
                 edit2_hwnd=edit2_hwnd,
-                denied_hwnd=denied_hwnd,
                 overlay_hwnd=overlay_hwnd,
             )
 
-            accels = (_ACCEL * 3)(
-                _ACCEL(_FVIRTKEY | _FCONTROL, ord("S"), _ID_ACCEL_CTRL_S),
-                _ACCEL(_FVIRTKEY | _FALT, ord("A"), _ID_ACCEL_ALT_A),
-                _ACCEL(_FVIRTKEY | _FCONTROL | _FSHIFT, ord("S"), _ID_ACCEL_CTRL_SHIFT_S),
-            )
-            haccel = u.CreateAcceleratorTableW(accels, 3)
-
             u.ShowWindow(main_hwnd, _SW_SHOWNOACTIVATE)
             u.UpdateWindow(main_hwnd)
-            u.ShowWindow(denied_hwnd, _SW_SHOWNOACTIVATE)
-            u.UpdateWindow(denied_hwnd)
             self._ready.set()
 
             msg = wintypes.MSG()
-            try:
-                while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                    if not (haccel and u.TranslateAcceleratorW(main_hwnd, haccel, ctypes.byref(msg))):
-                        u.TranslateMessage(ctypes.byref(msg))
-                        u.DispatchMessageW(ctypes.byref(msg))
-            finally:
-                if haccel:
-                    u.DestroyAcceleratorTable(haccel)
+            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                u.TranslateMessage(ctypes.byref(msg))
+                u.DispatchMessageW(ctypes.byref(msg))
         except Exception as exc:  # pragma: no cover - diagnostic capture
             self.state["error"] = repr(exc)
             self._ready.set()
         finally:
-            for cls_name in (overlay_cls, denied_cls, child_cls, main_cls):
+            for cls_name in (overlay_cls, child_cls, main_cls):
                 u.UnregisterClassW(cls_name, hinst)
+
+    def _run_denied_message_loop(self) -> None:
+        """Host the non-allowlisted 'Crusader Mod Loader' spoof window on its own dedicated GUI thread."""
+        u, k = self._u, self._k
+        hinst = k.GetModuleHandleW(None)
+        denied_cls = f"CrusaderGuiMcpDeniedWindow_{os.getpid()}_{secrets.token_hex(4)}"
+
+        def _denied_proc(hwnd, msg, wparam, lparam):
+            if msg == _WM_PAINT:
+                ps = _PAINTSTRUCT()
+                hdc = u.BeginPaint(hwnd, ctypes.byref(ps))
+                try:
+                    rc = wintypes.RECT()
+                    u.GetClientRect(hwnd, ctypes.byref(rc))
+                    self._paint_rect(hdc, rc.left, rc.top, rc.right, rc.bottom, _rgb(71, 85, 105))
+                    self._draw_label(
+                        hdc,
+                        "NON-ALLOWLISTED SPOOF",
+                        rc.left, rc.top, rc.right, rc.bottom, _rgb(255, 255, 255), height=14, bold=True,
+                    )
+                finally:
+                    u.EndPaint(hwnd, ctypes.byref(ps))
+                return 0
+            if msg == _WM_APP_QUIT:
+                u.DestroyWindow(hwnd)
+                return 0
+            if msg == _WM_DESTROY:
+                u.PostQuitMessage(0)
+                return 0
+            return u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        denied_cb = _WNDPROC(_denied_proc)
+        try:
+            wc = _WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+            wc.lpfnWndProc = denied_cb
+            wc.hInstance = hinst
+            wc.lpszClassName = denied_cls
+            u.RegisterClassExW(ctypes.byref(wc))
+
+            denied_hwnd = int(
+                u.CreateWindowExW(
+                    0, denied_cls, "Crusader Mod Loader",
+                    _WS_OVERLAPPEDWINDOW, 660, 120, 260, 140,
+                    None, None, hinst, None,
+                )
+            )
+            if not denied_hwnd:
+                raise OSError(f"CreateWindowExW denied failed (WinError {ctypes.get_last_error()})")
+            self.state["denied_hwnd"] = denied_hwnd
+            u.ShowWindow(denied_hwnd, _SW_SHOWNOACTIVATE)
+            u.UpdateWindow(denied_hwnd)
+            self._denied_ready.set()
+
+            msg = wintypes.MSG()
+            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                u.TranslateMessage(ctypes.byref(msg))
+                u.DispatchMessageW(ctypes.byref(msg))
+        except Exception as exc:  # pragma: no cover - diagnostic capture
+            self.state["denied_error"] = repr(exc)
+            self._denied_ready.set()
+        finally:
+            u.UnregisterClassW(denied_cls, hinst)
 
 
 def _verify_discovery_and_denial(
@@ -812,6 +830,7 @@ def _verify_discovery_and_denial(
 
     err_status, status_payload = client.call_tool("get_safety_status", {})
     assert not err_status and status_payload["global_sendinput_enabled"] is False, status_payload
+    assert status_payload["attach_thread_input_enabled"] is False, status_payload
 
     return target_win, {
         "get_window_info": denied_info["error"]["code"],
@@ -934,62 +953,25 @@ def _verify_background_unmodified_edits(
     )
     assert fixture.read_edit2_text() == ""
 
-    # 3. Verify target-thread-scoped modifier chords AND Win32 Edit control commands:
-    #    - Ctrl+S, Alt+A, and Ctrl+Shift+S fire real Win32 TranslateAcceleratorW WM_COMMANDs
-    #      with zero stray characters in EDIT #1 and zero modifier leakage to an unrelated thread.
-    #    - Explicit timing options on single-message Edit commands (Ctrl+A) are rejected.
-    #    - Supported zero-clipboard Edit chord Ctrl+A selects all text (EM_GETSEL verified, timing_applied=False).
-    #    - Backspace clears selection and Ctrl+Z restores it (EM_UNDO verified).
-    leak_stop = threading.Event()
-    leak_detected: list[tuple[int, bool]] = []
+    # 3. Verify strictly HWND-bound hotkey contract on unmodified Win32 EDIT #1:
+    #    - Modifier-only input ('Alt') fails closed with MODIFIER_ONLY_HOTKEY_UNSUPPORTED.
+    #    - Unsupported modifier chords ('Ctrl+S', 'Alt+A') fail closed with MODIFIER_CHORD_UNSUPPORTED
+    #      and insert zero stray text in EDIT #1.
+    #    - Explicit timing options on single-message Edit commands ('Ctrl+A') are rejected.
+    #    - Receiver-confirmed zero-clipboard Edit chord Ctrl+A selects all text (EM_GETSEL verified,
+    #      delivery_method='hwnd_edit_control_message_sync', receiver_confirmed=True, timing_applied=False).
+    #    - Backspace clears selection and receiver-confirmed Ctrl+Z restores it (EM_UNDO verified).
+    err_mod_only, mod_only_res = client.call_tool("hotkey", {"window_id": window_id, "keys": "Alt"})
+    assert err_mod_only and mod_only_res["error"]["code"] == "MODIFIER_ONLY_HOTKEY_UNSUPPORTED", mod_only_res
 
-    def _poll_unrelated_thread_keys() -> None:
-        u_local = ctypes.WinDLL("user32", use_last_error=True)
-        u_local.GetKeyState.argtypes = [ctypes.c_int]
-        u_local.GetKeyState.restype = ctypes.c_short
-        while not leak_stop.is_set():
-            for vk in (0x10, 0x11, 0x12):
-                if u_local.GetKeyState(vk) & 0x8000:
-                    leak_detected.append((vk, True))
-            time.sleep(0.005)
+    err_cs, cs_res = client.call_tool("hotkey", {"window_id": window_id, "keys": "Ctrl+S"})
+    assert err_cs and cs_res["error"]["code"] == "MODIFIER_CHORD_UNSUPPORTED", cs_res
 
-    leak_watcher = threading.Thread(target=_poll_unrelated_thread_keys, daemon=True)
-    leak_watcher.start()
-    try:
-        err_cs, cs_res = client.call_tool(
-            "hotkey",
-            {"window_id": window_id, "keys": "Ctrl+S", "hold_ms": 35, "step_delay_ms": 10},
-        )
-        assert not err_cs and cs_res["delivery_method"] == "hwnd_thread_scoped_chord", cs_res
-        assert cs_res.get("timing_applied") is True and cs_res.get("hold_ms") == 35, cs_res
+    err_aa, aa_res = client.call_tool("hotkey", {"window_id": window_id, "keys": "Alt+A"})
+    assert err_aa and aa_res["error"]["code"] == "MODIFIER_CHORD_UNSUPPORTED", aa_res
 
-        err_aa, aa_res = client.call_tool(
-            "hotkey",
-            {"window_id": window_id, "keys": "Alt+A", "hold_ms": 35, "step_delay_ms": 10},
-        )
-        assert not err_aa and aa_res["delivery_method"] == "hwnd_thread_scoped_chord", aa_res
-
-        err_css, css_res = client.call_tool(
-            "hotkey",
-            {"window_id": window_id, "keys": "Ctrl+Shift+S", "hold_ms": 35, "step_delay_ms": 10},
-        )
-        assert not err_css and css_res["delivery_method"] == "hwnd_thread_scoped_chord", css_res
-
-        _wait_until(
-            lambda: fixture.state["accel_commands"] == [
-                _ID_ACCEL_CTRL_S,
-                _ID_ACCEL_ALT_A,
-                _ID_ACCEL_CTRL_SHIFT_S,
-            ],
-            description="real Win32 TranslateAcceleratorW receipt of Ctrl+S, Alt+A, and Ctrl+Shift+S",
-        )
-    finally:
-        leak_stop.set()
-        leak_watcher.join(timeout=2.0)
-
-    assert leak_detected == [], f"Modifier chord leaked into unrelated thread GetKeyState: {leak_detected}"
     assert fixture.read_edit1_text() == expected_final, (
-        f"Modifier chords inserted stray text into EDIT #1: {fixture.read_edit1_text()!r}"
+        f"Rejected modifier chords inserted stray text into EDIT #1: {fixture.read_edit1_text()!r}"
     )
 
     err_bad_timing, bad_timing_res = client.call_tool(
@@ -1000,6 +982,8 @@ def _verify_background_unmodified_edits(
     expected_utf16_len = len(expected_final.encode("utf-16-le")) // 2
     err_sel, sel_res = client.call_tool("hotkey", {"window_id": window_id, "keys": "Ctrl+A"})
     assert not err_sel and sel_res["control_message"] == "EM_SETSEL", sel_res
+    assert sel_res.get("delivery_method") == "hwnd_edit_control_message_sync", sel_res
+    assert sel_res.get("receiver_confirmed") is True, sel_res
     assert sel_res.get("timing_applied") is False and "hold_ms" not in sel_res and "step_delay_ms" not in sel_res, sel_res
     _wait_until(
         lambda: fixture.read_edit1_selection() == (0, expected_utf16_len),
@@ -1011,6 +995,8 @@ def _verify_background_unmodified_edits(
 
     err_undo, undo_res = client.call_tool("hotkey", {"window_id": window_id, "keys": "Ctrl+Z"})
     assert not err_undo and undo_res["control_message"] == "EM_UNDO", undo_res
+    assert undo_res.get("delivery_method") == "hwnd_edit_control_message_sync", undo_res
+    assert undo_res.get("receiver_confirmed") is True, undo_res
     assert undo_res.get("timing_applied") is False and "hold_ms" not in undo_res, undo_res
     # Win32 EDIT coalesces consecutive Backspace deletions into one undo buffer (restoring typed_input).
     _wait_until(
@@ -1062,8 +1048,9 @@ def _verify_background_unmodified_edits(
         "focused_edit1_hwnd_hex": f"0x{fixture.state['edit1_hwnd']:08X}",
         "focused_edit2_hwnd_hex": f"0x{fixture.state['edit2_hwnd']:08X}",
         "unmodified_edit1_before_switch": expected_final,
-        "thread_scoped_accel_commands_received": list(fixture.state["accel_commands"]),
-        "unrelated_thread_modifier_leaks": len(leak_detected),
+        "modifier_only_rejection_code": mod_only_res["error"]["code"],
+        "unsupported_ctrl_s_code": cs_res["error"]["code"],
+        "unsupported_alt_a_code": aa_res["error"]["code"],
         "edit1_ctrl_a_selection_verified": [0, expected_utf16_len],
         "edit1_ctrl_z_undo_verified": True,
         "edit1_explicit_timing_rejection_code": bad_timing_res["error"]["code"],

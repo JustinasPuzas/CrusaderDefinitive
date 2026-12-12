@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Protocol, Sequence, TypeVar, runtime_checkable
+from typing import Protocol, Sequence, runtime_checkable
 
 from .allowlist import HARNESS_PROP_NAME, HARNESS_PROP_VALUE
 from .errors import CaptureError, ShortcutError, WindowNotFoundError
@@ -27,7 +27,6 @@ from .keys import (
     VK_RSHIFT,
     VK_RWIN,
     WIN32_EDIT_CHORDS,
-    modifier_state_vks,
 )
 from .models import (
     CapturedFrame,
@@ -40,8 +39,6 @@ from .models import (
 )
 from .png_codec import bgra_to_rgb, is_blank_black_rgb
 from .wgc_capture import capture_window_wgc, is_wgc_supported
-
-_T = TypeVar("_T")
 
 
 @runtime_checkable
@@ -122,28 +119,11 @@ class WindowBackend(Protocol):
         target_hwnd: int | None = None,
     ) -> None: ...
 
-    def post_key(
-        self,
-        hwnd: int,
-        key: KeySpec,
-        *,
-        down: bool,
-        target_hwnd: int | None = None,
-        alt_down: bool = False,
-    ) -> None: ...
+    def post_key(self, hwnd: int, key: KeySpec, *, down: bool, target_hwnd: int | None = None) -> None: ...
 
     def post_char(self, hwnd: int, ch: str, *, target_hwnd: int | None = None) -> None: ...
 
     def post_edit_control_chord(self, hwnd: int, chord_name: str, *, target_hwnd: int) -> str: ...
-
-    def run_with_target_thread_modifiers(
-        self,
-        hwnd: int,
-        target_hwnd: int,
-        expected_pid: int,
-        modifier_specs: Sequence[KeySpec],
-        action: Callable[[Callable[[], None]], _T],
-    ) -> _T: ...
 
     def supports_wgc(self) -> bool: ...
 
@@ -190,12 +170,12 @@ SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 
-# PrintWindow flags (window-scoped only; desktop BitBlt and SendInput are intentionally absent)
+# PrintWindow flags (window-scoped only; desktop BitBlt, SendInput, and AttachThreadInput are absent)
 PW_CLIENTONLY = 0x00000001
 PW_RENDERFULLCONTENT = 0x00000002
 WHEEL_DELTA = 120
 MAPVK_VK_TO_VSC = 0
-PM_NOREMOVE = 0x0000
+_EDIT_CHORD_TIMEOUT_MS = 500
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
@@ -724,20 +704,6 @@ class Win32WindowBackend:
         u.PostMessageW.restype = wintypes.BOOL
         u.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
         u.MapVirtualKeyW.restype = wintypes.UINT
-        u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
-        u.AttachThreadInput.restype = wintypes.BOOL
-        u.GetKeyboardState.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
-        u.GetKeyboardState.restype = wintypes.BOOL
-        u.SetKeyboardState.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
-        u.SetKeyboardState.restype = wintypes.BOOL
-        u.PeekMessageW.argtypes = [
-            ctypes.POINTER(wintypes.MSG),
-            wintypes.HWND,
-            wintypes.UINT,
-            wintypes.UINT,
-            wintypes.UINT,
-        ]
-        u.PeekMessageW.restype = wintypes.BOOL
 
         if hasattr(u, "GetDpiForWindow"):
             u.GetDpiForWindow.argtypes = [wintypes.HWND]
@@ -749,8 +715,6 @@ class Win32WindowBackend:
             u.SetProcessDPIAware.argtypes = []
             u.SetProcessDPIAware.restype = wintypes.BOOL
 
-        k.GetCurrentThreadId.argtypes = []
-        k.GetCurrentThreadId.restype = wintypes.DWORD
         k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k.OpenProcess.restype = wintypes.HANDLE
         k.QueryFullProcessImageNameW.argtypes = [
@@ -1464,27 +1428,17 @@ class Win32WindowBackend:
         if not self._user32.PostMessageW(target, msg, wparam, lparam):
             raise OSError(f"PostMessageW(0x{msg:04X}) failed (WinError {ctypes.get_last_error()})")
 
-    def post_key(
-        self,
-        hwnd: int,
-        key: KeySpec,
-        *,
-        down: bool,
-        target_hwnd: int | None = None,
-        alt_down: bool = False,
-    ) -> None:
+    def post_key(self, hwnd: int, key: KeySpec, *, down: bool, target_hwnd: int | None = None) -> None:
         target = target_hwnd if target_hwnd is not None else hwnd
         scan = int(self._user32.MapVirtualKeyW(key.vk, MAPVK_VK_TO_VSC)) & 0xFF
         ext_bit = (1 << 24) if key.is_extended else 0
         is_alt_key = key.vk in (0x12, 0xA4, 0xA5)
-        use_sys = is_alt_key or alt_down
-        alt_bit = (1 << 29) if alt_down else 0
         if down:
-            msg = WM_SYSKEYDOWN if use_sys else WM_KEYDOWN
-            lparam = 1 | (scan << 16) | ext_bit | alt_bit
+            msg = WM_SYSKEYDOWN if is_alt_key else WM_KEYDOWN
+            lparam = 1 | (scan << 16) | ext_bit
         else:
-            msg = WM_SYSKEYUP if use_sys else WM_KEYUP
-            lparam = 1 | (scan << 16) | ext_bit | alt_bit | (1 << 30) | (1 << 31)
+            msg = WM_SYSKEYUP if is_alt_key else WM_KEYUP
+            lparam = 1 | (scan << 16) | ext_bit | (1 << 30) | (1 << 31)
         if not self._user32.PostMessageW(target, msg, key.vk, lparam):
             raise OSError(f"PostMessageW(0x{msg:04X}) failed (WinError {ctypes.get_last_error()})")
 
@@ -1497,141 +1451,34 @@ class Win32WindowBackend:
                 raise OSError(f"PostMessageW(WM_CHAR) failed (WinError {ctypes.get_last_error()})")
 
     def post_edit_control_chord(self, hwnd: int, chord_name: str, *, target_hwnd: int) -> str:
-        """Deliver strictly HWND-bound, zero-clipboard Edit control messages from WIN32_EDIT_CHORDS."""
+        """Deliver a strictly HWND-bound, receiver-confirmed Win32 Edit control command from WIN32_EDIT_CHORDS."""
         target = target_hwnd if target_hwnd else hwnd
         key = chord_name.strip().lower()
         entry = WIN32_EDIT_CHORDS.get(key)
         if entry is None:
             raise ValueError(f"Unsupported Win32 Edit control chord '{chord_name}'")
         msg_name, msg_id, wparam, lparam = entry
-        if not self._user32.PostMessageW(target, msg_id, wparam, lparam):
-            raise OSError(f"PostMessageW({msg_name}) failed (WinError {ctypes.get_last_error()})")
-        return msg_name
-
-    def run_with_target_thread_modifiers(
-        self,
-        hwnd: int,
-        target_hwnd: int,
-        expected_pid: int,
-        modifier_specs: Sequence[KeySpec],
-        action: Callable[[Callable[[], None]], _T],
-    ) -> _T:
-        """Execute a modifier chord with AttachThreadInput + SetKeyboardState scoped strictly to target_hwnd's thread.
-
-        Runs on a dedicated short-lived windowless worker thread so the MCP server
-        main thread is never attached, preflights target responsiveness first, raises
-        only missing modifier bits in the target thread's synchronous GetKeyState
-        table (never global SendInput or GetAsyncKeyState), and unconditionally
-        clears only the raised bits and detaches in finally.
-        """
-        probe_ms = min(500, max(50, int(self._print_window_timeout_s * 1000)))
-        if not self.is_descendant_or_self(hwnd, target_hwnd, expected_pid=expected_pid):
+        result = ULONG_PTR(0)
+        ok = self._user32.SendMessageTimeoutW(
+            target,
+            msg_id,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            _EDIT_CHORD_TIMEOUT_MS,
+            ctypes.byref(result),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
             raise ShortcutError(
-                f"Target control 0x{target_hwnd:08X} is not a same-PID descendant of allowlisted window 0x{hwnd:08X}.",
-                code="CHILD_TARGET_LOST",
-                details={"hwnd_hex": f"0x{hwnd:08X}", "target_hwnd_hex": f"0x{target_hwnd:08X}"},
-            )
-        pid_dword = wintypes.DWORD(0)
-        target_tid = int(self._user32.GetWindowThreadProcessId(target_hwnd, ctypes.byref(pid_dword)) or 0)
-        if target_tid <= 0 or int(pid_dword.value) != int(expected_pid):
-            raise ShortcutError(
-                f"Target control 0x{target_hwnd:08X} does not belong to expected PID {expected_pid}.",
-                code="CHILD_TARGET_LOST",
-                details={"target_hwnd_hex": f"0x{target_hwnd:08X}", "expected_pid": expected_pid},
-            )
-        if not self._is_window_responsive(target_hwnd, probe_ms):
-            raise ShortcutError(
-                f"Target window thread (HWND 0x{target_hwnd:08X}) is unresponsive; refusing thread-scoped chord delivery.",
+                f"Receiver-confirmed Win32 Edit control command {msg_name} timed out or failed "
+                f"(WinError {err}); refusing to report shortcut success.",
                 code="TARGET_UNRESPONSIVE",
-                details={"target_hwnd_hex": f"0x{target_hwnd:08X}", "timeout_ms": probe_ms},
+                details={
+                    "target_hwnd_hex": f"0x{target:08X}",
+                    "control_message": msg_name,
+                    "timeout_ms": _EDIT_CHORD_TIMEOUT_MS,
+                    "win_error": err,
+                },
             )
-
-        mod_vks: list[int] = []
-        seen_vks: set[int] = set()
-        for spec in modifier_specs:
-            for vk in modifier_state_vks(spec):
-                if 0 <= vk < 256 and vk not in seen_vks:
-                    seen_vks.add(vk)
-                    mod_vks.append(vk)
-
-        result_box: list[_T] = []
-        error_box: list[BaseException] = []
-
-        def _worker() -> None:
-            msg = wintypes.MSG()
-            self._user32.PeekMessageW(ctypes.byref(msg), 0, 0, 0, PM_NOREMOVE)
-            worker_tid = int(self._kernel32.GetCurrentThreadId() or 0)
-            if worker_tid <= 0 or worker_tid == target_tid:
-                error_box.append(
-                    ShortcutError(
-                        "Cannot attach a thread to itself for thread-scoped modifier delivery.",
-                        code="MODIFIER_CHORD_DELIVERY_FAILED",
-                    )
-                )
-                return
-            if not self._user32.AttachThreadInput(worker_tid, target_tid, True):
-                err = ctypes.get_last_error()
-                error_box.append(
-                    ShortcutError(
-                        f"AttachThreadInput to allowlisted window thread failed (WinError {err}); "
-                        "target may run at a higher integrity level (UIPI) or lack an input queue.",
-                        code="MODIFIER_CHORD_DELIVERY_FAILED",
-                        details={"target_hwnd_hex": f"0x{target_hwnd:08X}", "win_error": err},
-                    )
-                )
-                return
-
-            raised_vks: list[int] = []
-            cleared = [False]
-            attached_at = time.monotonic()
-
-            def _clear_modifiers(*, settle: bool = False) -> None:
-                if cleared[0]:
-                    return
-                cleared[0] = True
-                if settle:
-                    elapsed = time.monotonic() - attached_at
-                    if elapsed < 0.015:
-                        time.sleep(0.015 - elapsed)
-                if raised_vks:
-                    cur_state = (ctypes.c_ubyte * 256)()
-                    if self._user32.GetKeyboardState(cur_state):
-                        for vk in raised_vks:
-                            cur_state[vk] &= 0x7F
-                        self._user32.SetKeyboardState(cur_state)
-
-            try:
-                state = (ctypes.c_ubyte * 256)()
-                if not self._user32.GetKeyboardState(state):
-                    err = ctypes.get_last_error()
-                    raise ShortcutError(
-                        f"GetKeyboardState failed on attached allowlisted thread (WinError {err}).",
-                        code="MODIFIER_CHORD_DELIVERY_FAILED",
-                        details={"win_error": err},
-                    )
-                for vk in mod_vks:
-                    if not (state[vk] & 0x80):
-                        state[vk] |= 0x80
-                        raised_vks.append(vk)
-                if raised_vks and not self._user32.SetKeyboardState(state):
-                    err = ctypes.get_last_error()
-                    raised_vks.clear()
-                    raise ShortcutError(
-                        f"SetKeyboardState failed on attached allowlisted thread (WinError {err}).",
-                        code="MODIFIER_CHORD_DELIVERY_FAILED",
-                        details={"win_error": err},
-                    )
-                res = action(lambda: _clear_modifiers(settle=True))
-                result_box.append(res)
-            except BaseException as exc:
-                error_box.append(exc)
-            finally:
-                _clear_modifiers(settle=False)
-                self._user32.AttachThreadInput(worker_tid, target_tid, False)
-
-        thread = threading.Thread(target=_worker, daemon=True)
-        thread.start()
-        thread.join()
-        if error_box:
-            raise error_box[0]
-        return result_box[0]
+        return msg_name
