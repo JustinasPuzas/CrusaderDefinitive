@@ -142,7 +142,7 @@ canvas{display:block;width:100%}#map{position:absolute;inset:0;height:100%;touch
       <label><input id="show-losses" type="checkbox">Lost sites · crosses</label>
       <label><input id="show-orders" type="checkbox" checked>Order arrows</label>
       <label><input id="show-workers" type="checkbox" checked>Workers</label>
-      <label><input id="show-combat" type="checkbox" checked>Contact and losses</label>
+      <label><input id="show-combat" type="checkbox" checked>Proximity and site losses</label>
       <p>Drag to pan. Scroll to zoom. Select a tile to inspect or follow a unit with a recorded ID.</p>
     </div></details>
     <button id="active-event">Locate event</button>
@@ -154,7 +154,7 @@ canvas{display:block;width:100%}#map{position:absolute;inset:0;height:100%;touch
     <canvas id="mini" width="224" height="224" aria-label="Overview map" title="Click to move camera"></canvas>
     <div id="tip" hidden></div>
   </div>
-  <div class="key"><span><b>●</b>Ranged</span><span><b>◆</b>Infantry</span><span><b>▲</b>Siege</span><span><b>+</b>Worker</span><span><b>⌂</b>Economy</span><span><b>⚑</b>Military</span><span><b>◎</b>Contact / loss</span></div>
+  <div class="key"><span><b>●</b>Ranged</span><span><b>◆</b>Infantry</span><span><b>▲</b>Siege</span><span><b>+</b>Worker</span><span><b>⌂</b>Economy</span><span><b>⚑</b>Military</span><span><b>◎</b>Proximity</span><span><b>×</b>Site loss</span></div>
   <div class="controls">
     <button id="play" title="Play or pause (Space)">▶ Play</button>
     <button id="prev-observation" aria-label="Previous observation">‹</button><button id="next-observation" aria-label="Next observation">›</button>
@@ -203,6 +203,37 @@ function recordsIn(payload){
   if(!records.length || records.some(r=>!r || typeof r!=='object' || !(Array.isArray(r.frames)||r.tactical||r.economy)))throw Error('No supported replay payload found.');
   return records;
 }
+function mergedOutcome(scores,records){
+  // Peer.cs reports the local lord's result. A stopped recording alone says
+  // nothing about who won, even if another seat reported elimination.
+  const winners=scores.filter(p=>p.winner===1 || p.winner===true || p.outcome==='Frontier lord victorious');
+  if(winners.length)return 'Won by '+winners.map(p=>p.name).join(', ');
+  const eliminated=scores.filter(p=>p.outcome==='Frontier lord eliminated');
+  if(eliminated.length)return eliminated.map(p=>p.name).join(', ')+' eliminated';
+  return records.every(r=>r.outcome===records[0].outcome)?records[0].outcome:'Partial seat recordings';
+}
+function mergeConstruction(observations){
+  // The publisher and owner sample the same site on independent checkpoints.
+  // Match each observer's ordered transitions against those already reported,
+  // including a lost/built pair on one tick when the building serial changes.
+  const sites=new Map(),result=[];
+  for(const {row,seat} of observations.sort((a,b)=>a.row[0]-b.row[0])){
+    const [,owner,action,kind,x,y,sx=x,sy=y]=row;
+    const key=[owner,kind,x,y,sx,sy].join('/');
+    if(!sites.has(key))sites.set(key,{sequence:0,reported:new Map(),cursor:new Map()});
+    const site=sites.get(key),previous=site.cursor.get(seat) ?? site.sequence;
+    let index=site.reported.get(action);
+    // Repeated state is not a transition. A delayed observer can also be
+    // catching up on a loss that the other seat already followed with a build.
+    if(index!==site.sequence && (index===undefined || index<=previous)){
+      index=++site.sequence;
+      site.reported.set(action,index);
+      result.push(row);
+    }
+    site.cursor.set(seat,index);
+  }
+  return result;
+}
 function prepareReplay(records){
   const first=records[0],native=records.every(r=>r.schemaVersion>=3),group=records.length>1;
   if(group){
@@ -218,15 +249,20 @@ function prepareReplay(records){
   const worldRecords=native && worldSeat!=null?records.filter(r=>sourceSeat(r)===worldSeat):records;
   const world=worldRecords.find(r=>r.tactical?.chunks?.length) || worldRecords[0];
   const ends=new Map(),starts=new Map(),samples=new Map(),worldFrames=new Map(),scores=new Map(),people=new Map(),ledger=[],goods={},ledgerKeys=new Set();
-  const privateRanges=new Map(),publicRows=new Map();
+  const privateRanges=new Map(),publicRows=new Map(),outcomes=new Map();
   const match={...first,mapInfo,peaceEndTick:first.peaceEndTick?clock(first,first.peaceEndTick):0,frames:[],scores:[],tick:0};
   const history=['events','reviews','advicePlans','formationOrders','guardMusters','castleLayerChanges','castleServiceChanges','majorDecisions'];
   const tabular=['constructionChanges','masonryChanges','productionGoals'];
   for(const field of [...history,...tabular])match[field]=[];
   const seen=new Map(tabular.map(f=>[f,new Set()]));
+  const construction=[];
   let minimum=Infinity,maximum=-Infinity;
   for(const r of records){
     const seat=sourceSeat(r),eco=r.economy || {};
+    if(native && r.outcome){
+      outcomes.set(seat,r.outcome);
+      if(!people.has(seat))people.set(seat,'Seat '+seat);
+    }
     for(const p of r.scores || []){
       if(!scores.has(p.seat) || p.seat===seat)scores.set(p.seat,{...p,eliminationTick:p.eliminationTick?clock(r,p.eliminationTick):0});
       if(!people.has(p.seat))people.set(p.seat,'Seat '+p.seat);
@@ -243,6 +279,10 @@ function prepareReplay(records){
     for(const field of history)for(const entry of r[field] || [])match[field].push(stamp(r,entry));
     for(const field of tabular)for(const row of r[field] || []){
       const item=[clock(r,row[0]),...row.slice(1)],key=item.join('/');
+      if(native && group && field==='constructionChanges' && (item[2]==='built' || item[2]==='lost')){
+        construction.push({row:item,seat});
+        continue;
+      }
       if(!seen.get(field).has(key)){seen.get(field).add(key);match[field].push(item);}
     }
     const seatSamples=new Map();
@@ -293,14 +333,15 @@ function prepareReplay(records){
     ends.set(seat,Math.max(ends.get(seat)??0,rows.at(-1).tick));
     maximum=Math.max(maximum,ends.get(seat));minimum=Math.min(minimum,starts.get(seat));
   }
+  if(construction.length)match.constructionChanges=match.constructionChanges.concat(mergeConstruction(construction));
   for(const field of history)match[field].sort(byTick);
   for(const field of tabular)match[field].sort((a,b)=>a[0]-b[0]);
   match.frames=[...worldFrames.values()].sort(byTick);
   // A secondary helper can provide valuable decisions and accounts with no world frames.
   if(!match.frames.length && (native || [...samples.values()].some(rows=>rows.length)))match.frames=[{tick:Number.isFinite(minimum)?minimum:0}];
-  match.scores=[...people].sort((a,b)=>a[0]-b[0]).map(([seat,name])=>({...scores.get(seat),seat,name}));
+  match.scores=[...people].sort((a,b)=>a[0]-b[0]).map(([seat,name])=>({...scores.get(seat),seat,name,outcome:outcomes.get(seat)}));
   match.tick=maximum;match.workerTypes=Object.assign({},...records.map(r=>r.workerTypes || {}));
-  if(group)match.outcome=records.every(r=>r.outcome===first.outcome)?first.outcome:'Partial seat recordings';
+  if(group)match.outcome=mergedOutcome(match.scores,records);
   const tactical=world?.tactical,terrain=world?.terrain;
   return {match,native,group,worldSeat,records,ends,starts,privateRanges,samples,goods,ledger:ledger.sort(byTick),tactical,terrain,
     firstTick:minimum===Infinity?0:minimum,lastTick:maximum,hasWorld:!!world && (worldFrames.size>0 || !!tactical?.chunks?.length),worldEnd:Math.max(0,...worldRecords.map(r=>privateRanges.get(sourceSeat(r))[1]))};
@@ -314,11 +355,18 @@ function readPayload(source){
   if(end<0)throw Error('Incomplete replay data element.');
   return JSON.parse(source.slice(start,end));
 }
+function tacticalGap(model,from,to=from){
+  return model.tactical?.gaps?.find(g=>g.start<=to && g.end>=from);
+}
+function armyObservation(model,rows,tick){
+  const point=rows[atOrBefore(rows,tick)];
+  return point && tick<=model.worldEnd && !tacticalGap(model,point.tick,tick)?point:null;
+}
 function tacticalReader(model){
 let unitCache=null;
 function unitsAt(tick){
   const chunks=model.tactical?.chunks || [],ci=atOrBefore(chunks,tick);
-  const gap=(model.tactical?.gaps || []).find(g=>g.start<=tick && tick<=g.end);
+  const gap=tacticalGap(model,tick);
   if(ci<0 || gap)return {gap};
   const chunk=chunks[ci],deltas=chunk.samples || [],last=atOrBefore(deltas,tick);
   if(!unitCache || unitCache.ci!==ci || last<unitCache.last){
@@ -343,13 +391,21 @@ function armyHistory(model,seats){
     ticks.add(chunk.tick);
     for(const sample of chunk.samples || [])ticks.add(sample.tick);
   }
+  let previous;
   for(const tick of [...ticks].sort((a,b)=>a-b)){
     const sample=read(tick),frames=model.match.frames,frame=frames[atOrBefore(frames,tick)];
+    if(sample.gap || sample.tick!=null && tacticalGap(model,sample.tick,tick))continue;
     const rows=sample.rows || (frame?.tick===tick && frame.troops);
     if(!rows)continue;
     const counts=new Map();
     for(const [seat,type] of rows)if(type!==55)counts.set(seat,(counts.get(seat)||0)+1);
-    for(const [seat,points] of series)points.push({tick,v:counts.get(seat)||0});
+    const gap=previous!=null && tacticalGap(model,previous,tick);
+    for(const [seat,points] of series){
+      const point={tick,v:counts.get(seat)||0};
+      if(gap)point.breakBefore=true;
+      points.push(point);
+    }
+    previous=tick;
   }
   return series;
 }
@@ -362,7 +418,8 @@ function contactAt(rows,players){
     for(let i=cx-1;i<=cx+1;i++)for(let j=cy-1;j<=cy+1;j++){
       for(const other of cells.get(i+'/'+j) || []){
         if(seat===other.seat || teams.get(seat)>0 && teams.get(seat)===teams.get(other.seat))continue;
-        if(Math.hypot(x-other.x,y-other.y)<=8)return {seat,other:other.seat,x,y};
+        if(Math.hypot(x-other.x,y-other.y)<=8)return {seat,other:other.seat,x,y,
+          teamsKnown:teams.get(seat)!=null && teams.get(other.seat)!=null};
       }
     }
     const key=cx+'/'+cy;
@@ -1232,9 +1289,9 @@ function points(seat,key){
   seriesCache.set(cacheKey,result);return result;
 }
 function observation(seat,key,tick){
-  const end=key==='army'?model.worldEnd:model.ends.get(seat);
-  if(tick>end)return null;
-  if(key!=='army' && !counters.some(k=>key.startsWith(k)) && tick>model.privateRanges.get(seat)?.[1])return null;
+  if(key==='army')return armyObservation(model,points(seat,key),tick);
+  if(tick>model.ends.get(seat))return null;
+  if(!counters.some(k=>key.startsWith(k)) && tick>model.privateRanges.get(seat)?.[1])return null;
   const rows=points(seat,key);
   return rows[atOrBefore(rows,tick)] || null;
 }
@@ -1384,7 +1441,7 @@ function renderGraph(key,tick){
     item.title=current?formatTick(current.tick):'No observation';values.append(item);
     c.strokeStyle=color;c.fillStyle=color;c.lineWidth=2;c.beginPath();
     pts.forEach((p,i)=>{
-      if(!i)c.moveTo(X(p.tick),Y(p.v));
+      if(!i || p.breakBefore)c.moveTo(X(p.tick),Y(p.v));
       else {c.lineTo(X(p.tick),Y(pts[i-1].v));c.lineTo(X(p.tick),Y(p.v));}
     });
     c.stroke();
@@ -1513,9 +1570,9 @@ for(const p of players){
   jump.title=jump.disabled?'Keep position unrecorded':'Jump to '+p.name+'’s keep';
   jump.onclick=()=>{ownerFilter.value='all';locate(keeps.get(p.seat));draw();};row.append(jump);
   if(rows.length){
-    const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),line=document.createElementNS(ns,'polyline');
+    const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),line=document.createElementNS(ns,'path');
     svg.setAttribute('viewBox','0 0 80 24');svg.setAttribute('aria-label','Observed army over time');
-    line.setAttribute('points',rows.map(r=>Math.round(fraction(r.tick)*79)+','+Math.round(22-20*r.v/Math.max(1,peak))).join(' '));
+    line.setAttribute('d',rows.map((r,i)=>(!i || r.breakBefore?'M':'L')+Math.round(fraction(r.tick)*79)+','+Math.round(22-20*r.v/Math.max(1,peak))).join(' '));
     line.setAttribute('stroke',sides[p.seat]);line.setAttribute('stroke-width','1.6');line.setAttribute('fill','none');svg.append(line);row.append(svg);
   }
   const figures=document.createElement('div');figures.className='figures';
@@ -1533,7 +1590,8 @@ function updateScores(tick){
     const totals=buildingTotals.get(seat);
     for(const [key,field] of fields){
       if(key==='sites'){
-        field.textContent=!model.hasWorld || tick>model.worldEnd || !totals.built.length?'—':
+        const coverageEnd=Math.max(model.worldEnd,model.privateRanges.get(seat)?.[1] ?? 0);
+        field.textContent=tick>coverageEnd || !totals.built.length?'—':
           (atOrBefore(totals.built,tick)+1)+' / '+(atOrBefore(totals.lost,tick)+1);
         continue;
       }
@@ -1556,7 +1614,9 @@ function turningPoints(){
     const frame=frames[atOrBefore(frames,point.tick)];
     const contact=contactAt(read(point.tick).rows || frame?.troops || [],players);
     if(contact){
-      add(point.tick,'First close encounter',lordName(contact.seat)+' and '+lordName(contact.other)+' within eight tiles.',contact.seat,contact,'clash',8);
+      const detail=lordName(contact.seat)+' and '+lordName(contact.other)+' within eight tiles.';
+      add(point.tick,contact.teamsKnown?'First close encounter':'Troops nearby',
+        detail+(contact.teamsKnown?'':' Teams unrecorded.'),contact.seat,contact,contact.teamsKnown?'clash':'flag',8);
       break;
     }
   }
@@ -1574,9 +1634,11 @@ function turningPoints(){
       add(end,count>1?count+' buildings lost':kindName(loss.kind)+' lost',name+' · '+kindName(loss.kind)+' at '+loss.x+', '+loss.y,seat,loss,'clash',count>2?7:3);
     }
     const rows=armies.get(seat);
-    let largest=0;
-    for(let i=1;i<rows.length;i++)if(rows[i-1].v-rows[i].v>largest)largest=rows[i-1].v-rows[i].v;
-    const drop=rows.find((r,i)=>i && rows[i-1].v-r.v===largest);
+    let largest=0,drop;
+    for(let i=1;i<rows.length;i++){
+      const decrease=rows[i-1].v-rows[i].v;
+      if(!rows[i].breakBefore && decrease>largest){largest=decrease;drop=rows[i];}
+    }
     if(largest>=5)add(drop.tick,'Army drops by '+largest,name+' · '+drop.v+' troops still observed.',seat,null,'clash',6);
     const food=points(seat,'food'),empty=food.find((r,i)=>i && !r.v && food[i-1].v>0);
     if(empty)add(empty.tick,'Food runs out',name+' · First empty granary after a positive stock.',seat,keep,'grain',4);
@@ -1601,7 +1663,9 @@ function turningPoints(){
       add(e.tick,phase[0].toLowerCase()==='eliminated'?e.message:humanize(phase[0]),lordName(e.seat)+' · '+detail,e.seat,keeps.get(e.seat),'flag',5);
     }
   }
-  add(model.lastTick,match.outcome || 'Recording ends','End of recording',null,null,'flag',10);
+  const eliminated=players.filter(p=>p.outcome==='Frontier lord eliminated').map(p=>p.name);
+  const ending=model.group && eliminated.length && match.outcome?.startsWith('Won by ')?eliminated.join(', ')+' eliminated':'End of recording';
+  add(model.lastTick,match.outcome || 'Recording ends',ending,null,null,'flag',10);
   // One stop per tick. Preserve the final elimination alongside the outcome.
   const stops=new Map();
   for(const e of candidates.sort((a,b)=>b.weight-a.weight)){

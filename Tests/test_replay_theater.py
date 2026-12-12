@@ -1,5 +1,6 @@
 """Exercise the actual offline replay script with Node, without a DOM or a game."""
 import re
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ SCRIPT = re.search(r"<script>(.*?)</script>", HTML, re.S)[1]
 MODEL = SCRIPT.split("function mountReplay(")[0]
 
 
+@unittest.skipUnless(shutil.which("node"), "Replay script tests require Node.js")
 class ReplayTheaterTests(unittest.TestCase):
     def run_js(self, checks):
         result = subprocess.run(
@@ -83,6 +85,8 @@ class ReplayTheaterTests(unittest.TestCase):
             assert.equal(contactAt(rows,players),null);
             const clash=contactAt([...rows,[3,25,12,12]],players);
             assert.deepEqual([clash.seat,clash.other],[3,1]);
+            assert.equal(clash.teamsKnown,true);
+            assert.equal(contactAt(rows,[{seat:1},{seat:2}]).teamsKnown,false);
         """)
 
     def test_native_world_with_only_tactical_samples(self):
@@ -94,4 +98,57 @@ class ReplayTheaterTests(unittest.TestCase):
             assert.equal(m.lastTick,160);
             assert.equal(m.worldEnd,160);
             assert.deepEqual(armyHistory(m,[1]).get(1),[{tick:120,v:1},{tick:160,v:0}]);
+        """)
+
+    def test_steam_duel_keeps_terminal_results_by_seat(self):
+        self.run_js("""
+            const base = {schemaVersion:3, matchId:'duel', map:'Lake', frames:[],
+                scores:[{seat:1,name:'West'},{seat:2,name:'East'}]};
+            const a = {...base, recordingSeat:1, outcome:'Frontier lord eliminated'};
+            const b = {...base, recordingSeat:2, outcome:'Frontier lord victorious'};
+            for(const pair of [[a,b],[b,a]]){
+                const {match} = prepareReplay(recordsIn({schemaVersion:3,recordings:pair}));
+                assert.equal(match.outcome,'Won by East');
+                assert.deepEqual(match.scores.map(p=>p.outcome),[a.outcome,b.outcome]);
+            }
+            const partial = prepareReplay([a,{...b,outcome:'Recording stopped'}]);
+            assert.equal(partial.match.outcome,'West eliminated');
+            assert.equal(prepareReplay([b]).match.outcome,b.outcome);
+        """)
+
+    def test_staggered_building_observers_preserve_plans_and_rebuilds(self):
+        self.run_js("""
+            const base = {schemaVersion:3, matchId:'duel', battlefieldSeat:1,
+                map:'Lake', frames:[], tick:501};
+            const changes = [[1,2,'built',41,10,10], [101,2,'built',3,20,20],
+                [201,2,'lost',3,20,20], [301,2,'built',3,20,20],
+                [401,2,'lost',3,20,20], [401,2,'built',3,20,20]];
+            const world = {...base, recordingSeat:1, clockMap:[[1,500]],
+                constructionChanges:changes};
+            const owner = {...base, recordingSeat:2, clockMap:[[1,501]],
+                constructionChanges:[...changes.map(r=>[...r,r[4],r[5]]),
+                    [11,2,'plan',3,20,20],[21,2,'cancel',3,20,20],[51,2,'built',3,30,30]]};
+            for(const pair of [[owner,world],[world,owner]]){
+                const rows=prepareReplay(pair).match.constructionChanges;
+                assert.deepEqual(rows.filter(r=>r[2]==='built').map(r=>r[0]),[500,551,600,800,900]);
+                assert.deepEqual(rows.filter(r=>r[2]==='lost').map(r=>r[0]),[700,900]);
+                assert.deepEqual(rows.filter(r=>r[2]==='plan'||r[2]==='cancel').map(r=>r[0]),[511,521]);
+            }
+            assert.equal(prepareReplay([owner]).match.constructionChanges.length,9);
+        """)
+
+    def test_tactical_gaps_split_army_observations(self):
+        self.run_js("""
+            const m = prepareReplay([{schemaVersion:3, recordingSeat:1,
+                frames:[{tick:120,troops:[]}], tactical:{
+                    gaps:[{start:110,end:130,reason:'Unavailable'}],
+                    chunks:[{tick:100,units:[[1,22,10,10,7]],samples:[]},
+                            {tick:140,units:[],samples:[]}]}}]);
+            const rows=armyHistory(m,[1]).get(1);
+            assert.deepEqual(rows.map(r=>r.tick),[100,140]);
+            assert.equal(rows[1].breakBefore,true);
+            assert.equal(armyObservation(m,rows,109).v,1);
+            assert.equal(armyObservation(m,rows,120),null);
+            assert.equal(armyObservation(m,rows,135),null);
+            assert.equal(armyObservation(m,rows,140).v,0);
         """)
