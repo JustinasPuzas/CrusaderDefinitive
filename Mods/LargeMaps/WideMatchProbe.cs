@@ -360,6 +360,14 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         }
         Console.WriteLine("Verified connected ground approaches to all six keeps and "+rows.Length+" saved landscape samples.");
     }
+    internal static bool ResourceTile(int x,int y,int tool)
+    {
+        E.LogicDebugInfo tile=new E.LogicDebugInfo();
+        E.DLL_GetLayerDebug(x,y,(byte*)&tile);
+        if(tool==19) return (tile.logic2_layer&16)!=0;
+        int flag=tool==41?0x1000:tool==12?0x20000:0x80000;
+        return (tile.logic_layer&flag)!=0;
+    }
     private void Stamp(int tool,int x,int y,int seat)
     {
         E.DLL_StartMapAction(tool); E.DLL_MapAction(tool,x,y,0,seat,false,false,1);
@@ -654,14 +662,6 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     {
         var editor=new WideMatchProbe(work,WideRuntime.Width);
         editor.Init(160); editor.Load("edited.map",true); editor.CheckKeeps("Edited map");
-    }
-    internal static bool ResourceTile(int x,int y,int tool)
-    {
-        E.LogicDebugInfo tile=new E.LogicDebugInfo();
-        E.DLL_GetLayerDebug(x,y,(byte*)&tile);
-        if(tool==19) return (tile.logic2_layer&16)!=0;
-        int flag=tool==41?0x1000:tool==12?0x20000:0x80000;
-        return (tile.logic_layer&flag)!=0;
     }
     internal bool Build(Crusader.Game.BuildOption building,int x,int y)
     {

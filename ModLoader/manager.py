@@ -55,10 +55,12 @@ VERIFIED_STOCK_CONTROLLER_HASHES = {
 # #GUID MVID, and its matching <PrivateImplementationDetails>{MVID} string).
 VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
     "captainduel.dll": frozenset({
-        "eb227a944cccdcaeba0325e180551be4d8ca40a2d9b86ea3785251b602f9c28e",
+        "eb227a944cccdcaeba0325e180551be4d8ca40a2d9b86ea3785251b602f9c28e",  # prior 2.8.2 release
+        "53ac8207f66704e78ef93e4544754731f1018b44caa2fa6c115c999a0b7cc345",  # authenticated-lobby release
     }),
     "captainpeer.exe": frozenset({
-        "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",
+        "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
+        "affb6850e7c909e154df019a8625b37bf9bdaee6f30a747d085a074a04eb3bd6",  # authenticated-lobby release
     }),
 }
 

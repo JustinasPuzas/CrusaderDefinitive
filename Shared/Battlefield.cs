@@ -19,6 +19,8 @@ public sealed class Soldier
 
 public sealed unsafe class Battlefield
 {
+    internal const int MaxBuildingSlots = 4000;
+    private const int BuildingStride = 812;
     private readonly byte* buildings;
     private readonly byte* units;
     public Battlefield()
@@ -27,12 +29,21 @@ public sealed unsafe class Battlefield
         buildings = image + 0x64ccbb0 + 0x5c;
         units = image + 0x67e8400 + 0x65c;
     }
+    internal Battlefield(byte* buildings, byte* units)
+    {
+        this.buildings = buildings;
+        this.units = units;
+    }
+    private static bool IsValidBuildingSlot(int slot)
+    {
+        return slot >= 1 && slot < MaxBuildingSlots;
+    }
     public List<Building> Buildings()
     {
         var result = new List<Building>();
-        for (int slot = 1; slot < 4000; slot++)
+        for (int slot = 1; slot < MaxBuildingSlots; slot++)
         {
-            byte* b = buildings + slot * 812;
+            byte* b = buildings + slot * BuildingStride;
             if (*(short*)(b + 0xd0) != 2) continue;
             result.Add(new Building { Id = slot, Type = *(ushort*)(b + 0xd2), Owner = *(ushort*)(b + 0xd6),
                 X = *(ushort*)(b + 0xee), Y = *(ushort*)(b + 0xf0), Health = *(short*)(b + 0x10c),
@@ -40,11 +51,13 @@ public sealed unsafe class Battlefield
         }
         return result;
     }
-    // A sleeping industry can release workers. Keep unknown rows distinct from
-    // an awake workplace with genuine vacancies.
-    public void ReadWorkplace(Building site,out int sleep,out int assigned,out int required)
+    private void ReadWorkplaceSlot(int slot,out int sleep,out int assigned,out int required)
     {
-        byte* b=buildings+site.Id*812;
+        if(!IsValidBuildingSlot(slot)) {
+            sleep=assigned=required=-1;
+            return;
+        }
+        byte* b=buildings+slot*BuildingStride;
         required=*(short*)(b+0x198);
         assigned=*(short*)(b+0x19a);
         if(required<0 || assigned<0 || assigned>required) {
@@ -54,21 +67,41 @@ public sealed unsafe class Battlefield
         int flag=b[0x296];
         sleep=required>0 && (flag==0 || flag==1) ? flag : -1;
     }
+    // A sleeping industry can release workers. Keep unknown rows distinct from
+    // an awake workplace with genuine vacancies.
+    public void ReadWorkplace(Building site,out int sleep,out int assigned,out int required)
+    {
+        if(site==null) {
+            sleep=assigned=required=-1;
+            return;
+        }
+        int slot=site.Id;
+        ReadWorkplaceSlot(slot,out sleep,out assigned,out required);
+    }
 
     public Dictionary<int,int[]> WorkplaceStaff(IList<Building> sites,Dictionary<uint,int> employer)
     {
         var result=new Dictionary<int,int[]>();
+        if(sites==null)return result;
         foreach(var site in sites) {
-            byte* b=buildings+site.Id*812;
+            if(site==null)continue;
+            int slot=site.Id;
+            int owner=site.Owner;
+            if(!IsValidBuildingSlot(slot)) {
+                result[slot]=new[]{-1,-1,-1};
+                continue;
+            }
             int sleep,assigned,required;
-            ReadWorkplace(site,out sleep,out assigned,out required);
-            result[site.Id]=new[]{sleep,assigned,required};
+            ReadWorkplaceSlot(slot,out sleep,out assigned,out required);
+            result[slot]=new[]{sleep,assigned,required};
+            if(employer==null || required<=0)continue;
+            byte* b=buildings+slot*BuildingStride;
             for(int i=0;i<Math.Min(required,4);i++) {
                 int id=*(ushort*)(b+0x19e+2*i);
                 if(id<=0 || id>=10000)continue;
                 byte* u=units+id*0x490;
                 uint serial=*(uint*)(b+0x1a8+4*i);
-                if(serial!=0 && *(uint*)(u+0x94)==serial && *(short*)(u+0x88)==2 && u[0x92]==site.Owner)employer[serial]=site.Id;
+                if(serial!=0 && *(uint*)(u+0x94)==serial && *(short*)(u+0x88)==2 && u[0x92]==owner)employer[serial]=slot;
             }
         }
         return result;

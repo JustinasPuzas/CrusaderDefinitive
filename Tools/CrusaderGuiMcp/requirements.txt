@@ -1,0 +1,4 @@
+# CrusaderGuiMcp requires ZERO third-party runtime packages.
+# Runtime requirement: Python 3.10+ standard library on Windows (ctypes Win32/WinRT/D3D11/IPHLPAPI APIs,
+# zlib/struct lossless PNG encoding, and JSON-RPC 2.0 over stdio; verified on Python 3.13).
+# Tests/test_crusader_gui_mcp.py remains Python 3.8-syntax-clean for repository-wide unittest discovery.
