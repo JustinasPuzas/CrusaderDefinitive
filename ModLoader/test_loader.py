@@ -1245,6 +1245,14 @@ class Win32ProcessProbeTest(unittest.TestCase):
                 mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("subprocess must not run")):
             with self.assertRaisesRegex(ValueError, "Close Crusader"):
                 manager.require_closed(current_exe.parent)
+            # Shared default profile (game=None) blocks when ANY matching executable is running.
+            with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                manager.require_closed(None)
+            # Isolated install ignores processes running from another directory.
+            manager.require_closed(other_install)
+        with mock.patch.object(manager, "GAME_EXE", "nonexistent-crusader-probe-exe-9f31.exe"), \
+                mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("subprocess must not run")):
+            manager.require_closed(None)
             manager.require_closed(other_install)
 
     def test_win32_probe_handles_access_denied_exited_pid_and_buffer_growth(self):
@@ -1290,12 +1298,14 @@ class Win32ProcessProbeTest(unittest.TestCase):
 
             return FakeKernel(), closed, state
 
-        # 1. Access denied on OpenProcess must fail closed (raise ValueError).
+        # 1. Access denied on OpenProcess must fail closed (raise ValueError) for both isolated and shared profile.
         fake, closed, _ = make_fake_kernel(4242, None, 5, lambda *a: 0)
         with mock.patch.object(manager, "_kernel32_process_api", return_value=fake):
             self.assertEqual(running_process_paths(GAME_EXE), [None])
             with self.assertRaisesRegex(ValueError, "Close Crusader"):
                 manager.require_closed(game_dir)
+            with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                manager.require_closed(None)
         self.assertIn(0x1001, closed)
 
         # 2. ERROR_INVALID_PARAMETER (87) means process already exited -> ignored cleanly.
@@ -1303,6 +1313,7 @@ class Win32ProcessProbeTest(unittest.TestCase):
         with mock.patch.object(manager, "_kernel32_process_api", return_value=fake):
             self.assertEqual(running_process_paths(GAME_EXE), [])
             manager.require_closed(game_dir)
+            manager.require_closed(None)
 
         # 3. ERROR_INSUFFICIENT_BUFFER (122) retries with larger buffer and normalizes \\?\ prefix.
         def grow_then_succeed(call_num, buf, length):
@@ -1318,8 +1329,10 @@ class Win32ProcessProbeTest(unittest.TestCase):
         with mock.patch.object(manager, "_kernel32_process_api", return_value=fake):
             with self.assertRaisesRegex(ValueError, "Close Crusader"):
                 manager.require_closed(game_dir)
+            with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                manager.require_closed(None)
             manager.require_closed(self.root / "OtherInstall")
-        self.assertEqual(state["query_calls"], 4)  # 2 per call across 2 require_closed calls
+        self.assertEqual(state["query_calls"], 6)  # 2 per call across 3 require_closed calls
         self.assertIn(0x2002, closed)
 
     def test_win32_probe_fails_closed_when_process32nextw_errors(self):

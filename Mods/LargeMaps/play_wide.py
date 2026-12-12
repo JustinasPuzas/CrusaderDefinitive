@@ -13,7 +13,7 @@ import tempfile
 
 from probe import compile_engine, wide_environment
 from Shared.catalog import custom_lords
-from Shared.game import GAME_NAME, find_game
+from Shared.game import GAME_NAME, NO_WINDOW, find_game, hidden_stdio
 from Mods.LargeMaps.landscapes import WIDE_LANDSCAPES, battlefield
 
 
@@ -162,8 +162,9 @@ def play(args):
         (work / "save-path.txt").write_text(str(saved_game), encoding="utf-8")
         (work / "map-target.txt").write_text(str(map_file), encoding="utf-8")
         def run(mode, timeout=None):
-            subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=timeout,
-                           env=wide_environment())
+            with hidden_stdio(encoding="utf-8") as stdio:
+                subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=timeout,
+                               env=wide_environment(), creationflags=NO_WINDOW, **stdio)
         if peer and peer[0] == 2:
             pass  # The host transfers the actual map, including editor changes.
         elif not map_file.exists():

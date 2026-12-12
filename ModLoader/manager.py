@@ -20,15 +20,19 @@ import zipfile
 from packages import LIBRARY, RETIRED_LORDS, frontier_lords, check_overlap, library, lord_folder, package
 
 from Mods.CaptainDuel import setup as captain
+from Mods.LargeMaps import editor_plugin
 from Mods.LargeMaps.editor_plugin import compile_plugin
 from Shared.bepinex import get_loader
-from Shared.game import GAME_NAME, NATIVE_SHA256, default_profile, find_game
+from Shared.game import GAME_NAME, NATIVE_SHA256, default_profile, find_game, find_game_matches
 
 
-STORE = ".crusader-mod-loader"
+STORE = captain.LOADER_STORE
+LOBBY_SESSION_FILE = captain.LOBBY_SESSION_FILE
 GAME_EXE = GAME_NAME + ".exe"
 DATA = GAME_NAME + "_Data"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+LOADER_EXTRA_MANAGED = tuple(dict.fromkeys((*captain.EXTRA_MANAGED, *editor_plugin.EXTRA_MANAGED)))
+FRONTIER_MARKER_FILES = captain.FRONTIER_MARKER_FILES
 MAX_MIGRATION_BACKUPS = 5
 MIGRATION_COMPLETED = ".completed"
 MAX_VERIFIED_FILE_BYTES = 64 * 1024 * 1024
@@ -41,8 +45,10 @@ PARKED_CONTROLLER_PREFIX = (STORE.casefold(), "disabled", "captain", "bepinex", 
 # Git blobs and clean CRLF Windows checkouts as archived by build_releases.py).
 VERIFIED_STOCK_CONTROLLER_HASHES = {
     "adviser.py": frozenset({
-        "1f62facba36156cf412f81c5d044cefd9e39b0c31e8b278ea1dca09032de4ece",  # LF
-        "476281e15b3d48c6c492941b74e92c3cbd9dc287d8d95c6d4eac8e558e5ad037",  # CRLF
+        "1f62facba36156cf412f81c5d044cefd9e39b0c31e8b278ea1dca09032de4ece",  # prior LF
+        "476281e15b3d48c6c492941b74e92c3cbd9dc287d8d95c6d4eac8e558e5ad037",  # prior CRLF
+        "e0adc894a7dd772c729d91c408db6c9695a5326175b600cc237e0c497d733132",  # LF
+        "7b217a273dff092e54ed5c3669d60e744aab06d629b5ef3b8547f1df52e5e753",  # CRLF
     }),
     "replay.html": frozenset({
         "b00b80fd0a5012d21faa6a805a77c7f444637b48f091e0c40046f86ea349ede3",  # LF
@@ -57,10 +63,12 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
     "captainduel.dll": frozenset({
         "eb227a944cccdcaeba0325e180551be4d8ca40a2d9b86ea3785251b602f9c28e",  # prior 2.8.2 release
         "53ac8207f66704e78ef93e4544754731f1018b44caa2fa6c115c999a0b7cc345",  # authenticated-lobby release
+        "fdd0837e023093b1059fe7bc482b622fbba1370d4e002251fe8acff1383551ae",  # combined copper/adviser release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
         "affb6850e7c909e154df019a8625b37bf9bdaee6f30a747d085a074a04eb3bd6",  # authenticated-lobby release
+        "4f728a3d6999fbccdcfd446049bb5e37ae9966f8be87272af534e16659e31700",  # combined copper/adviser release
     }),
 }
 
@@ -121,6 +129,37 @@ class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
 
 class _FILE_DISPOSITION_INFO(ctypes.Structure):
     _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+
+def detect_loader_game(profile=None):
+    from lobby_sync import inspect_pending_sessions, session_blocking_issues
+    state = inspect_pending_sessions(None, profile=profile)
+    blocking = session_blocking_issues(state, unavailable_action="changing mods")
+    if blocking:
+        target = state.available[0] if state.available else find_game(extra_managed=LOADER_EXTRA_MANAGED)
+        return target, blocking[0]
+    if len(state.available) == 1:
+        return state.available[0], None
+    if len(state.available) > 1:
+        paths = ", ".join(str(p) for p in state.available)
+        issue = (
+            "Multiple Crusader installations have a pending lobby sync session ("
+            + paths
+            + "). Click Restore my mods to recover them in safe order, or use Game folder to choose one."
+        )
+        return state.available[0], issue
+    existing = find_game_matches(FRONTIER_MARKER_FILES)
+    if len(existing) == 1:
+        return existing[0], None
+    if len(existing) > 1:
+        paths = ", ".join(str(p) for p in existing)
+        issue = (
+            "Multiple Crusader installations contain Frontier Lords ("
+            + paths
+            + "). Use Game folder to select which installation to manage."
+        )
+        return existing[0], issue
+    return find_game(extra_managed=LOADER_EXTRA_MANAGED), None
 
 
 def file_version(path):
@@ -282,11 +321,12 @@ def _same_executable_path(first, second):
     return left == right
 
 
-def require_closed(game):
-    # Filter by executable path so a separate test installation can be managed independently.
-    expected = Path(game) / GAME_EXE
+def require_closed(game=None):
+    # Filter by executable path when an isolated installation is specified, or match any
+    # running Crusader process when game is None (shared default Windows player profile).
+    target = None if game is None else Path(game) / GAME_EXE
     for image in running_process_paths(GAME_EXE):
-        if image is None or _same_executable_path(image, expected):
+        if target is None or image is None or _same_executable_path(image, target):
             raise ValueError("Close Crusader, then try again. The game loads mods at startup.")
 
 
@@ -1081,7 +1121,7 @@ class Installation:
         base = self.bases[unit.area]
         live_root = base / "CustomLords" if unit.area == "lords" else base
         active = live_root / unit.name
-        parked = base / STORE / "disabled" / (unit.owner or mod.key) / unit.name
+        parked = base / captain.parked_unit_path(unit.owner or mod.key, unit.name, STORE)
         if mod.key == "frontier-lords" and unit.area == "lords" and not active.exists() and not parked.exists():
             previous = list((base / STORE / "disabled").glob("*/" + unit.name))
             if len(previous) > 1:
@@ -1147,35 +1187,37 @@ class Installation:
         if not mod.units:
             raise ValueError("Use Run skirmish for this standalone tool.")
         with exclusive(self.profile):
-            require_closed(self.game)
-            if (self.game / STORE / "lobby/session.json").exists():
-                raise ValueError("Restore your own mods in the loader before changing this lobby setup.")
-            with ExitStack() as cleanup:
-                self._last_migration_id = None
-                moves = self._stage_change(mod, enable, cleanup)
-                completed = []
-                try:
-                    for src, dest in moves:
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        src.rename(dest)
-                        completed.append((src, dest))
-                    # Steam can launch directly after a roster change. An existing
-                    # lobby bridge must offer the same profiles as the new picker.
-                    if mod.key == "frontier-lords":
-                        from lobby_sync import BRIDGE, snapshot
-                        if (self.game / "BepInEx/plugins" / BRIDGE).is_file():
-                            snapshot(self, Path(cleanup.enter_context(tempfile.TemporaryDirectory(
-                                dir=self.game / STORE))), completed)
-                except BaseException:
-                    for src, dest in reversed(completed):
-                        dest.rename(src)
-                    raise
+            self._change_locked(mod, enable)
+
+    def _change_locked(self, mod, enable):
+        from lobby_sync import require_profile_transaction_ready
+        require_profile_transaction_ready(self, check_closed=require_closed)
+        with ExitStack() as cleanup:
+            self._last_migration_id = None
+            moves = self._stage_change(mod, enable, cleanup)
+            completed = []
+            try:
+                for src, dest in moves:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    src.rename(dest)
+                    completed.append((src, dest))
+                # Steam can launch directly after a roster change. An existing
+                # lobby bridge must offer the same profiles as the new picker.
                 if mod.key == "frontier-lords":
-                    _mark_migration_completed(self.game, self.profile, self._last_migration_id)
-                    try:
-                        self.prune_frontier_migrations(preserve_id=self._last_migration_id)
-                    except OSError:
-                        pass
+                    from lobby_sync import BRIDGE, snapshot
+                    if (self.game / "BepInEx/plugins" / BRIDGE).is_file():
+                        snapshot(self, Path(cleanup.enter_context(tempfile.TemporaryDirectory(
+                            dir=self.game / STORE))), completed)
+            except BaseException:
+                for src, dest in reversed(completed):
+                    dest.rename(src)
+                raise
+            if mod.key == "frontier-lords":
+                _mark_migration_completed(self.game, self.profile, self._last_migration_id)
+                try:
+                    self.prune_frontier_migrations(preserve_id=self._last_migration_id)
+                except OSError:
+                    pass
 
     def prune_frontier_migrations(self, max_backups=MAX_MIGRATION_BACKUPS, preserve_id=None):
         """Retain bounded completed verified-release frontier-migrations backups using atomic handle-bound deletion."""
@@ -1439,11 +1481,14 @@ class Installation:
                     raise ValueError("A DLL with the same name is already active: " + str(dll))
 
     def launch(self):
-        from lobby_sync import prepare, session_file
-        if not session_file(self).exists():
-            frontier = next((m for m in library()[0] if m.key == "frontier-lords"), None)
-            if frontier and all(self.unit_state(frontier, u) == "Enabled" for u in frontier.units[:-1]):
-                if self.unit_state(frontier, frontier.units[-1]) == "Available" or self.status(frontier) == "Update available":
-                    self.change(frontier, True)
-        prepare(self)
-        subprocess.Popen([str(self.game / GAME_EXE)], cwd=self.game)
+        from lobby_sync import prepare_locked, require_profile_transaction_ready, session_file
+        check_game(self.game)
+        with exclusive(self.profile):
+            require_profile_transaction_ready(self, check_closed=require_closed, allow_self_pending=True)
+            if not session_file(self).exists():
+                frontier = next((m for m in library()[0] if m.key == "frontier-lords"), None)
+                if frontier and all(self.unit_state(frontier, u) == "Enabled" for u in frontier.units[:-1]):
+                    if self.unit_state(frontier, frontier.units[-1]) == "Available" or self.status(frontier) == "Update available":
+                        self._change_locked(frontier, True)
+            prepare_locked(self, check_closed=require_closed)
+            return subprocess.Popen([str(self.game / GAME_EXE)], cwd=self.game)

@@ -24,6 +24,8 @@ from manager import DATA, GAME_EXE, NO_WINDOW, Installation, captain, file_versi
 from packages import ROOT, FRONTIER_LORDS, frontier_lords
 from Shared.game import framework_dir
 
+_REAL_REQUIRE_CLOSED = manager.require_closed
+
 
 class LobbySyncTest(unittest.TestCase):
     def setUp(self):
@@ -142,10 +144,12 @@ class LobbySyncTest(unittest.TestCase):
             def start(uri):
                 self.assertEqual(uri, "steam://rungameid/3024040")
                 self.assertEqual((guest_state / "rejoin.txt").read_text(), "81")
+                token = (guest_state / "rejoin-session.txt").read_text().strip()
+                self.assertEqual(token, json.loads(session_file(self.guest).read_bytes())["token"])
                 self.assertEqual((guest_state / "wide-offer.txt").read_text(), sig)
                 self.assertTrue(release.ready(self.guest))
                 self.assertFalse(extra.exists())
-                (guest_state / "rejoin-process.txt").write_text("81 101")
+                (guest_state / "rejoin-process.txt").write_text("81 101 " + token)
 
             with mock.patch("argparse.ArgumentParser.parse_args", return_value=args), \
                     mock.patch.object(lobby_helper, "Installation", return_value=self.guest), \
@@ -180,7 +184,9 @@ class LobbySyncTest(unittest.TestCase):
         def start(uri):
             self.assertEqual(uri, "steam://rungameid/3024040")
             self.assertEqual((directory / "rejoin.txt").read_text(), str(args.lobby))
-            (directory / "rejoin-process.txt").write_text(str(args.lobby) + " 221")
+            token = (directory / "rejoin-session.txt").read_text().strip()
+            self.assertEqual(token, json.loads(session_file(self.guest).read_bytes())["token"])
+            (directory / "rejoin-process.txt").write_text(str(args.lobby) + " 221 " + token)
 
         def wait(pid, timeout):
             calls.append(pid)
@@ -1559,3 +1565,43 @@ public class FatControler : UnityEngine.MonoBehaviour { public static FatControl
         self.assertFalse((work / "trusted-76561198000000001-76561198000000002.txt").exists())
         guest_v2 = self.put(self.guest.game / SYNC / cs_trust.name, cs_trust.read_bytes())
         self.assertEqual(trusted_hosts(self.guest), [guest_v2])
+
+    def test_transaction_preflight_enforces_shared_profile_and_isolated_win32_process_probe(self):
+        current_exe = Path(sys.executable).resolve()
+        isolated_profile = self.root / "isolated-profile"
+        shared_profile = self.root / "shared-default-profile"
+        isolated_profile.mkdir(parents=True, exist_ok=True)
+        shared_profile.mkdir(parents=True, exist_ok=True)
+
+        isolated_other = Installation(self.guest.game, isolated_profile)
+        isolated_running = Installation(current_exe.parent, isolated_profile)
+        shared_other = Installation(self.guest.game, shared_profile)
+
+        with mock.patch.object(lobby_sync, "require_closed", _REAL_REQUIRE_CLOSED), \
+                mock.patch.object(manager, "require_closed", _REAL_REQUIRE_CLOSED), \
+                mock.patch.object(lobby_sync, "default_profile", return_value=shared_profile), \
+                mock.patch.object(lobby_sync, "find_all_games", return_value=[self.guest.game]), \
+                mock.patch.object(manager, "GAME_EXE", current_exe.name), \
+                mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("subprocess must not run")):
+            # 1. Isolated profile: exact executable path match ignores a process running from another folder,
+            #    but blocks when the matching executable runs from install.game.
+            lobby_sync.require_profile_transaction_ready(isolated_other)
+            with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                lobby_sync.require_profile_transaction_ready(isolated_running)
+
+            # 2. Shared default Windows profile: preflight calls checker(None), so ANY running Crusader
+            #    executable (even from a different folder) blocks the transaction via Win32 ctypes.
+            with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                lobby_sync.require_profile_transaction_ready(shared_other)
+            with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                lobby_sync.require_profile_closed(shared_other)
+
+        # 3. Shared default profile passes cleanly once no matching Crusader process is running.
+        with mock.patch.object(lobby_sync, "require_closed", _REAL_REQUIRE_CLOSED), \
+                mock.patch.object(manager, "require_closed", _REAL_REQUIRE_CLOSED), \
+                mock.patch.object(lobby_sync, "default_profile", return_value=shared_profile), \
+                mock.patch.object(lobby_sync, "find_all_games", return_value=[self.guest.game]), \
+                mock.patch.object(manager, "GAME_EXE", "nonexistent-crusader-preflight-probe-9f31.exe"), \
+                mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("subprocess must not run")):
+            lobby_sync.require_profile_transaction_ready(shared_other)
+            lobby_sync.require_profile_transaction_ready(isolated_other)
