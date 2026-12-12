@@ -31,21 +31,15 @@ FRONTIER_MARKER_FILES = captain.FRONTIER_MARKER_FILES
 
 
 def detect_loader_game(profile=None):
-    from lobby_sync import inspect_pending_sessions
+    from lobby_sync import inspect_pending_sessions, session_blocking_issues
     state = inspect_pending_sessions(None, profile=profile)
-    if state.unavailable:
-        paths = ", ".join(str(p) for p in state.unavailable)
-        issue = (
-            "Reconnect or make available the game folder with the pending lobby sync session "
-            "before changing mods: " + paths + "."
-        )
+    blocking = session_blocking_issues(state, unavailable_action="changing mods")
+    if blocking:
         target = state.available[0] if state.available else find_game(extra_managed=LOADER_EXTRA_MANAGED)
-        return target, issue
+        return target, blocking[0]
     if len(state.available) == 1:
         return state.available[0], None
     if len(state.available) > 1:
-        if state.ambiguous_order:
-            return state.available[0], state.ambiguous_order
         paths = ", ".join(str(p) for p in state.available)
         issue = (
             "Multiple Crusader installations have a pending lobby sync session ("
@@ -267,27 +261,30 @@ class Installation:
         if not mod.units:
             raise ValueError("Use Run skirmish for this standalone tool.")
         with exclusive(self.profile):
-            from lobby_sync import require_profile_transaction_ready
-            require_profile_transaction_ready(self, check_closed=require_closed)
-            with ExitStack() as cleanup:
-                moves = self._stage_change(mod, enable, cleanup)
-                completed = []
-                try:
-                    for src, dest in moves:
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        src.rename(dest)
-                        completed.append((src, dest))
-                    # Steam can launch directly after a roster change. An existing
-                    # lobby bridge must offer the same profiles as the new picker.
-                    if mod.key == "frontier-lords":
-                        from lobby_sync import BRIDGE, snapshot
-                        if (self.game / "BepInEx/plugins" / BRIDGE).is_file():
-                            snapshot(self, Path(cleanup.enter_context(tempfile.TemporaryDirectory(
-                                dir=self.game / STORE))), completed)
-                except BaseException:
-                    for src, dest in reversed(completed):
-                        dest.rename(src)
-                    raise
+            self._change_locked(mod, enable)
+
+    def _change_locked(self, mod, enable):
+        from lobby_sync import require_profile_transaction_ready
+        require_profile_transaction_ready(self, check_closed=require_closed)
+        with ExitStack() as cleanup:
+            moves = self._stage_change(mod, enable, cleanup)
+            completed = []
+            try:
+                for src, dest in moves:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    src.rename(dest)
+                    completed.append((src, dest))
+                # Steam can launch directly after a roster change. An existing
+                # lobby bridge must offer the same profiles as the new picker.
+                if mod.key == "frontier-lords":
+                    from lobby_sync import BRIDGE, snapshot
+                    if (self.game / "BepInEx/plugins" / BRIDGE).is_file():
+                        snapshot(self, Path(cleanup.enter_context(tempfile.TemporaryDirectory(
+                            dir=self.game / STORE))), completed)
+            except BaseException:
+                for src, dest in reversed(completed):
+                    dest.rename(src)
+                raise
 
     def _stage_change(self, mod, enable, cleanup):
         if mod.key == "frontier-lords":
@@ -488,12 +485,14 @@ class Installation:
                     raise ValueError("A DLL with the same name is already active: " + str(dll))
 
     def launch(self):
-        from lobby_sync import prepare, require_no_pending_sessions, session_file
-        require_no_pending_sessions(self, allow_self=True)
-        if not session_file(self).exists():
-            frontier = next((m for m in library()[0] if m.key == "frontier-lords"), None)
-            if frontier and all(self.unit_state(frontier, u) == "Enabled" for u in frontier.units[:-1]):
-                if self.unit_state(frontier, frontier.units[-1]) == "Available" or self.status(frontier) == "Update available":
-                    self.change(frontier, True)
-        prepare(self)
-        subprocess.Popen([str(self.game / GAME_EXE)], cwd=self.game)
+        from lobby_sync import prepare_locked, require_profile_transaction_ready, session_file
+        check_game(self.game)
+        with exclusive(self.profile):
+            require_profile_transaction_ready(self, check_closed=require_closed, allow_self_pending=True)
+            if not session_file(self).exists():
+                frontier = next((m for m in library()[0] if m.key == "frontier-lords"), None)
+                if frontier and all(self.unit_state(frontier, u) == "Enabled" for u in frontier.units[:-1]):
+                    if self.unit_state(frontier, frontier.units[-1]) == "Available" or self.status(frontier) == "Update available":
+                        self._change_locked(frontier, True)
+            prepare_locked(self, check_closed=require_closed)
+            return subprocess.Popen([str(self.game / GAME_EXE)], cwd=self.game)

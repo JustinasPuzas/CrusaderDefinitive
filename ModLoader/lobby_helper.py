@@ -7,8 +7,8 @@ import re
 import sys
 import time
 
-from lobby_sync import SYNC, apply_pack, atomic, child, prepare, restore, restore_locked, session_file, snapshot
-from manager import Installation, exclusive, require_closed
+from lobby_sync import SYNC, apply_pack, atomic, child, prepare, restore, restore_matching_session, session_file
+from manager import Installation, require_closed
 
 
 def process_handle(pid):
@@ -47,7 +47,7 @@ def main():
     archive = child(install.game, SYNC / args.file)
     try:
         wait_for_game(args.pid, 120000)
-        apply_pack(install, archive, args.hash)
+        apply_pack(install, archive, args.hash, check_closed=require_closed)
         try:
             prepare(install)
             record = session_file(install)
@@ -77,18 +77,14 @@ def main():
                                  "Close Crusader and use Restore my mods in the loader.")
         except Exception:
             (install.game / SYNC / "rejoin.txt").unlink(missing_ok=True)
-            restore(install)
+            restore(install, check_closed=require_closed)
             raise
         # Restore only this session. A second lobby may restart this process and
         # hand off to its own helper before the first helper wakes up.
         wait_for_game(pid, 0xffffffff)
         for attempt in range(60):
             try:
-                with exclusive(install.profile):
-                    if record.exists() and record.read_bytes() == session:
-                        require_closed(install.game)
-                        restore_locked(install)
-                        snapshot(install)
+                restore_matching_session(install, session, check_closed=require_closed)
                 break
             except ValueError as error:
                 if attempt == 59 or "Another mod operation" not in str(error):

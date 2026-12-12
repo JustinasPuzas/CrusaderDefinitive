@@ -17,7 +17,7 @@ import webbrowser
 import zipfile
 
 from manager import Installation, check_game, detect_loader_game, import_mod
-from lobby_sync import inspect_pending_sessions, remember_pending_session, restore, trusted_hosts
+from lobby_sync import inspect_pending_sessions, remember_pending_session, restore, session_blocking_issues, trusted_hosts
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Mods.LargeMaps.generate import PRESETS, LANDSCAPES, generate
 from Mods.LargeMaps.landscapes import STEAM_SCENARIOS, WIDE_LANDSCAPES
@@ -105,24 +105,18 @@ class LibraryWindow:
         self.pages = pages
         remember_pending_session(self.install)
         pending_state = inspect_pending_sessions(self.install)
-        if pending_state.unavailable:
-            msg = (
-                "Reconnect or make available the game folder with the pending lobby sync session "
-                "before changing mods: " + ", ".join(str(p) for p in pending_state.unavailable) + "."
-            )
+        for msg in session_blocking_issues(pending_state, unavailable_action="changing mods"):
             if msg not in issues:
                 issues.append(msg)
-        if pending_state.ambiguous_order:
-            if pending_state.ambiguous_order not in issues:
-                issues.append(pending_state.ambiguous_order)
-        elif pending_state.available and self.install.game not in pending_state.available:
+        if (not pending_state.unresolved and not pending_state.ambiguous_order
+                and pending_state.available and self.install.game not in pending_state.available):
             issues.append(
                 "Restore your own mods before changing mods; a synced lobby session is pending in "
                 + ", ".join(str(p) for p in pending_state.available) + "."
             )
         return dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
                     wideLandscapes={key:WIDE_LANDSCAPES[key] for key in ("classic", *STEAM_SCENARIOS)},
-                    canRestore=bool(pending_state.available or pending_state.unavailable),
+                    canRestore=bool(pending_state.available or pending_state.unavailable or pending_state.unresolved),
                     hasTrustedHosts=valid and bool(trusted_hosts(self.install)))
 
     def action(self, body):
