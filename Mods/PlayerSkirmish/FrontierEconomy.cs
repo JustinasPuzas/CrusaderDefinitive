@@ -98,12 +98,35 @@ public sealed unsafe partial class Captain
         return (type*GameWorld.NativeWidth+x)*GameWorld.NativeWidth+y;
     }
 
-    private bool StoneHaulCandidate(Plan plan,List<Building> own,List<Building> buildings,int x,int y)
+    private bool StoneHaulCandidate(Plan plan,List<Building> buildings,int x,int y)
     {
-        string reason;
         return Count(stoneSiteTries,StoneSiteKey(plan.Type,x,y))<2 &&
-            LayerPlacement(plan,buildings,ref x,ref y) &&
-            EstatePlacement(plan,own,buildings,x,y,mineralTerrain(x,y),out reason);
+            WithinKeepEstate(home,buildings,x,y) &&
+            LayerPlacement(plan,buildings,ref x,ref y);
+    }
+
+    private bool StoneHaulPreSubmitValid(Plan plan,List<Building> own,List<Building> buildings,
+        int x,int y,E.LogicDebugInfo ground,out string why)
+    {
+        why="outside the keep's estate";
+        if(!WithinKeepEstate(home,buildings,x,y))return false;
+        why="site outside buildable bounds or reserved";
+        if(!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) ||
+            reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
+        why="site occupied or reserved for minerals";
+        if(ground.structure_layer!=0 || TeamEnclosure.Wall(ground) ||
+            (ground.logic_layer&(MoatFlag|PlannedMoatFlag))!=0 || FrontierMineralReserved(plan.Type,x,y))return false;
+        why="no matching local resource";
+        if(plan.Type==20 && (ground.town_stone_value<=0 || (ground.logic_layer&StoneHaulSurvey.StoneFlag)==0))
+            return false;
+        why="no owned stockpile for stone haul";
+        var store=own.Where(b=>b.Type==10).OrderBy(b=>SupportDistance(x,y,b.X,b.Y)).FirstOrDefault();
+        if(store==null)return false;
+        int distance=SupportDistance(home.X,home.Y,x,y);
+        why="keep distance "+distance+", stockpile "+store.Id+" at distance "+SupportDistance(x,y,store.X,store.Y)+
+            (plan.Type==20 ? ", mineral deposit, surveyed quarry footprint and haul route" :
+                ", surveyed ox tether footprint and haul route");
+        return true;
     }
 
     private static bool SelectQuarrySite(Building keep,IEnumerable<int> cells,StoneHaulSurvey survey,
@@ -142,10 +165,9 @@ public sealed unsafe partial class Captain
         int tick=Count(lastTrial,plan.Type);
         if(tick<Count(mineralRetryAfter,plan.Type))return false;
         if(plan.Type==20) {
-            var own=buildings.Where(b=>b.Owner==seat).ToList();
             var survey=SurveyStoneHaul(buildings);
             int qx,qy;
-            if(SelectQuarrySite(home,cells,survey,(px,py)=>StoneHaulCandidate(plan,own,buildings,px,py),out qx,out qy)) {
+            if(SelectQuarrySite(home,cells,survey,(px,py)=>StoneHaulCandidate(plan,buildings,px,py),out qx,out qy)) {
                 x=qx;y=qy;
                 return true;
             }
@@ -244,7 +266,7 @@ public sealed unsafe partial class Captain
         if(!SelectOxTetherSite(own,survey,
             (px,py)=>FrontierMineralReserved(4,px,py),
             (px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py),
-            (px,py)=>StoneHaulCandidate(plan,own,buildings,px,py),
+            (px,py)=>StoneHaulCandidate(plan,buildings,px,py),
             q=>QuarryOxNeed(q,own),out ox,out oy))return false;
         x=ox;y=oy;
         return true;

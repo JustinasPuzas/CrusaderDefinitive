@@ -51,6 +51,12 @@ class CastleLayerRules(unittest.TestCase):
         self.assertIn("survey.QuarryFootprint(px,py,out stoneTiles)", stone)
         self.assertIn("survey.QuarryRoute(candidate.X,candidate.Y)", stone)
         self.assertIn("survey.Tether(px,py,quarry.site)", stone)
+        stone_candidate = stone.split("private bool StoneHaulCandidate", 1)[1].split("private bool StoneHaulPreSubmitValid", 1)[0]
+        self.assertIn("WithinKeepEstate(home,buildings,x,y)", stone_candidate)
+        self.assertIn("LayerPlacement(plan,buildings,ref x,ref y)", stone_candidate)
+        self.assertNotIn("EstatePlacement(", stone_candidate)
+        self.assertIn("if(p.Type==20 || p.Type==4)", captain)
+        self.assertIn("StoneHaulPreSubmitValid(p,own,buildings,x,y,ground,out why)", captain)
         self.assertIn("bool stoneHaul = plan.Type == 20 || plan.Type == 4", settlement)
         self.assertIn("status < 0 && !initialRecruit && !copperOrchard && !copperInn && !stoneHaul", settlement)
         self.assertIn("StoneHaulSurvey.QuarryOriginOffset", settlement)

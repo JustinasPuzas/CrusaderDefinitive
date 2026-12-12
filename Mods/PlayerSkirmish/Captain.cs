@@ -285,7 +285,12 @@ public sealed unsafe partial class Captain
             }
             if(frontierName!=null) {
                 string why;
-                if(!EstatePlacement(p,own,buildings,x,y,ground,out why)) {
+                if(p.Type==20 || p.Type==4) {
+                    if(!StoneHaulPreSubmitValid(p,own,buildings,x,y,ground,out why)) {
+                        EstateBuildMiss(p,tick,hud,why);
+                        continue;
+                    }
+                } else if(!EstatePlacement(p,own,buildings,x,y,ground,out why)) {
                     EstateBuildMiss(p,tick,hud,why);
                     continue;
                 }

@@ -17,7 +17,7 @@ internal static class StoneHaulPlacementChecks
             return File.Exists(path) ? Assembly.LoadFrom(path) : null;
         };
         Run();
-        Console.WriteLine("PASS: Crater Lake quarry/tether selection, stone-rock ranking, open-gate detours, 20w/5w affordability, timber/stone reserves, and exact native readback.");
+        Console.WriteLine("PASS: Crater Lake quarry/tether selection, stone-rock ranking, production north-gate detours, estate/reservation pre-submit checks, 20w/5w affordability, timber/stone reserves, and exact native readback.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -30,6 +30,7 @@ public sealed unsafe partial class Captain
     {
         CheckCraterLakeQuarrySelection();
         CheckCraterLakeTetherSelection();
+        CheckProductionDetourAndEstateBoundaries();
         CheckStoneHaulAffordabilityAndReserves();
         CheckStoneHaulSettlementReadback();
     }
@@ -278,6 +279,124 @@ public sealed unsafe partial class Captain
             "ox tether selector should reject all sites when no open route reaches the stockpile");
     }
 
+    private static void CheckProductionDetourAndEstateBoundaries()
+    {
+        Dictionary<int, E.LogicDebugInfo> tiles;
+        Building keep, stockpile, eastGate, northGate;
+        List<int> cells;
+        BuildCraterLakeStoneFixture(out tiles, out keep, out stockpile, out eastGate, out northGate, out cells);
+
+        var plain = PlateauPlain();
+        var wall = plain;
+        wall.height_layer = 170;
+        wall.wall_gfx_layer = 1;
+        // Closed castle perimeter [640..690, 412..484] with east gate closed and north gate (650,412) open.
+        for (int py = 412; py <= 484; py++) {
+            tiles[640 * GameWorld.NativeWidth + py] = wall;
+            tiles[690 * GameWorld.NativeWidth + py] = wall;
+        }
+        for (int px = 640; px <= 690; px++) {
+            tiles[px * GameWorld.NativeWidth + 412] = wall;
+            tiles[px * GameWorld.NativeWidth + 484] = wall;
+        }
+        var northGateTile = wall;
+        northGateTile.structure_layer = northGate.Id;
+        northGateTile.path_linkage_layer = 1 | 16;
+        tiles[northGate.X * GameWorld.NativeWidth + northGate.Y] = northGateTile;
+
+        // Obstruct the three straight-line EstateApproach samples (n=4 west/north/NW) outside (724,466)'s
+        // 6x6 footprint [721..726, 463..468] while keeping the reciprocal detour to north gate (650,412) open.
+        var obstacle = plain;
+        obstacle.structure_layer = 999;
+        obstacle.path_connection_layer = 0;
+        obstacle.path_linkage_layer = 0;
+        tiles[720 * GameWorld.NativeWidth + 466] = obstacle;
+        tiles[724 * GameWorld.NativeWidth + 462] = obstacle;
+        tiles[720 * GameWorld.NativeWidth + 462] = obstacle;
+
+        Func<int, int, E.LogicDebugInfo> read = (px, py) => {
+            E.LogicDebugInfo value;
+            return tiles.TryGetValue(px * GameWorld.NativeWidth + py, out value) ? value : plain;
+        };
+
+        var cap = CreateStoneTestCaptain("The Copper Rider");
+        cap.home = keep;
+        cap.mineralTerrain = read;
+        cap.closedWorkerGates[eastGate.Id] = new ClosedWorkerGate { X = eastGate.X, Y = eastGate.Y, LastDanger = 100 };
+        var buildings = new List<Building> { keep, stockpile, eastGate, northGate };
+        var quarryPlan = new Plan("quarry", 3, 95);
+
+        int qx = 0, qy = 0;
+        RequireStone(cap.FrontierMineralSite(quarryPlan, new List<int> { 724 * GameWorld.NativeWidth + 466 }, buildings, ref qx, ref qy) &&
+            qx == 724 && qy == 466,
+            "production FrontierMineralSite rejected valid north-gate quarry detour when straight EstateApproach lanes were blocked");
+        string why;
+        var own = buildings.Where(b => b.Owner == 1).ToList();
+        RequireStone(cap.StoneHaulPreSubmitValid(quarryPlan, own, buildings, qx, qy, read(qx, qy), out why) &&
+            why.Contains("stockpile 9"),
+            "production pre-submit quarry check rejected valid north-gate detour: " + why);
+
+        // Reservations on the 6x6 footprint (e.g., curtain / gate approach reservation) must still reject (724,466).
+        cap.curtain.Add(new Site { X = 718, Y = 463, Mapper = 25 }); // reserves +/-3 -> touches (721,463) inside 6x6
+        int rx = 0, ry = 0;
+        RequireStone(!cap.FrontierMineralSite(quarryPlan, new List<int> { 724 * GameWorld.NativeWidth + 466 }, buildings, ref rx, ref ry),
+            "production FrontierMineralSite ignored curtain reservation touching 6x6 quarry footprint");
+        cap.curtain.Clear();
+        cap.mineralRetryAfter.Clear();
+
+        // Pre-submit guard must still reject reserved, occupied, off-stone, out-of-estate, and missing-stockpile sites.
+        cap.curtain.Add(new Site { X = 724, Y = 466, Mapper = 25 });
+        RequireStone(!cap.StoneHaulPreSubmitValid(quarryPlan, own, buildings, qx, qy, read(qx, qy), out why),
+            "pre-submit check allowed reserved quarry site");
+        cap.curtain.Clear();
+        RequireStone(!cap.StoneHaulPreSubmitValid(quarryPlan, own, buildings, qx, qy, plain, out why),
+            "pre-submit check allowed off-stone quarry site");
+        RequireStone(!cap.StoneHaulPreSubmitValid(quarryPlan, new List<Building> { keep }, buildings, qx, qy, read(qx, qy), out why),
+            "pre-submit check allowed quarry without an owned stockpile");
+
+        // Now place quarry 206 at (721,462) and verify production FrontierOxSite + StoneHaulPreSubmitValid accept
+        // tether (716,461) via the open north gate even when all three straight EstateApproach lanes
+        // ((712,461), (716,457), (712,457)) toward stockpile 9 are obstructed.
+        var quarry = new Building { Id = 206, Owner = 1, Type = 20, X = 721, Y = 462 };
+        var quarryTile = plain;
+        quarryTile.structure_layer = quarry.Id;
+        quarryTile.path_connection_layer = 0;
+        quarryTile.path_linkage_layer = 0;
+        for (int px = 721; px <= 726; px++)
+            for (int py = 462; py <= 467; py++)
+                tiles[px * GameWorld.NativeWidth + py] = quarryTile;
+        tiles[712 * GameWorld.NativeWidth + 461] = obstacle;
+        tiles[716 * GameWorld.NativeWidth + 457] = obstacle;
+        tiles[712 * GameWorld.NativeWidth + 457] = obstacle;
+        // Retire earlier radius=5 cells north of (716,461) so production FrontierOxSite specifically tests (716,461).
+        for (int py = 457; py <= 460; py++)
+            cap.stoneSiteTries[StoneSiteKey(4, 716, py)] = 2;
+        buildings.Add(quarry);
+        own = buildings.Where(b => b.Owner == 1).ToList();
+        var oxPlan = new Plan("ox", 6, 40);
+        int tx = 0, ty = 0;
+        RequireStone(cap.FrontierOxSite(oxPlan, own, buildings, ref tx, ref ty) && tx == 716 && ty == 461,
+            "production FrontierOxSite rejected valid north-gate tether detour at (716,461), got (" + tx + "," + ty + ")");
+        RequireStone(cap.StoneHaulPreSubmitValid(oxPlan, own, buildings, tx, ty, read(tx, ty), out why) &&
+            why.Contains("stockpile 9"),
+            "production pre-submit tether check rejected valid north-gate detour: " + why);
+
+        // Estate boundary: quarry and tether sites closer to an enemy keep must still be rejected by both
+        // production selectors and pre-submit validation.
+        var enemyKeep = new Building { Id = 4, Owner = 2, Type = 41, X = 735, Y = 466 };
+        var contestedBuildings = new List<Building>(buildings) { enemyKeep };
+        RequireStone(!cap.StoneHaulPreSubmitValid(oxPlan, own, contestedBuildings, tx, ty, read(tx, ty), out why),
+            "pre-submit check allowed ox tether outside the keep's estate");
+        RequireStone(!cap.FrontierOxSite(oxPlan, own, contestedBuildings, ref rx, ref ry),
+            "production FrontierOxSite accepted an ox tether outside the keep's estate");
+        contestedBuildings.Remove(quarry);
+        int ex = 0, ey = 0;
+        RequireStone(!cap.FrontierMineralSite(quarryPlan, new List<int> { 724 * GameWorld.NativeWidth + 466 }, contestedBuildings, ref ex, ref ey),
+            "production FrontierMineralSite accepted a quarry outside the keep's estate");
+        RequireStone(!cap.StoneHaulPreSubmitValid(quarryPlan, own, contestedBuildings, qx, qy, read(qx, qy), out why),
+            "pre-submit check allowed a quarry outside the keep's estate");
+    }
+
     private static void CheckStoneHaulAffordabilityAndReserves()
     {
         RequireStone(MapperWoodCost(Enums.eMappers.MAPPER_QUARRY) == 20 &&
@@ -375,6 +494,14 @@ public sealed unsafe partial class Captain
         set("pendingTrades", new List<ReplayTrade>());
         set("closedWorkerGates", new Dictionary<int, ClosedWorkerGate>());
         set("alliedLords", new HashSet<int>());
+        set("lastTrial", new Dictionary<int, int>());
+        set("curtain", new List<Site>());
+        set("previousPerimeters", new List<TeamEnclosure>());
+        set("frontierMoat", new List<MoatCell>());
+        set("resourceRoads", new HashSet<int>());
+        set("layerCapacity", new Dictionary<TeamEnclosure, List<TeamEnclosure.CapacitySite>>());
+        set("layerServiceAttempts", new List<LayerServiceAttempt>());
+        set("layerPlacementRetryAfter", new Dictionary<string, int>());
         return cap;
     }
 }
