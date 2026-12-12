@@ -11,6 +11,15 @@ import tempfile
 from probe import compile_engine, wide_environment
 from Shared.game import GAME_NAME, NATIVE_SHA256, find_game
 
+PLACEMENT_RADIUS = 12
+PLACEMENT_SIDE = PLACEMENT_RADIUS * 2 + 1
+EXPECTED_GRID_COORDS = frozenset(
+    (dx, dy)
+    for dy in range(-PLACEMENT_RADIUS, PLACEMENT_RADIUS + 1)
+    for dx in range(-PLACEMENT_RADIUS, PLACEMENT_RADIUS + 1)
+)
+EXPECTED_GRID_SIZE = len(EXPECTED_GRID_COORDS)
+
 TERRAIN_FIELDS = (
     ("height", "height"),
     ("groundHeight", "ground_height"),
@@ -20,16 +29,19 @@ TERRAIN_FIELDS = (
     ("organism", "organism"),
 )
 REQUIRED_TILE_COLUMNS = (
-    "case", "mapper", "stage", "cursorX", "cursorY", "viewX", "viewY", "result",
+    "case", "attempt", "mapper", "stage", "cursorX", "cursorY", "viewX", "viewY", "result",
     "dx", "dy", "packed", "structure", "construction", "alpha", "graphic",
+    "height", "groundHeight", "logic", "logic2", "wall", "organism",
 )
 REQUIRED_SUMMARY_COLUMNS = (
-    "case", "width", "seat", "mapper", "mapperSize", "cursorX", "cursorY", "viewX", "viewY",
-    "attempts", "passed", "failureReason",
-    "fundsSettled", "hoverCollected", "clickCollected", "clickSkippedReason",
+    "case", "attempt", "checkpoint", "width", "seat", "mapper", "mapperSize",
+    "cursorX", "cursorY", "viewX", "viewY", "attempts",
+    "passed", "failureReason", "fundsSettled", "hoverCollected", "clickCollected", "clickSkippedReason",
     "startingStateValid", "clearFootprint", "ownedKeepAtCenter",
-    "adjacentStockpile", "initialStockpiles", "hoverResult", "clickResult",
-    "previewImmediate", "previewSettled", "hoverMutatedStructure",
+    "adjacentStockpile", "initialStockpiles",
+    "hoverResult", "panResult", "alternateResult", "restoredResult", "clickResult",
+    "previewImmediate", "previewSettled", "previewPan", "previewAlternate", "previewRestored",
+    "hoverMutatedStructure",
     "clickImmediateStructureChanges", "settledStructureChanges", "committedStructureTiles",
     "addedBuildings", "addedMatchingCount",
     "clockBefore", "goldBefore", "timberBefore", "stoneBefore",
@@ -38,9 +50,39 @@ REQUIRED_SUMMARY_COLUMNS = (
     "clockAfter", "goldAfter", "timberAfter", "stoneAfter",
     "centerPacked", "centerStructureBefore", "centerStructureAfter", "centerHeight",
     "centerGroundHeight", "centerLogic", "centerLogic2", "centerWall", "centerOrganism",
-    "stockStructureInitialNonZero", "stockPreviewChanges", "stockStructureChanges",
+    "stockStructureInitialNonZero", "stockPreviewChanges", "stockHoverStructureChanges", "stockStructureChanges",
 )
+VALID_CHECKPOINTS = frozenset((
+    "setup-failed",
+    "before",
+    "hover-immediate",
+    "hover-after-tick",
+    "hover-after-pan",
+    "hover-after-alternate-mapper",
+    "hover-after-restoring-mapper",
+    "click-immediate",
+    "placed",
+    "final",
+))
 REQUIRED_CONTROL_STAGES = ("before", "hover-immediate", "hover-after-tick", "click-immediate", "placed")
+REQUIRED_SEAM_STAGES = (
+    "before",
+    "hover-immediate",
+    "hover-after-tick",
+    "hover-after-pan",
+    "hover-after-alternate-mapper",
+    "hover-after-restoring-mapper",
+    "click-immediate",
+    "placed",
+)
+HOVER_STAGES_CONTROL = ("hover-immediate", "hover-after-tick")
+HOVER_STAGES_SEAM = (
+    "hover-immediate",
+    "hover-after-tick",
+    "hover-after-pan",
+    "hover-after-alternate-mapper",
+    "hover-after-restoring-mapper",
+)
 REQUIRED_FUNDS_CHECKPOINTS = ("before", "at_click", "after_first_tick", "after_settle")
 COMPARISON_WIDTHS = (800, 1600, 3200)
 STOCK_CONTROL_PHASES = ("write", "stockpile-valid", "stockpile-occupied")
@@ -63,6 +105,22 @@ REQUIRED_COMPARISON_CASES = (
     "hovel-east-of-seam",
     "granary-east-of-seam",
 )
+EXPECTED_CASE_MAPPERS = {
+    "stockpile-valid": 52,
+    "stockpile-occupied": 52,
+    "stockpile-near-home": 52,
+    "hovel-west-of-seam": 54,
+    "hovel-east-of-seam": 54,
+    "granary-east-of-seam": 80,
+}
+EXPECTED_CASE_STRUCTURE_TYPES = {
+    "stockpile-valid": 10,
+    "stockpile-occupied": 10,
+    "stockpile-near-home": 10,
+    "hovel-west-of-seam": 1,
+    "hovel-east-of-seam": 1,
+    "granary-east-of-seam": 19,
+}
 
 
 def sha(file):
@@ -158,22 +216,6 @@ def _parse_stockpiles(text):
     return items
 
 
-def _tile_snapshot(row):
-    if row is None:
-        return None
-    snap = {
-        "packed": _parse_int(row["packed"]),
-        "structure": _parse_int(row["structure"]),
-        "construction": _parse_int(row["construction"]),
-        "alpha": _parse_int(row["alpha"]),
-        "graphic": _parse_int(row["graphic"]),
-    }
-    for src, dst in TERRAIN_FIELDS:
-        if src in row and row[src] is not None and row[src] != "":
-            snap[dst] = int(row[src])
-    return snap
-
-
 def _parse_opt_funds(row, suffix):
     raw = [row.get(prefix + suffix) for prefix in ("clock", "gold", "timber", "stone")]
     if any(v is None for v in raw):
@@ -200,6 +242,8 @@ def _parse_center_summary(row):
     if any(v is None for v in raw_before):
         raise ValueError("truncated center summary columns")
     if all(str(v).strip() == "" for v in raw_before):
+        if str(row.get("centerStructureAfter", "")).strip() != "":
+            raise ValueError("centerStructureAfter populated without baseline center fields")
         return None
     return {
         "packed": _parse_int(row["centerPacked"]),
@@ -214,58 +258,115 @@ def _parse_center_summary(row):
     }
 
 
+def _validate_header(fieldnames, required_cols, filename, parse_errors):
+    if not fieldnames:
+        parse_errors.append(f"{filename}: empty or missing TSV header")
+        return None
+    if len(set(fieldnames)) != len(fieldnames):
+        parse_errors.append(f"{filename}: duplicate columns in TSV header")
+        return None
+    missing = [col for col in required_cols if col not in fieldnames]
+    if missing:
+        parse_errors.append(f"{filename}: missing required columns {missing}")
+        return None
+    return {name: idx for idx, name in enumerate(fieldnames)}
+
+
 def parse_summary(summary_path, errors=None):
     records = {}
     if summary_path is None or not Path(summary_path).is_file():
         return records
     path = Path(summary_path)
     parse_errors = errors if errors is not None else []
+    seen_keys = set()
+    final_cases = set()
+    checkpoints_by_case = {}
     try:
         with path.open(newline="", encoding="utf-8", errors="replace") as source:
-            reader = csv.DictReader(source, delimiter="\t")
-            fieldnames = reader.fieldnames or []
-            missing_cols = [col for col in REQUIRED_SUMMARY_COLUMNS if col not in fieldnames]
-            if missing_cols:
-                parse_errors.append(f"{path.name}: missing required summary columns {missing_cols}")
+            reader = csv.reader(source, delimiter="\t")
+            header = next(reader, None)
+            col_index = _validate_header(header, REQUIRED_SUMMARY_COLUMNS, path.name, parse_errors)
+            if col_index is None:
                 return records
-            for line_no, row in enumerate(reader, start=2):
-                if None in row or any(row.get(col) is None for col in REQUIRED_SUMMARY_COLUMNS):
-                    parse_errors.append(f"{path.name} line {line_no}: truncated or unaligned summary row")
+            expected_len = len(header)
+            for line_no, values in enumerate(reader, start=2):
+                if len(values) != expected_len:
+                    parse_errors.append(
+                        f"{path.name} line {line_no}: truncated or unaligned summary row "
+                        f"(expected {expected_len} columns, got {len(values)})"
+                    )
                     continue
+                row = {name: values[idx] for name, idx in col_index.items()}
                 try:
                     case_name = row["case"].strip()
                     if not case_name:
                         raise ValueError("empty case name")
-                    records[case_name] = {
+                    attempt_id = _parse_int(row["attempt"])
+                    if attempt_id < 0:
+                        raise ValueError(f"negative attempt id {attempt_id}")
+                    checkpoint = row["checkpoint"].strip()
+                    if checkpoint not in VALID_CHECKPOINTS:
+                        raise ValueError(f"unknown checkpoint {checkpoint!r}")
+                    passed = _parse_opt_bool(row["passed"])
+                    if checkpoint not in ("final", "setup-failed") and passed is True:
+                        raise ValueError(f"non-final checkpoint {checkpoint!r} cannot report passed=true")
+                    if checkpoint in ("final", "setup-failed") and passed is None:
+                        raise ValueError(f"terminal checkpoint {checkpoint!r} missing boolean passed status")
+
+                    key = (case_name, attempt_id, checkpoint)
+                    if key in seen_keys:
+                        parse_errors.append(
+                            f"{path.name} line {line_no}: duplicate summary checkpoint {key}"
+                        )
+                        continue
+                    seen_keys.add(key)
+
+                    if case_name in final_cases:
+                        parse_errors.append(
+                            f"{path.name} line {line_no}: summary row {checkpoint!r} appeared after final row for case {case_name!r}"
+                        )
+                        continue
+                    if checkpoint == "final":
+                        final_cases.add(case_name)
+
+                    record = {
+                        "attempt": attempt_id,
+                        "checkpoint": checkpoint,
                         "width": _parse_int(row["width"]),
                         "seat": _parse_int(row["seat"]),
                         "mapper": _parse_int(row["mapper"]),
-                        "mapper_size": _parse_int(row["mapperSize"]),
+                        "mapper_size": _parse_opt_int(row["mapperSize"]),
                         "cursor": [_parse_int(row["cursorX"]), _parse_int(row["cursorY"])],
                         "camera": [_parse_int(row["viewX"]), _parse_int(row["viewY"])],
                         "attempts": _parse_int(row["attempts"]),
-                        "passed": _parse_bool(row["passed"]),
+                        "passed": passed,
                         "failure_reason": row["failureReason"],
                         "collection": {
-                            "funds_settled": _parse_bool(row["fundsSettled"]),
+                            "funds_settled": _parse_opt_bool(row["fundsSettled"]),
                             "hover_collected": _parse_bool(row["hoverCollected"]),
                             "click_collected": _parse_bool(row["clickCollected"]),
                             "click_skipped_reason": row["clickSkippedReason"],
                         },
                         "starting_state": {
-                            "valid": _parse_bool(row["startingStateValid"]),
-                            "clear_footprint": _parse_bool(row["clearFootprint"]),
-                            "owned_keep_at_center": _parse_bool(row["ownedKeepAtCenter"]),
-                            "adjacent_stockpile": _parse_bool(row["adjacentStockpile"]),
+                            "valid": _parse_opt_bool(row["startingStateValid"]),
+                            "clear_footprint": _parse_opt_bool(row["clearFootprint"]),
+                            "owned_keep_at_center": _parse_opt_bool(row["ownedKeepAtCenter"]),
+                            "adjacent_stockpile": _parse_opt_bool(row["adjacentStockpile"]),
                             "initial_stockpiles": _parse_stockpiles(row["initialStockpiles"]),
                         },
                         "action_results_summary": {
                             "hover": _parse_opt_int(row["hoverResult"]),
+                            "pan": _parse_opt_int(row["panResult"]),
+                            "alternate": _parse_opt_int(row["alternateResult"]),
+                            "restored": _parse_opt_int(row["restoredResult"]),
                             "click": _parse_opt_int(row["clickResult"]),
                         },
                         "preview_summary": {
                             "immediate_count": _parse_opt_int(row["previewImmediate"]),
                             "settled_count": _parse_opt_int(row["previewSettled"]),
+                            "pan_count": _parse_opt_int(row["previewPan"]),
+                            "alternate_count": _parse_opt_int(row["previewAlternate"]),
+                            "restored_count": _parse_opt_int(row["previewRestored"]),
                             "hover_mutated_structure": _parse_opt_bool(row["hoverMutatedStructure"]),
                         },
                         "buildings": {
@@ -283,15 +384,23 @@ def parse_summary(summary_path, errors=None):
                         },
                         "center_summary": _parse_center_summary(row),
                         "stock_buffer_readback": {
-                            "initial_non_zero_tiles": _parse_int(row["stockStructureInitialNonZero"]),
+                            "initial_non_zero_tiles": _parse_opt_int(row["stockStructureInitialNonZero"]),
                             "hover_preview_changes": _parse_opt_int(row["stockPreviewChanges"]),
+                            "hover_structure_changes": _parse_opt_int(row["stockHoverStructureChanges"]),
                             "click_structure_changes": _parse_opt_int(row["stockStructureChanges"]),
                         },
                     }
+                    history = checkpoints_by_case.setdefault(case_name, [])
+                    history.append(checkpoint)
+                    existing = records.get(case_name)
+                    if existing is None or existing["checkpoint"] != "final" or checkpoint == "final":
+                        records[case_name] = record
                 except (ValueError, TypeError, KeyError) as exc:
                     parse_errors.append(f"{path.name} line {line_no}: malformed summary row ({exc})")
     except OSError as exc:
         parse_errors.append(f"{path.name}: failed to read summary ({exc})")
+    for case_name, record in records.items():
+        record["checkpoints"] = list(checkpoints_by_case.get(case_name, []))
     return records
 
 
@@ -303,34 +412,104 @@ def parse_tiles(tiles_path, errors=None):
     path = Path(tiles_path)
     try:
         with path.open(newline="", encoding="utf-8", errors="replace") as source:
-            reader = csv.DictReader(source, delimiter="\t")
-            fieldnames = reader.fieldnames or []
-            missing_cols = [col for col in REQUIRED_TILE_COLUMNS if col not in fieldnames]
-            if missing_cols:
-                parse_errors.append(f"{path.name}: missing required tile columns {missing_cols}")
+            reader = csv.reader(source, delimiter="\t")
+            header = next(reader, None)
+            col_index = _validate_header(header, REQUIRED_TILE_COLUMNS, path.name, parse_errors)
+            if col_index is None:
                 return by_case
-            present_terrain = [src for src, _ in TERRAIN_FIELDS if src in fieldnames]
-            required_row_cols = list(REQUIRED_TILE_COLUMNS) + present_terrain
-            for line_no, row in enumerate(reader, start=2):
-                if None in row or any(row.get(col) is None for col in required_row_cols):
-                    parse_errors.append(f"{path.name} line {line_no}: truncated or unaligned tile row")
+            expected_len = len(header)
+            idx_case = col_index["case"]
+            idx_attempt = col_index["attempt"]
+            idx_mapper = col_index["mapper"]
+            idx_stage = col_index["stage"]
+            idx_cx = col_index["cursorX"]
+            idx_cy = col_index["cursorY"]
+            idx_vx = col_index["viewX"]
+            idx_vy = col_index["viewY"]
+            idx_res = col_index["result"]
+            idx_dx = col_index["dx"]
+            idx_dy = col_index["dy"]
+            idx_packed = col_index["packed"]
+            idx_struct = col_index["structure"]
+            idx_const = col_index["construction"]
+            idx_alpha = col_index["alpha"]
+            idx_gfx = col_index["graphic"]
+            idx_height = col_index["height"]
+            idx_gheight = col_index["groundHeight"]
+            idx_logic = col_index["logic"]
+            idx_logic2 = col_index["logic2"]
+            idx_wall = col_index["wall"]
+            idx_org = col_index["organism"]
+
+            for line_no, values in enumerate(reader, start=2):
+                if len(values) != expected_len:
+                    parse_errors.append(
+                        f"{path.name} line {line_no}: truncated or unaligned tile row "
+                        f"(expected {expected_len} columns, got {len(values)})"
+                    )
                     continue
                 try:
-                    case_name = row["case"].strip()
-                    stage_name = row["stage"].strip()
+                    case_name = values[idx_case].strip()
+                    stage_name = values[idx_stage].strip()
                     if not case_name or not stage_name:
                         raise ValueError("empty case or stage")
-                    # Validate numeric tile fields eagerly so partial rows never leak into downstream diffs.
-                    for col in ("mapper", "cursorX", "cursorY", "viewX", "viewY", "result",
-                                "dx", "dy", "packed", "structure", "construction", "alpha", "graphic"):
-                        int(row[col])
-                    for col in present_terrain:
-                        if row[col] != "":
-                            int(row[col])
-                    dx, dy = int(row["dx"]), int(row["dy"])
-                    case_stages = by_case.setdefault(case_name, {})
-                    stage = case_stages.setdefault(stage_name, {})
-                    stage[dx, dy] = row
+                    attempt_id = int(values[idx_attempt])
+                    if attempt_id < 1:
+                        raise ValueError(f"invalid attempt id {attempt_id}")
+                    mapper = int(values[idx_mapper])
+                    cx, cy = int(values[idx_cx]), int(values[idx_cy])
+                    vx, vy = int(values[idx_vx]), int(values[idx_vy])
+                    result = int(values[idx_res])
+                    dx, dy = int(values[idx_dx]), int(values[idx_dy])
+                    if abs(dx) > PLACEMENT_RADIUS or abs(dy) > PLACEMENT_RADIUS:
+                        raise ValueError(f"tile offset ({dx},{dy}) outside [-{PLACEMENT_RADIUS},{PLACEMENT_RADIUS}]")
+                    tile = {
+                        "packed": int(values[idx_packed]),
+                        "structure": int(values[idx_struct]),
+                        "construction": int(values[idx_const]),
+                        "alpha": int(values[idx_alpha]),
+                        "graphic": int(values[idx_gfx]),
+                        "height": int(values[idx_height]),
+                        "ground_height": int(values[idx_gheight]),
+                        "logic": int(values[idx_logic]),
+                        "logic2": int(values[idx_logic2]),
+                        "wall": int(values[idx_wall]),
+                        "organism": int(values[idx_org]),
+                    }
+                    attempts_map = by_case.setdefault(case_name, {})
+                    stages_map = attempts_map.setdefault(attempt_id, {})
+                    stage_obj = stages_map.get(stage_name)
+                    if stage_obj is None:
+                        stage_obj = {
+                            "tiles": {},
+                            "meta": {
+                                "mapper": mapper,
+                                "cursor": [cx, cy],
+                                "camera": [vx, vy],
+                                "result": result,
+                            },
+                            "inconsistent_rows": 0,
+                        }
+                        stages_map[stage_name] = stage_obj
+                    else:
+                        meta = stage_obj["meta"]
+                        if (meta["mapper"] != mapper
+                                or meta["cursor"] != [cx, cy]
+                                or meta["camera"] != [vx, vy]
+                                or meta["result"] != result):
+                            stage_obj["inconsistent_rows"] += 1
+                            parse_errors.append(
+                                f"{path.name} line {line_no}: stage {stage_name!r} metadata drifted "
+                                f"within case {case_name!r} attempt {attempt_id}"
+                            )
+                    pos = (dx, dy)
+                    if pos in stage_obj["tiles"]:
+                        parse_errors.append(
+                            f"{path.name} line {line_no}: duplicate coordinate {pos} in "
+                            f"case {case_name!r} attempt {attempt_id} stage {stage_name!r}"
+                        )
+                        continue
+                    stage_obj["tiles"][pos] = tile
                 except (ValueError, TypeError, KeyError) as exc:
                     parse_errors.append(f"{path.name} line {line_no}: malformed tile row ({exc})")
     except OSError as exc:
@@ -345,26 +524,52 @@ def summarize_with_errors(tiles_path, summary_path=None):
     results = {}
     all_cases = list(by_case.keys()) + [name for name in summaries if name not in by_case]
     for case_name in all_cases:
-        stages = by_case.get(case_name, {})
         meta = summaries.get(case_name)
-        before = stages.get("before", {})
-        placed = stages.get("placed")
-        clicked = stages.get("click-immediate")
-        any_row = next((next(iter(table.values())) for table in stages.values() if table), None)
-        identity = next(iter(before.values())) if before else any_row
-        action_results = {
-            stage_name: int(next(iter(table.values()))["result"])
-            for stage_name, table in stages.items()
-            if table
-        }
-        masks = {}
-        for method, table in stages.items():
-            if not method.startswith("hover") or not before:
-                continue
-            masks[method] = {
-                flag: compact([pos for pos, row in table.items() if pos in before and row[flag] != before[pos][flag]])
-                for flag in ("construction", "alpha", "graphic", "structure")
+        attempts_map = by_case.get(case_name, {})
+        if meta is not None and meta["attempt"] > 0:
+            selected_attempt = meta["attempt"]
+        elif attempts_map:
+            selected_attempt = max(attempts_map.keys())
+        else:
+            selected_attempt = meta["attempt"] if meta is not None else None
+        stages = attempts_map.get(selected_attempt, {}) if selected_attempt is not None else {}
+
+        stage_completeness = {}
+        stage_meta = {}
+        action_results = {}
+        for stage_name, stage_obj in stages.items():
+            tiles_map = stage_obj["tiles"]
+            tile_count = len(tiles_map)
+            complete = (
+                tile_count == EXPECTED_GRID_SIZE
+                and len(EXPECTED_GRID_COORDS.difference(tiles_map.keys())) == 0
+                and stage_obj["inconsistent_rows"] == 0
+            )
+            stage_completeness[stage_name] = {
+                "tile_count": tile_count,
+                "expected_tiles": EXPECTED_GRID_SIZE,
+                "complete_grid": complete,
+                "missing_tiles": EXPECTED_GRID_SIZE - tile_count,
+                "inconsistent_rows": stage_obj["inconsistent_rows"],
             }
+            stage_meta[stage_name] = dict(stage_obj["meta"])
+            action_results[stage_name] = stage_obj["meta"]["result"]
+
+        before = stages["before"]["tiles"] if "before" in stages else None
+        placed = stages["placed"]["tiles"] if "placed" in stages else None
+        clicked = stages["click-immediate"]["tiles"] if "click-immediate" in stages else None
+        identity = stage_meta.get("before") or (next(iter(stage_meta.values())) if stage_meta else None)
+
+        masks = {}
+        if before is not None:
+            for method, stage_obj in stages.items():
+                if not method.startswith("hover"):
+                    continue
+                table = stage_obj["tiles"]
+                masks[method] = {
+                    flag: compact([pos for pos, tile in table.items() if pos in before and tile[flag] != before[pos][flag]])
+                    for flag in ("construction", "alpha", "graphic", "structure")
+                }
 
         def preview_union(stage_key):
             if stage_key not in masks:
@@ -373,39 +578,112 @@ def summarize_with_errors(tiles_path, summary_path=None):
             changed.update(tuple(p) for p in masks[stage_key]["alpha"]["tiles"])
             return len(changed)
 
+        raw_hover_mutated = any(layer["structure"]["count"] > 0 for layer in masks.values()) if masks else None
+        raw_preview = {
+            "immediate_count": preview_union("hover-immediate"),
+            "settled_count": preview_union("hover-after-tick"),
+            "pan_count": preview_union("hover-after-pan"),
+            "alternate_count": preview_union("hover-after-alternate-mapper"),
+            "restored_count": preview_union("hover-after-restoring-mapper"),
+            "hover_mutated_structure": raw_hover_mutated,
+        }
+
         placed_tiles = (
             compact([
-                pos for pos, row in placed.items()
-                if pos in before and row["structure"] != before[pos]["structure"] and int(row["structure"]) > 0
+                pos for pos, tile in placed.items()
+                if pos in before and tile["structure"] != before[pos]["structure"] and tile["structure"] > 0
             ])
-            if placed and before else compact([])
+            if placed is not None and before is not None else None
+        )
+        settled_structure_diff = (
+            compact([
+                pos for pos, tile in placed.items()
+                if pos in before and tile["structure"] != before[pos]["structure"]
+            ])
+            if placed is not None and before is not None else None
+        )
+        placed_added_ids = (
+            sorted({
+                tile["structure"] for pos, tile in placed.items()
+                if pos in before and tile["structure"] != before[pos]["structure"] and tile["structure"] > 0
+            })
+            if placed is not None and before is not None else None
         )
         click_imm_tiles = (
-            compact([pos for pos, row in clicked.items() if pos in before and row["structure"] != before[pos]["structure"]])
-            if clicked and before else None
+            compact([
+                pos for pos, tile in clicked.items()
+                if pos in before and tile["structure"] != before[pos]["structure"]
+            ])
+            if clicked is not None and before is not None else None
         )
+
+        # Prefer raw observed tile metrics over summary counts so a contradictory summary
+        # can never mask a raw tile readback; reconciliation checks compare both explicitly.
+        stock_hover_struct = (
+            meta["stock_buffer_readback"]["hover_structure_changes"] if meta is not None else None
+        )
+        summary_hover_mut = (
+            meta["preview_summary"]["hover_mutated_structure"] if meta is not None else None
+        )
+        if raw_hover_mutated is not None or stock_hover_struct is not None or summary_hover_mut is not None:
+            effective_hover_mut = bool(
+                (raw_hover_mutated is True)
+                or (stock_hover_struct is not None and stock_hover_struct > 0)
+                or (summary_hover_mut is True)
+            )
+        else:
+            effective_hover_mut = None
+
         entry = {
-            "mapper": int(identity["mapper"]) if identity else meta["mapper"],
-            "cursor": [int(identity["cursorX"]), int(identity["cursorY"])] if identity else meta["cursor"],
-            "camera": [int(identity["viewX"]), int(identity["viewY"])] if identity else meta["camera"],
+            "attempt": selected_attempt,
+            "mapper": identity["mapper"] if identity else meta["mapper"],
+            "cursor": list(identity["cursor"]) if identity else list(meta["cursor"]),
+            "camera": list(identity["camera"]) if identity else list(meta["camera"]),
             "action_results": action_results,
+            "stage_completeness": stage_completeness,
+            "stage_meta": stage_meta,
             "tile_state": {
-                "center_before": _tile_snapshot(before.get((0, 0))) if before else (meta["center_summary"] if meta else None),
-                "center_after": _tile_snapshot(placed.get((0, 0))) if placed else None,
+                "center_before": dict(before[(0, 0)]) if (before is not None and (0, 0) in before) else None,
+                "center_after": dict(placed[(0, 0)]) if (placed is not None and (0, 0) in placed) else None,
             },
             "placed": placed_tiles,
+            "settled_structure_diff": settled_structure_diff,
+            "placed_added_ids": placed_added_ids,
             "click_immediate": click_imm_tiles,
             "hover": masks,
+            "raw_preview": raw_preview,
             "preview": {
-                "immediate_count": meta["preview_summary"]["immediate_count"] if meta else preview_union("hover-immediate"),
-                "settled_count": meta["preview_summary"]["settled_count"] if meta else preview_union("hover-after-tick"),
-                "hover_mutated_structure": (
-                    meta["preview_summary"]["hover_mutated_structure"]
-                    if meta else (any(layer["structure"]["count"] > 0 for layer in masks.values()) if masks else None)
+                "immediate_count": (
+                    raw_preview["immediate_count"]
+                    if raw_preview["immediate_count"] is not None
+                    else (meta["preview_summary"]["immediate_count"] if meta else None)
                 ),
+                "settled_count": (
+                    raw_preview["settled_count"]
+                    if raw_preview["settled_count"] is not None
+                    else (meta["preview_summary"]["settled_count"] if meta else None)
+                ),
+                "pan_count": (
+                    raw_preview["pan_count"]
+                    if raw_preview["pan_count"] is not None
+                    else (meta["preview_summary"]["pan_count"] if meta else None)
+                ),
+                "alternate_count": (
+                    raw_preview["alternate_count"]
+                    if raw_preview["alternate_count"] is not None
+                    else (meta["preview_summary"]["alternate_count"] if meta else None)
+                ),
+                "restored_count": (
+                    raw_preview["restored_count"]
+                    if raw_preview["restored_count"] is not None
+                    else (meta["preview_summary"]["restored_count"] if meta else None)
+                ),
+                "hover_mutated_structure": effective_hover_mut,
             },
         }
-        if meta:
+        if meta is not None:
+            entry["checkpoint"] = meta["checkpoint"]
+            entry["checkpoints"] = meta["checkpoints"]
             entry["width"] = meta["width"]
             entry["seat"] = meta["seat"]
             entry["mapper_size"] = meta["mapper_size"]
@@ -414,8 +692,16 @@ def summarize_with_errors(tiles_path, summary_path=None):
             entry["failure_reason"] = meta["failure_reason"]
             entry["collection"] = meta["collection"]
             entry["starting_state"] = meta["starting_state"]
+            entry["summary_identity"] = {
+                "mapper": meta["mapper"],
+                "cursor": list(meta["cursor"]),
+                "camera": list(meta["camera"]),
+            }
+            entry["action_results_summary"] = meta["action_results_summary"]
+            entry["preview_summary"] = meta["preview_summary"]
             entry["funds"] = meta["funds"]
             entry["buildings"] = meta["buildings"]
+            entry["center_summary"] = meta["center_summary"]
             entry["stock_buffer_readback"] = meta["stock_buffer_readback"]
         results[case_name] = entry
     return results, parse_errors
@@ -446,19 +732,29 @@ def _same_funds(left, right):
 
 
 def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
-                            expected_occupied=None, require_adjacent=False):
+                            expected_occupied=None, require_adjacent=False,
+                            extended_hover=False, expected_mapper=None):
     errors = []
     if not isinstance(case, dict):
         return [f"{label}: missing case record."]
     if case.get("width") != expected_width:
         errors.append(f"{label}: expected width {expected_width}, got {case.get('width')!r}.")
+    if case.get("checkpoint") != "final":
+        errors.append(f"{label}: summary checkpoint is {case.get('checkpoint')!r}, expected 'final'.")
+    if not _is_int(case.get("attempt")) or case["attempt"] < 1:
+        errors.append(f"{label}: invalid or missing attempt id {case.get('attempt')!r}.")
     if require_pass and case.get("passed") is not True:
         reason = case.get("failure_reason") or "missing explicit pass status"
         errors.append(f"{label}: did not pass ({reason}).")
     elif require_pass and case.get("failure_reason") not in ("", None):
         errors.append(f"{label}: non-empty failure_reason {case.get('failure_reason')!r}.")
+    if not _is_int(case.get("mapper")) or case["mapper"] <= 0:
+        errors.append(f"{label}: invalid or missing mapper {case.get('mapper')!r}.")
+    elif expected_mapper is not None and case["mapper"] != expected_mapper:
+        errors.append(f"{label}: expected mapper {expected_mapper}, got {case['mapper']}.")
     if not _is_int(case.get("mapper_size")) or case["mapper_size"] <= 0:
         errors.append(f"{label}: invalid or missing mapper_size {case.get('mapper_size')!r}.")
+
     cursor = case.get("cursor")
     camera = case.get("camera")
     if not (isinstance(cursor, list) and len(cursor) == 2 and all(_is_int(v) for v in cursor)):
@@ -477,6 +773,8 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
         if collection.get("click_collected") is not True:
             skip_msg = collection.get("click_skipped_reason") or "click not collected"
             errors.append(f"{label}: click sample was not collected ({skip_msg}).")
+        if collection.get("click_skipped_reason") not in ("", None):
+            errors.append(f"{label}: non-empty click_skipped_reason {collection.get('click_skipped_reason')!r}.")
 
     starting = case.get("starting_state")
     if not isinstance(starting, dict):
@@ -491,31 +789,166 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
         if expected_occupied is False and starting.get("clear_footprint") is not True:
             errors.append(f"{label}: clear_footprint is not true.")
 
+    required_stages = REQUIRED_SEAM_STAGES if extended_hover else REQUIRED_CONTROL_STAGES
+    required_hover_stages = HOVER_STAGES_SEAM if extended_hover else HOVER_STAGES_CONTROL
+
     action_results = case.get("action_results")
-    if not isinstance(action_results, dict):
-        errors.append(f"{label}: missing action_results.")
+    stage_completeness = case.get("stage_completeness")
+    stage_meta = case.get("stage_meta")
+    if not isinstance(action_results, dict) or not isinstance(stage_completeness, dict) or not isinstance(stage_meta, dict):
+        errors.append(f"{label}: missing tile stage readback.")
     else:
-        missing_stages = [s for s in REQUIRED_CONTROL_STAGES if not _is_int(action_results.get(s))]
+        missing_stages = [s for s in required_stages if s not in stage_completeness or not _is_int(action_results.get(s))]
         if missing_stages:
             errors.append(f"{label}: missing required tile/action stages {missing_stages}.")
+        for stage_name in required_stages:
+            comp = stage_completeness.get(stage_name)
+            if isinstance(comp, dict):
+                if not comp.get("complete_grid") or comp.get("tile_count") != EXPECTED_GRID_SIZE:
+                    errors.append(
+                        f"{label}: stage {stage_name!r} incomplete grid "
+                        f"({comp.get('tile_count')}/{EXPECTED_GRID_SIZE}, inconsistent={comp.get('inconsistent_rows')})."
+                    )
+        if action_results.get("before") != 0:
+            errors.append(f"{label}: baseline stage 'before' result expected 0, got {action_results.get('before')!r}.")
 
+    # Reconcile summary identity (mapper/cursor/camera) against every required tile stage.
+    summary_id = case.get("summary_identity")
+    if not isinstance(summary_id, dict):
+        errors.append(f"{label}: missing summary identity fields.")
+    elif isinstance(stage_meta, dict):
+        sum_mapper = summary_id.get("mapper")
+        sum_cursor = summary_id.get("cursor")
+        sum_camera = summary_id.get("camera")
+        if expected_mapper is not None and sum_mapper != expected_mapper:
+            errors.append(f"{label}: summary mapper {sum_mapper} != expected {expected_mapper}.")
+        for stage_name in required_stages:
+            smeta = stage_meta.get(stage_name)
+            if not isinstance(smeta, dict):
+                continue
+            if smeta.get("mapper") != sum_mapper:
+                errors.append(f"{label}: stage {stage_name!r} mapper {smeta.get('mapper')} != summary mapper {sum_mapper}.")
+            if smeta.get("cursor") != sum_cursor:
+                errors.append(f"{label}: stage {stage_name!r} cursor {smeta.get('cursor')} != summary cursor {sum_cursor}.")
+            expected_cam = (
+                [sum_cursor[0] + 8, sum_cursor[1] - 6]
+                if (extended_hover and stage_name == "hover-after-pan" and isinstance(sum_cursor, list) and len(sum_cursor) == 2)
+                else sum_camera
+            )
+            if smeta.get("camera") != expected_cam:
+                errors.append(f"{label}: stage {stage_name!r} camera {smeta.get('camera')} != expected {expected_cam}.")
+
+    # Reconcile summary action results against tile stage results.
+    ars = case.get("action_results_summary")
+    if not isinstance(ars, dict):
+        errors.append(f"{label}: missing summary action results.")
+    elif isinstance(action_results, dict):
+        if not _is_int(ars.get("hover")):
+            errors.append(f"{label}: missing integer summary hoverResult.")
+        else:
+            for st in ("hover-immediate", "hover-after-tick"):
+                if st in action_results and action_results[st] != ars["hover"]:
+                    errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary hoverResult {ars['hover']}.")
+        if not _is_int(ars.get("click")):
+            errors.append(f"{label}: missing integer summary clickResult.")
+        else:
+            for st in ("click-immediate", "placed"):
+                if st in action_results and action_results[st] != ars["click"]:
+                    errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary clickResult {ars['click']}.")
+        if extended_hover:
+            for key, st in (
+                ("pan", "hover-after-pan"),
+                ("alternate", "hover-after-alternate-mapper"),
+                ("restored", "hover-after-restoring-mapper"),
+            ):
+                if not _is_int(ars.get(key)):
+                    errors.append(f"{label}: missing integer summary {key}Result.")
+                elif st in action_results and action_results[st] != ars[key]:
+                    errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary {key}Result {ars[key]}.")
+
+    # Reconcile hover diffs, raw preview counts, and summary preview counts/mutation flag.
     hover = case.get("hover")
-    if not isinstance(hover, dict) or "hover-immediate" not in hover or "hover-after-tick" not in hover:
-        errors.append(f"{label}: missing hover-immediate or hover-after-tick preview diffs.")
+    if not isinstance(hover, dict):
+        errors.append(f"{label}: missing hover preview diffs.")
+    else:
+        missing_hover = [s for s in required_hover_stages if s not in hover]
+        if missing_hover:
+            errors.append(f"{label}: missing hover diffs for stages {missing_hover}.")
+
     if case.get("click_immediate") is None:
         errors.append(f"{label}: missing click-immediate tile diff.")
+    if case.get("placed") is None or case.get("settled_structure_diff") is None:
+        errors.append(f"{label}: missing placed tile diff.")
+
     tile_state = case.get("tile_state")
+    center_summary = case.get("center_summary")
     if not isinstance(tile_state, dict) or tile_state.get("center_before") is None or tile_state.get("center_after") is None:
         errors.append(f"{label}: missing center_before or center_after tile_state.")
-
-    preview_info = case.get("preview")
-    if not isinstance(preview_info, dict):
-        errors.append(f"{label}: missing preview summary.")
+    elif not isinstance(center_summary, dict):
+        errors.append(f"{label}: missing summary center tile snapshot.")
     else:
-        if not _is_int(preview_info.get("immediate_count")) or not _is_int(preview_info.get("settled_count")):
-            errors.append(f"{label}: missing integer preview counts.")
-        if preview_info.get("hover_mutated_structure") is not False:
-            errors.append(f"{label}: hover_mutated_structure is not false.")
+        cb = tile_state["center_before"]
+        ca = tile_state["center_after"]
+        if center_summary.get("packed") != cb.get("packed"):
+            errors.append(f"{label}: centerPacked {center_summary.get('packed')} != tile {cb.get('packed')}.")
+        if center_summary.get("structure_before") != cb.get("structure"):
+            errors.append(f"{label}: centerStructureBefore {center_summary.get('structure_before')} != tile {cb.get('structure')}.")
+        if center_summary.get("structure_after") != ca.get("structure"):
+            errors.append(f"{label}: centerStructureAfter {center_summary.get('structure_after')} != tile {ca.get('structure')}.")
+        for field in ("height", "ground_height", "logic", "logic2", "wall", "organism"):
+            if center_summary.get(field) != cb.get(field):
+                errors.append(f"{label}: summary center {field}={center_summary.get(field)} != tile {cb.get(field)}.")
+        if expected_occupied is True and cb.get("structure", 0) <= 0:
+            errors.append(f"{label}: occupied control center_before.structure is {cb.get('structure')!r}, expected > 0.")
+        if expected_occupied is False and (cb.get("structure", 0) != 0 or cb.get("wall", 0) != 0 or cb.get("organism", 0) != 0):
+            errors.append(f"{label}: clear control center_before tile is unexpectedly occupied ({cb}).")
+
+    stock_rb = case.get("stock_buffer_readback")
+    if not isinstance(stock_rb, dict):
+        errors.append(f"{label}: missing stock_buffer_readback.")
+    else:
+        for key in ("initial_non_zero_tiles", "hover_preview_changes",
+                    "hover_structure_changes", "click_structure_changes"):
+            if not _is_int(stock_rb.get(key)):
+                errors.append(f"{label}: missing integer stock_buffer_readback.{key}.")
+
+    raw_preview = case.get("raw_preview")
+    preview_summary = case.get("preview_summary")
+    if not isinstance(raw_preview, dict) or not isinstance(preview_summary, dict):
+        errors.append(f"{label}: missing raw_preview or preview_summary.")
+    else:
+        preview_keys = ["immediate_count", "settled_count"]
+        if extended_hover:
+            preview_keys.extend(["pan_count", "alternate_count", "restored_count"])
+        for key in preview_keys:
+            rval = raw_preview.get(key)
+            sval = preview_summary.get(key)
+            if not _is_int(rval):
+                errors.append(f"{label}: missing raw tile preview.{key}.")
+            if not _is_int(sval):
+                errors.append(f"{label}: missing summary preview.{key}.")
+            if _is_int(rval) and _is_int(sval) and rval != sval:
+                errors.append(f"{label}: summary preview.{key} ({sval}) disagrees with raw tiles ({rval}).")
+        raw_mut = raw_preview.get("hover_mutated_structure")
+        sum_mut = preview_summary.get("hover_mutated_structure")
+        stock_hover_mut = (
+            isinstance(stock_rb, dict)
+            and _is_int(stock_rb.get("hover_structure_changes"))
+            and stock_rb["hover_structure_changes"] > 0
+        )
+        if not isinstance(raw_mut, bool):
+            errors.append(f"{label}: missing raw hover_mutated_structure check.")
+        if not isinstance(sum_mut, bool):
+            errors.append(f"{label}: missing summary hover_mutated_structure flag.")
+        elif isinstance(raw_mut, bool):
+            expected_mut = raw_mut or stock_hover_mut
+            if sum_mut != expected_mut:
+                errors.append(
+                    f"{label}: summary hover_mutated_structure ({sum_mut}) disagrees with observed "
+                    f"relocated={raw_mut}, stock_hover_structure={stock_hover_mut}."
+                )
+        if raw_mut is not False or sum_mut is not False or stock_hover_mut:
+            errors.append(f"{label}: hover mutated native structure occupancy.")
 
     funds = case.get("funds")
     if not isinstance(funds, dict):
@@ -524,6 +957,10 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
         missing_funds = [cp for cp in REQUIRED_FUNDS_CHECKPOINTS if not _valid_funds_snapshot(funds.get(cp))]
         if missing_funds:
             errors.append(f"{label}: missing funds checkpoints {missing_funds}.")
+        else:
+            clocks = [funds[cp]["clock"] for cp in REQUIRED_FUNDS_CHECKPOINTS]
+            if not (clocks[0] < clocks[1] < clocks[2] < clocks[3]):
+                errors.append(f"{label}: funds clocks did not advance across checkpoints ({clocks}).")
 
     buildings = case.get("buildings")
     if not isinstance(buildings, dict):
@@ -535,32 +972,55 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
                     "settled_structure_changes", "committed_structure_tiles"):
             if not _is_int(buildings.get(key)):
                 errors.append(f"{label}: missing integer buildings.{key}.")
-
-    stock_rb = case.get("stock_buffer_readback")
-    if not isinstance(stock_rb, dict):
-        errors.append(f"{label}: missing stock_buffer_readback.")
-    else:
-        for key in ("initial_non_zero_tiles", "hover_preview_changes", "click_structure_changes"):
-            if not _is_int(stock_rb.get(key)):
-                errors.append(f"{label}: missing integer stock_buffer_readback.{key}.")
+        if (isinstance(buildings.get("added"), list)
+                and _is_int(buildings.get("added_matching_count"))
+                and buildings["added_matching_count"] > len(buildings["added"])):
+            errors.append(
+                f"{label}: added_matching_count ({buildings['added_matching_count']}) exceeds "
+                f"len(buildings.added) ({len(buildings['added'])})."
+            )
+        if (isinstance(case.get("click_immediate"), dict)
+                and _is_int(buildings.get("click_immediate_structure_changes"))
+                and buildings["click_immediate_structure_changes"] != case["click_immediate"]["count"]):
+            errors.append(
+                f"{label}: summary click_immediate_structure_changes ({buildings['click_immediate_structure_changes']}) "
+                f"!= raw click-immediate count ({case['click_immediate']['count']})."
+            )
+        if (isinstance(case.get("settled_structure_diff"), dict)
+                and _is_int(buildings.get("settled_structure_changes"))
+                and buildings["settled_structure_changes"] != case["settled_structure_diff"]["count"]):
+            errors.append(
+                f"{label}: summary settled_structure_changes ({buildings['settled_structure_changes']}) "
+                f"!= raw placed structure diff ({case['settled_structure_diff']['count']})."
+            )
 
     return errors
 
 
-def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False):
+def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False,
+                           extended_hover=False, expected_structure_type=None):
     errors = []
+    raw_preview = case["raw_preview"]
+    stock_rb = case["stock_buffer_readback"]
+    buildings = case["buildings"]
+    if stock_rb["hover_structure_changes"] != 0:
+        errors.append(f"{label}: hover mutated stock structure layer ({stock_rb['hover_structure_changes']} tiles).")
     if occupied:
-        if case["preview"]["immediate_count"] != 0 or case["preview"]["settled_count"] != 0:
+        if raw_preview["immediate_count"] != 0 or raw_preview["settled_count"] != 0:
             errors.append(f"{label}: unexpectedly drew preview tiles.")
-        stock_rb = case["stock_buffer_readback"]
+        for stage_name, layer in case["hover"].items():
+            if layer["construction"]["count"] != 0 or layer["alpha"]["count"] != 0 or layer["structure"]["count"] != 0:
+                errors.append(f"{label}: hover stage {stage_name!r} mutated native preview/structure tiles.")
         if stock_rb["hover_preview_changes"] != 0 or stock_rb["click_structure_changes"] != 0:
             errors.append(f"{label}: unexpectedly mutated stock native preview/structure buffers.")
-        if case["placed"]["count"] != 0 or case["click_immediate"]["count"] != 0:
+        if (case["placed"]["count"] != 0
+                or case["settled_structure_diff"]["count"] != 0
+                or case["click_immediate"]["count"] != 0):
             errors.append(f"{label}: unexpectedly committed structure tiles.")
-        buildings = case["buildings"]
         if (buildings["added"] or buildings["added_matching_count"] != 0
                 or buildings["click_immediate_structure_changes"] != 0
-                or buildings["settled_structure_changes"] != 0):
+                or buildings["settled_structure_changes"] != 0
+                or buildings["committed_structure_tiles"] != 0):
             errors.append(f"{label}: unexpectedly added native structures or structure changes.")
         funds = case["funds"]
         base = funds["at_click"]
@@ -569,17 +1029,35 @@ def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False
                 and _same_funds(base, funds["after_settle"])):
             errors.append(f"{label}: funds changed across refusal window.")
     else:
-        if case["preview"]["immediate_count"] <= 0 or case["preview"]["settled_count"] <= 0:
+        if raw_preview["immediate_count"] <= 0 or raw_preview["settled_count"] <= 0:
             errors.append(f"{label}: did not draw a native placement preview.")
+        if extended_hover:
+            for key in ("pan_count", "alternate_count", "restored_count"):
+                if raw_preview[key] <= 0:
+                    errors.append(f"{label}: extended hover {key} drew 0 preview tiles.")
         if case["placed"]["count"] <= 0:
             errors.append(f"{label}: did not commit any native structure tiles.")
-        buildings = case["buildings"]
         if buildings["added_matching_count"] <= 0:
             errors.append(f"{label}: did not add any matching structures.")
         if (buildings["committed_structure_tiles"] <= 0
                 or buildings["committed_structure_tiles"] != buildings["settled_structure_changes"]
+                or buildings["committed_structure_tiles"] != case["settled_structure_diff"]["count"]
                 or buildings["committed_structure_tiles"] != case["placed"]["count"]):
             errors.append(f"{label}: committed structure tiles disagreed with tile readback.")
+        seat = case.get("seat")
+        if expected_structure_type is not None and _is_int(seat):
+            matching = [b for b in buildings["added"] if b.get("owner") == seat and b.get("type") == expected_structure_type]
+            if len(matching) != buildings["added_matching_count"]:
+                errors.append(
+                    f"{label}: added_matching_count ({buildings['added_matching_count']}) != "
+                    f"matching buildings count ({len(matching)}) for seat={seat}, type={expected_structure_type}."
+                )
+            matching_ids = {b["id"] for b in matching}
+        else:
+            matching_ids = {b["id"] for b in buildings["added"]}
+        raw_ids = set(case.get("placed_added_ids") or [])
+        if not raw_ids or not raw_ids.issubset(matching_ids):
+            errors.append(f"{label}: raw placed structure IDs {sorted(raw_ids)} not reconciled with matching added buildings {sorted(matching_ids)}.")
         if check_pre_click_funds and not _same_funds(case["funds"]["before"], case["funds"]["at_click"]):
             errors.append(f"{label}: funds were not settled before click.")
     return errors
@@ -607,19 +1085,29 @@ def validate_stock_controls(stock_result):
 
     valid_case = phases.get("stockpile-valid", {}).get("case")
     valid_errs = _validate_case_evidence(
-        valid_case, 800, "stockpile-valid", require_pass=True, expected_occupied=False, require_adjacent=True
+        valid_case, 800, "stockpile-valid",
+        require_pass=True, expected_occupied=False, require_adjacent=True,
+        extended_hover=False, expected_mapper=EXPECTED_CASE_MAPPERS["stockpile-valid"],
     )
     errors.extend(valid_errs)
     if not valid_errs:
-        errors.extend(_validate_case_outcome(valid_case, "stockpile-valid", occupied=False, check_pre_click_funds=True))
+        errors.extend(_validate_case_outcome(
+            valid_case, "stockpile-valid", occupied=False, check_pre_click_funds=True,
+            extended_hover=False, expected_structure_type=EXPECTED_CASE_STRUCTURE_TYPES["stockpile-valid"],
+        ))
 
     occupied_case = phases.get("stockpile-occupied", {}).get("case")
     occupied_errs = _validate_case_evidence(
-        occupied_case, 800, "stockpile-occupied", require_pass=True, expected_occupied=True, require_adjacent=True
+        occupied_case, 800, "stockpile-occupied",
+        require_pass=True, expected_occupied=True, require_adjacent=True,
+        extended_hover=False, expected_mapper=EXPECTED_CASE_MAPPERS["stockpile-occupied"],
     )
     errors.extend(occupied_errs)
     if not occupied_errs:
-        errors.extend(_validate_case_outcome(occupied_case, "stockpile-occupied", occupied=True, check_pre_click_funds=True))
+        errors.extend(_validate_case_outcome(
+            occupied_case, "stockpile-occupied", occupied=True, check_pre_click_funds=True,
+            extended_hover=False, expected_structure_type=EXPECTED_CASE_STRUCTURE_TYPES["stockpile-occupied"],
+        ))
 
     return len(errors) == 0, errors
 
@@ -656,23 +1144,27 @@ def validate_width_comparison(widths_data):
                 {phase_name: phase["case"]}
                 if "case" in phase else phase.get("cases", {})
             )
+            is_extended = phase_name == "placement"
             for case_name in expected_cases:
                 case = phase_cases.get(case_name)
                 if case is None or case_name not in cases:
                     errors.append(f"Width {width_key}: missing required case '{case_name}' from phase '{phase_name}'.")
                     continue
-                expected_occ = True if case_name == "stockpile-occupied" else False
+                expected_occ = case_name == "stockpile-occupied"
                 require_adj = case_name in ("stockpile-valid", "stockpile-occupied", "stockpile-near-home")
                 case_label = f"width {width_key} {case_name}"
                 case_errs = _validate_case_evidence(
                     case, width, case_label,
                     require_pass=True, expected_occupied=expected_occ, require_adjacent=require_adj,
+                    extended_hover=is_extended, expected_mapper=EXPECTED_CASE_MAPPERS.get(case_name),
                 )
                 errors.extend(case_errs)
                 if not case_errs:
                     errors.extend(_validate_case_outcome(
                         case, case_label, occupied=expected_occ,
                         check_pre_click_funds=(case_name in ("stockpile-valid", "stockpile-occupied")),
+                        extended_hover=is_extended,
+                        expected_structure_type=EXPECTED_CASE_STRUCTURE_TYPES.get(case_name),
                     ))
     return len(errors) == 0, errors
 
@@ -785,7 +1277,11 @@ def build_width_comparison(widths_data):
             funds = case.get("funds", {})
             stock_rb = case.get("stock_buffer_readback", {})
             collection = case.get("collection", {})
+            placed = case.get("placed")
+            preview_info = case.get("preview", {})
+            tile_state = case.get("tile_state", {})
             per_width[width_key] = {
+                "checkpoint": case.get("checkpoint"),
                 "passed": case.get("passed"),
                 "failure_reason": case.get("failure_reason", ""),
                 "collection": collection if collection else None,
@@ -793,15 +1289,16 @@ def build_width_comparison(widths_data):
                 "action_results": case.get("action_results", {}),
                 "funds_before": funds.get("before"),
                 "funds_after": funds.get("after_settle"),
-                "preview_immediate": case["preview"]["immediate_count"],
-                "preview_settled": case["preview"]["settled_count"],
-                "placed_tiles": case["placed"]["count"],
+                "preview_immediate": preview_info.get("immediate_count"),
+                "preview_settled": preview_info.get("settled_count"),
+                "placed_tiles": placed["count"] if placed is not None else None,
                 "settled_structure_changes": buildings.get("settled_structure_changes"),
                 "added_matching_count": buildings.get("added_matching_count"),
                 "added_buildings": buildings.get("added", []),
                 "stock_preview_changes": stock_rb.get("hover_preview_changes"),
+                "stock_hover_structure_changes": stock_rb.get("hover_structure_changes"),
                 "stock_structure_changes": stock_rb.get("click_structure_changes"),
-                "center_tile_before": case["tile_state"].get("center_before"),
+                "center_tile_before": tile_state.get("center_before"),
             }
         comparison[case_name] = per_width
     return comparison

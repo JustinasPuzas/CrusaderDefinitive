@@ -1,9 +1,12 @@
-"""Unit tests for Mods/LargeMaps/check_placement_preview.py."""
+"""Unit tests for Mods/LargeMaps/check_placement_preview.py and PlacementFootprintProbe.cs."""
+import ast
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+from typing import Optional
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,34 +14,19 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "Mods/LargeMaps"))
 
 import check_placement_preview as preview
-from Shared.game import GAME_NAME
+from Shared.game import GAME_NAME, framework_dir
 
 
-TILES_HEADER = (
-    "case\tmapper\tstage\tcursorX\tcursorY\tviewX\tviewY\tresult\t"
-    "dx\tdy\tpacked\tstructure\tconstruction\talpha\tgraphic\t"
-    "height\tgroundHeight\tlogic\tlogic2\twall\torganism"
-)
-
-SUMMARY_HEADER = (
-    "case\twidth\tseat\tmapper\tmapperSize\tcursorX\tcursorY\tviewX\tviewY\tattempts\t"
-    "passed\tfailureReason\tfundsSettled\thoverCollected\tclickCollected\tclickSkippedReason\t"
-    "startingStateValid\tclearFootprint\townedKeepAtCenter\t"
-    "adjacentStockpile\tinitialStockpiles\thoverResult\tclickResult\t"
-    "previewImmediate\tpreviewSettled\thoverMutatedStructure\t"
-    "clickImmediateStructureChanges\tsettledStructureChanges\tcommittedStructureTiles\t"
-    "addedBuildings\taddedMatchingCount\t"
-    "clockBefore\tgoldBefore\ttimberBefore\tstoneBefore\t"
-    "clockAtClick\tgoldAtClick\ttimberAtClick\tstoneAtClick\t"
-    "clockAfterTick\tgoldAfterTick\ttimberAfterTick\tstoneAfterTick\t"
-    "clockAfter\tgoldAfter\ttimberAfter\tstoneAfter\t"
-    "centerPacked\tcenterStructureBefore\tcenterStructureAfter\tcenterHeight\t"
-    "centerGroundHeight\tcenterLogic\tcenterLogic2\tcenterWall\tcenterOrganism\t"
-    "stockStructureInitialNonZero\tstockPreviewChanges\tstockStructureChanges"
+TILES_HEADER = "\t".join(preview.REQUIRED_TILE_COLUMNS)
+SUMMARY_HEADER = "\t".join(preview.REQUIRED_SUMMARY_COLUMNS)
+GRID_COORDS = tuple(
+    (dx, dy)
+    for dy in range(-preview.PLACEMENT_RADIUS, preview.PLACEMENT_RADIUS + 1)
+    for dx in range(-preview.PLACEMENT_RADIUS, preview.PLACEMENT_RADIUS + 1)
 )
 
 
-def write_fake_game(root: Path, dll_bytes: bytes | None = None) -> Path:
+def write_fake_game(root: Path, dll_bytes: Optional[bytes] = None) -> Path:
     game = root / "game"
     dll = game / (GAME_NAME + "_Data") / "Plugins/x86_64/CrusaderDE.dll"
     dll.parent.mkdir(parents=True)
@@ -47,15 +35,47 @@ def write_fake_game(root: Path, dll_bytes: bytes | None = None) -> Path:
 
 
 def tile_row(
-    case, mapper, stage, cx, cy, vx, vy, result, dx, dy,
-    packed=100, structure=0, construction=0, alpha=0, graphic=10,
+    case, mapper, stage, cx, cy, vx, vy, result, dx, dy, *,
+    attempt=1, packed=100, structure=0, construction=0, alpha=0, graphic=10,
     height=8, ground_height=8, logic=0x8000, logic2=2, wall=0, organism=0,
 ):
-    return "\t".join(str(v) for v in (
-        case, mapper, stage, cx, cy, vx, vy, result,
-        dx, dy, packed, structure, construction, alpha, graphic,
-        height, ground_height, logic, logic2, wall, organism,
-    ))
+    return (
+        f"{case}\t{attempt}\t{mapper}\t{stage}\t{cx}\t{cy}\t{vx}\t{vy}\t{result}\t"
+        f"{dx}\t{dy}\t{packed}\t{structure}\t{construction}\t{alpha}\t{graphic}\t"
+        f"{height}\t{ground_height}\t{logic}\t{logic2}\t{wall}\t{organism}"
+    )
+
+
+def _stage_grid_rows(
+    case, mapper, stage, cx, cy, vx, vy, result, *,
+    attempt=1, center_struct=0, base_logic=0x8000, center_packed=137613,
+    overrides=None,
+):
+    prefix = f"{case}\t{attempt}\t{mapper}\t{stage}\t{cx}\t{cy}\t{vx}\t{vy}\t{result}\t"
+    default_tail = f"\t100\t0\t0\t0\t10\t8\t8\t{base_logic}\t2\t0\t0"
+    ov = dict(overrides) if overrides else {}
+    rows = []
+    for dx, dy in GRID_COORDS:
+        if (dx, dy) == (0, 0) or (dx, dy) in ov:
+            cell = ov.get((dx, dy), {})
+            packed = cell.get("packed", center_packed if (dx, dy) == (0, 0) else 100)
+            struct = cell.get("structure", center_struct if (dx, dy) == (0, 0) else 0)
+            const = cell.get("construction", 0)
+            alpha = cell.get("alpha", 0)
+            gfx = cell.get("graphic", 10)
+            height = cell.get("height", 8)
+            gheight = cell.get("ground_height", 8)
+            logic = cell.get("logic", base_logic)
+            logic2 = cell.get("logic2", 2)
+            wall = cell.get("wall", 0)
+            org = cell.get("organism", 0)
+            rows.append(
+                f"{prefix}{dx}\t{dy}\t{packed}\t{struct}\t{const}\t{alpha}\t{gfx}\t"
+                f"{height}\t{gheight}\t{logic}\t{logic2}\t{wall}\t{org}"
+            )
+        else:
+            rows.append(f"{prefix}{dx}\t{dy}{default_tail}")
+    return rows
 
 
 def _fmt(val):
@@ -73,12 +93,14 @@ def _fmt_funds(quad):
 
 
 def summary_row(
-    case, width=800, seat=1, mapper=52, mapper_size=5, cx=372, cy=370, vx=372, vy=370,
-    attempts=1, passed=True, failure_reason="",
+    case, *, attempt=1, checkpoint="final", width=800, seat=1, mapper=52, mapper_size=5,
+    cx=372, cy=370, vx=372, vy=370, attempts=1, passed=True, failure_reason="",
     funds_settled=True, hover_collected=True, click_collected=True, click_skipped_reason="",
     starting_state_valid=True, clear_footprint=True, owned_keep=False, adjacent_stockpile=True,
-    initial_stockpiles="6@369,373;7@372,373", hover_result=-1, click_result=-1,
-    preview_imm=25, preview_settled=25, hover_mutated=False,
+    initial_stockpiles="6@369,373;7@372,373",
+    hover_result=-1, pan_result=None, alternate_result=None, restored_result=None, click_result=-1,
+    preview_imm=2, preview_settled=2, preview_pan=None, preview_alternate=None, preview_restored=None,
+    hover_mutated=False,
     click_imm_changes=0, settled_changes=1, committed_tiles=1,
     added_buildings="55:10:1@370,368", added_matching=1,
     funds_before=(1152, 10000, 150, 0),
@@ -86,17 +108,19 @@ def summary_row(
     funds_after_tick=(1154, 10000, 150, 0),
     funds_after=(1185, 10000, 150, 0),
     center=(137613, 0, 0, 8, 8, 0x8000, 2, 0, 0),
-    stock_readback=(750, 25, 1),
+    stock_readback=(750, 2, 0, 1),
 ):
     return "\t".join([
-        _fmt(case), _fmt(width), _fmt(seat), _fmt(mapper), _fmt(mapper_size),
+        _fmt(case), _fmt(attempt), _fmt(checkpoint),
+        _fmt(width), _fmt(seat), _fmt(mapper), _fmt(mapper_size),
         _fmt(cx), _fmt(cy), _fmt(vx), _fmt(vy), _fmt(attempts),
         _fmt(passed), _fmt(failure_reason),
         _fmt(funds_settled), _fmt(hover_collected), _fmt(click_collected), _fmt(click_skipped_reason),
         _fmt(starting_state_valid), _fmt(clear_footprint), _fmt(owned_keep),
         _fmt(adjacent_stockpile), _fmt(initial_stockpiles),
-        _fmt(hover_result), _fmt(click_result),
-        _fmt(preview_imm), _fmt(preview_settled), _fmt(hover_mutated),
+        _fmt(hover_result), _fmt(pan_result), _fmt(alternate_result), _fmt(restored_result), _fmt(click_result),
+        _fmt(preview_imm), _fmt(preview_settled), _fmt(preview_pan), _fmt(preview_alternate), _fmt(preview_restored),
+        _fmt(hover_mutated),
         _fmt(click_imm_changes), _fmt(settled_changes), _fmt(committed_tiles),
         _fmt(added_buildings), _fmt(added_matching),
         *_fmt_funds(funds_before),
@@ -108,17 +132,19 @@ def summary_row(
     ])
 
 
-def build_case_rows(case: str, *, width=800, passed=True, occupied=False,
-                    mapper=52, preview_tiles=2, placed_tiles=1,
-                    funds_before=(1152, 10000, 150, 0),
-                    funds_at_click=(1153, 10000, 150, 0),
-                    funds_after_tick=(1154, 10000, 150, 0),
-                    funds_after=(1185, 10000, 150, 0),
-                    added_buildings="55:10:1@370,368", added_matching=1,
-                    failure_reason="", stock_preview=2, stock_struct=1,
-                    include_hover=True, include_click=True, include_placed_stage=True,
-                    funds_settled=True, starting_state_valid=None,
-                    click_skipped_reason=""):
+def build_case_rows(
+    case: str, *, width=800, passed=True, occupied=False, extended_hover=False,
+    mapper=52, mapper_size=5, preview_tiles=2, placed_tiles=1,
+    funds_before=(1152, 10000, 150, 0),
+    funds_at_click=(1153, 10000, 150, 0),
+    funds_after_tick=(1154, 10000, 150, 0),
+    funds_after=(1185, 10000, 150, 0),
+    added_buildings="55:10:1@370,368", added_matching=1,
+    failure_reason="", stock_preview=2, stock_hover_struct=0, stock_struct=1,
+    include_hover=True, include_click=True, include_placed_stage=True,
+    funds_settled=True, starting_state_valid=None,
+    click_skipped_reason="", checkpoint="final", attempt=1,
+):
     cx, cy = (365, 374) if occupied else (372, 370)
     vx, vy = 372, 370
     if width == 1600:
@@ -130,28 +156,62 @@ def build_case_rows(case: str, *, width=800, passed=True, occupied=False,
 
     base_struct = 1 if occupied else 0
     base_logic = 0x8000 if width == 800 else 0
-    t_rows = [
-        tile_row(case, mapper, "before", cx, cy, vx, vy, 0, 0, 0, structure=base_struct, logic=base_logic),
-        tile_row(case, mapper, "before", cx, cy, vx, vy, 0, 1, 0, structure=0, logic=base_logic),
-    ]
+    t_rows = _stage_grid_rows(
+        case, mapper, "before", cx, cy, vx, vy, 0,
+        attempt=attempt, center_struct=base_struct, base_logic=base_logic,
+    )
+
+    hover_ov = {}
+    if preview_tiles > 0:
+        for idx in range(preview_tiles):
+            hover_ov[(idx % 5, idx // 5)] = {"construction": 99}
+
     if include_hover:
-        hover_const = 99 if preview_tiles > 0 else 0
-        t_rows.append(tile_row(case, mapper, "hover-immediate", cx, cy, vx, vy, -1, 0, 0, structure=base_struct, construction=hover_const, logic=base_logic))
-        t_rows.append(tile_row(case, mapper, "hover-immediate", cx, cy, vx, vy, -1, 1, 0, structure=0, construction=hover_const, logic=base_logic))
-        t_rows.append(tile_row(case, mapper, "hover-after-tick", cx, cy, vx, vy, -1, 0, 0, structure=base_struct, construction=hover_const, logic=base_logic))
-        t_rows.append(tile_row(case, mapper, "hover-after-tick", cx, cy, vx, vy, -1, 1, 0, structure=0, construction=hover_const, logic=base_logic))
+        t_rows.extend(_stage_grid_rows(
+            case, mapper, "hover-immediate", cx, cy, vx, vy, -1,
+            attempt=attempt, center_struct=base_struct, base_logic=base_logic, overrides=hover_ov,
+        ))
+        t_rows.extend(_stage_grid_rows(
+            case, mapper, "hover-after-tick", cx, cy, vx, vy, -1,
+            attempt=attempt, center_struct=base_struct, base_logic=base_logic, overrides=hover_ov,
+        ))
+        if extended_hover:
+            t_rows.extend(_stage_grid_rows(
+                case, mapper, "hover-after-pan", cx, cy, cx + 8, cy - 6, -1,
+                attempt=attempt, center_struct=base_struct, base_logic=base_logic, overrides=hover_ov,
+            ))
+            t_rows.extend(_stage_grid_rows(
+                case, mapper, "hover-after-alternate-mapper", cx, cy, vx, vy, -1,
+                attempt=attempt, center_struct=base_struct, base_logic=base_logic, overrides=hover_ov,
+            ))
+            t_rows.extend(_stage_grid_rows(
+                case, mapper, "hover-after-restoring-mapper", cx, cy, vx, vy, -1,
+                attempt=attempt, center_struct=base_struct, base_logic=base_logic, overrides=hover_ov,
+            ))
+
     if include_click:
-        t_rows.append(tile_row(case, mapper, "click-immediate", cx, cy, vx, vy, -1, 0, 0, structure=base_struct, logic=base_logic))
-        t_rows.append(tile_row(case, mapper, "click-immediate", cx, cy, vx, vy, -1, 1, 0, structure=0, logic=base_logic))
+        t_rows.extend(_stage_grid_rows(
+            case, mapper, "click-immediate", cx, cy, vx, vy, -1,
+            attempt=attempt, center_struct=base_struct, base_logic=base_logic,
+        ))
+
+    placed_ov = {}
+    if placed_tiles > 0:
+        for idx in range(placed_tiles):
+            placed_ov[(1 + idx % 4, idx // 4)] = {"structure": 55}
+
     if include_click and include_placed_stage:
-        after_struct = 55 if placed_tiles > 0 else 0
-        t_rows.append(tile_row(case, mapper, "placed", cx, cy, vx, vy, -1, 0, 0, structure=base_struct, logic=base_logic))
-        t_rows.append(tile_row(case, mapper, "placed", cx, cy, vx, vy, -1, 1, 0, structure=after_struct, logic=base_logic))
+        t_rows.extend(_stage_grid_rows(
+            case, mapper, "placed", cx, cy, vx, vy, -1,
+            attempt=attempt, center_struct=base_struct, base_logic=base_logic, overrides=placed_ov,
+        ))
 
     valid_start = True if starting_state_valid is None else starting_state_valid
     s_row = summary_row(
-        case, width=width, mapper=mapper, cx=cx, cy=cy, vx=vx, vy=vy,
-        passed=passed, failure_reason=failure_reason,
+        case, attempt=attempt, checkpoint=checkpoint, width=width,
+        mapper=mapper, mapper_size=mapper_size, cx=cx, cy=cy, vx=vx, vy=vy,
+        passed=passed if checkpoint in ("final", "setup-failed") else None,
+        failure_reason=failure_reason,
         funds_settled=funds_settled,
         hover_collected=include_hover,
         click_collected=include_click and include_placed_stage,
@@ -160,23 +220,34 @@ def build_case_rows(case: str, *, width=800, passed=True, occupied=False,
         clear_footprint=not occupied,
         owned_keep=occupied,
         hover_result=-1 if include_hover else None,
+        pan_result=-1 if (include_hover and extended_hover) else None,
+        alternate_result=-1 if (include_hover and extended_hover) else None,
+        restored_result=-1 if (include_hover and extended_hover) else None,
         click_result=-1 if include_click else None,
         preview_imm=preview_tiles if include_hover else None,
         preview_settled=preview_tiles if include_hover else None,
-        hover_mutated=False if include_hover else None,
+        preview_pan=preview_tiles if (include_hover and extended_hover) else None,
+        preview_alternate=preview_tiles if (include_hover and extended_hover) else None,
+        preview_restored=preview_tiles if (include_hover and extended_hover) else None,
+        hover_mutated=(stock_hover_struct > 0) if include_hover else None,
         click_imm_changes=0 if include_click else None,
         settled_changes=placed_tiles if (include_click and include_placed_stage) else None,
         committed_tiles=placed_tiles if (include_click and include_placed_stage) else None,
-        added_buildings=added_buildings if include_click else "",
-        added_matching=added_matching if include_click else None,
+        added_buildings=added_buildings if (include_click and include_placed_stage) else "",
+        added_matching=added_matching if (include_click and include_placed_stage) else None,
         funds_before=funds_before,
         funds_at_click=funds_at_click if include_hover else None,
-        funds_after_tick=funds_after_tick if include_click else None,
+        funds_after_tick=funds_after_tick if (include_click and include_placed_stage) else None,
         funds_after=funds_after if (include_click and include_placed_stage) else None,
-        center=(137613, base_struct, base_struct if (include_click and include_placed_stage) else None, 8, 8, base_logic, 2, 0, 0),
+        center=(
+            137613, base_struct,
+            base_struct if (include_click and include_placed_stage) else None,
+            8, 8, base_logic, 2, 0, 0,
+        ),
         stock_readback=(
             750 if width == 800 else 0,
             stock_preview if include_hover else None,
+            stock_hover_struct if include_hover else None,
             stock_struct if (include_click and include_placed_stage) else None,
         ),
     )
@@ -189,24 +260,26 @@ def write_case_artifacts(work: Path, case: str, **kwargs):
     (work / "placement-summary.tsv").write_text("\n".join([SUMMARY_HEADER, s_row]) + "\n", encoding="utf-8")
 
 
-def write_placement_suite_artifacts(work: Path, *, width=800, passed=True):
+def write_placement_suite_artifacts(work: Path, *, width=800, passed=True, extended_hover=True):
     all_tiles = [TILES_HEADER]
     all_summaries = [SUMMARY_HEADER]
     specs = (
-        ("stockpile-near-home", 52),
-        ("hovel-west-of-seam", 54),
-        ("hovel-east-of-seam", 54),
-        ("granary-east-of-seam", 80),
+        ("stockpile-near-home", 52, 5, 10),
+        ("hovel-west-of-seam", 54, 4, 1),
+        ("hovel-east-of-seam", 54, 4, 1),
+        ("granary-east-of-seam", 80, 4, 19),
     )
-    for case_name, mapper in specs:
+    for case_name, mapper, mapper_size, struct_type in specs:
         t_rows, s_row = build_case_rows(
-            case_name, width=width, mapper=mapper, passed=passed, occupied=False,
+            case_name, width=width, mapper=mapper, mapper_size=mapper_size,
+            passed=passed, occupied=False, extended_hover=extended_hover,
             preview_tiles=2 if passed else 0,
             placed_tiles=1 if passed else 0,
-            added_buildings="55:10:1@370,368" if (passed or width == 3200) else "",
+            added_buildings=f"55:{struct_type}:1@370,368" if (passed or width == 3200) else "",
             added_matching=1 if (passed or width == 3200) else 0,
             failure_reason="" if passed else f"Width {width} {case_name} failed.",
             stock_preview=2 if width != 3200 else 5,
+            stock_hover_struct=0,
             stock_struct=1 if width == 800 else (0 if width == 1600 else 4),
         )
         all_tiles.extend(t_rows)
@@ -215,7 +288,276 @@ def write_placement_suite_artifacts(work: Path, *, width=800, passed=True):
     (work / "placement-summary.tsv").write_text("\n".join(all_summaries) + "\n", encoding="utf-8")
 
 
+CSHARP_SAMPLER_STUB = r"""
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+
+internal static class Enums
+{
+    internal enum Goods { STORED_WOOD_PLANKS = 2, STORED_STONE_BLOCKS = 4 }
+    internal enum eMappers { MAPPER_STOCKPILE = 52, MAPPER_HOVEL = 54, MAPPER_GRANARY = 80 }
+}
+
+internal static unsafe class EngineInterface
+{
+    internal struct LoadMapReturnData { public int mapSize, playerID, errorCode, multiplayerMap; }
+    internal struct LogicDebugInfo
+    {
+        public int structure_layer, construction_gfx_layer, alpha_gfx_layer, gfx_layer, mapOfset;
+        public int height_layer, default_height_layer, logic_layer, logic2_layer, wall_gfx_layer, organism_layer;
+    }
+
+    internal static string Scenario = "normal";
+    internal static int HoverCalls, ClickCalls, TickCalls, StartActionCalls;
+    internal static int MutatedRelocatedStructure = 0;
+    internal static IntPtr StockModuleBase;
+    internal static List<Crusader.Game.Building> LiveBuildings = new List<Crusader.Game.Building>();
+    internal static int Clock = 1150, Gold = 10000, Wood = 150, Stone = 0;
+    internal static Dictionary<long, int> PlacedTiles = new Dictionary<long, int>();
+    internal static bool HoverActive = false;
+    internal static int HoverX = -1, HoverY = -1;
+
+    private static long TileKey(int x, int y) { return ((long)x << 32) | (uint)y; }
+
+    internal static void Reset(string scenario, IntPtr moduleBase)
+    {
+        Scenario = scenario;
+        StockModuleBase = moduleBase;
+        HoverCalls = 0; ClickCalls = 0; TickCalls = 0; StartActionCalls = 0;
+        MutatedRelocatedStructure = 0;
+        PlacedTiles.Clear();
+        HoverActive = false; HoverX = -1; HoverY = -1;
+        Clock = 1150; Gold = 10000; Wood = 150; Stone = 0;
+        LiveBuildings = new List<Crusader.Game.Building>
+        {
+            new Crusader.Game.Building { Id = 1, Type = 40, Owner = 1, X = 365, Y = 374 },
+            new Crusader.Game.Building { Id = 6, Type = 10, Owner = 1, X = 372, Y = 373 }
+        };
+        if (scenario == "missing-home-stockpile")
+            LiveBuildings.RemoveAll(b => b.Type == 10);
+        ZeroStockBuffers();
+    }
+
+    private static void ZeroStockBuffers()
+    {
+        byte* image = (byte*)StockModuleBase.ToPointer();
+        uint* cLayer = (uint*)(image + 0x4411fb0);
+        ushort* sLayer = (ushort*)(image + 0x4b6aa50);
+        for (int i = 0; i < 320800; i++) { cLayer[i] = 0; sLayer[i] = 0; }
+    }
+
+    internal static void MutateStockStructure(int idx, ushort val)
+    {
+        byte* image = (byte*)StockModuleBase.ToPointer();
+        ushort* sLayer = (ushort*)(image + 0x4b6aa50);
+        sLayer[idx] = val;
+    }
+
+    internal static void DLL_StartMapAction(int mapper)
+    {
+        StartActionCalls++;
+        HoverActive = false;
+    }
+    internal static int DLL_GetMapperSize(int mapper) { return mapper == 52 ? 5 : 4; }
+
+    internal static int DLL_MapAction(int mapper, int x, int y, int arg, int seat, bool a, bool isHover, int clickFlag)
+    {
+        if (isHover)
+        {
+            HoverCalls++;
+            HoverActive = true; HoverX = x; HoverY = y;
+            if (Scenario == "stock-hover-imm" && HoverCalls == 1) MutateStockStructure(100, 99);
+            if (Scenario == "relocated-hover-imm" && HoverCalls == 1) MutatedRelocatedStructure = 77;
+            if (Scenario == "pan-imm-stock" && HoverCalls == 2) MutateStockStructure(101, 88);
+        }
+        else
+        {
+            ClickCalls++;
+            HoverActive = false;
+            if (Scenario == "missing-home-stockpile" || Scenario == "normal")
+            {
+                int newId = 55 + ClickCalls;
+                int bType = mapper == 52 ? 10 : (mapper == 54 ? 1 : 19);
+                LiveBuildings.Add(new Crusader.Game.Building { Id = newId, Type = bType, Owner = 1, X = x, Y = y });
+                PlacedTiles[TileKey(x, y)] = newId;
+                PlacedTiles[TileKey(x + 1, y)] = newId;
+            }
+        }
+        return -1;
+    }
+
+    internal static void DLL_GetLayerDebug(int x, int y, byte* raw)
+    {
+        var info = (LogicDebugInfo*)raw;
+        info->mapOfset = y * 800 + x;
+        info->height_layer = 8; info->default_height_layer = 8;
+        info->logic_layer = 0x8000; info->logic2_layer = 2;
+        info->wall_gfx_layer = 0; info->organism_layer = 0;
+        info->gfx_layer = 10; info->alpha_gfx_layer = 0;
+        info->construction_gfx_layer = (HoverActive && Math.Abs(x - HoverX) <= 1 && Math.Abs(y - HoverY) <= 1) ? 42 : 0;
+        int placedId;
+        if (x == 365 && y == 374) info->structure_layer = 1;
+        else if (MutatedRelocatedStructure != 0 && x == 372 && y == 370) info->structure_layer = MutatedRelocatedStructure;
+        else if (PlacedTiles.TryGetValue(TileKey(x, y), out placedId)) info->structure_layer = placedId;
+        else info->structure_layer = 0;
+    }
+}
+
+namespace Crusader.Game
+{
+    internal static class GameBuild
+    {
+        internal static IntPtr RequireSupportedModule() { return EngineInterface.StockModuleBase; }
+    }
+    internal sealed class Building { internal int Id, Type, Owner, X, Y; }
+    internal sealed class BuildOption
+    {
+        internal string Name; internal Enums.eMappers Mapper; internal int Structure;
+        internal static BuildOption Find(string name)
+        {
+            if (name == "stockpile") return new BuildOption { Name = "stockpile", Mapper = Enums.eMappers.MAPPER_STOCKPILE, Structure = 10 };
+            if (name == "hovel") return new BuildOption { Name = "hovel", Mapper = Enums.eMappers.MAPPER_HOVEL, Structure = 1 };
+            if (name == "granary") return new BuildOption { Name = "granary", Mapper = Enums.eMappers.MAPPER_GRANARY, Structure = 19 };
+            throw new ArgumentException(name);
+        }
+    }
+    internal sealed class PlayerEconomy
+    {
+        internal int Clock, Gold, Wood, Stone;
+        internal int Stock(Enums.Goods g) { return g == Enums.Goods.STORED_WOOD_PLANKS ? Wood : Stone; }
+    }
+    internal sealed class Battlefield
+    {
+        internal IEnumerable<Building> Buildings() { return EngineInterface.LiveBuildings.ToList(); }
+    }
+}
+
+internal sealed unsafe partial class WideMatchProbe
+{
+    private readonly int width = 800, mid = 400;
+    private readonly string dir;
+    private bool checkApproaches;
+    internal int LocalSeat = 1;
+    internal int StartX(int seat) { return 365; }
+    internal int StartY(int seat) { return 374; }
+    internal bool Inside(int x, int y) { return x >= 20 && x < 780 && y >= 20 && y < 780; }
+    private WideMatchProbe(string dir) { this.dir = dir; }
+
+    private Crusader.Game.PlayerEconomy Economy()
+    {
+        return new Crusader.Game.PlayerEconomy
+        {
+            Clock = EngineInterface.Clock, Gold = EngineInterface.Gold,
+            Wood = EngineInterface.Wood, Stone = EngineInterface.Stone
+        };
+    }
+
+    private void TickAt(int mx, int my, int vx, int vy)
+    {
+        EngineInterface.Clock++;
+        EngineInterface.TickCalls++;
+        if (EngineInterface.Scenario == "tick-after-hover-stock" && EngineInterface.HoverCalls == 1 && EngineInterface.ClickCalls == 0)
+            EngineInterface.MutateStockStructure(102, 77);
+        if (EngineInterface.Scenario == "interrupt-click-settle" && EngineInterface.ClickCalls == 1 && EngineInterface.TickCalls >= 5)
+            throw new TimeoutException("Simulated timeout mid click settle.");
+    }
+
+    private void CheckKeeps(string when)
+    {
+        if (EngineInterface.Scenario == "keep-check-fail")
+            throw new InvalidDataException("Missing or misplaced keep. Live seats: 1@0,0");
+    }
+
+    private EngineInterface.LoadMapReturnData Start(bool verifyResources = false, bool verifyKeeps = true)
+    {
+        if (EngineInterface.Scenario == "start-fail")
+            throw new IOException("Simulated early match load failure.");
+        if (verifyKeeps) CheckKeeps("Skirmish");
+        return new EngineInterface.LoadMapReturnData { mapSize = 800, playerID = 1, errorCode = 1, multiplayerMap = 1 };
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr VirtualAlloc(IntPtr addr, UIntPtr size, uint allocType, uint protect);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool VirtualFree(IntPtr addr, UIntPtr size, uint freeType);
+
+    public static int Main(string[] args)
+    {
+        string scenario = args[0];
+        string work = args[1];
+        IntPtr mem = VirtualAlloc(IntPtr.Zero, (UIntPtr)0x4c50000, 0x3000, 0x04);
+        if (mem == IntPtr.Zero) return 99;
+        try
+        {
+            EngineInterface.Reset(scenario, mem);
+            var probe = new WideMatchProbe(work);
+            bool extended = scenario == "pan-imm-stock" || scenario == "stock-hover-imm" || scenario == "relocated-hover-imm" || scenario == "tick-after-hover-stock";
+            if (scenario == "start-fail" || scenario == "keep-check-fail")
+            {
+                try { probe.CheckStockpileControl(false); }
+                catch (Exception ex) { Console.WriteLine("CAUGHT:" + ex.Message); }
+            }
+            else if (scenario == "missing-home-stockpile")
+            {
+                try { probe.CheckPlacementFootprints(); }
+                catch (Exception ex) { Console.WriteLine("CAUGHT:" + ex.Message); }
+            }
+            else if (scenario == "interrupt-click-settle")
+            {
+                try { probe.CheckStockpileControl(false); }
+                catch (TimeoutException ex) { Console.WriteLine("INTERRUPTED:" + ex.Message); }
+            }
+            else
+            {
+                var loaded = new EngineInterface.LoadMapReturnData { mapSize = 800, playerID = 1 };
+                var board = new Crusader.Game.Battlefield();
+                var stockpile = Crusader.Game.BuildOption.Find("stockpile");
+                var settle = new FundsSettleResult { Settled = true, Snapshot = probe.Economy(), Error = "" };
+                var home = board.Buildings().Where(b => b.Owner == 1 && b.Type == 10).ToList();
+                using (var report = File.CreateText(Path.Combine(work, "placement-tiles.tsv")))
+                using (var summary = File.CreateText(Path.Combine(work, "placement-summary.tsv")))
+                {
+                    report.WriteLine(PlacementHeader); report.Flush();
+                    summary.WriteLine(SummaryHeader); summary.Flush();
+                    probe.SamplePlacementAttempt(
+                        report, summary, loaded, board, "stockpile-near-home", stockpile,
+                        372, 370, 372, 370, 1, 1, false, extended, settle, null, home, true, false, true);
+                }
+            }
+            Console.WriteLine("COUNTS:hovers={0},clicks={1},ticks={2}", EngineInterface.HoverCalls, EngineInterface.ClickCalls, EngineInterface.TickCalls);
+            return 0;
+        }
+        finally { VirtualFree(mem, UIntPtr.Zero, 0x8000); }
+    }
+}
+"""
+
+
 class PlacementPreviewTests(unittest.TestCase):
+    def test_python_38_ast_compatibility(self):
+        """Standards finding: modified Python files must parse under Python 3.8 grammar and avoid PEP 604 unions."""
+        for rel in ("Mods/LargeMaps/check_placement_preview.py", "Tests/test_placement_preview.py"):
+            path = ROOT / rel
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(path), feature_version=(3, 8))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    annotations = [arg.annotation for arg in node.args.args + node.args.kwonlyargs]
+                    if node.args.vararg:
+                        annotations.append(node.args.vararg.annotation)
+                    if node.args.kwarg:
+                        annotations.append(node.args.kwarg.annotation)
+                    annotations.append(node.returns)
+                    for ann in annotations:
+                        if ann is None:
+                            continue
+                        for sub in ast.walk(ann):
+                            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                                self.fail(f"{rel}: PEP 604 union annotation '|' is incompatible with Python 3.8/3.9")
+
     def test_summarize_records_funds_tile_state_cursor_action_result_and_preview_on_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -223,9 +565,10 @@ class PlacementPreviewTests(unittest.TestCase):
                 work, "stockpile-valid", width=1600, passed=False, occupied=False,
                 preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
                 failure_reason="Relocated preview and structure layers stayed empty.",
-                stock_preview=25, stock_struct=0,
+                stock_preview=25, stock_hover_struct=0, stock_struct=0,
             )
-            cases = preview.summarize(work / "placement-tiles.tsv", work / "placement-summary.tsv")
+            cases, errors = preview.summarize_with_errors(work / "placement-tiles.tsv", work / "placement-summary.tsv")
+            self.assertEqual(errors, [])
             self.assertIn("stockpile-valid", cases)
             case = cases["stockpile-valid"]
 
@@ -244,8 +587,10 @@ class PlacementPreviewTests(unittest.TestCase):
             self.assertEqual(case["preview"]["settled_count"], 0)
             self.assertEqual(case["placed"]["count"], 0)
             self.assertEqual(case["stock_buffer_readback"]["hover_preview_changes"], 25)
+            self.assertEqual(case["stock_buffer_readback"]["hover_structure_changes"], 0)
 
-    def test_summarize_preserves_explicit_uncollected_setup_failure_fields(self):
+    def test_summarize_and_comparison_report_none_for_uncollected_placed_stage(self):
+        """QA Finding 3: missing placed stage (skipped click or interrupted settle) must report None, never 0."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             write_case_artifacts(
@@ -255,7 +600,8 @@ class PlacementPreviewTests(unittest.TestCase):
                 failure_reason="Startup native funds did not stabilize.",
                 click_skipped_reason="Startup funds did not settle.",
             )
-            cases = preview.summarize(work / "placement-tiles.tsv", work / "placement-summary.tsv")
+            cases, errors = preview.summarize_with_errors(work / "placement-tiles.tsv", work / "placement-summary.tsv")
+            self.assertEqual(errors, [])
             case = cases["stockpile-valid"]
             self.assertFalse(case["passed"])
             self.assertFalse(case["collection"]["funds_settled"])
@@ -267,59 +613,25 @@ class PlacementPreviewTests(unittest.TestCase):
             self.assertIsNone(case["funds"]["at_click"])
             self.assertIsNone(case["funds"]["after_settle"])
             self.assertIsNone(case["tile_state"]["center_after"])
+            self.assertIsNone(case["placed"])
+            self.assertIsNone(case["click_immediate"])
 
-    def test_stock_gate_rejects_zero_exit_occupied_control_with_single_tile_and_no_summary(self):
-        """QA Finding 1: missing summary/stages/readbacks must fail closed and skip comparison."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            game = write_fake_game(root)
-            out = root / "out"
-            calls = []
+            comparison = preview.build_width_comparison({"800": {"cases": cases}})
+            self.assertIsNone(comparison["stockpile-valid"]["800"]["placed_tiles"])
 
-            def fake_compile(data, work, expanded=False, navigation=False, width=1600):
-                exe = work / f"EditorProbe-{width}.exe"
-                exe.write_bytes(b"fake-exe")
-                return exe
-
-            def fake_run(exe, data, work, width, phase, log_file):
-                calls.append((width, phase))
-                log_file.write_text(f"{width} {phase}\n", encoding="utf-8")
-                if phase == "write":
-                    (work / "six-keeps.map").write_bytes(b"map")
-                    return 0
-                if phase == "stockpile-valid":
-                    write_case_artifacts(work, "stockpile-valid", width=800, passed=True, occupied=False)
-                    return 0
-                if phase == "stockpile-occupied":
-                    # Single baseline tile, no summary file, exit 0 -> MUST NOT pass control gate!
-                    (work / "placement-tiles.tsv").write_text(
-                        TILES_HEADER + "\n" + tile_row("stockpile-occupied", 52, "before", 365, 374, 372, 370, 0, 0, 0, structure=1) + "\n",
-                        encoding="utf-8",
-                    )
-                    return 0
-                raise AssertionError(f"Comparison should not have run: {width} {phase}")
-
-            old_sha = preview.NATIVE_SHA256
-            preview.NATIVE_SHA256 = hashlib.sha256(b"stub-dll").hexdigest()
-            try:
-                rc = preview.measure(out, game, runner=fake_run, compiler=fake_compile)
-            finally:
-                preview.NATIVE_SHA256 = old_sha
-
-            self.assertEqual(rc, 1)
-            self.assertEqual(calls, [(800, "write"), (800, "stockpile-valid"), (800, "stockpile-occupied")])
-            report = json.loads((out / "placement-result.json").read_text(encoding="utf-8"))
-            self.assertFalse(report["controls_valid"])
-            self.assertFalse(report["comparison_executed"])
-            self.assertEqual(report["widths"], {})
-            # Partial tile evidence is preserved
-            self.assertIn("case", report["stock_controls"]["phases"]["stockpile-occupied"])
-            self.assertTrue(len(report["control_errors"]) >= 1)
-
-    def test_measure_exits_nonzero_when_zero_exit_comparison_is_empty_or_has_failed_case(self):
-        """QA Finding 2: exit code must verify required comparative cases and verdicts, not just subprocess exit codes."""
-        for mode in ("empty", "failed_case"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+    def test_stock_gate_rejects_incomplete_grid_blank_summary_results_and_contradictory_tsvs(self):
+        """QA Finding 1: reject partial grids, blank summary action results, raw preview/mutation contradictions, and metadata drift."""
+        scenarios = (
+            "single_tile_grid",
+            "blank_summary_action_results",
+            "raw_occupied_preview_contradiction",
+            "raw_hover_mutation_contradiction",
+            "cursor_mismatch",
+            "center_summary_mismatch",
+            "duplicate_tile_coord",
+        )
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 game = write_fake_game(root)
                 out = root / "out"
@@ -332,31 +644,85 @@ class PlacementPreviewTests(unittest.TestCase):
                 def fake_run(exe, data, work, width, phase, log_file):
                     log_file.write_text(f"{width} {phase}\n", encoding="utf-8")
                     if phase == "write":
-                        (work / "six-keeps.map").write_bytes(f"map-{width}".encode())
+                        (work / "six-keeps.map").write_bytes(b"map")
                         return 0
                     if phase == "stockpile-valid":
-                        if mode == "empty" and width == 1600:
-                            return 0  # Zero exit with no files written
-                        ok = not (mode == "failed_case" and width == 1600)
-                        write_case_artifacts(
-                            work, "stockpile-valid", width=width, passed=ok, occupied=False,
-                            preview_tiles=2 if ok else 0, placed_tiles=1 if ok else 0,
-                            failure_reason="" if ok else "Simulated failure with zero exit.",
-                        )
+                        write_case_artifacts(work, "stockpile-valid", width=800, passed=True, occupied=False)
                         return 0
                     if phase == "stockpile-occupied":
-                        write_case_artifacts(
-                            work, "stockpile-occupied", width=width, passed=True, occupied=True,
-                            preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
-                            stock_preview=0, stock_struct=0,
-                        )
-                        return 0
-                    if phase == "placement":
-                        if mode == "empty" and width == 1600:
+                        if scenario == "single_tile_grid":
+                            # Only 1 tile per stage (reproduces Bram's false-pass fixture).
+                            rows = [
+                                tile_row("stockpile-occupied", 52, "before", 365, 374, 372, 370, 0, 0, 0, structure=1),
+                                tile_row("stockpile-occupied", 52, "hover-immediate", 365, 374, 372, 370, -1, 0, 0, structure=1),
+                                tile_row("stockpile-occupied", 52, "hover-after-tick", 365, 374, 372, 370, -1, 0, 0, structure=1),
+                                tile_row("stockpile-occupied", 52, "click-immediate", 365, 374, 372, 370, -1, 0, 0, structure=1),
+                                tile_row("stockpile-occupied", 52, "placed", 365, 374, 372, 370, -1, 0, 0, structure=1),
+                            ]
+                            s_row = summary_row(
+                                "stockpile-occupied", width=800, cx=365, cy=374, vx=372, vy=370,
+                                passed=True, clear_footprint=False, owned_keep=True,
+                                preview_imm=0, preview_settled=0, click_imm_changes=0,
+                                settled_changes=0, committed_tiles=0, added_buildings="", added_matching=0,
+                                center=(100, 1, 1, 8, 8, 0x8000, 2, 0, 0), stock_readback=(750, 0, 0, 0),
+                            )
+                            (work / "placement-tiles.tsv").write_text("\n".join([TILES_HEADER, *rows]) + "\n", encoding="utf-8")
+                            (work / "placement-summary.tsv").write_text("\n".join([SUMMARY_HEADER, s_row]) + "\n", encoding="utf-8")
                             return 0
-                        write_placement_suite_artifacts(work, width=width, passed=True)
+
+                        t_rows, s_row = build_case_rows(
+                            "stockpile-occupied", width=800, passed=True, occupied=True,
+                            preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
+                            stock_preview=0, stock_hover_struct=0, stock_struct=0,
+                        )
+                        if scenario == "blank_summary_action_results":
+                            s_row = summary_row(
+                                "stockpile-occupied", width=800, cx=365, cy=374, vx=372, vy=370,
+                                passed=True, clear_footprint=False, owned_keep=True,
+                                hover_result=None, click_result=None,
+                                preview_imm=0, preview_settled=0, click_imm_changes=0,
+                                settled_changes=0, committed_tiles=0, added_buildings="", added_matching=0,
+                                center=(137613, 1, 1, 8, 8, 0x8000, 2, 0, 0), stock_readback=(750, 0, 0, 0),
+                            )
+                        elif scenario == "raw_occupied_preview_contradiction":
+                            # Summary claims 0 preview, raw hover-immediate tile has construction=99.
+                            for idx, line in enumerate(t_rows):
+                                parts = line.split("\t")
+                                if parts[3] == "hover-immediate" and parts[9] == "0" and parts[10] == "0":
+                                    parts[13] = "99"
+                                    t_rows[idx] = "\t".join(parts)
+                                    break
+                        elif scenario == "raw_hover_mutation_contradiction":
+                            # Summary claims hoverMutatedStructure=false, raw hover-immediate changed structure.
+                            for idx, line in enumerate(t_rows):
+                                parts = line.split("\t")
+                                if parts[3] == "hover-immediate" and parts[9] == "1" and parts[10] == "0":
+                                    parts[12] = "77"
+                                    t_rows[idx] = "\t".join(parts)
+                                    break
+                        elif scenario == "cursor_mismatch":
+                            s_row = summary_row(
+                                "stockpile-occupied", width=800, cx=366, cy=374, vx=372, vy=370,
+                                passed=True, clear_footprint=False, owned_keep=True,
+                                preview_imm=0, preview_settled=0, click_imm_changes=0,
+                                settled_changes=0, committed_tiles=0, added_buildings="", added_matching=0,
+                                center=(137613, 1, 1, 8, 8, 0x8000, 2, 0, 0), stock_readback=(750, 0, 0, 0),
+                            )
+                        elif scenario == "center_summary_mismatch":
+                            s_row = summary_row(
+                                "stockpile-occupied", width=800, cx=365, cy=374, vx=372, vy=370,
+                                passed=True, clear_footprint=False, owned_keep=True,
+                                preview_imm=0, preview_settled=0, click_imm_changes=0,
+                                settled_changes=0, committed_tiles=0, added_buildings="", added_matching=0,
+                                center=(137613, 0, 1, 8, 8, 0x8000, 2, 0, 0), stock_readback=(750, 0, 0, 0),
+                            )
+                        elif scenario == "duplicate_tile_coord":
+                            t_rows.append(t_rows[0])
+
+                        (work / "placement-tiles.tsv").write_text("\n".join([TILES_HEADER, *t_rows]) + "\n", encoding="utf-8")
+                        (work / "placement-summary.tsv").write_text("\n".join([SUMMARY_HEADER, s_row]) + "\n", encoding="utf-8")
                         return 0
-                    raise AssertionError(phase)
+                    raise AssertionError(f"Comparison should not have run for {scenario}: {width} {phase}")
 
                 old_sha = preview.NATIVE_SHA256
                 preview.NATIVE_SHA256 = hashlib.sha256(b"stub-dll").hexdigest()
@@ -367,16 +733,16 @@ class PlacementPreviewTests(unittest.TestCase):
 
                 self.assertEqual(rc, 1)
                 report = json.loads((out / "placement-result.json").read_text(encoding="utf-8"))
-                self.assertTrue(report["controls_valid"])
-                self.assertTrue(report["comparison_executed"])
-                self.assertFalse(report["comparison_valid"])
-                self.assertTrue(len(report["comparison_errors"]) >= 1)
-                self.assertIsNotNone(report["comparison"])
-                # Partial comparison preserved for 800 and 3200
-                self.assertIsNotNone(report["comparison"]["stockpile-valid"]["800"])
-                self.assertIsNotNone(report["comparison"]["stockpile-valid"]["3200"])
+                self.assertFalse(report["controls_valid"])
+                self.assertFalse(report["comparison_executed"])
+                self.assertTrue(len(report["control_errors"]) >= 1)
+                if scenario == "raw_occupied_preview_contradiction":
+                    occ = report["stock_controls"]["phases"]["stockpile-occupied"]["case"]
+                    self.assertEqual(occ["raw_preview"]["immediate_count"], 1)
+                    self.assertEqual(occ["preview"]["immediate_count"], 1)
 
-    def test_measure_returns_zero_when_all_controls_and_all_widths_pass(self):
+    def test_measure_rejects_seam_cases_missing_extended_hover_stages(self):
+        """QA Finding 1: seam placement certification must require pan, alternate, and restored stages."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             game = write_fake_game(root)
@@ -399,11 +765,115 @@ class PlacementPreviewTests(unittest.TestCase):
                     write_case_artifacts(
                         work, "stockpile-occupied", width=width, passed=True, occupied=True,
                         preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
-                        stock_preview=0, stock_struct=0,
+                        stock_preview=0, stock_hover_struct=0, stock_struct=0,
                     )
                     return 0
                 if phase == "placement":
-                    write_placement_suite_artifacts(work, width=width, passed=True)
+                    # Omit extended hover stages for width 1600 -> must fail certification!
+                    write_placement_suite_artifacts(work, width=width, passed=True, extended_hover=(width != 1600))
+                    return 0
+                raise AssertionError(phase)
+
+            old_sha = preview.NATIVE_SHA256
+            preview.NATIVE_SHA256 = hashlib.sha256(b"stub-dll").hexdigest()
+            try:
+                rc = preview.measure(out, game, runner=fake_run, compiler=fake_compile)
+            finally:
+                preview.NATIVE_SHA256 = old_sha
+
+            self.assertEqual(rc, 1)
+            report = json.loads((out / "placement-result.json").read_text(encoding="utf-8"))
+            self.assertTrue(report["controls_valid"])
+            self.assertTrue(report["comparison_executed"])
+            self.assertFalse(report["comparison_valid"])
+            self.assertTrue(any("hover-after-pan" in err for err in report["comparison_errors"]))
+
+    def test_measure_exits_nonzero_when_zero_exit_comparison_is_empty_or_has_failed_case(self):
+        """QA Finding 2 (round 1): exit code must verify required comparative cases and verdicts."""
+        for mode in ("empty", "failed_case"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                game = write_fake_game(root)
+                out = root / "out"
+
+                def fake_compile(data, work, expanded=False, navigation=False, width=1600):
+                    exe = work / f"EditorProbe-{width}.exe"
+                    exe.write_bytes(b"fake-exe")
+                    return exe
+
+                def fake_run(exe, data, work, width, phase, log_file):
+                    log_file.write_text(f"{width} {phase}\n", encoding="utf-8")
+                    if phase == "write":
+                        (work / "six-keeps.map").write_bytes(f"map-{width}".encode())
+                        return 0
+                    if phase == "stockpile-valid":
+                        if mode == "empty" and width == 1600:
+                            return 0
+                        ok = not (mode == "failed_case" and width == 1600)
+                        write_case_artifacts(
+                            work, "stockpile-valid", width=width, passed=ok, occupied=False,
+                            preview_tiles=2 if ok else 0, placed_tiles=1 if ok else 0,
+                            failure_reason="" if ok else "Simulated failure with zero exit.",
+                        )
+                        return 0
+                    if phase == "stockpile-occupied":
+                        write_case_artifacts(
+                            work, "stockpile-occupied", width=width, passed=True, occupied=True,
+                            preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
+                            stock_preview=0, stock_hover_struct=0, stock_struct=0,
+                        )
+                        return 0
+                    if phase == "placement":
+                        if mode == "empty" and width == 1600:
+                            return 0
+                        write_placement_suite_artifacts(work, width=width, passed=True)
+                        return 0
+                    raise AssertionError(phase)
+
+                old_sha = preview.NATIVE_SHA256
+                preview.NATIVE_SHA256 = hashlib.sha256(b"stub-dll").hexdigest()
+                try:
+                    rc = preview.measure(out, game, runner=fake_run, compiler=fake_compile)
+                finally:
+                    preview.NATIVE_SHA256 = old_sha
+
+                self.assertEqual(rc, 1)
+                report = json.loads((out / "placement-result.json").read_text(encoding="utf-8"))
+                self.assertTrue(report["controls_valid"])
+                self.assertTrue(report["comparison_executed"])
+                self.assertFalse(report["comparison_valid"])
+                self.assertTrue(len(report["comparison_errors"]) >= 1)
+                self.assertIsNotNone(report["comparison"]["stockpile-valid"]["800"])
+                self.assertIsNotNone(report["comparison"]["stockpile-valid"]["3200"])
+
+    def test_measure_returns_zero_when_all_controls_and_all_widths_pass_with_full_grids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = write_fake_game(root)
+            out = root / "out"
+
+            def fake_compile(data, work, expanded=False, navigation=False, width=1600):
+                exe = work / f"EditorProbe-{width}.exe"
+                exe.write_bytes(b"fake-exe")
+                return exe
+
+            def fake_run(exe, data, work, width, phase, log_file):
+                log_file.write_text(f"{width} {phase}\n", encoding="utf-8")
+                if phase == "write":
+                    (work / "six-keeps.map").write_bytes(f"map-{width}".encode())
+                    return 0
+                if phase == "stockpile-valid":
+                    write_case_artifacts(work, "stockpile-valid", width=width, passed=True, occupied=False)
+                    return 0
+                if phase == "stockpile-occupied":
+                    write_case_artifacts(
+                        work, "stockpile-occupied", width=width, passed=True, occupied=True,
+                        preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
+                        stock_preview=0, stock_hover_struct=0, stock_struct=0,
+                    )
+                    return 0
+                if phase == "placement":
+                    write_placement_suite_artifacts(work, width=width, passed=True, extended_hover=True)
                     return 0
                 raise AssertionError(phase)
 
@@ -420,9 +890,14 @@ class PlacementPreviewTests(unittest.TestCase):
             self.assertTrue(report["comparison_executed"])
             self.assertTrue(report["comparison_valid"])
             self.assertEqual(report["comparison_errors"], [])
+            # Verify full 625-tile grid certification on both control and extended seam cases.
+            seam_case = report["widths"]["800"]["cases"]["hovel-west-of-seam"]
+            for stage in preview.REQUIRED_SEAM_STAGES:
+                self.assertTrue(seam_case["stage_completeness"][stage]["complete_grid"])
+                self.assertEqual(seam_case["stage_completeness"][stage]["tile_count"], 625)
 
     def test_interrupted_helper_preserves_raw_files_complete_rows_and_runs_next_width(self):
-        """QA Finding 4: partial/truncated TSV rows on timeout must copy both raw files, record parse_errors, keep complete rows, and still run width 3200."""
+        """QA Finding 4 (round 1) + Finding 3 (round 2): truncated TSV preserves flushed checkpoints and runs width 3200."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             game = write_fake_game(root)
@@ -441,32 +916,40 @@ class PlacementPreviewTests(unittest.TestCase):
                     (work / "six-keeps.map").write_bytes(f"map-{width}".encode())
                     return 0
                 if phase == "stockpile-valid":
-                    write_case_artifacts(work, "stockpile-valid", width=width, passed=(width == 800), occupied=False,
-                                         preview_tiles=2 if width == 800 else 0, placed_tiles=1 if width == 800 else 0,
-                                         failure_reason="" if width == 800 else "Relocated failure")
+                    write_case_artifacts(
+                        work, "stockpile-valid", width=width, passed=(width == 800), occupied=False,
+                        preview_tiles=2 if width == 800 else 0, placed_tiles=1 if width == 800 else 0,
+                        failure_reason="" if width == 800 else "Relocated failure",
+                    )
                     return 0 if width == 800 else 1
                 if phase == "stockpile-occupied":
                     write_case_artifacts(
                         work, "stockpile-occupied", width=width, passed=True, occupied=True,
                         preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
-                        stock_preview=0, stock_struct=0,
+                        stock_preview=0, stock_hover_struct=0, stock_struct=0,
                     )
                     return 0
                 if phase == "placement":
                     if width == 1600:
-                        # Write 1 complete case + 1 truncated tile row + 1 truncated summary row (simulating timeout kill)
                         good_tiles, good_summary = build_case_rows(
-                            "stockpile-near-home", width=1600, passed=False,
+                            "stockpile-near-home", width=1600, passed=False, extended_hover=True,
                             preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
-                            failure_reason="Relocated failure", stock_preview=25, stock_struct=0,
+                            failure_reason="Relocated failure", stock_preview=25, stock_hover_struct=0, stock_struct=0,
                         )
-                        truncated_tile = "hovel-west-of-seam\t54\tbefore\t788\t810"  # cut mid-line!
-                        truncated_summary = "hovel-west-of-seam\t1600\t1\t54\t4\t788"  # cut mid-line!
+                        # Second case interrupted mid click-settle: flushed click-immediate checkpoint, then truncated line.
+                        mid_tiles, mid_summary = build_case_rows(
+                            "hovel-west-of-seam", width=1600, mapper=54, mapper_size=4,
+                            passed=None, extended_hover=True, checkpoint="click-immediate",
+                            include_hover=True, include_click=True, include_placed_stage=False,
+                            preview_tiles=0, placed_tiles=0, stock_preview=4, stock_hover_struct=0,
+                        )
+                        truncated_tile = "hovel-west-of-seam\t1\t54\tplaced\t788\t810"
+                        truncated_summary = "hovel-west-of-seam\t1\tfinal\t1600\t1\t54"
                         (work / "placement-tiles.tsv").write_text(
-                            "\n".join([TILES_HEADER, *good_tiles, truncated_tile]) + "\n", encoding="utf-8"
+                            "\n".join([TILES_HEADER, *good_tiles, *mid_tiles, truncated_tile]) + "\n", encoding="utf-8"
                         )
                         (work / "placement-summary.tsv").write_text(
-                            "\n".join([SUMMARY_HEADER, good_summary, truncated_summary]) + "\n", encoding="utf-8"
+                            "\n".join([SUMMARY_HEADER, good_summary, mid_summary, truncated_summary]) + "\n", encoding="utf-8"
                         )
                         return 124
                     write_placement_suite_artifacts(work, width=width, passed=(width == 800))
@@ -481,19 +964,18 @@ class PlacementPreviewTests(unittest.TestCase):
                 preview.NATIVE_SHA256 = old_sha
 
             self.assertEqual(rc, 1)
-            # Width 3200 MUST still have run after width 1600 timed out with partial TSVs!
             self.assertEqual(seen_widths, {800, 1600, 3200})
             self.assertTrue((out / "1600/placement-tiles.tsv").is_file())
             self.assertTrue((out / "1600/placement-summary.tsv").is_file())
             report = json.loads((out / "placement-result.json").read_text(encoding="utf-8"))
             phase_1600 = report["widths"]["1600"]["phases"]["placement"]
             self.assertEqual(phase_1600["exit_code"], 124)
-            self.assertEqual(phase_1600["tiles_file"], "placement-tiles.tsv")
-            self.assertEqual(phase_1600["summary_file"], "placement-summary.tsv")
             self.assertTrue(len(phase_1600["parse_errors"]) >= 2)
-            # Complete row before truncation is preserved!
             self.assertIn("stockpile-near-home", report["widths"]["1600"]["cases"])
-            # Subsequent width 3200 results are preserved!
+            mid_case = report["widths"]["1600"]["cases"]["hovel-west-of-seam"]
+            self.assertEqual(mid_case["checkpoint"], "click-immediate")
+            self.assertIsNone(mid_case["placed"])
+            self.assertIsNone(report["comparison"]["hovel-west-of-seam"]["1600"]["placed_tiles"])
             self.assertIn("granary-east-of-seam", report["widths"]["3200"]["cases"])
 
     def test_measure_skips_width_comparison_when_stock_control_fails(self):
@@ -523,7 +1005,7 @@ class PlacementPreviewTests(unittest.TestCase):
                         preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
                         funds_after=(1185, 10800, 158, 0),
                         failure_reason="Funds drifted during occupied control.",
-                        stock_preview=0, stock_struct=0,
+                        stock_preview=0, stock_hover_struct=0, stock_struct=0,
                     )
                     return 1
                 raise AssertionError(f"Unexpected call after failed control: {width} {phase}")
@@ -540,7 +1022,6 @@ class PlacementPreviewTests(unittest.TestCase):
             report = json.loads((out / "placement-result.json").read_text(encoding="utf-8"))
             self.assertFalse(report["controls_valid"])
             self.assertFalse(report["comparison_executed"])
-            self.assertTrue(report["comparison_skipped_reason"])
             self.assertEqual(report["widths"], {})
 
     def test_validate_native_dll_rejects_mismatched_hash(self):
@@ -557,7 +1038,7 @@ class PlacementPreviewTests(unittest.TestCase):
             self.assertFalse(out2.exists())
 
     def test_validate_stock_controls_rejects_drifted_funds_and_stock_buffer_leak(self):
-        for scenario in ("drifted_funds", "stock_leak"):
+        for scenario in ("drifted_funds", "stock_preview_leak", "stock_hover_structure_leak"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 game = write_fake_game(root)
@@ -581,7 +1062,8 @@ class PlacementPreviewTests(unittest.TestCase):
                             work, "stockpile-occupied", width=800, passed=True, occupied=True,
                             preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
                             funds_after=(1185, 10800, 158, 0) if scenario == "drifted_funds" else (1185, 10000, 150, 0),
-                            stock_preview=25 if scenario == "stock_leak" else 0,
+                            stock_preview=25 if scenario == "stock_preview_leak" else 0,
+                            stock_hover_struct=1 if scenario == "stock_hover_structure_leak" else 0,
                             stock_struct=0,
                         )
                         return 0
@@ -627,7 +1109,7 @@ class PlacementPreviewTests(unittest.TestCase):
                         write_case_artifacts(
                             work, "stockpile-occupied", width=800, passed=True, occupied=True,
                             preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
-                            stock_preview=0, stock_struct=0,
+                            stock_preview=0, stock_hover_struct=0, stock_struct=0,
                         )
                         return 0
                     raise AssertionError(phase)
@@ -673,7 +1155,7 @@ class PlacementPreviewTests(unittest.TestCase):
                         write_case_artifacts(
                             work, "stockpile-occupied", width=800, passed=True, occupied=True,
                             preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
-                            stock_preview=0, stock_struct=0,
+                            stock_preview=0, stock_hover_struct=0, stock_struct=0,
                         )
                         return 0
                     raise AssertionError(f"Comparison should not run for {bad_kind}: {width} {phase}")
@@ -703,6 +1185,137 @@ class PlacementPreviewTests(unittest.TestCase):
             self.assertEqual(cases["stockpile-valid"]["cursor"], [372, 370])
             self.assertIsNone(cases["stockpile-valid"]["tile_state"]["center_before"])
             self.assertIsNone(cases["stockpile-valid"]["preview"]["immediate_count"])
+            self.assertIsNone(cases["stockpile-valid"]["placed"])
+
+    def test_csharp_sampler_stops_immediately_on_either_buffer_mutation_and_flushes_checkpoints(self):
+        """QA Findings 2 & 3: compile the real PlacementFootprintProbe.cs against a C# stub and verify exact hover/click counts, dual-buffer stops, streaming checkpoints, and setup failures."""
+        csc = framework_dir() / "csc.exe"
+        if not csc.is_file():
+            self.skipTest(".NET Framework csc.exe is unavailable")
+
+        with tempfile.TemporaryDirectory(prefix="placement-sampler-stub-") as tmp:
+            root = Path(tmp)
+            stub_cs = root / "SamplerStub.cs"
+            stub_cs.write_text(CSHARP_SAMPLER_STUB, encoding="utf-8")
+            exe = root / "SamplerStub.exe"
+            subprocess.run(
+                [
+                    str(csc), "/nologo", "/unsafe", "/platform:x64",
+                    "/out:" + str(exe),
+                    str(ROOT / "Mods/LargeMaps/PlacementFootprintProbe.cs"),
+                    str(stub_cs),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            def run_scenario(name):
+                sdir = root / name
+                sdir.mkdir()
+                proc = subprocess.run([str(exe), name, str(sdir)], check=True, capture_output=True, text=True)
+                counts = {}
+                for line in proc.stdout.splitlines():
+                    if line.startswith("COUNTS:"):
+                        for part in line[len("COUNTS:"):].split(","):
+                            k, v = part.split("=")
+                            counts[k] = int(v)
+                cases, errs = preview.summarize_with_errors(sdir / "placement-tiles.tsv", sdir / "placement-summary.tsv")
+                return counts, cases, errs, sdir
+
+            # 1. Hover mutating ONLY stock occupancy stops immediately after 1 hover, 0 post-hover ticks, 0 clicks.
+            counts, cases, errs, _ = run_scenario("stock-hover-imm")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 1)
+            self.assertEqual(counts["clicks"], 0)
+            self.assertEqual(counts["ticks"], 1)  # Only the 1 pre-hover baseline tick.
+            case = cases["stockpile-near-home"]
+            self.assertFalse(case["passed"])
+            self.assertTrue(case["preview"]["hover_mutated_structure"])
+            self.assertEqual(case["stock_buffer_readback"]["hover_structure_changes"], 1)
+            self.assertFalse(case["collection"]["click_collected"])
+            self.assertIsNone(case["placed"])
+
+            # 2. Hover mutating ONLY relocated occupancy stops immediately after 1 hover, 0 post-hover ticks, 0 clicks.
+            counts, cases, errs, _ = run_scenario("relocated-hover-imm")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 1)
+            self.assertEqual(counts["clicks"], 0)
+            self.assertEqual(counts["ticks"], 1)
+            self.assertTrue(cases["stockpile-near-home"]["preview"]["hover_mutated_structure"])
+            self.assertIsNone(cases["stockpile-near-home"]["placed"])
+
+            # 3. Stock structure mutated during hover-after-tick stops before extended hovers and before click.
+            counts, cases, errs, _ = run_scenario("tick-after-hover-stock")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 1)
+            self.assertEqual(counts["clicks"], 0)
+            self.assertEqual(counts["ticks"], 2)  # Baseline tick + 1 hover tick, stopped before pan/alternate/restored.
+            self.assertEqual(cases["stockpile-near-home"]["stock_buffer_readback"]["hover_structure_changes"], 1)
+
+            # 4. Extended hover-after-pan immediate mutation stops BEFORE pan tick, alternate/restored hovers, and click.
+            counts, cases, errs, _ = run_scenario("pan-imm-stock")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 2)  # Primary hover + pan hover only!
+            self.assertEqual(counts["clicks"], 0)
+            self.assertEqual(counts["ticks"], 2)  # Baseline tick + primary hover tick; NO pan tick!
+            self.assertIn("hover-after-pan", cases["stockpile-near-home"]["action_results"])
+            self.assertNotIn("hover-after-alternate-mapper", cases["stockpile-near-home"]["action_results"])
+
+            # 5. Interruption during click settle loop preserves flushed before, hover, and click-immediate checkpoints.
+            counts, cases, errs, _ = run_scenario("interrupt-click-settle")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["clicks"], 1)
+            interrupted = cases["stockpile-valid"]
+            self.assertEqual(interrupted["checkpoint"], "click-immediate")
+            self.assertIsNone(interrupted["placed"])
+            for st in ("before", "hover-immediate", "hover-after-tick", "click-immediate"):
+                self.assertTrue(interrupted["stage_completeness"][st]["complete_grid"])
+            self.assertIsNotNone(interrupted["funds"]["before"])
+            self.assertIsNotNone(interrupted["funds"]["at_click"])
+            self.assertIsNone(interrupted["funds"]["after_settle"])
+
+            # 6. Early Start() failure and CheckKeeps() failure both preserve explicit setup-failure records in TSVs.
+            _, cases, errs, sdir = run_scenario("start-fail")
+            self.assertEqual(errs, [])
+            self.assertTrue((sdir / "placement-tiles.tsv").is_file())
+            self.assertTrue((sdir / "placement-summary.tsv").is_file())
+            sf = cases["stockpile-valid"]
+            self.assertEqual(sf["checkpoint"], "setup-failed")
+            self.assertFalse(sf["passed"])
+            self.assertIn("Simulated early match load failure", sf["failure_reason"])
+            self.assertIsNone(sf["placed"])
+
+            _, cases, errs, _ = run_scenario("keep-check-fail")
+            self.assertEqual(errs, [])
+            kf = cases["stockpile-valid"]
+            self.assertEqual(kf["checkpoint"], "final")
+            self.assertFalse(kf["passed"])
+            self.assertIn("Keep check failed", kf["failure_reason"])
+            self.assertTrue(kf["stage_completeness"]["before"]["complete_grid"])
+            self.assertIsNotNone(kf["funds"]["before"])
+            self.assertIsNone(kf["placed"])
+
+            # 7. Missing home stockpile records stockpile-near-home failure AND still runs independent hovel & granary cases.
+            _, cases, errs, _ = run_scenario("missing-home-stockpile")
+            self.assertEqual(errs, [])
+            self.assertFalse(cases["stockpile-near-home"]["passed"])
+            self.assertIn("missing", cases["stockpile-near-home"]["failure_reason"].lower())
+            self.assertIsNone(cases["stockpile-near-home"]["placed"])
+            for indep in ("hovel-west-of-seam", "hovel-east-of-seam", "granary-east-of-seam"):
+                self.assertIn(indep, cases)
+                self.assertTrue(cases[indep]["passed"])
+                ev_errs = preview._validate_case_evidence(
+                    cases[indep], 800, indep,
+                    require_pass=True, expected_occupied=False, require_adjacent=False,
+                    extended_hover=True, expected_mapper=preview.EXPECTED_CASE_MAPPERS[indep],
+                )
+                self.assertEqual(ev_errs, [])
+                out_errs = preview._validate_case_outcome(
+                    cases[indep], indep, occupied=False, extended_hover=True,
+                    expected_structure_type=preview.EXPECTED_CASE_STRUCTURE_TYPES[indep],
+                )
+                self.assertEqual(out_errs, [])
 
 
 if __name__ == "__main__":

@@ -496,7 +496,7 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
         int left=mid-Math.Min(y+1,width-y);
         return x>=left+5 && x<width-left-5;
     }
-    private E.LoadMapReturnData Start(bool verifyResources=false)
+    private E.LoadMapReturnData Start(bool verifyResources=false, bool verifyKeeps=true)
     {
 #if WIDE_PLAY
         string wings=Path.Combine(dir,"frontier-wings");
@@ -530,7 +530,7 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
         if(Link!=null && Twinwall) Link.CastleState=TwinwallWallHash;
 #endif
         for(int i=0;i<110;i++) Tick();
-        CheckKeeps("Skirmish after reopening the map");
+        if(verifyKeeps) CheckKeeps("Skirmish after reopening the map");
         return d;
     }
 #if WIDE_RUNTIME
