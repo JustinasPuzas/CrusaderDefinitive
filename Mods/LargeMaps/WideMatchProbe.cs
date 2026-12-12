@@ -49,6 +49,12 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
             }
         }
     }
+    private static bool IsPlacementPhase(string phase)
+    {
+        return phase == "placement" || phase == "stockpile-valid" || phase == "stockpile-occupied" ||
+               phase == "stockpile-near-home" || phase == "hovel-west-of-seam" ||
+               phase == "hovel-east-of-seam" || phase == "granary-east-of-seam";
+    }
     internal static int Run(string dir, int width, string phase)
     {
         try
@@ -60,7 +66,7 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
             }
             catch(Exception ex)
             {
-                if(phase=="placement" || phase=="stockpile-valid" || phase=="stockpile-occupied")
+                if(IsPlacementPhase(phase))
                     WritePlacementConstructorFailure(dir,width,phase,ex.Message);
                 throw;
             }
@@ -68,6 +74,9 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
             else if(phase=="placement") match.CheckPlacementFootprints();
             else if(phase=="stockpile-valid" || phase=="stockpile-occupied")
                 match.CheckStockpileControl(phase=="stockpile-occupied");
+            else if(phase=="stockpile-near-home" || phase=="hovel-west-of-seam" ||
+                    phase=="hovel-east-of-seam" || phase=="granary-east-of-seam")
+                match.CheckSingleSeamCase(phase);
             else if(phase=="castle") {
                 match.Start();
                 for(int tick=0;tick<6000;tick++) match.Tick();
