@@ -3,8 +3,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
+from subprocess import run as run_viewer
 import sys
 import tempfile
 import time
@@ -25,6 +27,35 @@ def write(path, value):
 
 
 class RestoreTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows .NET Framework required")
+    def test_first_step_casualty_after_verified_load(self):
+        fw = snapshot.framework_dir()
+        if not (fw / "csc.exe").is_file():
+            self.skipTest("Missing compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            exe = folder / "Step.exe"
+            subprocess.run([str(fw / "csc.exe"), "/nologo", "/unsafe", "/platform:x64",
+                            "/out:" + str(exe), "/r:" + str(fw / "System.Web.Extensions.dll"),
+                            str(snapshot.HERE / "Snapshot.cs"), str(Path(__file__).with_name("SnapshotStepFixture.cs"))],
+                           check=True)
+            write(folder / "request.json", dict(mode="resume", frontier="The Copper Rider",
+                                                tick=100, rivals=1, ticks=20, peaceMinutes=1))
+            tracked = dict(Id=100, Owner=2, Type=55, Serial=43, X=50, Y=50)
+            state = dict(tick=100, clock=101, mapSize=400, units=[tracked], peaceEndTick=90, peaceEndClock=91,
+                         keeps=[dict(Id=1, Owner=1, Type=40, X=20, Y=20)])
+            write(folder / "state.json", state)
+            bad = subprocess.run([str(exe), "Data"], cwd=folder, capture_output=True, timeout=10)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"serial 43", bad.stderr)
+            self.assertFalse((folder / "advanced.txt").exists())
+            tracked["Serial"] = 42
+            write(folder / "state.json", state)
+            subprocess.run([str(exe), "Data"], cwd=folder, check=True, timeout=10)
+            self.assertEqual(json.loads((folder / "diagnostic.json").read_text()),
+                             dict(tick=101, clock=102, survivors=0,
+                                  peaceEndTick=90, peaceEndClock=91, peaceActive=False))
+
     @unittest.skipUnless(os.name == "nt", "Windows .NET Framework required")
     def test_native_identity_contract_without_loading_engine(self):
         fw = snapshot.framework_dir()
@@ -47,7 +78,7 @@ class SnapshotTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.data = self.root / "Data"
+        self.data = self.root / "install" / (GAME_NAME + "_Data")
         for name in ["Plugins/x86_64/CrusaderDE.dll", "StreamingAssets/Maps/Crater Lake.map",
                      *["Managed/" + name + ".dll" for name in snapshot.MANAGED]]:
             path = self.data / name
@@ -87,7 +118,8 @@ class SnapshotTest(unittest.TestCase):
                       dict(seat=2, alive=False, winner=0, recruits=1, buildingsLost=1)]
             write(cwd / "diagnostic.json", dict(tick=120, nativeTick=121, outcome="victorious",
                   frames=[dict(frame, tick=101, nativeTick=102), frame], scores=scores,
-                  events=["</script>"]))
+                  events=[dict(tick=101, message="</script>"),
+                          dict(tick=120, message="victorious. Troops recruited 4 vs 1.")]))
             return
         (cwd / "game.msv").write_bytes(b"native save")
         write(cwd / "state.json", {"tick": 100, "clock": 101, "mapSize": 400,
@@ -146,11 +178,50 @@ class SnapshotTest(unittest.TestCase):
             self.assertTrue(report["diagnosticOnly"])
             self.assertFalse(report["progressionEligible"])
             self.assertNotIn("victorious", report["outcome"])
+            self.assertEqual(report["events"][-1]["message"], report["outcome"] + ". Troops recruited 4 vs 1.")
             self.assertEqual(report["scores"][0]["winner"], 0)
 
     def resume(self, *extra, out=None, cap=20):
         self.cli("resume", *self.run_args, *self.inputs, "--out", out or self.root / "results",
                  "--ticks", cap, *extra)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required to execute the replay viewer")
+    def test_final_viewer_census_includes_late_casualty(self):
+        self.capture()
+
+        def late_casualty(*args, **kwargs):
+            self.process(*args, **kwargs)
+            path = kwargs["cwd"] / "diagnostic.json"
+            report = json.loads(path.read_text())
+            troops = [[1, 55, 10, 10, 7], [1, 23, 12, 12, 8], [2, 55, 60, 60, 9]]
+            report.update(schemaVersion=3, recordingSeat=1, battlefieldSeat=1, clockMap=[[101, 102]],
+                          tactical={"chunks": [dict(tick=102, units=troops, samples=[])]})
+            report["frames"][0]["troops"] = troops
+            report["frames"][-1]["troops"] = [troops[0]]
+            write(path, report)
+
+        self.launch.side_effect = late_casualty
+        out = self.root / "results"
+        self.resume(out=out)
+        row = json.loads((out / "comparison.json").read_text())["iterations"][0]
+        # Exercise the generated viewer's clock conversion, tactical cache and frame selection.
+        script = r"""
+const html = require('fs').readFileSync(process.argv[1], 'utf8');
+const payload = JSON.parse(html.split('<script id="data" type="application/json">')[1].split('</script>')[0]);
+const source = html.slice(html.indexOf('const byTick='), html.indexOf('function readPayload('))
+             + html.slice(html.indexOf('let unitCache='), html.indexOf('function draw('));
+const view = new Function('payload', source + [
+  'const model=prepareReplay([payload]),match=model.match,frames=match.frames;',
+  'let tick; const clockTick=()=>tick;',
+  'return t=>{tick=t;const f=displayedFrame();',
+  'return [f.unitTick,f.troops.filter(u=>u[0]===1 && u[1]!==55).length];};'
+].join('\n'))(payload);
+console.log(JSON.stringify([view(120),view(121),view(120)]));
+"""
+        result = run_viewer(["node", "-e", script, str(out / row["replay"])],
+                            capture_output=True, text=True, check=True, timeout=10)
+        self.assertEqual(row["seats"][0]["troops"], 0)
+        self.assertEqual(json.loads(result.stdout), [[102, 1], [row["finalClock"], 0], [102, 1]])
 
     def test_rejects_bad_caps_busy_or_expired_reservations_and_nested_output(self):
         self.capture()
@@ -168,6 +239,17 @@ class SnapshotTest(unittest.TestCase):
             write(self.lease, dict(original, **change))
             with self.assertRaises(ValueError):
                 self.resume()
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_refuses_game_install_and_profile_output(self):
+        self.capture()
+        targets = [self.data, self.data.parent]
+        if os.name == "nt":
+            targets.append(self.root / "AppData/LocalLow/Firefly Studios" / GAME_NAME)
+        with patch.dict(os.environ, USERPROFILE=str(self.root)):
+            for target in targets:
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    self.resume(out=target / "results")
         self.assertEqual(self.launch.call_count, 1)
 
     def test_alternate_build_is_pinned_and_failed_process_cannot_publish(self):

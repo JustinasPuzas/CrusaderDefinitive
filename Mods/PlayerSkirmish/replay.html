@@ -282,6 +282,11 @@ function displayedFrame(){
   const tick=clockTick(),i=atOrBefore(frames,tick),base=i<0?{}:frames[i];
   if(tick>model.worldEnd)return {tick,troops:[],worldEnded:true};
   const tactical=unitsAt(tick);
+  // Older snapshot controllers can stop between tactical samples. The comparison
+  // uses the exact terminal frame, including an empty army after a late loss.
+  if(match.diagnosticOnly && tick===model.worldEnd && base.tick===tick &&
+     Array.isArray(base.troops) && tactical.tick<tick)
+    return {...base,sampledTick:tick,unitTick:tick};
   return {...base,tick,sampledTick:model.hasWorld?base.tick:null,unitTick:tactical.tick ?? (Array.isArray(base.troops)?base.tick:null),
     troops:tactical.rows || base.troops || [],gap:tactical.gap};
 }

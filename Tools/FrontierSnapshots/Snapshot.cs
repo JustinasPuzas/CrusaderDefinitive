@@ -8,6 +8,26 @@ using Crusader.Game;
 using Crusader.Offline;
 using E = EngineInterface;
 
+// Peace is a rule of the loaded scenario, independent of the selected strategy.
+partial class Captain
+{
+    internal void SavePeace(Snapshot.State state)
+    {
+        state.peaceEndClock = peaceEndClock;
+        state.peaceEndTick = peaceActive && state.clock >= peaceEndClock ? state.tick : peaceEndTick;
+        state.sawPeaceTimer = SawPeaceTimer;
+    }
+
+    internal void RestorePeace(Snapshot.State state)
+    {
+        if (state.peaceEndClock <= 0) return; // Older snapshots only recorded the configured minutes.
+        peaceEndClock = state.peaceEndClock;
+        peaceEndTick = state.peaceEndTick;
+        peaceActive = state.clock < peaceEndClock;
+        SawPeaceTimer = state.sawPeaceTimer;
+    }
+}
+
 // Separate executable. The regular skirmish launcher never reads a snapshot or a strategy request.
 internal static unsafe class Snapshot
 {
@@ -31,14 +51,19 @@ internal static unsafe class Snapshot
 
     internal sealed class State
     {
-        public int tick, clock, mapSize;
+        public int tick, clock, mapSize, peaceEndClock, peaceEndTick;
+        public bool sawPeaceTimer;
         public Building[] keeps;
         public Soldier[] units;
 
-        internal void Check(int restoredClock, Building[] buildings, Soldier[] army)
+        internal void CheckFirstClock(int restoredClock)
         {
             if (restoredClock < clock || (long)restoredClock - clock > 3)
                 throw new InvalidDataException("Restored native clock mismatch.");
+        }
+
+        internal void CheckLoaded(Building[] buildings, Soldier[] army)
+        {
             foreach (var old in keeps)
                 if (!buildings.Any(b => b.Id == old.Id && b.Owner == old.Owner && b.Type == old.Type &&
                                     b.X == old.X && b.Y == old.Y))
@@ -64,7 +89,7 @@ internal static unsafe class Snapshot
         }
     }
 
-    private static void Save(Request job, string work, int size, int clock, Battlefield board)
+    private static void Save(Request job, string work, int size, int clock, Battlefield board, Captain captain)
     {
         var units = board.Army(true).Where(u => u.Type == 55 || job.track.Contains(u.Serial)).ToArray();
         var keeps = board.Buildings().Where(b => b.Type >= 40 && b.Type <= 44).ToArray();
@@ -72,6 +97,7 @@ internal static unsafe class Snapshot
             job.track.Any(serial => !units.Any(u => u.Serial == serial)))
             throw new InvalidDataException("Missing local lord, keep or requested unit at capture.");
         var state = new State { tick = job.tick, clock = clock, mapSize = size, keeps = keeps, units = units };
+        captain.SavePeace(state);
         byte[] path = Encoding.Unicode.GetBytes(Path.Combine(work, "game.msv"));
         fixed (byte* p = path)
             if (E.DLL_SaveSaveGame(p, path.Length, 400, 400, 400, 400, false, false, false) <= 0)
@@ -103,12 +129,16 @@ internal static unsafe class Snapshot
             simulation = OfflineSimulation.Start(job.seed);
         }
         var board = new Battlefield();
+        // The native tables are available on load. The first HUD arrives only after
+        // RunTick, by which point a tracked unit may already have died.
+        if (resume) state.CheckLoaded(board.Buildings().ToArray(), board.Army(true).ToArray());
         var captain = new Captain(1, names[1], false, Enumerable.Range(2, job.rivals).ToArray());
         captain.SetFrontier(job.frontier, new[] { 1 }, 1);
         captain.SetMapBounds(size);
         captain.SetPeaceMinutes(job.peaceMinutes);
         captain.ConfigureArena(job.map, job.prebuilt);
         if (resume) {
+            captain.RestorePeace(state);
             if (!captain.ApplyFrontierAdvice(job.posture, job.focus, job.milestone))
                 throw new InvalidDataException("Unknown Frontier strategy.");
             captain.ConfigureRecording(Guid.NewGuid().ToString("N"), 1, size);
@@ -120,34 +150,34 @@ internal static unsafe class Snapshot
         bool done = false;
         OfflineSimulation.AfterTick observe = delegate(E.PlayStateReturnData* hud, int* selected) {
             int clock = hud->game_time;
-            if (resume && tick == start + 1) {
-                state.Check(clock, board.Buildings().ToArray(), board.Army(true).ToArray());
+            bool firstResume = resume && tick == start + 1;
+            if (firstResume) {
+                state.CheckFirstClock(clock);
                 initialClock = clock;
             }
             int remaining;
             if (job.peaceMinutes > 0 && !captain.SawPeaceTimer && tick - start <= 100 &&
                 simulation.TryReadPeaceTimer(out remaining))
                 captain.ObservePeaceTimer(clock, remaining);
-            if (resume) {
-                captain.ObserveRecordingStep(tick, hud, board);
-                captain.RecordReplayCheckpoint(tick, hud, board, tick == start + 1);
-            }
             bool terminal = false;
-            if (tick >= 50 && (tick % 10 == 0 || tick == end)) {
+            if (firstResume || (tick >= 50 && (tick % 10 == 0 || tick == end))) {
                 var score = GameWorld.ReadScore();
                 terminal = captain.ObserveResult(tick, hud, &score, names, job.rivals);
             }
             if (!resume && terminal)
                 throw new InvalidDataException("Match ended before a live snapshot could be captured.");
             done = terminal || tick == end;
+            if (resume) {
+                captain.ObserveRecordingStep(tick, hud, board, done);
+                captain.RecordReplayCheckpoint(tick, hud, board, done || firstResume);
+            }
             if (!done) {
                 captain.Step(tick, hud, board, selected);
             } else if (!resume) {
-                Save(job, work, size, clock, board);
+                Save(job, work, size, clock, board, captain);
             } else {
                 if (clock <= state.clock || (tick > start + 1 && clock <= initialClock))
                     throw new InvalidDataException("Restored clock failed to advance.");
-                captain.RecordReplayCheckpoint(tick, hud, board, true);
                 var score = GameWorld.ReadScore();
                 captain.Finish(tick, job.seed, hud, &score, "diagnostic.json", false, job.warChest ? 10000 : 2000);
             }

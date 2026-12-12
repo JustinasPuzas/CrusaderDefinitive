@@ -15,7 +15,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
-from Shared.game import MANAGED, NATIVE_SHA256, ROOT, api_sources, framework_dir
+from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, ROOT, api_sources, default_profile, framework_dir
 
 PLAYER = ROOT / "Mods/PlayerSkirmish"
 NATIVE = "Plugins/x86_64/CrusaderDE.dll"
@@ -273,8 +273,13 @@ def report_iteration(work, out, number, request, pin, strategy, seconds):
                "opponents eliminated" if not any(s["alive"] for s in seats[1:]) else "unresolved")
     if outcome == "unresolved" and end != request["tick"] + request["ticks"]:
         raise ValueError("Premature diagnostic stop")
+    original = report["outcome"]
     report.update(diagnosticOnly=True, progressionEligible=False, snapshotSha256=pin,
                   strategy=strategy, outcome="Snapshot diagnostic: " + outcome)
+    if report.get("events"):
+        last = report["events"][-1]
+        if isinstance(last, dict) and last.get("tick") == end and last.get("message", "").startswith(original + "."):
+            last["message"] = report["outcome"] + last["message"][len(original):]
     stem = f"iteration-{number:04d}"
     write(out / (stem + ".json"), report)
     template = (PLAYER / "replay.html").read_text(encoding="utf-8")
@@ -361,8 +366,15 @@ def main(argv=None):
         print("Verified", args.sha256)
         return
     args.out = args.out.resolve()
-    if args.data in args.out.parents or (os.name == "nt" and args.out.drive.upper() != "D:"):
-        raise ValueError("Use a private output folder outside game data (D: on MSI PC)")
+    protected = [args.data]
+    if args.data.name.casefold() == (GAME_NAME + "_Data").casefold():
+        protected.append(args.data.parent)
+    if os.name == "nt":
+        if args.out.drive.upper() != LOCK.drive.upper():
+            raise ValueError("Use a private output folder on D: on MSI PC")
+        protected.append(default_profile().resolve())
+    if any(p == args.out or p in args.out.parents for p in protected):
+        raise ValueError("Use a private output folder outside the game installation and player profile")
     if args.command == "build":
         return build(args.data, args.out)
     with reserve(args.reservation) as lease:

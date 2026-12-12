@@ -45,7 +45,9 @@ Stop on a nonzero exit. Store the printed snapshot digest with the ticket eviden
 
 Capture uses the player skirmish roster, one to three allied rivals and an installed map basename. Options include `--open` for castles built from scratch, `--war-chest`, `--peace-minutes 0..60` and repeated `--track SERIAL` for specific soldiers in addition to lords and keeps. Use a live step with the local lord and keep present. Capture occurs after the requested engine step, before the next controller order. A match ending early fails capture.
 
-Each resume starts a fresh local controller with the saved seat and absolute step. It restores native state without starting or reseeding a match. Managed controller history and pending decisions are intentionally reset. The first restored frame must match the captured clock within 0 to 3 ticks, keep locations and tracked unit identities within two tiles before any orders. The native clock must advance. The cap of 1 to 40,000 additional steps includes that first frame. Lord elimination can end a run earlier.
+Each resume starts a fresh local controller with the saved seat, absolute step and peace endpoint. It restores native state without starting or reseeding a match. Managed controller history and pending decisions are intentionally reset. Before the first step, the helper checks keep locations and the identity and position of each tracked unit within two tiles. The first HUD clock must be within 0 to 3 ticks of the captured clock before any orders. A casualty during that step is valid. The clock must advance. The cap of 1 to 40,000 additional steps includes that first frame. Lord elimination can end a run earlier.
+
+For the combat regression, capture immediately before a known casualty with `--track SERIAL`. Confirm the unit is present at load and absent from the first resumed frame. Also check a loss between the last regular tactical sample and the cap. Scrub to the final native tick, compare each seat's surviving troops with the JSON, then scrub back to confirm the earlier observation is intact.
 
 ## Compare strategies
 

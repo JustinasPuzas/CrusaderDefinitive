@@ -26,18 +26,22 @@ internal static class SnapshotChecks
         var keeps = restored.keeps;
         int clock = state.clock + 1;
         units[0].X++;
-        state.Check(clock, keeps, units);
-        Reject(() => state.Check(clock + 3, keeps, units));
-        Reject(() => state.Check(clock - 2, keeps, units));
-        Reject(() => state.Check(clock, keeps, new Soldier[0]));
+        state.CheckLoaded(keeps, units);
+        // A missing soldier is invalid at load. A casualty between load and the
+        // first HUD read must not invalidate an already verified world.
+        restored.units = new Soldier[0];
+        state.CheckFirstClock(clock);
+        Reject(() => state.CheckLoaded(keeps, restored.units));
+        Reject(() => state.CheckFirstClock(clock + 3));
+        Reject(() => state.CheckFirstClock(clock - 2));
         units[0].Serial++;
-        Reject(() => state.Check(clock, keeps, units));
+        Reject(() => state.CheckLoaded(keeps, units));
         units[0].Serial--;
         units[0].Y += 3;
-        Reject(() => state.Check(clock, keeps, units));
+        Reject(() => state.CheckLoaded(keeps, units));
         units[0].Y -= 3;
         keeps[0].Owner++;
-        Reject(() => state.Check(clock, keeps, units));
+        Reject(() => state.CheckLoaded(keeps, units));
         Console.WriteLine("Restoration checks passed for {0} unit(s) and {1} keep(s).", units.Length, keeps.Length);
     }
 }
