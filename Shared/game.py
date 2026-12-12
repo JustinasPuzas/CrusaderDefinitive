@@ -336,27 +336,39 @@ def find_game(*, extra_managed=(), required_files=()):
     return partial if partial is not None else first
 
 
-def find_game_matches(relative_files):
-    matches = []
+def find_all_games():
+    games = []
     seen = set()
     for library in _iter_libraries():
         candidate = library / "steamapps/common" / GAME_NAME
         if not _is_managed_install(candidate):
             continue
-        if any(_is_file(candidate / rel) for rel in relative_files):
-            try:
-                key = os.path.normcase(str(candidate.resolve()))
-            except OSError:
-                key = os.path.normcase(os.path.normpath(str(candidate)))
-            if key not in seen:
-                seen.add(key)
-                matches.append(candidate)
-    return matches
+        try:
+            key = os.path.normcase(str(candidate.resolve()))
+        except OSError:
+            key = os.path.normcase(os.path.normpath(str(candidate)))
+        if key not in seen:
+            seen.add(key)
+            games.append(candidate)
+    return games
+
+
+def find_game_matches(relative_files):
+    return [
+        candidate for candidate in find_all_games()
+        if any(_is_file(candidate / rel) for rel in relative_files)
+    ]
+
+
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
 
 
 def ps_quote(value):
-    """Return a PowerShell single-quoted literal preserving $, backticks, spaces, and quotes."""
-    return "'" + str(value).replace("'", "''") + "'"
+    """Return a PowerShell single-quoted literal preserving $, backticks, spaces, and apostrophes."""
+    text = str(value)
+    for ch in _PS_SINGLE_QUOTES:
+        text = text.replace(ch, ch + ch)
+    return "'" + text + "'"
 
 
 def find_installed_game(relative_files, *, extra_managed=(), required_files=(), command_hint=None):

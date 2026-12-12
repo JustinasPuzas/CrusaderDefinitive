@@ -1,4 +1,5 @@
 """Prepare a reproducible lobby pack and temporarily activate it on a guest PC."""
+from collections import namedtuple
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ from manager import (
     DATA, GAME_EXE, LOBBY_SESSION_FILE, STORE,
     Installation, check_game, exclusive, require_closed, runtime_files,
 )
-from Shared.game import NATIVE_SHA256, default_profile, find_game_matches, framework_dir
+from Shared.game import NATIVE_SHA256, default_profile, find_all_games, find_game_matches, framework_dir
 import steam_scenarios as scenarios
 from packages import LIBRARY, ROOT, LORD_EXTENSIONS, library, safe_parts
 
@@ -260,6 +261,9 @@ def _snapshot(install, location):
             (location / "wide-maps.txt").unlink(missing_ok=True)
 
 
+PendingSessions = namedtuple("PendingSessions", ("available", "unavailable", "ambiguous_order"))
+
+
 def session_file(install):
     return child(install.game, LOBBY_SESSION_FILE)
 
@@ -275,18 +279,54 @@ def _matches_default_profile(profile):
         return False
 
 
-def _read_active_sessions(profile):
+def _probe_game_session(game):
+    """Classify a game path as 'pending', 'cleared', or 'unavailable' (never dropping offline drives)."""
+    try:
+        path = Path(game)
+        if not path.is_dir():
+            return "unavailable"
+        if (path / LOBBY_SESSION_FILE).is_file():
+            return "pending"
+        if (path / GAME_EXE).is_file() and not (path / LOBBY_SESSION_FILE).exists():
+            return "cleared"
+        return "unavailable"
+    except OSError:
+        return "unavailable"
+
+
+def _read_ledger(profile):
     path = active_sessions_file(profile)
     try:
         if not path.is_file():
-            return []
+            return 1, []
         data = json.loads(path.read_bytes())
-        return [item for item in data if isinstance(item, str) and item.strip()] if isinstance(data, list) else []
     except (OSError, ValueError, UnicodeError):
-        return []
+        return 1, []
+    entries = []
+    next_seq = 1
+    if isinstance(data, list):
+        raw_items = [{"game": item} for item in data if isinstance(item, str) and item.strip()]
+    elif isinstance(data, dict):
+        if type(data.get("next_sequence")) is int and data["next_sequence"] > 0:
+            next_seq = data["next_sequence"]
+        raw_items = data.get("sessions", []) if isinstance(data.get("sessions"), list) else []
+    else:
+        raw_items = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        game_str = item.get("game")
+        if not (isinstance(game_str, str) and game_str.strip()):
+            continue
+        token = item.get("token") if isinstance(item.get("token"), str) else None
+        seq = item.get("sequence") if type(item.get("sequence")) is int and item["sequence"] > 0 else None
+        if seq is not None and seq >= next_seq:
+            next_seq = seq + 1
+        entries.append({"game": game_str, "token": token, "sequence": seq})
+    return next_seq, entries
 
 
-def _write_active_sessions(profile, entries):
+def _write_ledger(profile, next_seq, entries):
     path = active_sessions_file(profile)
     if not entries:
         try:
@@ -294,128 +334,78 @@ def _write_active_sessions(profile, entries):
         except OSError:
             pass
         return
-    atomic(path, json.dumps(entries).encode())
+    atomic(path, json.dumps({"next_sequence": max(1, int(next_seq)), "sessions": entries}).encode())
 
 
-def _is_pending_game(game):
+def _norm_game_str(path):
     try:
-        return Path(game).is_dir() and (Path(game) / LOBBY_SESSION_FILE).is_file()
+        return str(Path(path).resolve())
     except OSError:
-        return False
+        return os.path.normpath(str(path))
 
 
-def _record_active_session(install):
-    target = str(install.game.resolve())
+def _record_active_session(install, token, sequence):
+    next_seq, entries = _read_ledger(install.profile)
+    target = _norm_game_str(install.game)
     target_key = os.path.normcase(target)
     kept = []
-    for raw in _read_active_sessions(install.profile):
-        try:
-            resolved = Path(raw).resolve()
-        except OSError:
+    for entry in entries:
+        entry_game = _norm_game_str(entry["game"])
+        if os.path.normcase(entry_game) == target_key:
             continue
-        if os.path.normcase(str(resolved)) == target_key or not _is_pending_game(resolved):
+        # Preserve BOTH still-pending and currently-unavailable (e.g., offline removable drive) entries.
+        if _probe_game_session(entry_game) == "cleared":
             continue
-        kept.append(str(resolved))
-    kept.append(target)
-    _write_active_sessions(install.profile, kept)
+        kept.append({"game": entry_game, "token": entry["token"], "sequence": entry["sequence"]})
+    kept.append({"game": target, "token": token, "sequence": sequence})
+    new_next = max(next_seq, (sequence + 1) if isinstance(sequence, int) else 1)
+    _write_ledger(install.profile, new_next, kept)
 
 
 def _clear_active_session(install):
-    target_key = os.path.normcase(str(install.game.resolve()))
+    next_seq, entries = _read_ledger(install.profile)
+    target_key = os.path.normcase(_norm_game_str(install.game))
     kept = []
-    for raw in _read_active_sessions(install.profile):
-        try:
-            resolved = Path(raw).resolve()
-        except OSError:
+    for entry in entries:
+        entry_game = _norm_game_str(entry["game"])
+        if os.path.normcase(entry_game) == target_key:
             continue
-        if os.path.normcase(str(resolved)) == target_key or not _is_pending_game(resolved):
+        # Preserve BOTH still-pending and currently-unavailable entries.
+        if _probe_game_session(entry_game) == "cleared":
             continue
-        kept.append(str(resolved))
-    _write_active_sessions(install.profile, kept)
+        kept.append({"game": entry_game, "token": entry["token"], "sequence": entry["sequence"]})
+    _write_ledger(install.profile, next_seq, kept)
 
 
 def _session_record(game):
     try:
-        data = json.loads((game / LOBBY_SESSION_FILE).read_bytes())
+        data = json.loads((Path(game) / LOBBY_SESSION_FILE).read_bytes())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError, UnicodeError):
         return {}
 
 
-def _backup_unit_path(profile, token, area, name):
-    if not (isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token)):
-        return None
-    try:
-        valid_name(area, name)
-    except ValueError:
-        return None
-    base = child(profile, SYNC / "sessions" / token)
-    if area == "maps":
-        base = child(base, "maps")
-    return child(base / "before", name)
+def remember_pending_session(install):
+    """Index a visible pending journal in the shared-profile ledger without fabricating sequence order."""
+    if install is None or _probe_game_session(install.game) != "pending":
+        return
+    target = _norm_game_str(install.game)
+    target_key = os.path.normcase(target)
+    rec = _session_record(install.game)
+    token = rec.get("token") if isinstance(rec.get("token"), str) else None
+    seq = rec.get("sequence") if type(rec.get("sequence")) is int and rec["sequence"] > 0 else None
+    _, existing = _read_ledger(install.profile)
+    for entry in existing:
+        if os.path.normcase(_norm_game_str(entry["game"])) == target_key and entry["token"] == token:
+            return
+    with exclusive(install.profile):
+        if _probe_game_session(install.game) != "pending":
+            return
+        _record_active_session(install, token, seq)
 
 
-def _unit_matches_backup(backup_path, expected_files):
-    if not backup_path.exists() or not isinstance(expected_files, dict) or not expected_files:
-        return False
-    try:
-        if backup_path.is_dir():
-            names = [p.relative_to(backup_path).as_posix() for p in backup_path.rglob("*") if p.is_file()]
-        else:
-            names = [""]
-        if set(names) != set(expected_files):
-            return False
-        return all(
-            digest(checked(backup_path / n if n else backup_path).read_bytes()) == expected_files[n]
-            for n in names
-        )
-    except (OSError, ValueError):
-        return False
-
-
-def _happened_after(later_rec, earlier_rec, profile):
-    """Return True when later_rec's shared-profile backups/changes depend on earlier_rec having run first."""
-    later_token = later_rec.get("token")
-    later_changes = {
-        (u.get("area"), str(u.get("name", "")).casefold()): u
-        for u in later_rec.get("changes", [])
-        if isinstance(u, dict) and u.get("area") in ("lords", "maps")
-    }
-    earlier_units = {
-        (u.get("area"), str(u.get("name", "")).casefold()): u
-        for u in earlier_rec.get("units", [])
-        if isinstance(u, dict) and u.get("area") in ("lords", "maps")
-    }
-    earlier_changes = {
-        (u.get("area"), str(u.get("name", "")).casefold()): u
-        for u in earlier_rec.get("changes", [])
-        if isinstance(u, dict) and u.get("area") in ("lords", "maps")
-    }
-    for key, unit in earlier_units.items():
-        change = later_changes.get(key)
-        if not (change and change.get("original")):
-            continue
-        # Rule 1: exact backup match or Rule 3: earlier created the unit from scratch and later backed it up.
-        earlier_change = earlier_changes.get(key)
-        if earlier_change is not None and not earlier_change.get("original"):
-            return True
-        backup = _backup_unit_path(profile, later_token, unit["area"], change["name"])
-        if backup is not None and _unit_matches_backup(backup, unit.get("files")):
-            return True
-    for u in earlier_rec.get("changes", []):
-        if not isinstance(u, dict) or u.get("area") not in ("lords", "maps") or not u.get("original"):
-            continue
-        key = (u["area"], str(u.get("name", "")).casefold())
-        if key in earlier_units:
-            continue
-        later_change = later_changes.get(key)
-        if later_change is not None and not later_change.get("original"):
-            return True
-    return False
-
-
-def pending_lobby_games(install=None, *, profile=None):
-    """Return pending lobby-sync game directories for this player profile in safe LIFO restore order."""
+def inspect_pending_sessions(install=None, *, profile=None):
+    """Discover pending/unavailable lobby sessions for this profile and establish authoritative LIFO order."""
     if profile is None:
         if install is not None:
             resolved_profile = install.profile
@@ -427,69 +417,171 @@ def pending_lobby_games(install=None, *, profile=None):
     else:
         resolved_profile = Path(profile).resolve()
 
-    candidates = []
-    seen = set()
+    available = []
+    unavailable = []
+    seen_avail = set()
+    seen_unavail = set()
+    ledger_meta = {}
 
-    def add(path):
-        try:
-            resolved = Path(path).resolve()
-        except OSError:
-            return
-        if not _is_pending_game(resolved):
-            return
+    def add_available(path):
+        resolved = Path(_norm_game_str(path))
         key = os.path.normcase(str(resolved))
-        if key not in seen:
-            seen.add(key)
-            candidates.append(resolved)
+        if key not in seen_avail:
+            seen_avail.add(key)
+            available.append(resolved)
 
-    if install is not None:
-        add(install.game)
-    active_index = {}
+    def add_unavailable(path):
+        resolved = Path(_norm_game_str(path))
+        key = os.path.normcase(str(resolved))
+        if key not in seen_avail and key not in seen_unavail:
+            seen_unavail.add(key)
+            unavailable.append(resolved)
+
+    if install is not None and _probe_game_session(install.game) == "pending":
+        add_available(install.game)
+
     if resolved_profile is not None:
-        for idx, raw in enumerate(_read_active_sessions(resolved_profile)):
-            try:
-                resolved = Path(raw).resolve()
-            except OSError:
-                continue
-            active_index[os.path.normcase(str(resolved))] = idx
-            add(resolved)
+        _, entries = _read_ledger(resolved_profile)
+        for entry in entries:
+            norm = _norm_game_str(entry["game"])
+            ledger_meta[os.path.normcase(norm)] = entry
+            status = _probe_game_session(norm)
+            if status == "pending":
+                add_available(norm)
+            elif status == "unavailable":
+                add_unavailable(norm)
+
     if resolved_profile is None or _matches_default_profile(resolved_profile):
         for match in find_game_matches((LOBBY_SESSION_FILE,)):
-            add(match)
+            if _probe_game_session(match) == "pending":
+                add_available(match)
 
-    if len(candidates) <= 1:
-        return candidates
+    if len(available) <= 1:
+        return PendingSessions(available, unavailable, None)
 
-    records = [_session_record(g) for g in candidates]
-    ranks = []
-    for g, rec in zip(candidates, records):
-        stack_pos = active_index.get(os.path.normcase(str(g)), -1)
-        created = rec.get("created_at_ns") if type(rec.get("created_at_ns")) is int else 0
+    records = [_session_record(g) for g in available]
+    seqs = []
+    createds = []
+    mtimes = []
+    profile_keys = []
+    for g, rec in zip(available, records):
+        key = os.path.normcase(str(g))
+        rec_token = rec.get("token") if isinstance(rec.get("token"), str) else None
+        seq = rec.get("sequence") if type(rec.get("sequence")) is int and rec["sequence"] > 0 else None
+        if seq is None:
+            meta = ledger_meta.get(key)
+            if meta and meta["sequence"] is not None and (meta["token"] is None or meta["token"] == rec_token):
+                seq = meta["sequence"]
+        created = rec.get("created_at_ns") if type(rec.get("created_at_ns")) is int and rec["created_at_ns"] > 0 else None
         try:
             mtime = (g / LOBBY_SESSION_FILE).stat().st_mtime_ns
         except OSError:
             mtime = 0
-        ranks.append((stack_pos, created, mtime, os.path.normcase(str(g))))
+        pkeys = {
+            (u.get("area"), str(u.get("name", "")).casefold())
+            for u in rec.get("changes", [])
+            if isinstance(u, dict) and u.get("area") in ("lords", "maps")
+        }
+        seqs.append(seq)
+        createds.append(created)
+        mtimes.append(mtime)
+        profile_keys.append(pkeys)
 
-    deps = [set() for _ in candidates]
-    if resolved_profile is not None:
-        for i in range(len(candidates)):
-            for j in range(len(candidates)):
-                if i == j:
-                    continue
-                if (_happened_after(records[i], records[j], resolved_profile)
-                        and not _happened_after(records[j], records[i], resolved_profile)):
-                    # i happened after j, so i must be restored before j.
-                    deps[j].add(i)
+    # Verify authoritative order for every pair of journals that overlap on shared-profile files.
+    # Matching file contents are NEVER used to infer causal order; ambiguous legacy overlap stops safely.
+    for i in range(len(available)):
+        for j in range(i + 1, len(available)):
+            if not (profile_keys[i] & profile_keys[j]):
+                continue
+            has_seq_order = seqs[i] is not None and seqs[j] is not None and seqs[i] != seqs[j]
+            has_created_order = createds[i] is not None and createds[j] is not None and createds[i] != createds[j]
+            if not (has_seq_order or has_created_order):
+                paths = ", ".join(str(p) for p in available)
+                msg = (
+                    "Multiple overlapping legacy lobby sync sessions cannot be ordered safely ("
+                    + paths
+                    + "). Both backups have been kept intact; inspect .crusader-mod-loader/lobby/sessions "
+                    "before restoring manually."
+                )
+                return PendingSessions(available, unavailable, msg)
 
-    ordered = []
-    remaining = set(range(len(candidates)))
-    while remaining:
-        ready = [i for i in remaining if not (deps[i] & remaining)]
-        pick_idx = max(ready if ready else remaining, key=lambda i: ranks[i])
-        ordered.append(candidates[pick_idx])
-        remaining.remove(pick_idx)
-    return ordered
+    order = sorted(
+        range(len(available)),
+        key=lambda i: (seqs[i] or 0, createds[i] or 0, mtimes[i], os.path.normcase(str(available[i]))),
+        reverse=True,
+    )
+    return PendingSessions([available[i] for i in order], unavailable, None)
+
+
+def pending_lobby_games(install=None, *, profile=None):
+    """Return currently accessible pending lobby-sync game directories in safe LIFO restore order."""
+    return inspect_pending_sessions(install, profile=profile).available
+
+
+def profile_consumer_games(install, extra_games=()):
+    """Return deduplicated game directories sharing install.profile that must be closed before profile moves."""
+    games = []
+    seen = set()
+
+    def add(path):
+        norm = _norm_game_str(path)
+        key = os.path.normcase(norm)
+        if key not in seen:
+            seen.add(key)
+            games.append(Path(norm))
+
+    add(install.game)
+    for g in extra_games:
+        add(g)
+    for entry in _read_ledger(install.profile)[1]:
+        add(entry["game"])
+    if _matches_default_profile(install.profile):
+        for match in find_all_games():
+            add(match)
+    return games
+
+
+def require_profile_closed(install, extra_games=(), *, check_closed=None):
+    """Ensure the selected copy and every game installation sharing install.profile is closed."""
+    checker = require_closed if check_closed is None else check_closed
+    for game in profile_consumer_games(install, extra_games):
+        checker(game)
+    if _matches_default_profile(install.profile):
+        checker(None)
+
+
+def require_no_pending_sessions(
+    install,
+    *,
+    allow_self=False,
+    message_prefix="Restore your own mods in the loader before changing this lobby setup",
+):
+    """Shared-profile guard blocking mod changes or hosting while any lobby session is pending or unavailable."""
+    state = inspect_pending_sessions(install)
+    if state.unavailable:
+        raise ValueError(
+            "Reconnect or make available the game folder with the pending lobby sync session "
+            "before changing mods: " + ", ".join(str(p) for p in state.unavailable) + "."
+        )
+    if state.ambiguous_order:
+        raise ValueError(state.ambiguous_order)
+    pending = [g for g in state.available if not (allow_self and g == install.game)]
+    if pending:
+        if any(g != install.game for g in pending):
+            raise ValueError(f"{message_prefix} ({', '.join(str(p) for p in pending)}).")
+        raise ValueError(f"{message_prefix}.")
+
+
+def require_profile_transaction_ready(
+    install,
+    *,
+    check_closed=None,
+    allow_self_pending=False,
+    pending_message="Restore your own mods in the loader before changing this lobby setup",
+):
+    """Single shared-profile transaction preflight used by manager, lobby sync, and Six Keeps hosting."""
+    require_profile_closed(install, check_closed=check_closed)
+    require_no_pending_sessions(install, allow_self=allow_self_pending, message_prefix=pending_message)
 
 
 def trusted_hosts(install):
@@ -516,10 +608,17 @@ def restore_locked(install):
     if not path.exists():
         _clear_active_session(install)
         return
-    pending = pending_lobby_games(install)
-    if pending and pending[0] != install.game:
+    state = inspect_pending_sessions(install)
+    if state.unavailable:
         raise ValueError(
-            "Restore the newer lobby sync session in " + str(pending[0])
+            "Reconnect or make available the game folder with the pending lobby sync session "
+            "before restoring: " + ", ".join(str(p) for p in state.unavailable) + "."
+        )
+    if state.ambiguous_order:
+        raise ValueError(state.ambiguous_order)
+    if state.available and state.available[0] != install.game:
+        raise ValueError(
+            "Restore the newer lobby sync session in " + str(state.available[0])
             + " before restoring " + str(install.game) + "."
         )
     record = json.loads(path.read_bytes())
@@ -555,10 +654,16 @@ def restore_locked(install):
 
 def restore(install):
     with exclusive(install.profile):
-        pending = pending_lobby_games(install)
-        targets = pending if pending else [install.game]
-        for game in targets:
-            require_closed(game)
+        state = inspect_pending_sessions(install)
+        require_profile_closed(install, extra_games=state.available)
+        if state.unavailable:
+            raise ValueError(
+                "Reconnect or make available the game folder with the pending lobby sync session "
+                "to restore: " + ", ".join(str(p) for p in state.unavailable) + "."
+            )
+        if state.ambiguous_order:
+            raise ValueError(state.ambiguous_order)
+        targets = state.available if state.available else [install.game]
         for game in targets:
             target = install if game == install.game else Installation(game, install.profile)
             restore_locked(target)
@@ -569,7 +674,15 @@ def apply_pack(install, archive_path, expected):
     """Stage and verify all files before replacing any active units."""
     with exclusive(install.profile):
         check_game(install.game)
-        require_closed(install.game)
+        initial_state = inspect_pending_sessions(install)
+        require_profile_closed(install, extra_games=initial_state.available)
+        if initial_state.unavailable:
+            raise ValueError(
+                "Reconnect or make available the game folder with the pending lobby sync session "
+                "before changing mods: " + ", ".join(str(p) for p in initial_state.unavailable) + "."
+            )
+        if initial_state.ambiguous_order:
+            raise ValueError(initial_state.ambiguous_order)
         if archive_path.stat().st_size > LIMIT:
             raise ValueError("Lobby download is too large.")
         with zipfile.ZipFile(archive_path) as z:
@@ -614,10 +727,16 @@ def apply_pack(install, archive_path, expected):
                         dest.write_bytes(data)
                 # A second lobby always builds on the player's own setup, including any pending
                 # session left by another game installation sharing this player profile.
-                prior_pending = pending_lobby_games(install)
-                for prior_game in prior_pending:
-                    require_closed(prior_game)
-                for prior_game in prior_pending:
+                prior_state = inspect_pending_sessions(install)
+                if prior_state.unavailable:
+                    raise ValueError(
+                        "Reconnect or make available the game folder with the pending lobby sync session "
+                        "before changing mods: " + ", ".join(str(p) for p in prior_state.unavailable) + "."
+                    )
+                if prior_state.ambiguous_order:
+                    raise ValueError(prior_state.ambiguous_order)
+                require_profile_closed(install, extra_games=prior_state.available)
+                for prior_game in prior_state.available:
                     prior_install = install if prior_game == install.game else Installation(prior_game, install.profile)
                     restore_locked(prior_install)
                     if prior_game != install.game:
@@ -635,10 +754,12 @@ def apply_pack(install, archive_path, expected):
                         raise ValueError("A local file or folder already uses " + str(live))
                     unit["original"] = live.exists()
                     changes.append(unit)
+                sequence, _ = _read_ledger(install.profile)
                 atomic(session_file(install), json.dumps({"token": token, "changes": changes, "units": list(wanted.values()),
                                                          "scenario": manifest.get("scenario"),
+                                                         "sequence": sequence,
                                                          "created_at_ns": time.time_ns()}).encode())
-                _record_active_session(install)
+                _record_active_session(install, token, sequence)
                 try:
                     for unit in changes:
                         live, before, _, new = unit_paths(install, unit, token)
@@ -663,13 +784,7 @@ def prepare(install):
     """Build the bridge locally and refresh the pack before game startup."""
     check_game(install.game)
     with exclusive(install.profile):
-        require_closed(install.game)
-        other_pending = [g for g in pending_lobby_games(install) if g != install.game]
-        if other_pending:
-            raise ValueError(
-                "Restore your own mods in the loader before changing this lobby setup ("
-                + ", ".join(str(p) for p in other_pending) + ")."
-            )
+        require_profile_transaction_ready(install, allow_self_pending=True)
         with tempfile.TemporaryDirectory(prefix="crusader-lobby-") as tmp:
             stage = Path(tmp)
             runtime = runtime_files(install.game)

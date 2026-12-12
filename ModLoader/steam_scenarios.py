@@ -96,15 +96,17 @@ class Release:
         return digest.hexdigest() in PREVIOUS_PLUGINS
 
     def enable_host(self, install):
-        from lobby_sync import build_id, child, local_roots, session_file
+        from lobby_sync import build_id, child, local_roots, require_profile_transaction_ready
         from manager import check_game, exclusive, require_closed
         check_game(install.game)
         with exclusive(install.profile), ExitStack() as cleanup:
-            require_closed(install.game)
+            require_profile_transaction_ready(
+                install,
+                check_closed=require_closed,
+                pending_message="Restore your lobby session in the loader before hosting",
+            )
             if build_id(install) != NATIVE_SHA256:
                 raise ValueError("Six Keeps Steam hosting requires Windows Crusader DE 2.8.2.")
-            if session_file(install).exists():
-                raise ValueError("Restore your lobby session in the loader before hosting.")
             roots = local_roots(install)
             parked = {u.name: install.paths(m, u)[1] for m in library()[0] for u in m.units if u.area == "lords"}
             moves = []

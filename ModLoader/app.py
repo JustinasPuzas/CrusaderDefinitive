@@ -17,7 +17,7 @@ import webbrowser
 import zipfile
 
 from manager import Installation, check_game, detect_loader_game, import_mod
-from lobby_sync import pending_lobby_games, restore, trusted_hosts
+from lobby_sync import inspect_pending_sessions, remember_pending_session, restore, trusted_hosts
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Mods.LargeMaps.generate import PRESETS, LANDSCAPES, generate
 from Mods.LargeMaps.landscapes import STEAM_SCENARIOS, WIDE_LANDSCAPES
@@ -69,6 +69,7 @@ class LibraryWindow:
         self.selection_issue = selection_issue
         self.lock = threading.Lock()
         self.pages = {}
+        remember_pending_session(self.install)
 
     def state(self):
         mods, issues = library()
@@ -102,15 +103,26 @@ class LibraryWindow:
             entries.append(dict(page=page_url, roster=roster, key=mod.key, title=mod.title, kind=mod.kind, description=mod.description,
                                 use=mod.use, status=status, action=mod_action(mod, status)))
         self.pages = pages
-        pending = pending_lobby_games(self.install)
-        if pending and self.install.game not in pending:
+        remember_pending_session(self.install)
+        pending_state = inspect_pending_sessions(self.install)
+        if pending_state.unavailable:
+            msg = (
+                "Reconnect or make available the game folder with the pending lobby sync session "
+                "before changing mods: " + ", ".join(str(p) for p in pending_state.unavailable) + "."
+            )
+            if msg not in issues:
+                issues.append(msg)
+        if pending_state.ambiguous_order:
+            if pending_state.ambiguous_order not in issues:
+                issues.append(pending_state.ambiguous_order)
+        elif pending_state.available and self.install.game not in pending_state.available:
             issues.append(
                 "Restore your own mods before changing mods; a synced lobby session is pending in "
-                + ", ".join(str(p) for p in pending) + "."
+                + ", ".join(str(p) for p in pending_state.available) + "."
             )
         return dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
                     wideLandscapes={key:WIDE_LANDSCAPES[key] for key in ("classic", *STEAM_SCENARIOS)},
-                    canRestore=bool(pending),
+                    canRestore=bool(pending_state.available or pending_state.unavailable),
                     hasTrustedHosts=valid and bool(trusted_hosts(self.install)))
 
     def action(self, body):
@@ -119,10 +131,12 @@ class LibraryWindow:
             path = body.get("path") or pick("folder")
             if not path:
                 return {}
+            remember_pending_session(self.install)
             game = Path(path).resolve()
             check_game(game)
             self.install = Installation(game, self.install.profile)
             self.selection_issue = None
+            remember_pending_session(self.install)
             return {"message": "Game folder updated."}
         if name == "import":
             path = pick("import")

@@ -2227,13 +2227,34 @@ class GameApiTest(unittest.TestCase):
                     self.assertTrue(dollar_editor_dll.is_file())
                     dollar_editor_dll.unlink()
 
-            # Also verify a script path ITSELF containing $ and ' executes literally in PowerShell from outside_cwd.
+            # Also verify a script path AND game path containing $, ASCII ', and typographic apostrophes
+            # (U+2018, U+2019, U+201A, U+201B) execute literally in PowerShell from outside_cwd.
             if os.name == "nt":
-                dollar_script_dir = root / "Script_$seg_O'Connor"
+                for qch in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+                    sample = f"C:\\tmp\\a{qch}b\\$var"
+                    quoted = shared_game.ps_quote(sample)
+                    ps_check = (
+                        "$var = 'WRONG'; $errs = $null; "
+                        "$null = [System.Management.Automation.Language.Parser]::ParseInput('echo ' + $env:Q, [ref]$null, [ref]$errs); "
+                        "if ($errs.Count -ne 0) { exit 2 }; "
+                        "$val = Invoke-Expression $env:Q; "
+                        "if ($val -ne $env:RAW) { Write-Error ($val + ' != ' + $env:RAW); exit 3 }"
+                    )
+                    chk = subprocess.run(
+                        ["powershell.exe", "-NoProfile", "-Command", ps_check],
+                        capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW,
+                        env=dict(os.environ, Q=quoted, RAW=sample),
+                    )
+                    self.assertEqual(chk.returncode, 0, f"U+{ord(qch):04X}: {chk.stderr}")
+
+                typo_lib = root / "Lib_$lib_\u2018Curly\u2019_O'Connor"
+                typo_game = make_install(typo_lib)
+                dollar_script_dir = root / "Script_$seg_\u2018Curly\u2019_O'Connor"
                 dollar_script_dir.mkdir(exist_ok=True)
                 dollar_script = dollar_script_dir / "probe_hint.py"
                 dollar_script.write_text(
-                    "import argparse\n"
+                    "import argparse, sys\n"
+                    "sys.stdout.reconfigure(encoding='utf-8')\n"
                     "p = argparse.ArgumentParser()\n"
                     "p.add_argument('--remove', action='store_true')\n"
                     "p.add_argument('--game', required=True)\n"
@@ -2241,14 +2262,14 @@ class GameApiTest(unittest.TestCase):
                     "print('REACHED=' + a.game)\n",
                     encoding="utf-8",
                 )
-                marker_a = editor_dollar_game / "BepInEx/plugins/ProbeDollar.dll"
+                marker_a = typo_game / "BepInEx/plugins/ProbeDollar.dll"
                 marker_b = expected_legacy / "BepInEx/plugins/ProbeDollar.dll"
                 marker_a.parent.mkdir(parents=True, exist_ok=True)
                 marker_b.parent.mkdir(parents=True, exist_ok=True)
                 marker_a.write_bytes(b"a")
                 marker_b.write_bytes(b"b")
                 try:
-                    with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[editor_dollar_lib]), \
+                    with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[typo_lib]), \
                             mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                             mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library):
                         with self.assertRaises(ValueError) as cm_ds:
@@ -2260,12 +2281,13 @@ class GameApiTest(unittest.TestCase):
                     assert_powershell_command(captured_ds_cmd)
                     exec_ds = subprocess.run(
                         ["powershell.exe", "-NoProfile", "-Command",
+                         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
                          "$seg = 'WRONG'; $lib = 'WRONG'; " + captured_ds_cmd + "; exit $LASTEXITCODE"],
-                        cwd=outside_cwd, capture_output=True, text=True, timeout=30,
+                        cwd=outside_cwd, capture_output=True, text=True, encoding="utf-8", timeout=30,
                         creationflags=NO_WINDOW,
                     )
                     self.assertEqual(exec_ds.returncode, 0, exec_ds.stdout + "\n" + exec_ds.stderr)
-                    self.assertEqual(exec_ds.stdout.strip(), "REACHED=" + str(editor_dollar_game))
+                    self.assertEqual(exec_ds.stdout.strip(), "REACHED=" + str(typo_game))
                 finally:
                     marker_a.unlink(missing_ok=True)
                     marker_b.unlink(missing_ok=True)
@@ -2596,6 +2618,34 @@ class GameApiTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Restore your own mods"):
                         lobby_win.action({"action": "launch"})
 
+                    # Spec #2: Host 1600 through Steam MUST reject inside Release.enable_host's shared-profile
+                    # lock BEFORE writing any Maps, CustomLords, or SixKeepsSteam plugin files!
+                    import steam_scenarios as loader_scenarios
+                    maps_before = sorted(p.relative_to(lobby_prof).as_posix() for p in lobby_prof.rglob("*") if p.is_file())
+                    plugins_before = sorted(p.relative_to(clean_reg_game).as_posix() for p in (clean_reg_game / "BepInEx").rglob("*") if p.is_file())
+                    with mock.patch.object(loader_scenarios, "NATIVE_SHA256", native_hash):
+                        with self.assertRaisesRegex(ValueError, "Restore your lobby session"):
+                            lobby_win.action({"action": "play-wide", "key": "six-keeps", "mode": "steam-host"})
+                    maps_after = sorted(p.relative_to(lobby_prof).as_posix() for p in lobby_prof.rglob("*") if p.is_file())
+                    plugins_after = sorted(p.relative_to(clean_reg_game).as_posix() for p in (clean_reg_game / "BepInEx").rglob("*") if p.is_file())
+                    self.assertEqual(maps_after, maps_before, "Rejected Steam host click modified shared profile")
+                    self.assertEqual(plugins_after, plugins_before, "Rejected Steam host click modified clean_reg_game")
+
+                    # Spec #4: When closed A owns the pending journal and selected clean copy B is STILL RUNNING,
+                    # Restore MUST check running profile consumers and refuse BEFORE moving any shared profile files!
+                    def running_only_clean_b(game_arg=None):
+                        if game_arg is None or Path(game_arg).resolve() == clean_reg_game.resolve():
+                            raise ValueError("Close Crusader, then try again. The game loads mods at startup.")
+
+                    with mock.patch.object(loader_lobby_sync, "require_closed", side_effect=running_only_clean_b):
+                        with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                            lobby_win.action({"action": "restore"})
+                        with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                            loader_lobby_sync.restore(f_lobby_install)
+                    self.assertTrue(loader_lobby_sync.session_file(f_lobby_install).is_file())
+                    self.assertTrue((lobby_prof / "CustomLords/Host Lord/Host Lord.lordjson").is_file())
+                    self.assertFalse(edited_lord_file.exists())
+
                     # Explicit --game <clean_reg_game> in ModLoader/app.py AND setup.py MUST ALSO protect the shared profile!
                     captured_windows.clear()
                     with mock.patch.object(loader_app, "LocalServer", CaptureServer), \
@@ -2663,24 +2713,51 @@ class GameApiTest(unittest.TestCase):
                     self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
                     self.assertFalse((lobby_prof / "CustomLords/Host Lord Two").exists())
 
-                    # (a5) Pre-existing overlapping REAL journals (simulating legacy/crash state where Copy A parked
-                    #      original lords -> Host Lord 1, and Copy B then parked Host Lord 1 -> Host Lord 2 without
-                    #      unwinding A, AND even with skewed mtime making A look newer than B and no active-sessions.json):
-                    #      Content-dependency LIFO ordering MUST restore B before A so true original lords survive!
+                    # (a5) Spec #1 — Authoritative overlap ordering on O -> P -> edited Q -> O:
+                    #      Session A parks original lord O and downloads P (sequence=1). Player edits P to Q.
+                    #      Session B parks Q and downloads O (exact same bytes as A's original O!) with sequence=2.
+                    #      Content hashing would falsely invert A/B; authoritative order MUST restore B first,
+                    #      then A second, leaving original O (NOT edited lobby version Q) active!
+                    host_p_lib = root / "HostPackP"
+                    host_p_game = make_install(host_p_lib)
+                    host_p_prof = root / "HostPackPProfile"
+                    (host_p_game / "BepInEx/plugins/HostP.dll").parent.mkdir(parents=True, exist_ok=True)
+                    (host_p_game / "BepInEx/plugins/HostP.dll").write_bytes(b"host-p")
+                    (host_p_prof / "CustomLords/The Copper Rider/The Copper Rider.lordjson").parent.mkdir(parents=True, exist_ok=True)
+                    (host_p_prof / "CustomLords/The Copper Rider/The Copper Rider.lordjson").write_bytes(b"lobby-version-P")
+
+                    host_o_lib = root / "HostPackO"
+                    host_o_game = make_install(host_o_lib)
+                    host_o_prof = root / "HostPackOProfile"
+                    (host_o_game / "BepInEx/plugins/HostO.dll").parent.mkdir(parents=True, exist_ok=True)
+                    (host_o_game / "BepInEx/plugins/HostO.dll").write_bytes(b"host-o")
+                    (host_o_prof / "CustomLords/The Copper Rider/The Copper Rider.lordjson").parent.mkdir(parents=True, exist_ok=True)
+                    (host_o_prof / "CustomLords/The Copper Rider/The Copper Rider.lordjson").write_bytes(b"player-edited-copper-rider")
+
+                    zip_p = root / "pack_p.zip"
+                    zip_o = root / "pack_o.zip"
                     with mock.patch.object(loader_lobby_sync, "require_closed"), \
                             mock.patch.object(loader_manager, "require_closed"):
-                        loader_lobby_sync.apply_pack(f_lobby_install, lobby_zip, sig)
+                        sig_p, _ = loader_lobby_sync.write_pack(loader_manager.Installation(host_p_game, host_p_prof), zip_p)
+                        sig_o, _ = loader_lobby_sync.write_pack(loader_manager.Installation(host_o_game, host_o_prof), zip_o)
+                        # Step 1: A parks O, installs P (sequence=1).
+                        loader_lobby_sync.apply_pack(f_lobby_install, zip_p, sig_p)
+                        self.assertEqual(edited_lord_file.read_bytes(), b"lobby-version-P")
+                        # Step 2: Player edits P -> Q in active profile.
+                        edited_lord_file.write_bytes(b"edited-lobby-version-Q")
+                        # Step 3: Simulate stacked Session B (sequence=2) parking Q and installing O.
                         a_session = loader_lobby_sync.session_file(f_lobby_install)
                         saved_a_session = a_session.read_bytes()
+                        a_rec = json.loads(saved_a_session)
                         a_session.unlink()
                         loader_lobby_sync.active_sessions_file(lobby_prof).unlink(missing_ok=True)
-                        # Now apply B on top of A's active lobby lords (simulating pre-fix B journal).
-                        loader_lobby_sync.apply_pack(reg_lobby_install, lobby2_zip, sig2)
-                    # Put A's real journal back with a NEWER mtime than B and remove active-sessions.json.
-                    a_session.write_bytes(saved_a_session)
+                        loader_lobby_sync.apply_pack(reg_lobby_install, zip_o, sig_o)
                     b_session = loader_lobby_sync.session_file(reg_lobby_install)
-                    b_mtime = b_session.stat().st_mtime
-                    os.utime(a_session, (b_mtime + 100, b_mtime + 100))
+                    b_rec = json.loads(b_session.read_bytes())
+                    b_rec["sequence"] = a_rec["sequence"] + 1
+                    b_rec["created_at_ns"] = a_rec["created_at_ns"] + 1000
+                    b_session.write_text(json.dumps(b_rec), encoding="utf-8")
+                    a_session.write_bytes(saved_a_session)
                     loader_lobby_sync.active_sessions_file(lobby_prof).unlink(missing_ok=True)
 
                     with mock.patch.dict(os.environ, {"USERPROFILE": str(lobby_prof_home)}), \
@@ -2689,36 +2766,160 @@ class GameApiTest(unittest.TestCase):
                             mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_lobby_lib):
                         ordered_pending = loader_lobby_sync.pending_lobby_games(f_lobby_install)
                         self.assertEqual(ordered_pending, [clean_reg_game.resolve(), f_lobby_game.resolve()])
-                        # Direct out-of-order restore_locked on older A MUST be rejected!
                         with self.assertRaisesRegex(ValueError, "newer lobby sync session"):
                             loader_lobby_sync.restore_locked(f_lobby_install)
-
-                        # Cold restart reports pending ambiguity, allows Import AND Restore my mods, and
-                        # Restore unwinds B FIRST then A SECOND so true original files survive on both copies!
                         captured_windows.clear()
                         with mock.patch.object(loader_app, "LocalServer", CaptureServer), \
                                 mock.patch.object(sys, "argv", ["app.py", "--no-browser"]), \
                                 mock.patch.object(sys, "stdout", io.StringIO()):
                             loader_app.main()
                         multi_lobby_win = captured_windows[0]
-                        self.assertIsNotNone(multi_lobby_win.selection_issue)
-                        self.assertIn("pending lobby sync session", multi_lobby_win.selection_issue)
-                        multi_state = multi_lobby_win.state()
-                        self.assertFalse(multi_state["valid"])
-                        self.assertTrue(multi_state["canRestore"])
-                        with self.assertRaises(ValueError):
-                            multi_lobby_win.action({"action": "enable", "key": "frontier-lords"})
+                        self.assertTrue(multi_lobby_win.state()["canRestore"])
                         with mock.patch.object(loader_lobby_sync, "require_closed"), \
                                 mock.patch.object(loader_manager, "require_closed"):
                             multi_lobby_win.action({"action": "restore"})
                     self.assertFalse(a_session.exists())
                     self.assertFalse(b_session.exists())
                     self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
-                    self.assertFalse((lobby_prof / "CustomLords/Host Lord").exists())
-                    self.assertFalse((lobby_prof / "CustomLords/Host Lord Two").exists())
                     self.assertEqual(reg_orig_plugin.read_bytes(), b"reg-original-plugin")
                     for fname in captain_setup.PLUGIN_FILES:
                         self.assertEqual((f_lobby_plugin / fname).read_bytes(), b"orig-frontier-" + fname.encode())
+
+                    # (a5b) Spec #1 — Legacy overlapping journals WITHOUT authoritative order (no sequence / created_at_ns / ledger):
+                    #       Restore my mods MUST stop BEFORE modifying any files, keeping BOTH backups and journals intact!
+                    with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                            mock.patch.object(loader_manager, "require_closed"):
+                        loader_lobby_sync.apply_pack(f_lobby_install, zip_p, sig_p)
+                        edited_lord_file.write_bytes(b"edited-lobby-version-Q")
+                        saved_a_legacy = json.loads(a_session.read_bytes())
+                        saved_a_legacy.pop("sequence", None)
+                        saved_a_legacy.pop("created_at_ns", None)
+                        a_session.unlink()
+                        loader_lobby_sync.active_sessions_file(lobby_prof).unlink(missing_ok=True)
+                        loader_lobby_sync.apply_pack(reg_lobby_install, zip_o, sig_o)
+                    saved_b_legacy = json.loads(b_session.read_bytes())
+                    saved_b_legacy.pop("sequence", None)
+                    saved_b_legacy.pop("created_at_ns", None)
+                    a_session.write_text(json.dumps(saved_a_legacy), encoding="utf-8")
+                    b_session.write_text(json.dumps(saved_b_legacy), encoding="utf-8")
+                    loader_lobby_sync.active_sessions_file(lobby_prof).unlink(missing_ok=True)
+
+                    a_before_lord = lobby_prof / loader_lobby_sync.SYNC / "sessions" / saved_a_legacy["token"] / "before/The Copper Rider/The Copper Rider.lordjson"
+                    b_before_lord = lobby_prof / loader_lobby_sync.SYNC / "sessions" / saved_b_legacy["token"] / "before/The Copper Rider/The Copper Rider.lordjson"
+                    self.assertEqual(a_before_lord.read_bytes(), b"player-edited-copper-rider")
+                    self.assertEqual(b_before_lord.read_bytes(), b"edited-lobby-version-Q")
+                    with mock.patch.dict(os.environ, {"USERPROFILE": str(lobby_prof_home)}), \
+                            mock.patch.object(shared_game, "_steam_registry_roots", return_value=[clean_reg_lib]), \
+                            mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                            mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_lobby_lib):
+                        captured_windows.clear()
+                        with mock.patch.object(loader_app, "LocalServer", CaptureServer), \
+                                mock.patch.object(sys, "argv", ["app.py", "--no-browser"]), \
+                                mock.patch.object(sys, "stdout", io.StringIO()):
+                            loader_app.main()
+                        ambig_legacy_win = captured_windows[0]
+                        self.assertIn("cannot be ordered safely", ambig_legacy_win.selection_issue)
+                        with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                                mock.patch.object(loader_manager, "require_closed"):
+                            with self.assertRaisesRegex(ValueError, "cannot be ordered safely"):
+                                ambig_legacy_win.action({"action": "restore"})
+                        # Both journals and both backups MUST remain completely untouched!
+                        self.assertTrue(a_session.is_file())
+                        self.assertTrue(b_session.is_file())
+                        self.assertEqual(a_before_lord.read_bytes(), b"player-edited-copper-rider")
+                        self.assertEqual(b_before_lord.read_bytes(), b"edited-lobby-version-Q")
+                        # Cleanly unwind manually in B -> A order for subsequent subtests.
+                        b_session.write_text(json.dumps(dict(saved_b_legacy, sequence=2)), encoding="utf-8")
+                        a_session.write_text(json.dumps(dict(saved_a_legacy, sequence=1)), encoding="utf-8")
+                        with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                                mock.patch.object(loader_manager, "require_closed"):
+                            ambig_legacy_win.action({"action": "restore"})
+                    self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
+
+                    # (a6) Spec #3a — Unavailable / disconnected removable drive MUST keep the pending profile
+                    #      protected, preserve its ledger entry, report the needed folder, and recover once reconnected!
+                    removable_mount = root / "RemovableDriveMounted"
+                    removable_offline = root / "RemovableDriveOffline"
+                    rem_game = make_install(removable_mount)
+                    rem_plugin = rem_game / "BepInEx/plugins/RemOrig.dll"
+                    rem_plugin.parent.mkdir(parents=True, exist_ok=True)
+                    rem_plugin.write_bytes(b"rem-orig")
+                    rem_install = loader_manager.Installation(rem_game, lobby_prof)
+                    with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                            mock.patch.object(loader_manager, "require_closed"):
+                        loader_lobby_sync.apply_pack(rem_install, lobby_zip, sig)
+                    # Unplug removable drive.
+                    removable_mount.rename(removable_offline)
+                    try:
+                        with mock.patch.dict(os.environ, {"USERPROFILE": str(lobby_prof_home)}), \
+                                mock.patch.object(shared_game, "_steam_registry_roots", return_value=[clean_reg_lib]), \
+                                mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                                mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_lobby_lib), \
+                                mock.patch.object(loader_lobby_sync, "require_closed"), \
+                                mock.patch.object(loader_manager, "require_closed"), \
+                                mock.patch.object(loader_manager, "NATIVE_SHA256", native_hash):
+                            offline_win = loader_app.LibraryWindow(reg_lobby_install)
+                            off_state = offline_win.state()
+                            self.assertTrue(off_state["canRestore"])
+                            self.assertTrue(any(str(rem_game.resolve()) in m for m in off_state["issues"]), off_state["issues"])
+                            with self.assertRaisesRegex(ValueError, "Reconnect or make available"):
+                                offline_win.action({"action": "enable", "key": "frontier-lords"})
+                            with self.assertRaisesRegex(ValueError, "Reconnect or make available"):
+                                offline_win.action({"action": "launch"})
+                            with self.assertRaisesRegex(ValueError, "Reconnect or make available"):
+                                offline_win.action({"action": "restore"})
+                            with self.assertRaisesRegex(ValueError, "Reconnect or make available"):
+                                loader_lobby_sync.apply_pack(reg_lobby_install, lobby2_zip, sig2)
+                            self.assertTrue(loader_lobby_sync.active_sessions_file(lobby_prof).is_file())
+                    finally:
+                        if removable_offline.exists() and not removable_mount.exists():
+                            removable_offline.rename(removable_mount)
+                    # Reconnect drive -> Restore my mods recovers cleanly!
+                    with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                            mock.patch.object(loader_manager, "require_closed"):
+                        loader_app.LibraryWindow(reg_lobby_install).action({"action": "restore"})
+                    self.assertEqual(rem_plugin.read_bytes(), b"rem-orig")
+                    self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
+                    self.assertFalse(loader_lobby_sync.active_sessions_file(lobby_prof).exists())
+
+                    # (a7) Spec #3b — Visible legacy journal in a manually selected folder OUTSIDE Steam discovery
+                    #      MUST survive a Game folder switch to clean_reg_game and keep the profile protected!
+                    manual_outside_root = root / "ManualOutsideSteam"
+                    manual_game = make_install(manual_outside_root)
+                    manual_plugin = manual_game / "BepInEx/plugins/ManualOrig.dll"
+                    manual_plugin.parent.mkdir(parents=True, exist_ok=True)
+                    manual_plugin.write_bytes(b"manual-orig")
+                    manual_install = loader_manager.Installation(manual_game, lobby_prof)
+                    with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                            mock.patch.object(loader_manager, "require_closed"):
+                        loader_lobby_sync.apply_pack(manual_install, lobby_zip, sig)
+                    # Convert to legacy journal (strip sequence/created_at_ns and delete active-sessions.json).
+                    m_sess = loader_lobby_sync.session_file(manual_install)
+                    m_rec = json.loads(m_sess.read_bytes())
+                    m_rec.pop("sequence", None)
+                    m_rec.pop("created_at_ns", None)
+                    m_sess.write_text(json.dumps(m_rec), encoding="utf-8")
+                    loader_lobby_sync.active_sessions_file(lobby_prof).unlink(missing_ok=True)
+
+                    with mock.patch.dict(os.environ, {"USERPROFILE": str(lobby_prof_home)}), \
+                            mock.patch.object(shared_game, "_steam_registry_roots", return_value=[clean_reg_lib]), \
+                            mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                            mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_lobby_lib), \
+                            mock.patch.object(loader_lobby_sync, "require_closed"), \
+                            mock.patch.object(loader_manager, "require_closed"), \
+                            mock.patch.object(loader_manager, "NATIVE_SHA256", native_hash):
+                        # Open Mod Loader on manual_game, then switch Game folder to clean_reg_game.
+                        manual_win = loader_app.LibraryWindow(manual_install)
+                        manual_win.action({"action": "folder", "path": str(clean_reg_game)})
+                        sw_state = manual_win.state()
+                        self.assertTrue(sw_state["canRestore"], "Switching away from manual legacy journal lost Restore")
+                        self.assertTrue(any(str(manual_game.resolve()) in m for m in sw_state["issues"]), sw_state["issues"])
+                        with self.assertRaisesRegex(ValueError, "Restore your own mods"):
+                            manual_win.action({"action": "enable", "key": "frontier-lords"})
+                        manual_win.action({"action": "restore"})
+                    self.assertFalse(m_sess.exists())
+                    self.assertEqual(manual_plugin.read_bytes(), b"manual-orig")
+                    self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
                 finally:
                     reg_orig_plugin.unlink(missing_ok=True)
                     loader_lobby_sync.session_file(f_lobby_install).unlink(missing_ok=True)
