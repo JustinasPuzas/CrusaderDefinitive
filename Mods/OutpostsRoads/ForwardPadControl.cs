@@ -344,6 +344,62 @@ internal static class ForwardPadControl
     internal const int MinNearTowerStone = 10;
     internal const int MinNearHovelWood = 6;
 
+    internal static bool CanAttemptNearHovel(SupplyReport supply, StockSnapshot current, out string gateReason)
+    {
+        if (supply == null) {
+            gateReason = "missing supply report before near-hovel";
+            return false;
+        }
+        if (!supply.QuietAfterSupply) {
+            gateReason = "stocks did not stabilize after supply";
+            return false;
+        }
+        int minWood = Math.Max(supply.MinWood, ForwardPadSupply.DefaultMinWood);
+        if (!supply.FundedWood || current == null || current.Wood < minWood) {
+            gateReason = String.Format("native wood supply did not reach target ({0} < {1})",
+                current != null ? current.Wood : 0, minWood);
+            return false;
+        }
+        gateReason = null;
+        return true;
+    }
+
+    internal static bool CanAttemptNearTower(SupplyReport supply, StockSnapshot current, out string gateReason)
+    {
+        if (supply == null) {
+            gateReason = "missing supply report before near-tower";
+            return false;
+        }
+        if (!supply.QuietAfterSupply) {
+            gateReason = "stocks did not stabilize after supply";
+            return false;
+        }
+        int targetStone = Math.Max(supply.TargetStone, ForwardPadSupply.DefaultTargetStone);
+        if (!supply.Funded || !supply.FundedStone || current == null || current.Stone < targetStone) {
+            gateReason = String.Format("native stone supply did not reach target ({0} < {1})",
+                current != null ? current.Stone : 0, targetStone);
+            return false;
+        }
+        gateReason = null;
+        return true;
+    }
+
+    internal static bool CanCompareForwardTower(
+        ControlCheck nearTowerControl,
+        bool forwardHovelSubmitted,
+        StockSnapshot currentStock,
+        out string gateReason)
+    {
+        if (!CanCompareForward(nearTowerControl, currentStock, PaidResource.Stone, out gateReason))
+            return false;
+        if (!forwardHovelSubmitted) {
+            gateReason = "forward-hovel was not submitted before forward-tower";
+            return false;
+        }
+        gateReason = null;
+        return true;
+    }
+
     internal static ControlCheck VerifyControl(
         int seat,
         int expectedType,

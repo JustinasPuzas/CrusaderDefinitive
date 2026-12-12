@@ -17,9 +17,9 @@ from native_fixture import (
 )
 
 
-def placement(seat, role, kind, site, cost, building_id):
-    before = {"Gold": 100, "Wood": 50, "Stone": 40, "Clock": 300}
-    after = {**before, "Clock": 312}
+def placement(seat, role, kind, site, cost, building_id, request_tick=300, clock=300):
+    before = {"Gold": 100, "Wood": 50, "Stone": 40, "Clock": clock}
+    after = {**before, "Clock": clock + 12}
     after["Wood" if kind == "hovel" else "Stone"] -= cost
     building_type = 1 if kind == "hovel" else 74
     building = {"Id": building_id, "Owner": seat, "Type": building_type, "X": site[0], "Y": site[1]}
@@ -29,8 +29,9 @@ def placement(seat, role, kind, site, cost, building_id):
         else [site]
     )
     return {"Role": role, "Name": kind, "Seat": seat, "ExpectedType": building_type, "Requested": site,
-            "Submitted": True, "Pad": {"Blocked": 0, "Elevation": 8}, "TroopsWithin12": [],
-            "IdleBefore": {**before, "Clock": 288}, "Before": before, "After": after,
+            "RequestTick": request_tick, "Submitted": True,
+            "Pad": {"Blocked": 0, "Elevation": 8}, "TroopsWithin12": [],
+            "IdleBefore": {**before, "Clock": clock - 12}, "Before": before, "After": after,
             "Building": building, "Observed": [building], "Footprint": footprint}
 
 
@@ -82,6 +83,40 @@ class Observations(unittest.TestCase):
         }
         self.assertFalse(paid(after_drift))
 
+        # Fixed structure type (74) and acting seat binding cannot be spoofed by mutating placement fields.
+        spoofed_type = {
+            **control,
+            "ExpectedType": 26,
+            "Building": {**control["Building"], "Type": 26},
+            "Observed": [{**control["Building"], "Type": 26}],
+        }
+        self.assertFalse(paid(spoofed_type, seat=2, kind="tower"))
+        self.assertFalse(paid(spoofed_type))
+
+        spoofed_seat = {
+            **control,
+            "Seat": 1,
+            "Building": {**control["Building"], "Owner": 1},
+            "Observed": [{**control["Building"], "Owner": 1}],
+        }
+        self.assertFalse(paid(spoofed_seat, seat=2, kind="tower"))
+
+    def test_blocked_pad_or_stalled_idle_clock_cannot_produce_clean_rejection(self):
+        control = placement(2, "near-tower", "tower", [456, 382], 10, 2, request_tick=300, clock=300)
+        rejected = {
+            **placement(2, "forward-tower", "tower", [400, 389], 0, 4, request_tick=360, clock=360),
+            "Building": None,
+            "Observed": [],
+            "Footprint": None,
+        }
+        self.assertEqual(assess(control, rejected, seat=2, kind="tower"), "rejected on this pad without debit")
+
+        blocked_pad = {**rejected, "Pad": {"Blocked": 1, "Elevation": 8}}
+        self.assertTrue(assess(control, blocked_pad, seat=2, kind="tower").startswith("inconclusive:"))
+
+        stalled_idle = {**rejected, "IdleBefore": {**rejected["Before"]}}
+        self.assertTrue(assess(control, stalled_idle, seat=2, kind="tower").startswith("inconclusive:"))
+
     def test_route_validates_actual_travel_in_order(self):
         orchard, granary = {"X": 400, "Y": 432}, {"X": 340, "Y": 429}
         route = {"Completed": True, "Serial": 5, "Samples": [[40, 400, 432], [52, 370, 430], [60, 344, 429]]}
@@ -104,12 +139,22 @@ class PairReports(unittest.TestCase):
                 save_json(directory / "game-terrain.json",
                           {"forwardHovel": {"Point": [400, 409]}, "forwardTower": {"Point": [400, 389]}})
             orders = [
-                placement(seat, "near-hovel", "hovel", [340 if seat == 1 else 460, 415], 6, 1),
-                placement(seat, "near-tower", "tower", [340 if seat == 1 else 460, 380], 10, 2),
-                placement(seat, "forward-hovel", "hovel", [400, 409], 6, 3),
-                placement(seat, "forward-tower", "tower", [400, 389], 10, 4),
-                {"Role": "route-orchard", "Building": {"Id": 5, "Owner": seat, "Type": 32, "X": 400, "Y": 432}},
-                {"Role": "route-granary", "Building": {"Id": 6, "Owner": seat, "Type": 19, "X": 340, "Y": 429}},
+                placement(seat, "near-hovel", "hovel", [340 if seat == 1 else 460, 415], 6, 1,
+                          request_tick=300, clock=300),
+                placement(seat, "near-tower", "tower", [340 if seat == 1 else 460, 380], 10, 2,
+                          request_tick=330, clock=330),
+                placement(seat, "forward-hovel", "hovel", [400, 409], 6, 3,
+                          request_tick=360, clock=360),
+                placement(seat, "forward-tower", "tower", [400, 389], 10, 4,
+                          request_tick=390, clock=390),
+                {"Role": "route-orchard", "Name": "orchard", "Seat": seat, "ExpectedType": 32,
+                 "Submitted": True, "RequestTick": 420,
+                 "Building": {"Id": 5, "Owner": seat, "Type": 32, "X": 400, "Y": 432},
+                 "Observed": [{"Id": 5, "Owner": seat, "Type": 32, "X": 400, "Y": 432}]},
+                {"Role": "route-granary", "Name": "granary", "Seat": seat, "ExpectedType": 19,
+                 "Submitted": True, "RequestTick": 450,
+                 "Building": {"Id": 6, "Owner": seat, "Type": 19, "X": 340, "Y": 429},
+                 "Observed": [{"Id": 6, "Owner": seat, "Type": 19, "X": 340, "Y": 429}]},
             ]
             shared = {"actingSeat": seat, "finalTick": 900, "clock": 901}
             supply = {
@@ -125,16 +170,17 @@ class PairReports(unittest.TestCase):
                 "StoneBuyOrders": 6,
                 "ClearedGoods": {"Wood": 155},
                 "Before": {"Gold": 10000, "Wood": 192, "Stone": 0, "Clock": 250},
-                "After": {"Gold": 10200, "Wood": 32, "Stone": 30, "Clock": 760},
+                "After": {"Gold": 10200, "Wood": 32, "Stone": 30, "Clock": 280},
                 "FailureReason": None,
             }
+            all_buildings = [p["Building"] for p in orders]
             save_json(actor / f"seat-{seat}.json", {**shared, "seed": 615, "width": 800,
                       "seat": seat, "playerID": seat, "quietStock": True, "supply": supply,
-                      "placements": orders,
+                      "placements": orders, "buildings": all_buildings,
                       "route": {"Completed": True, "Serial": 100 + seat,
                                 "Samples": [[523, 400, 432], [564, 370, 430], [631, 344, 429]]}})
             save_json(peer / "replica.json", {**shared, "seat": 3 - seat, "playerID": 3 - seat,
-                      "buildings": [p["Building"] for p in orders]})
+                      "buildings": all_buildings})
 
     def test_two_independently_bound_seats_and_replica_readback(self):
         result = read_results(self.folder)
@@ -172,7 +218,11 @@ class PairReports(unittest.TestCase):
 
     def test_gated_forward_tower_records_inconclusive_without_submission(self):
         path = self.folder / "acting-2/local-2/seat-2.json"
+        replica_path = self.folder / "acting-2/local-1/replica.json"
         payload = read_json(path)
+        payload["supply"]["FundedStone"] = False
+        payload["supply"]["Funded"] = False
+        payload["supply"]["After"]["Stone"] = 0
         near_tower = next(p for p in payload["placements"] if p["Role"] == "near-tower")
         near_tower["Submitted"] = False
         near_tower["GateReason"] = "insufficient native stone after supply"
@@ -191,14 +241,141 @@ class PairReports(unittest.TestCase):
         fwd_tower["Building"] = None
         fwd_tower["Observed"] = []
         fwd_tower["Footprint"] = None
+        remaining = [p["Building"] for p in payload["placements"] if p.get("Building")]
+        payload["buildings"] = remaining
         save_json(path, payload)
+        replica = read_json(replica_path)
+        replica["buildings"] = remaining
+        save_json(replica_path, replica)
         result = read_results(self.folder)
         seat2 = result[1]
         self.assertFalse(seat2["controls"]["tower"]["passed"])
         self.assertEqual(seat2["controls"]["tower"]["stoneBefore"], 0)
-        self.assertIn("near-home", seat2["forward"]["tower"])
+        self.assertTrue(seat2["forward"]["tower"].startswith("inconclusive:"))
         self.assertFalse(seat2["forwardDetails"]["tower"]["submitted"])
         self.assertIn("near-home control", seat2["forwardDetails"]["tower"]["gateReason"])
+
+    def test_forward_tower_requires_submitted_forward_hovel(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        replica_path = self.folder / "acting-1/local-2/replica.json"
+        payload = read_json(path)
+        fwd_hovel = next(p for p in payload["placements"] if p["Role"] == "forward-hovel")
+        fwd_hovel["Submitted"] = False
+        fwd_hovel["GateReason"] = "withheld"
+        fwd_hovel["Building"] = None
+        fwd_hovel["Observed"] = []
+        fwd_hovel["Footprint"] = None
+        remaining = [p["Building"] for p in payload["placements"] if p.get("Building")]
+        payload["buildings"] = remaining
+        save_json(path, payload)
+        replica = read_json(replica_path)
+        replica["buildings"] = remaining
+        save_json(replica_path, replica)
+        with self.assertRaisesRegex(ValueError, "earlier submitted forward hovel"):
+            read_results(self.folder)
+
+    def test_near_tower_must_precede_forward_tower(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        payload = read_json(path)
+        for p in payload["placements"]:
+            if p["Role"] == "near-tower":
+                p["RequestTick"] = 410
+            elif p["Role"] == "forward-tower":
+                p["RequestTick"] = 390
+        save_json(path, payload)
+        with self.assertRaisesRegex(ValueError, "Near-home tower control must precede forward tower"):
+            read_results(self.folder)
+
+    def test_failed_near_control_with_submitted_tower_rejected_even_when_not_quiet(self):
+        path = self.folder / "acting-2/local-2/seat-2.json"
+        replica_path = self.folder / "acting-2/local-1/replica.json"
+        payload = read_json(path)
+        payload["quietStock"] = False
+        near_tower = next(p for p in payload["placements"] if p["Role"] == "near-tower")
+        near_tower["Building"] = None
+        near_tower["Observed"] = []
+        near_tower["Footprint"] = None
+        near_tower["After"] = {**near_tower["Before"], "Clock": near_tower["Before"]["Clock"] + 12}
+        remaining = [p["Building"] for p in payload["placements"] if p.get("Building")]
+        payload["buildings"] = remaining
+        save_json(path, payload)
+        replica = read_json(replica_path)
+        replica["buildings"] = remaining
+        save_json(replica_path, replica)
+        with self.assertRaisesRegex(ValueError, "without a passing near-home tower control"):
+            read_results(self.folder)
+
+    def test_unfunded_stone_supply_rejects_submitted_tower(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        payload = read_json(path)
+        payload["supply"]["FundedStone"] = False
+        payload["supply"]["Funded"] = False
+        payload["supply"]["After"]["Stone"] = 20
+        save_json(path, payload)
+        with self.assertRaisesRegex(ValueError, "funded native stone supply"):
+            read_results(self.folder)
+
+    def test_missing_supply_record_rejects_submitted_tower(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        payload = read_json(path)
+        payload.pop("supply", None)
+        save_json(path, payload)
+        with self.assertRaisesRegex(ValueError, "funded native stone supply|funded native wood supply"):
+            read_results(self.folder)
+
+    def test_underfunded_forward_tower_submission_below_control_cost_is_rejected(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        payload = read_json(path)
+        fwd_tower = next(p for p in payload["placements"] if p["Role"] == "forward-tower")
+        fwd_tower["IdleBefore"]["Stone"] = 9
+        fwd_tower["Before"]["Stone"] = 9
+        fwd_tower["After"]["Stone"] = 9
+        save_json(path, payload)
+        with self.assertRaisesRegex(ValueError, "underfunded"):
+            read_results(self.folder)
+
+    def test_spoofed_owner_and_replica_on_tower_is_rejected(self):
+        path = self.folder / "acting-2/local-2/seat-2.json"
+        replica_path = self.folder / "acting-2/local-1/replica.json"
+        payload = read_json(path)
+        replica = read_json(replica_path)
+        for p in payload["placements"]:
+            if p["Role"] == "near-tower":
+                p["Seat"] = 1
+                p["Building"]["Owner"] = 1
+                p["Observed"][0]["Owner"] = 1
+        payload["buildings"] = [p["Building"] for p in payload["placements"]]
+        replica["buildings"] = payload["buildings"]
+        save_json(path, payload)
+        save_json(replica_path, replica)
+        with self.assertRaisesRegex(ValueError, "acting seat"):
+            read_results(self.folder)
+
+    def test_spoofed_structure_type_on_tower_is_rejected(self):
+        path = self.folder / "acting-2/local-2/seat-2.json"
+        replica_path = self.folder / "acting-2/local-1/replica.json"
+        payload = read_json(path)
+        replica = read_json(replica_path)
+        for p in payload["placements"]:
+            if p["Role"] == "near-tower":
+                p["ExpectedType"] = 26
+                p["Building"]["Type"] = 26
+                p["Observed"][0]["Type"] = 26
+        payload["buildings"] = [p["Building"] for p in payload["placements"]]
+        replica["buildings"] = payload["buildings"]
+        save_json(path, payload)
+        save_json(replica_path, replica)
+        with self.assertRaisesRegex(ValueError, "structure type|ExpectedType|tower"):
+            read_results(self.folder)
+
+    def test_unexpected_observed_structure_must_reconcile_with_replica(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        payload = read_json(path)
+        fwd_tower = next(p for p in payload["placements"] if p["Role"] == "forward-tower")
+        fwd_tower["Observed"].append({"Id": 77, "Owner": 2, "Type": 74, "X": 400, "Y": 389})
+        save_json(path, payload)
+        with self.assertRaisesRegex(ValueError, "missing on the other replica"):
+            read_results(self.folder)
 
     def test_supply_building_missing_on_replica_is_caught(self):
         path = self.folder / "acting-1/local-1/seat-1.json"
@@ -210,6 +387,7 @@ class PairReports(unittest.TestCase):
             "ExpectedType": 26,
             "Submitted": True,
             "Building": {"Id": 99, "Owner": 1, "Type": 26, "X": 328, "Y": 396},
+            "Observed": [{"Id": 99, "Owner": 1, "Type": 26, "X": 328, "Y": 396}],
             "Footprint": [[328, 396]],
         })
         save_json(path, payload)
@@ -221,11 +399,11 @@ class PairReports(unittest.TestCase):
         payload = read_json(path)
         for p in payload["placements"]:
             if p["Role"] == "forward-hovel":
-                p["RequestTick"] = 700
+                p["RequestTick"] = 410
             elif p["Role"] == "forward-tower":
-                p["RequestTick"] = 650
+                p["RequestTick"] = 390
         save_json(path, payload)
-        with self.assertRaisesRegex(ValueError, "Forward hovel must precede forward tower"):
+        with self.assertRaisesRegex(ValueError, "Forward hovel must precede forward tower|earlier submitted forward hovel"):
             read_results(self.folder)
 
     def test_seat_two_rebinding_is_rejected(self):
@@ -250,20 +428,68 @@ class PairReports(unittest.TestCase):
 
 
 class FrozenBuild(unittest.TestCase):
+    def _mock_data_dir(self, root):
+        data = root / "Game_Data"
+        (data / "Plugins/x86_64").mkdir(parents=True)
+        (data / "Managed").mkdir(parents=True)
+        engine = data / "Plugins/x86_64/CrusaderDE.dll"
+        engine.write_bytes(b"mock-native-engine")
+        for name in native_fixture.MANAGED:
+            (data / "Managed" / f"{name}.dll").write_bytes(f"mock-{name}".encode("ascii"))
+        return data, engine
+
     def test_frozen_artifact_and_inputs_are_checked_before_use(self):
         with tempfile.TemporaryDirectory(prefix="forward-pad-freeze-") as tmp:
-            frozen = Path(tmp)
+            root = Path(tmp)
+            data, engine = self._mock_data_dir(root)
+            frozen = root / "frozen"
+            frozen.mkdir()
             exe = frozen / "ForwardPadProbe.exe"
             exe.write_bytes(b"unexecutable mock")
-            script = Path(native_fixture.__file__).resolve()
-            save_json(frozen / "build.json", {"inputs": {str(script): digest(script)}, "executable": digest(exe)})
-            output = frozen / "output"
+            expected = native_fixture.expected_inputs(data)
+            manifest = {
+                "inputs": {str(path): digest(path) for path in expected},
+                "executable": digest(exe),
+            }
+            save_json(frozen / "build.json", manifest)
+
+            output = root / "output"
             output.mkdir()
-            copy, _ = copy_frozen_fixture(frozen, output)
+            copy, _, bound_data = copy_frozen_fixture(frozen, output, data, expected_engine_sha=digest(engine))
             self.assertEqual(copy.read_bytes(), b"unexecutable mock")
+            self.assertEqual(bound_data, data.resolve())
+
+            # Removing ForwardPadControl.cs from build.json must fail.
+            trimmed = {
+                "inputs": {k: v for k, v in manifest["inputs"].items() if not k.endswith("ForwardPadControl.cs")},
+                "executable": manifest["executable"],
+            }
+            save_json(frozen / "build.json", trimmed)
+            out_missing = root / "out-missing"
+            out_missing.mkdir()
+            with self.assertRaisesRegex(ValueError, "missing required inputs"):
+                copy_frozen_fixture(frozen, out_missing, data, expected_engine_sha=digest(engine))
+
+            # Restoring manifest but running against a different game data directory must fail.
+            save_json(frozen / "build.json", manifest)
+            other_data, _ = self._mock_data_dir(root / "other")
+            out_other = root / "out-other"
+            out_other.mkdir()
+            with self.assertRaisesRegex(ValueError, "missing required inputs|runtime paths"):
+                copy_frozen_fixture(frozen, out_other, other_data, expected_engine_sha=digest(engine))
+
+            # Engine SHA mismatch against pinned DE 2.8.2 hash must fail.
+            out_engine = root / "out-engine"
+            out_engine.mkdir()
+            with self.assertRaisesRegex(ValueError, "supported DE 2.8.2"):
+                copy_frozen_fixture(frozen, out_engine, data)
+
+            # Mutated executable must fail.
             exe.write_bytes(b"changed")
+            out_changed = root / "out-changed"
+            out_changed.mkdir()
             with self.assertRaisesRegex(ValueError, "has changed"):
-                copy_frozen_fixture(frozen, output)
+                copy_frozen_fixture(frozen, out_changed, data, expected_engine_sha=digest(engine))
 
     def test_fixture_sources_track_control_module(self):
         names = [p.name for p in native_fixture.fixture_sources()]

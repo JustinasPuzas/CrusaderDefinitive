@@ -205,10 +205,11 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             placement.Submitted = true;
             Advance(BuildTicks);
             placement.After = ReadStock();
-            var observed = Board.Buildings().Where(b => !beforeIds.Contains(b.Id) && b.Type == placement.ExpectedType &&
+            var observed = Board.Buildings().Where(b => !beforeIds.Contains(b.Id) &&
                 Distance(x, y, b.X, b.Y) <= 5).ToArray();
             placement.Observed = observed;
-            placement.Building = observed.SingleOrDefault(b => b.Owner == Seat);
+            var matching = observed.Where(b => b.Owner == Seat && b.Type == placement.ExpectedType).ToArray();
+            placement.Building = matching.Length == 1 && observed.Length == 1 ? matching[0] : null;
             if (placement.Building != null)
                 placement.Footprint = Footprint(placement.Building);
             return placement;
@@ -534,42 +535,46 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             quietStock = supply.QuietAfterSupply;
 
             if (quietStock) {
-                Placement nearHovel = match.ReadStock().Wood >= ForwardPadControl.MinNearHovelWood
+                string nearHovelGate = null;
+                Placement nearHovel = ForwardPadControl.CanAttemptNearHovel(supply, match.ReadStock(), out nearHovelGate)
                     ? match.Place("hovel", "near-hovel", hovels[index].Point)
-                    : match.Gated("hovel", "near-hovel", hovels[index].Point,
-                        "insufficient native wood after supply");
+                    : match.Gated("hovel", "near-hovel", hovels[index].Point, nearHovelGate);
                 nearHovelControl = VerifyControl(nearHovel, PaidResource.Wood);
 
-                Placement nearTower = match.ReadStock().Stone >= ForwardPadControl.MinNearTowerStone
+                string nearTowerGate = null;
+                Placement nearTower = ForwardPadControl.CanAttemptNearTower(supply, match.ReadStock(), out nearTowerGate)
                     ? match.Place("tower", "near-tower", towers[index].Point)
-                    : match.Gated("tower", "near-tower", towers[index].Point,
-                        "insufficient native stone after supply");
+                    : match.Gated("tower", "near-tower", towers[index].Point, nearTowerGate);
                 nearTowerControl = VerifyControl(nearTower, PaidResource.Stone);
 
+                bool topUpReady = true;
                 if (nearTowerControl.Passed && match.ReadStock().Stone < nearTowerControl.StoneDebit) {
                     towerTopUp = ForwardPadSupply.TopUpStone(
                         supplyPort, nearTowerControl.StoneDebit, supply.MarketPlaced);
                     quietStock = towerTopUp.QuietAfterSupply;
+                    topUpReady = towerTopUp.Funded && towerTopUp.FundedStone && towerTopUp.QuietAfterSupply;
                 }
 
                 // The central hovel comes before the tower in both fresh matches.
                 string hovelGate = null;
-                if (quietStock && ForwardPadControl.CanCompareForward(
-                    nearHovelControl, match.ReadStock(), PaidResource.Wood, out hovelGate)) {
-                    match.Place("hovel", "forward-hovel", ForwardHovel);
-                } else {
-                    match.Gated("hovel", "forward-hovel", ForwardHovel,
+                Placement forwardHovelPlacement = (quietStock && ForwardPadControl.CanCompareForward(
+                    nearHovelControl, match.ReadStock(), PaidResource.Wood, out hovelGate))
+                    ? match.Place("hovel", "forward-hovel", ForwardHovel)
+                    : match.Gated("hovel", "forward-hovel", ForwardHovel,
                         quietStock ? hovelGate : "stocks did not stabilize before forward-hovel");
-                }
 
-                // Compare the forward tower pad only after the near-home tower control passes.
+                // Compare the forward tower pad only after funded stone, a passing near-home
+                // tower control, and an earlier submitted forward hovel.
                 string towerGate = null;
-                if (quietStock && ForwardPadControl.CanCompareForward(
-                    nearTowerControl, match.ReadStock(), PaidResource.Stone, out towerGate)) {
+                if (quietStock && topUpReady && ForwardPadControl.CanCompareForwardTower(
+                    nearTowerControl, forwardHovelPlacement.Submitted, match.ReadStock(), out towerGate)) {
                     match.Place("tower", "forward-tower", ForwardTower);
                 } else {
-                    match.Gated("tower", "forward-tower", ForwardTower,
-                        quietStock ? towerGate : "stocks did not stabilize before forward-tower");
+                    string reason = !quietStock ? "stocks did not stabilize before forward-tower"
+                        : !topUpReady ? (towerTopUp != null && !String.IsNullOrEmpty(towerTopUp.FailureReason)
+                            ? towerTopUp.FailureReason : "stone top-up did not fund forward-tower")
+                        : towerGate;
+                    match.Gated("tower", "forward-tower", ForwardTower, reason);
                 }
 
                 if (quietStock) {

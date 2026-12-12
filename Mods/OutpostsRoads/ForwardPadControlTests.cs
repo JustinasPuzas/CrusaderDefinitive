@@ -159,10 +159,12 @@ internal static class ForwardPadControlTests
         TestUnfundedStoneReportsFailureAndStops();
         TestStallGuardStopsUnresponsiveSell();
         TestTopUpStoneWhenNearTowerCostExceedsRemainder();
+        TestCanAttemptNearControlsRequiresFundedSupply();
         TestVerifyControlRequiresStoneDebitAndOwnership();
         TestCanCompareForwardGatesOnControlAndRemainingStone();
+        TestCanCompareForwardTowerRequiresSubmittedForwardHovel();
         TestAdjacentStockpileCandidatesAvoidReservedPads();
-        Console.WriteLine("All 10 ForwardPadControl pure-C# checks passed.");
+        Console.WriteLine("All 12 ForwardPadControl pure-C# checks passed.");
         return 0;
     }
 
@@ -252,6 +254,61 @@ internal static class ForwardPadControlTests
         var report = ForwardPadSupply.TopUpStone(port, 15, true);
         Require(report.Funded && report.After.Stone >= 15, "Expected stone top-up to reach 15.");
         Require(report.QuietAfterSupply, "Expected quiet stock wait after top-up.");
+    }
+
+    private static void TestCanAttemptNearControlsRequiresFundedSupply()
+    {
+        var underfundedStone = new SupplyReport {
+            TargetStone = 30,
+            MinWood = 30,
+            QuietAfterSupply = true,
+            FundedWood = true,
+            FundedStone = false,
+            Funded = false,
+            After = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 500 }
+        };
+        string reason;
+        Require(!ForwardPadControl.CanAttemptNearTower(underfundedStone, underfundedStone.After, out reason)
+            && reason.Contains("stone"),
+            "Near tower must be gated when stone supply did not reach target even if >= 10.");
+        Require(ForwardPadControl.CanAttemptNearHovel(underfundedStone, underfundedStone.After, out reason)
+            && reason == null,
+            "Near hovel may proceed when wood supply reached target and stocks are quiet.");
+
+        var fullyFunded = new SupplyReport {
+            TargetStone = 30,
+            MinWood = 30,
+            QuietAfterSupply = true,
+            FundedWood = true,
+            FundedStone = true,
+            Funded = true,
+            After = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500 }
+        };
+        Require(ForwardPadControl.CanAttemptNearTower(fullyFunded, fullyFunded.After, out reason) && reason == null,
+            "Near tower should proceed when stone supply reached target and stocks are quiet.");
+
+        var belowTargetCurrent = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 25, Clock = 520 };
+        Require(!ForwardPadControl.CanAttemptNearTower(fullyFunded, belowTargetCurrent, out reason)
+            && reason.Contains("stone"),
+            "Near tower must fail if live stone dropped below target.");
+
+        var missingSupply = ForwardPadControl.CanAttemptNearTower(null, fullyFunded.After, out reason);
+        Require(!missingSupply && reason.Contains("supply"), "Missing supply must gate near tower.");
+    }
+
+    private static void TestCanCompareForwardTowerRequiresSubmittedForwardHovel()
+    {
+        var idle = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500 };
+        var before = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 512 };
+        var after = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 524 };
+        var passed = ForwardPadControl.VerifyControl(1, 74, true, true, 1, 74, 9, idle, before, after, PaidResource.Stone);
+
+        string reason;
+        Require(!ForwardPadControl.CanCompareForwardTower(passed, false, after, out reason)
+            && reason.Contains("forward-hovel"),
+            "Forward tower must be withheld when forward hovel was not submitted.");
+        Require(ForwardPadControl.CanCompareForwardTower(passed, true, after, out reason) && reason == null,
+            "Forward tower should proceed when near tower passed, forward hovel was submitted, and stone suffices.");
     }
 
     private static void TestVerifyControlRequiresStoneDebitAndOwnership()
