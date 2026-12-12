@@ -1,6 +1,7 @@
 """Advise a Frontier team through signed-in Codex, or use a legacy Captain chat."""
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -80,9 +81,44 @@ def resolve_model(source):
 _MAX_DIAGNOSTIC_BYTES = 65536
 
 
+@contextmanager
+def _open_shared_read(path):
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.CreateFileW(
+            os.fspath(path), 0x80000000, 0x00000007, None, 3, 0x00000080, None,
+        )
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        except OSError:
+            kernel32.CloseHandle(handle)
+            raise
+        try:
+            stream = os.fdopen(fd, "rb")
+        except OSError:
+            os.close(fd)
+            raise
+        with stream:
+            yield stream
+        return
+    with path.open("rb") as stream:
+        yield stream
+
+
 def _read_json_dict(path):
     try:
-        with path.open("rb") as handle:
+        with _open_shared_read(path) as handle:
             raw = handle.read(_MAX_DIAGNOSTIC_BYTES + 1)
         if len(raw) > _MAX_DIAGNOSTIC_BYTES:
             return None
@@ -92,11 +128,72 @@ def _read_json_dict(path):
     return payload if isinstance(payload, dict) else None
 
 
+def _win_posix_replace(src, dst):
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.SetFileInformationByHandle.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+    ]
+    kernel32.SetFileInformationByHandle.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    dst_abs = os.path.abspath(os.fspath(dst))
+    name_bytes = dst_abs.encode("utf-16-le")
+    flags = 0x00000001 | 0x00000002  # FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+    fmt = "<I4xQI" if ctypes.sizeof(ctypes.c_void_p) == 8 else "<III"
+    header = struct.pack(fmt, flags, 0, len(name_bytes))
+    raw = header + name_bytes + b"\x00\x00"
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    handle = kernel32.CreateFileW(
+        os.path.abspath(os.fspath(src)), 0x00010000, 0x00000007,
+        None, 3, 0x00000080, None,
+    )
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not kernel32.SetFileInformationByHandle(handle, 22, buf, len(buf)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _replace_file(src, dst):
+    delay = 0.02
+    for attempt in range(25):
+        if os.name == "nt":
+            try:
+                _win_posix_replace(src, dst)
+                return
+            except OSError as exc:
+                winerror = getattr(exc, "winerror", None)
+                if winerror in (5, 32):
+                    if attempt == 24:
+                        raise
+                    time.sleep(delay)
+                    delay = min(delay * 1.4, 0.15)
+                    continue
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if os.name != "nt" or winerror not in (5, 32) or attempt == 24:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.4, 0.15)
+
+
 def _atomic_write_json(path, payload):
     pending = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.pending")
     try:
         pending.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(pending, path)
+        _replace_file(pending, path)
     except OSError:
         pending.unlink(missing_ok=True)
         raise
@@ -166,8 +263,64 @@ def write_error(folder, kind, message, match=None, parent=None, launch=None, for
     _atomic_write_json(folder / "error.json", payload)
 
 
+def _win_posix_unlink(path):
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.SetFileInformationByHandle.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+    ]
+    kernel32.SetFileInformationByHandle.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    handle = kernel32.CreateFileW(
+        os.path.abspath(os.fspath(path)), 0x00010000, 0x00000007,
+        None, 3, 0x00000080, None,
+    )
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        err = ctypes.get_last_error()
+        if err in (2, 3):  # FILE_NOT_FOUND / PATH_NOT_FOUND
+            return
+        raise ctypes.WinError(err)
+    try:
+        # FileDispositionInfoEx (21): FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+        buf = ctypes.create_string_buffer(struct.pack("<I", 0x00000001 | 0x00000002))
+        if not kernel32.SetFileInformationByHandle(handle, 21, buf, 4):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def clear_error(folder):
-    (folder / "error.json").unlink(missing_ok=True)
+    target = folder / "error.json"
+    delay = 0.02
+    for attempt in range(25):
+        if os.name == "nt":
+            try:
+                _win_posix_unlink(target)
+                return
+            except OSError as exc:
+                winerror = getattr(exc, "winerror", None)
+                if winerror in (5, 32):
+                    if attempt == 24:
+                        raise
+                    time.sleep(delay)
+                    delay = min(delay * 1.4, 0.15)
+                    continue
+        try:
+            target.unlink(missing_ok=True)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if os.name != "nt" or winerror not in (5, 32) or attempt == 24:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.4, 0.15)
 
 
 class FrontierSchedule:

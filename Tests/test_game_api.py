@@ -139,6 +139,237 @@ def _run_in_conpty(script_path):
     return exit_code.value, b"".join(chunks).decode("utf-8", errors="replace")
 
 
+def _audit_swept_subprocess_source(source_text, filename):
+    """Verify NO_WINDOW, stream routing, explicit text encoding, and csc.exe UTF-8 pairing in execution order."""
+    tree = ast.parse(source_text, filename=filename)
+    violations = []
+    seen_calls = 0
+
+    def copy_str_env(env):
+        return {k: set(v) for k, v in env.items()}
+
+    def copy_hid_env(env):
+        return {k: list(v) for k, v in env.items()}
+
+    def merge_may(env1, env2):
+        merged = copy_str_env(env1)
+        for k, v in env2.items():
+            merged.setdefault(k, set()).update(v)
+        return merged
+
+    def merge_must(env1, env2):
+        return {k: (env1[k] & env2[k]) for k in env1 if k in env2}
+
+    def merge_hid(env1, env2):
+        merged = {}
+        for k in env1:
+            if k in env2:
+                # Preserve calls from both branches so all() checks require every path to match.
+                combined = list(env1[k])
+                for call_node in env2[k]:
+                    if call_node not in combined:
+                        combined.append(call_node)
+                merged[k] = combined
+        return merged
+
+    def eval_strings(expr, env):
+        found = set()
+        for node in ast.walk(expr):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                found.add(node.value)
+            elif isinstance(node, ast.Name) and node.id in env:
+                found.update(env[node.id])
+        return found
+
+    def hidden_stdio_calls_in(expr):
+        return [
+            n for n in ast.walk(expr)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "hidden_stdio"
+        ]
+
+    def is_subprocess_call(node):
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "subprocess"
+            and node.func.attr in ("run", "Popen")
+        )
+
+    def inspect_expr_calls(expr, may_env, must_env, hid_env):
+        nonlocal seen_calls
+        if expr is None:
+            return
+        for node in ast.walk(expr):
+            if not is_subprocess_call(node):
+                continue
+            seen_calls += 1
+            loc = f"{filename}:{node.lineno}"
+            kw = next((k for k in node.keywords if k.arg == "creationflags"), None)
+            if kw is None:
+                violations.append(f"{loc} subprocess.{node.func.attr} missing creationflags")
+            else:
+                names = {n.id for n in ast.walk(kw.value) if isinstance(n, ast.Name)}
+                if "NO_WINDOW" not in names:
+                    violations.append(f"{loc} creationflags must use NO_WINDOW")
+            kw_map = {k.arg: k.value for k in node.keywords if k.arg is not None}
+            unpacked_vars = [
+                k.value.id for k in node.keywords
+                if k.arg is None and isinstance(k.value, ast.Name)
+            ]
+            active_hidden = []
+            for var in unpacked_vars:
+                active_hidden.extend(hid_env.get(var, ()))
+            routes_streams = (
+                "capture_output" in kw_map
+                or ("stdout" in kw_map and "stderr" in kw_map)
+                or bool(active_hidden)
+            )
+            if not routes_streams:
+                violations.append(
+                    f"{loc} subprocess.{node.func.attr} must route stdout/stderr via explicit pipes or with hidden_stdio()"
+                )
+            for text_kw in ("text", "universal_newlines"):
+                val = kw_map.get(text_kw)
+                if isinstance(val, ast.Constant) and val.value is True and "encoding" not in kw_map:
+                    violations.append(
+                        f"{loc} subprocess.{node.func.attr} sets {text_kw}=True without an explicit encoding"
+                    )
+            if node.args:
+                may_strings = eval_strings(node.args[0], may_env)
+                must_strings = eval_strings(node.args[0], must_env)
+                if any("csc.exe" in s for s in may_strings):
+                    if "/utf8output" not in must_strings:
+                        violations.append(f"{loc} invokes csc.exe without /utf8output")
+                    if not active_hidden or not all(
+                        any(k.arg == "encoding" and isinstance(k.value, ast.Constant) and k.value.value == "utf-8"
+                            for k in hs.keywords)
+                        for hs in active_hidden
+                    ):
+                        violations.append(
+                            f"{loc} must pair csc.exe /utf8output with hidden_stdio(encoding='utf-8') at the call boundary"
+                        )
+
+    def walk_block(stmts, may_env, must_env, hid_env):
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_may = copy_str_env(may_env)
+                fn_must = copy_str_env(must_env)
+                fn_hid = copy_hid_env(hid_env)
+                all_args = list(getattr(stmt.args, "posonlyargs", ())) + list(stmt.args.args) + list(stmt.args.kwonlyargs)
+                if stmt.args.vararg:
+                    all_args.append(stmt.args.vararg)
+                if stmt.args.kwarg:
+                    all_args.append(stmt.args.kwarg)
+                for arg in all_args:
+                    fn_may.pop(arg.arg, None)
+                    fn_must.pop(arg.arg, None)
+                    fn_hid.pop(arg.arg, None)
+                walk_block(stmt.body, fn_may, fn_must, fn_hid)
+            elif isinstance(stmt, ast.ClassDef):
+                walk_block(stmt.body, copy_str_env(may_env), copy_str_env(must_env), copy_hid_env(hid_env))
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                saved_hid = {}
+                for item in stmt.items:
+                    inspect_expr_calls(item.context_expr, may_env, must_env, hid_env)
+                    if isinstance(item.optional_vars, ast.Name):
+                        name = item.optional_vars.id
+                        saved_hid[name] = hid_env.get(name)
+                        hs = hidden_stdio_calls_in(item.context_expr)
+                        if hs:
+                            hid_env[name] = hs
+                        else:
+                            hid_env.pop(name, None)
+                may_env, must_env, hid_env = walk_block(stmt.body, may_env, must_env, hid_env)
+                for name, prev in saved_hid.items():
+                    if prev is None:
+                        hid_env.pop(name, None)
+                    else:
+                        hid_env[name] = prev
+            elif isinstance(stmt, ast.If):
+                inspect_expr_calls(stmt.test, may_env, must_env, hid_env)
+                may1, must1, hid1 = walk_block(stmt.body, copy_str_env(may_env), copy_str_env(must_env), copy_hid_env(hid_env))
+                may2, must2, hid2 = walk_block(stmt.orelse, copy_str_env(may_env), copy_str_env(must_env), copy_hid_env(hid_env))
+                may_env = merge_may(may1, may2)
+                must_env = merge_must(must1, must2)
+                hid_env = merge_hid(hid1, hid2)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                inspect_expr_calls(stmt.iter if isinstance(stmt, (ast.For, ast.AsyncFor)) else stmt.test, may_env, must_env, hid_env)
+                pre_may, pre_must, pre_hid = copy_str_env(may_env), copy_str_env(must_env), copy_hid_env(hid_env)
+                body_may, body_must, body_hid = copy_str_env(may_env), copy_str_env(must_env), copy_hid_env(hid_env)
+                if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    for target_name in (n.id for n in ast.walk(stmt.target) if isinstance(n, ast.Name)):
+                        body_may.pop(target_name, None)
+                        body_must.pop(target_name, None)
+                        body_hid.pop(target_name, None)
+                may_b, must_b, hid_b = walk_block(stmt.body, body_may, body_must, body_hid)
+                may_e, must_e, hid_e = walk_block(stmt.orelse, copy_str_env(pre_may), copy_str_env(pre_must), copy_hid_env(pre_hid))
+                may_env = merge_may(merge_may(pre_may, may_b), may_e)
+                must_env = merge_must(pre_must, must_b)
+                hid_env = merge_hid(pre_hid, hid_b)
+            elif isinstance(stmt, ast.Try):
+                pre_may, pre_must, pre_hid = copy_str_env(may_env), copy_str_env(must_env), copy_hid_env(hid_env)
+                may_b, must_b, hid_b = walk_block(stmt.body, copy_str_env(may_env), copy_str_env(must_env), copy_hid_env(hid_env))
+                may_o, must_o, hid_o = walk_block(stmt.orelse, copy_str_env(may_b), copy_str_env(must_b), copy_hid_env(hid_b))
+                merged_may, merged_must, merged_hid = may_o, must_o, hid_o
+                h_start_may = merge_may(pre_may, may_b)
+                h_start_must = merge_must(pre_must, must_b)
+                h_start_hid = merge_hid(pre_hid, hid_b)
+                for handler in stmt.handlers:
+                    may_h, must_h, hid_h = walk_block(
+                        handler.body, copy_str_env(h_start_may), copy_str_env(h_start_must), copy_hid_env(h_start_hid),
+                    )
+                    merged_may = merge_may(merged_may, may_h)
+                    merged_must = merge_must(merged_must, must_h)
+                    merged_hid = merge_hid(merged_hid, hid_h)
+                may_env, must_env, hid_env = walk_block(stmt.finalbody, merged_may, merged_must, merged_hid)
+            else:
+                inspect_expr_calls(stmt, may_env, must_env, hid_env)
+                if isinstance(stmt, ast.Assign):
+                    rhs_may = eval_strings(stmt.value, may_env)
+                    rhs_must = eval_strings(stmt.value, must_env)
+                    rhs_hs = []
+                    if (isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Attribute)
+                            and stmt.value.func.attr == "enter_context"):
+                        rhs_hs = hidden_stdio_calls_in(stmt.value)
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            may_env[target.id] = set(rhs_may)
+                            must_env[target.id] = set(rhs_must)
+                            if rhs_hs:
+                                hid_env[target.id] = list(rhs_hs)
+                            else:
+                                hid_env.pop(target.id, None)
+                        else:
+                            for n in ast.walk(target):
+                                if isinstance(n, ast.Name):
+                                    may_env.pop(n.id, None)
+                                    must_env.pop(n.id, None)
+                                    hid_env.pop(n.id, None)
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    if stmt.value is not None:
+                        may_env[stmt.target.id] = eval_strings(stmt.value, may_env)
+                        must_env[stmt.target.id] = eval_strings(stmt.value, must_env)
+                        hid_env.pop(stmt.target.id, None)
+                elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                    name = stmt.target.id
+                    may_env[name] = may_env.get(name, set()) | eval_strings(stmt.value, may_env)
+                    must_env[name] = must_env.get(name, set()) | eval_strings(stmt.value, must_env)
+                elif (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                      and isinstance(stmt.value.func, ast.Attribute)
+                      and isinstance(stmt.value.func.value, ast.Name)
+                      and stmt.value.func.attr in ("append", "extend")):
+                    name = stmt.value.func.value.id
+                    may_env[name] = may_env.get(name, set()) | eval_strings(stmt.value, may_env)
+                    must_env[name] = must_env.get(name, set()) | eval_strings(stmt.value, must_env)
+        return may_env, must_env, hid_env
+
+    walk_block(tree.body, {}, {}, {})
+    if seen_calls == 0:
+        violations.append(f"{filename}: expected at least one subprocess call")
+    return violations
+
+
 class GameApiTest(unittest.TestCase):
     def test_catalog_preserves_map_sources_and_grouped_lords(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -180,100 +411,91 @@ class GameApiTest(unittest.TestCase):
             "Tests/compile_castle_layers.py",
             "Tests/FrontierMatchProbe.py",
         ]
-        def string_constants(node):
-            return {n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-
-        def enclosing_scope(node, parent_map):
-            cursor = parent_map.get(node)
-            while cursor is not None:
-                if isinstance(cursor, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
-                    return cursor
-                cursor = parent_map.get(cursor)
-            return None
-
-        def resolve_command_strings(cmd_node, scope):
-            found = set(string_constants(cmd_node))
-            seen_names = set()
-            pending = [n.id for n in ast.walk(cmd_node) if isinstance(n, ast.Name)]
-            if scope is None:
-                return found
-            while pending:
-                name = pending.pop()
-                if name in seen_names:
-                    continue
-                seen_names.add(name)
-                for stmt in ast.walk(scope):
-                    if isinstance(stmt, ast.Assign):
-                        targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
-                        if name in targets:
-                            found.update(string_constants(stmt.value))
-                            pending.extend(n.id for n in ast.walk(stmt.value) if isinstance(n, ast.Name))
-                    elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == name:
-                        found.update(string_constants(stmt.value))
-                        pending.extend(n.id for n in ast.walk(stmt.value) if isinstance(n, ast.Name))
-                    elif (isinstance(stmt, ast.Call) and isinstance(stmt.func, ast.Attribute)
-                          and isinstance(stmt.func.value, ast.Name) and stmt.func.value.id == name
-                          and stmt.func.attr in ("append", "extend")):
-                        found.update(string_constants(stmt))
-            return found
-
         for rel in swept_files:
             path = ROOT / rel
-            source_text = path.read_text(encoding="utf-8")
-            tree = ast.parse(source_text, filename=str(path))
-            calls = []
-            for node in ast.walk(tree):
-                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                        and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"
-                        and node.func.attr in ("run", "Popen")):
-                    calls.append(node)
-            self.assertTrue(calls, f"Expected subprocess call(s) in {rel}")
-            parent_map = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-            for call in calls:
-                kw = next((k for k in call.keywords if k.arg == "creationflags"), None)
-                self.assertIsNotNone(kw, f"{rel}:{call.lineno} subprocess.{call.func.attr} missing creationflags")
-                names = {n.id for n in ast.walk(kw.value) if isinstance(n, ast.Name)}
-                self.assertIn("NO_WINDOW", names, f"{rel}:{call.lineno} creationflags must use NO_WINDOW")
-                kw_names = {k.arg for k in call.keywords if k.arg is not None}
-                unpacked_vars = {
-                    k.value.id for k in call.keywords
-                    if k.arg is None and isinstance(k.value, ast.Name)
-                }
-                hidden_stdio_calls = []
-                cursor = parent_map.get(call)
-                while cursor is not None:
-                    if isinstance(cursor, ast.With):
-                        for item in cursor.items:
-                            if isinstance(item.optional_vars, ast.Name) and item.optional_vars.id in unpacked_vars:
-                                for sub in ast.walk(item.context_expr):
-                                    if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
-                                            and sub.func.id == "hidden_stdio"):
-                                        hidden_stdio_calls.append(sub)
-                    cursor = parent_map.get(cursor)
-                routes_streams = (
-                    "capture_output" in kw_names
-                    or ("stdout" in kw_names and "stderr" in kw_names)
-                    or bool(hidden_stdio_calls)
-                )
-                self.assertTrue(
-                    routes_streams,
-                    f"{rel}:{call.lineno} subprocess.{call.func.attr} must route stdout/stderr via explicit pipes or with hidden_stdio()",
-                )
-                if call.args:
-                    cmd_strings = resolve_command_strings(call.args[0], enclosing_scope(call, parent_map))
-                    if any("csc.exe" in s for s in cmd_strings):
-                        self.assertIn(
-                            "/utf8output", cmd_strings,
-                            f"{rel}:{call.lineno} invokes csc.exe without /utf8output",
-                        )
-                        self.assertTrue(
-                            hidden_stdio_calls and all(
-                                any(k.arg == "encoding" and isinstance(k.value, ast.Constant) and k.value.value == "utf-8"
-                                    for k in hs.keywords)
-                                for hs in hidden_stdio_calls
-                            ),
-                            f"{rel}:{call.lineno} must pair csc.exe /utf8output with hidden_stdio(encoding='utf-8') at the call boundary",
-                        )
+            violations = _audit_swept_subprocess_source(path.read_text(encoding="utf-8"), rel)
+            self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_subprocess_sweep_scanner_rejects_post_call_and_unpaired_mutations(self):
+        original = (ROOT / "Tests/compile_castle_layers.py").read_text(encoding="utf-8")
+        self.assertEqual(_audit_swept_subprocess_source(original, "Tests/compile_castle_layers.py"), [])
+
+        # 1. Moving /utf8output from the shared argv to an append AFTER the first subprocess.run must fail
+        #    on the first call while crediting the second call after the append.
+        post_append = original.replace('"/nologo", "/utf8output",', '"/nologo",', 1)
+        post_append = post_append.replace(
+            '                       check=True, creationflags=NO_WINDOW, **stdio)\n',
+            '                       check=True, creationflags=NO_WINDOW, **stdio)\n    cmd.append("/utf8output")\n',
+            1,
+        )
+        first_run_line = next(
+            idx for idx, line in enumerate(post_append.splitlines(), 1)
+            if "subprocess.run(" in line
+        )
+        post_violations = _audit_swept_subprocess_source(post_append, "Tests/compile_castle_layers.py")
+        self.assertEqual(
+            len(post_violations), 1,
+            f"Expected violation only on first csc.exe call before append, got: {post_violations}",
+        )
+        self.assertIn(f":{first_run_line} ", post_violations[0])
+        self.assertIn("invokes csc.exe without /utf8output", post_violations[0])
+
+        # 2. Conditionally appending /utf8output in only one branch before the call must fail.
+        branch_only = original.replace(
+            '"/nologo", "/utf8output",', '"/nologo",', 1
+        ).replace(
+            '    offline =', '    if False:\n        cmd.append("/utf8output")\n    offline =', 1
+        )
+        branch_violations = _audit_swept_subprocess_source(branch_only, "Tests/compile_castle_layers.py")
+        self.assertTrue(
+            any("invokes csc.exe without /utf8output" in v for v in branch_violations),
+            f"Scanner missed conditional /utf8output mutation: {branch_violations}",
+        )
+
+        # 3. Reassigning cmd without /utf8output before the second csc.exe call must fail on the second call.
+        reassigned = original.replace(
+            '    steam =',
+            '    cmd = [str(framework_dir() / "csc.exe"), "/nologo", "/unsafe", "/platform:x64"]\n    steam =',
+            1,
+        )
+        reassign_violations = _audit_swept_subprocess_source(reassigned, "Tests/compile_castle_layers.py")
+        self.assertTrue(
+            any("invokes csc.exe without /utf8output" in v for v in reassign_violations),
+            f"Scanner missed reassignment without /utf8output: {reassign_violations}",
+        )
+
+        # 4. Removing encoding="utf-8" from only ONE compiler hidden_stdio block must fail.
+        unpaired_first = original.replace('with hidden_stdio(encoding="utf-8") as stdio:', 'with hidden_stdio() as stdio:', 1)
+        first_violations = _audit_swept_subprocess_source(unpaired_first, "Tests/compile_castle_layers.py")
+        self.assertTrue(
+            any("hidden_stdio(encoding='utf-8')" in v for v in first_violations),
+            f"Scanner missed unpaired first hidden_stdio: {first_violations}",
+        )
+
+        marker = '    with hidden_stdio(encoding="utf-8") as stdio:\n        subprocess.run(cmd + ["/out:" + str(out / "CaptainPeer.exe")]'
+        self.assertIn(marker, original)
+        unpaired_second = original.replace(
+            marker,
+            '    with hidden_stdio() as stdio:\n        subprocess.run(cmd + ["/out:" + str(out / "CaptainPeer.exe")]',
+            1,
+        )
+        second_violations = _audit_swept_subprocess_source(unpaired_second, "Tests/compile_castle_layers.py")
+        self.assertTrue(
+            any("hidden_stdio(encoding='utf-8')" in v for v in second_violations),
+            f"Scanner missed unpaired second hidden_stdio: {second_violations}",
+        )
+
+        # 5. Using text=True without explicit encoding on a hidden subprocess call must fail.
+        unencoded_text = (
+            "import subprocess\n"
+            "NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n"
+            "subprocess.run(['tool.exe'], capture_output=True, text=True, creationflags=NO_WINDOW)\n"
+        )
+        text_violations = _audit_swept_subprocess_source(unencoded_text, "synthetic.py")
+        self.assertTrue(
+            any("text=True without an explicit encoding" in v for v in text_violations),
+            f"Scanner missed unencoded text=True: {text_violations}",
+        )
 
     def test_hidden_stdio_preserves_nested_piped_stdout_and_stderr(self):
         launcher = (
@@ -593,6 +815,192 @@ class GameApiTest(unittest.TestCase):
                 self.assertIn("CP1252_ERR_caf\u00e9_\u20ac", mixed_out)
                 self.assertNotIn("\ufffd", mixed_out)
                 self.assertIn("MIXED_RC: 0 0 0 0", mixed_out)
+
+    def test_captured_and_logged_native_output_aligns_encodings(self):
+        native_enc = shared_game.native_encoding()
+        self.assertTrue(isinstance(native_enc, str) and native_enc)
+        if os.name != "nt" or not (framework_dir() / "csc.exe").is_file():
+            return
+
+        oem_char = None
+        for candidate in ("\u00e9", "\u00fc", "\u00e4", "\u00f1", "\u0416", "\u3042"):
+            try:
+                if candidate.encode(native_enc).decode(native_enc) == candidate:
+                    oem_char = candidate
+                    break
+            except UnicodeError:
+                continue
+        if oem_char is None:
+            self.skipTest(f"Host OEM encoding {native_enc} has no test character")
+
+        escaped = f"\\u{ord(oem_char):04x}"
+        with tempfile.TemporaryDirectory(prefix="native-enc-align-") as temp:
+            work = Path(temp)
+            src = work / "NativeDiagProbe.cs"
+            exe = work / "NativeDiagProbe.exe"
+            src.write_text(
+                "using System; using System.IO;\n"
+                "class P {\n"
+                "  static int Main(string[] args) {\n"
+                "    string mode = args.Length > 0 ? args[args.Length - 1] : \"diag\";\n"
+                "    if (mode == \"pair-host\") {\n"
+                "      Console.WriteLine(\"PORT 12345\");\n"
+                f"      Console.WriteLine(\"PAIR_HOST_OUT_caf{escaped}\");\n"
+                f"      Console.Error.WriteLine(\"PAIR_HOST_ERR_caf{escaped}\");\n"
+                "      return 0;\n"
+                "    }\n"
+                "    if (mode == \"pair-guest\") {\n"
+                f"      Console.WriteLine(\"PAIR_GUEST_OUT_caf{escaped}\");\n"
+                f"      Console.Error.WriteLine(\"PAIR_GUEST_ERR_caf{escaped}\");\n"
+                "      return 0;\n"
+                "    }\n"
+                "    if (mode == \"match-800-castle\" || mode == \"match-800-castle-load\") return 0;\n"
+                "    if (mode == \"match-800-castle-peer\") {\n"
+                "      string seat = File.ReadAllLines(Path.Combine(args[1], \"coop.txt\"))[0].Trim();\n"
+                "      if (seat == \"1\") {\n"
+                "        Console.WriteLine(\"Waiting for your ally.\");\n"
+                f"        Console.WriteLine(\"TWIN_HOST_OUT_caf{escaped}\");\n"
+                f"        Console.Error.WriteLine(\"TWIN_HOST_ERR_caf{escaped}\");\n"
+                "      } else {\n"
+                f"        Console.WriteLine(\"TWIN_ALLY_OUT_caf{escaped}\");\n"
+                f"        Console.Error.WriteLine(\"TWIN_ALLY_ERR_caf{escaped}\");\n"
+                "      }\n"
+                "      return 0;\n"
+                "    }\n"
+                f"    Console.WriteLine(\"NATIVE_OUT_caf{escaped}\");\n"
+                f"    Console.Error.WriteLine(\"NATIVE_ERR_caf{escaped}\");\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            _run([str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/codepage:65001",
+                  "/out:" + str(exe), str(src)])
+
+            # Run every production captured/logged invocation path under BOTH PYTHONUTF8=0 (cp1252)
+            # and PYTHONUTF8=1 (utf-8) so neither default locale mismatch nor strict UTF-8 decode errors can hide.
+            driver = work / "enc_driver.py"
+            driver.write_text(
+                "import hashlib, io, os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "from unittest import mock\n"
+                f"ROOT = Path({str(ROOT)!r})\n"
+                "sys.path.insert(0, str(ROOT))\n"
+                "sys.path.insert(0, str(ROOT / 'Mods/LargeMaps'))\n"
+                "from Shared.game import GAME_NAME, NO_WINDOW, hidden_stdio\n"
+                "import probe, twinwall_build\n"
+                "from Mods.MarchMarshal import marshal\n"
+                "from Tests import FrontierMatchProbe\n"
+                f"exe = Path({str(exe)!r})\n"
+                f"expected_char = {oem_char!r}\n"
+                "case_root = Path(sys.argv[1])\n"
+                "case_root.mkdir(parents=True, exist_ok=True)\n"
+                "\n"
+                "# 1. Direct hidden_stdio(stdout=log, stderr=STDOUT) into a UTF-8 log file.\n"
+                "direct_log = case_root / 'direct.log'\n"
+                "with direct_log.open('w', encoding='utf-8') as log, hidden_stdio(stdout=log, stderr=subprocess.STDOUT) as stdio:\n"
+                "    subprocess.run([str(exe), 'diag'], check=True, creationflags=NO_WINDOW, **stdio)\n"
+                "direct_text = direct_log.read_text(encoding='utf-8')\n"
+                "assert ('NATIVE_OUT_caf' + expected_char) in direct_text, repr(direct_text)\n"
+                "assert ('NATIVE_ERR_caf' + expected_char) in direct_text, repr(direct_text)\n"
+                "assert '\\ufffd' not in direct_text and '\\u201a' not in direct_text, repr(direct_text)\n"
+                "\n"
+                "# 2. Mods/LargeMaps/probe.py captured EditorProbe.exe path.\n"
+                "game_dir = case_root / 'game'\n"
+                "dll = game_dir / (GAME_NAME + '_Data') / 'Plugins/x86_64/CrusaderDE.dll'\n"
+                "dll.parent.mkdir(parents=True, exist_ok=True)\n"
+                "dll.write_bytes(b'probe-dll')\n"
+                "probe_out, probe_err = io.StringIO(), io.StringIO()\n"
+                "with mock.patch.object(sys, 'argv', ['probe.py', '--game', str(game_dir), '--size', '800']), \\\n"
+                "        mock.patch.object(probe, 'NATIVE_SHA256', hashlib.sha256(b'probe-dll').hexdigest()), \\\n"
+                "        mock.patch.object(probe, 'compile_engine', return_value=exe), \\\n"
+                "        mock.patch.object(sys, 'stdout', probe_out), mock.patch.object(sys, 'stderr', probe_err):\n"
+                "    rc = probe.main()\n"
+                "assert rc == 0, (rc, probe_out.getvalue(), probe_err.getvalue())\n"
+                "assert ('NATIVE_OUT_caf' + expected_char) in probe_out.getvalue(), repr(probe_out.getvalue())\n"
+                "assert ('NATIVE_ERR_caf' + expected_char) in probe_err.getvalue(), repr(probe_err.getvalue())\n"
+                "assert '\\ufffd' not in probe_out.getvalue() and '\\u201a' not in probe_out.getvalue(), repr(probe_out.getvalue())\n"
+                "\n"
+                "# 2b. Mods/LargeMaps/probe.py --geometry Python child UTF-8 path.\n"
+                "fake_geom_dir = case_root / 'geom_mod'\n"
+                "fake_geom_dir.mkdir()\n"
+                "(fake_geom_dir / 'EditorProbe.cs').write_text('', encoding='utf-8')\n"
+                "(fake_geom_dir / 'geometry.py').write_text(\n"
+                "    'import sys; print(\"GEOM_OUT_caf\\\\u00e9_\\\\u20ac_\\\\u6f22\"); '\n"
+                "    'print(\"GEOM_ERR_caf\\\\u00e9_\\\\u20ac_\\\\u6f22\", file=sys.stderr)\\n',\n"
+                "    encoding='utf-8',\n"
+                ")\n"
+                "geom_out, geom_err = io.StringIO(), io.StringIO()\n"
+                "with mock.patch.object(sys, 'argv', ['probe.py', '--game', str(game_dir), '--geometry', '--size', '800']), \\\n"
+                "        mock.patch.object(probe, 'NATIVE_SHA256', hashlib.sha256(b'probe-dll').hexdigest()), \\\n"
+                "        mock.patch.object(probe, '__file__', str(fake_geom_dir / 'probe.py')), \\\n"
+                "        mock.patch.object(sys, 'stdout', geom_out), mock.patch.object(sys, 'stderr', geom_err):\n"
+                "    geom_rc = probe.main()\n"
+                "assert geom_rc == 0, (geom_rc, geom_out.getvalue(), geom_err.getvalue())\n"
+                "assert 'GEOM_OUT_caf\\u00e9_\\u20ac_\\u6f22' in geom_out.getvalue(), repr(geom_out.getvalue())\n"
+                "assert 'GEOM_ERR_caf\\u00e9_\\u20ac_\\u6f22' in geom_err.getvalue(), repr(geom_err.getvalue())\n"
+                "\n"
+                "# 3. Mods/MarchMarshal/marshal.py:run_pair host PIPE + guest remote.log path.\n"
+                "pair_work = case_root / 'marshal'\n"
+                "pair_work.mkdir()\n"
+                "pair_out, pair_err = io.StringIO(), io.StringIO()\n"
+                "def pair_cmd(seat, port):\n"
+                "    return [str(exe), 'pair-host' if seat == 1 else 'pair-guest']\n"
+                "with mock.patch.object(sys, 'stdout', pair_out), mock.patch.object(sys, 'stderr', pair_err):\n"
+                "    marshal.run_pair(pair_cmd, pair_work, 3, os.environ.copy())\n"
+                "remote_text = (pair_work / 'remote.log').read_text(encoding='utf-8')\n"
+                "assert ('PAIR_GUEST_OUT_caf' + expected_char) in remote_text, repr(remote_text)\n"
+                "assert ('PAIR_HOST_OUT_caf' + expected_char) in pair_out.getvalue(), repr(pair_out.getvalue())\n"
+                "assert ('PAIR_GUEST_OUT_caf' + expected_char) in pair_out.getvalue(), repr(pair_out.getvalue())\n"
+                "assert ('PAIR_HOST_ERR_caf' + expected_char) in pair_err.getvalue(), repr(pair_err.getvalue())\n"
+                "assert ('PAIR_GUEST_ERR_caf' + expected_char) in pair_err.getvalue(), repr(pair_err.getvalue())\n"
+                "\n"
+                "# 4. Mods/LargeMaps/twinwall_build.py:certify logged client.log path.\n"
+                "twin_work = case_root / 'twinwall'\n"
+                "twin_work.mkdir()\n"
+                "(twin_work / 'wide-runtime.bin').write_bytes(b'rt')\n"
+                "fake_map = twin_work / 'source.map'\n"
+                "fake_map.write_bytes(b'map')\n"
+                "twin_out = io.StringIO()\n"
+                "with mock.patch.object(twinwall_build, 'compile_engine', return_value=exe), \\\n"
+                "        mock.patch.object(twinwall_build, 'layout', return_value=[(60, 100, 100, 1, 1)]), \\\n"
+                "        mock.patch.object(sys, 'stdout', twin_out):\n"
+                "    twinwall_build.certify(game_dir, twin_work, fake_map, [(twin_work / 'a.lordjson', twin_work / 'a.aivjson')])\n"
+                "for seat, tag in (('1', 'TWIN_HOST'), ('2', 'TWIN_ALLY')):\n"
+                "    clog = (twin_work / seat / 'client.log').read_text(encoding='utf-8')\n"
+                "    assert (tag + '_OUT_caf' + expected_char) in clog, repr(clog)\n"
+                "    assert (tag + '_ERR_caf' + expected_char) in clog, repr(clog)\n"
+                "assert ('TWIN_HOST_OUT_caf' + expected_char) in twin_out.getvalue(), repr(twin_out.getvalue())\n"
+                "assert ('TWIN_ALLY_OUT_caf' + expected_char) in twin_out.getvalue(), repr(twin_out.getvalue())\n"
+                "\n"
+                "# 5. Tests/FrontierMatchProbe.py host.log UTF-8 path.\n"
+                "fmp_work = case_root / 'fmp'\n"
+                "fmp_work.mkdir()\n"
+                "fmp_log = fmp_work / 'host.log'\n"
+                "fmp_out = io.StringIO()\n"
+                "with mock.patch.object(sys, 'stdout', fmp_out):\n"
+                "    rc = FrontierMatchProbe.run_probe_job([str(exe), 'diag'], fmp_work, os.environ.copy(), fmp_log, timeout=30)\n"
+                "assert rc == 0, rc\n"
+                "fmp_text = fmp_log.read_text(encoding='utf-8')\n"
+                "assert ('NATIVE_OUT_caf' + expected_char) in fmp_text, repr(fmp_text)\n"
+                "assert ('NATIVE_ERR_caf' + expected_char) in fmp_text, repr(fmp_text)\n"
+                "assert ('NATIVE_OUT_caf' + expected_char) in fmp_out.getvalue(), repr(fmp_out.getvalue())\n"
+                "print('ALL_ALIGNED_OK')\n",
+                encoding="utf-8",
+            )
+
+            for label, flag, pyutf8, ioenc in (
+                ("cp1252", "utf8=0", "0", "cp1252"),
+                ("utf8", "utf8=1", "1", "utf-8"),
+            ):
+                env = dict(os.environ, PYTHONUTF8=pyutf8, PYTHONIOENCODING=ioenc)
+                res = subprocess.run(
+                    [sys.executable, "-X", flag, "-B", str(driver), str(work / label)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    env=env, creationflags=NO_WINDOW,
+                )
+                self.assertEqual(res.returncode, 0, f"{label} mode failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+                self.assertIn("ALL_ALIGNED_OK", res.stdout)
 
     def test_find_game_prioritizes_steam_registry_and_vdf_over_legacy_fallback(self):
         def make_install(library, native_bytes=b"native"):

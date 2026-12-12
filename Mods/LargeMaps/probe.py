@@ -9,7 +9,7 @@ import tempfile
 import shutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, api_sources, find_game, framework_dir, hidden_stdio
+from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, api_sources, find_game, framework_dir, hidden_stdio, native_encoding
 
 
 def wide_environment():
@@ -149,15 +149,19 @@ def main():
                      for phase in ("write", "project", "native-load")]
         for size in cases:
             if args.geometry:
-                command = [sys.executable, "-B", str(source.with_name("geometry.py").resolve()), str(native), str(size)]
+                command = [sys.executable, "-X", "utf8", "-B", str(source.with_name("geometry.py").resolve()), str(native), str(size)]
+                run_env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+                run_encoding = "utf-8"
                 print(f"\nNative tile geometry, requested size {size}", flush=True)
             else:
                 command = [str(exe), str(data), str(work), str(size)]
+                run_env = None
+                run_encoding = native_encoding()
                 print(f"\nEditor probe: {size}", flush=True)
             try:
-                result = subprocess.run(command, cwd=work,
-                                        capture_output=True, text=True, timeout=args.timeout,
-                                        creationflags=NO_WINDOW)
+                result = subprocess.run(command, cwd=work, env=run_env,
+                                        capture_output=True, encoding=run_encoding, errors="replace",
+                                        timeout=args.timeout, creationflags=NO_WINDOW)
                 print(result.stdout, end="")
                 print(result.stderr, end="", file=sys.stderr)
                 print(f"Process exit code {result.returncode} (0x{result.returncode & 0xffffffff:08X})")

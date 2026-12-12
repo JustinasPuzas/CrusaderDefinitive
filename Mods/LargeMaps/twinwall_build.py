@@ -1,5 +1,6 @@
 """Build and certify the stock Steam version of Twinwall March. No plugin is installed."""
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import secrets
@@ -50,29 +51,40 @@ def certify(game, work, map_file, roster):
             shutil.copyfile(map_file,child/"coop.map")
             (child/"save-path.txt").write_text(str(child/"test.sav"),encoding="utf-8")
             (child/"coop.txt").write_text(f"{seat}\n127.0.0.1\n{port}\n{key}\nnew\n127.0.0.1\n",encoding="ascii")
-            log=(child/"client.log").open("w",encoding="utf-8")
+            client_stack=ExitStack()
             try:
+                log=client_stack.enter_context((child/"client.log").open("w",encoding="utf-8"))
+                stdio=client_stack.enter_context(hidden_stdio(stdout=log,stderr=subprocess.STDOUT))
                 process=subprocess.Popen(command(child,"castle-peer"),cwd=child,env=wide_environment(),
-                                         stdout=log,stderr=subprocess.STDOUT,creationflags=NO_WINDOW)
-            finally:
-                log.close()
-            clients.append((process,child))
+                                         creationflags=NO_WINDOW,**stdio)
+            except BaseException:
+                client_stack.close()
+                raise
+            clients.append((process,child,client_stack))
             if seat==1:
-                while "Waiting for your ally." not in (child/"client.log").read_text():
+                while "Waiting for your ally." not in (child/"client.log").read_text(encoding="utf-8",errors="replace"):
                     if process.poll() is not None or time.monotonic()>deadline:
-                        raise RuntimeError("Host did not open: "+(child/"client.log").read_text())
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+                        client_stack.close()
+                        if "Waiting for your ally." in (child/"client.log").read_text(encoding="utf-8",errors="replace"):
+                            break
+                        raise RuntimeError("Host did not open: "+(child/"client.log").read_text(encoding="utf-8",errors="replace"))
                     time.sleep(.1)
-        for process,child in clients:
+        for process,child,client_stack in clients:
             result=process.wait(timeout=max(1,deadline-time.monotonic()))
-            report=(child/"client.log").read_text()
+            client_stack.close()
+            report=(child/"client.log").read_text(encoding="utf-8")
             print(report,flush=True)
             if result:
                 raise RuntimeError("Twinwall local multiplayer verification failed.")
     finally:
-        for process,child in clients:
+        for process,child,client_stack in clients:
             if process.poll() is None:
                 process.kill()
                 process.wait()
+            client_stack.close()
 
 
 def build(game, output):

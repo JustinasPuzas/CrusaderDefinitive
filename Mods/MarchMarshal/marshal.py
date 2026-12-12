@@ -12,7 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
-from Shared.game import api_sources, GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, find_game, framework_dir, hidden_stdio
+from Shared.game import api_sources, GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, find_game, framework_dir, hidden_stdio, native_encoding
 
 NAME = "The March Marshal"
 
@@ -95,10 +95,11 @@ def run_pair(command, work, remote_seat, local_env):
     paths = [work / "host", work / "remote"]
     for path in paths:
         path.mkdir()
-    with (work / "remote.log").open("w") as log, hidden_stdio(stdout=subprocess.PIPE) as host_stdio, \
+    with (work / "remote.log").open("w", encoding="utf-8") as log, hidden_stdio(stdout=subprocess.PIPE) as host_stdio, \
             hidden_stdio(stdout=log) as guest_stdio:
         host = subprocess.Popen(command(1, 0), cwd=paths[0], env=local_env,
-                                text=True, creationflags=NO_WINDOW, **host_stdio)
+                                encoding=native_encoding(), errors="replace",
+                                creationflags=NO_WINDOW, **host_stdio)
         guest = None
         try:
             line = host.stdout.readline()
@@ -116,7 +117,7 @@ def run_pair(command, work, remote_seat, local_env):
                     process.kill()
                     process.wait()
     if remote_seat == 3:
-        print((work / "remote.log").read_text().strip())
+        print((work / "remote.log").read_text(encoding="utf-8").strip())
 
 
 def lord_probe(args, data, work):

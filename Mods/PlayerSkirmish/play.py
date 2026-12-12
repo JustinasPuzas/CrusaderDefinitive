@@ -1,6 +1,6 @@
 """Run the Captain against one to three allied lords with the installed DE engine."""
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -43,9 +43,44 @@ def build_parser():
 _MAX_DIAGNOSTIC_BYTES = 65536
 
 
+@contextmanager
+def _open_shared_read(path):
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.CreateFileW(
+            os.fspath(path), 0x80000000, 0x00000007, None, 3, 0x00000080, None,
+        )
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        except OSError:
+            kernel32.CloseHandle(handle)
+            raise
+        try:
+            stream = os.fdopen(fd, "rb")
+        except OSError:
+            os.close(fd)
+            raise
+        with stream:
+            yield stream
+        return
+    with path.open("rb") as stream:
+        yield stream
+
+
 def _read_json_dict(path):
     try:
-        with path.open("rb") as handle:
+        with _open_shared_read(path) as handle:
             raw = handle.read(_MAX_DIAGNOSTIC_BYTES + 1)
         if len(raw) > _MAX_DIAGNOSTIC_BYTES:
             return None

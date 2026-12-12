@@ -47,6 +47,11 @@ def _resolve_child_encoding(target, encoding=None):
     return _normalize_encoding(getattr(target, "encoding", None)) or "utf-8"
 
 
+def native_encoding():
+    """Output encoding used by a hidden Windows .NET Framework or native child."""
+    return _resolve_child_encoding(None)
+
+
 def _write_decoded(target, text):
     if not text:
         return
@@ -171,17 +176,28 @@ def _prepare_stream(stream, write_fds, threads, encoding=None):
     return write_fd
 
 
+def _route_stream(stream, default_stream, write_fds, threads, encoding=None):
+    if stream is None:
+        return _prepare_stream(default_stream, write_fds, threads, encoding=encoding)
+    if isinstance(stream, int):
+        return stream
+    return _prepare_stream(stream, write_fds, threads, encoding=encoding)
+
+
 @contextmanager
 def hidden_stdio(*, stdout=None, stderr=None, encoding=None):
     """Route child stdout/stderr so CREATE_NO_WINDOW preserves both terminal and piped diagnostics."""
     write_fds = []
     threads = []
     try:
-        routed = {
-            "stdout": _prepare_stream(sys.stdout, write_fds, threads, encoding=encoding) if stdout is None else stdout,
-            "stderr": _prepare_stream(sys.stderr, write_fds, threads, encoding=encoding) if stderr is None else stderr,
-        }
-        yield routed
+        target_out = sys.stdout if stdout is None else stdout
+        target_err = sys.stderr if stderr is None else stderr
+        routed_out = _route_stream(stdout, sys.stdout, write_fds, threads, encoding=encoding)
+        if not isinstance(target_out, int) and target_out is not None and target_err is target_out:
+            routed_err = subprocess.STDOUT if isinstance(routed_out, int) and routed_out >= 0 else routed_out
+        else:
+            routed_err = _route_stream(stderr, sys.stderr, write_fds, threads, encoding=encoding)
+        yield {"stdout": routed_out, "stderr": routed_err}
     finally:
         for write_fd in write_fds:
             try:

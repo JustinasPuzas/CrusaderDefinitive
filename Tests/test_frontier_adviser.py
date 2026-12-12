@@ -676,6 +676,81 @@ class FrontierAdviserTest(unittest.TestCase):
             self.assertIsNotNone(matched)
             self.assertEqual(matched["error"], "use --allow-fork")
 
+    def test_error_json_replacement_succeeds_while_reader_is_active(self):
+        play_spec = importlib.util.spec_from_file_location("skirmish_play_sync", ROOT / "Mods/PlayerSkirmish/play.py")
+        play_mod = importlib.util.module_from_spec(play_spec)
+        play_spec.loader.exec_module(play_mod)
+
+        with tempfile.TemporaryDirectory(prefix="error-json-sync-") as temp:
+            adviser_dir = Path(temp) / "adviser"
+            match_id = uuid.uuid4().hex
+            match_dir = adviser_dir / match_id
+            match_dir.mkdir(parents=True)
+            error_path = match_dir / "error.json"
+
+            # 1. Ordinary Python open("rb") reader (lacking FILE_SHARE_DELETE on Windows) held across
+            #    an existing transient adviser_error being replaced by locked_chat: writer must retry cleanly.
+            adviser.write_error(
+                match_dir, "adviser_error", "transient failure",
+                match=match_id, parent=4242, launch="launch-retry",
+            )
+            reader_ready = threading.Event()
+            writer_started = threading.Event()
+            reader_bytes = []
+
+            def ordinary_reader():
+                with error_path.open("rb") as handle:
+                    reader_ready.set()
+                    writer_started.wait(timeout=5)
+                    time.sleep(0.15)
+                    reader_bytes.append(handle.read())
+
+            thread = threading.Thread(target=ordinary_reader, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(reader_ready.wait(timeout=5))
+                writer_started.set()
+                adviser.write_error(
+                    match_dir, "locked_chat", "retry replaced locked chat --allow-fork",
+                    match=match_id, parent=4242, launch="launch-retry",
+                )
+            finally:
+                writer_started.set()
+                thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertIn(b"transient failure", reader_bytes[0])
+            self.assertEqual(list(match_dir.glob("*.pending")), [])
+            resolved = play_mod.read_adviser_error(adviser_dir, 4242, "launch-retry")
+            self.assertIsNotNone(resolved)
+            self.assertEqual(resolved["kind"], "locked_chat")
+            self.assertIn("retry replaced locked chat", resolved["error"])
+
+            # 2. Production play.py reader (FILE_SHARE_DELETE on Windows) held open WITHOUT releasing
+            #    while adviser.write_error replaces the existing error.json atomically.
+            adviser.write_error(
+                match_dir, "adviser_error", "transient before shared read",
+                match=match_id, parent=4242, launch="launch-shared",
+            )
+            with play_mod._open_shared_read(error_path) as shared_reader:
+                adviser.write_error(
+                    match_dir, "locked_chat", "replaced while play.py reader held open",
+                    match=match_id, parent=4242, launch="launch-shared",
+                )
+                old_raw = shared_reader.read(65536)
+            self.assertIn(b"transient before shared read", old_raw)
+            self.assertEqual(list(match_dir.glob("*.pending")), [])
+            resolved_shared = play_mod.read_adviser_error(adviser_dir, 4242, "launch-shared")
+            self.assertIsNotNone(resolved_shared)
+            self.assertEqual(resolved_shared["kind"], "locked_chat")
+            self.assertIn("replaced while play.py reader held open", resolved_shared["error"])
+
+            # 3. clear_error also succeeds while play.py's shared reader handle is held open.
+            with play_mod._open_shared_read(error_path) as shared_reader:
+                adviser.clear_error(match_dir)
+                still_readable = shared_reader.read(65536)
+            self.assertIn(b"replaced while play.py reader held open", still_readable)
+            self.assertIsNone(play_mod.read_adviser_error(adviser_dir, 4242, "launch-shared"))
+
     def test_legacy_relay_blocks_silent_fork_by_default_and_allows_explicit_opt_in(self):
         chat_id = str(uuid.uuid4())
         live_id = str(uuid.uuid4())

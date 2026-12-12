@@ -1,6 +1,7 @@
 """Exercise two independent tactical clients, then reopen their paired checkpoint."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -13,15 +14,16 @@ from Shared.game import NO_WINDOW
 
 
 def check(size, folder, resume, landscape, seed):
-    runner = [sys.executable, "-B", str(Path(__file__).with_name("play_wide.py")), "--coop-check",
+    runner = [sys.executable, "-X", "utf8", "-B", str(Path(__file__).with_name("play_wide.py")), "--coop-check",
               "--output", str(folder)]
+    child_env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     host = subprocess.Popen(runner + ["--host", "--bind", "127.0.0.1", "--size", str(size), "--port", str(port),
                                       "--landscape", landscape, "--seed", str(seed)] +
-                            (["--resume"] if resume else []), stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, creationflags=NO_WINDOW)
+                            (["--resume"] if resume else []), env=child_env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
     ally = None
     def invite():
         for line in host.stdout:
@@ -32,8 +34,8 @@ def check(size, folder, resume, landscape, seed):
     with ThreadPoolExecutor(max_workers=1) as reader:
         try:
             code = reader.submit(invite).result(timeout=180)
-            ally = subprocess.Popen(runner + ["--join", code], stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, creationflags=NO_WINDOW)
+            ally = subprocess.Popen(runner + ["--join", code], env=child_env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
             outputs = (host.communicate(timeout=350)[0], ally.communicate(timeout=60)[0])
             for output in outputs:
                 print(output, flush=True)

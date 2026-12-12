@@ -27,6 +27,21 @@ def source_hashes():
             for p in sorted(set(sources))}
 
 
+def run_probe_job(command, cwd, env, log_path, timeout=900):
+    with log_path.open("w", encoding="utf-8") as log, \
+            hidden_stdio(stdout=log, stderr=subprocess.STDOUT) as stdio:
+        job = subprocess.Popen(command, cwd=cwd, env=env, creationflags=NO_WINDOW, **stdio)
+        try:
+            job.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/PID", str(job.pid), "/T", "/F"],
+                           capture_output=True, creationflags=NO_WINDOW)
+            job.wait()
+            raise
+    print(log_path.read_text(encoding="utf-8"), flush=True)
+    return job.returncode
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, help="Preserve binaries and native run logs here")
@@ -82,21 +97,14 @@ def main():
         for prebuilt in starts:
             run = work / (mode + ("-prebuilt" if prebuilt else "-empty"))
             run.mkdir()
-            with (run / "host.log").open("w", encoding="utf-8") as log:
-                job = subprocess.Popen([str(probe), str(data), str(map_path), str(helper),
-                                        str(run), mode, str(prebuilt), str(args.ticks),
-                                        str(ROOT / "CustomLords/Hard Lords/The Iron Warden"), str(args.peace_minutes)],
-                                       cwd=run, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                       creationflags=NO_WINDOW)
-                try:
-                    job.wait(timeout=900)
-                except subprocess.TimeoutExpired:
-                    subprocess.run(["taskkill", "/PID", str(job.pid), "/T", "/F"],
-                                   capture_output=True, creationflags=NO_WINDOW)
-                    raise
-            print((run / "host.log").read_text(encoding="utf-8"), flush=True)
-            if job.returncode:
-                failures.append({"mode": mode, "prebuilt": prebuilt, "exitCode": job.returncode,
+            returncode = run_probe_job(
+                [str(probe), str(data), str(map_path), str(helper),
+                 str(run), mode, str(prebuilt), str(args.ticks),
+                 str(ROOT / "CustomLords/Hard Lords/The Iron Warden"), str(args.peace_minutes)],
+                cwd=run, env=env, log_path=run / "host.log", timeout=900,
+            )
+            if returncode:
+                failures.append({"mode": mode, "prebuilt": prebuilt, "exitCode": returncode,
                                  "log": str(run / "host.log")})
             else:
                 results.append(json.loads((run / "result.json").read_text(encoding="utf-8")))
