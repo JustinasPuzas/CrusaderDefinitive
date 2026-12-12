@@ -26,6 +26,41 @@ internal sealed unsafe partial class WideMatchProbe
         internal int X, Y, Structure;
     }
 
+    private sealed class PlacementCaseDef
+    {
+        internal string Name;
+        internal string BuildName;
+        internal bool IsSeamCase;
+        internal bool RequireAdjacentStockpile;
+        internal Func<WideMatchProbe, int[][]> ResolveSites;
+    }
+
+    private static readonly PlacementCaseDef[] PlacementCaseDefs =
+    {
+        new PlacementCaseDef { Name = "stockpile-valid", BuildName = "stockpile", IsSeamCase = false, RequireAdjacentStockpile = true },
+        new PlacementCaseDef { Name = "stockpile-occupied", BuildName = "stockpile", IsSeamCase = false, RequireAdjacentStockpile = true },
+        new PlacementCaseDef
+        {
+            Name = "stockpile-near-home", BuildName = "stockpile", IsSeamCase = true, RequireAdjacentStockpile = true,
+            ResolveSites = p => new[] { new[] { p.StartX(1) + 7, p.StartY(1) - 4 } }
+        },
+        new PlacementCaseDef
+        {
+            Name = "hovel-west-of-seam", BuildName = "hovel", IsSeamCase = true, RequireAdjacentStockpile = false,
+            ResolveSites = p => new[] { new[] { p.mid - 12, p.mid + 10 }, new[] { p.mid - 12, p.mid + 15 } }
+        },
+        new PlacementCaseDef
+        {
+            Name = "hovel-east-of-seam", BuildName = "hovel", IsSeamCase = true, RequireAdjacentStockpile = false,
+            ResolveSites = p => new[] { new[] { p.mid + 12, p.mid + 10 }, new[] { p.mid + 12, p.mid + 15 } }
+        },
+        new PlacementCaseDef
+        {
+            Name = "granary-east-of-seam", BuildName = "granary", IsSeamCase = true, RequireAdjacentStockpile = false,
+            ResolveSites = p => new[] { new[] { p.mid + 21, p.mid + 22 }, new[] { p.mid + 27, p.mid + 22 } }
+        }
+    };
+
     private sealed class SeamCaseSpec
     {
         internal string Name;
@@ -40,7 +75,7 @@ internal sealed unsafe partial class WideMatchProbe
         internal int AttemptId, Width, Seat, Mapper, CursorX, CursorY, ViewX, ViewY, Attempts;
         internal int? MapperSize;
         internal bool? Passed, FundsSettled;
-        internal bool HoverCollected, ClickCollected, RemoteRelocatedMutation;
+        internal bool HoverCollected, ClickCollected, RemoteRelocatedMutation, TransientClickSideEffect;
         internal bool? StartingStateValid, ClearFootprint, OwnedKeepAtCenter, AdjacentStockpile;
         internal bool? HoverMutatedStructure;
         internal string FailureReason, ClickSkippedReason, InitialStockpiles, AddedBuildings;
@@ -48,10 +83,11 @@ internal sealed unsafe partial class WideMatchProbe
         internal int? PreviewImmediate, PreviewSettled;
         internal int? PreviewPanImmediate, PreviewPan, PreviewAlternateImmediate, PreviewAlternate;
         internal int? PreviewRestoredImmediate, PreviewRestored;
-        internal int? ClickImmediateStructureChanges, SettledStructureChanges, CommittedStructureTiles, AddedMatchingCount;
+        internal int? ClickImmediateStructureChanges, ClickAfterTickStructureChanges;
+        internal int? SettledStructureChanges, CommittedStructureTiles, AddedMatchingCount;
         internal PlayerEconomy FundsBefore, FundsAtClick, FundsAfterTick, FundsAfter;
         internal PlacementTile[] Before, Immediate, Drawn, PannedImmediate, Panned;
-        internal PlacementTile[] AlternateImmediate, Alternate, RestoredImmediate, Restored, Clicked, After;
+        internal PlacementTile[] AlternateImmediate, Alternate, RestoredImmediate, Restored, Clicked, AfterFirstTick, After;
         internal int PanViewX, PanViewY;
         internal int? StockStructureInitialNonZero, StockPreviewChanges, StockHoverStructureChanges, StockStructureChanges;
         internal bool HasExtendedHover;
@@ -67,7 +103,7 @@ internal sealed unsafe partial class WideMatchProbe
         "startingStateValid\tclearFootprint\townedKeepAtCenter\t" +
         "adjacentStockpile\tinitialStockpiles\thoverResult\tpanResult\talternateResult\trestoredResult\tclickResult\t" +
         "previewImmediate\tpreviewSettled\tpreviewPanImmediate\tpreviewPan\tpreviewAlternateImmediate\tpreviewAlternate\tpreviewRestoredImmediate\tpreviewRestored\thoverMutatedStructure\t" +
-        "clickImmediateStructureChanges\tsettledStructureChanges\tcommittedStructureTiles\t" +
+        "clickImmediateStructureChanges\tclickAfterTickStructureChanges\tsettledStructureChanges\tcommittedStructureTiles\t" +
         "addedBuildings\taddedMatchingCount\t" +
         "clockBefore\tgoldBefore\ttimberBefore\tstoneBefore\t" +
         "clockAtClick\tgoldAtClick\ttimberAtClick\tstoneAtClick\t" +
@@ -80,6 +116,24 @@ internal sealed unsafe partial class WideMatchProbe
     private const int PlacementRadius = 12, PlacementSide = PlacementRadius * 2 + 1;
     private const int SettleTicks = 32, FundsStabilityTicks = 32, MaxFundsSettleTicks = 2000;
     private const int StockCells = 320800, StockConstructionLayerRva = 0x4411fb0, StockStructureLayerRva = 0x4b6aa50;
+
+    internal static bool IsPlacementPhase(string phase)
+    {
+        return phase == "placement" || PlacementCaseDefs.Any(d => d.Name == phase);
+    }
+
+    internal bool TryRunPlacementPhase(string phase)
+    {
+        if (phase == "placement") { CheckPlacementFootprints(); return true; }
+        if (phase == "stockpile-valid" || phase == "stockpile-occupied")
+        {
+            CheckStockpileControl(phase == "stockpile-occupied");
+            return true;
+        }
+        var def = PlacementCaseDefs.FirstOrDefault(d => d.IsSeamCase && d.Name == phase);
+        if (def != null) { CheckSingleSeamCase(def.Name); return true; }
+        return false;
+    }
 
     internal static void WritePlacementConstructorFailure(string workDir, int mapWidth, string phase, string errorMessage)
     {
@@ -94,73 +148,54 @@ internal sealed unsafe partial class WideMatchProbe
             summary.Flush();
             string reason = "Match configuration failed: " + errorMessage;
             const string skipped = "Match configuration failed before placement sampling.";
-            var seamMappers = new Dictionary<string, int>
+            var targets = phase == "placement"
+                ? PlacementCaseDefs.Where(d => d.IsSeamCase)
+                : PlacementCaseDefs.Where(d => d.Name == phase);
+            foreach (var def in targets)
             {
-                { "stockpile-valid", (int)BuildOption.Find("stockpile").Mapper },
-                { "stockpile-occupied", (int)BuildOption.Find("stockpile").Mapper },
-                { "stockpile-near-home", (int)BuildOption.Find("stockpile").Mapper },
-                { "hovel-west-of-seam", (int)BuildOption.Find("hovel").Mapper },
-                { "hovel-east-of-seam", (int)BuildOption.Find("hovel").Mapper },
-                { "granary-east-of-seam", (int)BuildOption.Find("granary").Mapper }
-            };
-            int mapper;
-            if (seamMappers.TryGetValue(phase, out mapper))
-            {
-                WriteSetupFailure(summary, phase, mapWidth, 1, mapper,
+                WriteSetupFailure(summary, def.Name, mapWidth, 1, (int)BuildOption.Find(def.BuildName).Mapper,
                     center, center, center, center, null, reason, skipped);
-            }
-            else if (phase == "placement")
-            {
-                foreach (string caseName in new[] { "stockpile-near-home", "hovel-west-of-seam", "hovel-east-of-seam", "granary-east-of-seam" })
-                {
-                    WriteSetupFailure(summary, caseName, mapWidth, 1, seamMappers[caseName],
-                        center, center, center, center, null, reason, skipped);
-                }
             }
         }
     }
 
     private SeamCaseSpec[] BuildSeamCaseSpecs()
     {
-        return new[]
-        {
-            new SeamCaseSpec
+        return PlacementCaseDefs
+            .Where(d => d.IsSeamCase)
+            .Select(d => new SeamCaseSpec
             {
-                Name = "stockpile-near-home",
-                Build = BuildOption.Find("stockpile"),
-                Sites = new[] { new[] { StartX(1) + 7, StartY(1) - 4 } },
-                RequireAdjacentStockpile = true
-            },
-            new SeamCaseSpec
-            {
-                Name = "hovel-west-of-seam",
-                Build = BuildOption.Find("hovel"),
-                Sites = new[] { new[] { mid - 12, mid + 10 }, new[] { mid - 12, mid + 15 } },
-                RequireAdjacentStockpile = false
-            },
-            new SeamCaseSpec
-            {
-                Name = "hovel-east-of-seam",
-                Build = BuildOption.Find("hovel"),
-                Sites = new[] { new[] { mid + 12, mid + 10 }, new[] { mid + 12, mid + 15 } },
-                RequireAdjacentStockpile = false
-            },
-            new SeamCaseSpec
-            {
-                Name = "granary-east-of-seam",
-                Build = BuildOption.Find("granary"),
-                Sites = new[] { new[] { mid + 21, mid + 22 }, new[] { mid + 27, mid + 22 } },
-                RequireAdjacentStockpile = false
-            }
-        };
+                Name = d.Name,
+                Build = BuildOption.Find(d.BuildName),
+                Sites = d.ResolveSites(this),
+                RequireAdjacentStockpile = d.RequireAdjacentStockpile
+            })
+            .ToArray();
     }
 
-    private List<int[]> AllSeamWatchSites(SeamCaseSpec[] specs)
+    private static List<int[]> ResolveCaseCandidates(SeamCaseSpec spec, List<Building> existingStockpiles)
+    {
+        IEnumerable<int[]> candidates = spec.Sites;
+        if (spec.RequireAdjacentStockpile && existingStockpiles != null && existingStockpiles.Count > 0)
+        {
+            var directions = new[] { new[] { 1, 0 }, new[] { 0, 1 }, new[] { -1, 0 }, new[] { 0, -1 } };
+            var ringSites = from radius in Enumerable.Range(1, 9)
+                            from anchor in existingStockpiles
+                            from axis in directions
+                            select new[] { anchor.X + axis[0] * radius, anchor.Y + axis[1] * radius };
+            candidates = spec.Sites.Concat(ringSites);
+        }
+        return DeduplicateCandidates(candidates).ToList();
+    }
+
+    private List<int[]> BuildAllReachableWatchSites(SeamCaseSpec[] specs, List<Building> existingStockpiles, params int[][] extraSites)
     {
         var sites = new List<int[]>();
         foreach (var spec in specs)
-            foreach (var site in spec.Sites)
-                sites.Add(site);
+            sites.AddRange(ResolveCaseCandidates(spec, existingStockpiles));
+        if (extraSites != null)
+            foreach (var site in extraSites)
+                if (site != null) sites.Add(site);
         return DeduplicateCandidates(sites).ToList();
     }
 
@@ -231,17 +266,18 @@ internal sealed unsafe partial class WideMatchProbe
                 attempt.RemoteRelocatedMutation);
     }
 
-    // Any unexpected activation/hover/remote occupancy write, or any failed click that
-    // still wrote stock/relocated occupancy or added buildings, taints an in-process
-    // multi-case simulation so subsequent cases cannot run against corrupted state.
+    // Any unexpected activation/hover/remote occupancy write, transient click side effect,
+    // or failed click that wrote stock/relocated occupancy or added buildings taints an
+    // in-process multi-case simulation so subsequent cases cannot run against corrupted state.
     private static bool IsSimulationTainted(PlacementAttempt attempt)
     {
         if (attempt == null) return false;
-        if (IsUnexpectedOccupancyMutation(attempt)) return true;
+        if (IsUnexpectedOccupancyMutation(attempt) || attempt.TransientClickSideEffect) return true;
         if (attempt.Passed == true) return false;
         return (attempt.StockStructureChanges ?? 0) > 0 ||
                (attempt.SettledStructureChanges ?? 0) > 0 ||
                (attempt.ClickImmediateStructureChanges ?? 0) > 0 ||
+               (attempt.ClickAfterTickStructureChanges ?? 0) > 0 ||
                !String.IsNullOrEmpty(attempt.AddedBuildings);
     }
 
@@ -304,7 +340,8 @@ internal sealed unsafe partial class WideMatchProbe
         int viewX = StartX(1) + 7, viewY = StartY(1) - 4; // Matched relative cursor ((372,370) at width 800).
         int x = occupied ? StartX(1) : viewX, y = occupied ? StartY(1) : viewY;
         string name = occupied ? "stockpile-occupied" : "stockpile-valid";
-        var watchSites = AllSeamWatchSites(BuildSeamCaseSpecs());
+        var allSpecs = BuildSeamCaseSpecs();
+        int[][] controlWatchExtras = { new[] { StartX(1), StartY(1) }, new[] { viewX, viewY } };
 
         using (var report = File.CreateText(Path.Combine(dir, "placement-tiles.tsv")))
         using (var summary = File.CreateText(Path.Combine(dir, "placement-summary.tsv")))
@@ -334,10 +371,11 @@ internal sealed unsafe partial class WideMatchProbe
                 var earlyStockpiles = board.Buildings()
                     .Where(b => b.Owner == loaded.playerID && b.Type == (int)stockpile.Structure)
                     .OrderBy(b => b.Id).ToList();
+                var earlyWatch = BuildAllReachableWatchSites(allSpecs, earlyStockpiles, controlWatchExtras);
                 var failed = SamplePlacementAttempt(
                     report, summary, loaded, board, name, stockpile, x, y, viewX, viewY, 1, 1,
                     occupied, false, null, "Keep check failed: " + keepError,
-                    earlyStockpiles, true, true, true, watchSites);
+                    earlyStockpiles, true, true, true, earlyWatch);
                 throw new IOException("Unexpected native placement readback for " + name + ": " + failed.FailureReason);
             }
 
@@ -346,9 +384,10 @@ internal sealed unsafe partial class WideMatchProbe
                 var oobStockpiles = board.Buildings()
                     .Where(b => b.Owner == loaded.playerID && b.Type == (int)stockpile.Structure)
                     .OrderBy(b => b.Id).ToList();
+                var oobWatch = BuildAllReachableWatchSites(allSpecs, oobStockpiles, controlWatchExtras);
                 var oobAttempt = SamplePlacementAttempt(
                     report, summary, loaded, board, name, stockpile, x, y, viewX, viewY, 1, 1,
-                    occupied, false, null, null, oobStockpiles, true, true, true, watchSites);
+                    occupied, false, null, null, oobStockpiles, true, true, true, oobWatch);
                 throw new IOException("Unexpected native placement readback for " + name + ": " + oobAttempt.FailureReason);
             }
 
@@ -356,6 +395,7 @@ internal sealed unsafe partial class WideMatchProbe
             var homeStockpiles = board.Buildings()
                 .Where(b => b.Owner == loaded.playerID && b.Type == (int)stockpile.Structure)
                 .OrderBy(b => b.Id).ToList();
+            var watchSites = BuildAllReachableWatchSites(allSpecs, homeStockpiles, controlWatchExtras);
 
             var attempt = SamplePlacementAttempt(
                 report, summary, loaded, board, name, stockpile, x, y, viewX, viewY, 1, 1,
@@ -379,16 +419,16 @@ internal sealed unsafe partial class WideMatchProbe
         var allSpecs = BuildSeamCaseSpecs();
         var spec = allSpecs.FirstOrDefault(s => s.Name == caseName);
         if (spec == null) throw new ArgumentException("Unknown placement case: " + caseName);
-        RunSeamSuite(new[] { spec }, AllSeamWatchSites(allSpecs));
+        RunSeamSuite(new[] { spec }, allSpecs);
     }
 
     private void CheckPlacementFootprints()
     {
         var allSpecs = BuildSeamCaseSpecs();
-        RunSeamSuite(allSpecs, AllSeamWatchSites(allSpecs));
+        RunSeamSuite(allSpecs, allSpecs);
     }
 
-    private void RunSeamSuite(SeamCaseSpec[] specs, List<int[]> watchSites)
+    private void RunSeamSuite(SeamCaseSpec[] specs, SeamCaseSpec[] allSpecs)
     {
         checkApproaches = true;
         var stockpileOption = BuildOption.Find("stockpile");
@@ -426,13 +466,14 @@ internal sealed unsafe partial class WideMatchProbe
                 var earlyStockpiles = board.Buildings()
                     .Where(b => b.Owner == loaded.playerID && b.Type == (int)stockpileOption.Structure)
                     .OrderBy(b => b.Id).ToList();
+                var earlyWatch = BuildAllReachableWatchSites(allSpecs, earlyStockpiles);
                 foreach (var spec in specs)
                 {
                     SamplePlacementAttempt(
                         report, summary, loaded, board, spec.Name, spec.Build,
                         spec.Sites[0][0], spec.Sites[0][1], spec.Sites[0][0], spec.Sites[0][1],
                         1, 1, false, true, null, "Keep check failed: " + keepError,
-                        earlyStockpiles, spec.RequireAdjacentStockpile, false, true, watchSites);
+                        earlyStockpiles, spec.RequireAdjacentStockpile, false, true, earlyWatch);
                     failedCases.Add(spec.Name);
                 }
             }
@@ -443,6 +484,8 @@ internal sealed unsafe partial class WideMatchProbe
                     .Where(b => b.Owner == loaded.playerID && b.Type == (int)stockpileOption.Structure)
                     .OrderBy(b => b.Id).ToList();
                 Console.WriteLine("Initial stockpiles: " + String.Join(" ", existing.Select(b => b.Id + "@" + b.X + "," + b.Y)));
+                // Cover every reachable fallback window across all specs before any action runs.
+                var watchSites = BuildAllReachableWatchSites(allSpecs, existing);
 
                 if (!settle.Settled)
                 {
@@ -486,16 +529,7 @@ internal sealed unsafe partial class WideMatchProbe
                         }
                         else
                         {
-                            IEnumerable<int[]> candidates = spec.Sites;
-                            if (spec.RequireAdjacentStockpile)
-                            {
-                                var directions = new[] { new[] { 1, 0 }, new[] { 0, 1 }, new[] { -1, 0 }, new[] { 0, -1 } };
-                                var ringSites = from radius in Enumerable.Range(1, 9)
-                                                from anchor in existing
-                                                from axis in directions
-                                                select new[] { anchor.X + axis[0] * radius, anchor.Y + axis[1] * radius };
-                                candidates = DeduplicateCandidates(spec.Sites.Concat(ringSites));
-                            }
+                            var candidates = ResolveCaseCandidates(spec, existing);
                             caseResult = ProbePlacementCase(report, summary, loaded, board, settle,
                                 spec.Name, spec.Build, candidates, existing, spec.RequireAdjacentStockpile, watchSites);
                         }
@@ -506,7 +540,7 @@ internal sealed unsafe partial class WideMatchProbe
                             taintedByCase = spec.Name;
                             taintDetail = IsUnexpectedOccupancyMutation(caseResult)
                                 ? "mapper-activation/hover/remote occupancy mutation"
-                                : "failed click wrote stock/relocated occupancy or buildings";
+                                : "click wrote unexpected or transient stock/relocated occupancy or buildings";
                         }
                     }
                 }
@@ -527,7 +561,7 @@ internal sealed unsafe partial class WideMatchProbe
         PlacementAttempt representativeFailure = null;
         int[] firstCandidate = null;
         var candidateList = candidates.ToList();
-        var combinedWatch = DeduplicateCandidates((watchSites ?? new List<int[]>()).Concat(candidateList.Take(8))).ToList();
+        var combinedWatch = DeduplicateCandidates((watchSites ?? new List<int[]>()).Concat(candidateList)).ToList();
 
         foreach (int[] cursor in candidateList)
         {
@@ -833,49 +867,86 @@ internal sealed unsafe partial class WideMatchProbe
         attempt.FundsAtClick = Economy();
         attempt.HoverCollected = true;
 
-        // Click sampling: flush click-immediate before the first post-click tick and flush
-        // click-after-tick immediately after reading fundsAfterTick before remaining ticks.
+        // Click sampling: capture and flush local tiles, stock occupancy, watched
+        // relocated occupancy, and added buildings immediately after the click and after
+        // the first post-click tick so transient side effects cannot disappear before settle.
         int click = E.DLL_MapAction(mapper, x, y, 0, loaded.playerID, true, false, 1);
         var clicked = PlacementTiles(x, y);
+        int clickImmLocalDiff = CountStructureDiff(before, clicked);
+        int clickImmStockDiff = CountStockStructureDiff(stockStructBefore);
+        int clickImmRemoteDiff = CountWatchedRelocatedDiff(watchedBefore);
+        var everAddedById = new Dictionary<int, Building>();
+        foreach (var b in board.Buildings().Where(b => !initial.ContainsKey(b.Id)).OrderBy(b => b.Id))
+            everAddedById[b.Id] = b;
+
         attempt.ClickResult = click;
         attempt.Clicked = clicked;
-        attempt.ClickImmediateStructureChanges = CountStructureDiff(before, clicked);
+        attempt.ClickImmediateStructureChanges = clickImmLocalDiff;
+        attempt.StockStructureChanges = clickImmStockDiff;
+        if (clickImmRemoteDiff > 0) attempt.RemoteRelocatedMutation = true;
+        var immAdded = everAddedById.Values.OrderBy(b => b.Id).ToList();
+        attempt.AddedBuildings = FormatBuildings(immAdded);
+        attempt.AddedMatchingCount = immAdded.Count(b => b.Owner == loaded.playerID && b.Type == type);
         WritePlacement(report, name, attemptId, mapper, "click-immediate", x, y, viewX, viewY, click, clicked);
         WriteSummaryRow(summary, attempt, "click-immediate");
 
         TickAt(x, y, viewX, viewY);
+        var afterFirstTick = PlacementTiles(x, y);
         var fundsAfterTick = Economy();
+        int clickTickLocalDiff = CountStructureDiff(before, afterFirstTick);
+        int clickTickStockDiff = CountStockStructureDiff(stockStructBefore);
+        int clickTickRemoteDiff = CountWatchedRelocatedDiff(watchedBefore);
+        foreach (var b in board.Buildings().Where(b => !initial.ContainsKey(b.Id)).OrderBy(b => b.Id))
+            everAddedById[b.Id] = b;
+
+        attempt.AfterFirstTick = afterFirstTick;
         attempt.FundsAfterTick = fundsAfterTick;
+        attempt.ClickAfterTickStructureChanges = clickTickLocalDiff;
+        attempt.StockStructureChanges = Math.Max(attempt.StockStructureChanges ?? 0, clickTickStockDiff);
+        if (clickTickRemoteDiff > 0) attempt.RemoteRelocatedMutation = true;
+        var tickAdded = everAddedById.Values.OrderBy(b => b.Id).ToList();
+        attempt.AddedBuildings = FormatBuildings(tickAdded);
+        attempt.AddedMatchingCount = tickAdded.Count(b => b.Owner == loaded.playerID && b.Type == type);
+        WritePlacement(report, name, attemptId, mapper, "click-after-tick", x, y, viewX, viewY, click, afterFirstTick);
         WriteSummaryRow(summary, attempt, "click-after-tick");
 
         for (int tick = 1; tick < SettleTicks; tick++) TickAt(x, y, viewX, viewY);
         var after = PlacementTiles(x, y);
         var fundsAfter = Economy();
-        int stockStructChanges = CountStockStructureDiff(stockStructBefore);
-        int remoteClickDiff = CountWatchedRelocatedDiff(watchedBefore);
+        int settledStockDiff = CountStockStructureDiff(stockStructBefore);
+        int settledRemoteDiff = CountWatchedRelocatedDiff(watchedBefore);
+        var settledAdded = board.Buildings().Where(b => !initial.ContainsKey(b.Id)).OrderBy(b => b.Id).ToList();
+        foreach (var b in settledAdded)
+            everAddedById[b.Id] = b;
 
-        var added = board.Buildings().Where(b => !initial.ContainsKey(b.Id)).OrderBy(b => b.Id).ToList();
-        var addedById = added.ToDictionary(b => b.Id);
+        int stockStructPeak = Math.Max(clickImmStockDiff, Math.Max(clickTickStockDiff, settledStockDiff));
+        int remoteClickPeak = Math.Max(clickImmRemoteDiff, Math.Max(clickTickRemoteDiff, settledRemoteDiff));
+        var everAdded = everAddedById.Values.OrderBy(b => b.Id).ToList();
+        var settledIds = new HashSet<int>(settledAdded.Select(b => b.Id));
+        var transientAdded = everAdded.Where(b => !settledIds.Contains(b.Id)).ToList();
+        var settledById = settledAdded.ToDictionary(b => b.Id);
         var changed = after.Where((tile, i) => tile.Structure != before[i].Structure).ToArray();
-        var matchingAdded = added.Where(b => b.Owner == loaded.playerID && b.Type == type).ToList();
+        var matchingAdded = settledAdded.Where(b => b.Owner == loaded.playerID && b.Type == type).ToList();
+        var everMatchingAdded = everAdded.Where(b => b.Owner == loaded.playerID && b.Type == type).ToList();
         var matchingIds = changed.Select(tile => tile.Structure).Distinct()
-            .Where(id => addedById.ContainsKey(id) && addedById[id].Owner == loaded.playerID &&
-                         addedById[id].Type == type).OrderBy(id => id).ToArray();
+            .Where(id => settledById.ContainsKey(id) && settledById[id].Owner == loaded.playerID &&
+                         settledById[id].Type == type).OrderBy(id => id).ToArray();
         int committed = changed.Count(tile => matchingIds.Contains(tile.Structure));
 
         attempt.ClickCollected = true;
         attempt.After = after;
         attempt.FundsAfter = fundsAfter;
-        attempt.StockStructureChanges = stockStructChanges;
+        attempt.StockStructureChanges = stockStructPeak;
         attempt.SettledStructureChanges = changed.Length;
         attempt.CommittedStructureTiles = committed;
-        attempt.AddedBuildings = FormatBuildings(added);
-        attempt.AddedMatchingCount = matchingAdded.Count;
+        attempt.AddedBuildings = FormatBuildings(everAdded);
+        attempt.AddedMatchingCount = everMatchingAdded.Count;
         attempt.MatchingIds = matchingIds;
-        if (remoteClickDiff > 0)
+        if (remoteClickPeak > 0)
         {
             attempt.RemoteRelocatedMutation = true;
-            failures.Add(String.Format("Placement click unexpectedly mutated {0} relocated structure tiles outside the sampling window.", remoteClickDiff));
+            failures.Add(String.Format("Placement click unexpectedly mutated watched relocated structure tiles (immediate={0}, afterTick={1}, settled={2}).",
+                clickImmRemoteDiff, clickTickRemoteDiff, settledRemoteDiff));
         }
 
         if (strictStockpileControl && !SamePlacementFunds(preFunds, attempt.FundsAtClick))
@@ -889,20 +960,32 @@ internal sealed unsafe partial class WideMatchProbe
             if ((attempt.StockPreviewChanges ?? 0) != 0)
                 failures.Add(String.Format("Occupied stockpile control wrote {0} preview tiles into the stock construction layer.",
                     attempt.StockPreviewChanges));
-            if (attempt.ClickImmediateStructureChanges != 0 || attempt.SettledStructureChanges != 0)
-                failures.Add(String.Format("Occupied stockpile control changed structure_layer ({0} immediate, {1} settled).",
-                    attempt.ClickImmediateStructureChanges, attempt.SettledStructureChanges));
-            if (stockStructChanges != 0)
-                failures.Add(String.Format("Occupied stockpile control changed {0} tiles in the stock structure layer.",
-                    stockStructChanges));
-            if (added.Count != 0)
+            if (clickImmLocalDiff != 0 || clickTickLocalDiff != 0 || changed.Length != 0)
+            {
+                attempt.TransientClickSideEffect = true;
+                failures.Add(String.Format("Occupied stockpile control changed structure_layer ({0} immediate, {1} afterTick, {2} settled).",
+                    clickImmLocalDiff, clickTickLocalDiff, changed.Length));
+            }
+            if (stockStructPeak != 0)
+            {
+                attempt.TransientClickSideEffect = true;
+                failures.Add(String.Format("Occupied stockpile control changed stock structure layer ({0} immediate, {1} afterTick, {2} settled).",
+                    clickImmStockDiff, clickTickStockDiff, settledStockDiff));
+            }
+            if (everAdded.Count != 0)
+            {
+                attempt.TransientClickSideEffect = true;
                 failures.Add("Occupied stockpile control added native structures: " + attempt.AddedBuildings);
+            }
             if (!SamePlacementFunds(attempt.FundsAtClick, fundsAfterTick) ||
                 !SamePlacementFunds(attempt.FundsAtClick, fundsAfter))
                 failures.Add("Occupied stockpile control changed native funds after click.");
         }
         else
         {
+            int sz = size.Value;
+            int minOff, maxOff;
+            FootprintBounds(sz, out minOff, out maxOff);
             if ((attempt.PreviewImmediate ?? 0) == 0 || (attempt.PreviewSettled ?? 0) == 0)
                 failures.Add(String.Format("No relocated preview tiles ({0}/{1}, stock buffer changed {2}).",
                     attempt.PreviewImmediate, attempt.PreviewSettled, attempt.StockPreviewChanges));
@@ -916,9 +999,82 @@ internal sealed unsafe partial class WideMatchProbe
                     attempt.PreviewPanImmediate, attempt.PreviewPan,
                     attempt.PreviewAlternateImmediate, attempt.PreviewAlternate,
                     attempt.PreviewRestoredImmediate, attempt.PreviewRestored));
-            if (committed == 0 || committed != changed.Length || matchingIds.Length != matchingAdded.Count)
-                failures.Add(String.Format("Committed {0}/{1} relocated structure tiles (placed IDs={2}, added matching={3}, stock structure changes={4}).",
-                    committed, changed.Length, matchingIds.Length, matchingAdded.Count, stockStructChanges));
+
+            var hoverStages = new List<KeyValuePair<string, PlacementTile[]>>
+            {
+                new KeyValuePair<string, PlacementTile[]>("hover-immediate", attempt.Immediate),
+                new KeyValuePair<string, PlacementTile[]>("hover-after-tick", attempt.Drawn)
+            };
+            if (extendedHover)
+            {
+                hoverStages.Add(new KeyValuePair<string, PlacementTile[]>("hover-after-pan-immediate", attempt.PannedImmediate));
+                hoverStages.Add(new KeyValuePair<string, PlacementTile[]>("hover-after-pan", attempt.Panned));
+                hoverStages.Add(new KeyValuePair<string, PlacementTile[]>("hover-after-alternate-mapper-immediate", attempt.AlternateImmediate));
+                hoverStages.Add(new KeyValuePair<string, PlacementTile[]>("hover-after-alternate-mapper", attempt.Alternate));
+                hoverStages.Add(new KeyValuePair<string, PlacementTile[]>("hover-after-restoring-mapper-immediate", attempt.RestoredImmediate));
+                hoverStages.Add(new KeyValuePair<string, PlacementTile[]>("hover-after-restoring-mapper", attempt.Restored));
+            }
+            foreach (var hs in hoverStages)
+            {
+                int outPrev = CountPreviewOutsideFootprint(before, hs.Value, sz);
+                if (outPrev > 0)
+                    failures.Add(String.Format("Preview stage {0} drew {1} tiles outside permitted [{2}..{3}] footprint for mapperSize={4}.",
+                        hs.Key, outPrev, minOff, maxOff, sz));
+            }
+
+            if (transientAdded.Count > 0)
+            {
+                attempt.TransientClickSideEffect = true;
+                failures.Add("Placement click transiently added buildings that cleared before settle: " + FormatBuildings(transientAdded));
+            }
+            int clickImmOutside = CountStructureDiffOutsideFootprint(before, clicked, sz);
+            int clickTickOutside = CountStructureDiffOutsideFootprint(before, afterFirstTick, sz);
+            int settledOutside = CountStructureDiffOutsideFootprint(before, after, sz);
+            if (clickImmOutside > 0 || clickTickOutside > 0)
+            {
+                attempt.TransientClickSideEffect = true;
+                failures.Add(String.Format("Placement click wrote structure tiles outside permitted [{0}..{1}] footprint (immediate={2}, afterTick={3}).",
+                    minOff, maxOff, clickImmOutside, clickTickOutside));
+            }
+            if (settledOutside > 0)
+                failures.Add(String.Format("Placed footprint wrote {0} structure tiles outside permitted [{1}..{2}] footprint for mapperSize={3}.",
+                    settledOutside, minOff, maxOff, sz));
+
+            if (committed == 0 || committed != changed.Length || matchingIds.Length != matchingAdded.Count ||
+                everMatchingAdded.Count != matchingAdded.Count)
+                failures.Add(String.Format("Committed {0}/{1} relocated structure tiles (placed IDs={2}, settled matching={3}, ever matching={4}, stock structure changes={5}).",
+                    committed, changed.Length, matchingIds.Length, matchingAdded.Count, everMatchingAdded.Count, stockStructPeak));
+
+            var changedById = new Dictionary<int, List<int[]>>();
+            for (int i = 0; i < before.Length; i++)
+            {
+                if (after[i].Structure == before[i].Structure || after[i].Structure <= 0) continue;
+                int dx = i % PlacementSide - PlacementRadius;
+                int dy = i / PlacementSide - PlacementRadius;
+                List<int[]> pts;
+                if (!changedById.TryGetValue(after[i].Structure, out pts))
+                {
+                    pts = new List<int[]>();
+                    changedById[after[i].Structure] = pts;
+                }
+                pts.Add(new[] { x + dx, y + dy });
+            }
+            foreach (var b in matchingAdded)
+            {
+                List<int[]> pts;
+                if (!changedById.TryGetValue(b.Id, out pts) || pts.Count == 0)
+                {
+                    failures.Add(String.Format("Matching building {0}@{1},{2} has no placed tiles in sampling grid.", b.Id, b.X, b.Y));
+                    continue;
+                }
+                int minAbsX = pts.Min(p => p[0]);
+                int minAbsY = pts.Min(p => p[1]);
+                bool anchorInTiles = pts.Any(p => p[0] == b.X && p[1] == b.Y);
+                bool anchorInFootprint = InsideFootprint(b.X - x, b.Y - y, sz);
+                if (!anchorInFootprint || !anchorInTiles || b.X != minAbsX || b.Y != minAbsY)
+                    failures.Add(String.Format("Building {0} anchor ({1},{2}) disagrees with placed tiles (top-left ({3},{4}), inFootprint={5}, inTiles={6}).",
+                        b.Id, b.X, b.Y, minAbsX, minAbsY, anchorInFootprint, anchorInTiles));
+            }
         }
 
         attempt.Passed = failures.Count == 0;
@@ -1088,6 +1244,47 @@ internal sealed unsafe partial class WideMatchProbe
         }
     }
 
+    private static void FootprintBounds(int mapperSize, out int minOffset, out int maxOffset)
+    {
+        minOffset = -(mapperSize / 2);
+        maxOffset = minOffset + mapperSize - 1;
+    }
+
+    private static bool InsideFootprint(int dx, int dy, int mapperSize)
+    {
+        int minOff, maxOff;
+        FootprintBounds(mapperSize, out minOff, out maxOff);
+        return dx >= minOff && dx <= maxOff && dy >= minOff && dy <= maxOff;
+    }
+
+    private static int CountPreviewOutsideFootprint(PlacementTile[] before, PlacementTile[] after, int mapperSize)
+    {
+        if (before == null || after == null || mapperSize <= 0) return 0;
+        int count = 0;
+        for (int i = 0; i < before.Length; i++)
+        {
+            if (before[i].Construction == after[i].Construction && before[i].Alpha == after[i].Alpha) continue;
+            int dx = i % PlacementSide - PlacementRadius;
+            int dy = i / PlacementSide - PlacementRadius;
+            if (!InsideFootprint(dx, dy, mapperSize)) count++;
+        }
+        return count;
+    }
+
+    private static int CountStructureDiffOutsideFootprint(PlacementTile[] before, PlacementTile[] after, int mapperSize)
+    {
+        if (before == null || after == null || mapperSize <= 0) return 0;
+        int count = 0;
+        for (int i = 0; i < before.Length; i++)
+        {
+            if (before[i].Structure == after[i].Structure) continue;
+            int dx = i % PlacementSide - PlacementRadius;
+            int dy = i / PlacementSide - PlacementRadius;
+            if (!InsideFootprint(dx, dy, mapperSize)) count++;
+        }
+        return count;
+    }
+
     private static bool IsClearFootprint(PlacementTile[] tiles, int radius)
     {
         return tiles.Where((tile, i) => Math.Abs(i % PlacementSide - PlacementRadius) <= radius &&
@@ -1248,7 +1445,8 @@ internal sealed unsafe partial class WideMatchProbe
             FmtNullable(a.PreviewAlternateImmediate), FmtNullable(a.PreviewAlternate),
             FmtNullable(a.PreviewRestoredImmediate), FmtNullable(a.PreviewRestored),
             FmtNullable(a.HoverMutatedStructure),
-            FmtNullable(a.ClickImmediateStructureChanges), FmtNullable(a.SettledStructureChanges), FmtNullable(a.CommittedStructureTiles),
+            FmtNullable(a.ClickImmediateStructureChanges), FmtNullable(a.ClickAfterTickStructureChanges),
+            FmtNullable(a.SettledStructureChanges), FmtNullable(a.CommittedStructureTiles),
             SanitizeField(a.AddedBuildings), FmtNullable(a.AddedMatchingCount)
         };
         fields.AddRange(FundsColumns(a.FundsBefore));

@@ -45,7 +45,7 @@ REQUIRED_SUMMARY_COLUMNS = (
     "previewAlternateImmediate", "previewAlternate",
     "previewRestoredImmediate", "previewRestored",
     "hoverMutatedStructure",
-    "clickImmediateStructureChanges", "settledStructureChanges", "committedStructureTiles",
+    "clickImmediateStructureChanges", "clickAfterTickStructureChanges", "settledStructureChanges", "committedStructureTiles",
     "addedBuildings", "addedMatchingCount",
     "clockBefore", "goldBefore", "timberBefore", "stoneBefore",
     "clockAtClick", "goldAtClick", "timberAtClick", "stoneAtClick",
@@ -113,6 +113,7 @@ REQUIRED_CONTROL_STAGES = (
     "hover-immediate",
     "hover-after-tick",
     "click-immediate",
+    "click-after-tick",
     "placed",
 )
 REQUIRED_SEAM_STAGES = (
@@ -130,6 +131,7 @@ REQUIRED_SEAM_STAGES = (
     "hover-after-restoring-mapper-immediate",
     "hover-after-restoring-mapper",
     "click-immediate",
+    "click-after-tick",
     "placed",
 )
 ACTIVATION_ZERO_RESULT_STAGES_CONTROL = ("pre-activation", "mapper-activation", "before")
@@ -486,6 +488,7 @@ def parse_summary(summary_path, errors=None):
                             "added": _parse_buildings(row["addedBuildings"]),
                             "added_matching_count": _parse_opt_int(row["addedMatchingCount"]),
                             "click_immediate_structure_changes": _parse_opt_int(row["clickImmediateStructureChanges"]),
+                            "click_after_tick_structure_changes": _parse_opt_int(row["clickAfterTickStructureChanges"]),
                             "settled_structure_changes": _parse_opt_int(row["settledStructureChanges"]),
                             "committed_structure_tiles": _parse_opt_int(row["committedStructureTiles"]),
                         },
@@ -690,6 +693,7 @@ def summarize_with_errors(tiles_path, summary_path=None):
         before = stages["before"]["tiles"] if "before" in stages else None
         placed = stages["placed"]["tiles"] if "placed" in stages else None
         clicked = stages["click-immediate"]["tiles"] if "click-immediate" in stages else None
+        clicked_after_tick = stages["click-after-tick"]["tiles"] if "click-after-tick" in stages else None
         identity = (
             stage_meta.get("before")
             or stage_meta.get("pre-activation")
@@ -770,6 +774,16 @@ def summarize_with_errors(tiles_path, summary_path=None):
             })
             if placed is not None and before is not None else None
         )
+        placed_tiles_by_id = None
+        if placed is not None and before is not None:
+            by_sid = {}
+            for pos, tile in placed.items():
+                if pos in before and tile["structure"] != before[pos]["structure"] and tile["structure"] > 0:
+                    by_sid.setdefault(str(tile["structure"]), []).append([pos[0], pos[1]])
+            placed_tiles_by_id = {
+                sid: sorted(pts, key=lambda p: (p[1], p[0]))
+                for sid, pts in sorted(by_sid.items(), key=lambda kv: int(kv[0]))
+            }
         click_imm_tiles = (
             compact([
                 pos for pos, tile in clicked.items()
@@ -777,10 +791,31 @@ def summarize_with_errors(tiles_path, summary_path=None):
             ])
             if clicked is not None and before is not None else None
         )
+        click_tick_tiles = (
+            compact([
+                pos for pos, tile in clicked_after_tick.items()
+                if pos in before and tile["structure"] != before[pos]["structure"]
+            ])
+            if clicked_after_tick is not None and before is not None else None
+        )
 
         raw_clear_fp, fp_blocked = _derive_clear_footprint(
             before, meta["mapper_size"] if meta is not None else None
         )
+        resolved_cursor = list(identity["cursor"]) if identity else (list(meta["cursor"]) if meta is not None else None)
+        stockpile_grid_matches = None
+        if before is not None and meta is not None and resolved_cursor is not None:
+            stockpile_grid_matches = []
+            for sp in meta["starting_state"]["initial_stockpiles"]:
+                dx = sp["anchor"][0] - resolved_cursor[0]
+                dy = sp["anchor"][1] - resolved_cursor[1]
+                if abs(dx) <= PLACEMENT_RADIUS and abs(dy) <= PLACEMENT_RADIUS and (dx, dy) in before:
+                    stockpile_grid_matches.append({
+                        "id": sp["id"],
+                        "anchor": list(sp["anchor"]),
+                        "offset": [dx, dy],
+                        "observed_structure": before[(dx, dy)]["structure"],
+                    })
 
         # Prefer raw observed tile metrics over summary counts so a contradictory summary
         # can never mask a raw tile readback; reconciliation checks compare both explicitly.
@@ -822,11 +857,14 @@ def summarize_with_errors(tiles_path, summary_path=None):
                 "center_after": dict(placed[(0, 0)]) if (placed is not None and (0, 0) in placed) else None,
                 "raw_clear_footprint": raw_clear_fp,
                 "footprint_blocked_tiles": fp_blocked,
+                "initial_stockpile_grid_matches": stockpile_grid_matches,
             },
             "placed": placed_tiles,
             "settled_structure_diff": settled_structure_diff,
             "placed_added_ids": placed_added_ids,
+            "placed_tiles_by_id": placed_tiles_by_id,
             "click_immediate": click_imm_tiles,
+            "click_after_tick": click_tick_tiles,
             "activation_structure_diffs": activation_structure_diffs,
             "hover": masks,
             "raw_preview": raw_preview,
@@ -898,6 +936,19 @@ def _sampling_window_in_bounds(x, y, width):
     return True
 
 
+def _footprint_bounds(mapper_size):
+    min_off = -(mapper_size // 2)
+    max_off = min_off + mapper_size - 1
+    return min_off, max_off
+
+
+def _outside_footprint(tiles, min_off, max_off):
+    return [
+        [dx, dy] for dx, dy in tiles
+        if not (min_off <= dx <= max_off and min_off <= dy <= max_off)
+    ]
+
+
 def _valid_funds_snapshot(snap):
     return (
         isinstance(snap, dict)
@@ -932,6 +983,14 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False):
     final_center = case.get("center_summary") or {}
     final_stock = case.get("stock_buffer_readback") or {}
     final_collection = case.get("collection") or {}
+
+    prev_click_stock = None
+    prev_added_matching = None
+    prev_added_count = None
+    final_added_by_id = {
+        b["id"]: b for b in (final_buildings.get("added") or [])
+        if isinstance(b, dict) and _is_int(b.get("id"))
+    }
 
     for rec in records:
         cp_name = rec.get("checkpoint")
@@ -995,12 +1054,43 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False):
                 errors.append(f"{label} checkpoint {cp_name!r}: funds.{key} disagrees with final.")
 
         cp_bld = rec.get("buildings") or {}
-        for key in ("click_immediate_structure_changes", "settled_structure_changes",
-                    "committed_structure_tiles", "added_matching_count"):
+        for key in ("click_immediate_structure_changes", "click_after_tick_structure_changes",
+                    "settled_structure_changes", "committed_structure_tiles"):
             if cp_bld.get(key) is not None and cp_bld.get(key) != final_buildings.get(key):
                 errors.append(f"{label} checkpoint {cp_name!r}: buildings.{key} disagrees with final.")
-        if cp_bld.get("added") and cp_bld.get("added") != final_buildings.get("added"):
-            errors.append(f"{label} checkpoint {cp_name!r}: buildings.added disagrees with final.")
+        cp_added_match = cp_bld.get("added_matching_count")
+        final_added_match = final_buildings.get("added_matching_count")
+        if _is_int(cp_added_match):
+            if prev_added_matching is not None and cp_added_match < prev_added_matching:
+                errors.append(
+                    f"{label} checkpoint {cp_name!r}: added_matching_count ({cp_added_match}) "
+                    f"decreased from prior checkpoint ({prev_added_matching})."
+                )
+            if _is_int(final_added_match) and cp_added_match > final_added_match:
+                errors.append(
+                    f"{label} checkpoint {cp_name!r}: added_matching_count ({cp_added_match}) "
+                    f"exceeds final ({final_added_match})."
+                )
+            if cp_order >= CHECKPOINT_ORDER["placed"] and cp_added_match != final_added_match:
+                errors.append(f"{label} checkpoint {cp_name!r}: buildings.added_matching_count disagrees with final.")
+            prev_added_matching = cp_added_match
+        cp_added = cp_bld.get("added") or []
+        if cp_order >= CHECKPOINT_ORDER["click-immediate"]:
+            if prev_added_count is not None and len(cp_added) < prev_added_count:
+                errors.append(
+                    f"{label} checkpoint {cp_name!r}: buildings.added shrank from {prev_added_count} to {len(cp_added)}."
+                )
+            for b in cp_added:
+                bid = b.get("id") if isinstance(b, dict) else None
+                if bid not in final_added_by_id or final_added_by_id[bid] != b:
+                    errors.append(
+                        f"{label} checkpoint {cp_name!r}: building {b} missing or altered in final buildings.added."
+                    )
+            if cp_order >= CHECKPOINT_ORDER["placed"] and cp_added != final_buildings.get("added"):
+                errors.append(f"{label} checkpoint {cp_name!r}: buildings.added disagrees with final.")
+            prev_added_count = len(cp_added)
+        elif cp_added:
+            errors.append(f"{label} checkpoint {cp_name!r}: unexpected buildings.added before click ({cp_added}).")
 
         cp_center = rec.get("center_summary")
         if isinstance(cp_center, dict) and isinstance(final_center, dict):
@@ -1023,9 +1113,22 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False):
             fval = final_stock.get(mono_key)
             if _is_int(cval) and _is_int(fval) and cval > fval:
                 errors.append(f"{label} checkpoint {cp_name!r}: stock {mono_key} ({cval}) decreased to final ({fval}).")
-        if (cp_stock.get("click_structure_changes") is not None
-                and cp_stock.get("click_structure_changes") != final_stock.get("click_structure_changes")):
-            errors.append(f"{label} checkpoint {cp_name!r}: stock click_structure_changes disagrees with final.")
+        cp_click_stock = cp_stock.get("click_structure_changes")
+        final_click_stock = final_stock.get("click_structure_changes")
+        if _is_int(cp_click_stock):
+            if prev_click_stock is not None and cp_click_stock < prev_click_stock:
+                errors.append(
+                    f"{label} checkpoint {cp_name!r}: stock click_structure_changes ({cp_click_stock}) "
+                    f"decreased from prior checkpoint ({prev_click_stock})."
+                )
+            if _is_int(final_click_stock) and cp_click_stock > final_click_stock:
+                errors.append(
+                    f"{label} checkpoint {cp_name!r}: stock click_structure_changes ({cp_click_stock}) "
+                    f"decreased to final ({final_click_stock})."
+                )
+            if cp_order >= CHECKPOINT_ORDER["placed"] and cp_click_stock != final_click_stock:
+                errors.append(f"{label} checkpoint {cp_name!r}: stock click_structure_changes disagrees with final.")
+            prev_click_stock = cp_click_stock
 
         # Enforce required populated fields at each progressive checkpoint emitted by the sampler.
         if cp_order >= CHECKPOINT_ORDER["pre-activation"]:
@@ -1091,11 +1194,17 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing clickResult.")
             if not _is_int(cp_bld.get("click_immediate_structure_changes")):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing clickImmediateStructureChanges.")
+            if not _is_int(cp_bld.get("added_matching_count")):
+                errors.append(f"{label} checkpoint {cp_name!r}: missing buildings.added_matching_count.")
+            if not _is_int(cp_stock.get("click_structure_changes")):
+                errors.append(f"{label} checkpoint {cp_name!r}: missing stockStructureChanges.")
             if not _valid_funds_snapshot(cp_funds.get("at_click")):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing funds.at_click snapshot.")
         if cp_order >= CHECKPOINT_ORDER["click-after-tick"]:
             if not _valid_funds_snapshot(cp_funds.get("after_first_tick")):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing funds.after_first_tick snapshot.")
+            if not _is_int(cp_bld.get("click_after_tick_structure_changes")):
+                errors.append(f"{label} checkpoint {cp_name!r}: missing clickAfterTickStructureChanges.")
         if cp_order >= CHECKPOINT_ORDER["placed"]:
             if cp_col.get("click_collected") is not True:
                 errors.append(f"{label} checkpoint {cp_name!r}: expected click_collected=true.")
@@ -1310,7 +1419,7 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
         if not _is_int(ars.get("click")):
             errors.append(f"{label}: missing integer summary clickResult.")
         else:
-            for st in ("click-immediate", "placed"):
+            for st in ("click-immediate", "click-after-tick", "placed"):
                 if st in action_results and action_results[st] != ars["click"]:
                     errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary clickResult {ars['click']}.")
         if extended_hover:
@@ -1337,6 +1446,8 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
 
     if case.get("click_immediate") is None:
         errors.append(f"{label}: missing click-immediate tile diff.")
+    if case.get("click_after_tick") is None:
+        errors.append(f"{label}: missing click-after-tick tile diff.")
     if case.get("placed") is None or case.get("settled_structure_diff") is None:
         errors.append(f"{label}: missing placed tile diff.")
 
@@ -1442,7 +1553,8 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
         if not isinstance(buildings.get("added"), list):
             errors.append(f"{label}: missing buildings.added list.")
         for key in ("added_matching_count", "click_immediate_structure_changes",
-                    "settled_structure_changes", "committed_structure_tiles"):
+                    "click_after_tick_structure_changes", "settled_structure_changes",
+                    "committed_structure_tiles"):
             if not _is_int(buildings.get(key)):
                 errors.append(f"{label}: missing integer buildings.{key}.")
         if (isinstance(buildings.get("added"), list)
@@ -1459,6 +1571,13 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
                 f"{label}: summary click_immediate_structure_changes ({buildings['click_immediate_structure_changes']}) "
                 f"!= raw click-immediate count ({case['click_immediate']['count']})."
             )
+        if (isinstance(case.get("click_after_tick"), dict)
+                and _is_int(buildings.get("click_after_tick_structure_changes"))
+                and buildings["click_after_tick_structure_changes"] != case["click_after_tick"]["count"]):
+            errors.append(
+                f"{label}: summary click_after_tick_structure_changes ({buildings['click_after_tick_structure_changes']}) "
+                f"!= raw click-after-tick count ({case['click_after_tick']['count']})."
+            )
         if (isinstance(case.get("settled_structure_diff"), dict)
                 and _is_int(buildings.get("settled_structure_changes"))
                 and buildings["settled_structure_changes"] != case["settled_structure_diff"]["count"]):
@@ -1472,13 +1591,24 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
 
 
 def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False,
-                           extended_hover=False, expected_structure_type=None):
+                           extended_hover=False, expected_structure_type=None,
+                           require_adjacent=False):
     errors = []
     raw_preview = case["raw_preview"]
     stock_rb = case["stock_buffer_readback"]
     buildings = case["buildings"]
     if stock_rb["hover_structure_changes"] != 0:
         errors.append(f"{label}: hover mutated stock structure layer ({stock_rb['hover_structure_changes']} tiles).")
+    if require_adjacent:
+        sp_matches = (case.get("tile_state") or {}).get("initial_stockpile_grid_matches")
+        if not isinstance(sp_matches, list) or not sp_matches:
+            errors.append(f"{label}: no initial_stockpiles anchor fell inside the before sampling grid.")
+        else:
+            mismatched = [m for m in sp_matches if m.get("observed_structure") != m.get("id")]
+            if mismatched:
+                errors.append(
+                    f"{label}: initial_stockpiles anchors disagreed with before tile grid ({mismatched})."
+                )
     if occupied:
         if raw_preview["immediate_count"] != 0 or raw_preview["settled_count"] != 0:
             errors.append(f"{label}: unexpectedly drew preview tiles.")
@@ -1489,10 +1619,12 @@ def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False
             errors.append(f"{label}: unexpectedly mutated stock native preview/structure buffers.")
         if (case["placed"]["count"] != 0
                 or case["settled_structure_diff"]["count"] != 0
-                or case["click_immediate"]["count"] != 0):
+                or case["click_immediate"]["count"] != 0
+                or case["click_after_tick"]["count"] != 0):
             errors.append(f"{label}: unexpectedly committed structure tiles.")
         if (buildings["added"] or buildings["added_matching_count"] != 0
                 or buildings["click_immediate_structure_changes"] != 0
+                or buildings["click_after_tick_structure_changes"] != 0
                 or buildings["settled_structure_changes"] != 0
                 or buildings["committed_structure_tiles"] != 0):
             errors.append(f"{label}: unexpectedly added native structures or structure changes.")
@@ -1503,6 +1635,8 @@ def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False
                 and _same_funds(base, funds["after_settle"])):
             errors.append(f"{label}: funds changed across refusal window.")
     else:
+        min_off, max_off = _footprint_bounds(case["mapper_size"])
+        cursor = case["cursor"]
         if raw_preview["immediate_count"] <= 0 or raw_preview["settled_count"] <= 0:
             errors.append(f"{label}: did not draw a native placement preview.")
         if extended_hover:
@@ -1510,6 +1644,31 @@ def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False
                         "alternate_count", "restored_immediate_count", "restored_count"):
                 if raw_preview[key] <= 0:
                     errors.append(f"{label}: extended hover {key} drew 0 preview tiles.")
+        required_hover_stages = HOVER_STAGES_SEAM if extended_hover else HOVER_STAGES_CONTROL
+        for hstage in required_hover_stages:
+            layer = case["hover"][hstage]
+            preview_coords = sorted({
+                tuple(p) for p in layer["construction"]["tiles"]
+            }.union(tuple(p) for p in layer["alpha"]["tiles"]))
+            out_prev = _outside_footprint(preview_coords, min_off, max_off)
+            if not preview_coords:
+                errors.append(f"{label}: hover stage {hstage!r} drew 0 preview tiles.")
+            elif out_prev:
+                errors.append(
+                    f"{label}: hover stage {hstage!r} drew preview tiles outside permitted "
+                    f"[{min_off}..{max_off}] footprint for mapper_size={case['mapper_size']}: {out_prev}."
+                )
+        for stage_label, diff_key in (
+            ("click-immediate", "click_immediate"),
+            ("click-after-tick", "click_after_tick"),
+            ("placed", "settled_structure_diff"),
+        ):
+            out_struct = _outside_footprint(case[diff_key]["tiles"], min_off, max_off)
+            if out_struct:
+                errors.append(
+                    f"{label}: stage {stage_label!r} mutated structure tiles outside permitted "
+                    f"[{min_off}..{max_off}] footprint for mapper_size={case['mapper_size']}: {out_struct}."
+                )
         if case["placed"]["count"] <= 0:
             errors.append(f"{label}: did not commit any native structure tiles.")
         if buildings["added_matching_count"] <= 0:
@@ -1521,6 +1680,15 @@ def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False
             errors.append(f"{label}: committed structure tiles disagreed with tile readback.")
         seat = case.get("seat")
         if expected_structure_type is not None and _is_int(seat):
+            unexpected_seat_added = [
+                b for b in buildings["added"]
+                if b.get("owner") == seat and b.get("type") != expected_structure_type
+            ]
+            if unexpected_seat_added:
+                errors.append(
+                    f"{label}: unexpected buildings added for seat={seat} with type != {expected_structure_type}: "
+                    f"{unexpected_seat_added}."
+                )
             matching = [b for b in buildings["added"] if b.get("owner") == seat and b.get("type") == expected_structure_type]
             if len(matching) != buildings["added_matching_count"]:
                 errors.append(
@@ -1529,15 +1697,77 @@ def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False
                 )
             matching_ids = {b["id"] for b in matching}
         else:
-            matching_ids = {b["id"] for b in buildings["added"]}
+            matching = list(buildings["added"])
+            matching_ids = {b["id"] for b in matching}
         raw_ids = set(case.get("placed_added_ids") or [])
         if not raw_ids or raw_ids != matching_ids:
             errors.append(
                 f"{label}: raw placed structure IDs {sorted(raw_ids)} != "
                 f"matching added building IDs {sorted(matching_ids)}."
             )
+        by_id = case.get("placed_tiles_by_id") or {}
+        for b in matching:
+            bid_key = str(b["id"])
+            pts = by_id.get(bid_key) or []
+            if not pts:
+                errors.append(f"{label}: matching building {b} has no placed tiles in grid.")
+                continue
+            out_pts = _outside_footprint(pts, min_off, max_off)
+            if out_pts:
+                errors.append(
+                    f"{label}: building {b['id']} placed tiles outside [{min_off}..{max_off}] footprint: {out_pts}."
+                )
+            min_abs = [cursor[0] + min(p[0] for p in pts), cursor[1] + min(p[1] for p in pts)]
+            anchor = b.get("anchor")
+            rel_anchor = [anchor[0] - cursor[0], anchor[1] - cursor[1]] if isinstance(anchor, list) and len(anchor) == 2 else None
+            in_footprint = (
+                rel_anchor is not None
+                and min_off <= rel_anchor[0] <= max_off
+                and min_off <= rel_anchor[1] <= max_off
+            )
+            if not in_footprint or anchor != min_abs or rel_anchor not in pts:
+                errors.append(
+                    f"{label}: building {b['id']} anchor {anchor} disagrees with placed tiles "
+                    f"(expected top-left {min_abs} inside [{min_off}..{max_off}] footprint)."
+                )
         if check_pre_click_funds and not _same_funds(case["funds"]["before"], case["funds"]["at_click"]):
             errors.append(f"{label}: funds were not settled before click.")
+    return errors
+
+
+def _reconcile_stock_control_pair(valid_case, occupied_case, label_prefix):
+    errors = []
+    if not isinstance(valid_case, dict) or not isinstance(occupied_case, dict):
+        return errors
+    if valid_case.get("camera") != occupied_case.get("camera"):
+        errors.append(
+            f"{label_prefix}: stockpile-valid camera {valid_case.get('camera')} != "
+            f"stockpile-occupied camera {occupied_case.get('camera')}."
+        )
+    if valid_case.get("seat") != occupied_case.get("seat"):
+        errors.append(
+            f"{label_prefix}: stockpile-valid seat {valid_case.get('seat')} != "
+            f"stockpile-occupied seat {occupied_case.get('seat')}."
+        )
+    if valid_case.get("mapper") != occupied_case.get("mapper") or valid_case.get("mapper_size") != occupied_case.get("mapper_size"):
+        errors.append(
+            f"{label_prefix}: stockpile-valid mapper/size ({valid_case.get('mapper')}, {valid_case.get('mapper_size')}) != "
+            f"stockpile-occupied ({occupied_case.get('mapper')}, {occupied_case.get('mapper_size')})."
+        )
+    v_sp = (valid_case.get("starting_state") or {}).get("initial_stockpiles")
+    o_sp = (occupied_case.get("starting_state") or {}).get("initial_stockpiles")
+    if v_sp != o_sp:
+        errors.append(
+            f"{label_prefix}: stockpile-valid initial_stockpiles {v_sp} != "
+            f"stockpile-occupied initial_stockpiles {o_sp}."
+        )
+    v_init = (valid_case.get("stock_buffer_readback") or {}).get("initial_non_zero_tiles")
+    o_init = (occupied_case.get("stock_buffer_readback") or {}).get("initial_non_zero_tiles")
+    if v_init != o_init:
+        errors.append(
+            f"{label_prefix}: stockpile-valid stock initial_non_zero_tiles ({v_init}) != "
+            f"stockpile-occupied ({o_init})."
+        )
     return errors
 
 
@@ -1611,6 +1841,7 @@ def validate_stock_controls(stock_result):
         errors.extend(_validate_case_outcome(
             valid_case, "stockpile-valid", occupied=False, check_pre_click_funds=True,
             extended_hover=False, expected_structure_type=EXPECTED_CASE_STRUCTURE_TYPES["stockpile-valid"],
+            require_adjacent=True,
         ))
 
     occupied_case = _phase_cases_map(phases.get("stockpile-occupied"), "stockpile-occupied").get("stockpile-occupied")
@@ -1625,7 +1856,9 @@ def validate_stock_controls(stock_result):
         errors.extend(_validate_case_outcome(
             occupied_case, "stockpile-occupied", occupied=True, check_pre_click_funds=True,
             extended_hover=False, expected_structure_type=EXPECTED_CASE_STRUCTURE_TYPES["stockpile-occupied"],
+            require_adjacent=True,
         ))
+    errors.extend(_reconcile_stock_control_pair(valid_case, occupied_case, "Stock control"))
 
     return len(errors) == 0, errors
 
@@ -1676,7 +1909,13 @@ def validate_width_comparison(widths_data):
                     check_pre_click_funds=strict_ctrl,
                     extended_hover=is_extended,
                     expected_structure_type=EXPECTED_CASE_STRUCTURE_TYPES.get(case_name),
+                    require_adjacent=require_adj,
                 ))
+        errors.extend(_reconcile_stock_control_pair(
+            _resolve_width_phase_case(entry, "stockpile-valid"),
+            _resolve_width_phase_case(entry, "stockpile-occupied"),
+            f"Width {width_key}",
+        ))
     return len(errors) == 0, errors
 
 
@@ -1800,6 +2039,7 @@ def build_width_comparison(widths_data):
                 "preview_immediate": preview_info.get("immediate_count"),
                 "preview_settled": preview_info.get("settled_count"),
                 "placed_tiles": placed["count"] if placed is not None else None,
+                "click_after_tick_structure_changes": buildings.get("click_after_tick_structure_changes"),
                 "settled_structure_changes": buildings.get("settled_structure_changes"),
                 "added_matching_count": buildings.get("added_matching_count"),
                 "added_buildings": buildings.get("added", []),
