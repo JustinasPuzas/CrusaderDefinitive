@@ -73,14 +73,53 @@ internal static class InstallLobbySync
 [HarmonyPatch(typeof(Platform_Multiplayer), "HandleCommandline")]
 internal static class ResumeLobbyInvite
 {
+    static readonly Regex TokenPattern = new Regex("^[0-9a-f]{32}$");
+    static readonly Regex SessionTokenPattern = new Regex("\"token\"\\s*:\\s*\"([0-9a-f]{32})\"");
+
+    static void WriteAckAtomic(string folder, string content)
+    {
+        string ack = Path.Combine(folder, "rejoin-process.txt");
+        string temp = Path.Combine(folder, "rejoin-process." + Guid.NewGuid().ToString("N") + ".tmp");
+        try {
+            File.WriteAllText(temp, content, new UTF8Encoding(false));
+            if (File.Exists(ack)) File.Delete(ack);
+            File.Move(temp, ack);
+        } finally {
+            if (File.Exists(temp)) {
+                try { File.Delete(temp); } catch { }
+            }
+        }
+    }
+
+    internal static bool TryConsumeRejoin(string folder, out ulong id)
+    {
+        id = 0;
+        if (String.IsNullOrEmpty(folder)) return false;
+        string request = Path.Combine(folder, "rejoin.txt");
+        string sessionMarker = Path.Combine(folder, "rejoin-session.txt");
+        if (!File.Exists(request) || !UInt64.TryParse(File.ReadAllText(request).Trim(), out id) || id == 0)
+            return false;
+        if (!File.Exists(sessionMarker))
+            return false;
+        string token = File.ReadAllText(sessionMarker).Trim();
+        if (!TokenPattern.IsMatch(token))
+            return false;
+        string sessionPath = Path.Combine(folder, "session.json");
+        if (!File.Exists(sessionPath))
+            return false;
+        Match match = SessionTokenPattern.Match(File.ReadAllText(sessionPath, Encoding.UTF8));
+        if (!match.Success || !String.Equals(match.Groups[1].Value, token, StringComparison.Ordinal))
+            return false;
+        File.Delete(request);
+        File.Delete(sessionMarker);
+        WriteAckAtomic(folder, id.ToString() + " " + Process.GetCurrentProcess().Id + " " + token);
+        return true;
+    }
+
     static void Postfix(Platform_Multiplayer __instance)
     {
         ulong id;
-        string request = Path.Combine(CrusaderLobbySync.Folder, "rejoin.txt");
-        if (File.Exists(request) && UInt64.TryParse(File.ReadAllText(request), out id) && id != 0) {
-            File.WriteAllText(Path.Combine(CrusaderLobbySync.Folder, "rejoin-process.txt"),
-                              id.ToString() + " " + Process.GetCurrentProcess().Id);
-            File.Delete(request);
+        if (TryConsumeRejoin(CrusaderLobbySync.Folder, out id)) {
             __instance.SetInviteLobbyID(id);
             __instance.PendingMPLobby = true;
         }

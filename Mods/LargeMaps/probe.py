@@ -9,27 +9,32 @@ import tempfile
 import shutil
 
 HERE = Path(__file__).resolve().parent
-# Embedded Python may omit the script directory needed by wide_path and its siblings.
 if __name__ == "__main__":
-    sys.path.insert(0, str(HERE))
+    sys.path.insert(0, str(HERE))  # Embedded Python can omit the script directory.
 sys.path.insert(0, str(HERE.parents[1]))
-from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, find_game, framework_dir
 from Shared import headless
+from Shared.game import (
+    GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW,
+    api_sources, emit_output, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
+)
 
 
 def wide_environment():
     # The precompiled .NET Framework System.Drawing image can load inside the
     # wide engine's terrain address range. JIT this child process's assemblies.
-    return {**os.environ, "COMPLUS_ZapDisable": "1"}
+    return {**os.environ, "COMPLUS_ZapDisable": "1", "CRUSADER_CONSOLE_UTF8": "1"}
 
 
 def compile_engine(data, work, expanded=False, navigation=False, window=False, width=1600, cache=None,
                    *, slot=None, lockstep=False):
     here = HERE
     sources = ["EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs",
-               "NativeWidthProbe.cs", "WideSaveProbe.cs", "WideMapSections.cs", "WideMatchProbe.cs"]
+               "NativeWidthProbe.cs", "WideSaveProbe.cs", "WideMapSections.cs", "WideMatchProbe.cs",
+               "PlacementFootprintProbe.cs"]
     exe = work / "EditorProbe.exe"
-    args = [str(framework_dir() / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
+    shim, main_flag = write_utf8_bootstrap(work, "EditorProbe", sta=True)
+    args = [str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64",
+            main_flag, "/out:" + str(exe)]
     if expanded:
         if navigation:
             from wide_path import build_path_plan as build_plan
@@ -49,23 +54,26 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
     args.extend("/r:" + str(data / "Managed" / (name + ".dll")) for name in MANAGED)
     args.extend(str(here / name) for name in sources)
     shared_sources = api_sources(offline=window, online=window)
+    args.extend(str(p) for p in shared_sources)
+    args.append(str(shim))
     if slot is not None:
         if window or cache is not None:
             raise ValueError("Headless probes cannot share the live Six Keeps build cache.")
         if lockstep:
             args.append("/define:HEADLESS_LOCKSTEP")
-        slot.compile(args + [str(p) for p in shared_sources])
+        slot.compile(args)
         return exe
     if cache is not None:
         # Give Windows a reusable executable path for each build that hosts LAN games.
         key = hashlib.sha256(f"{width}/{expanded}/{navigation}/{window}".encode())
-        for file in [Path(__file__), *(here / name for name in sources), *shared_sources,
+        for file in [Path(__file__), shim, *(here / name for name in sources), *shared_sources,
                      *(data / "Managed" / (name + ".dll") for name in MANAGED)]:
             key.update(hashlib.sha256(file.read_bytes()).digest())
         cached = cache / key.hexdigest()[:24] / "SixKeeps.exe"
         if cached.is_file():
             return cached
-    headless.compile_hidden(args + [str(p) for p in shared_sources])
+    with hidden_stdio(encoding="utf-8") as stdio:
+        subprocess.run(args, check=True, creationflags=NO_WINDOW, **stdio)
     if cache is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cached.parent) as stage:
@@ -136,6 +144,8 @@ def main():
     with headless.temporary_slot() as slot:
         work = slot.work
         slot.env["COMPLUS_ZapDisable"] = "1"
+        if args.geometry:
+            slot.env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
         if args.seed is not None:
             (work / "seed.txt").write_text(str(args.seed), encoding="ascii")
         exe = work / "EditorProbe.exe"
@@ -177,15 +187,15 @@ def main():
                      for phase in ("write", "project", "native-load")]
         for size in cases:
             if args.geometry:
-                command = [sys.executable, "-B", str(source.with_name("geometry.py").resolve()), str(native), str(size)]
+                command = [sys.executable, "-X", "utf8", "-B", str(source.with_name("geometry.py").resolve()), str(native), str(size)]
                 print(f"\nNative tile geometry, requested size {size}", flush=True)
             else:
                 command = [str(exe), str(data), str(work), str(size)]
                 print(f"\nEditor probe: {size}", flush=True)
             try:
                 result = slot.run(command, timeout=args.timeout)
-                print(result.stdout, end="")
-                print(result.stderr, end="", file=sys.stderr)
+                emit_output(result.stdout, sys.stdout)
+                emit_output(result.stderr, sys.stderr)
                 print(f"Process exit code {result.returncode} (0x{result.returncode & 0xffffffff:08X})")
                 failed |= result.returncode != 0
             except subprocess.TimeoutExpired:

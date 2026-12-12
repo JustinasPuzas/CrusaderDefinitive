@@ -162,6 +162,7 @@ def generate(game, maps, preset, seed, *, title=None, landscape="classic", slot=
                                    f"Native map process exited with code {proc.returncode}.")
             return proc.stdout.strip()
         if slot is not None:
+            compile_args.append("/utf8output")
             slot.compile(compile_args)
         else:
             run(compile_args)

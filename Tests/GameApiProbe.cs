@@ -27,15 +27,133 @@ internal static unsafe class GameApiProbe
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Run(string data, string[] args)
     {
+        if (args.Length > 3 && args[3] == "recruit")
+        {
+            CheckRecruitSimulation(data, args[1], args[2]);
+            return;
+        }
         CheckOrders();
         CheckTeamEnclosure();
+        CheckFrontierRules();
+        CheckSimulation(data, args[1], args[2]);
+        Captain.CheckAllyRelief();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CheckFrontierRules()
+    {
+        foreach (string unconfigured in new[] { null, "", "   \r\n# default=both\nshared_distance=64\n" })
+        {
+            var blank = new FrontierLords.Rules(unconfigured);
+            Require(blank.Adviser(1, 2) == "local" && blank.Adviser(0, 3) == "local",
+                "Unconfigured Frontier rules must default to local adviser.");
+        }
+        var invalid = new FrontierLords.Rules("default=unknown\nteam.2=invalid\nseat.5=");
+        Require(invalid.Adviser(1, 2) == "local" && invalid.Adviser(2, 3) == "local" && invalid.Adviser(1, 5) == "local",
+            "Unknown or blank adviser modes must fall back to local.");
+        foreach (string mode in new[] { "both", "luna", "terra", "local" })
+        {
+            var explicitDefault = new FrontierLords.Rules(" default = " + mode.ToUpperInvariant() + " \r\n");
+            Require(explicitDefault.Adviser(1, 2) == mode, "Explicit default=" + mode + " override failed.");
+        }
+        var layered = new FrontierLords.Rules("default=both\nteam.2=terra\nseat.4=luna\nseat.5=local\n");
+        Require(layered.Adviser(1, 2) == "both" && layered.Adviser(2, 3) == "terra" &&
+            layered.Adviser(2, 4) == "luna" && layered.Adviser(2, 5) == "local",
+            "Explicit seat/team/default adviser override precedence failed.");
         var rules=new FrontierLords.Rules("default=local\nseat.4=luna\nseat.6=both\nteam.2.leader=2");
         Require(rules.Leader(2,new[]{2,4})==4 && rules.Leader(3,new[]{5,6})==6 &&
             rules.Adviser(2,4)=="luna" && rules.Adviser(3,6)=="both","Independent explicitly model-linked party leaders failed.");
         Require(rules.Leader(4,new[]{8,7})==7 && rules.Adviser(4,7)=="local" &&
             rules.Leader(0,new[]{8})==8,"Local or free-for-all leader selection failed.");
-        CheckSimulation(data, args[1], args[2]);
-        Captain.CheckAllyRelief();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CheckRecruitGuardrails(PlayerOrders actions)
+    {
+        foreach (int id in new[] { 22, 31, 70, 76, 78, 85 })
+            Require(PlayerOrders.IsRecruitable((Enums.eChimps)id), "Recruitable troop ID was rejected: " + id);
+        foreach (int id in new[] { 0, 21, 32, 39, 40, 58, 59, 60, 61, 69, 77, 86 })
+            Require(!PlayerOrders.IsRecruitable((Enums.eChimps)id), "Non-recruitable troop ID was accepted: " + id);
+        Require(!PlayerOrders.IsRecruitable(Enums.eChimps.CHIMP_TYPE_ARAB_BALLISTA),
+            "Fire ballista (ID 77) must not be accepted as a MakeTroop recruit.");
+
+        foreach (int badCount in new[] { -1, 0, 2, 4, 6, 10, 999, 1001 })
+        {
+            string param = null;
+            try { actions.Recruit(Enums.eChimps.CHIMP_TYPE_ARCHER, badCount); }
+            catch (ArgumentOutOfRangeException ex) { param = ex.ParamName; }
+            Require(param == "count", "Invalid recruit count was not rejected: " + badCount);
+        }
+        foreach (int badTroop in new[] { 21, 32, 39, 40, 69, 77, 86 })
+        {
+            foreach (int count in new[] { 1, 5, 1000 })
+            {
+                string param = null;
+                try { actions.Recruit((Enums.eChimps)badTroop, count); }
+                catch (ArgumentOutOfRangeException ex) { param = ex.ParamName; }
+                Require(param == "troop", "Invalid troop ID was not rejected: " + badTroop);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CheckRecruitSimulation(string data, string work, string lordFolder)
+    {
+        string assets = Path.Combine(data, "StreamingAssets");
+        var rules = OfflineSimulation.BeginSetup(assets, work);
+        rules.peacetime = 0;
+        rules.starting_goods_level = 3;
+        rules.starting_gamespeed = 40;
+        rules.autosave = 0;
+        for (int i = 0; i < 8; i++) rules.start_keep_location_order[i] = i < 2 ? i : -10;
+        E.setMultiplayerStartingData(rules);
+        E.InitAIVLoading();
+        E.RegisterMPPlayer(1, "Recruit probe", 0, true, -1);
+        CustomLord.Register(2, 30, 0, Path.Combine(lordFolder, "The Iron Warden.lordjson"),
+            Path.Combine(lordFolder, "Iron Gate.aivjson"));
+        var loaded = OfflineSimulation.LoadMap(Path.Combine(assets, "Maps", "Border Patrol.map"), 1234);
+        Require(loaded.mapSize == 400 && loaded.computer_register1 == 31, "Recruit probe map or seat setup failed.");
+        var simulation = OfflineSimulation.Start(1234);
+        var board = new Battlefield();
+        var actions = new PlayerOrders(1);
+        CheckRecruitGuardrails(actions);
+        var post = BuildOption.Find("post");
+        var stockade = BuildOption.Find("stockade");
+        var hovel = BuildOption.Find("hovel");
+        int baseBow = -1, baseLancer = -1;
+        bool hiredBow = false, hiredLancer = false;
+        for (int tick = 1; tick <= 1200; tick++)
+        {
+            simulation.Step(-1, -1, delegate(E.PlayStateReturnData* hud, int* selection) {
+                if (tick == 1) {
+                    var initial = board.Army(false);
+                    baseBow = initial.Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_ARAB_BOW);
+                    baseLancer = initial.Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER);
+                    return;
+                }
+                if (tick % 40 != 0) return;
+                var buildings = board.Buildings();
+                var keep = buildings.First(b => b.Owner == 1 && b.Type >= 40 && b.Type <= 44);
+                bool hasPost = buildings.Any(b => b.Owner == 1 && b.Type == (int)post.Structure);
+                bool hasStockade = buildings.Any(b => b.Owner == 1 && b.Type == (int)stockade.Structure);
+                bool hasHovel = buildings.Any(b => b.Owner == 1 && b.Type == (int)hovel.Structure);
+                if (!hasPost) { actions.Build(post, keep.X - 15, keep.Y - 15); return; }
+                if (!hasStockade) { actions.Build(stockade, keep.X - 15, keep.Y + 15); return; }
+                if (!hasHovel) { actions.Build(hovel, keep.X + 15, keep.Y + 15); return; }
+                if (hud->gold < 200 || hud->peasants_available_for_troops < 2) return;
+                if (!hiredBow) {
+                    actions.Recruit(Enums.eChimps.CHIMP_TYPE_ARAB_BOW, 1);
+                    hiredBow = true;
+                } else if (!hiredLancer) {
+                    actions.Recruit(Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER, 1);
+                    hiredLancer = true;
+                }
+            });
+        }
+        int bows = board.Army(false).Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_ARAB_BOW);
+        int lancers = board.Army(false).Count(u => u.Owner == 1 && u.Type == (int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER);
+        Require(baseBow >= 0 && hiredBow && bows > baseBow, "Eligible Mercenary Post recruitment did not spawn an Arab bow.");
+        Require(baseLancer >= 0 && hiredLancer && lancers > baseLancer, "Eligible Bedouin Stockade recruitment did not spawn a camel lancer.");
     }
 
     private static void Require(bool condition, string message)
@@ -134,6 +252,7 @@ internal static unsafe class GameApiProbe
         var simulation = OfflineSimulation.Start(1234);
         var board = new Battlefield();
         var actions = new PlayerOrders(1);
+        CheckRecruitGuardrails(actions);
         var granary = BuildOption.Find("granary");
         PlayerEconomy first = null, last = null;
         Building localKeep = null;

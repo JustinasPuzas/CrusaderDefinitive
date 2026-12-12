@@ -7,7 +7,7 @@ using E = EngineInterface;
 
 // Certification scenario, always in disposable processes. There is deliberately
 // no fallback to moving units by rewriting their coordinates or using a lord.
-internal sealed unsafe class WideMatchProbe : NativeMapSession
+internal sealed unsafe partial class WideMatchProbe : NativeMapSession
 {
     private readonly int width, mid;
     private readonly string dir;
@@ -53,8 +53,19 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
     {
         try
         {
-            var match=new WideMatchProbe(dir,width);
+            WideMatchProbe match;
+            try
+            {
+                match=new WideMatchProbe(dir,width);
+            }
+            catch(Exception ex)
+            {
+                if(IsPlacementPhase(phase))
+                    WritePlacementConstructorFailure(dir,width,phase,ex.Message);
+                throw;
+            }
             if(phase=="write") match.Write();
+            else if(match.TryRunPlacementPhase(phase)) { }
             else if(phase=="castle") {
                 match.Start();
                 for(int tick=0;tick<6000;tick++) match.Tick();
@@ -501,7 +512,7 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         int left=mid-Math.Min(y+1,width-y);
         return x>=left+5 && x<width-left-5;
     }
-    private void Start(bool verifyResources=false)
+    private E.LoadMapReturnData Start(bool verifyResources=false, bool verifyKeeps=true)
     {
 #if WIDE_PLAY
         string wings=Path.Combine(dir,"frontier-wings");
@@ -518,11 +529,8 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         if(synchronizedStart) E.DLL_SetMPRandSeed(Seed());
         var d=LoadMultiplayer("six-keeps.map");
         if(d.multiplayerMap!=1) throw new IOException("Skirmish launch failed.");
-#if !HEADLESS_LOCKSTEP
-        if(!Cooperative || LocalSeat==1) E.StartMultiplayerGame(false);
-#endif
-        E.DLL_SetMPRandSeed(Seed());
-        if(synchronizedStart) E.DLL_StartMultiplayerGameSynced();
+        if(d.mapSize!=width) throw new InvalidDataException("Unexpected map size: "+d.mapSize);
+        if(d.playerID!=LocalSeat) throw new InvalidDataException("The engine opened a different human seat.");
         Console.WriteLine("Loaded lord registrations: {0}, {1}, {2}, {3}, {4}, {5}.",
             d.computer_register0,d.computer_register1,d.computer_register2,d.computer_register3,d.computer_register4,d.computer_register5);
 #if WIDE_PLAY
@@ -533,7 +541,11 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
                     throw new InvalidDataException("Unexpected lord at seat "+(i+1));
         }
 #endif
-        if(d.playerID!=LocalSeat) throw new InvalidDataException("The engine opened a different human seat.");
+#if !HEADLESS_LOCKSTEP
+        if(!Cooperative || LocalSeat==1) E.StartMultiplayerGame(false);
+#endif
+        E.DLL_SetMPRandSeed(Seed());
+        if(synchronizedStart) E.DLL_StartMultiplayerGameSynced();
 #if WIDE_RUNTIME
         if(width>800) WidePathProbe.RebuildNavigation();
 #endif
@@ -542,7 +554,8 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         if(Link!=null && Twinwall) Link.CastleState=TwinwallWallHash;
 #endif
         for(int i=0;i<110;i++) Tick();
-        CheckKeeps("Skirmish after reopening the map");
+        if(verifyKeeps) CheckKeeps("Skirmish after reopening the map");
+        return d;
     }
 #if WIDE_RUNTIME
     internal static WideMatchProbe OpenMatch(string work,string savedGame)

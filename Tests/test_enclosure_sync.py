@@ -2,12 +2,12 @@
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from Shared.game import GAME_NAME, MANAGED, api_sources, find_game, framework_dir
+from Shared import headless
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -38,8 +38,8 @@ class EnclosureSyncTest(unittest.TestCase):
         if not (data / "Managed/Assembly-CSharp.dll").is_file():
             self.skipTest("Crusader DE game assemblies are unavailable")
         framework = framework_dir()
-        with tempfile.TemporaryDirectory(prefix="enclosure-sync-") as temp:
-            folder = Path(temp)
+        with headless.temporary_slot() as slot:
+            folder = slot.work
             exe = folder / "EnclosureSyncProbe.exe"
             refs = [framework / "System.Web.Extensions.dll"]
             refs.extend(data / "Managed" / (name + ".dll") for name in MANAGED)
@@ -48,5 +48,5 @@ class EnclosureSyncTest(unittest.TestCase):
             sources.append(Path(__file__).with_name("EnclosureSyncProbe.cs"))
             _run([str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe),
                   *(["/define:HEADLESS_LOCKSTEP"] if lockstep else []),
-                  *["/r:" + str(path) for path in refs], *map(str, sources)])
-            _run([str(exe), str(data), str(folder)], cwd=folder, timeout=30)
+                  *["/r:" + str(path) for path in refs], *map(str, sources)], env=slot.env)
+            _run([str(exe), str(data), str(folder)], cwd=folder, env=slot.env, timeout=30)

@@ -11,9 +11,10 @@ import tempfile
 import threading
 import uuid
 
+from Shared.game import NO_WINDOW, hidden_stdio
+
 
 ROOT = Path(r"D:\CrusaderHeadless")
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 RAM_FLOOR = 5 * 1024**3 // 2
 
 
@@ -32,7 +33,8 @@ with subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL,
 if sys.argv[1]:
     with open(sys.argv[1], 'x') as timings:
         print(start, end, file=timings)
-sys.exit(code)
+# CPython accepts a signed C int. Keep the full Windows DWORD bit pattern.
+sys.exit(code if code < 2**31 else code - 2**32)
 """
 
 
@@ -99,7 +101,7 @@ def _stop_members(kernel, job):
 def hidden_process(command, *, cwd, env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timings=""):
     """Keep the entire hidden tree bounded by this context, even with inherited pipes."""
     options = dict(cwd=cwd, env=env, creationflags=NO_WINDOW, stdout=stdout, stderr=stderr,
-                   text=True, errors="replace")
+                   encoding="utf-8", errors="replace")
     if os.name != "nt":
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, **options) as child:
             try:
@@ -167,13 +169,9 @@ def available_bytes():
 
 
 def compile_hidden(command, *, env=None, cwd=None):
-    result = subprocess.run(command, env=env, cwd=cwd, creationflags=NO_WINDOW,
-                            capture_output=True, text=True, errors="replace", timeout=180)
-    if result.stdout:
-        print(result.stdout, end="")
-    if result.stderr:
-        print(result.stderr, end="", file=sys.stderr)
-    result.check_returncode()
+    with hidden_stdio(encoding="utf-8") as stdio:
+        subprocess.run(command, env=env, cwd=cwd, creationflags=NO_WINDOW,
+                       check=True, timeout=180, **stdio)
 
 
 def _build_key(command):
@@ -206,6 +204,7 @@ class Slot:
         temp.mkdir(parents=True)
         adviser.mkdir()
         self.env = dict(os.environ, TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp),
+                        CRUSADER_CONSOLE_UTF8="1",
                         CAPTAIN_ADVISER_DIR=str(adviser), FRONTIER_TEAM_RULES="default=local",
                         FRONTIER_SESSION=uuid.uuid4().hex,
                         FRONTIER_REPLAY_DIR=str(self.work / "replays") if replays else "off")

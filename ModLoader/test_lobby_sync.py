@@ -126,10 +126,12 @@ class LobbySyncTest(unittest.TestCase):
             def start(uri):
                 self.assertEqual(uri, "steam://rungameid/3024040")
                 self.assertEqual((guest_state / "rejoin.txt").read_text(), "81")
+                token = (guest_state / "rejoin-session.txt").read_text().strip()
+                self.assertEqual(token, json.loads(session_file(self.guest).read_bytes())["token"])
                 self.assertEqual((guest_state / "wide-offer.txt").read_text(), sig)
                 self.assertTrue(release.ready(self.guest))
                 self.assertFalse(extra.exists())
-                (guest_state / "rejoin-process.txt").write_text("81 101")
+                (guest_state / "rejoin-process.txt").write_text("81 101 " + token)
 
             with mock.patch("argparse.ArgumentParser.parse_args", return_value=args), \
                     mock.patch.object(lobby_helper, "Installation", return_value=self.guest), \
@@ -164,7 +166,9 @@ class LobbySyncTest(unittest.TestCase):
         def start(uri):
             self.assertEqual(uri, "steam://rungameid/3024040")
             self.assertEqual((directory / "rejoin.txt").read_text(), str(args.lobby))
-            (directory / "rejoin-process.txt").write_text(str(args.lobby) + " 221")
+            token = (directory / "rejoin-session.txt").read_text().strip()
+            self.assertEqual(token, json.loads(session_file(self.guest).read_bytes())["token"])
+            (directory / "rejoin-process.txt").write_text(str(args.lobby) + " 221 " + token)
 
         def wait(pid, timeout):
             calls.append(pid)

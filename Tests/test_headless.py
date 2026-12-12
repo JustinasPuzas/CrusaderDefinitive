@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 import uuid
@@ -63,6 +64,31 @@ class HeadlessTests(unittest.TestCase):
                 result = slot.run(command, timeout=10)
                 self.assertEqual(result.stdout.strip(), slot.env["FRONTIER_SESSION"])
 
+    @unittest.skipUnless(os.name == "nt", "Windows process exit codes")
+    def test_hidden_child_preserves_utf8_and_full_exit_status(self):
+        with headless.temporary_slot() as slot:
+            for code in (0xC0000005, 0xE0434352):
+                with self.subTest(code=code):
+                    script = ("import ctypes, sys; sys.stdout.buffer.write(b'\\xe6\\xbc\\xa2'); "
+                              f"sys.stdout.flush(); ctypes.windll.kernel32.ExitProcess(ctypes.c_uint32({code}))")
+                    result = slot.run([sys.executable, "-B", "-c", script], timeout=10)
+                    self.assertEqual(result.returncode, code)
+                    self.assertEqual(result.stdout, "\u6f22")
+
+    def test_wide_slot_and_ordinary_builds_use_the_same_entry_point_and_sampler(self):
+        with headless.temporary_slot() as slot, patch.object(probe, "framework_dir", return_value=self.root), \
+                patch.object(subprocess, "run") as ordinary, patch.object(slot, "compile") as cached:
+            probe.compile_engine(self.root, slot.work)
+            probe.compile_engine(self.root, slot.work, slot=slot, lockstep=True)
+            command = ordinary.call_args.args[0]
+            self.assertEqual(cached.call_args.args[0], command + ["/define:HEADLESS_LOCKSTEP"])
+            self.assertIn("/utf8output", command)
+            self.assertIn("/main:_CrusaderUtf8ConsoleEntry", command)
+            self.assertIn(str(probe.HERE / "PlacementFootprintProbe.cs"), command)
+            shim = slot.work / "_utf8_console_main_EditorProbe.cs"
+            self.assertIn(str(shim), command)
+            self.assertIn("global::EditorProbe.Main(args)", shim.read_text(encoding="utf-8"))
+
     @unittest.skipUnless(os.name == "nt", "Windows job lifetime")
     def test_root_exit_cleans_up_descendants_with_pipes_and_log_files(self):
         worker = ("import pathlib,time; lock=open('busy','w'); pathlib.Path('ready').touch(); "
@@ -93,9 +119,15 @@ sys.exit(3)
         native = self.root / (GAME_NAME + "_Data/Plugins/x86_64/CrusaderDE.dll")
         native.parent.mkdir(parents=True)
         native.touch()
-        compile_hidden = headless.compile_hidden
-        def fake_build(command):
-            exe = Path(next(arg[5:] for arg in command if arg.startswith("/out:")))
+        ready = threading.Event()
+        class Output(io.StringIO):
+            def write(self, text):
+                if "ready" in text:
+                    ready.set()
+                return super().write(text)
+
+        def fake_build(data, work):
+            exe = work / "Captain.exe"
             source = exe.with_suffix(".cs")
             source.write_text('''class Worker {
                 static void Main() {
@@ -104,11 +136,25 @@ sys.exit(3)
                     System.IO.File.WriteAllText(@"''' + str(self.root / "orphan") + '''", "done");
                 }
             }''')
-            compile_hidden([command[0], "/nologo", "/out:" + str(exe), str(source)])
+            headless.compile_hidden([str(play.framework_dir() / "csc.exe"), "/nologo", "/utf8output",
+                                     "/out:" + str(exe), str(source)])
+            return exe
+
+        wait = subprocess.Popen.wait
+        def interrupt(proc, *args, **kwargs):
+            if (threading.current_thread() is threading.main_thread() and headless._LAUNCH in proc.args
+                    and proc.poll() is None and ready.wait(5)):
+                ready.clear()
+                raise KeyboardInterrupt
+            return wait(proc, *args, **kwargs)
+
         with patch.object(play, "NATIVE_SHA256", hashlib.sha256(b"").hexdigest()), \
-                patch.object(headless, "compile_hidden", side_effect=fake_build), \
+                patch.object(tempfile, "tempdir", str(self.root)), \
+                patch.dict(os.environ, TEMP=str(self.root), TMP=str(self.root), TMPDIR=str(self.root)), \
+                patch.object(play, "compile_captain", side_effect=fake_build), \
                 patch.object(sys, "argv", ["play", "--game", str(self.root)]), \
-                patch.object(play, "print", side_effect=KeyboardInterrupt, create=True), \
+                contextlib.redirect_stdout(Output()), \
+                patch.object(subprocess.Popen, "wait", interrupt), \
                 self.assertRaises(KeyboardInterrupt):
             play.main()
         self.assertFalse((self.root / "orphan").exists())
@@ -146,6 +192,7 @@ sys.exit(3)
         def simulate(slot, command, **kwargs):
             self.assertEqual(slot.work, Path(command[4]))
             self.assertEqual(slot.env["FRONTIER_REPLAY_DIR"], "off")
+            self.assertEqual(slot.env["CRUSADER_CONSOLE_UTF8"], "1")
             self.assertEqual(command[-1], "0")
             sessions.add(slot.env["FRONTIER_SESSION"])
             (slot.work / "result.json").write_text(json.dumps({"mode": command[5]}))
