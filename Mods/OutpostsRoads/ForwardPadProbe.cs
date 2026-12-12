@@ -258,8 +258,8 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                     Advance(BuildTicks);
                     var after = ReadStock();
                     var observed = Board.Buildings().Where(b => !beforeIds.Contains(b.Id) &&
-                        b.Type == (int)option.Structure && Distance(point[0], point[1], b.X, b.Y) <= 5).ToArray();
-                    var built = observed.SingleOrDefault(b => b.Owner == Seat);
+                        Distance(point[0], point[1], b.X, b.Y) <= 5).ToArray();
+                    var built = observed.SingleOrDefault(b => b.Owner == Seat && b.Type == (int)option.Structure);
                     if (built != null) {
                         string role = Placements.Any(p => p.Role == "supply-stockpile")
                             ? "supply-stockpile-" + (Placements.Count(p => p.Role.StartsWith("supply-stockpile")) + 1)
@@ -347,10 +347,16 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             placement.Seat,
             placement.ExpectedType,
             placement.Submitted,
+            placement.RequestTick,
+            placement.Pad != null ? placement.Pad.Blocked : -1,
+            placement.Requested,
             placement.Building != null,
             placement.Building != null ? placement.Building.Owner : 0,
             placement.Building != null ? placement.Building.Type : 0,
-            placement.Footprint != null ? placement.Footprint.Length : 0,
+            placement.Building != null ? placement.Building.X : 0,
+            placement.Building != null ? placement.Building.Y : 0,
+            placement.Observed != null ? placement.Observed.Length : -1,
+            placement.Footprint,
             placement.IdleBefore,
             placement.Before,
             placement.After,
@@ -552,7 +558,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                     towerTopUp = ForwardPadSupply.TopUpStone(
                         supplyPort, nearTowerControl.StoneDebit, supply.MarketPlaced);
                     quietStock = towerTopUp.QuietAfterSupply;
-                    topUpReady = towerTopUp.Funded && towerTopUp.FundedStone && towerTopUp.QuietAfterSupply;
+                    topUpReady = ForwardPadControl.IsTopUpFunded(towerTopUp, nearTowerControl.StoneDebit);
                 }
 
                 // The central hovel comes before the tower in both fresh matches.
@@ -564,10 +570,17 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                         quietStock ? hovelGate : "stocks did not stabilize before forward-hovel");
 
                 // Compare the forward tower pad only after funded stone, a passing near-home
-                // tower control, and an earlier submitted forward hovel.
+                // tower control, and an earlier completed forward hovel placement window.
                 string towerGate = null;
                 if (quietStock && topUpReady && ForwardPadControl.CanCompareForwardTower(
-                    nearTowerControl, forwardHovelPlacement.Submitted, match.ReadStock(), out towerGate)) {
+                    nearTowerControl,
+                    forwardHovelPlacement.Submitted,
+                    forwardHovelPlacement.RequestTick,
+                    forwardHovelPlacement.IdleBefore,
+                    forwardHovelPlacement.Before,
+                    forwardHovelPlacement.After,
+                    match.ReadStock(),
+                    out towerGate)) {
                     match.Place("tower", "forward-tower", ForwardTower);
                 } else {
                     string reason = !quietStock ? "stocks did not stabilize before forward-tower"

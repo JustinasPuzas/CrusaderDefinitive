@@ -334,15 +334,80 @@ internal sealed class ControlCheck
 {
     public bool Passed;
     public string Reason;
+    public int RequestTick, IdleClockBefore, ClockBefore, ClockAfter;
     public int GoldDebit, WoodDebit, StoneDebit;
     public int FootprintTiles;
+    public bool FootprintValid;
 }
 
 internal static class ForwardPadControl
 {
     internal const int MinControlClockAdvance = 6;
+    internal const int PlacementOriginTolerance = 5;
     internal const int MinNearTowerStone = 10;
     internal const int MinNearHovelWood = 6;
+
+    internal static int Chebyshev(int ax, int ay, int bx, int by)
+    {
+        return Math.Max(Math.Abs(ax - bx), Math.Abs(ay - by));
+    }
+
+    internal static bool FootprintMatchesPad(int[][] footprint, int[] requested, int buildingX, int buildingY)
+    {
+        if (footprint == null || footprint.Length == 0 || requested == null || requested.Length != 2)
+            return false;
+        int rx = requested[0], ry = requested[1];
+        if (Chebyshev(buildingX, buildingY, rx, ry) > PlacementOriginTolerance)
+            return false;
+        var seen = new HashSet<long>();
+        bool anchored = false;
+        foreach (var cell in footprint) {
+            if (cell == null || cell.Length != 2)
+                return false;
+            int cx = cell[0], cy = cell[1];
+            long key = ((long)cx << 32) | (uint)cy;
+            if (!seen.Add(key))
+                return false;
+            if (Chebyshev(cx, cy, rx, ry) > PlacementOriginTolerance ||
+                Chebyshev(cx, cy, buildingX, buildingY) > PlacementOriginTolerance)
+                return false;
+            if (Chebyshev(cx, cy, buildingX, buildingY) <= 1)
+                anchored = true;
+        }
+        return anchored;
+    }
+
+    internal static bool HasCompletedWindow(
+        bool submitted,
+        int requestTick,
+        StockSnapshot idleBefore,
+        StockSnapshot before,
+        StockSnapshot after)
+    {
+        return submitted &&
+            requestTick > 0 &&
+            idleBefore != null &&
+            before != null &&
+            after != null &&
+            before.Clock > idleBefore.Clock &&
+            after.Clock >= before.Clock + MinControlClockAdvance;
+    }
+
+    internal static bool IsTopUpFunded(SupplyReport topUp, int requiredStone)
+    {
+        return topUp != null &&
+            topUp.Funded &&
+            topUp.FundedStone &&
+            topUp.QuietAfterSupply &&
+            topUp.TargetStone >= requiredStone &&
+            topUp.Before != null &&
+            topUp.After != null &&
+            topUp.Before.Stone < requiredStone &&
+            topUp.After.Stone > topUp.Before.Stone &&
+            topUp.After.Clock > topUp.Before.Clock &&
+            topUp.After.Stone >= topUp.TargetStone &&
+            topUp.After.Stone >= requiredStone;
+    }
 
     internal static bool CanAttemptNearHovel(SupplyReport supply, StockSnapshot current, out string gateReason)
     {
@@ -354,8 +419,12 @@ internal static class ForwardPadControl
             gateReason = "stocks did not stabilize after supply";
             return false;
         }
+        if (supply.Before == null || supply.After == null || supply.Before.Clock > supply.After.Clock) {
+            gateReason = "supply report is missing valid chronological snapshots";
+            return false;
+        }
         int minWood = Math.Max(supply.MinWood, ForwardPadSupply.DefaultMinWood);
-        if (!supply.FundedWood || current == null || current.Wood < minWood) {
+        if (!supply.FundedWood || current == null || current.Clock < supply.After.Clock || current.Wood < minWood) {
             gateReason = String.Format("native wood supply did not reach target ({0} < {1})",
                 current != null ? current.Wood : 0, minWood);
             return false;
@@ -374,8 +443,13 @@ internal static class ForwardPadControl
             gateReason = "stocks did not stabilize after supply";
             return false;
         }
+        if (supply.Before == null || supply.After == null || supply.Before.Clock > supply.After.Clock) {
+            gateReason = "supply report is missing valid chronological snapshots";
+            return false;
+        }
         int targetStone = Math.Max(supply.TargetStone, ForwardPadSupply.DefaultTargetStone);
-        if (!supply.Funded || !supply.FundedStone || current == null || current.Stone < targetStone) {
+        if (!supply.Funded || !supply.FundedStone || current == null ||
+            current.Clock < supply.After.Clock || current.Stone < targetStone) {
             gateReason = String.Format("native stone supply did not reach target ({0} < {1})",
                 current != null ? current.Stone : 0, targetStone);
             return false;
@@ -387,6 +461,10 @@ internal static class ForwardPadControl
     internal static bool CanCompareForwardTower(
         ControlCheck nearTowerControl,
         bool forwardHovelSubmitted,
+        int forwardHovelRequestTick,
+        StockSnapshot forwardHovelIdleBefore,
+        StockSnapshot forwardHovelBefore,
+        StockSnapshot forwardHovelAfter,
         StockSnapshot currentStock,
         out string gateReason)
     {
@@ -394,6 +472,15 @@ internal static class ForwardPadControl
             return false;
         if (!forwardHovelSubmitted) {
             gateReason = "forward-hovel was not submitted before forward-tower";
+            return false;
+        }
+        if (!HasCompletedWindow(forwardHovelSubmitted, forwardHovelRequestTick,
+            forwardHovelIdleBefore, forwardHovelBefore, forwardHovelAfter)) {
+            gateReason = "forward-hovel did not complete a valid placement window before forward-tower";
+            return false;
+        }
+        if (currentStock.Clock < forwardHovelAfter.Clock) {
+            gateReason = "current clock precedes forward-hovel completion";
             return false;
         }
         gateReason = null;
@@ -404,18 +491,42 @@ internal static class ForwardPadControl
         int seat,
         int expectedType,
         bool submitted,
+        int requestTick,
+        int padBlocked,
+        int[] requested,
         bool hasBuilding,
         int buildingOwner,
         int buildingType,
-        int footprintTiles,
+        int buildingX,
+        int buildingY,
+        int observedCount,
+        int[][] footprint,
         StockSnapshot idleBefore,
         StockSnapshot before,
         StockSnapshot after,
         PaidResource required)
     {
-        var check = new ControlCheck { FootprintTiles = footprintTiles };
+        var check = new ControlCheck {
+            RequestTick = requestTick,
+            IdleClockBefore = idleBefore != null ? idleBefore.Clock : -1,
+            ClockBefore = before != null ? before.Clock : -1,
+            ClockAfter = after != null ? after.Clock : -1,
+            FootprintTiles = footprint != null ? footprint.Length : 0
+        };
         if (!submitted) {
             check.Reason = "placement was not submitted";
+            return check;
+        }
+        if (requestTick <= 0) {
+            check.Reason = "missing positive request tick";
+            return check;
+        }
+        if (padBlocked != 0) {
+            check.Reason = "placement pad was blocked";
+            return check;
+        }
+        if (requested == null || requested.Length != 2) {
+            check.Reason = "missing requested pad coordinates";
             return check;
         }
         if (idleBefore == null || before == null || after == null) {
@@ -426,15 +537,15 @@ internal static class ForwardPadControl
             check.Reason = "pre-placement idle window was unstable";
             return check;
         }
-        if (after.Clock < before.Clock + MinControlClockAdvance) {
+        if (!HasCompletedWindow(submitted, requestTick, idleBefore, before, after)) {
             check.Reason = "native clock did not advance through placement window";
             return check;
         }
         check.GoldDebit = before.Gold - after.Gold;
         check.WoodDebit = before.Wood - after.Wood;
         check.StoneDebit = before.Stone - after.Stone;
-        if (!hasBuilding) {
-            check.Reason = "no matching building observed";
+        if (!hasBuilding || observedCount != 1) {
+            check.Reason = "no single matching building observed";
             return check;
         }
         if (buildingOwner != seat) {
@@ -445,8 +556,9 @@ internal static class ForwardPadControl
             check.Reason = "building type does not match requested structure";
             return check;
         }
-        if (footprintTiles <= 0) {
-            check.Reason = "empty building footprint";
+        check.FootprintValid = FootprintMatchesPad(footprint, requested, buildingX, buildingY);
+        if (!check.FootprintValid) {
+            check.Reason = "building origin or footprint failed placement pad tolerance";
             return check;
         }
         if (check.GoldDebit < 0 || check.WoodDebit < 0 || check.StoneDebit < 0) {
@@ -483,6 +595,10 @@ internal static class ForwardPadControl
         }
         if (currentStock == null) {
             gateReason = "missing current stock snapshot";
+            return false;
+        }
+        if (currentStock.Clock < control.ClockAfter) {
+            gateReason = "current clock precedes near-home control completion";
             return false;
         }
         int neededGold = control.GoldDebit;
