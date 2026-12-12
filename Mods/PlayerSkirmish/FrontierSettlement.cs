@@ -31,6 +31,9 @@ public sealed unsafe partial class Captain
             return building.Type == type && !Existing.Contains(building.Serial) &&
                 (CopperOrchard ? building.X == X - OrchardOriginOffset && building.Y == Y - OrchardOriginOffset :
                     CopperInn ? building.X == X - InnFootprintRadius && building.Y == Y - InnFootprintRadius :
+                    StoneHaul ? (type == 20 ?
+                        building.X == X - StoneHaulSurvey.QuarryOriginOffset && building.Y == Y - StoneHaulSurvey.QuarryOriginOffset :
+                        building.X == X - StoneHaulSurvey.TetherOriginOffset && building.Y == Y - StoneHaulSurvey.TetherOriginOffset) :
                     Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 4);
         }
     }
