@@ -41,9 +41,9 @@ public sealed unsafe partial class Captain
     {
         if(frontierName==null || peaceActive)return;
         var exits=new List<WorkerExit>();
-        foreach(var site in planned.Where(s=>s.Mapper==144 || s.Mapper==145)) {
+        foreach(var site in planned.Where(s=>IsStoneGateMapper(s.Mapper))) {
             var gate=buildings.FirstOrDefault(b=>(b.Owner==seat || alliedLords.Contains(b.Owner)) &&
-                b.Type==46 && b.X+2==site.X && b.Y+2==site.Y);
+                b.Type==InnerGate && b.X+2==site.X && b.Y+2==site.Y);
             if(gate==null || exits.Any(e=>e.Gate.Id==gate.Id))continue;
             int close=0;bool siege=false,safe=true;
             foreach(var unit in attackers) {
@@ -81,7 +81,7 @@ public sealed unsafe partial class Captain
 
     private bool WorkerGatePassable(WorkerExit exit)
     {
-        int dx=exit.Site.Mapper==145?1:0,dy=1-dx;
+        int dx=exit.Site.Mapper==GateEastWestMapper?1:0,dy=1-dx;
         int x=exit.Gate.X+2,y=exit.Gate.Y+2;
         int forward=dx==1?0x04:0x10,back=dx==1?0x40:0x01;
         // Native small gatehouses keep their positive path_connection_layer

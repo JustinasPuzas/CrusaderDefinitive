@@ -6,7 +6,6 @@ using E=EngineInterface;
 
 public sealed unsafe partial class Captain
 {
-    private const int SupportSlave=71,SupportFire=76;
     private readonly HashSet<uint> raidTroops=new HashSet<uint>();
     private readonly HashSet<uint> raidScreen=new HashSet<uint>();
     private readonly HashSet<uint> siegeCoverTroops=new HashSet<uint>();
@@ -31,27 +30,27 @@ public sealed unsafe partial class Captain
         TrackRaid(tick,own,buildings);
         designatedEngineer=0;
         if(peaceActive || foes.Count(u=>SupportFighter(u) && u.Distance(home.X,home.Y)<=35)>=6) return;
-        var target=buildings.FirstOrDefault(b=>b.Owner==(frontierTarget>0?frontierTarget:enemy==null?0:enemy.Owner) && b.Type>=40 && b.Type<=44);
+        var target=buildings.FirstOrDefault(b=>b.Owner==(frontierTarget>0?frontierTarget:enemy==null?0:enemy.Owner) && IsKeep(b.Type));
         if(target==null) return;
         var builderSet=new HashSet<int>(frontierBuilders ?? new[]{seat});
-        var keeps=buildings.Where(b=>b.Type>=40 && b.Type<=44 && builderSet.Contains(b.Owner)).ToList();
+        var keeps=buildings.Where(b=>IsKeep(b.Type) && builderSet.Contains(b.Owner)).ToList();
         // Prefer a teammate already operating a forward train. Before departure,
         // favor the keep with an engineer guild and a usable nearby crew.
         designatedEngineer=keeps.Where(k=>foes.Count(u=>SupportFighter(u) && u.Distance(k.X,k.Y)<=35)<6)
             .Select(k=>new {seatId=k.Owner,rank=
-                troops.Count(u=>u.Owner==k.Owner && (u.Type==39 || u.Type==40 || u.Type==77) && u.Distance(target.X,target.Y)<110)*1000+
-                troops.Count(u=>u.Owner==k.Owner && u.Type==30 && u.Distance(target.X,target.Y)<110)*100+
-                Math.Min(16,troops.Count(u=>u.Owner==k.Owner && u.Type==30))*3+
-                (buildings.Any(b=>b.Owner==k.Owner && b.Type==24) ? 12 : 0)})
+                troops.Count(u=>u.Owner==k.Owner && (u.Type==FieldCatapult || u.Type==FieldTrebuchet || u.Type==FireBallista) && u.Distance(target.X,target.Y)<110)*1000+
+                troops.Count(u=>u.Owner==k.Owner && u.Type==Engineer && u.Distance(target.X,target.Y)<110)*100+
+                Math.Min(16,troops.Count(u=>u.Owner==k.Owner && u.Type==Engineer))*3+
+                (buildings.Any(b=>b.Owner==k.Owner && b.Type==EngineersGuild) ? 12 : 0)})
             .OrderByDescending(k=>k.rank).ThenBy(k=>k.seatId).Select(k=>k.seatId).FirstOrDefault();
         var train=troops.Where(u=>builderSet.Contains(u.Owner) && u.Owner!=seat &&
-                (u.Type==39 || u.Type==40 || u.Type==77 || u.Type==30) && u.Distance(target.X,target.Y)<110)
+                (u.Type==FieldCatapult || u.Type==FieldTrebuchet || u.Type==FireBallista || u.Type==Engineer) && u.Distance(target.X,target.Y)<110)
             .Where(u=>keeps.Any(k=>k.Owner==u.Owner && u.Distance(k.X,k.Y)>55))
-            .OrderByDescending(u=>u.Type!=30).ThenByDescending(u=>u.Owner==previousCoverOwner).ThenBy(u=>u.Distance(target.X,target.Y)).ThenBy(u=>u.Owner).ThenBy(u=>u.Serial).FirstOrDefault();
-        bool ownTrain=troops.Any(u=>u.Owner==seat && (u.Type==39 || u.Type==40 || u.Type==77) && u.Distance(target.X,target.Y)<110);
+            .OrderByDescending(u=>u.Type!=Engineer).ThenByDescending(u=>u.Owner==previousCoverOwner).ThenBy(u=>u.Distance(target.X,target.Y)).ThenBy(u=>u.Owner).ThenBy(u=>u.Serial).FirstOrDefault();
+        bool ownTrain=troops.Any(u=>u.Owner==seat && (u.Type==FieldCatapult || u.Type==FieldTrebuchet || u.Type==FireBallista) && u.Distance(target.X,target.Y)<110);
         if(!ownTrain && train!=null && SelectSiegeCover(train,target,keeps,troops,foes)==seat) {
             coverOwner=train.Owner; coverX=train.X; coverY=train.Y;
-            coverDemand=foes.Any(u=>Armored(u.Type) && u.Distance(coverX,coverY)<32) ? 25 : Horse;
+            coverDemand=foes.Any(u=>Armored(u.Type) && u.Distance(coverX,coverY)<32) ? Pikeman : Horse;
             return;
         }
         if(tick>=nextRaidOpportunity && raidTargetId==0 && posture!="fortify") {
@@ -61,10 +60,10 @@ public sealed unsafe partial class Captain
     }
 
     private static bool SupportFighter(Soldier u)
-    {return u.Type>=22 && u.Type<=28 || u.Type>=70 && u.Type<=76 || u.Type>=78 && u.Type<=85;}
+    {return u.Type>=Archer && u.Type<=Knight || u.Type>=Bow && u.Type<=SupportFire || u.Type>=CamelLancer && u.Type<=BedouinDemolisher;}
 
     private static bool CoverFighter(Soldier u)
-    {return Ranged(u.Type) || u.Type==24 || u.Type==25 || u.Type==27 || u.Type==75 || u.Type==78 || u.Type==83;}
+    {return Ranged(u.Type) || u.Type==Spearman || u.Type==Pikeman || u.Type==Swordsman || u.Type==Sword || u.Type==CamelLancer || u.Type==BedouinHeavyCamel;}
 
     private static int SupportDistance(int x,int y,int a,int b)
     {return Math.Max(Math.Abs(x-a),Math.Abs(y-b));}
@@ -86,11 +85,11 @@ public sealed unsafe partial class Captain
     private Building RaidOpportunity(List<Building> buildings,List<Soldier> foes)
     {
         return buildings.Where(b=>Opposes(b.Owner) && b.Health>0 &&
-                new[]{3,5,7,12,15,16,17,20,30,32,34}.Contains(b.Type))
+                new[]{Woodcutter,IronMine,Hunter,Fletcher,Armourer,Tanner,Bakery,Quarry,WheatFarm,Orchard,Mill}.Contains(b.Type))
             .Where(b=>!foes.Any(u=>Ranged(u.Type) && u.Distance(b.X,b.Y)<=24))
-            .Where(b=>!buildings.Any(k=>k.Owner==b.Owner && (TeamEnclosure.Tower(k.Type) || k.Type>=40 && k.Type<=44) &&
+            .Where(b=>!buildings.Any(k=>k.Owner==b.Owner && (TeamEnclosure.Tower(k.Type) || IsKeep(k.Type)) &&
                 SupportDistance(b.X,b.Y,k.X,k.Y)<=28))
-            .OrderByDescending(b=>b.Type==30 || b.Type==17 || b.Type==34)
+            .OrderByDescending(b=>b.Type==WheatFarm || b.Type==Bakery || b.Type==Mill)
             .ThenBy(b=>SupportDistance(b.X,b.Y,home.X,home.Y)).ThenBy(b=>b.Id).FirstOrDefault();
     }
 
@@ -99,19 +98,19 @@ public sealed unsafe partial class Captain
     {
         if(frontierName==null || peaceActive || hud->total_food<15 || hud->gold<250) return 0;
         if(coverOwner>0) {
-            if(coverDemand==25 && hud->resources[20]>0 && hud->resources[24]>0 && Count(counts,9)>0 && Count(supportCounts,25)<12) return 25;
-            if(Count(supportCounts,Horse)<12 && Count(counts,8)>0 && hud->gold>400) return Horse;
-            if(Count(supportCounts,Bow)<24 && Count(counts,8)>0) return Bow;
+            if(coverDemand==Pikeman && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 && Count(counts,StoneBarracks)>0 && Count(supportCounts,Pikeman)<12) return Pikeman;
+            if(Count(supportCounts,Horse)<12 && Count(counts,MercenaryPost)>0 && hud->gold>400) return Horse;
+            if(Count(supportCounts,Bow)<24 && Count(counts,MercenaryPost)>0) return Bow;
         }
         if(raidDemand!=0 || raidTargetId>0) {
             int incendiaries=Count(supportCounts,SupportSlave)+Count(supportCounts,SupportFire);
             // Build a mounted escort alongside the raiders. A small early raid
             // must not consume every new peasant while the keep is thinly held.
-            if(Count(supportCounts,Horse)<Math.Min(6,(incendiaries+1)/2) && Count(counts,8)>0 && hud->gold>400)return Horse;
+            if(Count(supportCounts,Horse)<Math.Min(6,(incendiaries+1)/2) && Count(counts,MercenaryPost)>0 && hud->gold>400)return Horse;
             int raiders=Math.Min(18,Math.Max(4,supportCounts.Where(p=>p.Key!=SupportSlave && p.Key!=SupportFire &&
-                (p.Key>=22 && p.Key<=28 || p.Key>=70 && p.Key<=85)).Sum(p=>p.Value)/8));
-            if(incendiaries<raiders && Count(counts,8)>0) return SupportSlave;
-            if(Count(supportCounts,Horse)<6 && Count(counts,8)>0 && hud->gold>400) return Horse;
+                (p.Key>=Archer && p.Key<=Knight || p.Key>=Bow && p.Key<=BedouinDemolisher)).Sum(p=>p.Value)/8));
+            if(incendiaries<raiders && Count(counts,MercenaryPost)>0) return SupportSlave;
+            if(Count(supportCounts,Horse)<6 && Count(counts,MercenaryPost)>0 && hud->gold>400) return Horse;
         }
         return 0;
     }
@@ -222,11 +221,11 @@ public sealed unsafe partial class Captain
     private bool CoverSiege(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings)
     {
         var available=SupportSurplus(ours).Where(CoverFighter).ToList();
-        bool mountedThreat=foes.Any(u=>(u.Type==Horse || u.Type==78 || u.Type==83) && u.Distance(coverX,coverY)<=32);
+        bool mountedThreat=foes.Any(u=>(u.Type==Horse || u.Type==CamelLancer || u.Type==BedouinHeavyCamel) && u.Distance(coverX,coverY)<=32);
         int nearbyMelee=foes.Count(u=>SupportFighter(u) && !Ranged(u.Type) && u.Distance(coverX,coverY)<=26);
         int meleeGoal=Math.Min(16,Math.Max(available.Count/5,nearbyMelee/2));
         var line=available.Where(u=>!Ranged(u.Type)).OrderByDescending(u=>siegeCoverTroops.Contains(u.Serial))
-            .ThenByDescending(u=>mountedThreat && (u.Type==24 || u.Type==25)).ThenBy(u=>u.Serial).Take(meleeGoal).ToList();
+            .ThenByDescending(u=>mountedThreat && (u.Type==Spearman || u.Type==Pikeman)).ThenBy(u=>u.Serial).Take(meleeGoal).ToList();
         var shooters=available.Where(u=>Ranged(u.Type)).OrderByDescending(u=>siegeCoverTroops.Contains(u.Serial))
             .ThenBy(u=>u.Distance(coverX,coverY)).ThenBy(u=>u.Serial).Take(60-line.Count);
         var surplus=line.Concat(shooters).ToList();

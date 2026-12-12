@@ -26,7 +26,7 @@ public sealed unsafe partial class Captain
     }
 
     private static bool FormationHeavy(Soldier unit)
-    {return unit.Type==25 || unit.Type==27 || unit.Type==75 || unit.Type==80;}
+    {return unit.Type==Pikeman || unit.Type==Swordsman || unit.Type==Sword || unit.Type==BedouinEunuch;}
 
     private bool FormationDuty(Soldier unit,bool shooter=false)
     {
@@ -42,10 +42,10 @@ public sealed unsafe partial class Captain
     private List<FormationShooter> FormationShooters(List<Soldier> ours,List<Building> sites)
     {
         var result=new List<FormationShooter>();
-        foreach(var unit in ours.Where(u=>u.Owner==seat && (u.Type==22 || u.Type==23 || u.Type==Bow) &&
+        foreach(var unit in ours.Where(u=>u.Owner==seat && (u.Type==Archer || u.Type==Crossbowman || u.Type==Bow) &&
             !FormationDuty(u,true) && u.Distance(home.X,home.Y)<=75)) {
             var tile=formationTerrain(unit.X,unit.Y);
-            bool roof=(unit.Type==22 || unit.Type==23) && sites.Any(b=>b.Owner==seat &&
+            bool roof=(unit.Type==Archer || unit.Type==Crossbowman) && sites.Any(b=>b.Owner==seat &&
                 TeamEnclosure.Tower(b.Type) && b.Id==tile.structure_layer);
             if(castlePosting.Contains(unit.Serial) && !roof)continue;
             // The native fixtures verify these conservative distances. A planned
@@ -75,7 +75,7 @@ public sealed unsafe partial class Captain
     {
         var tile=FormationTile(x,y,cache);
         bool passage=sites.Any(b=>b.Id==tile.structure_layer && (b.Owner==seat || alliedLords.Contains(b.Owner)) &&
-            (TeamEnclosure.Gate(b.Type) || b.Type>=40 && b.Type<=44));
+            (TeamEnclosure.Gate(b.Type) || IsKeep(b.Type)));
         return tile.path_connection_layer>0 && (tile.logic_layer&MoatFlag)==0 &&
             (passage || tile.structure_layer==0 && !TeamEnclosure.Wall(tile));
     }
@@ -135,8 +135,8 @@ public sealed unsafe partial class Captain
         if(sites.Any(b=>(b.Owner==seat || alliedLords.Contains(b.Owner)) && TeamEnclosure.Gate(b.Type) &&
             SupportDistance(x,y,b.X+3,b.Y+3)<=10))return false;
         foreach(var site in MoatMasonry()) {
-            if((site.Mapper==144 || site.Mapper==145) && NearGateRoad(x,y,site.X,site.Y,site.Mapper==145))return false;
-            if(site.Mapper==27 && MoatLane(x,y,site.X,site.Y,site.EndX,site.EndY,2))return false;
+            if(IsStoneGateMapper(site.Mapper) && NearGateRoad(x,y,site.X,site.Y,site.Mapper==GateEastWestMapper))return false;
+            if(site.Mapper==StairMapper && MoatLane(x,y,site.X,site.Y,site.EndX,site.EndY,2))return false;
         }
         return true;
     }

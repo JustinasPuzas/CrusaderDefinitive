@@ -4,12 +4,9 @@ using System.Linq;
 using Crusader.Game;
 using E = EngineInterface;
 using Mapper = Enums.eMappers;
-using Structure = Enums.eStructs;
 
 public sealed unsafe partial class Captain
 {
-    private const int Hovel = (int)Structure.STRUCT_HOVEL;
-    private const int Hunter = (int)Structure.STRUCT_HUNTERS_HUT;
     private const int HuntingRadius = 75;
     private const int SettlementOrderWindow = 80;
     private int nextWildlifeSurvey, nextSettlementLog, localDeer;
@@ -71,7 +68,7 @@ public sealed unsafe partial class Captain
         Log(tick, "Settlement " + (surveyedSettlement ? "survey" : "before automation") + " at native " +
             hud->game_time + ": population " + hud->population + "/" + hud->housing_cap +
             ", available " + hud->peasants_available_for_troops + ", popularity " + hud->popularity +
-            ", food " + hud->total_food + ", wood " + hud->resources[2] + ", local deer " + localDeer +
+            ", food " + hud->total_food + ", wood " + hud->resources[GoodWood] + ", local deer " + localDeer +
             ", hunter mapper " + hunterAvailable + ", hovel mapper " + hovelAvailable +
             ", hovels " + own.Count(b => b.Type == Hovel) + ", hunters " + own.Count(b => b.Type == Hunter) +
             ", hovel sites tried " + Count(trials, Hovel) + ".");
