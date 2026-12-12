@@ -39,7 +39,7 @@ def build(game, stage, previous=None):
         work = Path(tmp)
         exe = compile_engine(data, work, expanded=True, navigation=True, window=True)
         def run(mode):
-            with hidden_stdio() as stdio:
+            with hidden_stdio(encoding="utf-8") as stdio:
                 subprocess.run([str(exe), str(data), str(work), mode], cwd=work, check=True, timeout=240,
                                env=wide_environment(), creationflags=NO_WINDOW, **stdio)
         shutil.copyfile(exe, plugin / "SixKeeps.exe")

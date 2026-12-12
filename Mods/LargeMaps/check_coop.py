@@ -10,7 +10,7 @@ import tempfile
 from landscapes import WIDE_LANDSCAPES
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import NO_WINDOW
+from Shared.game import NO_WINDOW, emit_output
 
 
 def check(size, folder, resume, landscape, seed):
@@ -29,7 +29,7 @@ def check(size, folder, resume, landscape, seed):
         for line in host.stdout:
             if line.startswith("Invite: "):
                 return "127.0.0.1/" + line.strip().split("/", 1)[1]
-            print(line, end="", flush=True)
+            emit_output(line, sys.stdout, flush=True)
         raise RuntimeError("Host closed before issuing an invite.")
     with ThreadPoolExecutor(max_workers=1) as reader:
         try:
@@ -38,7 +38,7 @@ def check(size, folder, resume, landscape, seed):
                                     stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
             outputs = (host.communicate(timeout=350)[0], ally.communicate(timeout=60)[0])
             for output in outputs:
-                print(output, flush=True)
+                emit_output(output, sys.stdout, end="\n", flush=True)
             if host.returncode or ally.returncode:
                 raise RuntimeError(f"Co-op clients exited with {host.returncode}, {ally.returncode}.")
         finally:

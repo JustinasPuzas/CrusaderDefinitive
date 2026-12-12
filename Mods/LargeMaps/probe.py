@@ -9,13 +9,16 @@ import tempfile
 import shutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, api_sources, find_game, framework_dir, hidden_stdio, native_encoding
+from Shared.game import (
+    GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW,
+    api_sources, emit_output, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
+)
 
 
 def wide_environment():
     # The precompiled .NET Framework System.Drawing image can load inside the
     # wide engine's terrain address range. JIT this child process's assemblies.
-    return {**os.environ, "COMPLUS_ZapDisable": "1"}
+    return {**os.environ, "COMPLUS_ZapDisable": "1", "CRUSADER_CONSOLE_UTF8": "1"}
 
 
 def compile_engine(data, work, expanded=False, navigation=False, window=False, width=1600, cache=None):
@@ -23,7 +26,9 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
     sources = ["EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs",
                "NativeWidthProbe.cs", "WideSaveProbe.cs", "WideMapSections.cs", "WideMatchProbe.cs"]
     exe = work / "EditorProbe.exe"
-    args = [str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64", "/out:" + str(exe)]
+    shim, main_flag = write_utf8_bootstrap(work, "EditorProbe", sta=True)
+    args = [str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64",
+            main_flag, "/out:" + str(exe)]
     if expanded:
         if navigation:
             from wide_path import build_path_plan as build_plan
@@ -45,14 +50,15 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
     if cache is not None:
         # Give Windows a reusable executable path for each build that hosts LAN games.
         key = hashlib.sha256(f"{width}/{expanded}/{navigation}/{window}".encode())
-        for file in [Path(__file__), *(here / name for name in sources), *shared_sources,
+        for file in [Path(__file__), shim, *(here / name for name in sources), *shared_sources,
                      *(data / "Managed" / (name + ".dll") for name in MANAGED)]:
             key.update(hashlib.sha256(file.read_bytes()).digest())
         cached = cache / key.hexdigest()[:24] / "SixKeeps.exe"
         if cached.is_file():
             return cached
     with hidden_stdio(encoding="utf-8") as stdio:
-        subprocess.run(args + [str(p) for p in shared_sources], check=True, creationflags=NO_WINDOW, **stdio)
+        subprocess.run(args + [str(p) for p in shared_sources] + [str(shim)],
+                       check=True, creationflags=NO_WINDOW, **stdio)
     if cache is not None:
         cached.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cached.parent) as stage:
@@ -155,15 +161,15 @@ def main():
                 print(f"\nNative tile geometry, requested size {size}", flush=True)
             else:
                 command = [str(exe), str(data), str(work), str(size)]
-                run_env = None
-                run_encoding = native_encoding()
+                run_env = dict(os.environ, CRUSADER_CONSOLE_UTF8="1")
+                run_encoding = "utf-8"
                 print(f"\nEditor probe: {size}", flush=True)
             try:
                 result = subprocess.run(command, cwd=work, env=run_env,
                                         capture_output=True, encoding=run_encoding, errors="replace",
                                         timeout=args.timeout, creationflags=NO_WINDOW)
-                print(result.stdout, end="")
-                print(result.stderr, end="", file=sys.stderr)
+                emit_output(result.stdout, sys.stdout)
+                emit_output(result.stderr, sys.stderr)
                 print(f"Process exit code {result.returncode} (0x{result.returncode & 0xffffffff:08X})")
                 failed |= result.returncode != 0
             except subprocess.TimeoutExpired:

@@ -52,16 +52,48 @@ def native_encoding():
     return _resolve_child_encoding(None)
 
 
-def _write_decoded(target, text):
-    if not text:
+def emit_output(text, stream=None, *, end="", flush=False):
+    """Write text to a console or redirected stream without failing on narrow strict encodings."""
+    target = sys.stdout if stream is None else stream
+    if target is None:
+        return
+    output = str(text) + end
+    if not output:
         return
     try:
-        target.write(text)
+        target.write(output)
     except UnicodeEncodeError:
         encoding = getattr(target, "encoding", None) or "utf-8"
-        target.write(text.encode(encoding, errors="replace").decode(encoding))
-    if hasattr(target, "flush"):
+        target.write(output.encode(encoding, errors="replace").decode(encoding))
+    if flush and hasattr(target, "flush"):
         target.flush()
+
+
+def write_utf8_bootstrap(work, entry_type, *, sta=False):
+    """Generate a temporary C# /main: shim enabling UTF-8 console output when CRUSADER_CONSOLE_UTF8=1."""
+    work_dir = Path(work)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_]", "_", entry_type)
+    shim = work_dir / ("_utf8_console_main_" + safe + ".cs")
+    attr = "[STAThread]\n    " if sta else ""
+    shim.write_text(
+        "using System;\n"
+        "using System.Text;\n"
+        "internal static class _CrusaderUtf8ConsoleEntry {\n"
+        f"    {attr}public static int Main(string[] args) {{\n"
+        "        if (Environment.GetEnvironmentVariable(\"CRUSADER_CONSOLE_UTF8\") == \"1\") {\n"
+        "            try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }\n"
+        "        }\n"
+        f"        return global::{entry_type}.Main(args);\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    return shim, "/main:_CrusaderUtf8ConsoleEntry"
+
+
+def _write_decoded(target, text):
+    emit_output(text, target, flush=True)
 
 
 def _pump_pipe(read_fd, target, encoding=None):
@@ -224,6 +256,7 @@ def _is_managed_install(game):
 def _is_valid_install(game):
     data = game / (GAME_NAME + "_Data")
     return (_is_managed_install(game)
+            and all(_is_file(data / "Managed" / (name + ".dll")) for name in MANAGED)
             and _is_file(data / "Plugins/x86_64/CrusaderDE.dll"))
 
 

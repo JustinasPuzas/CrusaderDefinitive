@@ -1,6 +1,8 @@
 """Run from the checkout root with py -3 -B -m unittest discover -s Tests -v."""
 import ast
+import contextlib
 import ctypes
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -172,13 +174,20 @@ def _audit_swept_subprocess_source(source_text, filename):
                 merged[k] = combined
         return merged
 
-    def eval_strings(expr, env):
+    def eval_strings(expr, env, must_mode=False):
+        if expr is None:
+            return set()
+        if isinstance(expr, ast.Constant):
+            return {expr.value} if isinstance(expr.value, str) else set()
+        if isinstance(expr, ast.Name):
+            return set(env.get(expr.id, ()))
+        if isinstance(expr, ast.IfExp):
+            body_s = eval_strings(expr.body, env, must_mode=must_mode)
+            else_s = eval_strings(expr.orelse, env, must_mode=must_mode)
+            return (body_s & else_s) if must_mode else (body_s | else_s)
         found = set()
-        for node in ast.walk(expr):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                found.add(node.value)
-            elif isinstance(node, ast.Name) and node.id in env:
-                found.update(env[node.id])
+        for child in ast.iter_child_nodes(expr):
+            found.update(eval_strings(child, env, must_mode=must_mode))
         return found
 
     def hidden_stdio_calls_in(expr):
@@ -236,8 +245,8 @@ def _audit_swept_subprocess_source(source_text, filename):
                         f"{loc} subprocess.{node.func.attr} sets {text_kw}=True without an explicit encoding"
                     )
             if node.args:
-                may_strings = eval_strings(node.args[0], may_env)
-                must_strings = eval_strings(node.args[0], must_env)
+                may_strings = eval_strings(node.args[0], may_env, must_mode=False)
+                must_strings = eval_strings(node.args[0], must_env, must_mode=True)
                 if any("csc.exe" in s for s in may_strings):
                     if "/utf8output" not in must_strings:
                         violations.append(f"{loc} invokes csc.exe without /utf8output")
@@ -326,8 +335,8 @@ def _audit_swept_subprocess_source(source_text, filename):
             else:
                 inspect_expr_calls(stmt, may_env, must_env, hid_env)
                 if isinstance(stmt, ast.Assign):
-                    rhs_may = eval_strings(stmt.value, may_env)
-                    rhs_must = eval_strings(stmt.value, must_env)
+                    rhs_may = eval_strings(stmt.value, may_env, must_mode=False)
+                    rhs_must = eval_strings(stmt.value, must_env, must_mode=True)
                     rhs_hs = []
                     if (isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Attribute)
                             and stmt.value.func.attr == "enter_context"):
@@ -348,25 +357,119 @@ def _audit_swept_subprocess_source(source_text, filename):
                                     hid_env.pop(n.id, None)
                 elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
                     if stmt.value is not None:
-                        may_env[stmt.target.id] = eval_strings(stmt.value, may_env)
-                        must_env[stmt.target.id] = eval_strings(stmt.value, must_env)
+                        may_env[stmt.target.id] = eval_strings(stmt.value, may_env, must_mode=False)
+                        must_env[stmt.target.id] = eval_strings(stmt.value, must_env, must_mode=True)
                         hid_env.pop(stmt.target.id, None)
                 elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
                     name = stmt.target.id
-                    may_env[name] = may_env.get(name, set()) | eval_strings(stmt.value, may_env)
-                    must_env[name] = must_env.get(name, set()) | eval_strings(stmt.value, must_env)
+                    may_env[name] = may_env.get(name, set()) | eval_strings(stmt.value, may_env, must_mode=False)
+                    must_env[name] = must_env.get(name, set()) | eval_strings(stmt.value, must_env, must_mode=True)
+                elif isinstance(stmt, ast.Delete):
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            may_env.pop(target.id, None)
+                            must_env.pop(target.id, None)
+                            hid_env.pop(target.id, None)
+                        elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                            must_env[target.value.id] = set()
                 elif (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
                       and isinstance(stmt.value.func, ast.Attribute)
-                      and isinstance(stmt.value.func.value, ast.Name)
-                      and stmt.value.func.attr in ("append", "extend")):
+                      and isinstance(stmt.value.func.value, ast.Name)):
                     name = stmt.value.func.value.id
-                    may_env[name] = may_env.get(name, set()) | eval_strings(stmt.value, may_env)
-                    must_env[name] = must_env.get(name, set()) | eval_strings(stmt.value, must_env)
+                    attr = stmt.value.func.attr
+                    if attr in ("append", "extend"):
+                        may_env[name] = may_env.get(name, set()) | eval_strings(stmt.value, may_env, must_mode=False)
+                        must_env[name] = must_env.get(name, set()) | eval_strings(stmt.value, must_env, must_mode=True)
+                    elif attr == "remove":
+                        removed = eval_strings(stmt.value, may_env, must_mode=False)
+                        must_env[name] = must_env.get(name, set()) - removed
+                    elif attr in ("pop", "clear"):
+                        must_env[name] = set()
         return may_env, must_env, hid_env
 
     walk_block(tree.body, {}, {}, {})
     if seen_calls == 0:
         violations.append(f"{filename}: expected at least one subprocess call")
+    return violations
+
+
+def _capture_runtime_csc_invocations(targets, action):
+    """Execute action while capturing every actual csc.exe subprocess.run argv and active hidden_stdio context."""
+    active_stack = []
+    records = []
+
+    @contextlib.contextmanager
+    def spy_hidden_stdio(*, stdout=None, stderr=None, encoding=None):
+        with shared_game.hidden_stdio(stdout=stdout, stderr=stderr, encoding=encoding) as routed:
+            frame = (encoding, dict(routed))
+            active_stack.append(frame)
+            try:
+                yield routed
+            finally:
+                active_stack.pop()
+
+    real_run = subprocess.run
+
+    def spy_run(args, *pargs, **kwargs):
+        argv = [os.fspath(a) if isinstance(a, os.PathLike) else str(a) for a in args]
+        exe_name = Path(argv[0]).name.lower() if argv else ""
+        if exe_name == "csc.exe":
+            frame = active_stack[-1] if active_stack else None
+            records.append({
+                "argv": argv,
+                "creationflags": kwargs.get("creationflags"),
+                "stdout": kwargs.get("stdout"),
+                "stderr": kwargs.get("stderr"),
+                "hidden_stdio": frame,
+            })
+            for item in argv:
+                if item.lower().startswith("/out:"):
+                    out_path = Path(item[5:])
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_bytes(b"stub-assembly")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if exe_name == "node":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return real_run(args, *pargs, **kwargs)
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(subprocess, "run", side_effect=spy_run))
+        for target in targets:
+            if isinstance(target, dict):
+                if "hidden_stdio" in target:
+                    orig = target["hidden_stdio"]
+                    target["hidden_stdio"] = spy_hidden_stdio
+                    stack.callback(target.__setitem__, "hidden_stdio", orig)
+            elif hasattr(target, "hidden_stdio"):
+                stack.enter_context(mock.patch.object(target, "hidden_stdio", spy_hidden_stdio))
+        action()
+    return records
+
+
+def _audit_runtime_csc_records(records, label, *, min_calls=1, require_bootstrap=False):
+    violations = []
+    if len(records) < min_calls:
+        violations.append(f"{label}: expected at least {min_calls} csc.exe call(s), observed {len(records)}")
+    for idx, rec in enumerate(records, 1):
+        argv = rec["argv"]
+        if rec["creationflags"] != NO_WINDOW:
+            violations.append(f"{label} call #{idx}: creationflags={rec['creationflags']!r} != NO_WINDOW")
+        if "/utf8output" not in argv:
+            violations.append(f"{label} call #{idx}: runtime argv missing /utf8output")
+        frame = rec["hidden_stdio"]
+        if frame is None:
+            violations.append(f"{label} call #{idx}: not executed inside hidden_stdio(encoding='utf-8')")
+        else:
+            enc, routed = frame
+            if enc != "utf-8":
+                violations.append(f"{label} call #{idx}: hidden_stdio encoding={enc!r} != 'utf-8'")
+            if rec["stdout"] != routed["stdout"] or rec["stderr"] != routed["stderr"]:
+                violations.append(f"{label} call #{idx}: subprocess.run did not forward active hidden_stdio streams")
+        if require_bootstrap:
+            if "/main:_CrusaderUtf8ConsoleEntry" not in argv:
+                violations.append(f"{label} call #{idx}: runtime argv missing /main:_CrusaderUtf8ConsoleEntry")
+            if not any(Path(item).name.startswith("_utf8_console_main_") and item.endswith(".cs") for item in argv):
+                violations.append(f"{label} call #{idx}: runtime argv missing generated UTF-8 bootstrap shim")
     return violations
 
 
@@ -496,6 +599,139 @@ class GameApiTest(unittest.TestCase):
             any("text=True without an explicit encoding" in v for v in text_violations),
             f"Scanner missed unencoded text=True: {text_violations}",
         )
+
+        # 6. Runtime invocation assertions across EVERY production compiler launcher AND negative
+        #    in-memory mutations (cmd.remove, untaken conditional expression, post-call append,
+        #    and single-block unpaired hidden_stdio) checked at BOTH runtime invocation and AST level.
+        def load_module(name, rel):
+            spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        with tempfile.TemporaryDirectory(prefix="runtime-csc-audit-") as temp:
+            root = Path(temp)
+            fake_game = root / "game"
+            data = fake_game / (GAME_NAME + "_Data")
+            managed = data / "Managed"
+            managed.mkdir(parents=True)
+            for dll in (*MANAGED, "UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule",
+                        "UnityEngine.ImageConversionModule", "com.rlabrecque.steamworks.net"):
+                (managed / (dll + ".dll")).write_bytes(b"")
+            core = root / "core"
+            core.mkdir()
+            for dll in ("BepInEx.dll", "0Harmony.dll"):
+                (core / dll).write_bytes(b"")
+
+            sys.path.insert(0, str(ROOT / "Mods/LargeMaps"))
+            try:
+                play_mod = load_module("audit_play", "Mods/PlayerSkirmish/play.py")
+                setup_mod = load_module("audit_setup", "Mods/CaptainDuel/setup.py")
+                ed_mod = load_module("audit_editor_plugin", "Mods/LargeMaps/editor_plugin.py")
+                probe_mod = load_module("audit_probe", "Mods/LargeMaps/probe.py")
+                steam_mod = load_module("audit_steam_build", "Mods/LargeMaps/steam_build.py")
+                marshal_mod = load_module("audit_marshal", "Mods/MarchMarshal/marshal.py")
+                castle_mod = load_module("audit_castle_layers", "Tests/compile_castle_layers.py")
+                fmp_mod = load_module("audit_fmp", "Tests/FrontierMatchProbe.py")
+
+                # Execute every scoped compiler helper and assert actual runtime argv + active hidden_stdio(encoding='utf-8').
+                recs = _capture_runtime_csc_invocations(
+                    [play_mod], lambda: play_mod.compile_captain(data, root / "play_work"),
+                )
+                self.assertEqual(_audit_runtime_csc_records(recs, "play.compile_captain", require_bootstrap=True), [])
+
+                files = {
+                    ("game", "BepInEx/core/BepInEx.dll"): b"",
+                    ("game", "BepInEx/core/0Harmony.dll"): b"",
+                }
+                setup_stage = root / "setup_stage"
+                setup_stage.mkdir()
+                recs = _capture_runtime_csc_invocations(
+                    [setup_mod], lambda: setup_mod.build(data, files, setup_stage),
+                )
+                self.assertEqual(_audit_runtime_csc_records(recs, "setup.build", min_calls=2), [])
+
+                recs = _capture_runtime_csc_invocations(
+                    [ed_mod], lambda: ed_mod.compile_plugin(data, core, root / "ed/LargeTerrainEditor.dll"),
+                )
+                self.assertEqual(_audit_runtime_csc_records(recs, "editor_plugin.compile_plugin"), [])
+
+                probe_work = root / "probe_work"
+                probe_work.mkdir()
+                recs = _capture_runtime_csc_invocations(
+                    [probe_mod], lambda: probe_mod.compile_engine(data, probe_work),
+                )
+                self.assertEqual(_audit_runtime_csc_records(recs, "probe.compile_engine", require_bootstrap=True), [])
+
+                recs = _capture_runtime_csc_invocations(
+                    [steam_mod], lambda: steam_mod.compile_plugin(data, core, root / "steam/SixKeepsSteam.dll"),
+                )
+                self.assertEqual(_audit_runtime_csc_records(recs, "steam_build.compile_plugin"), [])
+
+                m_work = root / "marshal_work"
+                m_work.mkdir()
+                recs = _capture_runtime_csc_invocations(
+                    [marshal_mod], lambda: marshal_mod.compile_game(data, [ROOT / "Shared/Battlefield.cs"], m_work / "Lib.dll", [], library=True),
+                )
+                self.assertEqual(_audit_runtime_csc_records(recs, "marshal.compile_game(lib)"), [])
+                recs = _capture_runtime_csc_invocations(
+                    [marshal_mod], lambda: marshal_mod.compile_game(data, [ROOT / "Shared/Battlefield.cs"], m_work / "Trial.exe", [], entry_type="MarchMarshal.SeatTrial"),
+                )
+                self.assertEqual(_audit_runtime_csc_records(recs, "marshal.compile_game(exe)", require_bootstrap=True), [])
+
+                castle_out = root / "castle_out"
+                castle_out.mkdir()
+                with mock.patch.object(castle_mod, "find_game", return_value=fake_game), \
+                        mock.patch.object(sys, "stdout", io.StringIO()):
+                    recs = _capture_runtime_csc_invocations([castle_mod], lambda: castle_mod.check(castle_out))
+                self.assertEqual(_audit_runtime_csc_records(recs, "compile_castle_layers.check", min_calls=2), [])
+
+                fmp_stage = root / "fmp_stage"
+                fmp_stage.mkdir()
+                recs = _capture_runtime_csc_invocations(
+                    [fmp_mod], lambda: fmp_mod.compile_probe(data, fmp_stage),
+                )
+                self.assertEqual(_audit_runtime_csc_records(recs, "FrontierMatchProbe.compile_probe", require_bootstrap=True), [])
+
+                # Negative mutations of actual Tests/compile_castle_layers.py executed at runtime AND audited statically.
+                remove_before_launch = original.replace(
+                    '    with hidden_stdio(encoding="utf-8") as stdio:\n        subprocess.run(cmd + ["/out:" + str(out / "PlayerMatch.exe")]',
+                    '    cmd.remove("/utf8output")\n    with hidden_stdio(encoding="utf-8") as stdio:\n        subprocess.run(cmd + ["/out:" + str(out / "PlayerMatch.exe")]',
+                    1,
+                )
+                untaken_ifexp = original.replace(
+                    '"/nologo", "/utf8output",',
+                    '"/nologo", ("/utf8output" if False else "/nologo"),',
+                    1,
+                )
+                runtime_mutations = [
+                    ("cmd.remove before launch", remove_before_launch, "missing /utf8output", "invokes csc.exe without /utf8output"),
+                    ("untaken IfExp", untaken_ifexp, "missing /utf8output", "invokes csc.exe without /utf8output"),
+                    ("post-call append", post_append, "missing /utf8output", "invokes csc.exe without /utf8output"),
+                    ("unpaired first hidden_stdio", unpaired_first, "encoding=None != 'utf-8'", "hidden_stdio(encoding='utf-8')"),
+                    ("unpaired second hidden_stdio", unpaired_second, "encoding=None != 'utf-8'", "hidden_stdio(encoding='utf-8')"),
+                ]
+                for idx, (desc, mutated_src, expected_rt, expected_ast) in enumerate(runtime_mutations):
+                    ast_v = _audit_swept_subprocess_source(mutated_src, f"mutated_{idx}.py")
+                    self.assertTrue(
+                        any(expected_ast in v for v in ast_v),
+                        f"AST audit missed {desc}: {ast_v}",
+                    )
+                    ns = {"__file__": str(ROOT / "Tests/compile_castle_layers.py"), "__name__": f"mutated_castle_{idx}"}
+                    exec(compile(mutated_src, str(ROOT / "Tests/compile_castle_layers.py"), "exec"), ns)
+                    ns["find_game"] = lambda: fake_game
+                    mut_out = root / f"mut_out_{idx}"
+                    mut_out.mkdir()
+                    with mock.patch.object(sys, "stdout", io.StringIO()):
+                        mut_recs = _capture_runtime_csc_invocations([ns], lambda: ns["check"](mut_out))
+                    rt_v = _audit_runtime_csc_records(mut_recs, desc, min_calls=2)
+                    self.assertTrue(
+                        any(expected_rt in v for v in rt_v),
+                        f"Runtime invocation audit missed {desc}: {rt_v}",
+                    )
+            finally:
+                if str(ROOT / "Mods/LargeMaps") in sys.path:
+                    sys.path.remove(str(ROOT / "Mods/LargeMaps"))
 
     def test_hidden_stdio_preserves_nested_piped_stdout_and_stderr(self):
         launcher = (
@@ -822,36 +1058,41 @@ class GameApiTest(unittest.TestCase):
         if os.name != "nt" or not (framework_dir() / "csc.exe").is_file():
             return
 
-        oem_char = None
-        for candidate in ("\u00e9", "\u00fc", "\u00e4", "\u00f1", "\u0416", "\u3042"):
+        # Pick an OEM-encodable character that strict CP1252 CANNOT encode (e.g. U+252C U+2310 on CP437,
+        # U+252C on CP850, U+0416 on CP866, U+3042 on CP932) plus a CP1252-encodable OEM char if available.
+        oem_non_cp1252 = None
+        for seq in ("\u252c\u2310", "\u252c", "\u0416", "\u3042"):
             try:
-                if candidate.encode(native_enc).decode(native_enc) == candidate:
-                    oem_char = candidate
-                    break
+                if seq.encode(native_enc).decode(native_enc) == seq:
+                    try:
+                        seq.encode("cp1252", errors="strict")
+                    except UnicodeEncodeError:
+                        oem_non_cp1252 = seq
+                        break
             except UnicodeError:
                 continue
-        if oem_char is None:
-            self.skipTest(f"Host OEM encoding {native_enc} has no test character")
 
-        escaped = f"\\u{ord(oem_char):04x}"
         with tempfile.TemporaryDirectory(prefix="native-enc-align-") as temp:
             work = Path(temp)
-            src = work / "NativeDiagProbe.cs"
-            exe = work / "NativeDiagProbe.exe"
-            src.write_text(
+            # 1. Bootstrapped .NET Framework exe (matching play.py / probe.py / marshal.py / FrontierMatchProbe.py):
+            #    emits CoopCheckpoint.cs's exact Unicode ellipsis U+2026 plus chars outside both CP437 and CP1252.
+            utf8_src = work / "Utf8DiagProbe.cs"
+            utf8_exe = work / "Utf8DiagProbe.exe"
+            utf8_src.write_text(
                 "using System; using System.IO;\n"
-                "class P {\n"
-                "  static int Main(string[] args) {\n"
+                "internal static class Utf8DiagTarget {\n"
+                "  [STAThread]\n"
+                "  public static int Main(string[] args) {\n"
                 "    string mode = args.Length > 0 ? args[args.Length - 1] : \"diag\";\n"
                 "    if (mode == \"pair-host\") {\n"
                 "      Console.WriteLine(\"PORT 12345\");\n"
-                f"      Console.WriteLine(\"PAIR_HOST_OUT_caf{escaped}\");\n"
-                f"      Console.Error.WriteLine(\"PAIR_HOST_ERR_caf{escaped}\");\n"
+                "      Console.WriteLine(\"PAIR_HOST_OUT_caf\\u00e9_\\u20ac_\\u2026_\\u6f22_\\u252c\\u2310\");\n"
+                "      Console.Error.WriteLine(\"PAIR_HOST_ERR_caf\\u00e9_\\u20ac_\\u2026_\\u6f22_\\u252c\\u2310\");\n"
                 "      return 0;\n"
                 "    }\n"
                 "    if (mode == \"pair-guest\") {\n"
-                f"      Console.WriteLine(\"PAIR_GUEST_OUT_caf{escaped}\");\n"
-                f"      Console.Error.WriteLine(\"PAIR_GUEST_ERR_caf{escaped}\");\n"
+                "      Console.WriteLine(\"PAIR_GUEST_OUT_caf\\u00e9_\\u20ac_\\u2026_\\u6f22_\\u252c\\u2310\");\n"
+                "      Console.Error.WriteLine(\"PAIR_GUEST_ERR_caf\\u00e9_\\u20ac_\\u2026_\\u6f22_\\u252c\\u2310\");\n"
                 "      return 0;\n"
                 "    }\n"
                 "    if (mode == \"match-800-castle\" || mode == \"match-800-castle-load\") return 0;\n"
@@ -859,29 +1100,70 @@ class GameApiTest(unittest.TestCase):
                 "      string seat = File.ReadAllLines(Path.Combine(args[1], \"coop.txt\"))[0].Trim();\n"
                 "      if (seat == \"1\") {\n"
                 "        Console.WriteLine(\"Waiting for your ally.\");\n"
-                f"        Console.WriteLine(\"TWIN_HOST_OUT_caf{escaped}\");\n"
-                f"        Console.Error.WriteLine(\"TWIN_HOST_ERR_caf{escaped}\");\n"
+                "        Console.WriteLine(\"TWIN_HOST_OUT_Restoring\\u2026_caf\\u00e9_\\u20ac_\\u6f22_\\u252c\\u2310\");\n"
+                "        Console.Error.WriteLine(\"TWIN_HOST_ERR_caf\\u00e9_\\u20ac_\\u6f22_\\u252c\\u2310\");\n"
                 "      } else {\n"
-                f"        Console.WriteLine(\"TWIN_ALLY_OUT_caf{escaped}\");\n"
-                f"        Console.Error.WriteLine(\"TWIN_ALLY_ERR_caf{escaped}\");\n"
+                "        Console.WriteLine(\"TWIN_ALLY_OUT_caf\\u00e9_\\u20ac_\\u2026_\\u6f22_\\u252c\\u2310\");\n"
+                "        Console.Error.WriteLine(\"TWIN_ALLY_ERR_caf\\u00e9_\\u20ac_\\u6f22_\\u252c\\u2310\");\n"
                 "      }\n"
                 "      return 0;\n"
                 "    }\n"
-                f"    Console.WriteLine(\"NATIVE_OUT_caf{escaped}\");\n"
-                f"    Console.Error.WriteLine(\"NATIVE_ERR_caf{escaped}\");\n"
+                "    if (mode == \"captain-map\") {\n"
+                "      Console.WriteLine(\"Map_caf\\u00e9_\\u20ac_\\u6f22 | The Captain vs The Iron Warden\");\n"
+                "      Console.Error.WriteLine(\"CAPTAIN_ERR_\\u2026_\\u6f22\");\n"
+                "      return 0;\n"
+                "    }\n"
+                "    if (mode == \"opening\") {\n"
+                "      Console.WriteLine(\"Restoring co-op match to frame 1200\\u2026 | Map_\\u20ac_\\u6f22\");\n"
+                "      Console.Error.WriteLine(\"WIDE_ERR_\\u2026_\\u6f22\");\n"
+                "      return 0;\n"
+                "    }\n"
+                "    Console.WriteLine(\"NATIVE_OUT_caf\\u00e9_\\u20ac_\\u2026_\\u6f22_\\u252c\\u2310\");\n"
+                "    Console.Error.WriteLine(\"NATIVE_ERR_caf\\u00e9_\\u20ac_\\u2026_\\u6f22_\\u252c\\u2310\");\n"
                 "    return 0;\n"
                 "  }\n"
                 "}\n",
                 encoding="utf-8",
             )
+            shim, main_flag = shared_game.write_utf8_bootstrap(work, "Utf8DiagTarget", sta=True)
             _run([str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/codepage:65001",
-                  "/out:" + str(exe), str(src)])
+                  main_flag, "/out:" + str(utf8_exe), str(utf8_src), str(shim)])
 
-            # Run every production captured/logged invocation path under BOTH PYTHONUTF8=0 (cp1252)
-            # and PYTHONUTF8=1 (utf-8) so neither default locale mismatch nor strict UTF-8 decode errors can hide.
-            driver = work / "enc_driver.py"
+            # 2. Unbootstrapped OEM .NET Framework exe emitting OEM characters that strict CP1252 cannot encode.
+            oem_exe = None
+            if oem_non_cp1252 is not None:
+                oem_src = work / "OemDiagProbe.cs"
+                oem_exe = work / "OemDiagProbe.exe"
+                oem_escaped = "".join(f"\\u{ord(ch):04x}" for ch in oem_non_cp1252)
+                oem_src.write_text(
+                    "using System;\n"
+                    "class P {\n"
+                    "  static int Main(string[] args) {\n"
+                    "    string mode = args.Length > 0 ? args[args.Length - 1] : \"diag\";\n"
+                    "    if (mode == \"pair-host\") {\n"
+                    "      Console.WriteLine(\"PORT 12345\");\n"
+                    f"      Console.WriteLine(\"OEM_HOST_OUT_{oem_escaped}\");\n"
+                    "      return 0;\n"
+                    "    }\n"
+                    "    if (mode == \"pair-guest\") {\n"
+                    f"      Console.WriteLine(\"OEM_GUEST_OUT_{oem_escaped}\");\n"
+                    "      return 0;\n"
+                    "    }\n"
+                    f"    Console.WriteLine(\"OEM_OUT_{oem_escaped}\");\n"
+                    f"    Console.Error.WriteLine(\"OEM_ERR_{oem_escaped}\");\n"
+                    "    return 0;\n"
+                    "  }\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                _run([str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/codepage:65001",
+                      "/out:" + str(oem_exe), str(oem_src)])
+
+            # 3. Exercise REAL redirected CP1252 (strict!) and UTF-8 pipes — NO io.StringIO replacement —
+            #    verifying exit code 0, non-crashing destination encoding, and lossless UTF-8 logs on disk.
+            driver = work / "real_pipe_driver.py"
             driver.write_text(
-                "import hashlib, io, os, subprocess, sys\n"
+                "import hashlib, os, subprocess, sys\n"
                 "from pathlib import Path\n"
                 "from unittest import mock\n"
                 f"ROOT = Path({str(ROOT)!r})\n"
@@ -891,125 +1173,188 @@ class GameApiTest(unittest.TestCase):
                 "import probe, twinwall_build\n"
                 "from Mods.MarchMarshal import marshal\n"
                 "from Tests import FrontierMatchProbe\n"
-                f"exe = Path({str(exe)!r})\n"
-                f"expected_char = {oem_char!r}\n"
+                f"utf8_exe = Path({str(utf8_exe)!r})\n"
+                f"oem_exe = Path({str(oem_exe)!r}) if {oem_exe is not None!r} else None\n"
                 "case_root = Path(sys.argv[1])\n"
+                "expected_enc = sys.argv[2]\n"
                 "case_root.mkdir(parents=True, exist_ok=True)\n"
+                "assert sys.stdout.encoding.lower() == expected_enc, (sys.stdout.encoding, expected_enc)\n"
+                "assert sys.stdout.errors == 'strict', sys.stdout.errors\n"
+                "sys.stderr.reconfigure(errors='strict')\n"
+                "assert sys.stderr.encoding.lower() == expected_enc, (sys.stderr.encoding, expected_enc)\n"
+                "assert sys.stderr.errors == 'strict', sys.stderr.errors\n"
                 "\n"
-                "# 1. Direct hidden_stdio(stdout=log, stderr=STDOUT) into a UTF-8 log file.\n"
-                "direct_log = case_root / 'direct.log'\n"
-                "with direct_log.open('w', encoding='utf-8') as log, hidden_stdio(stdout=log, stderr=subprocess.STDOUT) as stdio:\n"
-                "    subprocess.run([str(exe), 'diag'], check=True, creationflags=NO_WINDOW, **stdio)\n"
-                "direct_text = direct_log.read_text(encoding='utf-8')\n"
-                "assert ('NATIVE_OUT_caf' + expected_char) in direct_text, repr(direct_text)\n"
-                "assert ('NATIVE_ERR_caf' + expected_char) in direct_text, repr(direct_text)\n"
-                "assert '\\ufffd' not in direct_text and '\\u201a' not in direct_text, repr(direct_text)\n"
-                "\n"
-                "# 2. Mods/LargeMaps/probe.py captured EditorProbe.exe path.\n"
+                "# A. Mods/LargeMaps/probe.py (native UTF-8-bootstrapped child + --geometry Python child).\n"
                 "game_dir = case_root / 'game'\n"
                 "dll = game_dir / (GAME_NAME + '_Data') / 'Plugins/x86_64/CrusaderDE.dll'\n"
                 "dll.parent.mkdir(parents=True, exist_ok=True)\n"
                 "dll.write_bytes(b'probe-dll')\n"
-                "probe_out, probe_err = io.StringIO(), io.StringIO()\n"
                 "with mock.patch.object(sys, 'argv', ['probe.py', '--game', str(game_dir), '--size', '800']), \\\n"
                 "        mock.patch.object(probe, 'NATIVE_SHA256', hashlib.sha256(b'probe-dll').hexdigest()), \\\n"
-                "        mock.patch.object(probe, 'compile_engine', return_value=exe), \\\n"
-                "        mock.patch.object(sys, 'stdout', probe_out), mock.patch.object(sys, 'stderr', probe_err):\n"
+                "        mock.patch.object(probe, 'compile_engine', return_value=utf8_exe):\n"
                 "    rc = probe.main()\n"
-                "assert rc == 0, (rc, probe_out.getvalue(), probe_err.getvalue())\n"
-                "assert ('NATIVE_OUT_caf' + expected_char) in probe_out.getvalue(), repr(probe_out.getvalue())\n"
-                "assert ('NATIVE_ERR_caf' + expected_char) in probe_err.getvalue(), repr(probe_err.getvalue())\n"
-                "assert '\\ufffd' not in probe_out.getvalue() and '\\u201a' not in probe_out.getvalue(), repr(probe_out.getvalue())\n"
+                "assert rc == 0, rc\n"
                 "\n"
-                "# 2b. Mods/LargeMaps/probe.py --geometry Python child UTF-8 path.\n"
                 "fake_geom_dir = case_root / 'geom_mod'\n"
                 "fake_geom_dir.mkdir()\n"
                 "(fake_geom_dir / 'EditorProbe.cs').write_text('', encoding='utf-8')\n"
                 "(fake_geom_dir / 'geometry.py').write_text(\n"
-                "    'import sys; print(\"GEOM_OUT_caf\\\\u00e9_\\\\u20ac_\\\\u6f22\"); '\n"
-                "    'print(\"GEOM_ERR_caf\\\\u00e9_\\\\u20ac_\\\\u6f22\", file=sys.stderr)\\n',\n"
+                "    'import sys; print(\"GEOM_OUT_caf\\\\u00e9_\\\\u20ac_\\\\u6f22_\\\\u252c\\\\u2310\"); '\n"
+                "    'print(\"GEOM_ERR_caf\\\\u00e9_\\\\u20ac_\\\\u6f22_\\\\u252c\\\\u2310\", file=sys.stderr)\\n',\n"
                 "    encoding='utf-8',\n"
                 ")\n"
-                "geom_out, geom_err = io.StringIO(), io.StringIO()\n"
                 "with mock.patch.object(sys, 'argv', ['probe.py', '--game', str(game_dir), '--geometry', '--size', '800']), \\\n"
                 "        mock.patch.object(probe, 'NATIVE_SHA256', hashlib.sha256(b'probe-dll').hexdigest()), \\\n"
-                "        mock.patch.object(probe, '__file__', str(fake_geom_dir / 'probe.py')), \\\n"
-                "        mock.patch.object(sys, 'stdout', geom_out), mock.patch.object(sys, 'stderr', geom_err):\n"
+                "        mock.patch.object(probe, '__file__', str(fake_geom_dir / 'probe.py')):\n"
                 "    geom_rc = probe.main()\n"
-                "assert geom_rc == 0, (geom_rc, geom_out.getvalue(), geom_err.getvalue())\n"
-                "assert 'GEOM_OUT_caf\\u00e9_\\u20ac_\\u6f22' in geom_out.getvalue(), repr(geom_out.getvalue())\n"
-                "assert 'GEOM_ERR_caf\\u00e9_\\u20ac_\\u6f22' in geom_err.getvalue(), repr(geom_err.getvalue())\n"
+                "assert geom_rc == 0, geom_rc\n"
                 "\n"
-                "# 3. Mods/MarchMarshal/marshal.py:run_pair host PIPE + guest remote.log path.\n"
-                "pair_work = case_root / 'marshal'\n"
+                "# B. Mods/MarchMarshal/marshal.py:run_pair (both UTF-8-bootstrapped and raw OEM child).\n"
+                "pair_work = case_root / 'marshal_utf8'\n"
                 "pair_work.mkdir()\n"
-                "pair_out, pair_err = io.StringIO(), io.StringIO()\n"
-                "def pair_cmd(seat, port):\n"
-                "    return [str(exe), 'pair-host' if seat == 1 else 'pair-guest']\n"
-                "with mock.patch.object(sys, 'stdout', pair_out), mock.patch.object(sys, 'stderr', pair_err):\n"
-                "    marshal.run_pair(pair_cmd, pair_work, 3, os.environ.copy())\n"
-                "remote_text = (pair_work / 'remote.log').read_text(encoding='utf-8')\n"
-                "assert ('PAIR_GUEST_OUT_caf' + expected_char) in remote_text, repr(remote_text)\n"
-                "assert ('PAIR_HOST_OUT_caf' + expected_char) in pair_out.getvalue(), repr(pair_out.getvalue())\n"
-                "assert ('PAIR_GUEST_OUT_caf' + expected_char) in pair_out.getvalue(), repr(pair_out.getvalue())\n"
-                "assert ('PAIR_HOST_ERR_caf' + expected_char) in pair_err.getvalue(), repr(pair_err.getvalue())\n"
-                "assert ('PAIR_GUEST_ERR_caf' + expected_char) in pair_err.getvalue(), repr(pair_err.getvalue())\n"
+                "marshal.run_pair(lambda seat, port: [str(utf8_exe), 'pair-host' if seat == 1 else 'pair-guest'],\n"
+                "                 pair_work, 3, dict(os.environ, CRUSADER_CONSOLE_UTF8='1'))\n"
+                "if oem_exe is not None:\n"
+                "    oem_pair = case_root / 'marshal_oem'\n"
+                "    oem_pair.mkdir()\n"
+                "    oem_env = dict(os.environ)\n"
+                "    oem_env.pop('CRUSADER_CONSOLE_UTF8', None)\n"
+                "    marshal.run_pair(lambda seat, port: [str(oem_exe), 'pair-host' if seat == 1 else 'pair-guest'],\n"
+                "                     oem_pair, 3, oem_env)\n"
                 "\n"
-                "# 4. Mods/LargeMaps/twinwall_build.py:certify logged client.log path.\n"
+                "# C. Mods/LargeMaps/twinwall_build.py:certify.\n"
                 "twin_work = case_root / 'twinwall'\n"
                 "twin_work.mkdir()\n"
                 "(twin_work / 'wide-runtime.bin').write_bytes(b'rt')\n"
                 "fake_map = twin_work / 'source.map'\n"
                 "fake_map.write_bytes(b'map')\n"
-                "twin_out = io.StringIO()\n"
-                "with mock.patch.object(twinwall_build, 'compile_engine', return_value=exe), \\\n"
-                "        mock.patch.object(twinwall_build, 'layout', return_value=[(60, 100, 100, 1, 1)]), \\\n"
-                "        mock.patch.object(sys, 'stdout', twin_out):\n"
+                "with mock.patch.object(twinwall_build, 'compile_engine', return_value=utf8_exe), \\\n"
+                "        mock.patch.object(twinwall_build, 'layout', return_value=[(60, 100, 100, 1, 1)]):\n"
                 "    twinwall_build.certify(game_dir, twin_work, fake_map, [(twin_work / 'a.lordjson', twin_work / 'a.aivjson')])\n"
-                "for seat, tag in (('1', 'TWIN_HOST'), ('2', 'TWIN_ALLY')):\n"
-                "    clog = (twin_work / seat / 'client.log').read_text(encoding='utf-8')\n"
-                "    assert (tag + '_OUT_caf' + expected_char) in clog, repr(clog)\n"
-                "    assert (tag + '_ERR_caf' + expected_char) in clog, repr(clog)\n"
-                "assert ('TWIN_HOST_OUT_caf' + expected_char) in twin_out.getvalue(), repr(twin_out.getvalue())\n"
-                "assert ('TWIN_ALLY_OUT_caf' + expected_char) in twin_out.getvalue(), repr(twin_out.getvalue())\n"
                 "\n"
-                "# 5. Tests/FrontierMatchProbe.py host.log UTF-8 path.\n"
-                "fmp_work = case_root / 'fmp'\n"
-                "fmp_work.mkdir()\n"
-                "fmp_log = fmp_work / 'host.log'\n"
-                "fmp_out = io.StringIO()\n"
-                "with mock.patch.object(sys, 'stdout', fmp_out):\n"
-                "    rc = FrontierMatchProbe.run_probe_job([str(exe), 'diag'], fmp_work, os.environ.copy(), fmp_log, timeout=30)\n"
-                "assert rc == 0, rc\n"
-                "fmp_text = fmp_log.read_text(encoding='utf-8')\n"
-                "assert ('NATIVE_OUT_caf' + expected_char) in fmp_text, repr(fmp_text)\n"
-                "assert ('NATIVE_ERR_caf' + expected_char) in fmp_text, repr(fmp_text)\n"
-                "assert ('NATIVE_OUT_caf' + expected_char) in fmp_out.getvalue(), repr(fmp_out.getvalue())\n"
-                "print('ALL_ALIGNED_OK')\n",
+                "# D. Tests/FrontierMatchProbe.py:run_probe_job (both UTF-8-bootstrapped and raw OEM child).\n"
+                "fmp_utf8 = case_root / 'fmp_utf8'\n"
+                "fmp_utf8.mkdir()\n"
+                "assert FrontierMatchProbe.run_probe_job([str(utf8_exe), 'diag'], fmp_utf8,\n"
+                "                                        dict(os.environ, CRUSADER_CONSOLE_UTF8='1'),\n"
+                "                                        fmp_utf8 / 'host.log', timeout=30) == 0\n"
+                "if oem_exe is not None:\n"
+                "    fmp_oem = case_root / 'fmp_oem'\n"
+                "    fmp_oem.mkdir()\n"
+                "    oem_env = dict(os.environ)\n"
+                "    oem_env.pop('CRUSADER_CONSOLE_UTF8', None)\n"
+                "    assert FrontierMatchProbe.run_probe_job([str(oem_exe), 'diag'], fmp_oem, oem_env,\n"
+                "                                            fmp_oem / 'host.log', timeout=30) == 0\n"
+                "print('REAL_PIPES_OK', flush=True)\n",
                 encoding="utf-8",
             )
 
+            full_utf8_marker = "caf\u00e9_\u20ac_\u2026_\u6f22_\u252c\u2310"
+            cp1252_marker = "caf\u00e9_\u20ac_\u2026_?_??"
             for label, flag, pyutf8, ioenc in (
                 ("cp1252", "utf8=0", "0", "cp1252"),
                 ("utf8", "utf8=1", "1", "utf-8"),
             ):
-                env = dict(os.environ, PYTHONUTF8=pyutf8, PYTHONIOENCODING=ioenc)
+                case_root = work / label
+                env = dict(os.environ, PYTHONUTF8=pyutf8, PYTHONIOENCODING=ioenc + ":strict")
                 res = subprocess.run(
-                    [sys.executable, "-X", flag, "-B", str(driver), str(work / label)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    [sys.executable, "-X", flag, "-B", str(driver), str(case_root), ioenc],
+                    capture_output=True, encoding=ioenc, errors="strict",
                     env=env, creationflags=NO_WINDOW,
                 )
-                self.assertEqual(res.returncode, 0, f"{label} mode failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-                self.assertIn("ALL_ALIGNED_OK", res.stdout)
+                self.assertEqual(
+                    res.returncode, 0,
+                    f"{label} strict redirected pipe failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+                )
+                self.assertIn("REAL_PIPES_OK", res.stdout)
+                expected_pipe = full_utf8_marker if ioenc == "utf-8" else cp1252_marker
+                self.assertIn("NATIVE_OUT_" + expected_pipe, res.stdout)
+                self.assertIn("NATIVE_ERR_" + expected_pipe, res.stderr)
+                self.assertIn("PAIR_HOST_OUT_" + expected_pipe, res.stdout)
+                self.assertIn("PAIR_GUEST_OUT_" + expected_pipe, res.stdout)
+                self.assertIn("PAIR_HOST_ERR_" + expected_pipe, res.stderr)
+                self.assertIn("PAIR_GUEST_ERR_" + expected_pipe, res.stderr)
+                self.assertIn("TWIN_ALLY_OUT_" + expected_pipe, res.stdout)
+
+                # Complete UTF-8 logs on disk must ALWAYS preserve full lossless Unicode, even when stdout was CP1252.
+                remote_utf8 = (case_root / "marshal_utf8/remote.log").read_text(encoding="utf-8")
+                self.assertIn("PAIR_GUEST_OUT_" + full_utf8_marker, remote_utf8)
+                twin1 = (case_root / "twinwall/1/client.log").read_text(encoding="utf-8")
+                twin2 = (case_root / "twinwall/2/client.log").read_text(encoding="utf-8")
+                self.assertIn("TWIN_HOST_OUT_Restoring\u2026_caf\u00e9_\u20ac_\u6f22_\u252c\u2310", twin1)
+                self.assertIn("TWIN_HOST_ERR_caf\u00e9_\u20ac_\u6f22_\u252c\u2310", twin1)
+                self.assertIn("TWIN_ALLY_OUT_" + full_utf8_marker, twin2)
+                fmp_utf8_log = (case_root / "fmp_utf8/host.log").read_text(encoding="utf-8")
+                self.assertIn("NATIVE_OUT_" + full_utf8_marker, fmp_utf8_log)
+                self.assertIn("NATIVE_ERR_" + full_utf8_marker, fmp_utf8_log)
+
+                if oem_non_cp1252 is not None:
+                    oem_remote = (case_root / "marshal_oem/remote.log").read_text(encoding="utf-8")
+                    self.assertIn("OEM_GUEST_OUT_" + oem_non_cp1252, oem_remote)
+                    oem_fmp = (case_root / "fmp_oem/host.log").read_text(encoding="utf-8")
+                    self.assertIn("OEM_OUT_" + oem_non_cp1252, oem_fmp)
+                    self.assertIn("OEM_ERR_" + oem_non_cp1252, oem_fmp)
+                    if ioenc == "utf-8":
+                        self.assertIn("OEM_OUT_" + oem_non_cp1252, res.stdout)
+                        self.assertIn("OEM_HOST_OUT_" + oem_non_cp1252, res.stdout)
+                    else:
+                        self.assertIn("OEM_OUT_" + ("?" * len(oem_non_cp1252)), res.stdout)
+                        self.assertIn("OEM_HOST_OUT_" + ("?" * len(oem_non_cp1252)), res.stdout)
+
+            # 4. Real Windows ConPTY: production play.py:run_match and play_wide.py:play preserve Unicode
+            #    outside the host OEM repertoire (e.g. map name € / 漢 and CoopCheckpoint's U+2026 ellipsis).
+            conpty_game = work / "conpty_game"
+            (conpty_game / (GAME_NAME + "_Data")).mkdir(parents=True)
+            conpty_out_dir = work / "conpty_wide_out"
+            conpty_map_dir = conpty_out_dir / "1600/42"
+            conpty_map_dir.mkdir(parents=True)
+            (conpty_map_dir / "six-keeps.map").write_bytes(b"map")
+            conpty_runtime = work / "conpty_runtime_utf8.py"
+            conpty_runtime.write_text(
+                "import importlib.util, os, sys\n"
+                "from pathlib import Path\n"
+                "from types import SimpleNamespace\n"
+                "from unittest import mock\n"
+                f"ROOT = Path({str(ROOT)!r})\n"
+                "sys.path.insert(0, str(ROOT))\n"
+                "sys.path.insert(0, str(ROOT / 'Mods/LargeMaps'))\n"
+                "import play_wide\n"
+                "play_spec = importlib.util.spec_from_file_location('skirmish_play_u8', ROOT / 'Mods/PlayerSkirmish/play.py')\n"
+                "play_mod = importlib.util.module_from_spec(play_spec)\n"
+                "play_spec.loader.exec_module(play_mod)\n"
+                f"exe = Path({str(utf8_exe)!r})\n"
+                "rc = play_mod.run_match([str(exe), 'captain-map'], cwd=exe.parent, env=os.environ.copy(), interactive=False)\n"
+                "assert rc == 0, rc\n"
+                "args = SimpleNamespace(seed=42, landscape='classic', size=1600, "
+                f"game=Path({str(conpty_game)!r}), output=Path({str(conpty_out_dir)!r}), "
+                "prepare=False, check=False, opening=True, edit=False, edit_check=False, "
+                "host=False, join=None, port=37842, bind='127.0.0.1', resume=False, coop_check=False)\n"
+                "with mock.patch.object(play_wide, 'compile_engine', return_value=exe), \\\n"
+                "        mock.patch.object(play_wide, 'prepare_lords'), \\\n"
+                "        mock.patch.object(play_wide, 'write_plan'):\n"
+                "    play_wide.play(args)\n"
+                "print('CONPTY_RUNTIME_UTF8_OK', flush=True)\n",
+                encoding="utf-8",
+            )
+            rc, conpty_out = _run_in_conpty(conpty_runtime)
+            self.assertEqual(rc, 0, conpty_out)
+            self.assertIn("Map_caf\u00e9_\u20ac_\u6f22 | The Captain vs The Iron Warden", conpty_out)
+            self.assertIn("CAPTAIN_ERR_\u2026_\u6f22", conpty_out)
+            self.assertIn("Restoring co-op match to frame 1200\u2026 | Map_\u20ac_\u6f22", conpty_out)
+            self.assertIn("WIDE_ERR_\u2026_\u6f22", conpty_out)
+            self.assertNotIn("\ufffd", conpty_out)
+            self.assertIn("CONPTY_RUNTIME_UTF8_OK", conpty_out)
 
     def test_find_game_prioritizes_steam_registry_and_vdf_over_legacy_fallback(self):
-        def make_install(library, native_bytes=b"native"):
+        def make_install(library, native_bytes=b"native", omit_managed=()):
             game_dir = library / "steamapps/common" / GAME_NAME
             data = game_dir / (GAME_NAME + "_Data")
             (data / "Managed").mkdir(parents=True, exist_ok=True)
             (data / "Plugins/x86_64").mkdir(parents=True, exist_ok=True)
             (game_dir / (GAME_NAME + ".exe")).write_bytes(b"")
-            (data / "Managed/Assembly-CSharp.dll").write_bytes(b"")
+            for name in MANAGED:
+                if name not in omit_managed:
+                    (data / "Managed" / (name + ".dll")).write_bytes(b"")
             if native_bytes is not None:
                 (data / "Plugins/x86_64/CrusaderDE.dll").write_bytes(native_bytes)
             return game_dir
@@ -1091,8 +1436,22 @@ class GameApiTest(unittest.TestCase):
                     mock.patch.object(shared_game, "_LEGACY_FALLBACK", missing_legacy):
                 self.assertEqual(shared_game.find_game(), partial_game)
 
-            # 4d. A preferred install WITH CrusaderDE.dll (even an unsupported build fingerprint) is still selected
-            #     so callers' supported-build SHA256 fingerprint checks run rather than silently hiding it.
+            # 4d. A preferred install missing any required MANAGED compiler reference (UnityEngine.CoreModule or
+            #     Noesis.NoesisGUI) must fall back to a complete legacy install; when none exists, partial is returned.
+            for missing_dll in ("UnityEngine.CoreModule", "Noesis.NoesisGUI"):
+                incomplete_ref = root / ("IncompleteMissing_" + missing_dll.replace(".", "_"))
+                partial_ref_game = make_install(incomplete_ref, omit_managed=(missing_dll,))
+                with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[incomplete_ref]), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library):
+                    self.assertEqual(shared_game.find_game(), expected_legacy)
+                with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[incomplete_ref]), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", missing_legacy):
+                    self.assertEqual(shared_game.find_game(), partial_ref_game)
+
+            # 4e. A preferred install WITH all required MANAGED DLLs and CrusaderDE.dll (even an unsupported build
+            #     fingerprint) is still selected so callers' supported-build SHA256 fingerprint checks run.
             other_build_steam = root / "OtherBuildSteam"
             other_build_game = make_install(other_build_steam, native_bytes=b"different-build-bytes")
             with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[other_build_steam]), \

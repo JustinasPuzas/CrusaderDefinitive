@@ -14,7 +14,10 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
-from Shared.game import ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, api_sources, find_game, framework_dir, hidden_stdio
+from Shared.game import (
+    ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW,
+    api_sources, emit_output, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
+)
 
 
 def build_parser():
@@ -151,11 +154,36 @@ def read_adviser_error(adviser_root, parent_pid, launch_id):
     return None
 
 
+def compile_captain(data, work):
+    framework = framework_dir()
+    exe = work / "Captain.exe"
+    refs = [framework / "System.Web.Extensions.dll"]
+    refs += [data / "Managed" / (name + ".dll") for name in MANAGED]
+    shim, main_flag = write_utf8_bootstrap(work, "Program")
+    cmd = [
+        str(framework / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64", "/optimize+",
+        main_flag, "/out:" + str(exe),
+    ]
+    with hidden_stdio(encoding="utf-8") as stdio:
+        subprocess.run(
+            cmd + ["/r:" + str(p) for p in refs]
+            + [str(p) for p in api_sources(offline=True)]
+            + [str(p) for p in sorted(HERE.glob("*.cs"))]
+            + [str(shim)],
+            check=True, creationflags=NO_WINDOW, **stdio,
+        )
+    return exe
+
+
 def run_match(command, cwd, env, interactive, adviser_root=None):
     launch_id = uuid.uuid4().hex
     launch_env = dict(os.environ if env is None else env)
     launch_env["CAPTAIN_LAUNCH_ID"] = launch_id
-    with (nullcontext({}) if interactive else hidden_stdio()) as stdio:
+    if interactive:
+        launch_env.pop("CRUSADER_CONSOLE_UTF8", None)
+    else:
+        launch_env["CRUSADER_CONSOLE_UTF8"] = "1"
+    with (nullcontext({}) if interactive else hidden_stdio(encoding="utf-8")) as stdio:
         if adviser_root is None:
             return subprocess.run(
                 command, cwd=cwd, env=launch_env,
@@ -190,7 +218,7 @@ def run_match(command, cwd, env, interactive, adviser_root=None):
         if err and proc.returncode:
             reported = err["error"]
     if reported:
-        print(reported, file=sys.stderr, flush=True)
+        emit_output(reported, sys.stderr, end="\n", flush=True)
         return proc.returncode or 1
     return proc.returncode
 
@@ -212,16 +240,9 @@ def main():
         parser.error("Game files not found. Pass --game with the installation folder.")
     if hashlib.sha256(native.read_bytes()).hexdigest() != NATIVE_SHA256:
         parser.error("This game build has different native data layouts. This controller supports DE 2.8.2.")
-    framework = framework_dir()
     with tempfile.TemporaryDirectory(prefix="warden-skirmish-") as tmp:
         work = Path(tmp)
-        exe = work / "Captain.exe"
-        refs = [framework / "System.Web.Extensions.dll"]
-        refs += [data / "Managed" / (name + ".dll") for name in MANAGED]
-        cmd = [str(framework / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64", "/optimize+", "/out:" + str(exe)]
-        with hidden_stdio(encoding="utf-8") as stdio:
-            subprocess.run(cmd + ["/r:" + str(p) for p in refs] + [str(p) for p in api_sources(offline=True)] + [str(p) for p in sorted(HERE.glob("*.cs"))],
-                           check=True, creationflags=NO_WINDOW, **stdio)
+        exe = compile_captain(data, work)
         opponents = [("The Iron Warden", "Iron Gate"), ("The Kestrel", "Falcon Roost"), ("The Sapper", "Breach Yard")]
         for lord, castle in opponents[:args.opponents]:
             source = ROOT / "CustomLords/Hard Lords" / lord
