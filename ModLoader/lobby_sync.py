@@ -13,11 +13,11 @@ import uuid
 import zipfile
 
 from manager import (
-    DATA, GAME_EXE, NO_WINDOW, STORE, _win32_file_lock_api, check_game, close_dir_handles,
-    directory_watch_clean, dispose_locked_dir_handles, dispose_locked_handles, exclusive,
-    is_reparse_point, open_locked_delete_handle, open_locked_dir_delete_handle,
-    open_locked_readonly_stream, read_locked_handle_bytes, remove_empty_dirs_bottom_up,
-    require_closed, runtime_files, watch_directory_tree,
+    DATA, GAME_EXE, NO_WINDOW, STORE, _loads_strict_json, _win32_file_lock_api, check_game,
+    close_dir_handles, directory_watch_clean, dispose_locked_dir_handles, dispose_locked_handles,
+    exclusive, is_reparse_point, open_locked_delete_handle, open_locked_dir_delete_handle,
+    open_locked_readonly_handle, open_locked_readonly_stream, read_locked_handle_bytes,
+    remove_empty_dirs_bottom_up, require_closed, runtime_files, watch_directory_tree,
 )
 from Shared.game import NATIVE_SHA256, framework_dir
 import steam_scenarios as scenarios
@@ -32,6 +32,7 @@ MAX_UNITS = 256
 MAX_LOBBY_ZIP_CD_BYTES = 2 * 1024 * 1024
 MAX_RETAINED_SESSIONS = 5
 SESSION_COMPLETED = ".completed"
+MAX_COMPLETED_MANIFEST_BYTES = 2 * 1024 * 1024
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 _ZIP_EOCD_SIG = b"PK\x05\x06"
@@ -475,10 +476,85 @@ def unit_paths(install, unit, token):
     return live, child(base / "before", name), child(base / "after", name), child(base / "new", name)
 
 
-def _mark_session_completed(install, token):
+def _validate_completed_units(units, allowed_areas):
+    if not isinstance(units, list) or len(units) > MAX_UNITS:
+        return None
+    allowed_set = set(allowed_areas)
+    seen = set()
+    total_files = 0
+    validated = []
+    for unit in units:
+        if not isinstance(unit, dict) or not all(k in unit for k in ("area", "name", "files")):
+            return None
+        area, name, files = unit["area"], unit["name"], unit["files"]
+        if not isinstance(area, str) or not isinstance(name, str) or area not in allowed_set:
+            return None
+        try:
+            valid_name(area, name)
+        except ValueError:
+            return None
+        key = (area, name.casefold())
+        if key in seen or not isinstance(files, dict) or not files:
+            return None
+        seen.add(key)
+        total_files += len(files)
+        if total_files > MAX_FILES:
+            return None
+        paths = set()
+        clean_files = {}
+        if "" in files and (
+            len(files) != 1
+            or (area == "plugins" and not name.lower().endswith(".dll"))
+            or (area == "maps" and not name.lower().endswith(".map"))
+            or area == "lords"
+        ):
+            return None
+        for rel, h in files.items():
+            if not isinstance(rel, str) or not isinstance(h, str) or not SHA256_RE.fullmatch(h):
+                return None
+            rel_cf = rel.casefold()
+            if rel_cf in paths:
+                return None
+            paths.add(rel_cf)
+            if rel:
+                try:
+                    parts = safe_parts(rel)
+                except ValueError:
+                    return None
+                if area == "lords" and (len(parts) != 1 or Path(rel).suffix.lower() not in LORD_EXTENSIONS):
+                    return None
+            clean_files[rel] = h
+        for rel in clean_files:
+            if rel:
+                parts = rel.split("/")
+                if any("/".join(parts[:i]).casefold() in paths for i in range(1, len(parts))):
+                    return None
+        validated.append({"area": area, "name": name, "files": clean_files})
+    return validated
+
+
+def _read_completed_manifest(raw, allowed_areas):
+    """Parse .completed marker: legacy b'completed\\n' (0 expected units) or strict v2 JSON unit manifest; None if invalid."""
+    if raw is None or len(raw) > MAX_COMPLETED_MANIFEST_BYTES:
+        return None
+    if raw == b"completed\n":
+        return []
+    try:
+        doc = _loads_strict_json(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(doc, dict) or set(doc) != {"version", "units"}:
+        return None
+    if type(doc["version"]) is not int or doc["version"] != 2:
+        return None
+    return _validate_completed_units(doc["units"], allowed_areas)
+
+
+def _mark_session_completed(install, token, units=()):
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
         return
-    for root_base in (install.game, install.profile):
+    unit_list = list(units) if isinstance(units, (list, tuple)) else []
+    for root_base, allowed_areas in ((install.game, ("plugins",)), (install.profile, ("lords", "maps"))):
         session_dir = root_base / SYNC / "sessions" / token
         try:
             if not session_dir.is_dir() or is_reparse_point(session_dir) or session_dir.resolve() != session_dir:
@@ -486,12 +562,53 @@ def _mark_session_completed(install, token):
             marker = session_dir / SESSION_COMPLETED
             if is_reparse_point(marker):
                 continue
-            atomic(marker, b"completed\n")
-        except OSError:
+            filtered = [u for u in unit_list if isinstance(u, dict) and u.get("area") in allowed_areas]
+            validated = _validate_completed_units(filtered, allowed_areas)
+            if validated is None:
+                payload = b"completed\n"
+            else:
+                payload = json.dumps(
+                    {"version": 2, "units": validated},
+                    ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+                ).encode()
+                if len(payload) > MAX_COMPLETED_MANIFEST_BYTES:
+                    payload = b"completed\n"
+            atomic(marker, payload)
+        except (OSError, ValueError):
             pass
 
 
-def _lock_and_verify_completed_session(session_dir, kernel, file_stack, dir_entries):
+def _retry_completed_session_units(session_dir, allowed_areas, kernel):
+    """Retry atomic disposal of transiently locked unmodified after/ or new/ units using the v2 .completed manifest."""
+    marker = session_dir / SESSION_COMPLETED
+    try:
+        if is_reparse_point(marker) or marker.resolve() != marker:
+            return False
+    except OSError:
+        return False
+    with ExitStack() as stack:
+        try:
+            hf, info = open_locked_readonly_handle(marker, kernel=kernel)
+        except OSError:
+            return False
+        stack.callback(kernel.CloseHandle, hf)
+        raw = read_locked_handle_bytes(kernel, hf, info, max_bytes=MAX_COMPLETED_MANIFEST_BYTES)
+        units = _read_completed_manifest(raw, allowed_areas)
+        if units is None:
+            return False
+        for unit in units:
+            base = (session_dir / "maps") if unit["area"] == "maps" else session_dir
+            for sub in ("after", "new"):
+                try:
+                    copy_path = child(base / sub, unit["name"])
+                    if copy_path.exists():
+                        _discard_unchanged_unit_copy(copy_path, unit["files"], kernel)
+                except (OSError, ValueError):
+                    pass
+    return True
+
+
+def _lock_and_verify_completed_session(session_dir, allowed_areas, kernel, file_stack, dir_entries):
     """Lock empty allowed directories and .completed in a completed session dir; preserve any remaining files or extra dirs."""
     walk_failed = False
 
@@ -503,7 +620,7 @@ def _lock_and_verify_completed_session(session_dir, kernel, file_stack, dir_entr
         (), ("before",), ("after",), ("new",),
         ("maps",), ("maps", "before"), ("maps", "after"), ("maps", "new"),
     }
-    marker_handle = None
+    marker_entry = None
     staging_dir_entries = []
     try:
         for current, dirs, files in os.walk(session_dir, followlinks=False, onerror=on_error):
@@ -532,21 +649,22 @@ def _lock_and_verify_completed_session(session_dir, kernel, file_stack, dir_entr
                 if rel == () and name == SESSION_COMPLETED:
                     hf, info = open_locked_delete_handle(file_path, kernel=kernel)
                     file_stack.callback(kernel.CloseHandle, hf)
-                    if read_locked_handle_bytes(kernel, hf, info, max_bytes=64) != b"completed\n":
+                    raw = read_locked_handle_bytes(kernel, hf, info, max_bytes=MAX_COMPLETED_MANIFEST_BYTES)
+                    if _read_completed_manifest(raw, allowed_areas) is None:
                         return None
-                    marker_handle = hf
+                    marker_entry = (hf, info)
                     continue
                 # Any remaining file in before/, after/, new/, or maps/* is preserved fail-closed.
                 return None
     except OSError:
         return None
-    if walk_failed or marker_handle is None:
+    if walk_failed or marker_entry is None:
         return None
-    return marker_handle, staging_dir_entries
+    return marker_entry, staging_dir_entries
 
 
 def _discard_unchanged_unit_copy(copy_path, expected_files, kernel):
-    """Atomically verify and delete an unchanged lobby unit copy (after/ or new/) via locked stream-checked handles."""
+    """Atomically verify and delete an unchanged lobby unit copy (after/ or new/) via two-phase DELETE_PENDING handles."""
     if is_reparse_point(copy_path) or copy_path.resolve() != copy_path:
         return
     if copy_path.is_file():
@@ -557,7 +675,7 @@ def _discard_unchanged_unit_copy(copy_path, expected_files, kernel):
             stack.callback(kernel.CloseHandle, hf)
             data = read_locked_handle_bytes(kernel, hf, info, max_bytes=LIMIT)
             if data is not None and digest(data) == expected_files[""]:
-                dispose_locked_handles([hf], kernel=kernel)
+                dispose_locked_handles([(hf, info)], kernel=kernel)
         return
     if not copy_path.is_dir():
         return
@@ -612,10 +730,10 @@ def _discard_unchanged_unit_copy(copy_path, expected_files, kernel):
                     if data is None or digest(data) != expected_files[rel]:
                         return
                     seen_names.add(rel)
-                    locked_handles.append(hf)
+                    locked_handles.append((hf, info))
             if walk_failed or seen_names != set(expected_files) or not directory_watch_clean(kernel, watch):
                 return
-            if dispose_locked_handles(locked_handles, kernel=kernel):
+            if dispose_locked_handles(locked_handles, kernel=kernel, dir_entries=dir_entries, watch=watch):
                 should_delete = True
         if should_delete:
             dispose_locked_dir_handles(dir_entries, kernel=kernel)
@@ -644,7 +762,7 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=
         return 0
 
     removed = 0
-    for root_base in (install.game, install.profile):
+    for root_base, allowed_areas in ((install.game, ("plugins",)), (install.profile, ("lords", "maps"))):
         sessions_root = root_base / SYNC / "sessions"
         try:
             if not sessions_root.is_dir() or sessions_root.resolve() != sessions_root or is_reparse_point(sessions_root):
@@ -666,6 +784,8 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=
         candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
         verified_seen = 0
         for _, _, entry in candidates:
+            if not _retry_completed_session_units(entry, allowed_areas, kernel):
+                continue
             with ExitStack() as dir_stack:
                 dir_entries = []
                 dir_stack.callback(close_dir_handles, kernel, dir_entries)
@@ -675,17 +795,17 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=
                     watch = watch_directory_tree(kernel, file_stack, entry, subtree=True)
                     if watch is None:
                         continue
-                    verified = _lock_and_verify_completed_session(entry, kernel, file_stack, dir_entries)
+                    verified = _lock_and_verify_completed_session(entry, allowed_areas, kernel, file_stack, dir_entries)
                     if verified is None or not directory_watch_clean(kernel, watch):
                         continue
                     verified_seen += 1
-                    marker_handle, staging_dir_entries = verified
+                    marker_entry, staging_dir_entries = verified
                     if verified_seen <= max_sessions:
                         if staging_dir_entries and directory_watch_clean(kernel, watch):
                             dispose_staging_only = staging_dir_entries
                     else:
                         if directory_watch_clean(kernel, watch) and dispose_locked_handles(
-                            [marker_handle], kernel=kernel,
+                            [marker_entry], kernel=kernel, dir_entries=dir_entries, watch=watch,
                         ):
                             delete_whole_session = True
                 if dispose_staging_only is not None:
@@ -729,31 +849,41 @@ def restore_locked(install, *, prune=True):
         # must never move an already restored original.
     path.unlink()
     # Discard unchanged downloads and unmoved staging copies atomically on locked
-    # handles using the session manifest. Keep any edited, locked, or ADS copy.
-    kernel = _win32_file_lock_api() if os.name == "nt" else None
+    # handles using the session manifest. Isolate all post-unlink path resolution,
+    # probing, and cleanup errors so restore() can always refresh the offer.
+    units = record.get("units") if isinstance(record.get("units"), list) else []
+    kernel = None
+    if os.name == "nt":
+        try:
+            kernel = _win32_file_lock_api()
+        except OSError:
+            kernel = None
     if kernel is not None:
         empty_staging_dirs = set()
-        for unit in record.get("units", []):
-            _, _, after, pending = unit_paths(install, unit, token)
-            if after.exists():
-                try:
+        for unit in units:
+            try:
+                _, _, after, pending = unit_paths(install, unit, token)
+            except (OSError, ValueError, KeyError):
+                continue
+            try:
+                if after.exists():
                     _discard_unchanged_unit_copy(after, unit["files"], kernel)
-                except (OSError, ValueError):
-                    pass  # Restoration succeeded. A locked, edited, or ADS-bearing copy can be kept.
-            if pending.exists():
-                empty_staging_dirs.add(pending.parent)
-                try:
+            except (OSError, ValueError):
+                pass  # Restoration succeeded. A locked, edited, or ADS-bearing copy can be kept.
+            try:
+                if pending.exists():
+                    empty_staging_dirs.add(pending.parent)
                     _discard_unchanged_unit_copy(pending, unit["files"], kernel)
-                except (OSError, ValueError):
-                    pass
-            elif pending.parent.is_dir():
-                empty_staging_dirs.add(pending.parent)
+                elif pending.parent.is_dir():
+                    empty_staging_dirs.add(pending.parent)
+            except (OSError, ValueError):
+                pass
         if empty_staging_dirs:
             try:
                 remove_empty_dirs_bottom_up(empty_staging_dirs, kernel=kernel)
             except OSError:
                 pass
-    _mark_session_completed(install, token)
+    _mark_session_completed(install, token, units)
     if prune:
         _best_effort_prune_sessions(install)
 
@@ -879,7 +1009,7 @@ def apply_pack(install, archive_path, expected):
                 else:
                     try:
                         can_clean_staging = not session_file(install).exists()
-                    except OSError:
+                    except (OSError, ValueError):
                         can_clean_staging = False
                 if can_clean_staging:
                     kernel = None
@@ -890,11 +1020,13 @@ def apply_pack(install, archive_path, expected):
                             kernel = None
                     if kernel is not None:
                         for pending, written in staged_units.values():
-                            if written and pending.exists():
-                                try:
+                            if not written:
+                                continue
+                            try:
+                                if pending.exists():
                                     _discard_unchanged_unit_copy(pending, written, kernel)
-                                except (OSError, ValueError):
-                                    pass
+                            except (OSError, ValueError):
+                                pass
                         empty_dirs = {base / "new" for base in dirs}
                         if not session_written:
                             empty_dirs.update(dirs)

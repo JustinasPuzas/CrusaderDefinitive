@@ -1035,11 +1035,11 @@ class LoaderTest(unittest.TestCase):
 
         proxy = PartialFailKernel()
         with ExitStack() as stack:
-            hf1, _ = manager.open_locked_delete_handle(f1, kernel=real_kernel)
+            hf1, info1 = manager.open_locked_delete_handle(f1, kernel=real_kernel)
             stack.callback(real_kernel.CloseHandle, hf1)
-            hf2, _ = manager.open_locked_delete_handle(f2, kernel=real_kernel)
+            hf2, info2 = manager.open_locked_delete_handle(f2, kernel=real_kernel)
             stack.callback(real_kernel.CloseHandle, hf2)
-            self.assertFalse(manager.dispose_locked_handles([hf1, hf2], kernel=proxy))
+            self.assertFalse(manager.dispose_locked_handles([(hf1, info1), (hf2, info2)], kernel=proxy))
         self.assertEqual(calls["set_info"], 3)  # mark #1, fail #2, unmark #1
         self.assertEqual(f1.read_bytes(), b"keep-one")
         self.assertEqual(f2.read_bytes(), b"keep-two")
@@ -1098,6 +1098,84 @@ class LoaderTest(unittest.TestCase):
         self.assertTrue(p_ads_root.is_dir())
         self.assertTrue(g_zero_ads_root.is_dir())
         self.assertTrue(g_dir_ads_root.is_dir())
+
+        # 8. Late NTFS alternate data streams added AFTER open_locked_delete_handle / open_locked_dir_delete_handle
+        # using FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE MUST be caught behind the DELETE_PENDING
+        # barrier and rolled back with DeleteFile=0 (preserving both files, directories, and late streams).
+        real_kernel.WriteFile.argtypes = [
+            ctypes.wintypes.HANDLE, ctypes.c_void_p, ctypes.wintypes.DWORD,
+            ctypes.POINTER(ctypes.wintypes.DWORD), ctypes.c_void_p,
+        ]
+        real_kernel.WriteFile.restype = ctypes.wintypes.BOOL
+
+        def attach_late_ads(target, stream_name, data, *, keep_open=False):
+            h = real_kernel.CreateFileW(
+                f"{target}:{stream_name}", 0x40000000, 0x1 | 0x2 | 0x4, None, 2, 0, None,
+            )
+            self.assertTrue(h and h != manager.INVALID_HANDLE_VALUE)
+            if data:
+                nw = ctypes.wintypes.DWORD(0)
+                self.assertTrue(real_kernel.WriteFile(h, data, len(data), ctypes.byref(nw), None))
+            if keep_open:
+                return h
+            real_kernel.CloseHandle(h)
+            return None
+
+        # 8a. Late named stream attached to a verified stock Frontier file AFTER open_locked_delete_handle.
+        g_late_file_root, g_late_file_ctrl = make_verified_game_backup("8" * 32)
+        real_dispose = manager.dispose_locked_handles
+        injected_file_ads = {"done": False}
+
+        def inject_file_ads_before_dispose(handle_entries, **kwargs):
+            if not injected_file_ads["done"]:
+                injected_file_ads["done"] = True
+                attach_late_ads(g_late_file_ctrl / "adviser.py", "late_note", b"saved-after-open")
+            return real_dispose(handle_entries, **kwargs)
+
+        with mock.patch.object(manager, "dispose_locked_handles", side_effect=inject_file_ads_before_dispose):
+            self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
+        self.assertTrue(injected_file_ads["done"])
+        self.assertEqual((g_late_file_ctrl / "CaptainDuel.dll").read_bytes(), stock_ctrl["CaptainDuel.dll"])
+        with open(str(g_late_file_ctrl / "adviser.py") + ":late_note", "rb") as stream:
+            self.assertEqual(stream.read(), b"saved-after-open")
+
+        # 8b. Still-open 0-byte late named stream attached AFTER open_locked_delete_handle rolls back DeleteFile=0.
+        late_open_file = self.root / "late-open-ads.bin"
+        late_open_file.write_bytes(b"stock-primary")
+        with ExitStack() as stack:
+            hf_open, info_open = manager.open_locked_delete_handle(late_open_file, kernel=real_kernel)
+            stack.callback(real_kernel.CloseHandle, hf_open)
+            h_open_ads = attach_late_ads(late_open_file, "open_zero_ads", b"", keep_open=True)
+            stack.callback(real_kernel.CloseHandle, h_open_ads)
+            self.assertFalse(manager.dispose_locked_handles([(hf_open, info_open)], kernel=real_kernel))
+        self.assertEqual(late_open_file.read_bytes(), b"stock-primary")
+
+        # 8c. Late named stream attached to a locked directory AFTER open_locked_dir_delete_handle:
+        # (i) before file disposal -> preserves entire backup; (ii) before dir disposal -> rolls back dir DeleteFile=0.
+        g_late_dir_root, g_late_dir_ctrl = make_verified_game_backup("9" * 32)
+        injected_dir_ads = {"done": False}
+
+        def inject_dir_ads_before_dispose(handle_entries, **kwargs):
+            if not injected_dir_ads["done"]:
+                injected_dir_ads["done"] = True
+                attach_late_ads(g_late_dir_root, "late_dir_note", b"dir-saved-after-open")
+            return real_dispose(handle_entries, **kwargs)
+
+        with mock.patch.object(manager, "dispose_locked_handles", side_effect=inject_dir_ads_before_dispose):
+            self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
+        self.assertTrue(injected_dir_ads["done"])
+        self.assertEqual((g_late_dir_ctrl / "CaptainDuel.dll").read_bytes(), stock_ctrl["CaptainDuel.dll"])
+        with open(str(g_late_dir_root) + ":late_dir_note", "rb") as stream:
+            self.assertEqual(stream.read(), b"dir-saved-after-open")
+
+        empty_late_dir = self.root / "empty-late-dir-ads"
+        empty_late_dir.mkdir()
+        hd_empty = manager.open_locked_dir_delete_handle(empty_late_dir, kernel=real_kernel)
+        attach_late_ads(empty_late_dir, "late_empty_dir_note", b"keep-empty-dir")
+        manager.dispose_locked_dir_handles([(empty_late_dir, hd_empty)], kernel=real_kernel)
+        self.assertTrue(empty_late_dir.is_dir())
+        with open(str(empty_late_dir) + ":late_empty_dir_note", "rb") as stream:
+            self.assertEqual(stream.read(), b"keep-empty-dir")
 
 
 class Win32ProcessProbeTest(unittest.TestCase):

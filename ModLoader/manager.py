@@ -446,19 +446,26 @@ def close_dir_handles(kernel, dir_entries):
 
 
 def dispose_locked_dir_handles(dir_entries, *, kernel=None):
-    """Dispose already-locked empty directory handles deepest-first without reopening by path."""
+    """Dispose already-locked empty directory handles deepest-first with a DELETE_PENDING stream-stability barrier."""
     if not dir_entries:
         return
     if kernel is None:
         kernel = _win32_file_lock_api()
     mark = _FILE_DISPOSITION_INFO(DeleteFile=1)
+    unmark = _FILE_DISPOSITION_INFO(DeleteFile=0)
     ordered = sorted(dir_entries, key=lambda item: len(item[0].parts), reverse=True)
     dir_entries.clear()
     for _, hd in ordered:
         try:
-            kernel.SetFileInformationByHandle(
+            if kernel.SetFileInformationByHandle(
                 hd, FILE_DISPOSITION_INFO_CLASS, ctypes.byref(mark), ctypes.sizeof(mark),
-            )
+            ):
+                # Re-verify zero directory data streams BEHIND the NTFS DELETE_PENDING barrier.
+                # If a late named stream was attached before DeleteFile=1, roll back deletion.
+                if not _dir_has_no_data_streams(kernel, hd):
+                    kernel.SetFileInformationByHandle(
+                        hd, FILE_DISPOSITION_INFO_CLASS, ctypes.byref(unmark), ctypes.sizeof(unmark),
+                    )
         finally:
             kernel.CloseHandle(hd)
 
@@ -504,25 +511,67 @@ def read_locked_handle_bytes(kernel, hf, info, *, max_bytes=MAX_VERIFIED_FILE_BY
     return b"".join(chunks)
 
 
-def dispose_locked_handles(handles, *, kernel=None):
-    """Atomically mark every open GENERIC_READ|DELETE handle for deletion; roll back all dispositions on partial error."""
-    if not handles:
+def _verify_file_behind_delete_barrier(kernel, hf, orig_info):
+    """Re-verify on an open DELETE_PENDING handle that link count, size, and single ::$DATA stream are unchanged."""
+    fresh = _BY_HANDLE_FILE_INFORMATION()
+    if not kernel.GetFileInformationByHandle(hf, ctypes.byref(fresh)):
+        return False
+    if fresh.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
+        return False
+    # Behind NTFS DELETE_PENDING, a single-link file reports nNumberOfLinks == 0
+    # (any late hardlink added before DeleteFile=1 reports nNumberOfLinks >= 1).
+    if fresh.nNumberOfLinks != 0:
+        return False
+    if orig_info is not None and (
+        fresh.nFileSizeHigh != orig_info.nFileSizeHigh or fresh.nFileSizeLow != orig_info.nFileSizeLow
+    ):
+        return False
+    return _has_only_default_data_stream(kernel, hf, fresh)
+
+
+def dispose_locked_handles(handle_entries, *, kernel=None, dir_entries=(), watch=None):
+    """Two-phase DELETE_PENDING disposal: mark DeleteFile=1, then re-verify streams/links/dirs/watch before commit."""
+    if not handle_entries:
         return True
     if kernel is None:
         kernel = _win32_file_lock_api()
+    normalized = [
+        item if isinstance(item, tuple) else (item, None)
+        for item in handle_entries
+    ]
     mark = _FILE_DISPOSITION_INFO(DeleteFile=1)
     unmark = _FILE_DISPOSITION_INFO(DeleteFile=0)
     marked = []
-    for hf in handles:
+
+    def rollback():
+        for prev in marked:
+            kernel.SetFileInformationByHandle(
+                prev, FILE_DISPOSITION_INFO_CLASS, ctypes.byref(unmark), ctypes.sizeof(unmark),
+            )
+
+    # Phase 1: Establish NTFS STATUS_DELETE_PENDING on every file handle, blocking any
+    # new named alternate data streams (even with FILE_SHARE_DELETE) or hardlinks.
+    for hf, _ in normalized:
         if not kernel.SetFileInformationByHandle(
             hf, FILE_DISPOSITION_INFO_CLASS, ctypes.byref(mark), ctypes.sizeof(mark),
         ):
-            for prev in marked:
-                kernel.SetFileInformationByHandle(
-                    prev, FILE_DISPOSITION_INFO_CLASS, ctypes.byref(unmark), ctypes.sizeof(unmark),
-                )
+            rollback()
             return False
         marked.append(hf)
+
+    # Phase 2: Re-verify every file handle (and containing directory handles / namespace watch)
+    # BEHIND DELETE_PENDING; roll back all dispositions if any late stream/link/change appeared.
+    for hf, orig_info in normalized:
+        if not _verify_file_behind_delete_barrier(kernel, hf, orig_info):
+            rollback()
+            return False
+    for _, hd in dir_entries:
+        if not _dir_has_no_data_streams(kernel, hd):
+            rollback()
+            return False
+    if watch is not None and not directory_watch_clean(kernel, watch):
+        rollback()
+        return False
     return True
 
 
@@ -813,7 +862,7 @@ def _lock_and_verify_game_migration(entry, kernel, file_stack, dir_entries):
                     return None
                 hf, info = open_locked_delete_handle(file_path, kernel=kernel)
                 file_stack.callback(kernel.CloseHandle, hf)
-                locked_handles.append(hf)
+                locked_handles.append((hf, info))
                 if rel_dir == () and filename == MIGRATION_COMPLETED:
                     data = read_locked_handle_bytes(kernel, hf, info, max_bytes=64)
                     if data != b"completed\n":
@@ -876,7 +925,7 @@ def _lock_and_verify_profile_migration(entry, stock_lords, kernel, file_stack, d
                     return None
                 hf, info = open_locked_delete_handle(file_path, kernel=kernel)
                 file_stack.callback(kernel.CloseHandle, hf)
-                locked_handles.append(hf)
+                locked_handles.append((hf, info))
                 if rel_dir == () and filename == MIGRATION_COMPLETED:
                     data = read_locked_handle_bytes(kernel, hf, info, max_bytes=64)
                     if data != b"completed\n":
@@ -1117,7 +1166,9 @@ class Installation:
                         verified_seen += 1
                         if verified_seen <= keep_other:
                             continue
-                        if directory_watch_clean(kernel, watch) and dispose_locked_handles(locked_handles, kernel=kernel):
+                        if directory_watch_clean(kernel, watch) and dispose_locked_handles(
+                            locked_handles, kernel=kernel, dir_entries=dir_entries, watch=watch,
+                        ):
                             should_delete = True
                     if should_delete:
                         dispose_locked_dir_handles(dir_entries, kernel=kernel)

@@ -674,6 +674,57 @@ class LobbySyncTest(unittest.TestCase):
         self.assertEqual((self.guest.game / "BepInEx/plugins/Mine.dll").read_bytes(), b"mine")
         self.assertFalse((self.guest.game / "BepInEx/plugins/Remote.dll").exists())
 
+        # Probe errors on pending.exists() inside apply_pack()'s finally: after commit MUST NOT
+        # escape apply_pack() or skip snapshot() offer refresh.
+        real_exists = Path.exists
+        apply_probe_failed = {"hit": False}
+
+        def deny_pending_exists(path):
+            if path.parent.name == "new" and path.name == "Remote.dll" and session_file(self.guest).is_file():
+                # Hit only after live move + commit (when live Remote.dll already exists).
+                if real_exists(self.guest.game / "BepInEx/plugins/Remote.dll"):
+                    apply_probe_failed["hit"] = True
+                    raise PermissionError("blocked pending.exists() probe")
+            return real_exists(path)
+
+        with mock.patch.object(Path, "exists", deny_pending_exists):
+            apply_pack(self.guest, self.file, sig)
+        self.assertTrue(apply_probe_failed["hit"])
+        self.assertEqual((self.guest.game / "BepInEx/plugins/Remote.dll").read_bytes(), b"remote-pack")
+        self.assertTrue(session_file(self.guest).is_file())
+        snapshot(self.guest)
+        self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], sig)
+
+        # Probe errors on after.exists(), pending.exists(), and pending.parent.is_dir() inside restore_locked()
+        # AFTER session.json is unlinked MUST NOT escape restore() or skip snapshot() offer refresh.
+        real_is_dir = Path.is_dir
+        restore_probes = {"after": False, "pending": False}
+
+        def deny_restore_exists(path):
+            if not real_exists(session_file(self.guest)):
+                if path.parent.name == "after" and path.name == "Remote.dll":
+                    restore_probes["after"] = True
+                    raise PermissionError("blocked after.exists() probe")
+                if path.parent.name == "new" and path.name == "Remote.dll":
+                    restore_probes["pending"] = True
+                    raise PermissionError("blocked pending.exists() probe")
+            return real_exists(path)
+
+        def deny_restore_is_dir(path):
+            if not real_exists(session_file(self.guest)) and path.name == "new":
+                raise PermissionError("blocked pending.parent.is_dir() probe")
+            return real_is_dir(path)
+
+        with mock.patch.object(Path, "exists", deny_restore_exists), \
+                mock.patch.object(Path, "is_dir", deny_restore_is_dir):
+            restore(self.guest)
+        self.assertTrue(restore_probes["after"])
+        self.assertTrue(restore_probes["pending"])
+        self.assertFalse(session_file(self.guest).exists())
+        self.assertEqual((self.guest.game / "BepInEx/plugins/Mine.dll").read_bytes(), b"mine")
+        expected_local_sig, _ = write_pack(self.guest, self.root / "restored-after-probe.zip")
+        self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], expected_local_sig)
+
     def test_apply_pack_rejects_oversized_central_directory_before_parsing(self):
         import struct
 
@@ -783,9 +834,16 @@ class LobbySyncTest(unittest.TestCase):
         self.assertEqual(after_dll.read_bytes(), b"remote-dll")
         self.assertEqual((after_lord / "RemoteLord.lordjson").read_bytes(), b'{"name":"Remote"}')
         self.assertEqual((after_lord / "PlayerEdit.aivjson").read_bytes(), b'{"saved":"mid-restore"}')
-        # Subsequent aggressive prune MUST retain both sessions because after/ contains preserved copies.
-        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
-        self.assertTrue(after_dll.is_file())
+        # While a transient writer STILL holds after_dll open, prune_sessions preserves both sessions.
+        with after_dll.open("r+b"):
+            self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
+            self.assertTrue(after_dll.is_file())
+        # Once the transient writer closes without modifying after_dll, prune_sessions retries using the
+        # persisted v2 .completed manifest and reclaims the unchanged download & game session cleanly,
+        # while the edited profile session (containing PlayerEdit.aivjson) stays preserved permanently.
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 1)
+        self.assertFalse(after_dll.exists())
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token2).exists())
         self.assertTrue((after_lord / "PlayerEdit.aivjson").is_file())
 
         # 3. During prune_sessions(), saving a new file inside a completed session dir after verification starts
@@ -852,6 +910,62 @@ class LobbySyncTest(unittest.TestCase):
             restore(self.guest)
         self.assertTrue((self.guest.game / SYNC / "sessions" / token_unver / "after/Remote.dll").is_file())
         self.assertTrue((self.guest.profile / SYNC / "sessions" / token_unver / "after/RemoteLord/Keep.aivjson").is_file())
+
+        # 5. Late named NTFS stream added AFTER open_locked_delete_handle (using FILE_SHARE_DELETE)
+        # on a standalone lobby download MUST be caught behind the DELETE_PENDING barrier, rolled back
+        # with DeleteFile=0, and preserved across restore() and prune_sessions(max_sessions=0).
+        apply_pack(self.guest, self.file, sig)
+        token_late = json.loads(session_file(self.guest).read_bytes())["token"]
+        late_after_dll = self.guest.game / SYNC / "sessions" / token_late / "after/Remote.dll"
+        real_kernel.WriteFile.argtypes = [
+            ctypes.wintypes.HANDLE, ctypes.c_void_p, ctypes.wintypes.DWORD,
+            ctypes.POINTER(ctypes.wintypes.DWORD), ctypes.c_void_p,
+        ]
+        real_kernel.WriteFile.restype = ctypes.wintypes.BOOL
+        real_lobby_dispose = lobby_sync.dispose_locked_handles
+        late_injected = {"done": False}
+
+        def attach_late_stream_before_dispose(handle_entries, **kwargs):
+            if not late_injected["done"] and late_after_dll.is_file():
+                late_injected["done"] = True
+                h = real_kernel.CreateFileW(
+                    str(late_after_dll) + ":late_lobby_ads", 0x40000000, 0x1 | 0x2 | 0x4, None, 2, 0, None,
+                )
+                self.assertTrue(h and h != manager.INVALID_HANDLE_VALUE)
+                nw = ctypes.wintypes.DWORD(0)
+                payload = b"late-stream-on-standalone-dll"
+                self.assertTrue(real_kernel.WriteFile(h, payload, len(payload), ctypes.byref(nw), None))
+                real_kernel.CloseHandle(h)
+            return real_lobby_dispose(handle_entries, **kwargs)
+
+        with mock.patch.object(lobby_sync, "dispose_locked_handles", side_effect=attach_late_stream_before_dispose):
+            restore(self.guest)
+        self.assertTrue(late_injected["done"])
+        self.assertEqual(late_after_dll.read_bytes(), b"remote-dll")
+        with open(str(late_after_dll) + ":late_lobby_ads", "rb") as stream:
+            self.assertEqual(stream.read(), b"late-stream-on-standalone-dll")
+        # Subsequent prune MUST keep late_after_dll intact while reclaiming clean token_unver (game + profile)
+        # and token_late's clean profile session.
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 3)
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token_unver).exists())
+        self.assertFalse((self.guest.profile / SYNC / "sessions" / token_unver).exists())
+        self.assertFalse((self.guest.profile / SYNC / "sessions" / token_late).exists())
+        self.assertEqual(late_after_dll.read_bytes(), b"remote-dll")
+        with open(str(late_after_dll) + ":late_lobby_ads", "rb") as stream:
+            self.assertEqual(stream.read(), b"late-stream-on-standalone-dll")
+
+        # 6. Malformed/deeply-nested/cross-area v2 .completed manifests fail closed and preserve the session.
+        bad_session = self.guest.profile / SYNC / "sessions" / ("7" * 32)
+        (bad_session / "after").mkdir(parents=True)
+        for bad_marker in (
+            (b"[" * 3000) + (b"]" * 3000),
+            b'{"version": 2, "version": 2, "units": []}',
+            b'{"version": 2, "units": [{"area": "plugins", "name": "WrongStore.dll", "files": {"": "' + (b"a" * 64) + b'"}}]}',
+            b'{corrupt',
+        ):
+            self.put(bad_session / SESSION_COMPLETED, bad_marker)
+            self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
+            self.assertTrue(bad_session.is_dir())
 
     def test_lobby_sync_cs_guard_trust_quoting_and_offer_validation(self):
         csc = framework_dir() / "csc.exe"
