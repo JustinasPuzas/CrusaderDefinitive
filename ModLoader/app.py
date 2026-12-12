@@ -18,8 +18,8 @@ from urllib.parse import quote, unquote, urlsplit
 import webbrowser
 import zipfile
 
-from manager import Installation, check_game, find_game, import_mod
-from lobby_sync import restore, session_file, trusted_hosts
+from manager import Installation, check_game, detect_loader_game, import_mod
+from lobby_sync import inspect_pending_sessions, remember_pending_session, restore, session_blocking_issues, trusted_hosts
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Shared.loader_session import (
     PICKER_TITLES,
@@ -92,20 +92,26 @@ def pick(kind, *, on_spawn=None):
 
 
 class LibraryWindow:
-    def __init__(self, install):
+    def __init__(self, install, selection_issue=None):
         self.install = install
+        self.selection_issue = selection_issue
         self.lock = threading.Lock()
         self.pages = {}
         self._on_picker_spawn = None
         self._automation_session_getter = None
+        remember_pending_session(self.install)
 
     def state(self):
         mods, issues = library()
-        try:
-            check_game(self.install.game)
-            valid = True
-        except ValueError:
+        if self.selection_issue:
             valid = False
+            issues.append(self.selection_issue)
+        else:
+            try:
+                check_game(self.install.game)
+                valid = True
+            except ValueError:
+                valid = False
         entries = []
         pages = {}
         for mod in mods:
@@ -127,6 +133,19 @@ class LibraryWindow:
             entries.append(dict(page=page_url, roster=roster, key=mod.key, title=mod.title, kind=mod.kind, description=mod.description,
                                 use=mod.use, status=status, action=mod_action(mod, status)))
         self.pages = pages
+        remember_pending_session(self.install)
+        pending_state = inspect_pending_sessions(self.install)
+        for msg in session_blocking_issues(pending_state, unavailable_action="changing mods"):
+            if msg not in issues:
+                issues.append(msg)
+        if (not pending_state.unresolved and not pending_state.ambiguous_order
+                and pending_state.available and self.install.game not in pending_state.available):
+            pending_notice = (
+                "Restore your own mods before changing mods; a synced lobby session is pending in "
+                + ", ".join(str(p) for p in pending_state.available) + "."
+            )
+            if pending_notice not in issues:
+                issues.append(pending_notice)
         automation = self._automation_session_getter() if self._automation_session_getter is not None else None
         if isinstance(automation, dict):
             if automation.get("automation_supported") is False:
@@ -142,7 +161,7 @@ class LibraryWindow:
                     issues.append(hint_notice)
         payload = dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
                        wideLandscapes={key:WIDE_LANDSCAPES[key] for key in ("classic", *STEAM_SCENARIOS)},
-                       canRestore=valid and session_file(self.install).is_file(),
+                       canRestore=bool(pending_state.available or pending_state.unavailable or pending_state.unresolved),
                        hasTrustedHosts=valid and bool(trusted_hosts(self.install)))
         if isinstance(automation, dict):
             payload["automation"] = {
@@ -163,9 +182,12 @@ class LibraryWindow:
             )
             if not path:
                 return {}
+            remember_pending_session(self.install)
             game = Path(path).resolve()
             check_game(game)
             self.install = Installation(game, self.install.profile)
+            self.selection_issue = None
+            remember_pending_session(self.install)
             return {"message": "Game folder updated."}
         if name == "import":
             path = (
@@ -174,13 +196,20 @@ class LibraryWindow:
             if not path:
                 return {}
             return {"key": import_mod(path), "message": "Mod imported into your library."}
+        if name == "restore":
+            restore(self.install)
+            if self.selection_issue:
+                game, issue = detect_loader_game(profile=self.install.profile)
+                if game:
+                    self.install = Installation(game, self.install.profile)
+                self.selection_issue = issue
+            return {"message": "Your original mods are restored."}
+        if self.selection_issue:
+            raise ValueError(self.selection_issue)
         if name == "launch":
             check_game(self.install.game)
             self.install.launch()
             return {"message": "Crusader launched. Open Multiplayer to host or join a Steam lobby."}
-        if name == "restore":
-            restore(self.install)
-            return {"message": "Your original mods are restored."}
         if name == "forget-hosts":
             for path in trusted_hosts(self.install):
                 path.unlink(missing_ok=True)
@@ -693,7 +722,8 @@ def main():
     if args.pick:
         print(json.dumps(native_picker(args.pick)))
         return
-    with LocalServer(LibraryWindow(Installation(args.game or find_game()))) as server:
+    game, issue = (args.game, None) if args.game else detect_loader_game()
+    with LocalServer(LibraryWindow(Installation(game), selection_issue=issue)) as server:
         if args.no_browser:
             print(server.url, flush=True)
         with window_session(server.url, open_browser=not args.no_browser, server=server):

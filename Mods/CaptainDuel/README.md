@@ -25,9 +25,10 @@ The planners survey a shared courtyard when every keep in the nearby group fits 
 
 ## Optional host settings
 
-The defaults work without a keypress or a pre-created adviser chat. The host reads `%LOCALAPPDATA%/CrusaderCaptain/frontier-teams.ini` before the match and supplies those rules to all its Frontier helpers. An authenticated Codex CLI on the host provides model advice. Each leader continues using its local controller between replies and when the adviser is unavailable. Guests receive game orders.
+Shipped matches default to `local` so they run completely offline without a keypress, pre-created adviser chat, or Codex CLI sign-in. Before a match starts, the host checks `FRONTIER_TEAM_RULES` (if set) or reads `%LOCALAPPDATA%/CrusaderCaptain/frontier-teams.ini` and supplies those rules to all its Frontier helpers. Copying the example below with `default=both` explicitly opts into Codex CLI model advice on the host. Each leader continues using its local controller between replies and when the adviser is unavailable. Guests receive game orders.
 
 ```ini
+# Shipped default is local (offline). Setting default=both opts into Codex CLI inference.
 default=both
 shared_distance=64
 outer_margin=30
