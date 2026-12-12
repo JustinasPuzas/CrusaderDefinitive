@@ -476,6 +476,34 @@ class LobbySyncTest(unittest.TestCase):
             prune_sessions(self.guest, max_sessions=0)
         self.assertTrue(uncertain.is_dir())
 
+    def test_apply_pack_staging_cleanup_error_does_not_strand_committed_session(self):
+        self.put(self.guest.game / "BepInEx/plugins/Mine.dll", b"mine")
+        self.put(self.host.game / "BepInEx/plugins/Remote.dll", b"remote-pack")
+        sig, _ = write_pack(self.host, self.file)
+
+        real_rmtree = shutil.rmtree
+        blocked_staging = []
+
+        def deny_staging_rmtree(path, *args, **kwargs):
+            if Path(path).name == "new":
+                blocked_staging.append(Path(path))
+                raise PermissionError("locked staging dir")
+            return real_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(lobby_sync.shutil, "rmtree", side_effect=deny_staging_rmtree):
+            apply_pack(self.guest, self.file, sig)
+
+        self.assertTrue(blocked_staging)
+        self.assertEqual((self.guest.game / "BepInEx/plugins/Remote.dll").read_bytes(), b"remote-pack")
+        self.assertTrue(session_file(self.guest).is_file())
+        # Offer refresh (as performed by lobby_helper.py right after apply_pack) succeeds and matches sig.
+        snapshot(self.guest)
+        self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], sig)
+
+        restore(self.guest)
+        self.assertEqual((self.guest.game / "BepInEx/plugins/Mine.dll").read_bytes(), b"mine")
+        self.assertFalse((self.guest.game / "BepInEx/plugins/Remote.dll").exists())
+
     def test_lobby_sync_cs_guard_trust_quoting_and_offer_validation(self):
         csc = framework_dir() / "csc.exe"
         if not csc.is_file():
@@ -597,13 +625,39 @@ public static class Program
         Check(!LobbySyncGuard.TryReadOffer(offer, out localHash, out summary, out err), "bad hash offer.txt");
         string unreadableDir = Path.Combine(work, "offer-dir");
         Directory.CreateDirectory(unreadableDir);
-        Check(!LobbySyncGuard.TryReadOffer(unreadableDir, out localHash, out summary, out err), "unreadable offer path");
+        Check(!LobbySyncGuard.TryReadOffer(unreadableDir, out localHash, out summary, out err), "directory offer path");
+        string lockedOffer = Path.Combine(work, "locked-offer.txt");
+        using (var fs = new FileStream(lockedOffer, FileMode.Create, FileAccess.ReadWrite, FileShare.None)) {
+            byte[] b = Encoding.UTF8.GetBytes(h1 + "\nFrontier Lords\n");
+            fs.Write(b, 0, b.Length);
+            fs.Flush();
+            Check(!LobbySyncGuard.TryReadOffer(lockedOffer, out localHash, out summary, out err)
+                  && err != null && err.StartsWith("Could not read lobby offer file:", StringComparison.Ordinal),
+                  "exclusively locked existing offer.txt catches IOException");
+        }
         File.WriteAllText(offer, h1 + "\nFrontier Lords");
         Check(LobbySyncGuard.TryReadOffer(offer, out localHash, out summary, out err) && localHash == h1 && summary == "Frontier Lords", "valid offer.txt");
 
         string[] pluginList;
         string pluginsFile = Path.Combine(work, "offer-plugins.txt");
         Check(LobbySyncGuard.TryReadPluginHashes(pluginsFile, out pluginList, out err) && pluginList.Length == 0, "missing optional offer-plugins.txt");
+        string lockedPlugins = Path.Combine(work, "locked-plugins.txt");
+        using (var fs = new FileStream(lockedPlugins, FileMode.Create, FileAccess.ReadWrite, FileShare.None)) {
+            byte[] b = Encoding.UTF8.GetBytes(dll1 + "\n");
+            fs.Write(b, 0, b.Length);
+            fs.Flush();
+            Check(!LobbySyncGuard.TryReadPluginHashes(lockedPlugins, out pluginList, out err)
+                  && err != null && err.StartsWith("Could not read plugin hashes:", StringComparison.Ordinal),
+                  "exclusively locked existing offer-plugins.txt catches IOException");
+        }
+        string lockedTrust = Path.Combine(work, "locked-trust.txt");
+        using (var fs = new FileStream(lockedTrust, FileMode.Create, FileAccess.ReadWrite, FileShare.None)) {
+            byte[] b = Encoding.UTF8.GetBytes(LobbySyncGuard.FormatTrustRecord(guest, host, h1, new[] { dll1 }));
+            fs.Write(b, 0, b.Length);
+            fs.Flush();
+            Check(LobbySyncGuard.EvaluateTrustFile(lockedTrust, guest, host, h1, new[] { dll1 }, true) == TrustDecision.LegacyOrInvalid,
+                  "exclusively locked existing trust file fails closed");
+        }
         File.WriteAllText(pluginsFile, dll2 + "\n" + dll1 + "\n");
         Check(LobbySyncGuard.TryReadPluginHashes(pluginsFile, out pluginList, out err) && pluginList.Length == 2 && pluginList[0] == dll1, "valid offer-plugins.txt");
         File.WriteAllText(pluginsFile, "bad-plugin-hash\n");

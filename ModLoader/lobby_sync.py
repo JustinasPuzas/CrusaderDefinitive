@@ -676,11 +676,15 @@ def apply_pack(install, archive_path, expected):
                     raise
                 committed = True
             finally:
-                # Uncommitted staging data is disposable. Never remove a backup.
+                # Uncommitted staging data is disposable. Never remove a backup
+                # or strand a committed session if staging cleanup fails.
                 for base in dirs:
                     staging = base / "new"
-                    if staging.is_dir():
-                        shutil.rmtree(staging)
+                    try:
+                        if staging.is_dir() and not is_reparse_point(staging):
+                            shutil.rmtree(staging)
+                    except OSError:
+                        pass
             if committed:
                 _best_effort_prune_sessions(install, preserve_tokens=(token,))
 

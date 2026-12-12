@@ -4,6 +4,7 @@ import configparser
 import ctypes
 from ctypes import wintypes
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import tempfile
 import uuid
 import zipfile
 
-from packages import LIBRARY, LORD_EXTENSIONS, RETIRED_LORDS, ROOT, frontier_lords, check_overlap, library, lord_folder, package
+from packages import LIBRARY, RETIRED_LORDS, frontier_lords, check_overlap, library, lord_folder, package
 
 from Mods.CaptainDuel import setup as captain
 from Mods.LargeMaps.editor_plugin import compile_plugin
@@ -29,11 +30,13 @@ GAME_EXE = GAME_NAME + ".exe"
 DATA = GAME_NAME + "_Data"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 MAX_MIGRATION_BACKUPS = 5
-MAX_PROVENANCE_HASHES_PER_FILE = 64
 MIGRATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 ACTIVE_CONTROLLER_PREFIX = ("bepinex", "plugins", "captainduel")
 PARKED_CONTROLLER_PREFIX = (STORE.casefold(), "disabled", "captain", "bepinex", "plugins", "captainduel")
+# Immutable release digests per Frontier controller filename (casefolded -> collection of sha256).
+# Editable-checkout builds have no immutable release digest and are preserved fail-closed.
+VERIFIED_STOCK_CONTROLLER_HASHES = {}
 
 TH32CS_SNAPPROCESS = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -236,137 +239,59 @@ def _is_reparse_point(path):
 
 
 def _stock_lord_manifests():
-    """Return exact complete (filename_cf, sha256) manifests per canonical retired stock lord."""
+    """Return verified immutable (filename_cf, sha256) manifests per retired lord from the pinned Six Keeps release."""
+    import steam_scenarios
+
     retired_cf = {name.casefold() for name in RETIRED_LORDS}
     manifests = {}
-
-    def add_folder(folder):
-        if not folder.is_dir() or _is_reparse_point(folder):
-            return
-        lord_cf = folder.name.casefold()
-        if lord_cf not in retired_cf:
-            return
-        entries = set()
-        try:
-            for item in folder.iterdir():
-                if _is_reparse_point(item) or not item.is_file():
-                    continue
-                if item.suffix.lower() not in LORD_EXTENSIONS:
-                    continue
-                entries.add((item.name.casefold(), hashlib.sha256(item.read_bytes()).hexdigest()))
-        except OSError:
-            return
+    bundle = steam_scenarios.BUNDLE
+    try:
+        if not bundle.is_file() or _is_reparse_point(bundle):
+            return manifests
+        payload = bundle.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != steam_scenarios.RELEASE:
+            return manifests
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            raw_manifest = json.loads(archive.read("manifest.json"))
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return manifests
+    if not isinstance(raw_manifest, dict):
+        return manifests
+    grouped = {}
+    for member, digest in raw_manifest.items():
+        if not isinstance(member, str) or not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+            continue
+        parts = member.split("/")
+        if len(parts) == 4 and parts[0] == "profile" and parts[1] == "CustomLords":
+            lord_cf = parts[2].casefold()
+            if lord_cf in retired_cf and parts[3]:
+                grouped.setdefault(lord_cf, set()).add((parts[3].casefold(), digest))
+    for lord_cf, entries in grouped.items():
         if entries:
             manifests.setdefault(lord_cf, set()).add(frozenset(entries))
-
-    lords_root = ROOT / "CustomLords"
-    if lords_root.is_dir() and not _is_reparse_point(lords_root):
-        for name in RETIRED_LORDS:
-            add_folder(lords_root / name)
-            add_folder(lords_root / "Hard Lords" / name)
-
-    bundle = ROOT / "ModLoader/resources/Six Keeps Steam 1600.zip"
-    if bundle.is_file() and not _is_reparse_point(bundle):
-        try:
-            with zipfile.ZipFile(bundle) as archive:
-                raw_manifest = json.loads(archive.read("manifest.json"))
-            grouped = {}
-            for member, digest in raw_manifest.items():
-                if not isinstance(member, str) or not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
-                    continue
-                parts = member.split("/")
-                if len(parts) == 4 and parts[0] == "profile" and parts[1] == "CustomLords":
-                    lord_cf = parts[2].casefold()
-                    if lord_cf in retired_cf and parts[3]:
-                        grouped.setdefault(lord_cf, set()).add((parts[3].casefold(), digest))
-            for lord_cf, entries in grouped.items():
-                if entries:
-                    manifests.setdefault(lord_cf, set()).add(frozenset(entries))
-        except (OSError, KeyError, ValueError, zipfile.BadZipFile):
-            pass
     return manifests
 
 
-def _controller_provenance_path(game):
-    return game / STORE / "installed/captain/provenance.json"
-
-
-def _stock_controller_provenance(game):
-    """Return verified stock SHA-256 hashes per Frontier controller filename."""
+def _verified_controller_hashes(verified_controller=None):
+    """Return immutable verified release SHA-256 hashes per Frontier controller filename."""
     allowed_names = {name.casefold() for name in captain.PLUGIN_FILES}
     hashes = {name: set() for name in allowed_names}
-
-    # Include current unmodified shipped script/viewer assets from the repository.
-    for filename, source in (
-        ("adviser.py", ROOT / "Mods/PlayerSkirmish/adviser.py"),
-        ("replay.html", ROOT / "Mods/PlayerSkirmish/replay.html"),
-    ):
+    source = VERIFIED_STOCK_CONTROLLER_HASHES if verified_controller is None else verified_controller
+    if not isinstance(source, dict):
+        return hashes
+    for name, values in source.items():
+        if not isinstance(name, str):
+            continue
+        key = name.casefold()
+        if key not in hashes or isinstance(values, (str, bytes)):
+            continue
         try:
-            if source.is_file() and not _is_reparse_point(source):
-                hashes[filename.casefold()].add(hashlib.sha256(source.read_bytes()).hexdigest())
-        except OSError:
-            pass
-
-    path = _controller_provenance_path(game)
-    try:
-        if path.is_file() and not _is_reparse_point(path) and path.resolve() == path:
-            data = json.loads(path.read_bytes())
-            if isinstance(data, dict) and data.get("version") == 1 and isinstance(data.get("files"), dict):
-                for name, values in data["files"].items():
-                    if not isinstance(name, str) or not isinstance(values, list):
-                        continue
-                    key = name.casefold()
-                    if key not in hashes:
-                        continue
-                    for value in values:
-                        if isinstance(value, str) and SHA256_RE.fullmatch(value):
-                            hashes[key].add(value)
-    except (OSError, ValueError):
-        pass
+            for value in values:
+                if isinstance(value, str) and SHA256_RE.fullmatch(value):
+                    hashes[key].add(value)
+        except TypeError:
+            continue
     return hashes
-
-
-def _record_controller_provenance(game, file_hashes):
-    """Persist loader-installed Frontier controller SHA-256 provenance atomically."""
-    if not file_hashes:
-        return
-    path = _controller_provenance_path(game)
-    if path.exists() and (_is_reparse_point(path) or path.resolve() != path):
-        return
-    allowed_names = {name.casefold(): name for name in captain.PLUGIN_FILES}
-    stored = {}
-    if path.is_file():
-        try:
-            data = json.loads(path.read_bytes())
-            if isinstance(data, dict) and data.get("version") == 1 and isinstance(data.get("files"), dict):
-                for name, values in data["files"].items():
-                    if isinstance(name, str) and name.casefold() in allowed_names and isinstance(values, list):
-                        canonical = allowed_names[name.casefold()]
-                        stored[canonical] = [v for v in values if isinstance(v, str) and SHA256_RE.fullmatch(v)]
-        except (OSError, ValueError):
-            stored = {}
-    for name, digest in file_hashes.items():
-        if not isinstance(name, str) or name.casefold() not in allowed_names:
-            continue
-        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
-            continue
-        canonical = allowed_names[name.casefold()]
-        history = [h for h in stored.get(canonical, []) if h != digest]
-        history.append(digest)
-        stored[canonical] = history[-MAX_PROVENANCE_HASHES_PER_FILE:]
-    if not stored:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if _is_reparse_point(path.parent) or path.parent.resolve() != path.parent:
-        return
-    payload = json.dumps({"version": 1, "files": stored}, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        temp = Path(stream.name)
-    try:
-        temp.write_bytes(payload)
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def _is_verified_game_migration(entry, stock_controller):
@@ -597,7 +522,6 @@ class Installation:
                 raise ValueError("Restore your own mods in the loader before changing this lobby setup.")
             with ExitStack() as cleanup:
                 self._last_migration_id = None
-                self._last_controller_hashes = None
                 moves = self._stage_change(mod, enable, cleanup)
                 completed = []
                 try:
@@ -618,14 +542,12 @@ class Installation:
                     raise
                 if mod.key == "frontier-lords":
                     try:
-                        if self._last_controller_hashes:
-                            _record_controller_provenance(self.game, self._last_controller_hashes)
                         self.prune_frontier_migrations(preserve_id=self._last_migration_id)
                     except OSError:
                         pass
 
-    def prune_frontier_migrations(self, max_backups=MAX_MIGRATION_BACKUPS, preserve_id=None):
-        """Retain bounded verified-stock frontier-migrations backups while never deleting edited or unknown copies."""
+    def prune_frontier_migrations(self, max_backups=MAX_MIGRATION_BACKUPS, preserve_id=None, verified_controller=None):
+        """Retain bounded verified-release frontier-migrations backups while never deleting edited or uncertain copies."""
         if max_backups < 0:
             raise ValueError("max_backups must be non-negative.")
         stock_lords = None
@@ -642,7 +564,7 @@ class Installation:
             if area == "lords" and stock_lords is None:
                 stock_lords = _stock_lord_manifests()
             if area == "game" and stock_controller is None:
-                stock_controller = _stock_controller_provenance(self.game)
+                stock_controller = _verified_controller_hashes(verified_controller)
             eligible = []
             for entry in entries:
                 if not MIGRATION_ID_RE.fullmatch(entry.name) or entry.name == preserve_id:
@@ -829,10 +751,6 @@ class Installation:
         if upgrade:
             build = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="frontier-build-")))
             captain.build(self.game / DATA, binaries, build)
-            self._last_controller_hashes = {
-                name: hashlib.sha256(binaries["game", plugin.name + "/" + name]).hexdigest()
-                for name in plugin.files
-            }
         for index, unit in enumerate(mod.units):
             active, parked = self.paths(mod, unit)
             existing = active if active.exists() else parked
