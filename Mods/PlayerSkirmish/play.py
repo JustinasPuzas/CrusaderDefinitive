@@ -20,6 +20,8 @@ def main():
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--opponents", type=int, choices=(1,2,3), default=1,
                         help="Face the Iron Warden, then add the Kestrel and the Sapper as his allies")
+    parser.add_argument("--frontier", choices=("The Salt Widow", "The Copper Rider", "The Bellfounder", "The Orchard Keeper"),
+                        help="Play this Frontier controller in the benchmark")
     parser.add_argument("--terra", action="store_true", help="Wait for live Terra advice at strategic checkpoints")
     parser.add_argument("--war-chest",action="store_true",help="Use the equal 10,000-gold starting preset for every seat")
     parser.add_argument("--peace-minutes",type=int,default=0,metavar="0..60",help="Minutes on the native multiplayer peace timer (0 to 60)")
@@ -57,16 +59,19 @@ def main():
             source = ROOT / "CustomLords/Hard Lords" / lord
             for name in [lord + ".lordjson", castle + ".aivjson"]:
                 shutil.copyfile(source / name, work / name)
+        environment = os.environ.copy()
+        if args.frontier:
+            environment["FRONTIER_TEAM_RULES"] = "default=terra" if args.terra else "default=local"
         if args.terra:
             root = Path(os.environ.get("CAPTAIN_ADVISER_DIR") or Path(os.environ["LOCALAPPDATA"])/"CrusaderCaptain/adviser")
-            if not (root/"terra-thread.txt").is_file():
+            if not args.frontier and not (root/"terra-thread.txt").is_file():
                 parser.error("Configure the Terra strategy chat before using --terra.")
             shutil.copy2(HERE/"adviser.py",work/"adviser.py")
         log = work / "match.json"
         run = subprocess.run([str(exe), str(data), str(work), str(args.ticks), str(args.seed),
                               str(log) if args.report or args.replay else "", str(bool(args.replay)), str(args.interactive),
                               str(args.opponents),str(args.terra),str(args.war_chest),str(args.peace_minutes),
-                              args.map,str(not args.build_from_scratch)], cwd=work)
+                              args.map,str(not args.build_from_scratch),args.frontier or ""], cwd=work, env=environment)
         if run.returncode:
             return run.returncode
         if args.report:

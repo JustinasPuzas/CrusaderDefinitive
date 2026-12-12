@@ -16,10 +16,25 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location("frontier_adviser", ROOT / "Mods/PlayerSkirmish/adviser.py")
 adviser = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(adviser)
+
+
+def _run(command, **kwargs):
+    result = subprocess.run(
+        command, capture_output=True, text=True, errors="replace",
+        creationflags=NO_WINDOW, **kwargs)
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+        sys.stdout.flush()
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+        sys.stderr.flush()
+    result.check_returncode()
+    return result
 
 
 def observation(team=1, mode="both", tick=100):
@@ -212,10 +227,10 @@ folder.mkdir(parents=True,exist_ok=True)
 with (folder/'started.txt').open('a') as marker:
     marker.write(a.mode+'\\n')
 ''', encoding="utf-8")
-            subprocess.run([str(framework/"csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:"+str(exe)]
-                           + ["/r:"+str(ref) for ref in refs] + [str(source) for source in sources], check=True)
-            subprocess.run([str(exe), str(data)], cwd=folder, check=True, timeout=20,
-                           env=dict(os.environ, CAPTAIN_ADVISER_DIR=str(folder/"advice")))
+            _run([str(framework/"csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:"+str(exe)]
+                 + ["/r:"+str(ref) for ref in refs] + [str(source) for source in sources])
+            _run([str(exe), str(data)], cwd=folder, timeout=20,
+                 env=dict(os.environ, CAPTAIN_ADVISER_DIR=str(folder/"advice")))
 
 
 if __name__ == "__main__":

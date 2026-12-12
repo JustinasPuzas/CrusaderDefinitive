@@ -66,6 +66,11 @@ class FrontierSchedule:
         self.peace = peace
         if self.mode == "local" or not state.get("leader") or now < self.retry_at:
             return None
+        if state.get("checkpoint"):
+            # Only the offline benchmark pauses. Each distinct checkpoint needs its own reply.
+            if self.last_tick == state["tick"]:
+                return None
+            return "luna" if self.mode == "luna" else "terra"
         elapsed = float("inf") if self.last_time is None else now - self.last_time
         ticks = float("inf") if self.last_tick is None else state["tick"] - self.last_tick
         if elapsed < 45 or ticks < 1200:
@@ -89,8 +94,9 @@ class FrontierSchedule:
 def frontier_packet(state, source):
     fields = ("match", "tick", "seat", "team", "frontier", "adviser", "phase", "posture", "focus",
               "milestone", "growthStage", "enclosed", "alliedSeats", "threatenedKeeps", "gold", "food",
-              "wood", "stone", "population", "housing", "nearKeep", "peaceMinutes", "peaceTicksRemaining",
-              "sincePeaceEnded", "ironMines", "bakeries", "peasantsAvailable", "adviceSource", "appliedTick")
+              "wood", "stone", "population", "housing", "nearKeep", "onlineMatch", "peaceMinutes", "peaceTicksRemaining",
+              "sincePeaceEnded", "ironMines", "bakeries", "quarries", "oxTethers", "stoneTarget", "peasantsAvailable",
+              "widenedWallTiles", "dugMoatTiles", "resourcePerimeterPlanned", "resourcePerimeterClosed", "adviceSource", "appliedTick")
     data = {key: state[key] for key in fields if key in state}
     armies = {}
     for owner, kind, x, y in state.get("units", []):
@@ -98,6 +104,10 @@ def frontier_packet(state, source):
     data["armiesBySeat"] = armies
     data["keeps"] = [b for b in state.get("buildings", []) if 40 <= b[1] <= 44]
     job = "Review a major team decision" if source == "terra" else "Choose the next routine economic and military priority"
+    peace_rule = ("Online starting troops become available when peace ends. During peace prepare supplies, empty towers, "
+                  "stairs and moat sites. Assign crews, shooters and diggers once their units appear. "
+                  if state.get("onlineMatch") else
+                  "During offline peace the controller can post existing shooters and assign existing diggers. ")
     return (job + " for a Frontier lord team in Stronghold Crusader. You advise only this match and team. "
             "The elected leader shares the resulting plan with its teammates. The current snapshot supersedes earlier observations. "
             "Allied seats are listed explicitly. On the attached map blue is the leader, and other seats have distinct colors. "
@@ -106,7 +116,7 @@ def frontier_packet(state, source):
             "and milestone. economy grows sustainable food, housing and income; outer_wall extends the shared perimeter "
             "when its economy and stone permit; muster prepares the field army; relief protects a threatened ally and "
             "helps it rebuild; automatic lets the local controller choose. The local controller pays all costs, checks "
-            "terrain and handles emergencies. During peace it builds and trades, with recruitment and combat after peace. "
+            "terrain and handles emergencies. Recruiting and combat open after peace. " + peace_rule +
             "There are 2,400 game ticks per game minute. Give one short reason based on observed resources and threats. "
             "Return only the schema JSON.\n" + json.dumps(data, separators=(",", ":")))
 
@@ -133,7 +143,8 @@ def current_frontier_reply(state, latest, modified):
             and 0 <= latest["tick"] - state["tick"] <= FRONTIER_MAX_AGE
             and latest.get("appliedTick", -1) < state["tick"]
             and (latest.get("peaceTicksRemaining", 0) > 0) == (state.get("peaceTicksRemaining", 0) > 0)
-            and time.time() - modified <= 60)
+            and (state.get("checkpoint") and latest.get("checkpoint") and latest["tick"] == state["tick"]
+                 or time.time() - modified <= 60))
 
 
 def relay_frontier(exe, source, state, folder, stop):

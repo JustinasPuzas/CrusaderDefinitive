@@ -371,6 +371,14 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
         }
         Console.WriteLine("Verified connected ground approaches to all six keeps and "+rows.Length+" saved landscape samples.");
     }
+    internal static bool ResourceTile(int x,int y,int tool)
+    {
+        E.LogicDebugInfo tile=new E.LogicDebugInfo();
+        E.DLL_GetLayerDebug(x,y,(byte*)&tile);
+        if(tool==19) return (tile.logic2_layer&16)!=0;
+        int flag=tool==41?0x1000:tool==12?0x20000:0x80000;
+        return (tile.logic_layer&flag)!=0;
+    }
     private void Stamp(int tool,int x,int y,int seat)
     {
         E.DLL_StartMapAction(tool); E.DLL_MapAction(tool,x,y,0,seat,false,false,1);
@@ -727,14 +735,6 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
         finally { if(File.Exists(tmp)) File.Delete(tmp); }
     }
 #endif
-    internal static bool ResourceTile(int x,int y,int tool)
-    {
-        E.LogicDebugInfo tile=new E.LogicDebugInfo();
-        E.DLL_GetLayerDebug(x,y,(byte*)&tile);
-        if(tool==19) return (tile.logic2_layer&16)!=0;
-        int flag=tool==41?0x1000:tool==12?0x20000:0x80000;
-        return (tile.logic_layer&flag)!=0;
-    }
 #if WIDE_RUNTIME
     private void CheckApproaches()
     {

@@ -1,0 +1,990 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Crusader.Game;
+using E=EngineInterface;
+
+public sealed unsafe partial class Captain
+{
+    private const int MajorSiegeTarget=300;
+    private static readonly Plan frontierGuild=new Plan("engineers",1,26);
+    private readonly HashSet<uint> frontierHomeGuard=new HashSet<uint>(), frontierColumn=new HashSet<uint>();
+    private readonly Dictionary<int,int> frontierRoster=new Dictionary<int,int>();
+    private int musterStart, nextGuardPost, nextMarch, nextBattery, nextBombard, lastCompany, frontierFoes, frontierAllies, frontierThreat;
+    private bool frontierMarching;
+    private int columnDepartureSize,nextSiteReview;
+    private int breachX,breachY,breachDx,breachDy,breachTick,breachDepth,nextStorm;
+    private int objectiveSeat, batteryX, batteryY, batteryChosen, lastBatteryTarget, lastBatteryHealth;
+    private int enemyIndustryPeak, exposedSince=-1,freeFieldEngineers,nextEngineerHire;
+    private readonly Dictionary<int,int> unreachableBatterySites=new Dictionary<int,int>();
+    private bool assassinOpening;
+    private int nextOutpostSurvey,nextOutpostGuard,resourceAnchorX,resourceAnchorY,resourceUndefended;
+    private readonly HashSet<uint> resourcePatrol=new HashSet<uint>();
+    private Soldier frontierLord;
+    private int nextLordMove,nextCloseDefense,nextCloseScreen;
+    private readonly Dictionary<uint,int> closeVolleyUntil=new Dictionary<uint,int>();
+    private readonly Dictionary<uint,int> closeVolleyTargets=new Dictionary<uint,int>();
+    private int[] siegeCrew;
+    private int nextAmmoCheck,nextBatteryScreen,screeningUntil,screenLeg,screenRouteX,screenRouteY,screenRouteRetry;
+    private List<int[]> screenRoute;
+    private readonly HashSet<uint> batteryScreen=new HashSet<uint>();
+    private readonly Dictionary<uint,int> crewedAt=new Dictionary<uint,int>();
+    private readonly Dictionary<uint,int> crewBusyUntil=new Dictionary<uint,int>();
+    private int placementTick, siegeX, siegeY, siegeMapper;
+    private Enums.GameActionCommand siegeBuild;
+    private bool siegeRecharge;
+    private Func<int,int,E.LogicDebugInfo> siegeTerrain=Terrain;
+    private int screenLastProgress,screenDistance,screenRetries,batteryLastProgress;
+    private int breachInner,breachOuter,breachHoldUntil,breachLastProgress,breachDistance;
+    private bool breachPassable,breachAssault;
+    private int batteryOwner;
+    private readonly Dictionary<uint,uint> assignedSiegeCrew=new Dictionary<uint,uint>();
+    private readonly Dictionary<uint,int> mobileBatteryLeg=new Dictionary<uint,int>();
+    private readonly Dictionary<uint,int[]> mobileBatteryProgress=new Dictionary<uint,int[]>();
+    private readonly Dictionary<uint,List<int[]>> mobileBatteryRoute=new Dictionary<uint,List<int[]>>();
+    private readonly Dictionary<int,int> stalledBatteryTargets=new Dictionary<int,int>();
+    private readonly Dictionary<uint,int> siegeFireReview=new Dictionary<uint,int>();
+    private readonly HashSet<uint> staffedSiegePieces=new HashSet<uint>();
+    private List<uint> pendingSiegeBuilders;
+    private int pendingSiegeType,pendingSiegeX,pendingSiegeY,pendingSiegeTick;
+    private int nextBatteryFormation,batteryFrontX,batteryFrontY,batteryRangedX,batteryRangedY,batteryReserveX,batteryReserveY;
+    private bool batteryFormationReady;
+    private readonly HashSet<uint> breachParty=new HashSet<uint>();
+
+    private static int SiegeCrewSize(Soldier piece) {return piece.Type==40 ? 3 : 2;}
+    private static int ShotDistance(int x,int y,int a,int b)
+    {int dx=x-a,dy=y-b;return (int)Math.Ceiling(Math.Sqrt(dx*dx+dy*dy));}
+    private static int BombardRange(Soldier piece) {return piece.Type==40 ? 78 : 58;}
+    private static bool BreachInfantry(Soldier unit)
+    {return unit.Type==24 || FormationHeavy(unit) || unit.Type==Sapper || unit.Type==85;}
+    private static bool BatteryHeavy(Soldier unit) {return FormationHeavy(unit);}
+    private static bool BatteryShooter(Soldier unit) {return Ranged(unit.Type) || unit.Type==82;}
+
+    private bool SiegeGround(int x,int y)
+    {
+        if(!GameWorld.ContainsCoordinate(x,y))return false;
+        var tile=siegeTerrain(x,y);
+        return tile.path_connection_layer>0 && tile.structure_layer==0 && !TeamEnclosure.Wall(tile) && (tile.logic_layer&MoatFlag)==0;
+    }
+
+    private bool SiegeBuildGround(int x,int y)
+    {
+        for(int dx=-1;dx<=1;dx++)for(int dy=-1;dy<=1;dy++)if(!SiegeGround(x+dx,y+dy))return false;
+        return true;
+    }
+
+    private int[] ForwardSiegePad(Soldier lead,List<Soldier> ours,List<Soldier> foes,int x0,int y0)
+    {
+        // A green terrain tile can still be occupied by the engineers we just
+        // rallied. The engine refuses that placement without creating a piece.
+        return (from dx in Enumerable.Range(-6,13) from dy in Enumerable.Range(-6,13)
+            let x=lead.X+dx let y=lead.Y+dy let span=Math.Max(Math.Abs(dx),Math.Abs(dy))
+            where span>=4 && SupportDistance(x,y,x0,y0)<=12 && SiegeBuildGround(x,y) &&
+                SiegeGround(x-2,y) && SiegeGround(x+2,y) && SiegeGround(x,y-2) && SiegeGround(x,y+2) &&
+                !ours.Any(u=>u.Distance(x,y)<(u.Type==39 || u.Type==40?5:3)) &&
+                !foes.Any(u=>FieldSoldier(u) && u.Distance(x,y)<24)
+            orderby Math.Abs(span-6),SupportDistance(x,y,x0,y0),x,y select new[]{x,y}).FirstOrDefault();
+    }
+
+    private bool MoveBatteryPiece(int tick,Soldier piece,int x,int y)
+    {
+        int[] progress;int distance=piece.Distance(x,y);
+        if(!mobileBatteryProgress.TryGetValue(piece.Serial,out progress) || progress[0]!=x || progress[1]!=y)
+            mobileBatteryProgress[piece.Serial]=progress=new[]{x,y,distance,tick,0};
+        if(distance<=progress[2]-3) {progress[2]=distance;progress[3]=tick;progress[4]=0;}
+        if(tick-progress[3]>=6000) {
+            progress[3]=tick;progress[4]++;
+            if(progress[4]>=2) {
+                nextBattery=tick+9000;
+                Log(tick,"Mobile siege piece stalled twice; holding its crew before another route attempt.");return false;
+            }
+        }
+        Order(tick,"Screen battery site",new[]{piece},x,y,new int[0]);nextBattery=tick+1800;return true;
+    }
+
+    private static bool GuardArcher(Soldier u) {return u.Type==23 || u.Type==22 || u.Type==Bow || u.Type==Sling;}
+    private static bool FieldSoldier(Soldier u) {return SupportFighter(u) && u.Type!=71 && u.Type!=79;}
+    private int HomeDefenders(int size)
+    {
+        return Math.Max(12,Math.Max((size+4)/5,frontierThreat+12));
+    }
+
+    private void SurveyFrontierArmy(int tick,List<Soldier> troops,List<Building> sites)
+    {
+        var ours=troops.Where(u=>u.Owner==seat).ToList();
+        frontierRoster.Clear();
+        foreach(var group in ours.GroupBy(u=>u.Type)) frontierRoster[group.Key]=group.Count();
+        frontierThreat=troops.Count(u=>Opposes(u.Owner) && (FieldSoldier(u) || Siege(u.Type)) && u.Distance(home.X,home.Y)<45);
+        var mounts=new HashSet<uint>(ours.Where(u=>u.Type==MountedBallista).Select(u=>u.Serial));
+        freeFieldEngineers=ours.Count(u=>u.Type==30 && EngineerAvailable(u,tick) &&
+            !(assignedTowerCrew.ContainsKey(u.Serial) && mounts.Contains(assignedTowerCrew[u.Serial])) &&
+            !assignedSiegeCrew.ContainsKey(u.Serial) && !FrontierMoatReserved(u));
+        var enemyKeep=enemy;
+        frontierFoes=troops.Count(u=>u.Owner==enemyKeep.Owner && FieldSoldier(u) && u.Distance(enemyKeep.X,enemyKeep.Y)<62);
+        frontierAllies=troops.Count(u=>u.Owner!=seat && frontierBuilders.Contains(u.Owner) && FieldSoldier(u) && u.Distance(enemyKeep.X,enemyKeep.Y)<85);
+        foreach(var serial in closeVolleyUntil.Where(k=>k.Value<=tick).Select(k=>k.Key).ToList())closeVolleyUntil.Remove(serial);
+        foreach(var serial in closeVolleyTargets.Where(k=>k.Value<=tick).Select(k=>k.Key).ToList())closeVolleyTargets.Remove(serial);
+        SelectHomeGuard(ours);
+        defendersAtKeep=ours.Count(u=>FieldSoldier(u) && u.Distance(home.X+3,home.Y+3)<=30);
+        closeWorkforceThreat=troops.Count(u=>Opposes(u.Owner) && (FieldSoldier(u) || Siege(u.Type)) &&
+            u.Distance(home.X+3,home.Y+3)<=24);
+        if(recordMatch)guardCensus=ours;
+        frontierColumn.IntersectWith(ours.Select(u=>u.Serial));
+        if(objectiveSeat!=enemyKeep.Owner) {
+            enemyIndustryPeak=0;exposedSince=-1;
+            objectiveSeat=enemyKeep.Owner; frontierMarching=false; frontierColumn.Clear();
+            musterStart=tick; batteryChosen=0; breachTick=0; lastBatteryTarget=0; nextMarch=0;
+        }
+        SurveyAssassinOpening(tick,troops,sites);
+        if(!peaceActive && (musterStart==0 || musterStart<peaceEndTick)) musterStart=tick;
+    }
+
+    private void SelectHomeGuard(List<Soldier> ours)
+    {
+        int quota=HomeDefenders(ours.Count(FieldSoldier));
+        var available=ours.Where(u=>!reliefParty.Contains(u.Serial) && !FrontierSupportReserved(u) &&
+            !frontierColumn.Contains(u.Serial) && !batteryScreen.Contains(u.Serial) && !breachParty.Contains(u.Serial) &&
+            !resourcePatrol.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !GateApproachReserved(u) &&
+            !RiderManeuverReserved(u)).ToList();
+        var guards=available.Where(GuardArcher).OrderBy(u=>u.Type==23?0:u.Type==Sling?2:1)
+            .ThenBy(u=>u.Distance(home.X+3,home.Y+3)).ThenBy(u=>u.Serial).Take(quota).ToList();
+        // Never send every foot soldier out with the guns. Keep a blocking line
+        // behind the gate, in addition to the shooters; leave a field escort too.
+        var line=available.Where(u=>FormationHeavy(u) && u.Distance(home.X+3,home.Y+3)<=55)
+            .OrderBy(u=>u.Distance(home.X+3,home.Y+3)).ThenBy(u=>u.Serial).ToList();
+        int hold=Math.Min(Math.Max(2,(quota+2)/3),(line.Count+1)/2);
+        frontierHomeGuard.Clear();
+        frontierHomeGuard.UnionWith(guards.Concat(line.Take(hold)).Select(u=>u.Serial));
+    }
+
+    private void SurveyAssassinOpening(int tick,List<Soldier> troops,List<Building> sites)
+    {
+        var settlement=sites.Where(b=>b.Owner==enemy.Owner).ToList();
+        int industry=settlement.Count(b=>FrontierResourceBuilding(b) || b.Type==17 || b.Type==26);
+        enemyIndustryPeak=Math.Max(industry,enemyIndustryPeak);
+        int defenders=troops.Count(u=>u.Owner==enemy.Owner && (FieldSoldier(u) || Siege(u.Type)) && u.Distance(enemy.X,enemy.Y)<=62);
+        bool canHire=settlement.Any(b=>b.Type==8 || b.Type==9 || b.Type==108);
+        bool siegeDamage=enemyIndustryPeak-industry>=3 && industry*2<=enemyIndustryPeak &&
+            troops.Count(u=>(u.Owner==seat || alliedLords.Contains(u.Owner)) && FieldSoldier(u) && u.Distance(enemy.X,enemy.Y)<=65)>=12;
+        // Judge visible hiring sites and lost production. A briefly empty keep
+        // with a working mercenary post can replace its garrison in transit.
+        bool exposed=!peaceActive && defenders<=3 && (!canHire || siegeDamage) &&
+            (settlement.Any(b=>TeamEnclosure.Gate(b.Type)) || gateStage>=2 && gateOwner==enemy.Owner &&
+                sites.Any(b=>b.Id==gateTargetId && (b.Owner==seat || frontierBuilders.Contains(b.Owner))));
+        if(!exposed)exposedSince=-1;
+        else if(exposedSince<0)exposedSince=tick;
+        assassinOpening=exposed && tick-exposedSince>=1200;
+    }
+
+    private void RecruitFrontier(int tick,E.PlayStateReturnData* hud)
+    {
+        int nativeClock=hud->game_time;
+        if(nativeClock<nextFrontierHire || hud->gold<14)return;
+        if(closeWorkforceThreat>=7)lastWorkforceAssault=nativeClock;
+        else if(nativeClock-lastWorkforceAssault>=1200)emergencyWorkforceHires=0;
+        if(!workforce.MayHireRegular(hud->peasants_available_for_troops,PendingWorkplace(nativeClock),
+            FrontierTimberServed(hud),FrontierFoodServed(hud))) {
+            RecruitWorkforceEmergency(tick,hud);
+            return;
+        }
+        int total=frontierRoster.Where(k=>k.Key!=30 && k.Key!=31 && k.Key!=32 && k.Key!=60).Sum(k=>k.Value);
+        int reserve=hud->total_food<20 ? 300 : hud->total_food<40 ? 225 : 160;
+        int fighters=frontierRoster.Where(pair=>pair.Key>=22 && pair.Key<=28 || pair.Key>=70 && pair.Key<=85 &&
+            pair.Key!=71 && pair.Key!=79).Sum(pair=>pair.Value);
+        // Maintain a small paid garrison when a short truce leaves little cash.
+        if(fighters<8 && hud->total_food>=25) reserve=Math.Min(reserve,35);
+        if(frontierThreat>=7 && hud->total_food>=25)reserve=Math.Min(reserve,75);
+        // Pay for a field piece before spending the entire treasury on infantry.
+        if(frontierThreat<5 && hud->total_food>=25 && Count(counts,24)>0 && freeFieldEngineers>=2 &&
+            Count(frontierRoster,39)+Count(frontierRoster,40)<2) reserve+=240;
+        int funds=hud->gold-reserve;
+        if(funds<10) return;
+        int guard=HomeDefenders(total);
+        bool crossbows=Count(counts,9)>0 && hud->resources[18]>0 && hud->resources[23]>0;
+        int melee=Count(frontierRoster,25)+Count(frontierRoster,27)+Count(frontierRoster,Sword)+Count(frontierRoster,80);
+        // Against visible armour, staff the blocking line while the crossbows are
+        // recruiting. Otherwise a productive fletcher can consume every new peasant.
+        int wantedLine=Math.Max(3,Math.Min((guard+2)/3,(heavyEnemies+2)/3));
+        if(heavyEnemies>=5 && melee<wantedLine && tick%30==0) {
+            if(Count(counts,9)>0 && hud->resources[20]>0 && hud->resources[24]>0 && funds>=20) {
+                RecruitFrontierUnit(tick,hud,(Enums.eChimps)25);return;
+            }
+            if(Count(counts,108)>0 && funds>=100) {
+                RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH);return;
+            }
+            if(Count(counts,8)>0 && funds>=80) {RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sword);return;}
+        }
+        if(crossbows && Count(frontierRoster,23)<guard) {
+            RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_XBOWMAN);return;
+        }
+        if(Count(counts,108)>0 && frontierLord!=null && frontierLord.Health<frontierLord.MaxHealth &&
+            Count(frontierRoster,79)<2 && funds>110) {
+            RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_HEALER);return;
+        }
+        if(Count(counts,24)>0 && Count(frontierRoster,MountedBallista)>0 && Count(frontierRoster,30)<2 &&
+            funds>=35 && (frontierHomeGuard.Count>=4 || frontierThreat>=5)) {
+            RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER);return;
+        }
+        if(tick>=nextEngineerHire && frontierThreat<5 && fighters>=18 && Count(counts,24)>0 &&
+            freeFieldEngineers<3 && Count(frontierRoster,39)+Count(frontierRoster,40)<2 &&
+            (designatedEngineer==0 || designatedEngineer==seat) && hud->total_food>=35 && hud->gold>=300) {
+            RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER);
+            nextEngineerHire=tick+100;return;
+        }
+        if(FrontierShieldCrewNeeded>0 && tick-lastShieldCrewSurvey<=200 && frontierThreat<5 && Count(counts,24)>0 &&
+            funds>=100 && hud->total_food>=35 && tick%50==0) {
+            FrontierShieldCrewNeeded--;
+            RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER);return;
+        }
+        if(RecruitFrontierMoat(tick,hud))return;
+        if(Count(counts,8)==0) {
+            if(Count(counts,9)>0 && hud->resources[(int)Enums.Goods.STORED_BOWS]>0)
+                RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER);
+            else if(Count(counts,108)>0 && funds>=25)
+                RecruitFrontierUnit(tick,hud,(Enums.eChimps)(funds>=40 && tick%20==0 ? 78 : 82));
+            return;
+        }
+        int shooters=Count(frontierRoster,23)+Count(frontierRoster,22)+ownMix[0]+ownMix[1];
+        int type=0;
+        // Skirmishers throw replenishing spears but do little in close combat
+        // against a column of pikemen and swordsmen. Keep a paid melee reserve.
+        if(heavyEnemies>=6 && melee<
+                Math.Max(5,Math.Min(heavyEnemies,fighters/3)) && funds>=100 && tick%30!=0)
+            type=Sword;
+        else if(shooters<guard && (tick%30!=0 || frontierThreat>=5))
+            type=funds>=85 ? Bow : Sling;
+        else if(Count(counts,24)>0 && funds>420 && Count(frontierRoster,30)<(specialty==FrontierLords.Specialty.Siege?12:8))
+            type=30;
+        else if(tick%40==0) type=FrontierSupportRecruitType(hud);
+        if(type==0 && Count(counts,9)>0 && hud->resources[20]>0 && hud->resources[24]>0)
+            type=25;
+        // The team leader's chosen focus allocates discretionary recruits after the
+        // keep, engineer crew and allied siege escort have had first call on supplies.
+        if(type==0 && tick%40==0) {
+            if(focus=="mobile" && funds>=80) type=Horse;
+            else if(focus=="ranged" && funds>=75) type=Bow;
+            else if(focus=="ranged" && Count(counts,108)>0 && funds>=25) type=82;
+            else if(focus=="heavy" && Count(counts,108)>0 && funds>=40) type=78;
+        }
+        if(type==0) {
+            if(funds<65) {
+                // A stockade skirmisher carries a shield, the camel lancer can engage armoured troops.
+                if(Count(counts,108)>0 && funds>=40 && Count(frontierRoster,78)<Math.Max(8,frontierFoes/3)) type=78;
+                else if(Count(counts,108)>0 && funds>=25) type=82;
+                else if(shooters<guard || frontierThreat>=5) type=Sling;
+                else return;
+            }
+            else if(frontierThreat>=8 && funds>=85 && shooters<guard+16) type=Bow;
+            else if(funds>140 && tick%50==0 && ownMix[2]<(specialty==FrontierLords.Specialty.Cavalry?32:12)) type=Horse;
+            else if(Count(counts,108)>0 && Count(frontierRoster,Sapper)<Math.Min(38,8+frontierFoes/4) && tick%30==0) type=Sapper;
+            else if(Count(counts,108)>0 && tick%70==0 && Count(frontierRoster,85)<10) type=85;
+            else if(tick%40==0 && ownMix[1]<guard+25) type=Bow;
+            else if(assassinOpening && Count(frontierRoster,Assassin)<12 && funds>=80) type=Assassin;
+            else if(Count(counts,108)>0 && Count(frontierRoster,78)<Math.Max(8,fighters/4)) type=78;
+            else if(specialty==FrontierLords.Specialty.Cavalry && funds>=85 && ownMix[2]<Math.Max(8,fighters/4)) type=Horse;
+            else type=funds>=100 && Count(frontierRoster,Sword)<fighters/3 ? Sword : Bow;
+        }
+        RecruitFrontierUnit(tick,hud,(Enums.eChimps)type);
+    }
+
+    private bool ProtectFrontierLord(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings)
+    {
+        if(frontierLord==null)return false;
+        var enemies=foes.Where(u=>FieldSoldier(u) || Siege(u.Type)).ToList();
+        var threats=enemies.Where(u=>!CastleShooter(u) && !Ranged(u.Type) && !Siege(u.Type) &&
+            u.Distance(frontierLord.X,frontierLord.Y)<=14)
+            .OrderBy(u=>u.Distance(frontierLord.X,frontierLord.Y)).ThenByDescending(CastleUnitStrength).ThenBy(u=>u.Serial).ToList();
+        var danger=threats.FirstOrDefault();
+        if(danger==null)return false;
+        var guards=ours.Where(u=>FieldSoldier(u) && u.Distance(frontierLord.X,frontierLord.Y)<=30).ToList();
+        if(tick>=nextCloseScreen) {
+            var line=guards.Where(u=>FormationHeavy(u) && u.Distance(danger.X,danger.Y)<=22)
+                .OrderBy(u=>u.Distance(danger.X,danger.Y)).ThenBy(u=>u.Serial).Take(12).ToList();
+            if(line.Count>=2) {
+                Order(tick,"Castle screen lord",line,danger.X,danger.Y,new[]{danger.Id});
+                nextCloseScreen=tick+450;return true;
+            }
+        }
+        if(tick>=nextCloseDefense) {
+            // A shooter may finish its previous shot. Give a different volley a different
+            // target when a second heavy is already on the stair.
+            var eligible=guards.Where(u=>GuardArcher(u) && (!closeVolleyUntil.ContainsKey(u.Serial) ||
+                closeVolleyUntil[u.Serial]<=tick)).ToList();
+            foreach(var attacker in threats.OrderBy(u=>closeVolleyTargets.ContainsKey(u.Serial) && closeVolleyTargets[u.Serial]>tick?1:0)
+                .ThenBy(u=>u.Distance(frontierLord.X,frontierLord.Y)).ThenBy(u=>u.Health).ThenBy(u=>u.Serial)) {
+                var bow=eligible.Where(u=>u.Distance(attacker.X,attacker.Y)<=18).OrderByDescending(u=>u.Type==23)
+                    .ThenBy(u=>u.Distance(attacker.X,attacker.Y)).ThenBy(u=>u.Serial).Take(8).ToList();
+                if(bow.Count<3)continue;
+                Order(tick,"Castle close volley",bow,attacker.X,attacker.Y,new[]{attacker.Id});
+                foreach(var member in bow)closeVolleyUntil[member.Serial]=tick+600;
+                closeVolleyTargets[attacker.Serial]=tick+350;nextCloseDefense=tick+150;return true;
+            }
+        }
+        if(tick<nextLordMove || frontierLord.Health>frontierLord.MaxHealth*3/4 || danger.Distance(frontierLord.X,frontierLord.Y)>6)
+            return false;
+        // A wounded lord can withdraw behind surviving defenders. Prefer a safe
+        // home or allied keep and avoid sending him toward the opposing siege.
+        var havens=buildings.Where(b=>(b.Owner==seat || frontierBuilders.Contains(b.Owner)) &&
+                (b.Type>=40 && b.Type<=44 || TeamEnclosure.Gate(b.Type)))
+            .Select(b=>new[]{b.X+3,b.Y+3}).Concat(guards.Select(u=>new[]{u.X,u.Y}))
+            .Where(pos=>frontierLord.Distance(pos[0],pos[1])>=8 && frontierLord.Distance(pos[0],pos[1])<=90)
+            .Where(pos=>enemies.All(u=>u.Distance(pos[0],pos[1])>=12))
+            .OrderByDescending(pos=>ours.Count(u=>FieldSoldier(u) && u.Distance(pos[0],pos[1])<=10))
+            .ThenBy(pos=>frontierLord.Distance(pos[0],pos[1])).FirstOrDefault();
+        if(havens==null)return false;
+        Order(tick,"Withdraw wounded lord",new[]{frontierLord},havens[0],havens[1],new int[0]);
+        nextLordMove=tick+1100;return true;
+    }
+
+    private bool StationFrontierGuard(int tick,List<Soldier> ours)
+    {
+        if(tick<nextGuardPost)return false;
+        var guards=ours.Where(u=>frontierHomeGuard.Contains(u.Serial) && !towerWatch.Contains(u.Serial)
+            && u.Distance(home.X+3,home.Y+3)>6).ToList();
+        if(guards.Count<2)return false;
+        Order(tick,"Post keep defenders",guards,home.X+3,home.Y+3,new int[0]);
+        nextGuardPost=tick+1100;return true;
+    }
+
+    // Reproduce the normal selection, engineer build button and placement gesture.
+    // The native build can still fail because of gold, space, range or a lost crew.
+    private bool AdvanceSiegePlacement(int tick,E.PlayStateReturnData* hud)
+    {
+        if(siegeCrew==null) return false;
+        int phase=tick-placementTick;
+        fixed(int* group=siegeCrew) {
+            if(phase==0) {
+                E.DLL_GameAction((int)Enums.GameActionCommand.CloseTroopsPanel,0,0,0);
+                E.DLL_TroopSelection(1,false,false,0,null,false,false,0,null,10,10,false,siegeCrew.Length,group);
+            }
+            if(phase==1 || phase==2)
+                E.DLL_TroopSelection(phase+1,false,false,siegeCrew.Length,group,true,phase==1,0,null,200,200,false,0,null);
+            if(siegeBuild==Enums.GameActionCommand.Troops_AttackHere) {
+                if(phase==2) {MouseX=siegeX;MouseY=siegeY;}
+                if(phase==4) {
+                    E.DLL_GameAction((int)Enums.GameActionCommand.Troops_ChangeStance,-1,(int)Enums.eMappers.MAPPER_STANCE_STAND,0);
+                    if(siegeRecharge) {
+                        E.DLL_GameAction((int)Enums.GameActionCommand.AmmoRecharge,0,0,0);
+                        nextAmmoCheck=tick+1200;
+                    }
+                    E.DLL_GameAction((int)Enums.GameActionCommand.Troops_AttackHere,0,0,0);
+                }
+                if(phase==5 || phase==8)E.DLL_TroopSelection(0,false,false,0,null,false,false,0,null,220,220,false,0,null);
+                if(phase==6 || phase==7)E.DLL_TroopSelection(0,phase==6,phase==7,0,null,false,false,0,null,220,220,false,0,null);
+                if(phase>=10) {siegeCrew=null;siegeRecharge=false;MouseX=MouseY=-1;}
+                return true;
+            }
+            if(phase==4) {
+                siegeMapper=E.DLL_GameAction((int)siegeBuild,0,0,0);
+                if(siegeMapper<=0) {
+                    if(siegeBuild==Enums.GameActionCommand.EngBuild_Catapult || siegeBuild==Enums.GameActionCommand.EngBuild_Trebuchet)
+                        Log(tick,"Native siege build command unavailable after crew selection; waiting before retry.");
+                    siegeCrew=null;MouseX=MouseY=-1;return true;
+                }
+                MouseX=siegeX; MouseY=siegeY;
+            }
+            if(phase==6) {
+                LogEstateOrder(tick,hud,"siege equipment",siegeMapper,siegeX,siegeY,"crew deployment site");
+                E.DLL_StartMapAction(siegeMapper);
+            }
+            if(phase>=8 && phase<=10) E.DLL_MapAction(siegeMapper,siegeX,siegeY,0,seat,true,false,phase-7);
+            if(phase>=13) {siegeCrew=null;siegeRecharge=false; MouseX=MouseY=-1;}
+        }
+        return true;
+    }
+
+    private bool ChooseBattery(int tick,Building keep,List<Soldier> foes,List<Building> sites)
+    {
+        if(batteryOwner!=0 && batteryOwner!=keep.Owner) {
+            batteryChosen=0;screenRoute=null;batteryScreen.Clear();breachParty.Clear();
+            mobileBatteryRoute.Clear();mobileBatteryLeg.Clear();mobileBatteryProgress.Clear();stalledBatteryTargets.Clear();
+            breachOuter=breachTick=breachHoldUntil=lastBatteryTarget=0;breachAssault=false;
+            nextSiteReview=screenRouteRetry=0;
+        }
+        batteryOwner=keep.Owner;
+        // Keep one destination for the whole deployment. Expiry is a review time,
+        // not permission to move the site underneath an escort in transit.
+        if(batteryChosen>0 && (batteryChosen>tick || frontierMarching || screenRoute!=null || batteryScreen.Count>0))return true;
+        var forts=sites.Where(b=>b.Owner==keep.Owner && (TeamEnclosure.Tower(b.Type) || TeamEnclosure.Gate(b.Type))).ToList();
+        if(forts.Count==0)return false;
+        bool heavyTowers=forts.Any(f=>f.Type==77 || f.Type==78);
+        int standOff=heavyTowers?74:54;
+        int best=int.MaxValue,bx=0,by=0;
+        for(int dx=-104;dx<=104;dx+=8)for(int dy=-104;dy<=104;dy+=8) {
+            if(Math.Max(Math.Abs(dx),Math.Abs(dy))<32)continue;
+            int x=keep.X+dx,y=keep.Y+dy,avoidUntil;
+            if(unreachableBatterySites.TryGetValue(x*800+y,out avoidUntil) && avoidUntil>tick)continue;
+            if(!SiegeGround(x,y) || !SiegeGround(x-2,y) || !SiegeGround(x+2,y) || !SiegeGround(x,y-2) || !SiegeGround(x,y+2))continue;
+            int range=forts.Min(f=>ShotDistance(x,y,f.X+3,f.Y+3));
+            if(range<(heavyTowers?68:44) || range>(heavyTowers?78:72))continue;
+            int approach=SupportDistance(home.X,home.Y,x,y);
+            int risk=BatteryApproachRisk(x,y,forts,foes);
+            int cost=risk*3+Math.Abs(range-standOff)*4+approach/3;
+            if(cost>=best)continue;
+            best=cost;bx=x;by=y;
+        }
+        if(best==int.MaxValue)return false;
+        batteryX=bx;batteryY=by;batteryChosen=tick+18000;
+        screenRoute=null;screenLeg=screenRetries=0;
+        Log(tick,"Siege battery committed at "+batteryX+","+batteryY+".");
+        return true;
+    }
+
+    private bool EngineerAvailable(Soldier unit,int tick)
+    {
+        int until;
+        return !IsShieldCrew(unit) && (!crewBusyUntil.TryGetValue(unit.Serial,out until) || until<=tick);
+    }
+
+    private bool OperateBattery(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud)
+    {
+        if(peaceActive || frontierThreat>=Math.Max(7,frontierHomeGuard.Count/2))return false;
+        var guns=ours.Where(u=>u.Type==39 || u.Type==40).OrderBy(u=>u.Serial).ToList();
+        var live=new HashSet<uint>(ours.Select(u=>u.Serial));
+        if(pendingSiegeBuilders!=null) {
+            var built=guns.FirstOrDefault(g=>g.Type==pendingSiegeType && g.Distance(pendingSiegeX,pendingSiegeY)<=5 && !staffedSiegePieces.Contains(g.Serial));
+            if(built!=null) {
+                // Native construction installs its builders as crew. They become
+                // unselectable and their census coordinates can stay at the build
+                // site when the piece moves; proximity is not a loss of staffing.
+                foreach(var serial in pendingSiegeBuilders)assignedSiegeCrew[serial]=built.Serial;
+                staffedSiegePieces.Add(built.Serial);crewedAt[built.Serial]=tick;
+                Log(tick,"Native siege piece "+built.Type+" constructed with "+pendingSiegeBuilders.Count+" paid engineers.");
+                pendingSiegeBuilders=null;
+            } else if(tick-pendingSiegeTick>1800) {
+                foreach(var serial in pendingSiegeBuilders)crewBusyUntil[serial]=tick+3000;
+                pendingSiegeBuilders=null;Log(tick,"Native siege placement was not confirmed; retaining the crew for another site.");
+            }
+        }
+        staffedSiegePieces.RemoveWhere(id=>guns.All(g=>g.Serial!=id));
+        foreach(var serial in assignedSiegeCrew.Keys.ToList()) {
+            if(!guns.Any(g=>g.Serial==assignedSiegeCrew[serial]) || !live.Contains(serial) && !staffedSiegePieces.Contains(assignedSiegeCrew[serial]))
+                assignedSiegeCrew.Remove(serial);
+            else crewBusyUntil[serial]=tick+3000;
+        }
+        var crew=ours.Where(u=>u.Type==30 && !assignedSiegeCrew.ContainsKey(u.Serial) && EngineerAvailable(u,tick) &&
+            (!assignedTowerCrew.ContainsKey(u.Serial) || !ours.Any(g=>g.Type==MountedBallista && g.Serial==assignedTowerCrew[u.Serial]))).ToList();
+        if(designatedEngineer>0 && designatedEngineer!=seat && guns.Count==0)return false;
+        if(tick<nextSiteReview && guns.Count==0)return false;
+        if(crew.Count<2 && guns.Count==0)return false;
+        if(!ChooseBattery(tick,enemy,foes,sites)) {nextSiteReview=tick+2400;return false;}
+
+        // Observe the target on every census, including while a volley is in flight.
+        var previousTarget=sites.FirstOrDefault(b=>b.Id==lastBatteryTarget && b.Owner==enemy.Owner);
+        if(lastBatteryTarget!=0 && previousTarget!=null && previousTarget.Health<lastBatteryHealth) {
+            Log(tick,"Bombardment target health fell from "+lastBatteryHealth+" to "+previousTarget.Health+".");
+            batteryLastProgress=tick;lastBatteryHealth=previousTarget.Health;
+        }
+        if(lastBatteryTarget!=0 && previousTarget==null) {
+            Log(tick,"Bombardment target removed; surveying passage before assault.");
+            lastBatteryTarget=0;breachTick=0;nextBombard=0;
+        }
+        foreach(var piece in guns) {
+            int assigned=assignedSiegeCrew.Count(pair=>pair.Value==piece.Serial);
+            if(assigned<SiegeCrewSize(piece))staffedSiegePieces.Remove(piece.Serial);
+            if(assigned>=SiegeCrewSize(piece))continue;
+            int retry;
+            if(crewedAt.TryGetValue(piece.Serial,out retry) && tick-retry<2400)continue;
+            var men=crew.Where(u=>u.Distance(piece.X,piece.Y)<70).OrderBy(u=>u.Distance(piece.X,piece.Y)).ThenBy(u=>u.Serial)
+                .Take(SiegeCrewSize(piece)-assigned).ToList();
+            if(men.Count==0)continue;
+            foreach(var man in men) {assignedSiegeCrew[man.Serial]=piece.Serial;crewBusyUntil[man.Serial]=tick+3000;}
+            Order(tick,"Crew siege engine",men,piece.X,piece.Y,new[]{piece.Id});crewedAt[piece.Serial]=tick;return true;
+        }
+        foreach(var piece in guns) {
+            if(assignedSiegeCrew.Count(pair=>pair.Value==piece.Serial)<SiegeCrewSize(piece))continue;
+            var actualCrew=ours.Where(u=>assignedSiegeCrew.ContainsKey(u.Serial) && assignedSiegeCrew[u.Serial]==piece.Serial).ToList();
+            if(!staffedSiegePieces.Contains(piece.Serial) && actualCrew.Count(u=>u.Distance(piece.X,piece.Y)<=2)<SiegeCrewSize(piece)) {
+                int retry=crewedAt[piece.Serial];
+                if(tick-retry>=4500) {
+                    foreach(var man in actualCrew)assignedSiegeCrew.Remove(man.Serial);
+                    crewedAt.Remove(piece.Serial);
+                    Log(tick,"Siege crew did not arrive; releasing its assignment for a new approach.");
+                }
+                continue;
+            }
+            staffedSiegePieces.Add(piece.Serial);
+            int fireReview;
+            if(tick<nextBombard || siegeFireReview.TryGetValue(piece.Serial,out fireReview) && tick<fireReview)continue;
+            var target=sites.Where(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)) &&
+                    ShotDistance(piece.X,piece.Y,b.X+3,b.Y+3)<=BombardRange(piece) && piece.Distance(b.X+3,b.Y+3)>=16 &&
+                    (!stalledBatteryTargets.ContainsKey(b.Id) || tick>=stalledBatteryTargets[b.Id]))
+                .OrderByDescending(b=>b.Id==lastBatteryTarget).ThenByDescending(b=>TeamEnclosure.Gate(b.Type))
+                .ThenBy(b=>piece.Distance(b.X+3,b.Y+3)).ThenBy(b=>b.Id).FirstOrDefault();
+            if(target==null)continue;
+            if(lastBatteryTarget==target.Id && tick-batteryLastProgress>=6500) {
+                stalledBatteryTargets[target.Id]=tick+9000;lastBatteryTarget=0;nextBombard=tick+600;
+                Log(tick,"Bombardment made no measured damage; suspending this target and holding the screen.");
+                continue;
+            }
+            if(lastBatteryTarget!=target.Id) {
+                lastBatteryTarget=target.Id;lastBatteryHealth=target.Health;batteryLastProgress=tick;
+            }
+            // Attack Here changes the native troop mode; it returns no build
+            // mapper. Complete its ordinary ground right-click after selection.
+            siegeCrew=new[]{piece.Id};siegeX=target.X+3;siegeY=target.Y+3;placementTick=tick;
+            siegeBuild=Enums.GameActionCommand.Troops_AttackHere;
+            siegeRecharge=hud->resources[(int)Enums.Goods.STORED_STONE_BLOCKS]>=10 && tick>=nextAmmoCheck;
+            Log(tick,"Bombard fortification: native attack-here with "+piece.Type+" at "+siegeX+","+siegeY+"; target health "+target.Health+".");
+            AdvanceSiegePlacement(tick,hud);
+            siegeFireReview[piece.Serial]=tick+1800;nextBombard=tick+100;return true;
+        }
+
+        // Reserve a stable company; replacing it on every tick resets the native formation.
+        batteryScreen.IntersectWith(live);
+        batteryScreen.RemoveWhere(id=>frontierHomeGuard.Contains(id) || reliefParty.Contains(id) || reliefHomeGuard.Contains(id) ||
+            ours.Any(u=>u.Serial==id && (FrontierSupportReserved(u) || GateApproachReserved(u) || towerWatch.Contains(id))));
+        var escorts=ours.Where(u=>batteryScreen.Contains(u.Serial)).ToList();
+        if(escorts.Count<4) {
+            escorts=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial) && !resourcePatrol.Contains(u.Serial) &&
+                !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) && !FrontierSupportReserved(u) &&
+                !GateApproachReserved(u) && !towerWatch.Contains(u.Serial) &&
+                (BatteryShooter(u) || BatteryHeavy(u)))
+                .OrderBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).ToList();
+            int limit=Math.Min(16,Math.Max(4,escorts.Count/2));
+            var heavy=escorts.Where(BatteryHeavy).Take(Math.Min(6,Math.Max(2,(limit+1)/2))).ToList();
+            escorts=heavy.Concat(escorts.Where(BatteryShooter).Take(limit-heavy.Count))
+                .Concat(escorts.Where(BatteryHeavy).Skip(heavy.Count)).Take(limit).ToList();
+            if(escorts.Count<4)return false;
+            batteryScreen.Clear();batteryScreen.UnionWith(escorts.Select(u=>u.Serial));screenRoute=null;
+        }
+        screeningUntil=tick+4000;
+        int quorum=Math.Max(4,(escorts.Count+1)/2);
+        bool covered=escorts.Count(u=>u.Distance(batteryX,batteryY)<=14)>=quorum;
+        // A long approach should carry a mobile piece with its paid crew. Waiting
+        // for the escort to finish the entire march strands all engineers at home.
+        if(!covered && guns.Count==0 && crew.Count>=2 && hud->gold>=260 && tick>=nextBattery && pendingSiegeBuilders==null) {
+            var builders=crew.OrderBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).Take(2).ToList();
+            var place=(from dx in Enumerable.Range(-5,11) from dy in Enumerable.Range(-5,11)
+                let x0=builders[0].X+dx let y0=builders[0].Y+dy
+                where Math.Max(Math.Abs(dx),Math.Abs(dy))>=2 && SiegeBuildGround(x0,y0) &&
+                    !foes.Any(u=>FieldSoldier(u) && u.Distance(x0,y0)<35)
+                orderby Math.Abs(Math.Max(Math.Abs(dx),Math.Abs(dy))-3),x0,y0 select new[]{x0,y0}).FirstOrDefault();
+            if(place!=null) {
+                int x=place[0],y=place[1];
+                foreach(var man in builders)crewBusyUntil[man.Serial]=tick+700;
+                pendingSiegeBuilders=builders.Select(u=>u.Serial).ToList();pendingSiegeType=39;
+                pendingSiegeX=x;pendingSiegeY=y;pendingSiegeTick=tick;
+                siegeCrew=builders.Select(u=>u.Id).ToArray();siegeX=x;siegeY=y;placementTick=tick;
+                siegeBuild=Enums.GameActionCommand.EngBuild_Catapult;AdvanceSiegePlacement(tick,hud);nextBattery=tick+2400;
+                Log(tick,"Construct mobile catapult before the screened march.");return true;
+            }
+        }
+        if(!covered) {
+            if(tick<nextBatteryScreen || tick<screenRouteRetry)return false;
+            if(screenRoute==null) {
+                var lead=escorts.OrderBy(u=>u.Distance(batteryX,batteryY)).ElementAt(escorts.Count/2);
+                var forts=sites.Where(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type))).ToList();
+                screenRoute=FindGateRoute(lead.X,lead.Y,batteryX,batteryY,forts,foes,sites);
+                if(screenRoute==null) {
+                    // A physically unsuitable path must release the scored
+                    // destination or all future retries choose the same site.
+                    unreachableBatterySites[batteryX*800+batteryY]=tick+18000;
+                    batteryChosen=0;
+                    screenRouteRetry=tick+1800;nextSiteReview=tick+1800;
+                    Log(tick,"Battery route unavailable; holding engineers at home.");return false;
+                }
+                screenLeg=0;screenRouteX=batteryX;screenRouteY=batteryY;screenLastProgress=tick;screenDistance=int.MaxValue;
+            }
+            while(screenLeg<screenRoute.Count-1 && escorts.Count(u=>u.Distance(screenRoute[screenLeg][0],screenRoute[screenLeg][1])<=9)>=quorum) {
+                screenLeg++;screenDistance=int.MaxValue;screenLastProgress=tick;screenRetries=0;
+            }
+            var waypoint=screenRoute[screenLeg];
+            int distance=escorts.OrderBy(u=>u.Distance(waypoint[0],waypoint[1])).ElementAt(quorum-1).Distance(waypoint[0],waypoint[1]);
+            if(distance<=screenDistance-3) {screenDistance=distance;screenLastProgress=tick;}
+            if(tick-screenLastProgress>=6000) {
+                screenRetries++;screenLastProgress=tick;
+                if(screenRetries>=2) {
+                    Order(tick,"Regroup siege column",escorts,home.X+3,home.Y+3,new int[0]);
+                    batteryScreen.Clear();screenRoute=null;nextSiteReview=screenRouteRetry=tick+9000;
+                    Log(tick,"Battery escort stalled twice; recalling it before another deployment.");return true;
+                }
+                screenRoute=null;screenRouteRetry=tick+900;return false;
+            }
+            // Keep mobile artillery one verified waypoint behind its screen.
+            // Its engineers stay assigned while the native piece moves.
+            var follow=screenRoute[Math.Max(0,screenLeg-1)];
+            var mobile=guns.FirstOrDefault(g=>g.Type==39 && g.Distance(follow[0],follow[1])>8 &&
+                assignedSiegeCrew.Count(pair=>pair.Value==g.Serial)>=2);
+            if(mobile!=null && tick>=nextBattery && (screenLeg>0 || escorts.Count(u=>u.Distance(follow[0],follow[1])<=10)>=quorum)) {
+                if(MoveBatteryPiece(tick,mobile,follow[0],follow[1]))return true;
+            }
+            Order(tick,"Screen battery site",escorts,waypoint[0],waypoint[1],new int[0]);
+            nextBatteryScreen=tick+1500;return true;
+        }
+        if(tick<nextBattery)return false;
+        // Catapults are mobile; trebuchets must be built at the final firing site.
+        // Give available engineers a turn to advance and assemble a stationary
+        // battery even while a mobile catapult is still on a long approach.
+        foreach(var gun in guns.Where(g=>g.Type==39 && g.Distance(batteryX,batteryY)>10 &&
+            (crew.Count<3 || guns.Any(u=>u.Type==40) || (tick/1800)%2==0))) {
+            List<int[]> route;
+            if(!mobileBatteryRoute.TryGetValue(gun.Serial,out route)) {
+                route=FindGateRoute(gun.X,gun.Y,batteryX,batteryY,sites.Where(b=>b.Owner==enemy.Owner &&
+                    (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type))).ToList(),foes,sites);
+                if(route==null)continue;
+                mobileBatteryRoute[gun.Serial]=route;mobileBatteryLeg[gun.Serial]=0;
+            }
+            int leg=mobileBatteryLeg[gun.Serial];
+            while(leg<route.Count-1 && gun.Distance(route[leg][0],route[leg][1])<=7)leg++;
+            mobileBatteryLeg[gun.Serial]=leg;
+            if(MoveBatteryPiece(tick,gun,route[leg][0],route[leg][1]))return true;
+        }
+        if(guns.Count>=3 || crew.Count<2 || hud->gold<260 || pendingSiegeBuilders!=null)return false;
+        var near=crew.Where(u=>u.Distance(batteryX,batteryY)<13).OrderBy(u=>u.Distance(batteryX,batteryY)).ThenBy(u=>u.Serial).ToList();
+        int range=sites.Where(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)))
+            .Select(b=>ShotDistance(batteryX,batteryY,b.X+3,b.Y+3)).DefaultIfEmpty(100).Min();
+        bool trebuchet=range>54 || guns.Any(g=>g.Type==39);
+        int needed=trebuchet?3:2;
+        if(near.Count>=needed) {
+            var builders=near.Take(needed).ToList();
+            var pad=ForwardSiegePad(builders[0],ours,foes,batteryX,batteryY);
+            if(pad!=null) {
+                int x=pad[0],y=pad[1];
+                foreach(var man in builders)crewBusyUntil[man.Serial]=tick+700;
+                pendingSiegeBuilders=builders.Select(u=>u.Serial).ToList();pendingSiegeType=trebuchet?40:39;
+                pendingSiegeX=x;pendingSiegeY=y;pendingSiegeTick=tick;
+                siegeCrew=builders.Select(u=>u.Id).ToArray();siegeX=x;siegeY=y;placementTick=tick;
+                siegeBuild=trebuchet?Enums.GameActionCommand.EngBuild_Trebuchet:Enums.GameActionCommand.EngBuild_Catapult;
+                AdvanceSiegePlacement(tick,hud);nextBattery=tick+1800;return true;
+            }
+            nextBattery=tick+1200;return false;
+        }
+        var deploying=crew.Where(u=>u.Distance(batteryX,batteryY)>=13).OrderBy(u=>u.Distance(batteryX,batteryY))
+            .ThenBy(u=>u.Serial).Take(needed-near.Count).ToList();
+        if(deploying.Count==0)return false;
+        // Use the surveyed route for engineers too; a direct move can cross the castle.
+        var routeToSite=FindGateRoute(deploying[0].X,deploying[0].Y,batteryX,batteryY,
+            sites.Where(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type))).ToList(),foes,sites);
+        if(routeToSite==null) {nextBattery=tick+3000;return false;}
+        var point=routeToSite.FirstOrDefault(p=>deploying.Any(u=>u.Distance(p[0],p[1])>8)) ?? new[]{batteryX,batteryY};
+        Order(tick,"Castle deploy siege engineers",deploying,point[0],point[1],new int[0]);nextBattery=tick+1500;return true;
+    }
+
+    private bool ProtectEconomicSites(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites)
+    {
+        if(tick<peaceEndTick)return false;
+        if(tick>=nextOutpostSurvey) {
+            nextOutpostSurvey=tick+1400;resourceUndefended=0;
+            var industry=sites.Where(b=>b.Owner==seat && (b.Type==5 || b.Type==20 || b.Type==30 || b.Type==32)
+                && Math.Max(Math.Abs(home.X-b.X),Math.Abs(home.Y-b.Y))>28).ToList();
+            var danger=foes.Where(u=>FieldSoldier(u) || Siege(u.Type)).ToList();
+            var hub=industry.Select(b=>new {site=b, value=industry.Count(k=>Math.Max(Math.Abs(k.X-b.X),Math.Abs(k.Y-b.Y))<24),
+                    pressure=danger.Count(u=>u.Distance(b.X,b.Y)<40)})
+                .Where(b=>b.value>=2 && b.pressure>0).OrderByDescending(b=>b.value).ThenByDescending(b=>b.pressure)
+                .ThenBy(b=>b.site.Id).FirstOrDefault();
+            if(hub!=null) {resourceAnchorX=hub.site.X;resourceAnchorY=hub.site.Y;resourceUndefended=hub.pressure;}
+        }
+        if(resourceUndefended==0) {resourcePatrol.Clear();return false;}
+        var forts=sites.Where(CastleOwnFort).ToList();
+        var patrol=ours.Where(u=>(Ranged(u.Type)||u.Type==25) && !frontierColumn.Contains(u.Serial) &&
+                !frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !castlePosting.Contains(u.Serial) &&
+                !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) && !towerWatch.Contains(u.Serial) &&
+                !batteryScreen.Contains(u.Serial) && !FrontierSupportReserved(u) && !GateApproachReserved(u) &&
+                !CastleOnTower(u,forts))
+            .OrderByDescending(u=>resourcePatrol.Contains(u.Serial)).ThenByDescending(u=>u.Type==Horse)
+            .ThenBy(u=>u.Distance(resourceAnchorX,resourceAnchorY)).ThenBy(u=>u.Serial)
+            .Take(Math.Min(ours.Count/3,Math.Min(40,Math.Max(10,resourceUndefended)))).ToList();
+        var homeThreat=foes.Where(u=>(FieldSoldier(u)||Siege(u.Type)) && u.Distance(home.X,home.Y)<=55).ToList();
+        var homeReserve=ours.Where(u=>FieldSoldier(u) && !patrol.Contains(u) && u.Distance(home.X,home.Y)<=75).ToList();
+        var fieldThreat=foes.Where(u=>(FieldSoldier(u)||Siege(u.Type)) && u.Distance(resourceAnchorX,resourceAnchorY)<35).ToList();
+        if(homeReserve.Count<16 || CastleStrength(homeReserve)<CastleStrength(homeThreat)*1.25 ||
+            CastleStrength(patrol)<CastleStrength(fieldThreat)*1.35) {
+            var returning=ours.Where(u=>resourcePatrol.Contains(u.Serial) && u.Distance(home.X,home.Y)>16).ToList();
+            resourcePatrol.Clear();
+            if(returning.Count>=3 && tick>=nextOutpostGuard) {
+                Order(tick,"Recall resource defense",returning,home.X+3,home.Y+3,new int[0]);nextOutpostGuard=tick+1200;return true;
+            }
+            return false;
+        }
+        resourcePatrol.Clear();resourcePatrol.UnionWith(patrol.Select(u=>u.Serial));
+        if(patrol.Count<4 || tick<nextOutpostGuard)return false;
+        var threat=foes.Where(u=>(FieldSoldier(u)||Siege(u.Type)) && u.Distance(resourceAnchorX,resourceAnchorY)<35)
+            .OrderByDescending(u=>Siege(u.Type)).ThenBy(u=>u.Distance(resourceAnchorX,resourceAnchorY)).FirstOrDefault();
+        if(threat==null) return false;
+        Order(tick,"Defend working farms and mines",patrol,threat.X,threat.Y,new[]{threat.Id});
+        nextOutpostGuard=tick+950;return true;
+    }
+
+    private bool BatteryFormationPoint(int x,int y,out int px,out int py)
+    {
+        for(int radius=0;radius<=3;radius++)for(int dx=-radius;dx<=radius;dx++)for(int dy=-radius;dy<=radius;dy++) {
+            if(!SiegeGround(x+dx,y+dy))continue;
+            px=x+dx;py=y+dy;return true;
+        }
+        px=py=0;return false;
+    }
+
+    private bool FormBatteryScreen(int tick,Soldier train,List<Soldier> screen,List<Soldier> foes)
+    {
+        var heavy=screen.Where(BatteryHeavy).OrderBy(u=>u.Serial).ToList();
+        var shooters=screen.Where(BatteryShooter).OrderBy(u=>u.Serial).ToList();
+        if(heavy.Count<2 || shooters.Count<2)return false;
+        var threat=foes.Where(u=>(FieldSoldier(u)||Siege(u.Type)) && u.Distance(train.X,train.Y)<=42)
+            .OrderBy(u=>u.Distance(train.X,train.Y)).ThenBy(u=>u.Serial).FirstOrDefault();
+        if(threat==null && (train.Distance(batteryX,batteryY)>18 || screen.Count(u=>u.Distance(train.X,train.Y)<=24)<4))return false;
+        if(tick<nextBatteryFormation)return false;
+        int tx=threat==null?enemy.X:threat.X,ty=threat==null?enemy.Y:threat.Y;
+        int dx=tx-train.X,dy=ty-train.Y,span=Math.Max(1,Math.Max(Math.Abs(dx),Math.Abs(dy)));
+        int fx,fy,rx,ry,bx,by;
+        if(!BatteryFormationPoint(train.X+dx*8/span,train.Y+dy*8/span,out fx,out fy) ||
+            !BatteryFormationPoint(train.X+dx*2/span,train.Y+dy*2/span,out rx,out ry) ||
+            !BatteryFormationPoint(train.X-dx*6/span,train.Y-dy*6/span,out bx,out by) ||
+            SupportDistance(fx,fy,rx,ry)>14 || (fx-rx)*dx+(fy-ry)*dy<=0)return false;
+        for(int step=1;step<=8;step++)if(!SiegeGround(rx+(fx-rx)*step/8,ry+(fy-ry)*step/8))return false;
+        batteryFrontX=fx;batteryFrontY=fy;batteryRangedX=rx;batteryRangedY=ry;batteryReserveX=bx;batteryReserveY=by;
+        int reserveCount=heavy.Count>=3?Math.Max(1,heavy.Count/3):0;
+        var line=heavy.Take(heavy.Count-reserveCount).ToList();var reserve=heavy.Skip(line.Count).ToList();
+        var pressure=foes.Where(u=>FieldSoldier(u) && u.Distance(train.X,train.Y)<=20).ToList();
+        bool covered=shooters.Count(u=>u.Distance(rx,ry)<=4)>=2;
+        bool weak=line.Average(u=>u.MaxHealth==0?1:(double)u.Health/u.MaxHealth)<0.45 ||
+            pressure.Count>0 && CastleStrength(pressure)>CastleStrength(screen)*1.4;
+        if(weak || !covered && pressure.Count>0 && line.Any(u=>shooters.All(r=>r.Distance(u.X,u.Y)>18))) {
+            Order(tick,"Castle battery regroup",screen,bx,by,new int[0]);nextBatteryFormation=tick+1500;
+            batteryFormationReady=false;screeningUntil=tick+2500;
+            Log(tick,"Battery screen regrouping behind the guns to restore ranged cover.");return true;
+        }
+        if(!covered) {
+            Order(tick,"Castle battery ranged line",shooters,rx,ry,new int[0]);nextBatteryFormation=tick+650;
+            batteryFormationReady=false;return true;
+        }
+        // Stand at a bounded point facing the threat. No chase order can draw
+        // the heavy infantry beyond the shooters' measured supporting distance.
+        var forward=line.Where(u=>u.Distance(fx,fy)>3).ToList();
+        if(forward.Count>0) {
+            Order(tick,"Castle battery heavy line",forward,fx,fy,new int[0]);nextBatteryFormation=tick+650;
+            batteryFormationReady=false;return true;
+        }
+        var rear=reserve.Where(u=>u.Distance(bx,by)>4).ToList();
+        if(rear.Count>0) {
+            Order(tick,"Castle battery reserve",rear,bx,by,new int[0]);nextBatteryFormation=tick+650;return true;
+        }
+        bool realCover=line.All(u=>shooters.Count(r=>r.Distance(u.X,u.Y)<=18)>=2);
+        if(realCover && !batteryFormationReady) {
+            Log(tick,"Battery formation confirmed: "+line.Count+" heavy infantry ahead of "+shooters.Count+
+                " shooters, "+reserve.Count+" in reserve; engineers behind the line.");
+            batteryFormationReady=true;
+        }
+        nextBatteryFormation=tick+500;return false;
+    }
+
+    private bool ProtectOwnBattery(int tick,List<Soldier> ours,List<Soldier> foes)
+    {
+        if(peaceActive)return false;
+        var train=ours.Where(u=>(u.Type==30 || u.Type==39 || u.Type==40) && u.Distance(home.X,home.Y)>55)
+            .OrderByDescending(u=>u.Type!=30).ThenBy(u=>u.Distance(enemy.X,enemy.Y)).ThenBy(u=>u.Serial).FirstOrDefault();
+        if(frontierThreat>=8 || coverOwner>0) {batteryScreen.Clear();screeningUntil=0;batteryFormationReady=false;return false;}
+        if(train==null) {
+            if(tick>=screeningUntil)batteryScreen.Clear();
+            return false;
+        }
+        var available=ours.Where(u=>(BatteryShooter(u)||BatteryHeavy(u)) && !frontierHomeGuard.Contains(u.Serial) &&
+            !resourcePatrol.Contains(u.Serial) && !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) &&
+            !FrontierSupportReserved(u) && !GateApproachReserved(u) && !towerWatch.Contains(u.Serial)).ToList();
+        var screen=available.Where(u=>batteryScreen.Contains(u.Serial)).ToList();
+        if(screen.Count<4) {
+            var heavy=available.Where(BatteryHeavy).OrderBy(u=>u.Distance(train.X,train.Y)).Take(6).ToList();
+            screen=heavy.Concat(available.Where(BatteryShooter).OrderBy(u=>u.Distance(train.X,train.Y)).Take(10)).ToList();
+            if(screen.Count<4)return false;
+            batteryScreen.Clear();batteryScreen.UnionWith(screen.Select(u=>u.Serial));
+        } else if(!screen.Any(BatteryHeavy)) {
+            // Add nearby heavy reinforcements without replacing a company in transit.
+            var join=available.Where(u=>BatteryHeavy(u) && u.Distance(train.X,train.Y)<=30).Take(Math.Max(0,16-screen.Count)).ToList();
+            screen.AddRange(join);batteryScreen.UnionWith(join.Select(u=>u.Serial));
+        }
+        if(FormBatteryScreen(tick,train,screen,foes))return true;
+        if(tick<screeningUntil && !foes.Any(u=>FieldSoldier(u) && u.Distance(train.X,train.Y)<30))return false;
+        if(screen.Count<4 || tick<nextBatteryScreen)return false;
+        // Keep the formation intact while it shadows a close threat. Melee hold
+        // in front; shooters and the reserve never receive the same attack target.
+        if(screen.Count(BatteryHeavy)>=2 && screen.Count(BatteryShooter)>=2)return false;
+        int x,y;
+        if(!SupportPoint(train.X,train.Y,home.X,home.Y,foes,6,out x,out y))return false;
+        var marching=screen.Where(u=>u.Distance(x,y)>10).ToList();
+        if(marching.Count==0)return false;
+        Order(tick,"Castle escort siege crew",marching,x,y,new int[0]);nextBatteryScreen=tick+1250;return true;
+    }
+
+    private bool BreachLaneClear(int depth)
+    {
+        // A damaged outer course is not a passage. Check a three-tile lane all
+        // the way to the inner landing, including every moat and masonry layer.
+        for(int d=depth;d>=Math.Max(3,breachInner);d--)for(int width=-1;width<=1;width++) {
+            int x=breachX+d*breachDx-width*breachDy,y=breachY+d*breachDy+width*breachDx;
+            if(!GameWorld.ContainsCoordinate(x,y))return false;
+            var tile=siegeTerrain(x,y);
+            if(tile.path_connection_layer<=0 || TeamEnclosure.Wall(tile) || (tile.logic_layer&MoatFlag)!=0 ||
+                tile.structure_layer!=0 && tile.structure_layer!=enemy.Id)return false;
+        }
+        return true;
+    }
+
+    private bool FindBreach(int tick,List<Soldier> foes)
+    {
+        if(tick<breachTick && breachOuter>0) {
+            breachPassable=BreachLaneClear(breachOuter);return true;
+        }
+        int best=int.MaxValue;
+        for(int side=0;side<4;side++) {
+            int dx=side==0?1:side==1?-1:0,dy=side==2?1:side==3?-1:0;
+            for(int offset=-18;offset<=18;offset+=3) {
+                int ax=enemy.X+3-dy*offset,ay=enemy.Y+3+dx*offset;
+                int walls=0,moats=0,outer=0;bool blocked=false;
+                // Stop at an inner landing outside the keep's own footprint.
+                // Keep foundations are not an infantry path through the curtain.
+                for(int d=96;d>=12;d--) {
+                    int x=ax+d*dx,y=ay+d*dy;
+                    if(!GameWorld.ContainsCoordinate(x,y)){blocked=true;break;}
+                    var tile=siegeTerrain(x,y);
+                    bool wet=(tile.logic_layer&MoatFlag)!=0,wall=TeamEnclosure.Wall(tile);
+                    if(tile.structure_layer!=0 && tile.structure_layer!=enemy.Id || !wet && !wall && tile.path_connection_layer<=0) {blocked=true;break;}
+                    if(wet || wall) {outer=Math.Max(outer,d);if(wet)moats++;else walls++;}
+                }
+                if(blocked || walls+moats>18)continue;
+                int landing=Math.Max(54,outer+4),x0=ax+landing*dx,y0=ay+landing*dy;
+                if(!SiegeGround(x0,y0))continue;
+                int cost=walls*8+moats*12+SupportDistance(batteryX,batteryY,x0,y0)/2+
+                    foes.Count(u=>(Ranged(u.Type)||Siege(u.Type)) && u.Distance(x0,y0)<35)*10;
+                if(cost>=best)continue;
+                best=cost;breachX=ax;breachY=ay;breachDx=dx;breachDy=dy;breachDepth=outer;breachOuter=landing;breachInner=12;
+            }
+        }
+        breachTick=tick+1800;
+        if(best==int.MaxValue){breachOuter=0;breachPassable=false;return false;}
+        breachPassable=BreachLaneClear(breachOuter);return true;
+    }
+
+    private bool WorkBreach(int tick,List<Soldier> field,List<Soldier> foes)
+    {
+        if(peaceActive || !FindBreach(tick,foes))return false;
+        var suitable=field.Where(u=>BreachInfantry(u) && !frontierHomeGuard.Contains(u.Serial) &&
+            !batteryScreen.Contains(u.Serial) && !resourcePatrol.Contains(u.Serial) && !reliefParty.Contains(u.Serial) &&
+            !reliefHomeGuard.Contains(u.Serial) && !FrontierSupportReserved(u) && !GateApproachReserved(u)).ToList();
+        if(!breachPassable) {
+            breachParty.Clear();breachHoldUntil=0;breachAssault=false;
+            // Stone is the battery's job. Send dedicated sappers only to fill a
+            // nearby, screened moat; ordinary infantry hold outside the curtain.
+            int wetDepth=0;
+            for(int d=breachOuter;d>=Math.Max(3,breachInner);d--)if((siegeTerrain(breachX+d*breachDx,breachY+d*breachDy).logic_layer&MoatFlag)!=0){wetDepth=d;break;}
+            if(wetDepth==0 || tick<nextStorm)return false;
+            int wx=breachX+wetDepth*breachDx,wy=breachY+wetDepth*breachDy;
+            var sappers=suitable.Where(u=>u.Type==Sapper && u.Distance(wx,wy)<=18).Take(8).ToList();
+            if(sappers.Count<4 || foes.Any(u=>(Ranged(u.Type)||Siege(u.Type)) && u.Distance(wx,wy)<34))return false;
+            Order(tick,"Fill siege crossing",sappers,wx,wy,new int[0]);nextStorm=tick+1800;return true;
+        }
+        if(breachAssault) {
+            if(suitable.Count(u=>breachParty.Contains(u.Serial))>=4)return false;
+            breachAssault=false;breachParty.Clear();breachHoldUntil=0;nextStorm=tick+2400;return false;
+        }
+        if(tick<nextStorm)return false;
+        int innerX=breachX+breachInner*breachDx,innerY=breachY+breachInner*breachDy;
+        var arrived=suitable.Where(u=>breachParty.Contains(u.Serial) && u.Distance(innerX,innerY)<=7).ToList();
+        if(breachParty.Count>0 && arrived.Count>=4) {
+            if(breachHoldUntil==0) {
+                breachHoldUntil=tick+900;
+                Log(tick,"Breach infantry reached the inner landing; holding to verify the crossing.");
+                nextStorm=tick+900;return false;
+            }
+            if(tick>=breachHoldUntil && foes.Count(u=>FieldSoldier(u) && u.Distance(innerX,innerY)<12)<=arrived.Count && enemyLord!=null) {
+                Order(tick,"Exploit verified breach",arrived,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
+                breachAssault=true;nextStorm=tick+1800;return true;
+            }
+            return false;
+        }
+        if(breachParty.Count>0) {
+            var crossing=suitable.Where(u=>breachParty.Contains(u.Serial)).ToList();
+            if(crossing.Count<4) {breachParty.Clear();breachHoldUntil=0;nextStorm=tick+2400;return false;}
+            int distance=crossing.OrderBy(u=>u.Distance(innerX,innerY)).ElementAt(3).Distance(innerX,innerY);
+            if(distance<=breachDistance-3){breachDistance=distance;breachLastProgress=tick;}
+            if(tick-breachLastProgress>=6000) {
+                Order(tick,"Regroup siege column",crossing,breachX+breachOuter*breachDx,breachY+breachOuter*breachDy,new int[0]);
+                breachParty.Clear();breachHoldUntil=0;nextStorm=tick+3000;
+                Log(tick,"Breach crossing stalled; recalling the detachment to the outer landing.");return true;
+            }
+            return false;
+        }
+        var party=suitable.Where(u=>u.Distance(batteryX,batteryY)<=65 || u.Distance(innerX,innerY)<=40)
+            .OrderBy(u=>u.Distance(innerX,innerY)).ThenBy(u=>u.Serial).Take(24).ToList();
+        if(party.Count<4)return false;
+        breachParty.UnionWith(party.Select(u=>u.Serial));
+        breachLastProgress=tick;breachDistance=party.OrderBy(u=>u.Distance(innerX,innerY)).ElementAt(3).Distance(innerX,innerY);
+        Order(tick,"Castle cross verified breach",party,innerX,innerY,new int[0]);nextStorm=tick+1800;return true;
+    }
+
+    private bool RunFrontierSiege(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud)
+    {
+        if(peaceActive || enemyLord==null)return false;
+        var field=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial)).OrderByDescending(u=>frontierColumn.Contains(u.Serial))
+            .ThenBy(u=>u.Distance(enemy.X,enemy.Y)).ThenBy(u=>u.Serial).ToList();
+        bool danger=frontierThreat>=Math.Max(7,frontierHomeGuard.Count/2);
+        if(danger) {
+            if(tick<nextMarch)return false;
+            var enemyColumn=foes.Where(u=>u.Distance(home.X,home.Y)<50 && (FieldSoldier(u)||Siege(u.Type)))
+                .OrderBy(u=>u.Distance(home.X,home.Y)).FirstOrDefault();
+            if(enemyColumn!=null) {
+                var response=field.Where(u=>u.Distance(home.X,home.Y)<100).ToList();
+                var approaching=foes.Where(u=>(FieldSoldier(u) || Siege(u.Type)) && u.Distance(enemyColumn.X,enemyColumn.Y)<35).ToList();
+                var intercept=response.OrderBy(u=>u.Distance(enemyColumn.X,enemyColumn.Y)).ThenBy(u=>u.Serial)
+                    .Take((response.Count+1)/2).ToList();
+                if(intercept.Count>=4 && CastleStrength(intercept)>=1.5*CastleStrength(approaching)) {
+                    Order(tick,"Intercept attack on keep",intercept,enemyColumn.X,enemyColumn.Y,new[]{enemyColumn.Id});
+                    nextMarch=tick+650;return true;
+                }
+            }
+        }
+        if(danger)resourcePatrol.Clear();
+        else if(ProtectEconomicSites(tick,ours,foes,sites)) return true;
+        if(resourcePatrol.Count>0)field.RemoveAll(u=>resourcePatrol.Contains(u.Serial));
+        if(!danger && RunFrontierShields(tick,ours,foes,sites,hud))return true;
+        if(!danger && OperateBattery(tick,ours,foes,sites,hud))return true;
+        if(ProtectOwnBattery(tick,ours,foes))return true;
+        if(batteryScreen.Count>0)field.RemoveAll(u=>batteryScreen.Contains(u.Serial));
+        if(tick<nextMarch || field.Count==0 || danger)return false;
+        int defenders=frontierFoes;
+        bool fortress=sites.Any(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)));
+        int desired=fortress ? Math.Min(MajorSiegeTarget,Math.Max(80,defenders*3)) : Math.Max(30,Math.Min(100,defenders*2));
+        if(fortress && (frontierMilestone=="muster" || specialty==FrontierLords.Specialty.Siege || specialty==FrontierLords.Specialty.Food))
+            desired=MajorSiegeTarget;
+        desired=Math.Max(24,desired-Math.Min(desired/2,frontierAllies));
+        if(!frontierMarching && field.Count<desired)return false;
+        if(!frontierMarching) {
+            frontierMarching=true;
+            columnDepartureSize=field.Count;
+            RecordGuardMuster(tick);
+            Log(tick,"Mustered "+field.Count+" field troops for a siege (target "+desired+", "+frontierHomeGuard.Count+" keep defenders).");
+        }
+        if(fortress && defenders>15 && field.Count<columnDepartureSize/2 &&
+            field.Count(u=>u.Distance(enemyLord.X,enemyLord.Y)<18)<6) {
+            frontierMarching=false; frontierColumn.Clear(); musterStart=tick;
+            nextMarch=tick+1500;
+            return GuardKeep(tick,home,field,"Regroup siege column",true);
+        }
+        var replacements=field.Where(u=>!frontierColumn.Contains(u.Serial)).ToList();
+        var force=field;
+        if(replacements.Count>=18 && frontierColumn.Count>=18)force=replacements;
+        foreach(var u in force)frontierColumn.Add(u.Serial);
+        bool atKeep=field.Count(u=>u.Distance(enemyLord.X,enemyLord.Y)<18)>=6;
+        if(!fortress) {
+            Order(tick,"Strike enemy lord",force,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
+        } else if(atKeep) {
+            var finish=field.Where(u=>BreachInfantry(u) && u.Distance(enemyLord.X,enemyLord.Y)<24).ToList();
+            if(finish.Count<4)return false;
+            Order(tick,"Strike enemy lord",finish,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
+        } else {
+            if(!ChooseBattery(tick,enemy,foes,sites))return false;
+            var vanguard=field.Where(u=>u.Distance(batteryX,batteryY)<17).ToList();
+            if(vanguard.Count<10 || force==replacements) {
+                Order(tick,"Castle rally outside fire",force,batteryX,batteryY,new int[0]);
+            } else {
+                if(WorkBreach(tick,field,foes))return true;
+                // Hold the battery line until the terrain and the landing have
+                // been observed passable. A surviving gate never triggers a blind storm.
+                nextMarch=tick+1200;
+                return false;
+            }
+        }
+        nextMarch=tick+2400;
+        if(lastCompany!=objectiveSeat) {InviteSiege(tick,objectiveSeat,AlliedKeeps(sites,hud),hud);lastCompany=objectiveSeat;}
+        return true;
+    }
+}

@@ -38,7 +38,8 @@ def compile_engine(data, work, expanded=False, navigation=False, window=False, w
     if window:
         args.extend(["/define:WIDE_PLAY", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll",
                      "/r:System.Web.Extensions.dll"])
-        sources.extend(["WidePlay.cs", "WideCoop.cs", "CoopCheckpoint.cs"])
+        sources.extend(["WidePlay.cs", "WideCoop.cs", "CoopCheckpoint.cs",
+                        "../CaptainDuel/DuelWire.cs", "../../Shared/Online/AuthenticatedLobby.cs"])
         sources.extend("../FrontierDefences/" + n + ".cs" for n in ("Blueprint", "Courtyard", "CastlePlans", "MatchPlan"))
     args.extend("/r:" + str(data / "Managed" / (name + ".dll")) for name in MANAGED)
     args.extend(str(here / name) for name in sources)

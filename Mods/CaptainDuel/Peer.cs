@@ -9,6 +9,8 @@ using System.Runtime.InteropServices;
 using Crusader.Game;
 using E=EngineInterface;
 
+[assembly: AssemblyFileVersion(CaptainRelease.FileVersion)]
+
 #if !MARSHAL_PICKER
 internal static class PeerMain
 {
@@ -86,6 +88,8 @@ internal static unsafe class PeerMatch
             var loaded=GameWorld.LoadSkirmishMap(map);
             if(loaded.mapSize<=0 || loaded.playerID!=roster.Captain)
                 throw new InvalidDataException("Map did not assign the selected Captain seat.");
+            if(FrontierLords.Names.Contains(roster.LeaderName))
+                Console.WriteLine("Native local player ID {0}; Frontier roster requests seat {1}.",loaded.playerID,roster.Captain);
             E.SetUTF8MapName(mapTitle);
             E.DLL_SetMPRandSeed(seed);
             E.DLL_StartMultiplayerGameSynced();
@@ -98,28 +102,53 @@ internal static unsafe class PeerMatch
                 peaceMinutes=options->peacetime;
                 prebuilt=options->advanced_skirmish_options!=0 && options->advopt_pre_build!=0;
             }
-            Play(wire,false,roster,steam,peaceMinutes,mapTitle,prebuilt);
+            Play(wire,false,roster,steam,peaceMinutes,mapTitle,prebuilt,data,loaded.mapSize);
         }
         finally {
             if (Directory.Exists(work)) Directory.Delete(work,true);
         }
     }
-    private static void Play(DuelWire wire,bool team=false,SkirmishRoster roster=null,bool steam=false,int peaceMinutes=0,string mapTitle="Border Patrol",bool prebuilt=true)
+    private static int RunTick(short* tiles,byte* radar,byte* state,byte* orders,int* selection,
+                               int mx,int my,bool paused,bool skip,bool prebuilt)
     {
+        return E.DLL_RunTick(tiles,radar,false,mx,my,false,false,false,state,paused,false,false,false,false,false,false,false,
+            0,0,32,32,128,128,1,1,false,false,400,400,orders,selection,skip,prebuilt?24000:-32767,prebuilt?-32767:32000,
+            Math.Max(0,mx-10),Math.Max(32,mx+10),Math.Max(0,my-10),Math.Max(32,my+10));
+    }
+    private static void Play(DuelWire wire,bool team=false,SkirmishRoster roster=null,bool steam=false,int peaceMinutes=0,string mapTitle="Border Patrol",bool prebuilt=true,string gameData=null,int mapSize=800)
+    {
+        if(!team && FrontierLords.Names.Contains(roster.LeaderName))roster.CheckControllerAuthority();
         bool marshal=!team && roster.AdaptiveMarshal;
         var adaptive=marshal ? new MarchMarshal.Marshal(roster.Captain,roster.AlliedCpuSeats()) : null;
         var timer=new MarchMarshal.PeaceClock(peaceMinutes>0);
         var stocks=new int[25];
         var teams=new short[9];
 #if !MARSHAL_PICKER
+        int steps=0;
+        string replayOutcome="Recording";
+        SteamReplay replay=null;
+        int[] replayOpponents=team || marshal ? new int[0] : roster.Opponents();
         var bot=marshal ? null : team ? new Captain(2,"player",true) :
             new Captain(roster.Captain,"opponent",false,roster.Opponents(),roster.AlliedCpuSeats());
         if(bot!=null) {
             if(!team && FrontierLords.Names.Contains(roster.LeaderName))
                 bot.SetFrontier(roster.LeaderName,roster.FrontierParty(),roster.TeamOf(roster.Captain));
-            bot.SetPeaceMinutes(peaceMinutes);
+            if(!team && FrontierLords.Names.Contains(roster.LeaderName))
+                Console.WriteLine("Frontier authority: autonomous AI seat {0}, native local registration {0}, human seats {1}, build {2}.",
+                    roster.Captain, roster.HumanSeats(), typeof(DuelWire).Assembly.GetName().Version);
+            bot.SetPeaceMinutes(peaceMinutes,Environment.GetEnvironmentVariable("FRONTIER_ONLINE_MATCH")=="1");
             bot.ConfigureArena(mapTitle,prebuilt);
             bot.StartConfiguredAdviser();
+            if(!team && FrontierLords.Names.Contains(roster.LeaderName)) {
+                bot.SetMapBounds(mapSize);
+                int master;
+                if(!Int32.TryParse(Environment.GetEnvironmentVariable("FRONTIER_REPLAY_MASTER"),out master))
+                    master=roster.Controllers.Where(s=>FrontierLords.Names.Contains(roster.NameOf(s))).DefaultIfEmpty(roster.Captain).Min();
+                bot.ConfigureRecording(Environment.GetEnvironmentVariable("FRONTIER_SESSION"),master,mapSize);
+                replay=SteamReplay.TryStart(roster.Captain,roster.LeaderName,mapTitle,
+                    ()=>bot.ReplayPayload(mapTitle,steps,replayOutcome),bot.RecordingMatchId);
+                if(replay!=null)bot.StartRecording(Enumerable.Range(1,8).Select(i=>roster.Controls(i)?roster.NameOf(i):null).ToArray(),gameData);
+            }
         }
 #else
         if(!marshal) throw new InvalidDataException("Expected a March Marshal AI seat.");
@@ -131,57 +160,108 @@ internal static unsafe class PeerMatch
         var state=new byte[Math.Max(2000000,Marshal.SizeOf(typeof(E.PlayStateReturnData)))];
         var orders=new byte[1000000];
         var selection=new int[20000];
-        int lastClock=-1;
-#if !MARSHAL_PICKER
-        int steps=0;
-#endif
+        int lastClock=-1, engineClock=-1;
         fixed(short* t=tiles) fixed(byte* r=radar,d=state,c=orders) fixed(int* selected=selection)
         {
-            for(;;)
-            {
-                byte flags;
-                try { flags=wire.Input.ReadByte(); } catch(EndOfStreamException){ return; }
-                if(flags==255) return;
-                int mx=-1,my=-1;
-                if(marshal) {mx=adaptive.MouseX;my=adaptive.MouseY;}
 #if !MARSHAL_PICKER
-                else {mx=bot.MouseX;my=bot.MouseY;}
+            E.PlayStateReturnData* lastHud=null;
 #endif
-                int renderCount=E.DLL_RunTick(t,r,false,mx,my,false,false,false,d,(flags&1)!=0,false,false,false,false,false,false,false,
-                    0,0,32,32,128,128,1,1,false,false,400,400,c,selected,(flags&2)!=0,prebuilt?24000:-32767,prebuilt?-32767:32000,
-                    Math.Max(0,mx-10),Math.Max(32,mx+10),Math.Max(0,my-10),Math.Max(32,my+10));
-                var hud=(E.PlayStateReturnData*)d;
-                if(marshal) timer.Read(tiles,renderCount);
-#if !MARSHAL_PICKER
-                int remaining;
-                if (bot!=null && peaceMinutes > 0 && !bot.SawPeaceTimer && steps <= 100 &&
-                    GameWorld.TryReadPeaceTimer(tiles, renderCount, out remaining))
-                    bot.ObservePeaceTimer(hud->game_time, remaining);
-#endif
-                if(steam) {
-                    LobbyFrames.Helper(wire,roster.Captain,seats,TeamFrames.Make(hud->game_time,flags,orders,board));
-                } else if(team) {
-                    TeamFrames.Client(2,wire,TeamFrames.Make(hud->game_time,flags,orders,board),flags);
-                } else {
-                    wire.ReceiveOrders(roster.Human);
-                    wire.Output.Write(hud->game_time);
-                    if((flags&4)!=0) wire.Output.Write(DuelState.Fingerprint(board));
-                    wire.SendOrders(orders,roster.Human);
-                    wire.Output.Flush();
-                }
-                if(hud->game_time!=lastClock && (flags&1)==0)
+            try {
+                for(;;)
                 {
-                    lastClock=hud->game_time;
-                    if(marshal) {
-                        for(int i=0;i<stocks.Length;i++) stocks[i]=hud->resources[i];
-                        for(int i=1;i<teams.Length;i++) teams[i]=hud->teams[i-1];
-                        adaptive.Step(lastClock,hud->gold,hud->total_food,hud->population,hud->housing_cap,
-                            hud->peasants_available_for_troops,hud->popularity,hud->tax_rate,stocks,teams,timer.Active,board);
-                    }
+                    byte flags;
+                    try { flags=wire.Input.ReadByte(); } catch(EndOfStreamException){ return; }
+                    if(flags==255) return;
+                    int targetClock=(flags&LobbyFrames.HostClock)!=0 ? wire.Input.ReadInt32() : -1;
+                    if((flags&~15)!=0 || targetClock>=0 && !steam)
+                        throw new InvalidDataException("Invalid local frame controls.");
+                    int mx=-1,my=-1;
+                    if(marshal) {mx=adaptive.MouseX;my=adaptive.MouseY;}
 #if !MARSHAL_PICKER
-                    else bot.Step(++steps,hud,board,selected);
+                    else {mx=bot.MouseX;my=bot.MouseY;}
 #endif
+                    int renderCount=0;
+                    bool nativeAdvanced=true;
+                    TeamFrames.Report frameReport=null;
+                    if((flags&LobbyFrames.HostClock)!=0) {
+                        if(engineClock<0) {
+                            engineClock=checked((int)GameWorld.ReadScore().game_time);
+                            Console.WriteLine("Initial native score clock "+engineClock);
+                        }
+                        int beforeClock=engineClock;
+                        IntPtr tp=(IntPtr)t,rp=(IntPtr)r,dp=(IntPtr)d,cp=(IntPtr)c,sp=(IntPtr)selected;
+                        frameReport=HostClockFrame.Collect(targetClock,engineClock,flags,delegate(bool paused,bool skip) {
+                            renderCount=RunTick((short*)tp,(byte*)rp,(byte*)dp,(byte*)cp,(int*)sp,mx,my,paused,skip,prebuilt);
+                            var current=(E.PlayStateReturnData*)dp;
+                            int scoreClock=checked((int)GameWorld.ReadScore().game_time);
+                            if(lastClock<20 || current->game_time!=scoreClock)
+                                Console.WriteLine("Native clock readback hud="+current->game_time+", score="+scoreClock+", target="+targetClock+", paused="+paused+", skip="+skip);
+                            if(current->game_time!=scoreClock)
+                                throw new InvalidDataException("Native score/HUD clocks differ: "+scoreClock+"/"+current->game_time+".");
+                            return TeamFrames.Make(current->game_time,flags,orders,board);
+                        });
+                        engineClock=frameReport.Clock;
+                        nativeAdvanced=engineClock>beforeClock;
+                    } else renderCount=RunTick(t,r,d,c,selected,mx,my,(flags&1)!=0,(flags&2)!=0,prebuilt);
+                    var hud=(E.PlayStateReturnData*)d;
+#if !MARSHAL_PICKER
+                    lastHud=hud;
+#endif
+                    if(marshal) timer.Read(tiles,renderCount);
+#if !MARSHAL_PICKER
+                    int remaining;
+                    // Anchor once to the native game clock, which also stops during a pause.
+                    if (bot!=null && peaceMinutes>0 && !bot.SawPeaceTimer &&
+                        (steps<=100 || (bot.OnlineBuildUp && steps%50==0)) &&
+                        GameWorld.TryReadPeaceTimer(tiles, renderCount, out remaining))
+                        bot.ObservePeaceTimer(hud->game_time, remaining);
+#endif
+                    if(steam) {
+                        LobbyFrames.Helper(wire,roster.Captain,seats,frameReport ?? TeamFrames.Make(hud->game_time,flags,orders,board));
+                    } else if(team) {
+                        TeamFrames.Client(2,wire,TeamFrames.Make(hud->game_time,flags,orders,board),flags);
+                    } else {
+                        wire.ReceiveOrders(roster.Human);
+                        wire.Output.Write(hud->game_time);
+                        if((flags&4)!=0) wire.Output.Write(DuelState.Fingerprint(board));
+                        wire.SendOrders(orders,roster.Human);
+                        wire.Output.Flush();
+                    }
+                    if(HostClockFrame.ShouldStep(nativeAdvanced,hud->game_time,lastClock,flags))
+                    {
+                        lastClock=hud->game_time;
+                        if(marshal) {
+                            for(int i=0;i<stocks.Length;i++) stocks[i]=hud->resources[i];
+                            for(int i=1;i<teams.Length;i++) teams[i]=hud->teams[i-1];
+                            adaptive.Step(lastClock,hud->gold,hud->total_food,hud->population,hud->housing_cap,
+                                hud->peasants_available_for_troops,hud->popularity,hud->tax_rate,stocks,teams,timer.Active,board);
+                        }
+#if !MARSHAL_PICKER
+                        else {
+                            ++steps;
+                            if(replay!=null)bot.ObserveRecordingStep(steps,hud,board);
+                            bot.Step(steps,hud,board,selected);
+                            if(replay!=null) {
+                                bool eliminated=steps>100 && hud->lord_alive[roster.Captain-1]==0;
+                                bool victorious=steps>100 && replayOpponents.Length>0;
+                                foreach(int opponent in replayOpponents)if(hud->lord_alive[opponent-1]!=0)victorious=false;
+                                bool ended=(eliminated || victorious) && replayOutcome=="Recording";
+                                if(ended)replayOutcome=eliminated ? "Frontier lord eliminated" : "Frontier lord victorious";
+                                bot.RecordReplayCheckpoint(steps,hud,board,ended);
+                                if(steps==1 || steps%1200==0 || ended)replay.Save();
+                            }
+                        }
+#endif
+                    }
                 }
+            } finally {
+#if !MARSHAL_PICKER
+                if(replay!=null && steps>0 && lastHud!=null) {
+                    bot.RecordReplayCheckpoint(steps,lastHud,board,true);
+                    if(replayOutcome=="Recording")replayOutcome="Recording stopped";
+                    replay.Save(true);
+                }
+#endif
             }
         }
     }

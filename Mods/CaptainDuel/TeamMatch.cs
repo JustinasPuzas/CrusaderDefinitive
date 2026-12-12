@@ -76,7 +76,7 @@ internal static class TeamFrames
     }
     internal static Report Make(int clock,byte flags,byte[] native,Battlefield board)
     {
-        return new Report {Clock=clock,Hash=(flags&Audit)!=0?DuelState.Fingerprint(board):0,Orders=OrderBatch.Pack(native)};
+        return new Report {Clock=clock,Hash=(flags&Audit)!=0?DuelState.Fingerprint(board,clock):0,Orders=OrderBatch.Pack(native)};
     }
     private static void Write(DuelWire wire,Report report,byte flags)
     {

@@ -19,10 +19,11 @@ using E=EngineInterface;
 internal static class SteamCaptain
 {
     // Peers must agree on the Frontier-only picker and roster rules.
-    internal const string Version="2.0.2.0", Capability="frontier_lords_v2", MatchKey="frontier_match_v2";
+    internal const string Version=CaptainRelease.FileVersion, Capability="frontier_lords_v2", MatchKey="frontier_match_v2";
     internal static bool Configured {get {return session!=null;}}
     internal static string Mode {get {var m=session; return m==null ? "Steam match" : m.Mode;}}
     internal static volatile bool Active;
+    internal static string RecordingMatchId {get;private set;}
     private static volatile Match session;
     private static volatile string failure;
     private static ulong announced;
@@ -133,6 +134,7 @@ internal static class SteamCaptain
         if(fields.Length!=3 || !ulong.TryParse(fields[0],out hostId) ||
             hostId!=SteamMatchmaking.GetLobbyOwner(lobby.id).m_SteamID || !Guid.TryParseExact(fields[1],"N",out id))
             throw new InvalidDataException("Invalid adaptive lord match settings.");
+        RecordingMatchId=id.ToString("N");
         var selected=new SortedDictionary<int,string>();
         foreach(var entry in fields[2].Split(';')) {
             var parts=entry.Split(',');
@@ -220,7 +222,7 @@ internal static class SteamCaptain
     }
     internal static void Close()
     {
-        var m=session; session=null; Active=false; startRequested=false;
+        var m=session; session=null; RecordingMatchId=null; Active=false; startRequested=false;
         if(m!=null) m.Wire.Closed=true;
     }
     internal static void Abort(Exception error)

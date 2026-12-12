@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 import zipfile
 
-from manager import DATA, GAME_EXE, Installation, find_game, import_mod
+from manager import captain, DATA, GAME_EXE, Installation, find_game, import_mod
 from packages import ROOT, FRONTIER_LORDS, RETIRED_LORDS, builtins, frontier_lords, library, lord_folder, package
 
 
@@ -35,14 +35,15 @@ class LoaderTest(unittest.TestCase):
         native.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(find_game() / DATA / "Plugins/x86_64/CrusaderDE.dll", native)
 
+        current_payload = ("Frontier " + captain.PLUGIN_VERSION).encode()
         def build(data, files, stage):
             for name in self.captain.units[-1].files:
-                files["game", "BepInEx/plugins/CaptainDuel/" + name] = b"Frontier 2.0.2"
+                files["game", "BepInEx/plugins/CaptainDuel/" + name] = current_payload
         compiler = mock.patch("manager.captain.build", side_effect=build)
         compiler.start()
         self.addCleanup(compiler.stop)
         version = mock.patch("manager.file_version", side_effect=lambda p:
-                             (2, 0, 2, 0) if p.read_bytes() == b"Frontier 2.0.2" else (1, 0, 0, 0))
+                             tuple(map(int, captain.PLUGIN_VERSION.split("."))) if p.read_bytes() == current_payload else (1, 0, 0, 0))
         version.start()
         self.addCleanup(version.stop)
 

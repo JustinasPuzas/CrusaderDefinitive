@@ -45,10 +45,11 @@ def connection(args):
             else:
                 args.landscape = "classic"
             host, port, size, seed, key = fields
+            host = str(ipaddress.IPv4Address(host))
             port, args.size, args.seed = int(port), int(size), int(seed)
         except ValueError:
             raise ValueError("Paste the full invite printed by the host.") from None
-        if not host or args.landscape not in WIDE_LANDSCAPES or args.size not in (1600, 3200) or not 1 <= port <= 65535:
+        if args.landscape not in WIDE_LANDSCAPES or args.size not in (1600, 3200) or not 1 <= port <= 65535:
             raise ValueError("Invalid co-op invite.")
         if len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
             raise ValueError("Invalid co-op invite key.")
@@ -189,7 +190,8 @@ def play(args):
                 suffix = "" if args.landscape == "classic" else args.landscape + "/"
                 print(f"Invite: {host}/{port}/{args.size}/{args.seed}/{suffix}{key}", flush=True)
             mode = "resume" if resume else "new"
-            (work / "coop.txt").write_text(f"{seat}\n{host}\n{port}\n{key}\n{mode}\n{args.bind}\n", encoding="ascii")
+            bind = str(ipaddress.IPv4Address(args.bind)) if seat == 1 else "127.0.0.1"
+            (work / "coop.txt").write_text(f"{seat}\n{host}\n{port}\n{key}\n{mode}\n{bind}\n", encoding="ascii")
             run("coop-check" if args.coop_check else "coop")
         elif args.prepare:
             print("Ready:", map_file)
@@ -229,7 +231,7 @@ if __name__ == "__main__":
     checks.add_argument("--host", action="store_true", help="Host a private two-player co-op game")
     checks.add_argument("--join", nargs="?", const=True, metavar="INVITE", help="Join a friend using a co-op invite")
     parser.add_argument("--port", type=int, default=37842)
-    parser.add_argument("--bind", default="0.0.0.0", help="Host on a particular IPv4 interface, e.g. your LAN or VPN address")
+    parser.add_argument("--bind", default="0.0.0.0", help="Host on a LAN or VPN IPv4 address (default: all IPv4 interfaces)")
     parser.add_argument("--resume", action="store_true", help="Host from the last paired checkpoint")
     parser.add_argument("--coop-check", action="store_true", help=argparse.SUPPRESS)
     try:

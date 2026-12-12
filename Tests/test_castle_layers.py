@@ -1,0 +1,76 @@
+"""Data-only castle rules. No game DLL is referenced, loaded or executed."""
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _run(command, **kwargs):
+    result = subprocess.run(
+        command, capture_output=True, text=True, errors="replace",
+        creationflags=NO_WINDOW, **kwargs)
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+        sys.stdout.flush()
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+        sys.stderr.flush()
+    result.check_returncode()
+    return result
+
+class CastleLayerRules(unittest.TestCase):
+    def test_data_only_rules(self):
+        csc = Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        if not csc.is_file():
+            self.skipTest(".NET Framework compiler unavailable")
+        with tempfile.TemporaryDirectory(prefix="castle-layer-rules-") as temp:
+            for wide in (False, True):
+                source = (ROOT / "Tests/CastleLayersRules.cs").read_text()
+                if wide:
+                    source = source.replace("NativeWidth=800", "NativeWidth=1600").replace("x<800 && y<800", "x<1600 && y<1600").replace("X=300,Y=300", "X=1300,Y=1300").replace("X=550,Y=300", "X=1500,Y=1300").replace("x>=288 && x<=318 && y>=288 && y<=318", "x>=1288 && x<=1318 && y>=1288 && y<=1318")
+                stub = Path(temp) / "Rules.cs"
+                stub.write_text(source)
+                exe = Path(temp) / "Rules.exe"
+                _run([str(csc), "/nologo", "/out:" + str(exe), str(stub), str(ROOT / "Tests/CastleGroundRoutesRules.cs"), str(ROOT / "Shared/Game/TeamEnclosure.cs"), str(ROOT / "Shared/Game/CastleLayers.cs"), str(ROOT / "Shared/Game/CastleServicePolicy.cs")])
+                _run([str(exe)], timeout=30)
+
+    def test_frontier_integration_contract(self):
+        captain = (ROOT / "Mods/PlayerSkirmish/Captain.cs").read_text()
+        layers = (ROOT / "Mods/PlayerSkirmish/FrontierCastleLayers.cs").read_text()
+        castle = (ROOT / "Mods/PlayerSkirmish/Castle.cs").read_text()
+        economy = (ROOT / "Mods/PlayerSkirmish/Frontier.cs").read_text()
+        self.assertLess(captain.index("if(HasObservedLayerBreach(buildings) && BuildCurtain"), captain.index("if(BuildLayerServices"))
+        self.assertLess(captain.index("if(BuildLayerServices"), captain.index("if(NeedsLayerRepair(buildings) && BuildCurtain"))
+        self.assertLess(captain.index("FundLayerServices(tick,hud)"), captain.index("TradeFrontierStone(tick,hud)"))
+        self.assertIn("if(observedBreach && !observedRepair)continue", castle)
+        self.assertIn("CastleServicePolicy.StoneReserve", castle)
+        self.assertIn("layerRejectedSites", layers)
+        self.assertIn("layerPlacementRetryAfter", layers)
+        self.assertIn("!attempt.PriorIds.Contains(b.Id)", layers)
+        self.assertIn("LayerGatePresent(site,buildings)", castle)
+        self.assertIn("LayerGatePresent(p,buildings)", layers)
+        breach = layers.split("private bool HasObservedLayerBreach", 1)[1].split("private bool LayerOptionalDefenseFunded", 1)[0]
+        self.assertIn("p.Mapper==25 && !p.TowerAccess", breach)
+        self.assertIn("if(breach && name==\"barracks\")continue", layers)
+        self.assertIn("service fallback", layers)
+        self.assertIn("gateDiagnostics", layers)
+        self.assertIn("routeDiagnostics", layers)
+        self.assertIn("reachableCells=routes.Count", layers)
+        self.assertIn("castleServiceChanges", captain)
+        self.assertIn("shared!=null && !shared.LayerSealed", layers)
+        self.assertIn("LayerFunctional(buildings,Terrain", layers)
+        ready = layers.split("private bool InnerLayerReady", 1)[1].split("private int LayerGoal", 1)[0]
+        self.assertNotIn("mannedMounts", ready)
+        self.assertNotIn("CoreAccessReady", ready)
+        self.assertIn("reliefHomeGuard.Contains", layers)
+        self.assertIn("allyDefenses.Values.Any(a=>a.Helping)", layers)
+        self.assertIn("LayerWidthBudget(buildings)+82", layers)
+        self.assertIn("Terrain(u.X,u.Y).structure_layer==b.Id", layers)
+        self.assertIn("ObserveLayerSite(site)", castle)
+        self.assertIn("ManufacturingSection", economy)
+        self.assertIn('"FrontierCastleLayers"', (ROOT / "Mods/CaptainDuel/setup.py").read_text())
