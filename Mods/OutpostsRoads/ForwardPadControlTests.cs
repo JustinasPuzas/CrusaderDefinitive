@@ -316,12 +316,12 @@ internal static class ForwardPadControlTests
             Before = new StockSnapshot { Gold = 10000, Wood = 192, Stone = 0, Clock = 450 },
             After = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 500 }
         };
-        string reason;
-        Require(!ForwardPadControl.CanAttemptNearTower(underfundedStone, underfundedStone.After, out reason)
-            && reason.Contains("stone"),
+        var nearTowerDenied = ForwardPadControl.CanAttemptNearTower(underfundedStone, underfundedStone.After);
+        Require(!nearTowerDenied.Allowed && nearTowerDenied.Code == GateCodes.SupplyUnfunded
+            && nearTowerDenied.Reason.Contains("stone"),
             "Near tower must be gated when stone supply did not reach target even if >= 10.");
-        Require(ForwardPadControl.CanAttemptNearHovel(underfundedStone, underfundedStone.After, out reason)
-            && reason == null,
+        var nearHovelAllowed = ForwardPadControl.CanAttemptNearHovel(underfundedStone, underfundedStone.After);
+        Require(nearHovelAllowed.Allowed && nearHovelAllowed.Code == null && nearHovelAllowed.Reason == null,
             "Near hovel may proceed when wood supply reached target and stocks are quiet.");
 
         var fullyFunded = new SupplyReport {
@@ -334,16 +334,19 @@ internal static class ForwardPadControlTests
             Before = new StockSnapshot { Gold = 10000, Wood = 192, Stone = 0, Clock = 450 },
             After = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500 }
         };
-        Require(ForwardPadControl.CanAttemptNearTower(fullyFunded, fullyFunded.After, out reason) && reason == null,
+        var nearTowerAllowed = ForwardPadControl.CanAttemptNearTower(fullyFunded, fullyFunded.After);
+        Require(nearTowerAllowed.Allowed && nearTowerAllowed.Code == null && nearTowerAllowed.Reason == null,
             "Near tower should proceed when stone supply reached target and stocks are quiet.");
 
         var belowTargetCurrent = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 25, Clock = 520 };
-        Require(!ForwardPadControl.CanAttemptNearTower(fullyFunded, belowTargetCurrent, out reason)
-            && reason.Contains("stone"),
+        var belowTargetDecision = ForwardPadControl.CanAttemptNearTower(fullyFunded, belowTargetCurrent);
+        Require(!belowTargetDecision.Allowed && belowTargetDecision.Code == GateCodes.SupplyUnfunded
+            && belowTargetDecision.Reason.Contains("stone"),
             "Near tower must fail if live stone dropped below target.");
 
-        var missingSupply = ForwardPadControl.CanAttemptNearTower(null, fullyFunded.After, out reason);
-        Require(!missingSupply && reason.Contains("supply"), "Missing supply must gate near tower.");
+        var missingSupply = ForwardPadControl.CanAttemptNearTower(null, fullyFunded.After);
+        Require(!missingSupply.Allowed && missingSupply.Code == GateCodes.SupplyUnfunded
+            && missingSupply.Reason.Contains("supply"), "Missing supply must gate near tower.");
     }
 
     private static ControlEvidence TowerEvidence(
@@ -390,41 +393,38 @@ internal static class ForwardPadControlTests
             Submitted = true, RequestTick = 542, IdleBefore = hovelIdle, Before = hovelBefore, After = hovelAfterOk
         };
 
-        string reason;
-        Require(!ForwardPadControl.CanCompareForwardTower(
-            passed, new PlacementWindow { Submitted = false }, currentOk, 8, out reason)
-            && reason.Contains("forward-hovel"),
+        GateDecision d = ForwardPadControl.CanCompareForwardTower(
+            passed, new PlacementWindow { Submitted = false }, currentOk, 8);
+        Require(!d.Allowed && d.Code == GateCodes.PrerequisiteIncomplete && d.Reason.Contains("forward-hovel"),
             "Forward tower must be withheld when forward hovel was not submitted.");
-        Require(!ForwardPadControl.CanCompareForwardTower(
+        d = ForwardPadControl.CanCompareForwardTower(
             passed, new PlacementWindow { Submitted = true, RequestTick = 542, IdleBefore = hovelIdle, Before = hovelBefore, After = null },
-            currentOk, 8, out reason)
-            && reason.Contains("window"),
+            currentOk, 8);
+        Require(!d.Allowed && d.Code == GateCodes.PrerequisiteIncomplete && d.Reason.Contains("window"),
             "Forward tower must be withheld when forward hovel is missing After snapshot.");
-        Require(!ForwardPadControl.CanCompareForwardTower(
+        d = ForwardPadControl.CanCompareForwardTower(
             passed, new PlacementWindow { Submitted = true, RequestTick = 542, IdleBefore = hovelIdle, Before = hovelBefore, After = hovelAfterShort },
-            currentOk, 8, out reason)
-            && reason.Contains("window"),
+            currentOk, 8);
+        Require(!d.Allowed && d.Code == GateCodes.PrerequisiteIncomplete && d.Reason.Contains("window"),
             "Forward tower must be withheld when forward hovel did not complete a 6-clock window.");
-        Require(!ForwardPadControl.CanCompareForwardTower(
+        d = ForwardPadControl.CanCompareForwardTower(
             passed, new PlacementWindow { Submitted = true, RequestTick = 542, IdleBefore = hovelBefore, Before = hovelBefore, After = hovelAfterOk },
-            currentOk, 8, out reason)
-            && reason.Contains("window"),
+            currentOk, 8);
+        Require(!d.Allowed && d.Code == GateCodes.PrerequisiteIncomplete && d.Reason.Contains("window"),
             "Forward tower must be withheld when forward hovel idle clock did not advance.");
-        Require(!ForwardPadControl.CanCompareForwardTower(
+        d = ForwardPadControl.CanCompareForwardTower(
             passed, new PlacementWindow { Submitted = true, RequestTick = 0, IdleBefore = hovelIdle, Before = hovelBefore, After = hovelAfterOk },
-            currentOk, 8, out reason)
-            && reason.Contains("window"),
+            currentOk, 8);
+        Require(!d.Allowed && d.Code == GateCodes.PrerequisiteIncomplete && d.Reason.Contains("window"),
             "Forward tower must be withheld when forward hovel lacks a positive RequestTick.");
-        Require(!ForwardPadControl.CanCompareForwardTower(
-            passed, validHovel, currentEarly, 8, out reason)
-            && reason.Contains("precedes"),
+        d = ForwardPadControl.CanCompareForwardTower(passed, validHovel, currentEarly, 8);
+        Require(!d.Allowed && d.Code == GateCodes.ClockPrecedesPrerequisite && d.Reason.Contains("precedes"),
             "Forward tower must be withheld if current clock precedes forward-hovel completion.");
-        Require(!ForwardPadControl.CanCompareForwardTower(
-            passed, validHovel, currentOk, 12, out reason)
-            && reason.Contains("elevation"),
+        d = ForwardPadControl.CanCompareForwardTower(passed, validHovel, currentOk, 12);
+        Require(!d.Allowed && d.Code == GateCodes.ElevationMismatch && d.Reason.Contains("elevation"),
             "Forward tower must be withheld when forward pad elevation differs from near-home control.");
-        Require(ForwardPadControl.CanCompareForwardTower(
-            passed, validHovel, currentOk, 8, out reason) && reason == null,
+        d = ForwardPadControl.CanCompareForwardTower(passed, validHovel, currentOk, 8);
+        Require(d.Allowed && d.Code == null && d.Reason == null,
             "Forward tower should proceed when near tower passed, elevation matches, forward hovel completed its window, and stone suffices.");
     }
 
@@ -516,15 +516,17 @@ internal static class ForwardPadControlTests
         var before = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 512 };
         var after = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 524 };
         var passed = ForwardPadControl.VerifyControl(TowerEvidence(1, 340, 380, idle, before, after));
-        string reason;
-        Require(ForwardPadControl.CanCompareForward(passed, after, PaidResource.Stone, 8, out reason) && reason == null,
+        GateDecision d = ForwardPadControl.CanCompareForward(passed, after, PaidResource.Stone, 8);
+        Require(d.Allowed && d.Code == null && d.Reason == null,
             "Expected forward comparison allowed when control passed, elevation matches, and 20 >= 10 stone.");
 
-        Require(!ForwardPadControl.CanCompareForward(passed, after, PaidResource.Stone, 12, out reason) && reason.Contains("elevation"),
+        d = ForwardPadControl.CanCompareForward(passed, after, PaidResource.Stone, 12);
+        Require(!d.Allowed && d.Code == GateCodes.ElevationMismatch && d.Reason.Contains("elevation"),
             "Expected forward comparison gated when forward pad elevation differs from near-home control.");
 
         var lowStone = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 9, Clock = 524 };
-        Require(!ForwardPadControl.CanCompareForward(passed, lowStone, PaidResource.Stone, 8, out reason) && reason.Contains("stone"),
+        d = ForwardPadControl.CanCompareForward(passed, lowStone, PaidResource.Stone, 8);
+        Require(!d.Allowed && d.Code == GateCodes.InsufficientResources && d.Reason.Contains("stone"),
             "Expected forward comparison gated when remaining stone < control cost.");
 
         var failedEv = TowerEvidence(1, 340, 380, idle, before, before);
@@ -534,7 +536,8 @@ internal static class ForwardPadControlTests
         failedEv.ObservedCount = 0;
         failedEv.Footprint = null;
         var failedControl = ForwardPadControl.VerifyControl(failedEv);
-        Require(!ForwardPadControl.CanCompareForward(failedControl, before, PaidResource.Stone, 8, out reason) && reason.Contains("control"),
+        d = ForwardPadControl.CanCompareForward(failedControl, before, PaidResource.Stone, 8);
+        Require(!d.Allowed && d.Code == GateCodes.ControlFailed && d.Reason.Contains("control"),
             "Expected forward comparison gated when control failed.");
     }
 

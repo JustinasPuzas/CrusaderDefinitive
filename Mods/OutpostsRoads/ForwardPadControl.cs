@@ -324,6 +324,34 @@ internal static class ForwardPadSupply
     }
 }
 
+internal static class GateCodes
+{
+    internal const string ControlFailed = "control_failed";
+    internal const string ElevationMismatch = "elevation_mismatch";
+    internal const string InsufficientResources = "insufficient_resources";
+    internal const string UnstableStock = "unstable_stock";
+    internal const string SupplyUnfunded = "supply_unfunded";
+    internal const string PrerequisiteIncomplete = "prerequisite_incomplete";
+    internal const string ClockPrecedesPrerequisite = "clock_precedes_prerequisite";
+}
+
+internal sealed class GateDecision
+{
+    public bool Allowed;
+    public string Code;
+    public string Reason;
+
+    internal static GateDecision Allow()
+    {
+        return new GateDecision { Allowed = true };
+    }
+
+    internal static GateDecision Deny(string code, string reason)
+    {
+        return new GateDecision { Allowed = false, Code = code, Reason = reason };
+    }
+}
+
 internal enum PaidResource
 {
     Wood,
@@ -426,78 +454,57 @@ internal static class ForwardPadControl
             topUp.After.Stone >= requiredStone;
     }
 
-    internal static bool CanAttemptNearHovel(SupplyReport supply, StockSnapshot current, out string gateReason)
+    internal static GateDecision CanAttemptNearHovel(SupplyReport supply, StockSnapshot current)
     {
-        if (supply == null) {
-            gateReason = "missing supply report before near-hovel";
-            return false;
-        }
-        if (!supply.QuietAfterSupply) {
-            gateReason = "stocks did not stabilize after supply";
-            return false;
-        }
-        if (supply.Before == null || supply.After == null || supply.Before.Clock > supply.After.Clock) {
-            gateReason = "supply report is missing valid chronological snapshots";
-            return false;
-        }
+        if (supply == null)
+            return GateDecision.Deny(GateCodes.SupplyUnfunded, "missing supply report before near-hovel");
+        if (!supply.QuietAfterSupply)
+            return GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize after supply");
+        if (supply.Before == null || supply.After == null || supply.Before.Clock > supply.After.Clock)
+            return GateDecision.Deny(GateCodes.SupplyUnfunded, "supply report is missing valid chronological snapshots");
         int minWood = Math.Max(supply.MinWood, ForwardPadSupply.DefaultMinWood);
         if (!supply.FundedWood || current == null || current.Clock < supply.After.Clock || current.Wood < minWood) {
-            gateReason = String.Format("native wood supply did not reach target ({0} < {1})",
-                current != null ? current.Wood : 0, minWood);
-            return false;
+            return GateDecision.Deny(GateCodes.SupplyUnfunded,
+                String.Format("native wood supply did not reach target ({0} < {1})",
+                    current != null ? current.Wood : 0, minWood));
         }
-        gateReason = null;
-        return true;
+        return GateDecision.Allow();
     }
 
-    internal static bool CanAttemptNearTower(SupplyReport supply, StockSnapshot current, out string gateReason)
+    internal static GateDecision CanAttemptNearTower(SupplyReport supply, StockSnapshot current)
     {
-        if (supply == null) {
-            gateReason = "missing supply report before near-tower";
-            return false;
-        }
-        if (!supply.QuietAfterSupply) {
-            gateReason = "stocks did not stabilize after supply";
-            return false;
-        }
-        if (supply.Before == null || supply.After == null || supply.Before.Clock > supply.After.Clock) {
-            gateReason = "supply report is missing valid chronological snapshots";
-            return false;
-        }
+        if (supply == null)
+            return GateDecision.Deny(GateCodes.SupplyUnfunded, "missing supply report before near-tower");
+        if (!supply.QuietAfterSupply)
+            return GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize after supply");
+        if (supply.Before == null || supply.After == null || supply.Before.Clock > supply.After.Clock)
+            return GateDecision.Deny(GateCodes.SupplyUnfunded, "supply report is missing valid chronological snapshots");
         int targetStone = Math.Max(supply.TargetStone, ForwardPadSupply.DefaultTargetStone);
         if (!supply.Funded || !supply.FundedStone || current == null ||
             current.Clock < supply.After.Clock || current.Stone < targetStone) {
-            gateReason = String.Format("native stone supply did not reach target ({0} < {1})",
-                current != null ? current.Stone : 0, targetStone);
-            return false;
+            return GateDecision.Deny(GateCodes.SupplyUnfunded,
+                String.Format("native stone supply did not reach target ({0} < {1})",
+                    current != null ? current.Stone : 0, targetStone));
         }
-        gateReason = null;
-        return true;
+        return GateDecision.Allow();
     }
 
-    internal static bool CanCompareForwardTower(
+    internal static GateDecision CanCompareForwardTower(
         ControlCheck nearTowerControl,
         PlacementWindow forwardHovelWindow,
         StockSnapshot currentStock,
-        int forwardPadElevation,
-        out string gateReason)
+        int forwardPadElevation)
     {
-        if (!CanCompareForward(nearTowerControl, currentStock, PaidResource.Stone, forwardPadElevation, out gateReason))
-            return false;
-        if (forwardHovelWindow == null || !forwardHovelWindow.Submitted) {
-            gateReason = "forward-hovel was not submitted before forward-tower";
-            return false;
-        }
-        if (!HasCompletedWindow(forwardHovelWindow)) {
-            gateReason = "forward-hovel did not complete a valid placement window before forward-tower";
-            return false;
-        }
-        if (currentStock.Clock < forwardHovelWindow.After.Clock) {
-            gateReason = "current clock precedes forward-hovel completion";
-            return false;
-        }
-        gateReason = null;
-        return true;
+        var baseDecision = CanCompareForward(nearTowerControl, currentStock, PaidResource.Stone, forwardPadElevation);
+        if (!baseDecision.Allowed)
+            return baseDecision;
+        if (forwardHovelWindow == null || !forwardHovelWindow.Submitted)
+            return GateDecision.Deny(GateCodes.PrerequisiteIncomplete, "forward-hovel was not submitted before forward-tower");
+        if (!HasCompletedWindow(forwardHovelWindow))
+            return GateDecision.Deny(GateCodes.PrerequisiteIncomplete, "forward-hovel did not complete a valid placement window before forward-tower");
+        if (currentStock.Clock < forwardHovelWindow.After.Clock)
+            return GateDecision.Deny(GateCodes.ClockPrecedesPrerequisite, "current clock precedes forward-hovel completion");
+        return GateDecision.Allow();
     }
 
     internal static ControlCheck VerifyControl(ControlEvidence evidence)
@@ -588,47 +595,40 @@ internal static class ForwardPadControl
         return check;
     }
 
-    internal static bool CanCompareForward(
+    internal static GateDecision CanCompareForward(
         ControlCheck control,
         StockSnapshot currentStock,
         PaidResource required,
-        int forwardPadElevation,
-        out string gateReason)
+        int forwardPadElevation)
     {
         if (control == null || !control.Passed) {
-            gateReason = "near-home control did not pass: " + (control == null ? "missing" : control.Reason);
-            return false;
+            return GateDecision.Deny(GateCodes.ControlFailed,
+                "near-home control did not pass: " + (control == null ? "missing" : control.Reason));
         }
         if (forwardPadElevation != control.PadElevation) {
-            gateReason = String.Format("forward pad elevation ({0}) differs from near-home control ({1})",
-                forwardPadElevation, control.PadElevation);
-            return false;
+            return GateDecision.Deny(GateCodes.ElevationMismatch,
+                String.Format("forward pad elevation ({0}) differs from near-home control ({1})",
+                    forwardPadElevation, control.PadElevation));
         }
-        if (currentStock == null) {
-            gateReason = "missing current stock snapshot";
-            return false;
-        }
-        if (currentStock.Clock < control.ClockAfter) {
-            gateReason = "current clock precedes near-home control completion";
-            return false;
-        }
+        if (currentStock == null)
+            return GateDecision.Deny(GateCodes.UnstableStock, "missing current stock snapshot");
+        if (currentStock.Clock < control.ClockAfter)
+            return GateDecision.Deny(GateCodes.ClockPrecedesPrerequisite, "current clock precedes near-home control completion");
         int neededGold = control.GoldDebit;
         int neededWood = control.WoodDebit;
         int neededStone = control.StoneDebit;
         if (required == PaidResource.Stone && currentStock.Stone < neededStone) {
-            gateReason = String.Format("insufficient native stone ({0} < {1})", currentStock.Stone, neededStone);
-            return false;
+            return GateDecision.Deny(GateCodes.InsufficientResources,
+                String.Format("insufficient native stone ({0} < {1})", currentStock.Stone, neededStone));
         }
         if (required == PaidResource.Wood && currentStock.Wood < neededWood) {
-            gateReason = String.Format("insufficient native wood ({0} < {1})", currentStock.Wood, neededWood);
-            return false;
+            return GateDecision.Deny(GateCodes.InsufficientResources,
+                String.Format("insufficient native wood ({0} < {1})", currentStock.Wood, neededWood));
         }
         if (currentStock.Gold < neededGold || currentStock.Wood < neededWood || currentStock.Stone < neededStone) {
-            gateReason = "fewer resources than the matched near-home cost";
-            return false;
+            return GateDecision.Deny(GateCodes.InsufficientResources, "fewer resources than the matched near-home cost");
         }
-        gateReason = null;
-        return true;
+        return GateDecision.Allow();
     }
 
     internal static int[][] AdjacentStockpileCandidates(
