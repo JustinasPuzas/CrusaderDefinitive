@@ -11,7 +11,7 @@ This supplement to the shared remote verification runbook covers the Windows MSI
 
 ## Queue and inputs
 
-Garran reserves the device through MachineSpirit and runs one native process at a time. Use `MSI PC` / `live-match` or `HPS` / `verification` with explicit approval for an HPS native pilot. Building and verifying hashes require no launch. Keep private Windows work, TEMP and TMP on D:. Leave game and profile directories untouched.
+Torin (native trials) owns the post-merge MSI PC sweep and HPS Wine pilot on MachineSpirit ticket `b98e6455-b489-40a9-9eb9-6f65430cf3bd`. The queue operator reserves the device through MachineSpirit and runs one native process at a time. Use `MSI PC` / `live-match` or `HPS` / `verification` with explicit approval for an HPS native pilot. Building and verifying hashes require no launch. Keep private Windows work, TEMP and TMP on D:. Leave game and profile directories untouched.
 
 For a reserved run the queue operator records the actual reservation in a local JSON file outside all inputs. Supply the non-secret reservation ID as `id`, exact `device` and `slot` above, `host` from Python's `socket.gethostname()`, and `expires` as the Unix expiry time in seconds. The CLI checks this operator receipt before each launch. It cannot query or acquire a MachineSpirit reservation. Hold the reservation until the process exits. The CLI also takes a nonblocking file lock across the entire batch at `D:\CrusaderHeadless\native-slot.lock` or `~/.local/share/crushader-verification/native-slot.lock`. An expired, replaced or missing receipt stops further launches. Each helper times out at expiry.
 
@@ -47,7 +47,7 @@ Capture uses the player skirmish roster, one to three allied rivals and an insta
 
 Each resume starts a fresh local controller with the saved seat, absolute step and peace endpoint. It restores native state without starting or reseeding a match. Managed controller history and pending decisions are intentionally reset. Before the first step, the helper checks keep locations and the identity and position of each tracked unit within two tiles. The first HUD clock must be within 0 to 3 ticks of the captured clock before any orders. A casualty during that step is valid. The clock must advance. The cap of 1 to 40,000 additional steps includes that first frame. Lord elimination can end a run earlier.
 
-For the combat regression, capture immediately before a known casualty with `--track SERIAL`. Confirm the unit is present at load and absent from the first resumed frame. Also check a loss between the last regular tactical sample and the cap. Scrub to the final native tick, compare each seat's surviving troops with the JSON, then scrub back to confirm the earlier observation is intact.
+For the combat regression, capture immediately before a known casualty with `--track SERIAL`. Confirm the unit is present at load and absent from the first resumed frame. Also check a loss between the last regular tactical sample and the cap. Scrub to the final native tick. The "Sampled units" count in the viewer includes living lords. Exclude each lord when comparing that seat's combat troops with `seats[].troops` in `comparison.json`. A lone surviving lord counts as one sampled unit and zero troops. Scrub back to confirm the earlier observation is intact.
 
 ## Compare strategies
 
