@@ -116,7 +116,7 @@ internal sealed class SupplyReport
     public int FallbackWoodSellOrders, FallbackWoodStoneBuyOrders, PostStockpileStoneBuyOrders;
     public Dictionary<string, int> ClearedGoods = new Dictionary<string, int>();
     public List<string> StalledGoods = new List<string>();
-    public StockSnapshot Before, AfterMarket, AfterClear, AfterInitialStoneBuys, AfterFullWoodClear, BeforeQuietWait, After;
+    public StockSnapshot Before, AfterMarket, AfterClear, AfterInitialStoneBuys, AfterFullWoodClear, BeforeAdjacentStockpile, BeforeQuietWait, After;
     public StockSnapshot[] QuietSamples = new StockSnapshot[0];
     public string FailureReason;
 }
@@ -147,6 +147,7 @@ internal static class ForwardPadSupply
             report.AfterMarket = report.Before;
             report.AfterClear = report.Before;
             report.AfterInitialStoneBuys = report.Before;
+            report.BeforeAdjacentStockpile = report.Before;
             report.BeforeQuietWait = report.Before;
             report.After = report.Before;
             report.QuietAfterSupply = true;
@@ -162,6 +163,7 @@ internal static class ForwardPadSupply
         if (!report.MarketPlaced) {
             report.AfterClear = report.AfterMarket;
             report.AfterInitialStoneBuys = report.AfterMarket;
+            report.BeforeAdjacentStockpile = report.AfterMarket;
             report.BeforeQuietWait = report.AfterMarket;
             report.After = report.AfterMarket;
             report.FailureReason = "market placement failed before stone supply";
@@ -182,7 +184,8 @@ internal static class ForwardPadSupply
             report.FallbackWoodStoneBuyOrders += BuyUntil(port, StockpileGoods.StoneBlocks, targetStone, report, true);
         }
 
-        if (port.ReadStock().Stone < targetStone) {
+        report.BeforeAdjacentStockpile = port.ReadStock();
+        if (report.BeforeAdjacentStockpile.Stone < targetStone) {
             report.UsedAdjacentStockpileFallback = true;
             report.AdjacentStockpilePlaced = port.PlaceAdjacentStockpile(targetStone);
             if (report.AdjacentStockpilePlaced)
@@ -231,6 +234,7 @@ internal static class ForwardPadSupply
             report.AfterMarket = report.Before;
             report.AfterInitialStoneBuys = report.Before;
             report.AfterClear = report.Before;
+            report.BeforeAdjacentStockpile = report.Before;
             report.BeforeQuietWait = report.Before;
             report.After = report.Before;
             report.QuietAfterSupply = true;
@@ -246,6 +250,7 @@ internal static class ForwardPadSupply
         if (!report.MarketPlaced) {
             report.AfterInitialStoneBuys = report.AfterMarket;
             report.AfterClear = report.AfterMarket;
+            report.BeforeAdjacentStockpile = report.AfterMarket;
             report.BeforeQuietWait = report.AfterMarket;
             report.After = report.AfterMarket;
             report.FailureReason = "market unavailable for stone top-up";
@@ -259,13 +264,14 @@ internal static class ForwardPadSupply
             report.AfterClear = port.ReadStock();
             report.PostClearStoneBuyOrders += BuyUntil(port, StockpileGoods.StoneBlocks, requiredStone, report, true);
         }
-        if (port.ReadStock().Stone < requiredStone) {
+        if (report.AfterClear == null) report.AfterClear = report.AfterInitialStoneBuys;
+        report.BeforeAdjacentStockpile = port.ReadStock();
+        if (report.BeforeAdjacentStockpile.Stone < requiredStone) {
             report.UsedAdjacentStockpileFallback = true;
             report.AdjacentStockpilePlaced = port.PlaceAdjacentStockpile(requiredStone);
             if (report.AdjacentStockpilePlaced)
                 report.PostStockpileStoneBuyOrders += BuyUntil(port, StockpileGoods.StoneBlocks, requiredStone, report, true);
         }
-        if (report.AfterClear == null) report.AfterClear = report.AfterInitialStoneBuys;
 
         report.BeforeQuietWait = port.ReadStock();
         StockSnapshot[] quietSamples;
@@ -553,6 +559,7 @@ internal static class ForwardPadControl
             report.AfterMarket == null ||
             report.AfterClear == null ||
             report.AfterInitialStoneBuys == null ||
+            report.BeforeAdjacentStockpile == null ||
             report.BeforeQuietWait == null ||
             report.After == null)
             return false;
@@ -588,7 +595,7 @@ internal static class ForwardPadControl
                 return false;
             chain = new[] {
                 report.Before, report.AfterMarket, report.AfterInitialStoneBuys,
-                report.AfterClear, report.BeforeQuietWait, report.After
+                report.AfterClear, report.BeforeAdjacentStockpile, report.BeforeQuietWait, report.After
             };
         } else if (report.UsedFullWoodClearFallback) {
             if (report.AfterFullWoodClear == null)
@@ -596,14 +603,15 @@ internal static class ForwardPadControl
             chain = new[] {
                 report.Before, report.AfterMarket, report.AfterClear,
                 report.AfterInitialStoneBuys, report.AfterFullWoodClear,
-                report.BeforeQuietWait, report.After
+                report.BeforeAdjacentStockpile, report.BeforeQuietWait, report.After
             };
         } else {
             if (report.AfterFullWoodClear != null)
                 return false;
             chain = new[] {
                 report.Before, report.AfterMarket, report.AfterClear,
-                report.AfterInitialStoneBuys, report.BeforeQuietWait, report.After
+                report.AfterInitialStoneBuys, report.BeforeAdjacentStockpile,
+                report.BeforeQuietWait, report.After
             };
         }
         return HasOrderedStageChain(chain) && HasValidQuietSamples(report);

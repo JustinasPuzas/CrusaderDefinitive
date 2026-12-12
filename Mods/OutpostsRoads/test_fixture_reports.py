@@ -92,7 +92,7 @@ def fallback_placement(role, point, request_tick, start_clock=None, end_clock=No
 def supply_record(*, target_stone=30, min_wood=30, market_required=True, market_placed=True,
                   funded_stone=True, funded_wood=True, funded=True, quiet=True,
                   before=None, after_market=None, after_clear=None, after_initial_stone=None,
-                  after_full_clear=None, before_quiet=None, after=None,
+                  after_full_clear=None, before_adj=None, before_quiet=None, after=None,
                   unused_sells=0, wood_sells=2, stone_buys=6, wood_buys=0,
                   clear_wood_sells=None, initial_stone_buys=None, post_clear_stone_buys=0,
                   fallback_wood_sells=0, fallback_wood_stone_buys=0, post_stockpile_stone_buys=0,
@@ -121,6 +121,24 @@ def supply_record(*, target_stone=30, min_wood=30, market_required=True, market_
             ais_clk = after_clear["Clock"] + init_stone * 12
             ais_wood = 0 if (extra.get("UsedAdjacentStockpileFallback") and not extra.get("UsedFullWoodClearFallback")) else after_clear["Wood"]
             after_initial_stone = {**after_clear, "Wood": ais_wood, "Clock": ais_clk, "Tick": ais_tick}
+    if before_adj is None:
+        if not has_wait:
+            before_adj = dict(after_initial_stone)
+        elif (fallback_wood_sells == 0 and fallback_wood_stone_buys == 0
+              and not extra.get("UsedFullWoodClearFallback")):
+            before_adj = dict(after_initial_stone)
+        elif (after_full_clear is not None and fallback_wood_stone_buys == 0):
+            before_adj = dict(after_full_clear)
+        elif (not extra.get("UsedAdjacentStockpileFallback")
+              and post_stockpile_stone_buys == 0 and wood_buys == 0):
+            before_adj = dict(before_quiet)
+        else:
+            ba_tick = after_initial_stone["Tick"] + (fallback_wood_sells + fallback_wood_stone_buys) * 12
+            ba_clk = after_initial_stone["Clock"] + (fallback_wood_sells + fallback_wood_stone_buys) * 12
+            ba_base = after_full_clear if after_full_clear is not None else after_initial_stone
+            ba_stone = before_quiet["Stone"] if not extra.get("UsedAdjacentStockpileFallback") else min(ba_base["Stone"], target_stone - 1)
+            ba_wood = before_quiet["Wood"] if wood_buys == 0 else ba_base["Wood"]
+            before_adj = {**ba_base, "Stone": ba_stone, "Wood": ba_wood, "Clock": ba_clk, "Tick": ba_tick}
     if quiet_sample_list is None:
         if has_wait:
             samples = quiet_samples(before_quiet, windows=3, quiet=bool(quiet))
@@ -158,6 +176,7 @@ def supply_record(*, target_stone=30, min_wood=30, market_required=True, market_
         "AfterClear": after_clear,
         "AfterInitialStoneBuys": after_initial_stone,
         "AfterFullWoodClear": after_full_clear,
+        "BeforeAdjacentStockpile": before_adj,
         "BeforeQuietWait": before_quiet,
         "After": after,
         "QuietSamples": samples,
@@ -191,10 +210,12 @@ def market_placement(seat, request_tick=262, clock=262, building_id=10):
 
 def top_up_record(*, target_stone=25, funded_stone=True, funded_wood=True, funded=True, quiet=True,
                   before_stone=5, after_stone=25, start_clock=670, end_clock=None,
-                  after_market_clock=None, after_initial_clock=None, after_clear_clock=None, before_quiet_clock=None,
-                  start_tick=None, end_tick=None, after_market_tick=None, after_initial_tick=None, after_clear_tick=None,
-                  before_quiet_tick=None, stone_buys=4, initial_stone_buys=None, post_clear_stone_buys=0,
-                  post_stockpile_stone_buys=0, unused_sells=0, after_clear_stone=None,
+                  after_market_clock=None, after_initial_clock=None, after_clear_clock=None,
+                  before_adj_clock=None, before_quiet_clock=None,
+                  start_tick=None, end_tick=None, after_market_tick=None, after_initial_tick=None,
+                  after_clear_tick=None, before_adj_tick=None, before_quiet_tick=None,
+                  stone_buys=4, initial_stone_buys=None, post_clear_stone_buys=0,
+                  post_stockpile_stone_buys=0, unused_sells=0, after_clear_stone=None, before_adj_stone=None,
                   quiet_sample_list=None, failure_reason=None, **extra):
     st_t = start_clock if start_tick is None else start_tick
     am_clk = start_clock if after_market_clock is None else after_market_clock
@@ -206,11 +227,14 @@ def top_up_record(*, target_stone=25, funded_stone=True, funded_wood=True, funde
     )
     init_frames = init_buys * 12
     clear_frames = unused_sells * 12
+    post_clear_frames = post_clear_stone_buys * 12
     post_frames = (post_clear_stone_buys + post_stockpile_stone_buys) * 12
     ac_t = am_t + init_frames + clear_frames if after_clear_tick is None else after_clear_tick
     ac_clk = am_clk + init_frames + clear_frames if after_clear_clock is None else after_clear_clock
     ais_t = (ac_t - clear_frames) if after_initial_tick is None else after_initial_tick
     ais_clk = (ac_clk - clear_frames) if after_initial_clock is None else after_initial_clock
+    ba_t = ac_t + post_clear_frames if before_adj_tick is None else before_adj_tick
+    ba_clk = ac_clk + post_clear_frames if before_adj_clock is None else before_adj_clock
     bq_t = ac_t + post_frames if before_quiet_tick is None else before_quiet_tick
     bq_clk = ac_clk + post_frames if before_quiet_clock is None else before_quiet_clock
     bq_snap = stock(gold=8900, wood=32, stone=after_stone, clock=bq_clk, tick=bq_t, got_market=True)
@@ -228,16 +252,27 @@ def top_up_record(*, target_stone=25, funded_stone=True, funded_wood=True, funde
         if quiet_sample_list is None and samples:
             samples[-1] = dict(after_snap)
     ac_stone = after_stone if after_clear_stone is None else after_clear_stone
+    ba_stone = (
+        (ac_stone if extra.get("UsedAdjacentStockpileFallback") else after_stone)
+        if before_adj_stone is None
+        else before_adj_stone
+    )
     before_snap = stock(gold=9000, wood=32, stone=before_stone, clock=start_clock, tick=st_t, got_market=True)
     am_snap = stock(gold=9000, wood=32, stone=before_stone, clock=am_clk, tick=am_t, got_market=True)
     if not has_wait:
         ais_snap = dict(before_snap)
         ac_snap = dict(before_snap)
+        ba_snap = dict(before_snap)
     else:
         ac_snap = stock(gold=8900, wood=32, stone=ac_stone, clock=ac_clk, tick=ac_t, got_market=True)
         ais_snap = dict(ac_snap) if (ais_t == ac_t and ais_clk == ac_clk) else stock(
             gold=8900, wood=32, stone=ac_stone, clock=ais_clk, tick=ais_t, got_market=True,
         )
+        ba_snap = dict(ac_snap) if (ba_t == ac_t and ba_clk == ac_clk) else stock(
+            gold=8900, wood=32, stone=ba_stone, clock=ba_clk, tick=ba_t, got_market=True,
+        )
+    if "UsedAdjacentStockpileFallback" not in extra and has_wait and ba_stone < target_stone:
+        extra = {**extra, "UsedAdjacentStockpileFallback": True}
     return supply_record(
         target_stone=target_stone,
         min_wood=0,
@@ -251,6 +286,7 @@ def top_up_record(*, target_stone=25, funded_stone=True, funded_wood=True, funde
         after_market=am_snap,
         after_initial_stone=ais_snap,
         after_clear=ac_snap,
+        before_adj=ba_snap,
         before_quiet=bq_snap,
         after=after_snap,
         unused_sells=unused_sells,
@@ -283,8 +319,9 @@ def shift_placement(p, request_tick, clock=None):
 def unfunded_stone_supply(*, stone=0, wood=35, funded_wood=True, quiet=True, failure_reason="native stone unfunded"):
     # Realistic unfunded stone run: 1 clear wood sell -> AfterClear (286), 2 initial stone buys ->
     # AfterInitialStoneBuys (310, wood=35, stone<30) -> full-wood-clear (2 wood sells -> AfterFullWoodClear 334,
-    # 2 retry buys -> 358) -> UsedAdjacentStockpileFallback (0 eligible pads) -> wood buys (6 -> 430 or 0 if wood=0).
-    wood_buys = 6 if wood >= 30 else 0
+    # 2 retry buys -> BeforeAdjacentStockpile 358) -> UsedAdjacentStockpileFallback (0 eligible pads) ->
+    # wood buys (6 if wood>=30, else 2 stalled buys).
+    wood_buys = 6 if wood >= 30 else 2
     bq_tick = 358 + wood_buys * 12
     bq = stock(gold=10200, wood=wood, stone=stone, clock=bq_tick, tick=bq_tick, got_market=True)
     return supply_record(
@@ -298,6 +335,7 @@ def unfunded_stone_supply(*, stone=0, wood=35, funded_wood=True, quiet=True, fai
         after_clear=stock(gold=10000, wood=35, stone=0, clock=286, tick=286, got_market=True),
         after_initial_stone=stock(gold=10000, wood=35, stone=stone, clock=310, tick=310, got_market=True),
         after_full_clear=stock(gold=10000, wood=0, stone=stone, clock=334, tick=334, got_market=True),
+        before_adj=stock(gold=10000, wood=0, stone=stone, clock=358, tick=358, got_market=True),
         before_quiet=bq,
         UsedFullWoodClearFallback=True,
         UsedAdjacentStockpileFallback=True,
@@ -1991,7 +2029,7 @@ class PairReports(unittest.TestCase):
         no_market_evidence = read_json(path)
         no_market_evidence["placements"] = [p for p in original["placements"] if p["Role"] != "supply"]
         no_market_evidence["buildings"] = [p["Building"] for p in no_market_evidence["placements"] if p.get("Building")]
-        for k in ("Before", "AfterMarket", "AfterClear", "AfterInitialStoneBuys", "BeforeQuietWait", "After"):
+        for k in ("Before", "AfterMarket", "AfterClear", "AfterInitialStoneBuys", "BeforeAdjacentStockpile", "BeforeQuietWait", "After"):
             no_market_evidence["supply"][k] = {**no_market_evidence["supply"][k], "GotMarket": False}
         no_market_evidence["supply"]["QuietSamples"] = [
             {**s, "GotMarket": False} for s in no_market_evidence["supply"]["QuietSamples"]
@@ -2387,18 +2425,27 @@ class PairReports(unittest.TestCase):
 
         # 192-frame wait with a 30-stone gain during the wait and only 1 clock increment must fail.
         stone_gain_wait = read_json(path)
-        bq_zero = stock(gold=10200, wood=0, stone=0, clock=370, tick=370, got_market=True)
+        bq_zero = stock(gold=10200, wood=35, stone=0, clock=442, tick=442, got_market=True)
         bad_samples = [
             bq_zero,
-            stock(gold=10200, wood=35, stone=30, clock=370, tick=434, got_market=True),
-            stock(gold=10200, wood=35, stone=30, clock=370, tick=498, got_market=True),
-            stock(gold=10200, wood=35, stone=30, clock=371, tick=562, got_market=True),
+            stock(gold=10200, wood=35, stone=30, clock=442, tick=506, got_market=True),
+            stock(gold=10200, wood=35, stone=30, clock=442, tick=570, got_market=True),
+            stock(gold=10200, wood=35, stone=30, clock=443, tick=634, got_market=True),
         ]
-        stone_gain_wait["supply"]["AfterInitialStoneBuys"] = dict(bq_zero)
-        stone_gain_wait["supply"]["UsedAdjacentStockpileFallback"] = True
-        stone_gain_wait["supply"]["BeforeQuietWait"] = bq_zero
-        stone_gain_wait["supply"]["After"] = dict(bad_samples[-1])
-        stone_gain_wait["supply"]["QuietSamples"] = bad_samples
+        for p in stone_gain_wait["placements"]:
+            if p["Role"] != "supply":
+                shift_placement(p, p["RequestTick"] + 128)
+        stone_gain_wait["route"]["Samples"] = [[s[0] + 128, s[1], s[2]] for s in stone_gain_wait["route"]["Samples"]]
+        stone_gain_wait["supply"] = supply_record(
+            stone_buys=6, initial_stone_buys=6, wood_buys=6,
+            after_clear=stock(gold=10000, wood=0, stone=0, clock=298, tick=298, got_market=True),
+            after_initial_stone=stock(gold=10000, wood=0, stone=0, clock=370, tick=370, got_market=True),
+            before_adj=stock(gold=10000, wood=0, stone=0, clock=370, tick=370, got_market=True),
+            before_quiet=bq_zero,
+            quiet_sample_list=bad_samples,
+            after=dict(bad_samples[-1]),
+            UsedAdjacentStockpileFallback=True,
+        )
         save_json(path, stone_gain_wait)
         with self.assertRaisesRegex(ValueError, "consecutive unchanged, clock-advancing 64-frame windows"):
             read_results(self.folder)
@@ -2415,18 +2462,20 @@ class PairReports(unittest.TestCase):
             read_results(self.folder)
 
         # Valid 4-window (256-frame) quiet wait: delayed stone delivery settles in window 1, then 3 consecutive quiet windows pass!
-        # Supply starts at 250 -> 370 (BeforeQuietWait) + 4*64 = 626 -> shift measured orders right so supply precedes near-hovel.
         settled_wait = read_json(path)
         for p in settled_wait["placements"]:
             if p["Role"] != "supply":
-                shift_placement(p, p["RequestTick"] + 64)
-        settled_wait["route"]["Samples"] = [[s[0] + 64, s[1], s[2]] for s in settled_wait["route"]["Samples"]]
-        bq_25 = stock(gold=10200, wood=0, stone=25, clock=370, tick=370, got_market=True)
-        w1_30 = stock(gold=10200, wood=35, stone=30, clock=434, tick=434, got_market=True)
+                shift_placement(p, p["RequestTick"] + 160)
+        settled_wait["route"]["Samples"] = [[s[0] + 160, s[1], s[2]] for s in settled_wait["route"]["Samples"]]
+        ais_25 = stock(gold=10200, wood=0, stone=25, clock=370, tick=370, got_market=True)
+        bq_25 = stock(gold=10080, wood=35, stone=25, clock=442, tick=442, got_market=True)
+        w1_30 = stock(gold=10080, wood=35, stone=30, clock=506, tick=506, got_market=True)
         four_win = [bq_25, *quiet_samples(w1_30, windows=3, quiet=True)]
         settled_wait["supply"] = supply_record(
+            wood_buys=6,
             after_clear=stock(gold=10000, wood=0, stone=0, clock=298, tick=298, got_market=True),
-            after_initial_stone=bq_25,
+            after_initial_stone=ais_25,
+            before_adj=ais_25,
             before_quiet=bq_25, quiet_sample_list=four_win, after=dict(four_win[-1]),
             UsedAdjacentStockpileFallback=True,
         )
@@ -2520,7 +2569,7 @@ class PairReports(unittest.TestCase):
 
         # Matching wood=50 on both market After and AfterMarket produces a clean inconclusive summary.
         same_failed = stock(gold=10000, wood=50, stone=0, clock=274, tick=274, got_market=False)
-        for stage_k in ("AfterMarket", "AfterClear", "AfterInitialStoneBuys", "BeforeQuietWait", "After"):
+        for stage_k in ("AfterMarket", "AfterClear", "AfterInitialStoneBuys", "BeforeAdjacentStockpile", "BeforeQuietWait", "After"):
             mismatch_failed_mkt["supply"][stage_k] = dict(same_failed)
         save_json(path, mismatch_failed_mkt)
         inc_res = read_results(self.folder)
@@ -2562,11 +2611,13 @@ class PairReports(unittest.TestCase):
             read_results(self.folder)
 
         # Zero retry stone buys when AfterFullWoodClear.Stone < TargetStone (10 < 30) must be rejected.
+        short_afwc_snap = stock(gold=10100, wood=0, stone=10, clock=334, tick=334, got_market=True)
         still_short_afwc = {
             **full_clear_arrived,
             "supply": {
                 **full_clear_arrived["supply"],
-                "AfterFullWoodClear": stock(gold=10100, wood=0, stone=10, clock=334, tick=334, got_market=True),
+                "AfterFullWoodClear": dict(short_afwc_snap),
+                "BeforeAdjacentStockpile": dict(short_afwc_snap),
             },
         }
         save_json(path, still_short_afwc)
@@ -2788,9 +2839,9 @@ class PairReports(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "claimed a reused native market without GotMarket=true"):
             read_results(self.folder)
 
-        # With GotMarket=True across all 6 stages and the replicated market building present, no-trade top-up passes.
+        # With GotMarket=True across all 7 stages and the replicated market building present, no-trade top-up passes.
         hud_snap = stock(gold=9000, wood=32, stone=30, clock=670, tick=670, got_market=True)
-        for stage_k in ("Before", "AfterMarket", "AfterInitialStoneBuys", "AfterClear", "BeforeQuietWait", "After"):
+        for stage_k in ("Before", "AfterMarket", "AfterInitialStoneBuys", "AfterClear", "BeforeAdjacentStockpile", "BeforeQuietWait", "After"):
             no_trade_bad_hud["towerTopUp"][stage_k] = dict(hud_snap)
         save_json(path, no_trade_bad_hud)
         ok_res = read_results(self.folder)
@@ -3061,6 +3112,166 @@ class PairReports(unittest.TestCase):
         save_json(path, funded_top_market)
         save_json(replica_path, {**original_replica, "buildings": rem})
         with self.assertRaisesRegex(ValueError, "already met TargetStone.*no-order skip branch"):
+            read_results(self.folder)
+
+    def test_zero_buy_top_up_withholds_forward_tower_while_submitted_tower_rejected(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        replica_path = self.folder / "acting-1/local-2/replica.json"
+        original = read_json(path)
+        original_replica = read_json(replica_path)
+
+        # Near tower leaves 5 stone against a 25-stone cost; top-up builds a new market during which stone rises
+        # from 5 to 25 (0 StoneBuyOrders), followed by 3 valid quiet windows.
+        snap_funded = stock(gold=10000, wood=50, stone=30, clock=250, tick=250, got_market=False)
+        base = read_json(path)
+        base["supply"] = supply_record(
+            market_required=False, market_placed=False,
+            before=snap_funded, after_market=snap_funded, after_clear=snap_funded,
+            after_initial_stone=snap_funded, before_adj=snap_funded, before_quiet=snap_funded, after=snap_funded,
+            unused_sells=0, wood_sells=0, stone_buys=0, wood_buys=0,
+        )
+        base["placements"] = [dict(p) for p in original["placements"] if p["Role"] != "supply"]
+        nh = next(p for p in base["placements"] if p["Role"] == "near-hovel")
+        nh["IdleBefore"] = {**nh["IdleBefore"], "GotMarket": False}
+        nh["Before"] = {**nh["Before"], "GotMarket": False}
+        nh["After"] = {**nh["After"], "GotMarket": False}
+        nt = next(p for p in base["placements"] if p["Role"] == "near-tower")
+        nt["IdleBefore"] = {**nt["IdleBefore"], "Stone": 30, "GotMarket": False}
+        nt["Before"] = {**nt["Before"], "Stone": 30, "GotMarket": False}
+        nt["After"] = {**nt["After"], "Stone": 5, "GotMarket": False}  # cost = 25 stone, leaves 5 < 25
+
+        top_mkt = market_placement(1, request_tick=682, clock=682, building_id=10)
+        top_mkt["IdleBefore"] = stock(gold=9000, wood=40, stone=5, clock=670, tick=670, got_market=False)
+        top_mkt["Before"] = stock(gold=9000, wood=40, stone=5, clock=682, tick=682, got_market=False)
+        top_mkt["After"] = stock(gold=9000, wood=35, stone=25, clock=694, tick=694, got_market=True)
+        base["placements"].insert(2, top_mkt)
+
+        top_samples = quiet_samples(top_mkt["After"], windows=3, quiet=True)  # 694 -> 886
+        base["towerTopUp"] = supply_record(
+            target_stone=25, min_wood=0,
+            market_required=True, market_placed=True,
+            unused_sells=0, wood_sells=0, stone_buys=0, wood_buys=0,
+            before=dict(top_mkt["IdleBefore"]),
+            after_market=dict(top_mkt["After"]),
+            after_initial_stone=dict(top_mkt["After"]),
+            after_clear=dict(top_mkt["After"]),
+            before_adj=dict(top_mkt["After"]),
+            before_quiet=dict(top_mkt["After"]),
+            quiet_sample_list=top_samples,
+            after=dict(top_samples[-1]),
+        )
+        for p in base["placements"]:
+            if p["Role"] in ("forward-hovel", "forward-tower", "route-granary", "route-orchard"):
+                shift_placement(p, p["RequestTick"] + 300)
+        ft = next(p for p in base["placements"] if p["Role"] == "forward-tower")
+        ft["IdleBefore"]["Stone"] = 25
+        ft["Before"]["Stone"] = 25
+        ft["After"]["Stone"] = 0
+        base["route"]["Samples"] = [[s[0] + 300, s[1], s[2]] for s in base["route"]["Samples"]]
+        base["buildings"] = [p["Building"] for p in base["placements"] if p.get("Building")]
+
+        # Submitting forward-tower after a zero-buy top-up violates ForwardPadControl.IsTopUpFunded and must be rejected.
+        save_json(path, base)
+        save_json(replica_path, {**original_replica, "buildings": base["buildings"]})
+        with self.assertRaisesRegex(ValueError, "valid funded stone top-up transition"):
+            read_results(self.folder)
+
+        # Withholding forward-tower after that genuine zero-buy top-up is preserved cleanly as inconclusive.
+        withheld = read_json(path)
+        withheld["placements"] = [
+            gated_placement(p, "insufficient_resources", "stone top-up did not issue stone buys", before=top_samples[-1])
+            if p["Role"] == "forward-tower" else p
+            for p in withheld["placements"]
+        ]
+        withheld["buildings"] = [p["Building"] for p in withheld["placements"] if p.get("Building")]
+        save_json(path, withheld)
+        save_json(replica_path, {**original_replica, "buildings": withheld["buildings"]})
+        res = read_results(self.folder)
+        self.assertTrue(res[0]["forward"]["tower"].startswith("inconclusive:"))
+        self.assertEqual(res[0]["towerTopUp"]["stoneBuyOrders"], 0)
+        self.assertEqual(res[0]["towerTopUp"]["tickBeforeAdjacentStockpile"], 694)
+
+    def test_before_adjacent_stockpile_reconciles_fallback_entry_after_retry_and_wood_trades(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        replica_path = self.folder / "acting-1/local-2/replica.json"
+        original = read_json(path)
+        original_replica = read_json(replica_path)
+
+        # Case 1: Full-wood-clear retry ends at 0 stone (BeforeAdjacentStockpile.Stone=0) with UsedAdjacentStockpileFallback=False,
+        # wood replenishment runs (obscuring BeforeQuietWait), and 30 stone arrives in window 1 of quiet wait -> REJECTED.
+        omitted_fb = read_json(path)
+        for p in omitted_fb["placements"]:
+            if p["Role"] != "supply":
+                shift_placement(p, p["RequestTick"] + 256)
+        omitted_fb["route"]["Samples"] = [[s[0] + 256, s[1], s[2]] for s in omitted_fb["route"]["Samples"]]
+        bq_zero_stone = stock(gold=10000, wood=30, stone=0, clock=430, tick=430, got_market=True)
+        w1_stone = stock(gold=10000, wood=30, stone=30, clock=494, tick=494, got_market=True)
+        wait_samples = [bq_zero_stone, *quiet_samples(w1_stone, windows=3, quiet=True)]
+        omitted_fb["supply"] = supply_record(
+            wood_sells=3, clear_wood_sells=1, fallback_wood_sells=2,
+            stone_buys=4, initial_stone_buys=2, fallback_wood_stone_buys=2,
+            wood_buys=6,
+            after_clear=stock(gold=10000, wood=35, stone=0, clock=286, tick=286, got_market=True),
+            after_initial_stone=stock(gold=10000, wood=35, stone=0, clock=310, tick=310, got_market=True),
+            after_full_clear=stock(gold=10000, wood=0, stone=0, clock=334, tick=334, got_market=True),
+            before_adj=stock(gold=10000, wood=0, stone=0, clock=358, tick=358, got_market=True),
+            before_quiet=bq_zero_stone,
+            quiet_sample_list=wait_samples,
+            after=dict(wait_samples[-1]),
+            UsedFullWoodClearFallback=True,
+            UsedAdjacentStockpileFallback=False,
+            AdjacentStockpilePlaced=False,
+        )
+        save_json(path, omitted_fb)
+        with self.assertRaisesRegex(ValueError, "without entering UsedAdjacentStockpileFallback"):
+            read_results(self.folder)
+
+        # Case 2: Genuine below-target no-eligible-pad path (UsedAdjacentStockpileFallback=True, 0 attempts, wood buys follow) -> PASSES.
+        valid_no_pad = read_json(path)
+        valid_no_pad["supply"]["UsedAdjacentStockpileFallback"] = True
+        save_json(path, valid_no_pad)
+        ok_res = read_results(self.folder)
+        self.assertEqual(ok_res[0]["forward"]["tower"], "accepted at matched debit")
+        self.assertTrue(ok_res[0]["supply"]["usedAdjacentStockpileFallback"])
+        self.assertFalse(ok_res[0]["supply"]["adjacentStockpilePlaced"])
+        self.assertEqual(ok_res[0]["supply"]["tickBeforeAdjacentStockpile"], 358)
+
+        # Case 3: Retry already reached 30 stone at BeforeAdjacentStockpile, yet claims UsedAdjacentStockpileFallback=True (0 pads) -> REJECTED.
+        false_fb = read_json(path)
+        false_fb["supply"]["BeforeAdjacentStockpile"] = stock(gold=10000, wood=0, stone=30, clock=358, tick=358, got_market=True)
+        false_fb["supply"]["BeforeQuietWait"] = stock(gold=10000, wood=30, stone=30, clock=430, tick=430, got_market=True)
+        false_fb_samples = quiet_samples(false_fb["supply"]["BeforeQuietWait"], windows=3, quiet=True)
+        false_fb["supply"]["QuietSamples"] = false_fb_samples
+        false_fb["supply"]["After"] = dict(false_fb_samples[-1])
+        save_json(path, false_fb)
+        with self.assertRaisesRegex(ValueError, "despite holding 30 >= 30 stone at BeforeAdjacentStockpile"):
+            read_results(self.folder)
+
+        # Case 4: Top-up post-clear buys leave 10 < 25 stone at BeforeAdjacentStockpile with UsedAdjacentStockpileFallback=False -> REJECTED.
+        tu_base = read_json(path)
+        tu_base["supply"] = original["supply"]
+        tu_base["placements"] = [dict(p) for p in original["placements"]]
+        nt = next(p for p in tu_base["placements"] if p["Role"] == "near-tower")
+        nt["After"] = {**nt["After"], "Stone": 5}
+        for p in tu_base["placements"]:
+            if p["Role"] in ("forward-hovel", "forward-tower", "route-granary", "route-orchard"):
+                shift_placement(p, p["RequestTick"] + 450)
+        tu_base["route"]["Samples"] = [[s[0] + 450, s[1], s[2]] for s in tu_base["route"]["Samples"]]
+        tu_bq = stock(gold=8900, wood=32, stone=10, clock=730, tick=730, got_market=True)
+        tu_w1 = stock(gold=8900, wood=32, stone=25, clock=794, tick=794, got_market=True)
+        tu_samples = [tu_bq, *quiet_samples(tu_w1, windows=3, quiet=True)]
+        tu_base["towerTopUp"] = top_up_record(
+            target_stone=25, before_stone=5, after_stone=25,
+            stone_buys=4, initial_stone_buys=2, post_clear_stone_buys=2, unused_sells=1,
+            after_clear_stone=10, before_adj_stone=10,
+            quiet_sample_list=tu_samples,
+            UsedAdjacentStockpileFallback=False,
+        )
+        tu_base["towerTopUp"]["BeforeQuietWait"] = tu_bq
+        tu_base["towerTopUp"]["After"] = dict(tu_samples[-1])
+        save_json(path, tu_base)
+        save_json(replica_path, original_replica)
+        with self.assertRaisesRegex(ValueError, "without entering UsedAdjacentStockpileFallback"):
             read_results(self.folder)
 
 

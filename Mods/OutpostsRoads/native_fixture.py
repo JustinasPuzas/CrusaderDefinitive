@@ -98,6 +98,7 @@ SUPPLY_STAGE_KEYS = (
     "AfterMarket",
     "AfterClear",
     "AfterInitialStoneBuys",
+    "BeforeAdjacentStockpile",
     "BeforeQuietWait",
     "After",
 )
@@ -106,6 +107,7 @@ TOP_UP_STAGE_KEYS = (
     "AfterMarket",
     "AfterInitialStoneBuys",
     "AfterClear",
+    "BeforeAdjacentStockpile",
     "BeforeQuietWait",
     "After",
 )
@@ -163,8 +165,6 @@ class TimelineStage:
     start_tick: int = None
     request_tick: int = None
     end_tick: int = None
-    start_snapshot: dict = None
-    end_snapshot: dict = None
 
 
 @dataclass
@@ -474,21 +474,19 @@ def role_structure_type(role):
 
 def stage_from_placement(role, label, placement):
     f_start, f_end = placement_frame_interval(role, placement["RequestTick"])
-    start_snapshot = (
-        placement["IdleBefore"]
+    start_clock = (
+        placement["IdleBefore"]["Clock"]
         if placement.get("IdleBefore") is not None
-        else placement["Before"]
+        else placement["Before"]["Clock"]
     )
     return TimelineStage(
         key=role,
         label=label,
-        start_clock=start_snapshot["Clock"],
+        start_clock=start_clock,
         end_clock=placement["After"]["Clock"],
         start_tick=f_start,
         request_tick=placement["RequestTick"],
         end_tick=f_end,
-        start_snapshot=start_snapshot,
-        end_snapshot=placement["After"],
     )
 
 
@@ -500,8 +498,6 @@ def stage_from_supply(key, label, record):
         end_clock=record["After"]["Clock"],
         start_tick=record["Before"]["Tick"],
         end_tick=record["After"]["Tick"],
-        start_snapshot=record["Before"],
-        end_snapshot=record["After"],
     )
 
 
@@ -520,15 +516,6 @@ def require_stage_precedes(earlier, later, seat):
         later_tick=later.request_tick if has_req_ticks else None,
         require_ticks=has_req_ticks,
     )
-    if (earlier.end_snapshot is not None and later.start_snapshot is not None
-            and earlier.end_tick is not None and later.start_tick is not None
-            and earlier.end_tick == later.start_tick):
-        if not same_snapshot_state(earlier.end_snapshot, later.start_snapshot):
-            lead = earlier.label[:1].upper() + earlier.label[1:] if earlier.label else earlier.label
-            raise ValueError(
-                f"{lead} and {later.label} share frame {later.start_tick} "
-                f"with conflicting stock or HUD state in pair {seat}."
-            )
 
 
 def same_resources(left, right):
@@ -709,19 +696,19 @@ def supply_record_error(record, label, end_tick=None, end_clock=None, seat=None,
         if not valid_stock(after_full_clear):
             return f"{label} AfterFullWoodClear snapshot is incomplete{suffix}."
         after_initial = stages["AfterInitialStoneBuys"]
-        before_quiet = stages["BeforeQuietWait"]
-        if after_initial["Clock"] > after_full_clear["Clock"] or after_full_clear["Clock"] > before_quiet["Clock"]:
-            return f"{label} AfterFullWoodClear clock must fall between AfterInitialStoneBuys and BeforeQuietWait{suffix}."
-        if after_initial["Tick"] > after_full_clear["Tick"] or after_full_clear["Tick"] > before_quiet["Tick"]:
-            return f"{label} AfterFullWoodClear frame must fall between AfterInitialStoneBuys and BeforeQuietWait{suffix}."
+        before_adj = stages["BeforeAdjacentStockpile"]
+        if after_initial["Clock"] > after_full_clear["Clock"] or after_full_clear["Clock"] > before_adj["Clock"]:
+            return f"{label} AfterFullWoodClear clock must fall between AfterInitialStoneBuys and BeforeAdjacentStockpile{suffix}."
+        if after_initial["Tick"] > after_full_clear["Tick"] or after_full_clear["Tick"] > before_adj["Tick"]:
+            return f"{label} AfterFullWoodClear frame must fall between AfterInitialStoneBuys and BeforeAdjacentStockpile{suffix}."
         if after_initial["Tick"] == after_full_clear["Tick"] and not same_snapshot_state(after_initial, after_full_clear):
             return (
                 f"{label} AfterInitialStoneBuys and AfterFullWoodClear share frame {after_full_clear['Tick']} "
                 f"with conflicting stock or HUD state{suffix}."
             )
-        if after_full_clear["Tick"] == before_quiet["Tick"] and not same_snapshot_state(after_full_clear, before_quiet):
+        if after_full_clear["Tick"] == before_adj["Tick"] and not same_snapshot_state(after_full_clear, before_adj):
             return (
-                f"{label} AfterFullWoodClear and BeforeQuietWait share frame {before_quiet['Tick']} "
+                f"{label} AfterFullWoodClear and BeforeAdjacentStockpile share frame {before_adj['Tick']} "
                 f"with conflicting stock or HUD state{suffix}."
             )
     elif after_full_clear is not None:
@@ -763,10 +750,11 @@ def validate_supply_market_evidence(record, label, market_items, market_order, s
     after_clear = record["AfterClear"]
     after_initial = record["AfterInitialStoneBuys"]
     after_full_clear = record.get("AfterFullWoodClear")
+    before_adj = record["BeforeAdjacentStockpile"]
     before_quiet = record["BeforeQuietWait"]
     after = record["After"]
     post_market_stages = tuple(
-        s for s in (after_market, after_clear, after_initial, after_full_clear, before_quiet, after)
+        s for s in (after_market, after_clear, after_initial, after_full_clear, before_adj, before_quiet, after)
         if s is not None
     )
 
@@ -848,7 +836,7 @@ def validate_supply_market_evidence(record, label, market_items, market_order, s
             raise ValueError(
                 f"{label} failed market attempt snapshot disagrees with AfterMarket on the same frame in pair {seat}."
             )
-        if not all(same_snapshot_state(after_market, s) for s in (after_clear, after_initial, before_quiet, after)):
+        if not all(same_snapshot_state(after_market, s) for s in (after_clear, after_initial, before_adj, before_quiet, after)):
             raise ValueError(
                 f"{label} snapshots changed after failed market placement in pair {seat}."
             )
@@ -893,7 +881,7 @@ def validate_supply_market_evidence(record, label, market_items, market_order, s
             raise ValueError(
                 f"{label} already-funded zero-market skip branch must report quiet and funded flags true in pair {seat}."
             )
-        if not all(same_snapshot_state(after_market, s) for s in (after_clear, after_initial, before_quiet, after)):
+        if not all(same_snapshot_state(after_market, s) for s in (after_clear, after_initial, before_adj, before_quiet, after)):
             raise ValueError(
                 f"{label} snapshots changed on the already-funded zero-market skip branch in pair {seat}."
             )
@@ -911,7 +899,7 @@ def validate_supply_market_evidence(record, label, market_items, market_order, s
                 raise ValueError(
                     f"{label} already-funded no-trade top-up branch must report quiet and funded flags true in pair {seat}."
                 )
-            if not all(same_snapshot_state(after_market, s) for s in (after_initial, after_clear, before_quiet, after)):
+            if not all(same_snapshot_state(after_market, s) for s in (after_initial, after_clear, before_adj, before_quiet, after)):
                 raise ValueError(
                     f"{label} snapshots changed on the already-funded no-trade top-up branch in pair {seat}."
                 )
@@ -1069,6 +1057,11 @@ def validate_fallback_window(record, label, stockpile_orders, stockpile_stages,
         raise ValueError(
             f"{label} AfterFullWoodClear must precede adjacent stockpile fallback in pair {seat}."
         )
+    before_adj = record["BeforeAdjacentStockpile"]
+    if before_adj["Clock"] > first_before["Clock"]:
+        raise ValueError(
+            f"{label} BeforeAdjacentStockpile must precede adjacent stockpile fallback in pair {seat}."
+        )
     for p in stockpile_orders:
         if p["Before"]["Stone"] >= target_stone:
             raise ValueError(
@@ -1090,7 +1083,10 @@ def validate_fallback_window(record, label, stockpile_orders, stockpile_stages,
                 f"{label} adjacent stockpile attempts {prev_p['Role']} and {curr_p['Role']} "
                 f"share frame {curr_p['Before']['Tick']} with conflicting stock or HUD state in pair {seat}."
             )
-    for stage_name in ("Before", "AfterMarket", "AfterClear", "AfterInitialStoneBuys", "AfterFullWoodClear"):
+    for stage_name in (
+        "Before", "AfterMarket", "AfterClear", "AfterInitialStoneBuys",
+        "AfterFullWoodClear", "BeforeAdjacentStockpile",
+    ):
         stage = record.get(stage_name)
         if stage is not None and stage["Tick"] == first_before["Tick"]:
             if not same_snapshot_state(stage, first_before):
@@ -1126,6 +1122,7 @@ def validate_supply_sub_windows(record, label, market_frames, stockpile_orders, 
     after_clear = record["AfterClear"]
     after_initial = record["AfterInitialStoneBuys"]
     after_full_clear = record.get("AfterFullWoodClear")
+    before_adj = record["BeforeAdjacentStockpile"]
     before_quiet = record["BeforeQuietWait"]
     after = record["After"]
     unused_sells = record["UnusedSellOrders"]
@@ -1249,6 +1246,37 @@ def validate_supply_sub_windows(record, label, market_frames, stockpile_orders, 
                         f"{label} remained below TargetStone with zero wood at AfterInitialStoneBuys "
                         f"without entering UsedAdjacentStockpileFallback in pair {seat}."
                     )
+            if before_adj["Stone"] >= target_stone:
+                if (record["UsedAdjacentStockpileFallback"] is True
+                        or record["AdjacentStockpilePlaced"] is True
+                        or stockpile_attempts != 0
+                        or post_stockpile_stone_buys != 0):
+                    raise ValueError(
+                        f"{label} recorded adjacent stockpile fallback despite holding "
+                        f"{before_adj['Stone']} >= {target_stone} stone at BeforeAdjacentStockpile in pair {seat}."
+                    )
+            else:
+                if record["UsedAdjacentStockpileFallback"] is False:
+                    raise ValueError(
+                        f"{label} held {before_adj['Stone']} < {target_stone} stone at BeforeAdjacentStockpile "
+                        f"without entering UsedAdjacentStockpileFallback in pair {seat}."
+                    )
+            if stockpile_attempts == 0:
+                if before_adj["Wood"] >= min_wood and wood_buys != 0:
+                    raise ValueError(
+                        f"{label} recorded WoodBuyOrders despite holding {before_adj['Wood']} >= {min_wood} wood "
+                        f"at BeforeAdjacentStockpile in pair {seat}."
+                    )
+                if before_adj["Wood"] < min_wood and wood_buys <= 0:
+                    raise ValueError(
+                        f"{label} held {before_adj['Wood']} < {min_wood} wood at BeforeAdjacentStockpile "
+                        f"without recording WoodBuyOrders in pair {seat}."
+                    )
+            if wood_buys == 0 and before_quiet["Wood"] < min_wood:
+                raise ValueError(
+                    f"{label} held {before_quiet['Wood']} < {min_wood} wood at BeforeQuietWait "
+                    f"without recording WoodBuyOrders in pair {seat}."
+                )
         if record["UsedAdjacentStockpileFallback"] is True and initial_stone_buys <= 0:
             raise ValueError(
                 f"{label} ran adjacent stockpile fallback without an initial stone buy pass in pair {seat}."
@@ -1262,9 +1290,15 @@ def validate_supply_sub_windows(record, label, market_frames, stockpile_orders, 
                 f"{label} trade/fallback window ({actual_post_initial_frames} frames) disagrees with expected "
                 f"{expected_post_initial_frames} frames between AfterInitialStoneBuys and BeforeQuietWait in pair {seat}."
             )
+        expected_before_adj_tick = after_initial["Tick"] + pre_fallback_orders * BUILD_TICKS
+        if before_adj["Tick"] != expected_before_adj_tick:
+            raise ValueError(
+                f"{label} BeforeAdjacentStockpile frame {before_adj['Tick']} disagrees with expected frame "
+                f"{expected_before_adj_tick} after preceding buys/sells in pair {seat}."
+            )
         validate_fallback_window(
             record, label, stockpile_orders, stockpile_stages,
-            after_initial["Tick"] + pre_fallback_orders * BUILD_TICKS,
+            expected_before_adj_tick,
             before_quiet["Tick"] - post_fallback_orders * BUILD_TICKS,
             "preceding buys/sells", "subsequent buys", seat, is_top_up=False,
         )
@@ -1313,6 +1347,22 @@ def validate_supply_sub_windows(record, label, market_frames, stockpile_orders, 
                     raise ValueError(
                         f"{label} remained below TargetStone at AfterClear without recording PostClearStoneBuyOrders in pair {seat}."
                     )
+            if before_adj["Stone"] >= target_stone:
+                if (record["UsedAdjacentStockpileFallback"] is True
+                        or record["AdjacentStockpilePlaced"] is True
+                        or stockpile_attempts != 0
+                        or post_stockpile_stone_buys != 0
+                        or not same_snapshot_state(before_adj, before_quiet)):
+                    raise ValueError(
+                        f"{label} recorded adjacent stockpile fallback despite holding "
+                        f"{before_adj['Stone']} >= {target_stone} stone at BeforeAdjacentStockpile in pair {seat}."
+                    )
+            else:
+                if record["UsedAdjacentStockpileFallback"] is False:
+                    raise ValueError(
+                        f"{label} held {before_adj['Stone']} < {target_stone} stone at BeforeAdjacentStockpile "
+                        f"without entering UsedAdjacentStockpileFallback in pair {seat}."
+                    )
         if record["UsedAdjacentStockpileFallback"] is True and post_clear_stone_buys <= 0:
             raise ValueError(
                 f"{label} ran adjacent stockpile fallback without a post-clear stone buy pass in pair {seat}."
@@ -1324,9 +1374,15 @@ def validate_supply_sub_windows(record, label, market_frames, stockpile_orders, 
                 f"{label} post-AfterClear window ({actual_post_clear_frames} frames) disagrees with expected "
                 f"{expected_post_clear_frames} frames before BeforeQuietWait in pair {seat}."
             )
+        expected_before_adj_tick = after_clear["Tick"] + post_clear_stone_buys * BUILD_TICKS
+        if before_adj["Tick"] != expected_before_adj_tick:
+            raise ValueError(
+                f"{label} BeforeAdjacentStockpile frame {before_adj['Tick']} disagrees with expected frame "
+                f"{expected_before_adj_tick} after PostClearStoneBuyOrders in pair {seat}."
+            )
         validate_fallback_window(
             record, label, stockpile_orders, stockpile_stages,
-            after_clear["Tick"] + post_clear_stone_buys * BUILD_TICKS,
+            expected_before_adj_tick,
             before_quiet["Tick"] - post_stockpile_stone_buys * BUILD_TICKS,
             "PostClearStoneBuyOrders", "PostStockpileStoneBuyOrders", seat, is_top_up=True,
         )
@@ -1554,6 +1610,7 @@ def validate_top_up(raw_top_up, near_tower, forward_hovel, forward_tower, contro
                 and raw_top_up.get("FundedStone") is True
                 and raw_top_up.get("QuietAfterSupply") is True
                 and is_int(raw_top_up.get("TargetStone")) and raw_top_up["TargetStone"] >= control_cost[2]
+                and raw_top_up["StoneBuyOrders"] > 0
                 and top_before["Stone"] < control_cost[2]
                 and top_after["Stone"] > top_before["Stone"]
                 and top_after["Clock"] > top_before["Clock"]
@@ -1690,6 +1747,7 @@ def summarize_supply(supply):
     after_clear = supply.get("AfterClear") or {}
     after_initial = supply.get("AfterInitialStoneBuys")
     after_full_clear = supply.get("AfterFullWoodClear")
+    before_adj = supply.get("BeforeAdjacentStockpile")
     before_quiet = supply.get("BeforeQuietWait") or {}
     after = supply.get("After") or {}
     return {
@@ -1722,6 +1780,7 @@ def summarize_supply(supply):
         "clockAfterClear": after_clear.get("Clock"),
         "clockAfterInitialStoneBuys": after_initial.get("Clock") if isinstance(after_initial, dict) else None,
         "clockAfterFullWoodClear": after_full_clear.get("Clock") if isinstance(after_full_clear, dict) else None,
+        "clockBeforeAdjacentStockpile": before_adj.get("Clock") if isinstance(before_adj, dict) else None,
         "clockBeforeQuietWait": before_quiet.get("Clock"),
         "clockAfter": after.get("Clock"),
         "tickBefore": before.get("Tick"),
@@ -1729,6 +1788,7 @@ def summarize_supply(supply):
         "tickAfterClear": after_clear.get("Tick"),
         "tickAfterInitialStoneBuys": after_initial.get("Tick") if isinstance(after_initial, dict) else None,
         "tickAfterFullWoodClear": after_full_clear.get("Tick") if isinstance(after_full_clear, dict) else None,
+        "tickBeforeAdjacentStockpile": before_adj.get("Tick") if isinstance(before_adj, dict) else None,
         "tickBeforeQuietWait": before_quiet.get("Tick"),
         "tickAfter": after.get("Tick"),
         "stoneBefore": before.get("Stone"),

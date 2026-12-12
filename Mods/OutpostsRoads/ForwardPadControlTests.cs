@@ -429,6 +429,10 @@ internal static class ForwardPadControlTests
         var report = ForwardPadSupply.TopUpStone(port, 15, true);
         Require(report.Funded && report.After.Stone >= 15, "Expected stone top-up to reach 15.");
         Require(report.QuietAfterSupply, "Expected quiet stock wait after top-up.");
+        Require(report.BeforeAdjacentStockpile != null
+            && report.AfterClear.Tick <= report.BeforeAdjacentStockpile.Tick
+            && report.BeforeAdjacentStockpile.Tick <= report.BeforeQuietWait.Tick,
+            "Expected BeforeAdjacentStockpile recorded between AfterClear and BeforeQuietWait.");
         Require(report.BeforeQuietWait != null && report.AfterClear.Tick <= report.BeforeQuietWait.Tick
             && report.After.Tick - report.BeforeQuietWait.Tick == 192
             && report.QuietSamples != null && report.QuietSamples.Length == 4,
@@ -494,12 +498,34 @@ internal static class ForwardPadControlTests
             AfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532, Tick = 532, GotMarket = true },
             AfterInitialStoneBuys = validBeforeQuiet,
             AfterClear = validBeforeQuiet,
+            BeforeAdjacentStockpile = validBeforeQuiet,
             BeforeQuietWait = validBeforeQuiet,
             After = validQuietSamples[3],
             QuietSamples = validQuietSamples
         };
         Require(ForwardPadControl.IsTopUpFunded(valid, 25),
             "Funded stone top-up with positive stone gain, ordered stages, buy orders, valid quiet samples, and clock/tick advance must pass.");
+
+        var missingBeforeAdj = new SupplyReport {
+            TargetStone = 25,
+            MarketRequired = false,
+            MarketPlaced = true,
+            Funded = true,
+            FundedStone = true,
+            QuietAfterSupply = true,
+            StoneBuyOrders = 4,
+            InitialStoneBuyOrders = 4,
+            Before = valid.Before,
+            AfterMarket = valid.AfterMarket,
+            AfterInitialStoneBuys = valid.AfterInitialStoneBuys,
+            AfterClear = valid.AfterClear,
+            BeforeAdjacentStockpile = null,
+            BeforeQuietWait = valid.BeforeQuietWait,
+            After = valid.After,
+            QuietSamples = valid.QuietSamples
+        };
+        Require(!ForwardPadControl.IsTopUpFunded(missingBeforeAdj, 25),
+            "Top-up missing BeforeAdjacentStockpile stage snapshot must fail IsTopUpFunded.");
 
         var badCadence = new SupplyReport {
             TargetStone = 25,
@@ -514,6 +540,7 @@ internal static class ForwardPadControlTests
             AfterMarket = valid.AfterMarket,
             AfterInitialStoneBuys = valid.AfterInitialStoneBuys,
             AfterClear = valid.AfterClear,
+            BeforeAdjacentStockpile = valid.BeforeAdjacentStockpile,
             BeforeQuietWait = valid.BeforeQuietWait,
             After = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 773, Tick = 773, GotMarket = true },
             QuietSamples = new[] {
@@ -554,20 +581,29 @@ internal static class ForwardPadControlTests
         Require(!ForwardPadControl.IsTopUpFunded(zeroFrame, 25),
             "Zero-frame top-up must fail IsTopUpFunded.");
 
+        var zeroBuysAfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 556, Tick = 556, GotMarket = true };
+        var zeroBuysSamples = MakeQuietSamples(zeroBuysAfterMarket, 3);
         var zeroBuys = new SupplyReport {
             TargetStone = 25,
+            MarketRequired = true,
+            MarketPlaced = true,
             Funded = true,
             FundedStone = true,
             QuietAfterSupply = true,
             StoneBuyOrders = 0,
-            Before = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 530, Tick = 530 },
-            AfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532, Tick = 532 },
-            AfterClear = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 15, Clock = 536, Tick = 580 },
-            BeforeQuietWait = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 538, Tick = 580 },
-            After = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 542, Tick = 780 }
+            Before = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 5, Clock = 532, Tick = 532, GotMarket = false },
+            AfterMarket = zeroBuysAfterMarket,
+            AfterInitialStoneBuys = zeroBuysAfterMarket,
+            AfterClear = zeroBuysAfterMarket,
+            BeforeAdjacentStockpile = zeroBuysAfterMarket,
+            BeforeQuietWait = zeroBuysAfterMarket,
+            After = zeroBuysSamples[3],
+            QuietSamples = zeroBuysSamples
         };
+        Require(ForwardPadControl.HasOrderedSupplyStages(zeroBuys, true),
+            "Zero-buy top-up where stone arrived during market build still has valid ordered stages.");
         Require(!ForwardPadControl.IsTopUpFunded(zeroBuys, 25),
-            "Top-up with zero StoneBuyOrders must fail IsTopUpFunded.");
+            "Top-up with zero StoneBuyOrders must fail IsTopUpFunded even with ordered stages and quiet samples.");
     }
 
     private static void TestCanAttemptNearControlsRequiresFundedSupply()
@@ -589,6 +625,7 @@ internal static class ForwardPadControlTests
             AfterMarket = new StockSnapshot { Gold = 10000, Wood = 187, Stone = 0, Clock = 474, Tick = 474, GotMarket = true },
             AfterClear = new StockSnapshot { Gold = 10000, Wood = 35, Stone = 0, Clock = 510, Tick = 510, GotMarket = true },
             AfterInitialStoneBuys = underfundedBeforeQuiet,
+            BeforeAdjacentStockpile = underfundedBeforeQuiet,
             BeforeQuietWait = underfundedBeforeQuiet,
             After = underfundedSamples[3],
             QuietSamples = underfundedSamples
@@ -618,6 +655,7 @@ internal static class ForwardPadControlTests
             AfterMarket = new StockSnapshot { Gold = 10000, Wood = 187, Stone = 0, Clock = 474, Tick = 474, GotMarket = true },
             AfterClear = new StockSnapshot { Gold = 10000, Wood = 35, Stone = 0, Clock = 510, Tick = 510, GotMarket = true },
             AfterInitialStoneBuys = fundedBeforeQuiet,
+            BeforeAdjacentStockpile = fundedBeforeQuiet,
             BeforeQuietWait = fundedBeforeQuiet,
             After = fundedSamples[3],
             QuietSamples = fundedSamples
@@ -641,6 +679,7 @@ internal static class ForwardPadControlTests
             AfterMarket = null,
             AfterClear = fullyFunded.AfterClear,
             AfterInitialStoneBuys = fullyFunded.AfterInitialStoneBuys,
+            BeforeAdjacentStockpile = fullyFunded.BeforeAdjacentStockpile,
             BeforeQuietWait = fullyFunded.BeforeQuietWait,
             After = fullyFunded.After,
             QuietSamples = fullyFunded.QuietSamples
@@ -672,6 +711,7 @@ internal static class ForwardPadControlTests
             AfterMarket = fullyFunded.Before,
             AfterClear = fullyFunded.Before,
             AfterInitialStoneBuys = fullyFunded.Before,
+            BeforeAdjacentStockpile = fullyFunded.Before,
             BeforeQuietWait = fullyFunded.Before,
             After = fullyFunded.Before,
             QuietSamples = new StockSnapshot[0]
@@ -697,6 +737,7 @@ internal static class ForwardPadControlTests
             AfterMarket = fullyFunded.AfterMarket,
             AfterClear = fullyFunded.AfterClear,
             AfterInitialStoneBuys = fullyFunded.AfterInitialStoneBuys,
+            BeforeAdjacentStockpile = fullyFunded.BeforeAdjacentStockpile,
             BeforeQuietWait = fullyFunded.BeforeQuietWait,
             After = fullyFunded.After,
             QuietSamples = fullyFunded.QuietSamples
@@ -717,6 +758,7 @@ internal static class ForwardPadControlTests
             AfterMarket = fullyFunded.AfterMarket,
             AfterClear = fullyFunded.AfterClear,
             AfterInitialStoneBuys = fullyFunded.AfterInitialStoneBuys,
+            BeforeAdjacentStockpile = fullyFunded.BeforeAdjacentStockpile,
             BeforeQuietWait = fullyFunded.BeforeQuietWait,
             After = fullyFunded.After,
             QuietSamples = fullyFunded.QuietSamples
