@@ -16,8 +16,11 @@ internal static class ForwardPadControlTests
         internal bool QuietSucceeds = true;
         internal bool BlockStoneUntilWoodZero;
         internal bool BlockStoneUntilExtraStockpile;
+        internal bool DeliverWoodDuringInitialStoneBuy;
         internal bool DeliverStoneWhenWoodReachesZero;
         internal bool DeliverStoneOnStockpilePlacement;
+        internal bool DeliverStoneOnFailedStockpileAttempt;
+        internal int StockpileAttemptCount;
         internal bool IgnoreStoneBuys;
         internal bool StallHopsSell;
         internal int Gold = 10000;
@@ -117,16 +120,26 @@ internal static class ForwardPadControlTests
             return true;
         }
 
-        public bool PlaceAdjacentStockpile()
+        public bool PlaceAdjacentStockpile(int targetStone)
         {
-            Clock += 12;
-            Tick += 12;
-            Log.Add("place-stockpile");
-            if (!AllowAdjacentStockpile) return false;
-            StockpileCount++;
-            if (DeliverStoneOnStockpilePlacement)
-                Goods[StockpileGoods.StoneBlocks] = Math.Max(Get(StockpileGoods.StoneBlocks), 30);
-            return true;
+            for (int candidate = 0; candidate < 2; candidate++) {
+                if (ReadStock().Stone >= targetStone)
+                    return false;
+                StockpileAttemptCount++;
+                Clock += 12;
+                Tick += 12;
+                Log.Add("place-stockpile");
+                if (DeliverStoneOnFailedStockpileAttempt) {
+                    Goods[StockpileGoods.StoneBlocks] = Math.Max(Get(StockpileGoods.StoneBlocks), targetStone);
+                    continue;
+                }
+                if (!AllowAdjacentStockpile) return false;
+                StockpileCount++;
+                if (DeliverStoneOnStockpilePlacement)
+                    Goods[StockpileGoods.StoneBlocks] = Math.Max(Get(StockpileGoods.StoneBlocks), targetStone);
+                return true;
+            }
+            return false;
         }
 
         public void Sell(int goodsId)
@@ -152,6 +165,8 @@ internal static class ForwardPadControlTests
             Log.Add("buy:" + goodsId);
             if (!MarketBuilt) return;
             if (goodsId == StockpileGoods.StoneBlocks) {
+                if (DeliverWoodDuringInitialStoneBuy && Get(StockpileGoods.WoodPlanks) == 0)
+                    Goods[StockpileGoods.WoodPlanks] = 10;
                 if (IgnoreStoneBuys) return;
                 if (BlockStoneUntilWoodZero && Get(StockpileGoods.WoodPlanks) > 0) return;
                 if (BlockStoneUntilExtraStockpile && StockpileCount < 2) return;
@@ -212,6 +227,7 @@ internal static class ForwardPadControlTests
         TestFullWoodClearFallbackWhenTrimNotEnough();
         TestAdjacentStockpileFallbackWhenClearingBlocked();
         TestDelayedStoneArrivalDuringRecoveryAllowsZeroRetryBuys();
+        TestDelayedWoodDeliveryAndStockpileStopOnTarget();
         TestUnfundedStoneReportsFailureAndStops();
         TestStallGuardStopsUnresponsiveSell();
         TestTopUpStoneWhenNearTowerCostExceedsRemainder();
@@ -222,7 +238,7 @@ internal static class ForwardPadControlTests
         TestCanCompareForwardGatesOnControlAndRemainingStone();
         TestCanCompareForwardTowerRequiresCompletedHovelWindow();
         TestAdjacentStockpileCandidatesAvoidReservedPads();
-        Console.WriteLine("All 15 ForwardPadControl pure-C# checks passed.");
+        Console.WriteLine("All 16 ForwardPadControl pure-C# checks passed.");
         return 0;
     }
 
@@ -338,6 +354,49 @@ internal static class ForwardPadControlTests
             "Expected near-tower allowed after delayed stone arrival during stockpile placement.");
     }
 
+    private static void TestDelayedWoodDeliveryAndStockpileStopOnTarget()
+    {
+        // Case 1: AfterClear has 0 wood, wood arrives during initial stone buys -> AfterInitialStoneBuys records Wood > 0,
+        // full-wood clear runs and delayed 30 stone arrives during recovery sell -> zero retry stone buys.
+        var port = new FakeStockpilePort();
+        port.MarketBuilt = true;
+        port.Goods[StockpileGoods.WoodPlanks] = 0;
+        port.BlockStoneUntilWoodZero = true;
+        port.DeliverWoodDuringInitialStoneBuy = true;
+        port.DeliverStoneWhenWoodReachesZero = true;
+        var report = ForwardPadSupply.Fund(port, 30, 30, 35);
+        Require(report.AfterClear.Wood == 0 && report.AfterInitialStoneBuys != null && report.AfterInitialStoneBuys.Wood > 0,
+            "Expected AfterInitialStoneBuys to capture wood delivered during initial stone buys.");
+        Require(report.UsedFullWoodClearFallback && report.AfterFullWoodClear != null && report.AfterFullWoodClear.Stone >= 30,
+            "Expected full-wood-clear fallback triggered by AfterInitialStoneBuys.Wood > 0.");
+        Require(report.FallbackWoodStoneBuyOrders == 0 && !report.UsedAdjacentStockpileFallback,
+            "Expected zero retry buys after delayed stone arrival during recovery wood sell.");
+        Require(report.Funded && ForwardPadControl.HasOrderedSupplyStages(report, false),
+            "Expected delayed-wood full-wood-clear recovery to pass stage validation.");
+        Require(ForwardPadControl.CanAttemptNearTower(report, report.After).Allowed,
+            "Expected near-tower allowed after delayed-wood recovery.");
+
+        // Case 2: first stockpile attempt fails while delayed stone reaches target -> stops without issuing a second attempt.
+        var stopPort = new FakeStockpilePort();
+        stopPort.Goods[StockpileGoods.WoodPlanks] = 40;
+        stopPort.BlockStoneUntilExtraStockpile = true;
+        stopPort.DeliverStoneOnFailedStockpileAttempt = true;
+        var stopReport = ForwardPadSupply.Fund(stopPort, 30, 30, 35);
+        Require(stopReport.UsedAdjacentStockpileFallback && !stopReport.AdjacentStockpilePlaced,
+            "Expected adjacent stockpile fallback to stop without placing a second stockpile.");
+        Require(stopPort.StockpileAttemptCount == 1 && stopReport.PostStockpileStoneBuyOrders == 0,
+            "Expected exactly 1 failed stockpile attempt and 0 post-stockpile buys once target stone arrived.");
+        Require(stopReport.Funded && ForwardPadControl.HasOrderedSupplyStages(stopReport, false),
+            "Expected stopped stockpile recovery to pass stage and quiet validation.");
+        Require(ForwardPadControl.CanAttemptNearTower(stopReport, stopReport.After).Allowed,
+            "Expected near-tower allowed after failed attempt preceded delayed stone delivery.");
+
+        // Case 3: SameState must detect conflicting StockpileCount on the same frame.
+        var s1 = new StockSnapshot { Gold = 100, Wood = 35, Stone = 30, Clock = 334, Tick = 334, GotMarket = true, StockpileCount = 1 };
+        var s2 = new StockSnapshot { Gold = 100, Wood = 35, Stone = 30, Clock = 334, Tick = 334, GotMarket = true, StockpileCount = 9 };
+        Require(!s1.SameState(s2), "SameState must reject differing StockpileCount on the same frame.");
+    }
+
     private static void TestUnfundedStoneReportsFailureAndStops()
     {
         var port = new FakeStockpilePort();
@@ -424,6 +483,8 @@ internal static class ForwardPadControlTests
         var validQuietSamples = MakeQuietSamples(validBeforeQuiet, 3);
         var valid = new SupplyReport {
             TargetStone = 25,
+            MarketRequired = false,
+            MarketPlaced = true,
             Funded = true,
             FundedStone = true,
             QuietAfterSupply = true,
@@ -431,6 +492,7 @@ internal static class ForwardPadControlTests
             InitialStoneBuyOrders = 4,
             Before = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532, Tick = 532, GotMarket = true },
             AfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532, Tick = 532, GotMarket = true },
+            AfterInitialStoneBuys = validBeforeQuiet,
             AfterClear = validBeforeQuiet,
             BeforeQuietWait = validBeforeQuiet,
             After = validQuietSamples[3],
@@ -441,6 +503,8 @@ internal static class ForwardPadControlTests
 
         var badCadence = new SupplyReport {
             TargetStone = 25,
+            MarketRequired = false,
+            MarketPlaced = true,
             Funded = true,
             FundedStone = true,
             QuietAfterSupply = true,
@@ -448,6 +512,7 @@ internal static class ForwardPadControlTests
             InitialStoneBuyOrders = 4,
             Before = valid.Before,
             AfterMarket = valid.AfterMarket,
+            AfterInitialStoneBuys = valid.AfterInitialStoneBuys,
             AfterClear = valid.AfterClear,
             BeforeQuietWait = valid.BeforeQuietWait,
             After = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 773, Tick = 773, GotMarket = true },
@@ -512,13 +577,18 @@ internal static class ForwardPadControlTests
         var underfundedStone = new SupplyReport {
             TargetStone = 30,
             MinWood = 30,
+            MarketRequired = true,
+            MarketPlaced = true,
             QuietAfterSupply = true,
             FundedWood = true,
             FundedStone = false,
             Funded = false,
+            StoneBuyOrders = 4,
+            InitialStoneBuyOrders = 4,
             Before = new StockSnapshot { Gold = 10000, Wood = 192, Stone = 0, Clock = 450, Tick = 450, GotMarket = false },
             AfterMarket = new StockSnapshot { Gold = 10000, Wood = 187, Stone = 0, Clock = 474, Tick = 474, GotMarket = true },
             AfterClear = new StockSnapshot { Gold = 10000, Wood = 35, Stone = 0, Clock = 510, Tick = 510, GotMarket = true },
+            AfterInitialStoneBuys = underfundedBeforeQuiet,
             BeforeQuietWait = underfundedBeforeQuiet,
             After = underfundedSamples[3],
             QuietSamples = underfundedSamples
@@ -536,13 +606,18 @@ internal static class ForwardPadControlTests
         var fullyFunded = new SupplyReport {
             TargetStone = 30,
             MinWood = 30,
+            MarketRequired = true,
+            MarketPlaced = true,
             QuietAfterSupply = true,
             FundedWood = true,
             FundedStone = true,
             Funded = true,
+            StoneBuyOrders = 6,
+            InitialStoneBuyOrders = 6,
             Before = new StockSnapshot { Gold = 10000, Wood = 192, Stone = 0, Clock = 450, Tick = 450, GotMarket = false },
             AfterMarket = new StockSnapshot { Gold = 10000, Wood = 187, Stone = 0, Clock = 474, Tick = 474, GotMarket = true },
             AfterClear = new StockSnapshot { Gold = 10000, Wood = 35, Stone = 0, Clock = 510, Tick = 510, GotMarket = true },
+            AfterInitialStoneBuys = fundedBeforeQuiet,
             BeforeQuietWait = fundedBeforeQuiet,
             After = fundedSamples[3],
             QuietSamples = fundedSamples
@@ -554,13 +629,18 @@ internal static class ForwardPadControlTests
         var missingMarketStage = new SupplyReport {
             TargetStone = 30,
             MinWood = 30,
+            MarketRequired = true,
+            MarketPlaced = true,
             QuietAfterSupply = true,
             FundedWood = true,
             FundedStone = true,
             Funded = true,
+            StoneBuyOrders = 6,
+            InitialStoneBuyOrders = 6,
             Before = fullyFunded.Before,
             AfterMarket = null,
             AfterClear = fullyFunded.AfterClear,
+            AfterInitialStoneBuys = fullyFunded.AfterInitialStoneBuys,
             BeforeQuietWait = fullyFunded.BeforeQuietWait,
             After = fullyFunded.After,
             QuietSamples = fullyFunded.QuietSamples
@@ -591,11 +671,12 @@ internal static class ForwardPadControlTests
             Before = fullyFunded.Before,
             AfterMarket = fullyFunded.Before,
             AfterClear = fullyFunded.Before,
+            AfterInitialStoneBuys = fullyFunded.Before,
             BeforeQuietWait = fullyFunded.Before,
             After = fullyFunded.Before,
             QuietSamples = new StockSnapshot[0]
         };
-        Require(!ForwardPadControl.HasOrderedSupplyStages(failedMarketClaimingWood),
+        Require(!ForwardPadControl.HasOrderedSupplyStages(failedMarketClaimingWood, false),
             "Failed market claiming quiet/funded wood must fail HasOrderedSupplyStages.");
         var failedMarketHovel = ForwardPadControl.CanAttemptNearHovel(failedMarketClaimingWood, failedMarketClaimingWood.After);
         Require(!failedMarketHovel.Allowed && failedMarketHovel.Code == GateCodes.SupplyUnfunded,
@@ -615,12 +696,33 @@ internal static class ForwardPadControlTests
             Before = fullyFunded.Before,
             AfterMarket = fullyFunded.AfterMarket,
             AfterClear = fullyFunded.AfterClear,
+            AfterInitialStoneBuys = fullyFunded.AfterInitialStoneBuys,
             BeforeQuietWait = fullyFunded.BeforeQuietWait,
             After = fullyFunded.After,
             QuietSamples = fullyFunded.QuietSamples
         };
-        Require(!ForwardPadControl.HasOrderedSupplyStages(overPassLimit),
+        Require(!ForwardPadControl.HasOrderedSupplyStages(overPassLimit, false),
             "InitialStoneBuyOrders > 24 must fail HasOrderedSupplyStages.");
+
+        var alreadyFundedClaimingMarket = new SupplyReport {
+            TargetStone = 30,
+            MinWood = 30,
+            MarketRequired = true,
+            MarketPlaced = true,
+            QuietAfterSupply = true,
+            FundedWood = true,
+            FundedStone = true,
+            Funded = true,
+            Before = new StockSnapshot { Gold = 10000, Wood = 55, Stone = 30, Clock = 450, Tick = 450, GotMarket = false },
+            AfterMarket = fullyFunded.AfterMarket,
+            AfterClear = fullyFunded.AfterClear,
+            AfterInitialStoneBuys = fullyFunded.AfterInitialStoneBuys,
+            BeforeQuietWait = fullyFunded.BeforeQuietWait,
+            After = fullyFunded.After,
+            QuietSamples = fullyFunded.QuietSamples
+        };
+        Require(!ForwardPadControl.HasOrderedSupplyStages(alreadyFundedClaimingMarket, false),
+            "Already-funded starting stock claiming MarketRequired=true must fail HasOrderedSupplyStages.");
     }
 
     private static ControlEvidence TowerEvidence(

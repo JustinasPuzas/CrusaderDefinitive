@@ -257,7 +257,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             return placement;
         }
 
-        internal bool TryPlaceAdjacentStockpile(int[][] reservedPoints)
+        internal bool TryPlaceAdjacentStockpile(int[][] reservedPoints, int targetStone)
         {
             var option = BuildOption.Find("stockpile");
             var existing = Board.Buildings()
@@ -272,6 +272,9 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                 int maxY = cells.Length > 0 ? cells.Max(c => c[1]) : yard.Y + 4;
                 foreach (var point in ForwardPadControl.AdjacentStockpileCandidates(
                     minX, maxX, minY, maxY, reservedPoints, 10)) {
+                    var before = ReadStock();
+                    if (before.Stone >= targetStone)
+                        return false;
                     var pad = Survey(point[0], point[1], false, true, 2);
                     if (pad.Blocked != 0) continue;
                     string role = Placements.Any(p => p.Role == "supply-stockpile")
@@ -284,7 +287,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                         Requested = point,
                         ExpectedType = (int)option.Structure,
                         Pad = pad,
-                        Before = ReadStock()
+                        Before = before
                     };
                     Placements.Add(placement);
                     SubmitAndReadback(placement, option, point[0], point[1]);
@@ -312,7 +315,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         public StockSnapshot ReadStock() { return match.ReadStock(); }
         public bool WaitForQuietStock(out StockSnapshot[] samples) { return match.WaitForQuietStock(out samples); }
         public bool PlaceMarket() { return match.Place("market", "supply", marketPoint).Building != null; }
-        public bool PlaceAdjacentStockpile() { return match.TryPlaceAdjacentStockpile(reservedPoints); }
+        public bool PlaceAdjacentStockpile(int targetStone) { return match.TryPlaceAdjacentStockpile(reservedPoints, targetStone); }
         public void Sell(int goodsId) { match.Orders.Sell((Enums.Goods)goodsId); match.Advance(BuildTicks); }
         public void Buy(int goodsId) { match.Orders.Buy((Enums.Goods)goodsId); match.Advance(BuildTicks); }
     }

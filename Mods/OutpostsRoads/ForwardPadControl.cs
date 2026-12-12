@@ -85,6 +85,12 @@ internal sealed class StockSnapshot
             Clock == other.Clock &&
             Tick == other.Tick &&
             GotMarket == other.GotMarket &&
+            Population == other.Population &&
+            FreePeasants == other.FreePeasants &&
+            StoneBuyCost == other.StoneBuyCost &&
+            StoneBuyAmount == other.StoneBuyAmount &&
+            StartingGoodsLevel == other.StartingGoodsLevel &&
+            StockpileCount == other.StockpileCount &&
             SameResources(other);
     }
 }
@@ -94,7 +100,7 @@ internal interface ISupplyPort
     StockSnapshot ReadStock();
     bool WaitForQuietStock(out StockSnapshot[] samples);
     bool PlaceMarket();
-    bool PlaceAdjacentStockpile();
+    bool PlaceAdjacentStockpile(int targetStone);
     void Sell(int goodsId);
     void Buy(int goodsId);
 }
@@ -110,7 +116,7 @@ internal sealed class SupplyReport
     public int FallbackWoodSellOrders, FallbackWoodStoneBuyOrders, PostStockpileStoneBuyOrders;
     public Dictionary<string, int> ClearedGoods = new Dictionary<string, int>();
     public List<string> StalledGoods = new List<string>();
-    public StockSnapshot Before, AfterMarket, AfterClear, AfterFullWoodClear, BeforeQuietWait, After;
+    public StockSnapshot Before, AfterMarket, AfterClear, AfterInitialStoneBuys, AfterFullWoodClear, BeforeQuietWait, After;
     public StockSnapshot[] QuietSamples = new StockSnapshot[0];
     public string FailureReason;
 }
@@ -140,6 +146,7 @@ internal static class ForwardPadSupply
             report.MarketPlaced = report.Before.GotMarket;
             report.AfterMarket = report.Before;
             report.AfterClear = report.Before;
+            report.AfterInitialStoneBuys = report.Before;
             report.BeforeQuietWait = report.Before;
             report.After = report.Before;
             report.QuietAfterSupply = true;
@@ -154,6 +161,7 @@ internal static class ForwardPadSupply
         report.AfterMarket = port.ReadStock();
         if (!report.MarketPlaced) {
             report.AfterClear = report.AfterMarket;
+            report.AfterInitialStoneBuys = report.AfterMarket;
             report.BeforeQuietWait = report.AfterMarket;
             report.After = report.AfterMarket;
             report.FailureReason = "market placement failed before stone supply";
@@ -165,9 +173,9 @@ internal static class ForwardPadSupply
         report.AfterClear = port.ReadStock();
 
         report.InitialStoneBuyOrders += BuyUntil(port, StockpileGoods.StoneBlocks, targetStone, report, true);
+        report.AfterInitialStoneBuys = port.ReadStock();
 
-        var afterInitialStone = port.ReadStock();
-        if (afterInitialStone.Stone < targetStone && afterInitialStone.Wood > 0) {
+        if (report.AfterInitialStoneBuys.Stone < targetStone && report.AfterInitialStoneBuys.Wood > 0) {
             report.UsedFullWoodClearFallback = true;
             report.FallbackWoodSellOrders += SellWoodDownTo(port, 0, report);
             report.AfterFullWoodClear = port.ReadStock();
@@ -176,7 +184,7 @@ internal static class ForwardPadSupply
 
         if (port.ReadStock().Stone < targetStone) {
             report.UsedAdjacentStockpileFallback = true;
-            report.AdjacentStockpilePlaced = port.PlaceAdjacentStockpile();
+            report.AdjacentStockpilePlaced = port.PlaceAdjacentStockpile(targetStone);
             if (report.AdjacentStockpilePlaced)
                 report.PostStockpileStoneBuyOrders += BuyUntil(port, StockpileGoods.StoneBlocks, targetStone, report, true);
         }
@@ -221,6 +229,7 @@ internal static class ForwardPadSupply
             report.MarketRequired = false;
             report.MarketPlaced = marketAlreadyPlaced || report.Before.GotMarket;
             report.AfterMarket = report.Before;
+            report.AfterInitialStoneBuys = report.Before;
             report.AfterClear = report.Before;
             report.BeforeQuietWait = report.Before;
             report.After = report.Before;
@@ -235,6 +244,7 @@ internal static class ForwardPadSupply
         report.MarketPlaced = marketAlreadyPlaced || report.Before.GotMarket || port.PlaceMarket();
         report.AfterMarket = port.ReadStock();
         if (!report.MarketPlaced) {
+            report.AfterInitialStoneBuys = report.AfterMarket;
             report.AfterClear = report.AfterMarket;
             report.BeforeQuietWait = report.AfterMarket;
             report.After = report.AfterMarket;
@@ -243,18 +253,19 @@ internal static class ForwardPadSupply
         }
 
         report.InitialStoneBuyOrders += BuyUntil(port, StockpileGoods.StoneBlocks, requiredStone, report, true);
-        if (port.ReadStock().Stone < requiredStone) {
+        report.AfterInitialStoneBuys = port.ReadStock();
+        if (report.AfterInitialStoneBuys.Stone < requiredStone) {
             ClearUnusedStockpileGoods(port, report);
             report.AfterClear = port.ReadStock();
             report.PostClearStoneBuyOrders += BuyUntil(port, StockpileGoods.StoneBlocks, requiredStone, report, true);
         }
         if (port.ReadStock().Stone < requiredStone) {
             report.UsedAdjacentStockpileFallback = true;
-            report.AdjacentStockpilePlaced = port.PlaceAdjacentStockpile();
+            report.AdjacentStockpilePlaced = port.PlaceAdjacentStockpile(requiredStone);
             if (report.AdjacentStockpilePlaced)
                 report.PostStockpileStoneBuyOrders += BuyUntil(port, StockpileGoods.StoneBlocks, requiredStone, report, true);
         }
-        if (report.AfterClear == null) report.AfterClear = port.ReadStock();
+        if (report.AfterClear == null) report.AfterClear = report.AfterInitialStoneBuys;
 
         report.BeforeQuietWait = port.ReadStock();
         StockSnapshot[] quietSamples;
@@ -518,18 +529,46 @@ internal static class ForwardPadControl
         return !report.QuietAfterSupply && windows == QuietMaxWindows;
     }
 
-    internal static bool HasOrderedSupplyStages(SupplyReport report)
+    private static bool HasOrderedStageChain(StockSnapshot[] chain)
+    {
+        for (int i = 0; i < chain.Length; i++) {
+            if (chain[i] == null)
+                return false;
+            if (i > 0) {
+                var prev = chain[i - 1];
+                var curr = chain[i];
+                if (prev.Clock > curr.Clock || prev.Tick > curr.Tick)
+                    return false;
+                if (prev.Tick == curr.Tick && !prev.SameState(curr))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    internal static bool HasOrderedSupplyStages(SupplyReport report, bool isTopUp = false)
     {
         if (report == null ||
             report.Before == null ||
             report.AfterMarket == null ||
             report.AfterClear == null ||
+            report.AfterInitialStoneBuys == null ||
             report.BeforeQuietWait == null ||
             report.After == null)
             return false;
         if (report.MarketRequired && !report.MarketPlaced &&
             (report.QuietAfterSupply || report.FundedStone || report.FundedWood || report.Funded))
             return false;
+        if (!isTopUp) {
+            bool alreadyFunded = report.Before.Stone >= report.TargetStone && report.Before.Wood >= report.MinWood;
+            if (alreadyFunded == report.MarketRequired)
+                return false;
+        } else {
+            if (report.Before.Stone >= report.TargetStone && report.MarketRequired)
+                return false;
+            if (report.Before.GotMarket && report.MarketRequired)
+                return false;
+        }
         if (report.UnusedSellOrders < 0 ||
             report.UnusedSellOrders > ForwardPadSupply.MaxUnusedSellsPerGood * StockpileGoods.Unused.Length ||
             report.ClearWoodSellOrders < 0 || report.ClearWoodSellOrders > ForwardPadSupply.MaxWoodSells ||
@@ -543,36 +582,36 @@ internal static class ForwardPadControl
             report.InitialStoneBuyOrders + report.PostClearStoneBuyOrders +
                 report.FallbackWoodStoneBuyOrders + report.PostStockpileStoneBuyOrders != report.StoneBuyOrders)
             return false;
-        if (report.UsedFullWoodClearFallback) {
-            if (report.AfterFullWoodClear == null ||
-                report.AfterClear.Clock > report.AfterFullWoodClear.Clock ||
-                report.AfterFullWoodClear.Clock > report.BeforeQuietWait.Clock ||
-                report.AfterClear.Tick > report.AfterFullWoodClear.Tick ||
-                report.AfterFullWoodClear.Tick > report.BeforeQuietWait.Tick)
+        StockSnapshot[] chain;
+        if (isTopUp) {
+            if (report.UsedFullWoodClearFallback || report.AfterFullWoodClear != null)
                 return false;
-            if (report.AfterClear.Tick == report.AfterFullWoodClear.Tick &&
-                !report.AfterClear.SameState(report.AfterFullWoodClear))
+            chain = new[] {
+                report.Before, report.AfterMarket, report.AfterInitialStoneBuys,
+                report.AfterClear, report.BeforeQuietWait, report.After
+            };
+        } else if (report.UsedFullWoodClearFallback) {
+            if (report.AfterFullWoodClear == null)
                 return false;
-            if (report.AfterFullWoodClear.Tick == report.BeforeQuietWait.Tick &&
-                !report.AfterFullWoodClear.SameState(report.BeforeQuietWait))
+            chain = new[] {
+                report.Before, report.AfterMarket, report.AfterClear,
+                report.AfterInitialStoneBuys, report.AfterFullWoodClear,
+                report.BeforeQuietWait, report.After
+            };
+        } else {
+            if (report.AfterFullWoodClear != null)
                 return false;
-        } else if (report.AfterFullWoodClear != null) {
-            return false;
+            chain = new[] {
+                report.Before, report.AfterMarket, report.AfterClear,
+                report.AfterInitialStoneBuys, report.BeforeQuietWait, report.After
+            };
         }
-        return report.Before.Clock <= report.AfterMarket.Clock &&
-            report.AfterMarket.Clock <= report.AfterClear.Clock &&
-            report.AfterClear.Clock <= report.BeforeQuietWait.Clock &&
-            report.BeforeQuietWait.Clock <= report.After.Clock &&
-            report.Before.Tick <= report.AfterMarket.Tick &&
-            report.AfterMarket.Tick <= report.AfterClear.Tick &&
-            report.AfterClear.Tick <= report.BeforeQuietWait.Tick &&
-            report.BeforeQuietWait.Tick <= report.After.Tick &&
-            HasValidQuietSamples(report);
+        return HasOrderedStageChain(chain) && HasValidQuietSamples(report);
     }
 
     internal static bool IsTopUpFunded(SupplyReport topUp, int requiredStone)
     {
-        return HasOrderedSupplyStages(topUp) &&
+        return HasOrderedSupplyStages(topUp, true) &&
             topUp.Funded &&
             topUp.FundedStone &&
             topUp.QuietAfterSupply &&
@@ -586,16 +625,24 @@ internal static class ForwardPadControl
             topUp.After.Stone >= requiredStone;
     }
 
-    internal static GateDecision CanAttemptNearHovel(SupplyReport supply, StockSnapshot current)
+    private static GateDecision CheckSupplyPreconditions(SupplyReport supply, string roleName)
     {
         if (supply == null)
-            return GateDecision.Deny(GateCodes.SupplyUnfunded, "missing supply report before near-hovel");
+            return GateDecision.Deny(GateCodes.SupplyUnfunded, "missing supply report before " + roleName);
         if (supply.MarketRequired && !supply.MarketPlaced)
             return GateDecision.Deny(GateCodes.SupplyUnfunded, "market placement failed before supply");
         if (!supply.QuietAfterSupply)
             return GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize after supply");
-        if (!HasOrderedSupplyStages(supply))
+        if (!HasOrderedSupplyStages(supply, false))
             return GateDecision.Deny(GateCodes.SupplyUnfunded, "supply report is missing valid chronological snapshots");
+        return null;
+    }
+
+    internal static GateDecision CanAttemptNearHovel(SupplyReport supply, StockSnapshot current)
+    {
+        var denied = CheckSupplyPreconditions(supply, "near-hovel");
+        if (denied != null)
+            return denied;
         int minWood = Math.Max(supply.MinWood, ForwardPadSupply.DefaultMinWood);
         if (!supply.FundedWood || current == null ||
             current.Clock < supply.After.Clock || current.Tick < supply.After.Tick || current.Wood < minWood) {
@@ -608,14 +655,9 @@ internal static class ForwardPadControl
 
     internal static GateDecision CanAttemptNearTower(SupplyReport supply, StockSnapshot current)
     {
-        if (supply == null)
-            return GateDecision.Deny(GateCodes.SupplyUnfunded, "missing supply report before near-tower");
-        if (supply.MarketRequired && !supply.MarketPlaced)
-            return GateDecision.Deny(GateCodes.SupplyUnfunded, "market placement failed before supply");
-        if (!supply.QuietAfterSupply)
-            return GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize after supply");
-        if (!HasOrderedSupplyStages(supply))
-            return GateDecision.Deny(GateCodes.SupplyUnfunded, "supply report is missing valid chronological snapshots");
+        var denied = CheckSupplyPreconditions(supply, "near-tower");
+        if (denied != null)
+            return denied;
         int targetStone = Math.Max(supply.TargetStone, ForwardPadSupply.DefaultTargetStone);
         if (!supply.Funded || !supply.FundedStone || current == null ||
             current.Clock < supply.After.Clock || current.Tick < supply.After.Tick || current.Stone < targetStone) {
