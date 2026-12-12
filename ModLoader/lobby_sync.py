@@ -835,7 +835,7 @@ def clear_launch_reservation_locked(install, *, expected_token=None):
 
 
 def active_launch_reservation(game, *, ignore_token=None):
-    """Return the active reservation dict if Steam restart for game is still awaiting Unity acknowledgement."""
+    """Return the active reservation dict until the helper clears it under exclusive(profile) (or exits/expires)."""
     if _probe_game_session(game) != "pending":
         return None
     path = Path(game) / SYNC / LAUNCH_RESERVATION_FILE
@@ -873,7 +873,7 @@ def active_launch_reservation(game, *, ignore_token=None):
 
 
 def require_no_active_launch_reservation(install, extra_games=(), *, ignore_game=None, ignore_token=None):
-    """Block recovery or replacement while any game copy sharing install.profile awaits Steam restart ack."""
+    """Block recovery or replacement while any shared-profile copy holds an active Steam launch reservation."""
     ignore_key = os.path.normcase(_norm_game_str(ignore_game)) if ignore_game is not None else None
     for game in profile_consumer_games(install, extra_games):
         tok = ignore_token if (ignore_key is not None and os.path.normcase(_norm_game_str(game)) == ignore_key) else None

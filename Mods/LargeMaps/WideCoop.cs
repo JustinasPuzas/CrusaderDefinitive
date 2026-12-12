@@ -27,18 +27,17 @@ internal sealed class WideCoop : IDisposable
     private int mismatchClock=-1;
     private readonly Dictionary<int,uint> localAudits=new Dictionary<int,uint>();
     private readonly Dictionary<int,uint> remoteAudits=new Dictionary<int,uint>();
-    private readonly TcpClient socket;
+    private readonly IDisposable connection;
     private readonly BinaryReader reader;
     private readonly BinaryWriter writer;
-    private const int Protocol=0x534B4301, MapLimit=128*1024*1024;
+    private const int SteamProtocol=0x534B4301, DirectProtocol=0x534B4302, MapLimit=128*1024*1024;
 
-    private WideCoop(TcpClient socket,int seat,bool steam)
+    private WideCoop(int seat, IDisposable connection, BinaryReader reader, BinaryWriter writer)
     {
-        Seat=seat; this.socket=socket;
-        socket.NoDelay=true; socket.ReceiveTimeout=120000; socket.SendTimeout=30000;
-        var stream=socket.GetStream();
-        reader=new BinaryReader(stream);
-        writer=new BinaryWriter(steam ? (Stream)new BufferedStream(stream,32768) : stream);
+        Seat=seat;
+        this.connection=connection;
+        this.reader=reader;
+        this.writer=writer;
     }
     private static byte[] Hash(string file)
     {
@@ -63,50 +62,81 @@ internal sealed class WideCoop : IDisposable
             File.WriteAllBytes(dest,ReadBytes(count));
         }
     }
-    internal static WideCoop Connect(string work,int width=WideRuntime.Width)
+    // The host may send an edited map, so authenticate the shared simulation
+    // inputs first and transfer the map itself inside the authenticated stream.
+    private static byte[] MatchInputs(string work,int width)
     {
-        var config=File.ReadAllLines(Path.Combine(work,"coop.txt"));
-        int seat=int.Parse(config[0]), port=int.Parse(config[2]);
-        byte[] key=Encoding.ASCII.GetBytes(config[3]);
-        TcpClient socket;
-        bool steam=config.Length==7 && config[6]=="steam";
-        if(steam)
-        {
-            // Both children connect only to their own game's Steam bridge.
-            socket=new TcpClient();
-            try {
-                socket.Connect(IPAddress.Loopback,port);
-                socket.GetStream().Write(Encoding.ASCII.GetBytes(config[5]),0,32);
-            } catch { socket.Close(); throw; }
-        }
-        else if(seat==1)
-        {
-            var listener=new TcpListener(IPAddress.Parse(config[5]),port);
-            listener.Start(1);
-            try { Console.WriteLine("Waiting for your ally."); socket=listener.AcceptTcpClient(); }
-            finally { listener.Stop(); }
-        }
-        else { socket=new TcpClient(); try { socket.Connect(config[1],port); } catch { socket.Close(); throw; } }
-        var link=new WideCoop(socket,seat,steam);
-        try
-        {
-            var w=link.writer; var r=link.reader;
-            if(seat==2) { w.Write(Protocol); w.Write(key); w.Flush(); }
-            else if(r.ReadInt32()!=Protocol || !link.ReadBytes(key.Length).SequenceEqual(key))
-                throw new InvalidDataException("The co-op invite did not match.");
-            w.Write(Protocol); w.Write(width);
+        using(var bytes=new MemoryStream())
+        using(var w=new BinaryWriter(bytes)) {
+            w.Write(width);
             w.Write(int.Parse(File.ReadAllText(Path.Combine(work,"seed.txt"))));
             w.Write(Hash(Path.Combine(work,"wide-runtime.bin")));
             foreach(string line in File.ReadAllLines(Path.Combine(work,"lords.txt")))
                 foreach(string asset in line.Split('\t')) w.Write(Hash(asset));
-            w.Flush();
-            if(r.ReadInt32()!=Protocol || r.ReadInt32()!=width ||
-               r.ReadInt32()!=int.Parse(File.ReadAllText(Path.Combine(work,"seed.txt"))) ||
-               !link.ReadBytes(32).SequenceEqual(Hash(Path.Combine(work,"wide-runtime.bin"))))
-                throw new IOException("The two players must use the same map size, seed and engine version.");
-            foreach(string line in File.ReadAllLines(Path.Combine(work,"lords.txt")))
-                foreach(string asset in line.Split('\t'))
-                    if(!link.ReadBytes(32).SequenceEqual(Hash(asset))) throw new IOException("Custom lord files differ.");
+            return bytes.ToArray();
+        }
+    }
+
+    private static WideCoop ConnectDirect(string[] config,int seat,int port,byte[] inputs)
+    {
+        string code=config[3];
+        if(code.Length!=32 || !AuthenticatedLobby.IsValidInviteCode(code))
+            throw new InvalidDataException("Invalid co-op invite key.");
+        bool host=seat==1;
+        string address=host ? config[5] : config[1];
+        if(String.IsNullOrWhiteSpace(address)) throw new InvalidDataException("Specify an IPv4 address.");
+        byte[] digest;
+        using(var sha=SHA256.Create()) digest=sha.ComputeHash(inputs);
+        using(var lobby=new AuthenticatedLobby(host,address,code,digest,DirectProtocol,port)) {
+            lobby.Begin();
+            if(host && lobby.WaitUntilListening(8000)) Console.WriteLine("Waiting for your ally.");
+            DuelWire wire=lobby.WaitForPeer();
+            try {
+                if(!wire.IsAuthenticated) throw new InvalidDataException("Unauthenticated co-op link.");
+                wire.Timeout(120000);
+                wire.SetSendTimeout(30000);
+                return new WideCoop(seat,wire,wire.Input,wire.Output);
+            } catch { wire.Dispose(); throw; }
+        }
+    }
+
+    // Retain the Steam bridge's local ticket and original byte layout. Only
+    // connect to loopback here, never a remote address supplied by an invite.
+    private static WideCoop ConnectSteam(string[] config,int seat,int port,byte[] inputs)
+    {
+        var socket=new TcpClient();
+        try {
+            socket.Connect(IPAddress.Loopback,port);
+            socket.NoDelay=true; socket.ReceiveTimeout=120000; socket.SendTimeout=30000;
+            var stream=socket.GetStream();
+            stream.Write(Encoding.ASCII.GetBytes(config[5]),0,32);
+            var r=new BinaryReader(stream);
+            var w=new BinaryWriter(new BufferedStream(stream,32768));
+            var link=new WideCoop(seat,socket,r,w);
+            byte[] token=Encoding.ASCII.GetBytes(config[3]);
+            if(seat==2) { w.Write(SteamProtocol); w.Write(token); w.Flush(); }
+            else if(r.ReadInt32()!=SteamProtocol || !DuelWire.ConstantTimeEquals(link.ReadBytes(token.Length),token))
+                throw new InvalidDataException("The Steam co-op invite did not match.");
+            w.Write(SteamProtocol); w.Write(inputs); w.Flush();
+            if(r.ReadInt32()!=SteamProtocol || !link.ReadBytes(inputs.Length).SequenceEqual(inputs))
+                throw new IOException("Players must use the same map size, seed, engine and lord files.");
+            return link;
+        } catch { socket.Close(); throw; }
+    }
+
+    internal static WideCoop Connect(string work,int width=WideRuntime.Width)
+    {
+        var config=File.ReadAllLines(Path.Combine(work,"coop.txt"));
+        bool steam=config.Length==7 && config[6]=="steam";
+        if(!steam && config.Length!=6) throw new InvalidDataException("Invalid co-op configuration.");
+        int seat=int.Parse(config[0]), port=int.Parse(config[2]);
+        if((seat!=1 && seat!=2) || port<1 || port>65535)
+            throw new InvalidDataException("Invalid co-op seat or port.");
+        byte[] inputs=MatchInputs(work,width);
+        var link=steam ? ConnectSteam(config,seat,port,inputs) : ConnectDirect(config,seat,port,inputs);
+        try
+        {
+            var w=link.writer; var r=link.reader;
             if(File.Exists(Path.Combine(work,"frontier-roster"))) {
                 foreach(string name in new[]{"frontier-wings","courtyards"}){
                     byte[] digest=Hash(Path.Combine(work,name));
@@ -130,8 +160,11 @@ internal sealed class WideCoop : IDisposable
                 File.Copy(map,Path.Combine(work,"six-keeps.map"),true);
             } else link.TransferFile(Path.Combine(work,"coop.map"),Path.Combine(work,"six-keeps.map"));
             // Distinguishes fresh sessions on the same seed which reach the same tick.
-            byte[] sessionId=seat==1?Guid.NewGuid().ToByteArray():link.ReadBytes(16);
-            if(seat==1) { w.Write(sessionId); w.Flush(); }
+            byte[] sessionId=seat==1 ? new byte[16] : link.ReadBytes(16);
+            if(seat==1) {
+                using(var rng=RandomNumberGenerator.Create()) rng.GetBytes(sessionId);
+                w.Write(sessionId); w.Flush();
+            }
             link.CheckpointPrefix=BitConverter.ToString(sessionId).Replace("-","");
             return link;
         } catch { link.Dispose(); throw; }
@@ -198,5 +231,5 @@ internal sealed class WideCoop : IDisposable
         if(pendingSave && !InCommand && !otherBusy && SaveAt!=null) { SaveAt(tick); savedFrame=tick; pendingSave=false; }
         WantSave=false;
     }
-    public void Dispose() { socket.Close(); }
+    public void Dispose() { connection.Dispose(); }
 }

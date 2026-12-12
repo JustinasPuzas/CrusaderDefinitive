@@ -49,7 +49,7 @@ def build(data, files, stage):
     captain = [ROOT / "Mods/PlayerSkirmish" / (n + ".cs") for n in ["Captain", "Commands", "Orders", "Strategy", "Castle", "WarRoom", "Allies", "AllyDefenses", "Frontier", "FrontierEconomy", "FrontierEstate", "FrontierSettlement", "FrontierWorkforce", "CopperRecruitPlacementTrace", "FrontierRecruitPlacement", "FrontierSupport", "FrontierSiege", "FrontierCastleDefense", "FrontierTowerBattery", "FrontierGateApproach", "FrontierMoat", "FrontierWallWidth", "FrontierCastleLayers", "FrontierResourcePerimeter", "FrontierWorkerGates", "FrontierShields", "FrontierCavalry", "FrontierRecording", "FrontierTacticalRecording", "ReplayEconomy", "FrontierFormation", "SteamReplay"]]
     peer_shim, peer_main = write_utf8_bootstrap(stage, "PeerMain")
     for name, refs, sources, options in [
-        ("CaptainDuel.dll", game_refs + extra + libs, [HERE / n for n in ["Host.cs", "LocalAutosave.cs", "TeamGame.cs", "TeamMenu.cs", "TeamLeaderPicker.cs", "PickerSeats.cs", "PrivateLobby.cs", "SteamCaptain.cs", "SteamOrders.cs"]] + api_sources(online=True, steam=True), ["/target:library"]),
+        ("CaptainDuel.dll", game_refs + extra + libs, [HERE / n for n in ["Host.cs", "LocalAutosave.cs", "TeamGame.cs", "TeamMenu.cs", "TeamLeaderPicker.cs", "PickerSeats.cs", "PrivateLobby.cs", "SteamCaptain.cs", "SteamOrders.cs"]] + [ROOT / "Shared/Online/AuthenticatedLobby.cs"] + api_sources(online=True, steam=True), ["/target:library"]),
         ("CaptainPeer.exe", game_refs + [fw / "System.Web.Extensions.dll"], [HERE / "Peer.cs", peer_shim] + api_sources(online=True) + captain + [ROOT / "Mods/MarchMarshal" / n for n in ("Marshal.cs","PeaceClock.cs")], [peer_main]),
     ]:
         output = stage / name

@@ -2446,12 +2446,18 @@ class GameApiTest(unittest.TestCase):
                 captured_windows = []
                 class CaptureServer:
                     url = "http://127.0.0.1:0"
+                    server_port = 0
+                    attestation_url = None
                     def __init__(self, window):
+                        self.loader_pid = os.getpid()
+                        self.loader_creation_time = 0
                         captured_windows.append(window)
                     def __enter__(self):
                         return self
                     def __exit__(self, exc_type, exc, tb):
                         return False
+                    def set_automation_session(self, session):
+                        self.automation_session = session
                     def serve_window(self):
                         pass
 

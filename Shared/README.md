@@ -92,8 +92,9 @@ For a synchronized controller, run decisions once on the owning replica. Capture
 
 | Path | Implementation and boundary |
 | --- | --- |
-| Regular Steam | [Lobby frame exchange](../Mods/CaptainDuel/LobbyFrames.cs) and [Steam transport](../Mods/CaptainDuel/SteamOrders.cs) handle per-match identity, ordered frames and periodic battlefield comparisons. Captain supports one controller in a fresh selected skirmish. |
-| Private LAN or VPN | [Private lobby](../Mods/CaptainDuel/PrivateLobby.cs) and [team frames](../Mods/CaptainDuel/TeamMatch.cs) handle the direct TCP handshake and a fresh three-seat Border Patrol game. |
+| Captain Duel | Shipped matches use Steam lobbies through [SteamCaptain](../Mods/CaptainDuel/SteamCaptain.cs), [lobby frames](../Mods/CaptainDuel/LobbyFrames.cs) and [Steam orders](../Mods/CaptainDuel/SteamOrders.cs). [PrivateLobby](../Mods/CaptainDuel/PrivateLobby.cs) is a hardened legacy TCP adapter retained for tests. |
+| Six Keeps LAN or VPN | [WideCoop](../Mods/LargeMaps/WideCoop.cs) uses the [authenticated lobby](Online/AuthenticatedLobby.cs) and [framed stream](../Mods/CaptainDuel/DuelWire.cs) over direct TCP. The host can select an IPv4 interface with `--bind`. The invite authenticates both peers and each direction has its own sequenced HMAC frames. Map, checkpoint and order data are unencrypted. |
+| Six Keeps Steam | [SteamWideLobby](../Mods/LargeMaps/SteamWideLobby.cs) and [SteamWideBridge](../Mods/LargeMaps/SteamWideBridge.cs) use Steam between machines. Each WideCoop child connects to its own loopback bridge. |
 | Mod downloads | [Loader sync](../ModLoader/README.md) handles build and package matching, restart and rejoin before play. |
 
 For adviser integration, the [War Room publisher](../Mods/PlayerSkirmish/WarRoom.cs) exports versioned per-match terrain, economy, units and buildings. The [adviser](../Mods/PlayerSkirmish/adviser.py) returns posture and recruitment focus. The controller owns tick-by-tick orders.
