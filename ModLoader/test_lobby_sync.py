@@ -655,6 +655,99 @@ class LobbySyncTest(unittest.TestCase):
         with self.assertRaises(zipfile.BadZipFile):
             apply_pack(self.guest, self.file, "0" * 64)
 
+        # Combined legacy EOCD nonzero disk number + Zip64 EOCD disk 0 must ALSO be rejected as multi-disk.
+        combined_md = bytes(
+            small + small_cd
+            + struct.pack("<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, 0, 0, 1, 1, len(small_cd), cd_off)
+            + struct.pack("<4sIQI", b"PK\x06\x07", 0, eocd64_off, 1)
+            + struct.pack("<4sHHHHIIH", b"PK\x05\x06", 1, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+        )
+        self.file.write_bytes(combined_md)
+        with self.assertRaises(zipfile.BadZipFile):
+            apply_pack(self.guest, self.file, "0" * 64)
+
+    def test_restore_and_prune_sessions_atomic_handle_bound_preserve_concurrent_edits(self):
+        # 1. Clean restore() and prune_sessions() discard unchanged downloads and old sessions
+        # purely via locked Windows handles + bottom-up rmdir without ever calling shutil.rmtree.
+        self.put(self.guest.game / "BepInEx/plugins/Mine.dll", b"mine")
+        self.put(self.host.game / "BepInEx/plugins/Remote.dll", b"remote-dll")
+        self.put(self.host.profile / "CustomLords/RemoteLord/RemoteLord.lordjson", b'{"name":"Remote"}')
+        self.put(self.host.profile / "CustomLords/RemoteLord/Keep.aivjson", b'{"keep":1}')
+        sig, _ = write_pack(self.host, self.file)
+        apply_pack(self.guest, self.file, sig)
+        token1 = json.loads(session_file(self.guest).read_bytes())["token"]
+        with mock.patch.object(lobby_sync.shutil, "rmtree", side_effect=AssertionError("rmtree must not be used")):
+            lobby_sync.restore_locked(self.guest)
+            self.assertEqual(prune_sessions(self.guest, max_sessions=0), 2)
+        snapshot(self.guest)
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token1).exists())
+        self.assertFalse((self.guest.profile / SYNC / "sessions" / token1).exists())
+
+        # 2. During restore():
+        # - An open writer ("r+b") on a standalone after/ plugin DLL preserves that DLL intact.
+        # - A concurrent write attempt on an already-verified after/ lord file is kernel-blocked (PermissionError),
+        #   and saving a new file inside after/RemoteLord triggers FindFirstChangeNotificationW, preserving all files.
+        apply_pack(self.guest, self.file, sig)
+        token2 = json.loads(session_file(self.guest).read_bytes())["token"]
+        after_dll = self.guest.game / SYNC / "sessions" / token2 / "after/Remote.dll"
+        after_lord = self.guest.profile / SYNC / "sessions" / token2 / "after/RemoteLord"
+
+        real_discard = lobby_sync._discard_unchanged_after
+        real_walk = os.walk
+        observed = {"lord_write_blocked": False}
+
+        def discard_with_open_dll(after_path, expected_files, kernel):
+            if after_path == after_dll:
+                with after_dll.open("r+b"):
+                    return real_discard(after_path, expected_files, kernel)
+            return real_discard(after_path, expected_files, kernel)
+
+        def concurrent_lord_walk(top, *args, **kwargs):
+            yield from real_walk(top, *args, **kwargs)
+            if Path(top) == after_lord:
+                try:
+                    (after_lord / "RemoteLord.lordjson").open("r+b").close()
+                except PermissionError:
+                    observed["lord_write_blocked"] = True
+                (after_lord / "PlayerEdit.aivjson").write_bytes(b'{"saved":"mid-restore"}')
+
+        with mock.patch.object(lobby_sync, "_discard_unchanged_after", side_effect=discard_with_open_dll), \
+                mock.patch.object(lobby_sync.os, "walk", side_effect=concurrent_lord_walk):
+            restore(self.guest)
+
+        self.assertTrue(observed["lord_write_blocked"])
+        self.assertEqual((self.guest.game / "BepInEx/plugins/Mine.dll").read_bytes(), b"mine")
+        self.assertEqual(after_dll.read_bytes(), b"remote-dll")
+        self.assertEqual((after_lord / "RemoteLord.lordjson").read_bytes(), b'{"name":"Remote"}')
+        self.assertEqual((after_lord / "PlayerEdit.aivjson").read_bytes(), b'{"saved":"mid-restore"}')
+        # Subsequent aggressive prune MUST retain both sessions because after/ contains preserved copies.
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
+        self.assertTrue(after_dll.is_file())
+        self.assertTrue((after_lord / "PlayerEdit.aivjson").is_file())
+
+        # 3. During prune_sessions(), saving a new file inside a completed session dir after verification starts
+        # triggers FindFirstChangeNotificationW, preserving both existing staging files and the new file.
+        race_session = self.guest.game / SYNC / "sessions" / ("5" * 32)
+        self.put(race_session / SESSION_COMPLETED, b"completed\n")
+        self.put(race_session / "new/Staged.dll", b"staged-bytes")
+        (race_session / "after").mkdir(parents=True)
+        prune_observed = {"staging_write_blocked": False}
+
+        def concurrent_prune_walk(top, *args, **kwargs):
+            yield from real_walk(top, *args, **kwargs)
+            if Path(top) == race_session:
+                try:
+                    (race_session / "new/Staged.dll").open("r+b").close()
+                except PermissionError:
+                    prune_observed["staging_write_blocked"] = True
+                (race_session / "after/SavedNote.txt").write_bytes(b"saved mid-prune")
+
+        with mock.patch.object(lobby_sync.os, "walk", side_effect=concurrent_prune_walk):
+            self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
+        self.assertTrue(prune_observed["staging_write_blocked"])
+        self.assertEqual((race_session / "new/Staged.dll").read_bytes(), b"staged-bytes")
+        self.assertEqual((race_session / "after/SavedNote.txt").read_bytes(), b"saved mid-prune")
+
     def test_lobby_sync_cs_guard_trust_quoting_and_offer_validation(self):
         csc = framework_dir() / "csc.exe"
         if not csc.is_file():

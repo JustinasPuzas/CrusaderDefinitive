@@ -296,6 +296,8 @@ class WebLibraryTests(unittest.TestCase):
         comment=b"",
         disk_num=0,
         disk_cd=0,
+        legacy_disk_num=None,
+        legacy_disk_cd=None,
         zip64_disk_num=0,
         zip64_disk_cd=0,
         zip64_loc_disk=0,
@@ -325,7 +327,9 @@ class WebLibraryTests(unittest.TestCase):
             z64_cd_size = cd_size if zip64_cd_size is None else zip64_cd_size
             out += struct.pack("<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, zip64_disk_num, zip64_disk_cd, z64_entries, z64_entries, z64_cd_size, cd_offset)
             out += struct.pack("<4sIQI", b"PK\x06\x07", zip64_loc_disk, eocd64_offset, zip64_loc_disks)
-            out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, len(comment)) + comment
+            eocd_disk = 0xFFFF if legacy_disk_num is None else legacy_disk_num
+            eocd_cd_disk = 0xFFFF if legacy_disk_cd is None else legacy_disk_cd
+            out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", eocd_disk, eocd_cd_disk, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, len(comment)) + comment
         else:
             eocd_entries = total_entries if spoof_entries is None else spoof_entries
             out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", disk_num, disk_cd, min(eocd_entries, 0xFFFF), min(eocd_entries, 0xFFFF), cd_size, cd_offset, len(comment)) + comment
@@ -460,11 +464,17 @@ class WebLibraryTests(unittest.TestCase):
         self.assertLessEqual(max_underlying_read, MAX_MODPAGE_ZIP_CD_BYTES)
         self.assertLess(peak_bytes, 1 * 1024 * 1024)
 
-        # 8. Multi-disk ZIPs (legacy EOCD, Zip64 EOCD, Zip64 locator) are rejected while valid single-disk Zip64 works.
+        # 8. Multi-disk ZIPs (legacy EOCD, Zip64 EOCD, Zip64 locator, and combined legacy+Zip64) are rejected
+        # while valid single-disk Zip64 (both 0xFFFF sentinel and explicit 0 legacy disk fields) works.
         valid_zip64 = self.root / "ValidZip64.zip"
         self._write_custom_cd_zip(valid_zip64, dir_entries=1, force_zip64=True)
         self.server.window.pages["valid-zip64"] = valid_zip64
         self.assertEqual(self.request("GET", self.server.prefix + "pages/valid-zip64/index.html"), (200, b"<h1>OK</h1>"))
+
+        valid_zip64_zero = self.root / "ValidZip64Zero.zip"
+        self._write_custom_cd_zip(valid_zip64_zero, dir_entries=1, force_zip64=True, legacy_disk_num=0, legacy_disk_cd=0)
+        self.server.window.pages["valid-zip64-zero"] = valid_zip64_zero
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/valid-zip64-zero/index.html"), (200, b"<h1>OK</h1>"))
 
         for label, kwargs in (
             ("eocd-disk", dict(disk_num=1)),
@@ -472,6 +482,8 @@ class WebLibraryTests(unittest.TestCase):
             ("zip64-eocd-disk", dict(zip64_disk_num=1)),
             ("zip64-eocd-cd-disk", dict(zip64_disk_cd=1)),
             ("zip64-loc-disks", dict(zip64_loc_disks=2)),
+            ("zip64-with-legacy-disk", dict(force_zip64=True, legacy_disk_num=1)),
+            ("zip64-with-legacy-cd-disk", dict(force_zip64=True, legacy_disk_cd=1)),
         ):
             with self.subTest(multidisk=label):
                 bad_md = self.root / f"{label}.zip"

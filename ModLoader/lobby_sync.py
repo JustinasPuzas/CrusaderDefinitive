@@ -1,5 +1,5 @@
 """Prepare a reproducible lobby pack and temporarily activate it on a guest PC."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -14,8 +14,10 @@ import uuid
 import zipfile
 
 from manager import (
-    DATA, GAME_EXE, NO_WINDOW, STORE, check_game, exclusive, is_reparse_point,
-    open_locked_readonly_stream, require_closed, runtime_files,
+    DATA, GAME_EXE, NO_WINDOW, STORE, _win32_file_lock_api, check_game, directory_watch_clean,
+    dispose_locked_handles, exclusive, is_reparse_point, open_locked_delete_handle,
+    open_locked_readonly_stream, read_locked_handle_bytes, remove_empty_dirs_bottom_up,
+    require_closed, runtime_files, watch_directory_tree,
 )
 from Shared.game import NATIVE_SHA256, framework_dir
 import steam_scenarios as scenarios
@@ -69,7 +71,9 @@ def check_zip_directory_bounds(fp, *, max_cd_bytes, max_entries):
         eocd_pos = search_start + idx
         eocd = struct.unpack(_ZIP_EOCD_FMT, window[idx:idx + _ZIP_EOCD_SIZE])
 
-    _, disk_num, disk_cd, entries_disk, entries_total, cd_size, _cd_offset, _comment_len = eocd
+    _, legacy_disk_num, legacy_disk_cd, entries_disk, entries_total, cd_size, _cd_offset, _comment_len = eocd
+    z64_disk_num = 0
+    z64_disk_cd = 0
     is_zip64 = False
     if eocd_pos >= _ZIP64_LOC_SIZE:
         fp.seek(eocd_pos - _ZIP64_LOC_SIZE, os.SEEK_SET)
@@ -86,7 +90,7 @@ def check_zip_directory_bounds(fp, *, max_cd_bytes, max_entries):
                     if len(eocd64_data) == _ZIP64_EOCD_SIZE and eocd64_data[:4] == _ZIP64_EOCD_SIG:
                         z64 = struct.unpack(_ZIP64_EOCD_FMT, eocd64_data)
                         is_zip64 = True
-                        disk_num, disk_cd, entries_disk, entries_total, cd_size = z64[4], z64[5], z64[6], z64[7], z64[8]
+                        z64_disk_num, z64_disk_cd, entries_disk, entries_total, cd_size = z64[4], z64[5], z64[6], z64[7], z64[8]
                 if not is_zip64 and 0 <= loc_reloff <= eocd_pos - _ZIP64_LOC_SIZE - _ZIP64_EOCD_SIZE:
                     fp.seek(loc_reloff, os.SEEK_SET)
                     eocd64_data = fp.read(_ZIP64_EOCD_SIZE)
@@ -97,7 +101,12 @@ def check_zip_directory_bounds(fp, *, max_cd_bytes, max_entries):
                         if z64[6] > max_entries or z64[7] > max_entries or z64[8] > max_cd_bytes:
                             raise ZipDirectoryTooLargeError("ZIP central directory exceeds allowed limits.")
 
-    if disk_num != 0 or disk_cd != 0:
+    if is_zip64:
+        if legacy_disk_num not in (0, 0xFFFF) or legacy_disk_cd not in (0, 0xFFFF):
+            raise zipfile.BadZipFile("zipfiles that span multiple disks are not supported")
+        if z64_disk_num != 0 or z64_disk_cd != 0:
+            raise zipfile.BadZipFile("zipfiles that span multiple disks are not supported")
+    elif legacy_disk_num != 0 or legacy_disk_cd != 0:
         raise zipfile.BadZipFile("zipfiles that span multiple disks are not supported")
 
     if cd_size > max_cd_bytes or entries_disk > max_entries or entries_total > max_entries:
@@ -466,14 +475,6 @@ def unit_paths(install, unit, token):
     return live, child(base / "before", name), child(base / "after", name), child(base / "new", name)
 
 
-def _is_completed_session(session_dir):
-    marker = session_dir / SESSION_COMPLETED
-    try:
-        return marker.is_file() and not is_reparse_point(marker) and marker.resolve() == marker
-    except OSError:
-        return False
-
-
 def _mark_session_completed(install, token):
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
         return
@@ -490,43 +491,152 @@ def _mark_session_completed(install, token):
             pass
 
 
-def _session_has_preserved_files(session_dir):
-    """Return True if a completed session directory has preserved backups, user edits, reparse points, or read errors."""
+def _lock_and_verify_completed_session(session_dir, kernel, stack):
+    """Lock disposable files in a completed session dir, returning None if preserved backups, edits, links, or errors exist."""
     walk_failed = False
 
     def on_error(_err):
         nonlocal walk_failed
         walk_failed = True
 
+    allowed_non_staging = {(), ("before",), ("after",), ("maps",), ("maps", "before"), ("maps", "after")}
+    marker_handle = None
+    staging_handles = []
+    all_dirs = []
+    staging_dirs = []
     try:
         for current, dirs, files in os.walk(session_dir, followlinks=False, onerror=on_error):
             if walk_failed:
-                return True
+                return None
             current_path = Path(current)
             if is_reparse_point(current_path):
-                return True
-            rel = current_path.relative_to(session_dir).parts
+                return None
+            all_dirs.append(current_path)
+            rel = tuple(p.casefold() for p in current_path.relative_to(session_dir).parts)
+            in_disposable_staging = (
+                (len(rel) >= 1 and rel[0] == "new")
+                or (len(rel) >= 2 and rel[:2] == ("maps", "new"))
+            )
+            if not in_disposable_staging and rel not in allowed_non_staging:
+                return None
+            if in_disposable_staging:
+                staging_dirs.append(current_path)
             for name in dirs:
                 if is_reparse_point(current_path / name):
-                    return True
-            in_disposable_staging = (rel == ("new",) or (len(rel) >= 1 and rel[0] == "new")
-                                     or (len(rel) >= 2 and rel[:2] == ("maps", "new")))
+                    return None
+                child_rel = rel + (name.casefold(),)
+                child_staging = (
+                    (len(child_rel) >= 1 and child_rel[0] == "new")
+                    or (len(child_rel) >= 2 and child_rel[:2] == ("maps", "new"))
+                )
+                if not child_staging and child_rel not in allowed_non_staging:
+                    return None
             for name in files:
-                if is_reparse_point(current_path / name):
-                    return True
+                file_path = current_path / name
+                if is_reparse_point(file_path):
+                    return None
                 if rel == () and name == SESSION_COMPLETED:
+                    hf, info = open_locked_delete_handle(file_path, kernel=kernel)
+                    stack.callback(kernel.CloseHandle, hf)
+                    if read_locked_handle_bytes(kernel, hf, info, max_bytes=64) != b"completed\n":
+                        return None
+                    marker_handle = hf
                     continue
                 if not in_disposable_staging:
-                    return True
+                    return None
+                hf, _ = open_locked_delete_handle(file_path, kernel=kernel)
+                stack.callback(kernel.CloseHandle, hf)
+                staging_handles.append(hf)
     except OSError:
-        return True
-    return walk_failed
+        return None
+    if walk_failed or marker_handle is None:
+        return None
+    return marker_handle, staging_handles, all_dirs, staging_dirs
+
+
+def _discard_unchanged_after(after, expected_files, kernel):
+    """Atomically verify and delete unchanged downloaded lobby copies without releasing file locks."""
+    if is_reparse_point(after) or after.resolve() != after:
+        return
+    if after.is_file():
+        if set(expected_files) != {""}:
+            return
+        with ExitStack() as stack:
+            hf, info = open_locked_delete_handle(after, kernel=kernel)
+            stack.callback(kernel.CloseHandle, hf)
+            data = read_locked_handle_bytes(kernel, hf, info, max_bytes=LIMIT)
+            if data is not None and digest(data) == expected_files[""]:
+                dispose_locked_handles([hf], kernel=kernel)
+        return
+    if not after.is_dir():
+        return
+    dirs_to_rmdir = None
+    with ExitStack() as stack:
+        watch = watch_directory_tree(kernel, stack, after, subtree=True)
+        if watch is None:
+            return
+        walk_failed = False
+
+        def on_error(_err):
+            nonlocal walk_failed
+            walk_failed = True
+
+        allowed_dirs = {()}
+        for rel_key in expected_files:
+            if rel_key:
+                parts = rel_key.split("/")[:-1]
+                for i in range(1, len(parts) + 1):
+                    allowed_dirs.add(tuple(p.casefold() for p in parts[:i]))
+        seen_dirs = []
+        locked_handles = []
+        seen_names = set()
+        for current, dirs, files in os.walk(after, followlinks=False, onerror=on_error):
+            if walk_failed:
+                return
+            current_path = Path(current)
+            if is_reparse_point(current_path):
+                return
+            rel_dir = tuple(p.casefold() for p in current_path.relative_to(after).parts)
+            if rel_dir not in allowed_dirs:
+                return
+            seen_dirs.append(current_path)
+            for name in dirs:
+                if is_reparse_point(current_path / name):
+                    return
+                if rel_dir + (name.casefold(),) not in allowed_dirs:
+                    return
+            for name in files:
+                file_path = current_path / name
+                if is_reparse_point(file_path) or file_path.resolve() != file_path:
+                    return
+                rel = file_path.relative_to(after).as_posix()
+                if rel not in expected_files:
+                    return
+                hf, info = open_locked_delete_handle(file_path, kernel=kernel)
+                stack.callback(kernel.CloseHandle, hf)
+                data = read_locked_handle_bytes(kernel, hf, info, max_bytes=LIMIT)
+                if data is None or digest(data) != expected_files[rel]:
+                    return
+                seen_names.add(rel)
+                locked_handles.append(hf)
+        if walk_failed or seen_names != set(expected_files) or not directory_watch_clean(kernel, watch):
+            return
+        if dispose_locked_handles(locked_handles, kernel=kernel):
+            dirs_to_rmdir = seen_dirs
+    if dirs_to_rmdir is not None:
+        remove_empty_dirs_bottom_up(dirs_to_rmdir)
 
 
 def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=()):
-    """Prune positively completed old sessions/<token>/ folders without touching active, uncompleted, or user-edited sessions."""
+    """Prune positively completed old sessions/<token>/ folders using atomic handle-bound deletion."""
     if max_sessions < 0:
         raise ValueError("max_sessions must be non-negative.")
+    if os.name != "nt":
+        return 0
+    try:
+        kernel = _win32_file_lock_api()
+    except OSError:
+        return 0
     protected_tokens = set(preserve_tokens)
     try:
         record_path = session_file(install)
@@ -548,40 +658,49 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=
             entries = list(sessions_root.iterdir())
         except OSError:
             continue
-        eligible = []
+        candidates = []
         for entry in entries:
             if not TOKEN_RE.fullmatch(entry.name) or entry.name in protected_tokens:
                 continue
             try:
                 if not entry.is_dir() or is_reparse_point(entry) or entry.resolve() != entry:
                     continue
-            except OSError:
-                continue
-            # Require positive completion evidence so another installation's active or
-            # interrupted session sharing the same profile is never pruned or stripped.
-            if not _is_completed_session(entry):
-                continue
-            if _session_has_preserved_files(entry):
-                continue
-            try:
                 mtime = entry.stat().st_mtime
             except OSError:
                 continue
-            eligible.append((mtime, entry.name, entry))
-        eligible.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        for _, _, kept in eligible[:max_sessions]:
-            for staging in (kept / "new", kept / "maps" / "new"):
-                try:
-                    if staging.is_dir() and not is_reparse_point(staging):
-                        shutil.rmtree(staging)
-                except OSError:
-                    pass
-        for _, _, old in eligible[max_sessions:]:
-            try:
-                shutil.rmtree(old)
-                removed += 1
-            except OSError:
-                pass
+            candidates.append((mtime, entry.name, entry))
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        verified_seen = 0
+        for _, _, entry in candidates:
+            dirs_to_rmdir = None
+            removing_session = False
+            with ExitStack() as stack:
+                watch = watch_directory_tree(kernel, stack, entry, subtree=True)
+                if watch is None:
+                    continue
+                verified = _lock_and_verify_completed_session(entry, kernel, stack)
+                if verified is None or not directory_watch_clean(kernel, watch):
+                    continue
+                verified_seen += 1
+                marker_handle, staging_handles, all_dirs, staging_dirs = verified
+                if verified_seen <= max_sessions:
+                    if (staging_handles or staging_dirs) and directory_watch_clean(kernel, watch):
+                        if dispose_locked_handles(staging_handles, kernel=kernel):
+                            dirs_to_rmdir = staging_dirs
+                else:
+                    if directory_watch_clean(kernel, watch) and dispose_locked_handles(
+                        [marker_handle, *staging_handles], kernel=kernel,
+                    ):
+                        dirs_to_rmdir = all_dirs
+                        removing_session = True
+            if dirs_to_rmdir is not None:
+                remove_empty_dirs_bottom_up(dirs_to_rmdir)
+                if removing_session:
+                    try:
+                        if not entry.exists():
+                            removed += 1
+                    except OSError:
+                        pass
     return removed
 
 
@@ -611,22 +730,18 @@ def restore_locked(install, *, prune=True):
         # Keep changes made to lobby files in "after". Retrying restoration
         # must never move an already restored original.
     path.unlink()
-    # Discard unchanged downloads. Keep only session copies with player edits.
-    for unit in record.get("units", []):
-        _, _, after, _ = unit_paths(install, unit, token)
-        if not after.exists():
-            continue
-        try:
-            names = [p.relative_to(after).as_posix() for p in after.rglob("*") if p.is_file()] if after.is_dir() else [""]
-            if set(names) == set(unit["files"]) and all(
-                digest(checked(after / n if n else after).read_bytes()) == unit["files"][n] for n in names
-            ):
-                if after.is_dir():
-                    shutil.rmtree(after)
-                else:
-                    after.unlink()
-        except (OSError, ValueError):
-            pass  # Restoration succeeded. A locked session copy can be kept.
+    # Discard unchanged downloads atomically on locked handles. Keep any copy
+    # that is edited, open for write, or receives a concurrent file.
+    kernel = _win32_file_lock_api() if os.name == "nt" else None
+    if kernel is not None:
+        for unit in record.get("units", []):
+            _, _, after, _ = unit_paths(install, unit, token)
+            if not after.exists():
+                continue
+            try:
+                _discard_unchanged_after(after, unit["files"], kernel)
+            except (OSError, ValueError):
+                pass  # Restoration succeeded. A locked or concurrent session copy can be kept.
     _mark_session_completed(install, token)
     if prune:
         _best_effort_prune_sessions(install)
