@@ -93,14 +93,12 @@ def main():
         if args.game:
             game = args.game.resolve()
         else:
-            pending = find_game_matches((LOBBY_SESSION_FILE,))
-            if len(pending) == 1:
-                game = pending[0].resolve()
-            elif len(pending) > 1:
+            pending = find_game_matches((LOBBY_SESSION_FILE,), require_managed=False)
+            if pending:
                 paths = ", ".join(str(p) for p in pending)
                 raise ValueError(
                     "Restore your own mods in the loader before changing this lobby setup. "
-                    "Pending lobby sync sessions: " + paths
+                    "Pending lobby sync session(s): " + paths
                 )
             elif args.remove:
                 game = find_installed_game(

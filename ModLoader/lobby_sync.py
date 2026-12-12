@@ -262,6 +262,7 @@ def _snapshot(install, location):
 
 
 PendingSessions = namedtuple("PendingSessions", ("available", "unavailable", "unresolved", "ambiguous_order"))
+SessionInfo = namedtuple("SessionInfo", ("game", "sequence", "created_at_ns", "mtime_ns", "profile_keys"))
 
 
 def session_file(install):
@@ -407,7 +408,7 @@ def _clear_active_session(install):
 
 
 def _read_session_record(game):
-    """Return (record_dict, error_message). Validates token, changes, sequence, and created_at_ns."""
+    """Return (record_dict, error_message). Validates token, changes, units, scenario, sequence, and created_at_ns."""
     path = Path(game) / LOBBY_SESSION_FILE
     try:
         data = json.loads(path.read_bytes())
@@ -431,6 +432,29 @@ def _read_session_record(game):
             valid_name(area, name)
         except ValueError as exc:
             return None, f"Lobby sync journal {path} contains an invalid unit name ({exc})."
+    if "units" in data:
+        units = data["units"]
+        if not isinstance(units, list):
+            return None, f"Lobby sync journal {path} has an invalid unit manifest list."
+        for unit in units:
+            if not isinstance(unit, dict):
+                return None, f"Lobby sync journal {path} contains a malformed unit manifest entry."
+            area, name, files = unit.get("area"), unit.get("name"), unit.get("files")
+            if area not in ("plugins", "lords", "maps") or not isinstance(name, str) or not isinstance(files, dict):
+                return None, f"Lobby sync journal {path} contains an invalid unit manifest entry."
+            try:
+                valid_name(area, name)
+                for rel, digest_hex in files.items():
+                    if not isinstance(rel, str):
+                        raise ValueError("invalid relative file path")
+                    if rel:
+                        safe_parts(rel)
+                    if not (isinstance(digest_hex, str) and re.fullmatch("[0-9a-f]{64}", digest_hex)):
+                        raise ValueError("invalid file hash")
+            except ValueError as exc:
+                return None, f"Lobby sync journal {path} contains an invalid unit manifest ({exc})."
+    if "scenario" in data and data["scenario"] is not None and not isinstance(data["scenario"], str):
+        return None, f"Lobby sync journal {path} has an invalid scenario identifier."
     seq = data.get("sequence")
     if seq is not None and (type(seq) is not int or seq <= 0):
         return None, f"Lobby sync journal {path} has an invalid sequence."
@@ -536,7 +560,7 @@ def inspect_pending_sessions(install=None, *, profile=None):
             inspect_candidate(norm, track_unavailable=True)
 
     if resolved_profile is None or _matches_default_profile(resolved_profile):
-        for match in find_all_games():
+        for match in find_all_games(require_managed=False):
             inspect_candidate(match)
 
     records = []
@@ -549,10 +573,7 @@ def inspect_pending_sessions(install=None, *, profile=None):
     if unresolved or len(available) <= 1:
         return PendingSessions(available, unavailable, unresolved, None)
 
-    seqs = []
-    createds = []
-    mtimes = []
-    profile_keys = []
+    infos = []
     for g, rec in zip(available, records):
         key = os.path.normcase(str(g))
         rec_token = rec["token"]
@@ -566,52 +587,52 @@ def inspect_pending_sessions(install=None, *, profile=None):
             mtime = (g / LOBBY_SESSION_FILE).stat().st_mtime_ns
         except OSError:
             mtime = 0
-        pkeys = {
+        pkeys = frozenset(
             (u["area"], u["name"].casefold())
             for u in rec["changes"]
             if u["area"] in ("lords", "maps")
-        }
-        seqs.append(seq)
-        createds.append(created)
-        mtimes.append(mtime)
-        profile_keys.append(pkeys)
+        )
+        infos.append(SessionInfo(g, seq, created, mtime, pkeys))
 
-    def _authoritative_newer(i, j):
+    def _authoritative_newer(a, b):
         """Establish order for overlapping sessions using ONE single authority for validation and sorting."""
-        if seqs[i] is not None and seqs[j] is not None:
-            if seqs[i] != seqs[j]:
-                return i if seqs[i] > seqs[j] else j
-            return None
-        if createds[i] is not None and createds[j] is not None and createds[i] != createds[j]:
-            return i if createds[i] > createds[j] else j
+        if a.sequence is not None and b.sequence is not None and a.sequence != b.sequence:
+            return a if a.sequence > b.sequence else b
+        if a.created_at_ns is not None and b.created_at_ns is not None and a.created_at_ns != b.created_at_ns:
+            return a if a.created_at_ns > b.created_at_ns else b
         return None
 
-    edges = {i: set() for i in range(len(available))}
-    indegree = [0] * len(available)
+    edges = {i: set() for i in range(len(infos))}
+    indegree = [0] * len(infos)
     ambiguous_msg = (
         "Multiple overlapping lobby sync sessions cannot be ordered safely ("
-        + ", ".join(str(p) for p in available)
+        + ", ".join(str(info.game) for info in infos)
         + "). Both backups have been kept intact; inspect .crusader-mod-loader/lobby/sessions "
         "before restoring manually."
     )
-    for i in range(len(available)):
-        for j in range(i + 1, len(available)):
-            if not (profile_keys[i] & profile_keys[j]):
+    for i in range(len(infos)):
+        for j in range(i + 1, len(infos)):
+            if not (infos[i].profile_keys & infos[j].profile_keys):
                 continue
-            newer = _authoritative_newer(i, j)
-            if newer is None:
+            winner = _authoritative_newer(infos[i], infos[j])
+            if winner is None:
                 return PendingSessions(available, unavailable, [], ambiguous_msg)
-            older = j if newer == i else i
+            newer, older = (i, j) if winner is infos[i] else (j, i)
             if older not in edges[newer]:
                 edges[newer].add(older)
                 indegree[older] += 1
 
     # Topological sort ensures final restore order strictly obeys every overlapping authority edge.
-    ready = [i for i in range(len(available)) if indegree[i] == 0]
+    ready = [i for i in range(len(infos)) if indegree[i] == 0]
     ordered_indices = []
     while ready:
         ready.sort(
-            key=lambda i: (seqs[i] or 0, createds[i] or 0, mtimes[i], os.path.normcase(str(available[i]))),
+            key=lambda i: (
+                infos[i].sequence or 0,
+                infos[i].created_at_ns or 0,
+                infos[i].mtime_ns,
+                os.path.normcase(str(infos[i].game)),
+            ),
             reverse=True,
         )
         current = ready.pop(0)
@@ -620,9 +641,9 @@ def inspect_pending_sessions(install=None, *, profile=None):
             indegree[nxt] -= 1
             if indegree[nxt] == 0:
                 ready.append(nxt)
-    if len(ordered_indices) != len(available):
+    if len(ordered_indices) != len(infos):
         return PendingSessions(available, unavailable, [], ambiguous_msg)
-    return PendingSessions([available[i] for i in ordered_indices], unavailable, [], None)
+    return PendingSessions([infos[i].game for i in ordered_indices], unavailable, [], None)
 
 
 def session_blocking_issues(state, *, unavailable_action="changing mods"):
@@ -669,7 +690,7 @@ def profile_consumer_games(install, extra_games=()):
     for entry in _read_ledger(install.profile)[1]:
         add(entry["game"])
     if _matches_default_profile(install.profile):
-        for match in find_all_games():
+        for match in find_all_games(require_managed=False):
             add(match)
     return games
 
@@ -730,7 +751,8 @@ def unit_paths(install, unit, token):
     return live, child(base / "before", name), child(base / "after", name), child(base / "new", name)
 
 
-def restore_locked(install, *, state=None):
+def _require_accessible_session_status(install):
+    """Validate that install's session state is accessible ('pending' or 'cleared') before restoring."""
     status = _probe_game_session(install.game)
     if status == "unavailable":
         raise ValueError(
@@ -742,7 +764,33 @@ def restore_locked(install, *, state=None):
             f"Lobby sync journal {session_file(install)} cannot be read. "
             "Inspect .crusader-mod-loader/lobby before restoring."
         )
-    if status == "cleared":
+    return status
+
+
+def session_matches(install, expected_session):
+    """Return True iff install currently has a readable pending journal equal to expected_session."""
+    if _probe_game_session(install.game) != "pending":
+        return False
+    try:
+        return session_file(install).read_bytes() == expected_session
+    except OSError:
+        return False
+
+
+def _refresh_restored_snapshots(targets):
+    """Rebuild lobby offers only after all pending journals have been unwound."""
+    for target in targets:
+        native = target.game / DATA / "Plugins/x86_64/CrusaderDE.dll"
+        if not native.is_file():
+            location = child(target.game, SYNC)
+            for name in ("out.zip", "offer.txt", "wide.zip", "wide-offer.txt", "wide-maps.txt"):
+                (location / name).unlink(missing_ok=True)
+            continue
+        snapshot(target)
+
+
+def restore_locked(install, *, state=None):
+    if _require_accessible_session_status(install) == "cleared":
         _clear_active_session(install)
         return
     current_state = inspect_pending_sessions(install) if state is None else state
@@ -767,6 +815,7 @@ def restore_locked(install, *, state=None):
         # Keep changes made to lobby files in "after". Retrying restoration
         # must never move an already restored original.
     path.unlink()
+    (install.game / SYNC / "rejoin.txt").unlink(missing_ok=True)
     _clear_active_session(install)
     # Discard unchanged downloads. Keep only session copies with player edits.
     for unit in record.get("units", []):
@@ -791,36 +840,28 @@ def restore(install, *, check_closed=None):
         state = inspect_pending_sessions(install)
         require_profile_closed(install, extra_games=state.available, check_closed=check_closed)
         _require_clean_recovery_state(state, unavailable_action="restoring")
-        targets = state.available if state.available else [install.game]
-        for game in targets:
-            target = install if game == install.game else Installation(game, install.profile)
+        targets = [
+            install if game == install.game else Installation(game, install.profile)
+            for game in (state.available if state.available else [install.game])
+        ]
+        for target in targets:
             restore_locked(target)
-            snapshot(target)
+        _refresh_restored_snapshots(targets)
 
 
-def restore_matching_session(install, expected_session, *, check_closed=None):
+def restore_matching_session(install, expected_session, *, cleanup_files=(), check_closed=None):
     """Restore install's lobby session only if it still matches expected_session and all profile consumers are closed."""
     with exclusive(install.profile):
-        status = _probe_game_session(install.game)
-        if status == "unavailable":
-            raise ValueError(
-                "Reconnect or make available the game folder with the pending lobby sync session "
-                "before restoring: " + str(install.game) + "."
-            )
-        if status == "unreadable":
-            raise ValueError(
-                f"Lobby sync journal {session_file(install)} cannot be read. "
-                "Inspect .crusader-mod-loader/lobby before restoring."
-            )
-        if status == "cleared":
+        if _require_accessible_session_status(install) == "cleared":
             return False
-        record = session_file(install)
-        if record.read_bytes() != expected_session:
+        if session_file(install).read_bytes() != expected_session:
             return False
+        for path in cleanup_files:
+            Path(path).unlink(missing_ok=True)
         state = inspect_pending_sessions(install)
         require_profile_closed(install, extra_games=state.available, check_closed=check_closed)
         restore_locked(install, state=state)
-        snapshot(install)
+        _refresh_restored_snapshots([install])
         return True
 
 
@@ -878,11 +919,13 @@ def apply_pack(install, archive_path, expected, *, check_closed=None):
                 prior_state = inspect_pending_sessions(install)
                 require_profile_closed(install, extra_games=prior_state.available, check_closed=check_closed)
                 _require_clean_recovery_state(prior_state, unavailable_action="changing mods")
+                restored_others = []
                 for prior_game in prior_state.available:
                     prior_install = install if prior_game == install.game else Installation(prior_game, install.profile)
                     restore_locked(prior_install)
                     if prior_game != install.game:
-                        snapshot(prior_install)
+                        restored_others.append(prior_install)
+                _refresh_restored_snapshots(restored_others)
                 local = {(a, n.casefold()): n for a, n, _, _ in describe(install)}
                 if not official:
                     local.pop(("plugins", scenarios.PLUGIN.casefold()), None)
@@ -899,10 +942,11 @@ def apply_pack(install, archive_path, expected, *, check_closed=None):
                 sequence, _, ledger_err = _read_ledger(install.profile)
                 if ledger_err:
                     raise ValueError(ledger_err)
-                atomic(session_file(install), json.dumps({"token": token, "changes": changes, "units": list(wanted.values()),
-                                                         "scenario": manifest.get("scenario"),
-                                                         "sequence": sequence,
-                                                         "created_at_ns": time.time_ns()}).encode())
+                session_bytes = json.dumps({"token": token, "changes": changes, "units": list(wanted.values()),
+                                            "scenario": manifest.get("scenario"),
+                                            "sequence": sequence,
+                                            "created_at_ns": time.time_ns()}).encode()
+                atomic(session_file(install), session_bytes)
                 _record_active_session(install, token, sequence)
                 try:
                     for unit in changes:
@@ -916,6 +960,7 @@ def apply_pack(install, archive_path, expected, *, check_closed=None):
                 except BaseException:
                     restore_locked(install)
                     raise
+                return session_bytes
             finally:
                 # Uncommitted staging data is disposable. Never remove a backup.
                 for base in dirs:

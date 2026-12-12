@@ -336,12 +336,15 @@ def find_game(*, extra_managed=(), required_files=()):
     return partial if partial is not None else first
 
 
-def find_all_games():
+def find_all_games(*, require_managed=True):
     games = []
     seen = set()
     for library in _iter_libraries():
         candidate = library / "steamapps/common" / GAME_NAME
-        if not _is_managed_install(candidate):
+        if require_managed:
+            if not _is_managed_install(candidate):
+                continue
+        elif not _is_dir(candidate):
             continue
         try:
             key = os.path.normcase(str(candidate.resolve()))
@@ -353,9 +356,9 @@ def find_all_games():
     return games
 
 
-def find_game_matches(relative_files):
+def find_game_matches(relative_files, *, require_managed=True):
     return [
-        candidate for candidate in find_all_games()
+        candidate for candidate in find_all_games(require_managed=require_managed)
         if any(_is_file(candidate / rel) for rel in relative_files)
     ]
 
