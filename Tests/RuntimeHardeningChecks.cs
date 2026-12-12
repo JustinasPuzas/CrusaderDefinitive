@@ -1412,6 +1412,339 @@ internal static class PrivateLobbyHardeningChecks
         }
     }
 
+    private sealed class ControlledCooldownHarness : IDisposable
+    {
+        public long NowMs;
+        public PrivateLobby Host;
+        public ManualResetEvent AcceptReadyForThird;
+        public ManualResetEvent ReleaseThirdAccept;
+
+        public ControlledCooldownHarness(byte[] map, int maxFailedHandshakes, int peerBlockMs, string ipA, string ipB)
+        {
+            NowMs = 1000;
+            AcceptReadyForThird = new ManualResetEvent(false);
+            ReleaseThirdAccept = new ManualResetEvent(false);
+            Host = new PrivateLobby(true, "127.0.0.1", "", map, 0, maxFailedHandshakes, 20, peerBlockMs, 2000, 2, 2000);
+            Host.ClockProvider = delegate { return Interlocked.Read(ref NowMs); };
+            int acceptCalls = 0;
+            Host.BeforeAcceptTcpClient = delegate
+            {
+                if (Interlocked.Increment(ref acceptCalls) == 3)
+                {
+                    AcceptReadyForThird.Set();
+                    ReleaseThirdAccept.WaitOne(4000);
+                }
+            };
+            Host.Begin();
+            Require(Host.WaitUntilListening(3000), "controlled cooldown host did not bind");
+            int port = Host.BoundPort;
+
+            var cA = new TcpClient(new IPEndPoint(IPAddress.Parse(ipA), 0));
+            var cB = new TcpClient(new IPEndPoint(IPAddress.Parse(ipB), 0));
+            try
+            {
+                cA.Connect(IPAddress.Loopback, port);
+                cB.Connect(IPAddress.Loopback, port);
+                Require(AcceptReadyForThird.WaitOne(3000),
+                    "controlled cooldown host did not reach synchronized 3rd AcceptTcpClient entry");
+            }
+            finally
+            {
+                cA.Close();
+                cB.Close();
+            }
+
+            WaitUntil(delegate { return Host.GlobalCooldownTriggers >= 1; }, 2000,
+                "controlled global cooldown did not trigger");
+            Require(Host.IsGlobalCooldownActive && Host.GlobalCooldownRemainingMs == peerBlockMs,
+                "controlled cooldown must be active at exact duration " + peerBlockMs + "ms (got " + Host.GlobalCooldownRemainingMs + ")");
+        }
+
+        public void AdvanceTo(long newMs)
+        {
+            Interlocked.Exchange(ref NowMs, newMs);
+            Host.NotifyClockAdvanced();
+        }
+
+        public void Dispose()
+        {
+            ReleaseThirdAccept.Set();
+            Host.Dispose();
+            AcceptReadyForThird.Close();
+            ReleaseThirdAccept.Close();
+        }
+    }
+
+    private static void TestListenerShutdownAtomicWithHandoff()
+    {
+        byte[] map = MakeMapHash(137);
+
+        // 1. Real live AcceptTcpClient overlap with Handshake stopping TcpListener:
+        //    accept thread must exit cleanly without disposing the published wire.
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 3000))
+        using (var guestReachedAck = new ManualResetEvent(false))
+        using (var secondAcceptReached = new ManualResetEvent(false))
+        using (var releaseAck = new ManualResetEvent(false))
+        {
+            int acceptCalls = 0;
+            host.BeforeAcceptTcpClient = delegate
+            {
+                if (Interlocked.Increment(ref acceptCalls) == 2)
+                {
+                    secondAcceptReached.Set();
+                }
+            };
+            host.BeforeSendServerAck = delegate
+            {
+                guestReachedAck.Set();
+                releaseAck.WaitOne(3000);
+            };
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "atomic-shutdown host did not bind");
+
+            using (var guest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 3000))
+            {
+                try
+                {
+                    guest.Begin();
+                    Require(guestReachedAck.WaitOne(3000), "guest did not reach BeforeSendServerAck");
+                    Require(secondAcceptReached.WaitOne(3000), "accept loop did not re-enter 2nd AcceptTcpClient");
+                    Thread.Sleep(25); // Let accept thread block inside Winsock AcceptTcpClient.
+                    releaseAck.Set();
+
+                    Require(host.WaitUntilRunExited(3000), "host accept thread did not exit after listener shutdown");
+                    WaitUntil(delegate { return host.Ready && guest.Ready; }, 3000,
+                        "atomic-shutdown host and guest did not both become Ready");
+                    Require(host.Ready && !host.Closed,
+                        "host must remain Ready and NOT Closed after overlapping listener shutdown");
+                    Require(host.AcceptShutdownInterruptions >= 1,
+                        "expected live AcceptTcpClient shutdown interruption (got " + host.AcceptShutdownInterruptions + ")");
+
+                    using (var hw = host.Take())
+                    using (var gw = guest.Take())
+                    {
+                        Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                            "host Take() must return the published authenticated wire after accept shutdown");
+                        byte[] ping = Encoding.ASCII.GetBytes("atomic-shutdown-live-ok");
+                        hw.WriteBlock(ping);
+                        hw.Output.Flush();
+                        Require(BytesEqual(gw.ReadBlock(), ping), "host->guest payload failed after listener shutdown");
+                        byte[] pong = Encoding.ASCII.GetBytes("atomic-shutdown-reply-ok");
+                        gw.WriteBlock(pong);
+                        gw.Output.Flush();
+                        Require(BytesEqual(hw.ReadBlock(), pong), "guest->host payload failed after listener shutdown");
+                    }
+                }
+                finally
+                {
+                    releaseAck.Set();
+                }
+            }
+        }
+
+        // 2. Deterministic ObjectDisposedException and unexpected IOException on the accept thread
+        //    overlapping handoff must NEVER clear Ready, Status, or connected under FailAndDispose.
+        for (int mode = 0; mode < 2; mode++)
+        {
+            bool throwUnexpected = (mode == 1);
+            using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 3000))
+            using (var secondAcceptPaused = new ManualResetEvent(false))
+            using (var triggerAcceptError = new ManualResetEvent(false))
+            {
+                int acceptCalls = 0;
+                host.BeforeAcceptTcpClient = delegate
+                {
+                    if (Interlocked.Increment(ref acceptCalls) == 2)
+                    {
+                        secondAcceptPaused.Set();
+                        triggerAcceptError.WaitOne(3000);
+                        if (throwUnexpected) throw new IOException("simulated late accept error");
+                        throw new ObjectDisposedException("TcpListener");
+                    }
+                };
+                host.Begin();
+                Require(host.WaitUntilListening(3000), "deterministic-overlap host did not bind");
+
+                using (var guest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 3000))
+                {
+                    try
+                    {
+                        guest.Begin();
+                        Require(secondAcceptPaused.WaitOne(3000), "accept loop did not pause before 2nd accept");
+                        WaitUntil(delegate { return host.Ready && guest.Ready; }, 3000,
+                            "host and guest did not finish handshake before simulated accept exception");
+                        triggerAcceptError.Set();
+
+                        Require(host.WaitUntilRunExited(3000),
+                            "host Run() did not exit after simulated accept exception (mode=" + mode + ")");
+                        Require(host.Ready && !host.Closed,
+                            "late accept exception must NOT dispose published Ready host (mode=" + mode + ")");
+                        Require(host.Status.StartsWith("Friend connected"),
+                            "late accept exception must NOT overwrite Ready Status (got '" + host.Status + "')");
+                        if (!throwUnexpected)
+                        {
+                            Require(host.AcceptShutdownInterruptions == 1,
+                                "ObjectDisposedException after Ready must be counted as clean shutdown interruption");
+                        }
+                        using (var hw = host.Take())
+                        using (var gw = guest.Take())
+                        {
+                            Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                                "Take() must still return live authenticated wire after late accept exception (mode=" + mode + ")");
+                            hw.Output.Write(77700 + mode);
+                            hw.Output.Flush();
+                            Require(gw.Input.ReadInt32() == 77700 + mode, "wire roundtrip failed after late accept exception");
+                        }
+                    }
+                    finally
+                    {
+                        triggerAcceptError.Set();
+                    }
+                }
+            }
+        }
+    }
+
+    private static void TestOverallHandshakeDeadlineThroughCompletion()
+    {
+        byte[] map = MakeMapHash(139);
+
+        // 1. Handshake writes must use the exact remaining deadline budget (not the initial fixed timeout).
+        long now1 = 1000;
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 2000))
+        {
+            host.ClockProvider = delegate { return Interlocked.Read(ref now1); };
+            host.BeforeSendServerAck = delegate
+            {
+                Interlocked.Exchange(ref now1, 2600); // 1600ms elapsed of 2000ms -> 400ms remaining.
+            };
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "send-budget host did not bind");
+
+            using (var guest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
+            {
+                guest.Begin();
+                WaitUntil(delegate { return host.Ready && guest.Ready; }, 3000,
+                    "send-budget host/guest did not complete within remaining 400ms");
+                Require(host.LastHandshakeSendTimeoutMs == 400,
+                    "host ack write must use remaining 400ms budget (got " + host.LastHandshakeSendTimeoutMs + "ms)");
+                using (var hw = host.Take())
+                using (var gw = guest.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "remaining-budget handshake must yield authenticated wires");
+                }
+            }
+        }
+
+        // 2. Host deadline expiring before server ack must reject BEFORE sending true + serverProof
+        //    and release the reservation so a later valid guest succeeds.
+        long now2 = 1000;
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 500))
+        {
+            int ackAttempts = 0;
+            host.ClockProvider = delegate { return Interlocked.Read(ref now2); };
+            host.BeforeSendServerAck = delegate
+            {
+                if (Interlocked.Increment(ref ackAttempts) == 1)
+                {
+                    Interlocked.Exchange(ref now2, 1500); // Exactly at 500ms deadline -> expired!
+                }
+            };
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "pre-ack-expiry host did not bind");
+
+            using (var expiredGuest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
+            {
+                expiredGuest.Begin();
+                WaitUntil(delegate { return expiredGuest.Closed && host.FailedHandshakes >= 1; }, 3000,
+                    "pre-ack deadline expiry did not fail cleanly");
+                Require(!expiredGuest.Ready && !host.Ready && !host.Closed,
+                    "expired pre-ack handshake must NOT publish Ready on host or guest");
+            }
+
+            // Advance past per-IP backoff so a clean valid guest from another IP (or after backoff) succeeds.
+            Interlocked.Exchange(ref now2, 2000);
+            using (var goodGuest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
+            {
+                goodGuest.Begin();
+                WaitUntil(delegate { return host.Ready && goodGuest.Ready; }, 3000,
+                    "host did not recover reservation after pre-ack deadline expiry");
+                using (var hw = host.Take())
+                using (var gw = goodGuest.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "subsequent guest after pre-ack deadline expiry must obtain authenticated wire");
+                }
+            }
+        }
+
+        // 3. Host deadline expiring right before final handoff (after ack) must NOT publish Ready
+        //    and must release reservation + dispose socket so a later valid guest succeeds.
+        long now3 = 1000;
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 500))
+        {
+            int handoffAttempts = 0;
+            host.ClockProvider = delegate { return Interlocked.Read(ref now3); };
+            host.BeforeFinalHandoff = delegate
+            {
+                if (Interlocked.Increment(ref handoffAttempts) == 1)
+                {
+                    Interlocked.Exchange(ref now3, 1500); // Expired right before final handoff!
+                }
+            };
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "host-handoff-expiry host did not bind");
+
+            using (var guest1 = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
+            {
+                guest1.Begin();
+                WaitUntil(delegate { return host.FailedHandshakes >= 1; }, 3000,
+                    "host final-handoff deadline expiry did not record failure");
+                Require(!host.Ready && !host.Closed,
+                    "host must NOT publish Ready when deadline expires before final handoff");
+            }
+
+            Interlocked.Exchange(ref now3, 2000);
+            using (var guest2 = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
+            {
+                guest2.Begin();
+                WaitUntil(delegate { return host.Ready && guest2.Ready; }, 3000,
+                    "host did not recover after final-handoff deadline expiry");
+                using (var hw = host.Take())
+                using (var gw = guest2.Take())
+                {
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "guest after host final-handoff expiry must obtain authenticated wire");
+                }
+            }
+        }
+
+        // 4. Guest deadline expiring right before final handoff must NOT publish Ready and must close cleanly.
+        long guestNow = 1000;
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 3000))
+        {
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "guest-handoff-expiry host did not bind");
+
+            using (var guest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 500))
+            {
+                guest.ClockProvider = delegate { return Interlocked.Read(ref guestNow); };
+                guest.BeforeFinalHandoff = delegate
+                {
+                    Interlocked.Exchange(ref guestNow, 1500); // Guest deadline expired before handoff!
+                };
+                guest.Begin();
+                WaitUntil(delegate { return guest.Closed; }, 3000,
+                    "guest did not close when deadline expired before final handoff");
+                Require(!guest.Ready,
+                    "guest must NOT publish Ready when deadline expires before final handoff");
+                Require(guest.Status.IndexOf("deadline", StringComparison.OrdinalIgnoreCase) >= 0,
+                    "guest deadline failure should report deadline status (got '" + guest.Status + "')");
+            }
+        }
+    }
+
     private static void TestGlobalBurstWindowSpacedVsBurstAndRecovery()
     {
         byte[] map = MakeMapHash(127);
@@ -1470,137 +1803,78 @@ internal static class PrivateLobbyHardeningChecks
             }
         }
 
-        // 2. Listener already past WaitForGlobalCooldown (synchronized at AcceptTcpClient entry) when global cooldown triggers:
-        //    deterministically prove the clean valid guest enters WaitAndAdmitHostClient WHILE cooldown is active,
-        //    waits out the bounded cooldown, and succeeds with zero rate-limit rejections.
-        using (var host2 = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 450, 2000, 2, 2000))
-        using (var acceptReadyForThird = new ManualResetEvent(false))
-        using (var releaseThirdAccept = new ManualResetEvent(false))
+        // 2. Controlled cooldown boundary (clean peer):
+        //    prove the clean peer enters WaitAndAdmitHostClient while cooldown is active at frozen t=1000,
+        //    STAYS waiting (ActiveHandshakes==0, !Ready) both at t=1000 and after waking at t=1449 (1ms before expiry),
+        //    and completes handshake cleanly with RejectedByRateLimit==0 once time reaches expiry at t=1450.
+        using (var harness = new ControlledCooldownHarness(map, 5, 450, "127.0.0.40", "127.0.0.41"))
         {
-            Require(host2.GlobalCooldownDurationMs == 450, "expected 450ms bounded cooldown for synchronized test");
-            int acceptCalls = 0;
-            host2.BeforeAcceptTcpClient = delegate
+            Require(harness.Host.GlobalCooldownDurationMs == 450, "expected 450ms bounded cooldown");
+            Require(harness.Host.AdmissionsDuringGlobalCooldown == 0,
+                "no peer should have entered in-cooldown admission before clean guest arrives");
+
+            using (var guest = new PrivateLobby(false, "127.0.0.1", harness.Host.Code, map, harness.Host.BoundPort, 5, 20, 450, 2000, 2, 2000))
             {
-                if (Interlocked.Increment(ref acceptCalls) == 3)
+                guest.Begin();
+                harness.ReleaseThirdAccept.Set();
+
+                // Observe clean peer parked inside Monitor.Wait at frozen t=1000.
+                WaitUntil(delegate { return harness.Host.GlobalCooldownWaitChecks >= 1; }, 2000,
+                    "clean guest did not enter global cooldown wait at t=1000");
+                Require(harness.Host.ActiveHandshakes == 0,
+                    "clean guest must NOT start handshake while global cooldown is active at t=1000");
+                Require(harness.Host.AdmissionsDuringGlobalCooldown == 1 && harness.Host.IsWaitingInAdmissionCooldown,
+                    "clean guest must be waiting in cooldown admission branch at t=1000");
+                Require(!harness.Host.Ready && !guest.Ready && harness.Host.RejectedByRateLimit == 0,
+                    "neither host nor guest may be Ready before cooldown expires at t=1000");
+
+                // Advance to 1ms before expiry (t=1449), pulse gate, verify loop re-checks and STILL waits!
+                int checksAt1000 = harness.Host.GlobalCooldownWaitChecks;
+                harness.AdvanceTo(1449);
+                WaitUntil(delegate { return harness.Host.GlobalCooldownWaitChecks > checksAt1000; }, 2000,
+                    "cooldown wait loop did not re-evaluate at t=1449");
+                Require(harness.Host.ActiveHandshakes == 0,
+                    "clean guest must STILL be waiting (not admitted) at t=1449 (1ms before expiry)");
+                Require(harness.Host.IsWaitingInAdmissionCooldown && harness.Host.IsGlobalCooldownActive && harness.Host.GlobalCooldownRemainingMs == 1,
+                    "cooldown must remain active with 1ms remaining at t=1449");
+                Require(!harness.Host.Ready && !guest.Ready && harness.Host.RejectedByRateLimit == 0,
+                    "clean guest must NOT become Ready at t=1449 before cooldown expires");
+
+                // Advance to exact expiry (t=1450) -> clean guest immediately recovers and completes handshake.
+                harness.AdvanceTo(1450);
+                WaitUntil(delegate { return harness.Host.Ready && guest.Ready; }, 3000,
+                    "clean guest did not recover after cooldown expired at t=1450");
+                Require(!harness.Host.IsWaitingInAdmissionCooldown,
+                    "cooldown wait flag must clear after recovery");
+                Require(harness.Host.AdmissionsDuringGlobalCooldown == 1 && harness.Host.RejectedByRateLimit == 0,
+                    "clean guest must recover with exactly 1 in-cooldown admission and 0 rate-limit rejections");
+                using (var hw = harness.Host.Take())
+                using (var gw = guest.Take())
                 {
-                    acceptReadyForThird.Set();
-                    releaseThirdAccept.WaitOne(4000);
+                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                        "in-cooldown recovered guest must get authenticated wire");
+                    byte[] payload = Encoding.ASCII.GetBytes("in-cooldown-admitted-ok");
+                    hw.WriteBlock(payload);
+                    hw.Output.Flush();
+                    Require(BytesEqual(gw.ReadBlock(), payload), "in-cooldown recovered guest wire roundtrip failed");
                 }
-            };
-            host2.Begin();
-            Require(host2.WaitUntilListening(3000), "in-accept-cooldown host did not bind");
-            int port = host2.BoundPort;
-
-            var cA = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.40"), 0));
-            var cB = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.41"), 0));
-            try
-            {
-                cA.Connect(IPAddress.Loopback, port);
-                cB.Connect(IPAddress.Loopback, port);
-                // Synchronously confirm the accept loop accepted both peers and already passed WaitForGlobalCooldown() for accept #3.
-                Require(acceptReadyForThird.WaitOne(3000),
-                    "host accept loop did not reach synchronized 3rd AcceptTcpClient entry");
-            }
-            finally
-            {
-                cA.Close();
-                cB.Close();
-            }
-
-            try
-            {
-                WaitUntil(delegate { return host2.GlobalCooldownTriggers >= 1; }, 2000,
-                    "synchronized in-accept global cooldown triggered");
-                Require(host2.IsGlobalCooldownActive && host2.GlobalCooldownRemainingMs > 0,
-                    "global cooldown must be active before releasing synchronized AcceptTcpClient");
-                Require(host2.AdmissionsDuringGlobalCooldown == 0,
-                    "no peer should have entered in-cooldown admission before clean guest arrives");
-
-                using (var guest = new PrivateLobby(false, "127.0.0.1", host2.Code, map, port, 5, 20, 450, 2000, 2, 2000))
-                {
-                    guest.Begin();
-                    releaseThirdAccept.Set();
-
-                    WaitUntil(delegate { return host2.AdmissionsDuringGlobalCooldown >= 1; }, 2000,
-                        "clean guest did not enter WaitAndAdmitHostClient while global cooldown was active");
-                    Require(host2.AdmissionsDuringGlobalCooldown == 1,
-                        "expected exactly 1 clean admission during active cooldown (got " + host2.AdmissionsDuringGlobalCooldown + ")");
-
-                    WaitUntil(delegate { return host2.Ready && guest.Ready; }, 3000,
-                        "in-accept guest did not complete handshake after cooldown recovery");
-                    Require(host2.RejectedByRateLimit == 0,
-                        "clean guest arriving during active cooldown must NOT be rejected by rate limit");
-                    using (var hw = host2.Take())
-                    using (var gw = guest.Take())
-                    {
-                        Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
-                            "in-accept recovered guest must get authenticated wire");
-                        byte[] payload = Encoding.ASCII.GetBytes("in-cooldown-admitted-ok");
-                        hw.WriteBlock(payload);
-                        hw.Output.Flush();
-                        Require(BytesEqual(gw.ReadBlock(), payload), "in-cooldown recovered guest wire roundtrip failed");
-                    }
-                }
-            }
-            finally
-            {
-                releaseThirdAccept.Set();
             }
         }
 
-        // 3. Synchronized check that an already-throttled IP accepted during an active global cooldown
-        //    is rejected immediately without entering the clean-peer cooldown wait path.
-        using (var host3 = new PrivateLobby(true, "127.0.0.1", "", map, 0, 1, 20, 600, 2000, 2, 2000))
-        using (var acceptReadyForThird = new ManualResetEvent(false))
-        using (var releaseThirdAccept = new ManualResetEvent(false))
+        // 3. Controlled cooldown boundary (already-throttled peer against the exact same frozen state):
+        //    must be rejected immediately at t=1000 without entering the clean-peer cooldown wait path.
+        using (var harness = new ControlledCooldownHarness(map, 1, 600, "127.0.0.44", "127.0.0.45"))
         {
-            int acceptCalls = 0;
-            host3.BeforeAcceptTcpClient = delegate
+            using (var throttled = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.44"), 0)))
             {
-                if (Interlocked.Increment(ref acceptCalls) == 3)
-                {
-                    acceptReadyForThird.Set();
-                    releaseThirdAccept.WaitOne(4000);
-                }
-            };
-            host3.Begin();
-            Require(host3.WaitUntilListening(3000), "throttled-in-cooldown host did not bind");
-            int port = host3.BoundPort;
-
-            var cA = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.44"), 0));
-            var cB = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.45"), 0));
-            try
-            {
-                cA.Connect(IPAddress.Loopback, port);
-                cB.Connect(IPAddress.Loopback, port);
-                Require(acceptReadyForThird.WaitOne(3000),
-                    "throttled-in-cooldown host did not reach 3rd AcceptTcpClient entry");
-            }
-            finally
-            {
-                cA.Close();
-                cB.Close();
-            }
-
-            try
-            {
-                WaitUntil(delegate { return host3.GlobalCooldownTriggers >= 1; }, 2000,
-                    "throttled-in-cooldown global cooldown triggered");
-                Require(host3.IsGlobalCooldownActive, "global cooldown must be active before throttled peer connects");
-
-                using (var throttled = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.44"), 0)))
-                {
-                    throttled.Connect(IPAddress.Loopback, port);
-                    releaseThirdAccept.Set();
-                    WaitUntil(delegate { return host3.RejectedByRateLimit == 1; }, 2000,
-                        "already-throttled peer accepted during active cooldown was not rejected");
-                    Require(host3.AdmissionsDuringGlobalCooldown == 0,
-                        "throttled peer must be rejected before entering clean-peer cooldown wait");
-                }
-            }
-            finally
-            {
-                releaseThirdAccept.Set();
+                throttled.Connect(IPAddress.Loopback, harness.Host.BoundPort);
+                harness.ReleaseThirdAccept.Set();
+                WaitUntil(delegate { return harness.Host.RejectedByRateLimit == 1; }, 2000,
+                    "already-throttled peer accepted during controlled active cooldown was not rejected");
+                Require(harness.Host.AdmissionsDuringGlobalCooldown == 0 && !harness.Host.IsWaitingInAdmissionCooldown,
+                    "throttled peer must be rejected before entering clean-peer cooldown wait");
+                Require(harness.Host.IsGlobalCooldownActive && harness.Host.GlobalCooldownRemainingMs == 600,
+                    "rejection must occur immediately while controlled cooldown is still frozen at 600ms remaining");
             }
         }
     }
@@ -1613,12 +1887,14 @@ internal static class PrivateLobbyHardeningChecks
         TestHandshakeOrderBatchAndNoPlaintextSecret();
         TestMutualAuthRejectsSpoofedHost();
         TestOverallHandshakeDeadlineBlocksTrickleAttacker();
+        TestOverallHandshakeDeadlineThroughCompletion();
+        TestListenerShutdownAtomicWithHandoff();
         TestConcurrentStallingPeerDoesNotBlockInvitedPeer();
         TestPerIpQuarantinePreservesInvitedPeerAndRecovers();
         TestConcurrentValidJoinsSelectExactlyOne();
         TestGlobalCooldownCeilingAndBoundaries();
         TestGlobalBurstWindowSpacedVsBurstAndRecovery();
-        Console.WriteLine("PASS: PrivateLobby constant-time check, CSPRNG secret, bind address, overall deadline, concurrent reservation/availability, cooldown ceiling/boundaries, expiring burst recovery, per-IP quarantine/recovery, mutual auth, and HMAC OrderBatch framing verified.");
+        Console.WriteLine("PASS: PrivateLobby constant-time check, CSPRNG secret, bind address, overall deadline through completion, atomic listener shutdown, concurrent reservation/availability, cooldown ceiling/boundaries, controlled burst recovery, per-IP quarantine/recovery, mutual auth, and HMAC OrderBatch framing verified.");
         return 0;
     }
 }
