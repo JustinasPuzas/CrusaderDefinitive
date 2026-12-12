@@ -61,7 +61,7 @@ def run_probe_job(command, cwd, env, log_path, timeout=900, *, slot=None):
         else:
             with headless.hidden_process(command, cwd=cwd, env=env, **stdio) as job:
                 job.wait(timeout=timeout)
-    emit_output(log_path.read_text(encoding="utf-8"), sys.stdout, end="\n", flush=True)
+    emit_output(log_path.read_text(encoding="utf-8", errors="replace"), sys.stdout, end="\n", flush=True)
     return job.returncode
 
 

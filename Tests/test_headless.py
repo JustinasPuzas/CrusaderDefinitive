@@ -75,6 +75,40 @@ class HeadlessTests(unittest.TestCase):
                     self.assertEqual(result.returncode, code)
                     self.assertEqual(result.stdout, "\u6f22")
 
+    def test_frontier_reports_failure_despite_malformed_utf8_in_host_log(self):
+        raw = b"diagnostic: \xff\n"
+        script = f"import sys; sys.stdout.buffer.write({raw!r}); sys.exit(7)"
+        with headless.temporary_slot() as slot, contextlib.redirect_stdout(io.StringIO()) as display:
+            log = slot.work / "host.log"
+            code = frontier.run_probe_job([sys.executable, "-B", "-c", script], slot.work,
+                                          slot.env, log, timeout=10, slot=slot)
+            self.assertEqual(code, 7)
+            self.assertEqual(log.read_bytes(), raw)
+            self.assertIn("diagnostic: \ufffd", display.getvalue())
+
+    @unittest.skipUnless(os.name == "nt", "Windows process exit codes")
+    def test_captain_cli_preserves_high_bit_slot_status(self):
+        native = self.root / (GAME_NAME + "_Data/Plugins/x86_64/CrusaderDE.dll")
+        native.parent.mkdir(parents=True)
+        native.touch()
+        # Exercise the actual CLI exit through CPython without building or running Captain.
+        script = f"""
+import hashlib, runpy, subprocess, sys
+from unittest.mock import patch
+sys.path.insert(0, {str(play.ROOT)!r})
+from Shared import game, headless
+result = subprocess.CompletedProcess([], int(sys.argv.pop()))
+with patch.object(game, 'NATIVE_SHA256', hashlib.sha256(b'').hexdigest()), \
+     patch.object(headless.Slot, 'compile'), patch.object(headless.Slot, 'run', return_value=result):
+    runpy.run_path({str(play.HERE / 'play.py')!r}, run_name='__main__')
+"""
+        for code in (0xC0000005, 0xE0434352):
+            with self.subTest(code=code):
+                result = subprocess.run([sys.executable, "-B", "-c", script, "--headless", "--game",
+                                         str(self.root), str(code)], capture_output=True, timeout=15,
+                                        creationflags=headless.NO_WINDOW)
+                self.assertEqual(result.returncode, code, result.stderr)
+
     def test_wide_slot_and_ordinary_builds_use_the_same_entry_point_and_sampler(self):
         with headless.temporary_slot() as slot, patch.object(probe, "framework_dir", return_value=self.root), \
                 patch.object(subprocess, "run") as ordinary, patch.object(slot, "compile") as cached:

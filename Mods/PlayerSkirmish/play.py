@@ -232,6 +232,8 @@ def main():
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        code = main()
+        # CPython expects a signed int even when Windows returns an unsigned DWORD.
+        sys.exit(code if code < 2**31 else code - 2**32)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

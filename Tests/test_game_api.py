@@ -19,7 +19,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Shared.catalog import custom_lords, lord_files, map_files
-from Shared import game as shared_game
+from Shared import game as shared_game, headless
 from Shared.game import GAME_NAME, MANAGED, NO_WINDOW, ROOT, api_sources, find_game, framework_dir
 
 
@@ -411,7 +411,6 @@ def _audit_swept_subprocess_source(source_text, filename):
 
 def _capture_runtime_subprocess_invocations(targets, action, *, popen_stdout="PORT 12345\n"):
     """Execute action while capturing every actual subprocess.run and subprocess.Popen call and active hidden_stdio."""
-    from Shared import headless
     active_stack = []
     csc_records = []
     launch_records = []
@@ -1982,7 +1981,8 @@ class GameApiTest(unittest.TestCase):
                 (data / "Plugins/x86_64/CrusaderDE.dll").write_bytes(native_bytes)
             return game_dir
 
-        with tempfile.TemporaryDirectory() as temp:
+        # This fixture also supplies Frontier's --work, which must be on D: even with a C: TEMP.
+        with tempfile.TemporaryDirectory(dir=headless.scratch()) as temp:
             root = Path(temp)
             steam_root = root / "Steam"
             vdf_library = root / "ExtraLibrary"
