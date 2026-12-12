@@ -36,7 +36,7 @@ class CastleLayerRules(unittest.TestCase):
                 stub = Path(temp) / "Rules.cs"
                 stub.write_text(source)
                 exe = Path(temp) / "Rules.exe"
-                _run([str(csc), "/nologo", "/out:" + str(exe), str(stub), str(ROOT / "Tests/CastleGroundRoutesRules.cs"), str(ROOT / "Shared/Game/TeamEnclosure.cs"), str(ROOT / "Shared/Game/CastleLayers.cs"), str(ROOT / "Shared/Game/CastleServicePolicy.cs")])
+                _run([str(csc), "/nologo", "/out:" + str(exe), str(stub), str(ROOT / "Tests/CastleGroundRoutesRules.cs"), str(ROOT / "Tests/StoneHaulSurveyRules.cs"), str(ROOT / "Shared/Game/StoneHaulSurvey.cs"), str(ROOT / "Shared/Game/TeamEnclosure.cs"), str(ROOT / "Shared/Game/CastleLayers.cs"), str(ROOT / "Shared/Game/CastleServicePolicy.cs")])
                 _run([str(exe)], timeout=30)
 
     def test_frontier_integration_contract(self):
@@ -44,6 +44,24 @@ class CastleLayerRules(unittest.TestCase):
         layers = (ROOT / "Mods/PlayerSkirmish/FrontierCastleLayers.cs").read_text()
         castle = (ROOT / "Mods/PlayerSkirmish/Castle.cs").read_text()
         economy = (ROOT / "Mods/PlayerSkirmish/Frontier.cs").read_text()
+        stone = (ROOT / "Mods/PlayerSkirmish/FrontierEconomy.cs").read_text()
+        settlement = (ROOT / "Mods/PlayerSkirmish/FrontierSettlement.cs").read_text()
+        self.assertIn("plan.Type==20 && hud->resources[2]<20", stone)
+        self.assertIn("plan.Type==4 && hud->resources[2]<5", stone)
+        self.assertIn("survey.QuarryFootprint(px,py,out stoneTiles)", stone)
+        self.assertIn("survey.QuarryRoute(candidate.X,candidate.Y)", stone)
+        self.assertIn("survey.Tether(px,py,quarry.site)", stone)
+        stone_candidate = stone.split("private bool StoneHaulCandidate", 1)[1].split("private bool StoneHaulPreSubmitValid", 1)[0]
+        self.assertIn("WithinKeepEstate(home,buildings,x,y)", stone_candidate)
+        self.assertIn("LayerPlacement(plan,buildings,ref x,ref y)", stone_candidate)
+        self.assertNotIn("EstatePlacement(", stone_candidate)
+        self.assertIn("if(p.Type==20 || p.Type==4)", captain)
+        self.assertIn("StoneHaulPreSubmitValid(p,own,buildings,x,y,ground,out why)", captain)
+        self.assertIn("bool stoneHaul = plan.Type == 20 || plan.Type == 4", settlement)
+        self.assertIn("status < 0 && !initialRecruit && !copperOrchard && !copperInn && !stoneHaul", settlement)
+        self.assertIn("StoneHaulSurvey.QuarryOriginOffset", settlement)
+        self.assertIn("StoneHaulSurvey.TetherOriginOffset", settlement)
+        self.assertIn("Expires = hud->game_time + SettlementOrderWindow", settlement)
         self.assertLess(captain.index("if(HasObservedLayerBreach(buildings) && BuildCurtain"), captain.index("if(BuildLayerServices"))
         self.assertLess(captain.index("if(BuildLayerServices"), captain.index("if(NeedsLayerRepair(buildings) && BuildCurtain"))
         self.assertLess(captain.index("FundLayerServices(tick,hud)"), captain.index("TradeFrontierStone(tick,hud)"))

@@ -21,16 +21,19 @@ public sealed unsafe partial class Captain
     {
         public int X, Y, Expires, RawStatus, GoldCost;
         public string Name;
-        public bool InitialRecruit, CopperOrchard, CopperInn;
+        public bool InitialRecruit, CopperOrchard, CopperInn, StoneHaul;
         public HashSet<uint> Existing;
 
-        public bool AcceptsRawFailure { get { return InitialRecruit || CopperOrchard || CopperInn; } }
+        public bool AcceptsRawFailure { get { return InitialRecruit || CopperOrchard || CopperInn || StoneHaul; } }
 
         public bool Matches(Building building, int type)
         {
             return building.Type == type && !Existing.Contains(building.Serial) &&
                 (CopperOrchard ? building.X == X - OrchardOriginOffset && building.Y == Y - OrchardOriginOffset :
                     CopperInn ? building.X == X - InnFootprintRadius && building.Y == Y - InnFootprintRadius :
+                    StoneHaul ? (type == 20 ?
+                        building.X == X - StoneHaulSurvey.QuarryOriginOffset && building.Y == Y - StoneHaulSurvey.QuarryOriginOffset :
+                        building.X == X - StoneHaulSurvey.TetherOriginOffset && building.Y == Y - StoneHaulSurvey.TetherOriginOffset) :
                     Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 4);
         }
     }
@@ -125,14 +128,19 @@ public sealed unsafe partial class Captain
         // The synchronized call can return -1 before a paid building enters the owned table.
         bool copperOrchard = CopperOrchardPlacement(plan.Type);
         bool copperInn = CopperInnPlacement(plan.Type);
-        if (status < 0 && !initialRecruit && !copperOrchard && !copperInn) {
+        bool stoneHaul = plan.Type == 20 || plan.Type == 4;
+        if (stoneHaul) {
+            int key = StoneSiteKey(plan.Type, x, y);
+            stoneSiteTries[key] = Count(stoneSiteTries, key) + 1;
+        }
+        if (status < 0 && !initialRecruit && !copperOrchard && !copperInn && !stoneHaul) {
             EstateBuildMiss(plan,tick,hud,"native placement response "+status);
             return true;
         }
         settlementRequests[plan.Type] = new SettlementRequest {
             X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing, Name = plan.Name,
-            InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, RawStatus = status,
-            GoldCost = goldCost
+            InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, StoneHaul = stoneHaul,
+            RawStatus = status, GoldCost = goldCost
         };
         ReserveWorkplace(plan, hud->game_time);
         return true;

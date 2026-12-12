@@ -113,7 +113,7 @@ public sealed unsafe partial class Captain
         return table.TryGetValue(key, out value) ? value : 0;
     }
     private readonly Dictionary<int,List<int>> deposits=new Dictionary<int,List<int>>();
-    private bool ResourceSite(Plan p,int attempt,ref int x,ref int y)
+    private bool ResourceSite(Plan p,int attempt,List<Building> buildings,ref int x,ref int y)
     {
         if(p.Type!=5 && p.Type!=20 && p.Type!=32 && p.Type!=30 && p.Type!=33) return true;
         List<int> cells;
@@ -130,7 +130,7 @@ public sealed unsafe partial class Captain
             deposits[p.Type]=cells;
         }
         if(cells.Count==0) return false;
-        if(frontierName!=null && (p.Type==20 || p.Type==5))return FrontierMineralSite(p,cells,ref x,ref y);
+        if(frontierName!=null && (p.Type==20 || p.Type==5))return FrontierMineralSite(p,cells,buildings,ref x,ref y);
         int cell=cells[placement.Next(Math.Min(cells.Count,20+attempt*2))];
         x=cell/800; y=cell%800;
         if(frontierName==null) {
@@ -257,7 +257,7 @@ public sealed unsafe partial class Captain
             }
             if(p.Type==4) {
                 if(frontierName!=null) {
-                    if(!FrontierOxSite(own,ref x,ref y)) {
+                    if(!FrontierOxSite(p,own,buildings,ref x,ref y)) {
                         EstateBuildMiss(p,tick,hud,"no accessible ox tether site near a quarry with a vacancy");
                         continue;
                     }
@@ -268,7 +268,7 @@ public sealed unsafe partial class Captain
                 }
             }
             bool resourceSite=frontierName!=null && p.Type==3 ?
-                EstateTimberSite(p,tick,attempt,ref x,ref y) : ResourceSite(p,attempt,ref x,ref y);
+                EstateTimberSite(p,tick,attempt,ref x,ref y) : ResourceSite(p,attempt,buildings,ref x,ref y);
             if(!resourceSite || !LayerPlacement(p,buildings,ref x,ref y)) {
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"no suitable resource or castle service site");
                 continue;
@@ -285,7 +285,12 @@ public sealed unsafe partial class Captain
             }
             if(frontierName!=null) {
                 string why;
-                if(!EstatePlacement(p,own,buildings,x,y,ground,out why)) {
+                if(p.Type==20 || p.Type==4) {
+                    if(!StoneHaulPreSubmitValid(p,own,buildings,x,y,ground,out why)) {
+                        EstateBuildMiss(p,tick,hud,why);
+                        continue;
+                    }
+                } else if(!EstatePlacement(p,own,buildings,x,y,ground,out why)) {
                     EstateBuildMiss(p,tick,hud,why);
                     continue;
                 }
