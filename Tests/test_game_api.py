@@ -180,6 +180,43 @@ class GameApiTest(unittest.TestCase):
             "Tests/compile_castle_layers.py",
             "Tests/FrontierMatchProbe.py",
         ]
+        def string_constants(node):
+            return {n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+
+        def enclosing_scope(node, parent_map):
+            cursor = parent_map.get(node)
+            while cursor is not None:
+                if isinstance(cursor, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+                    return cursor
+                cursor = parent_map.get(cursor)
+            return None
+
+        def resolve_command_strings(cmd_node, scope):
+            found = set(string_constants(cmd_node))
+            seen_names = set()
+            pending = [n.id for n in ast.walk(cmd_node) if isinstance(n, ast.Name)]
+            if scope is None:
+                return found
+            while pending:
+                name = pending.pop()
+                if name in seen_names:
+                    continue
+                seen_names.add(name)
+                for stmt in ast.walk(scope):
+                    if isinstance(stmt, ast.Assign):
+                        targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+                        if name in targets:
+                            found.update(string_constants(stmt.value))
+                            pending.extend(n.id for n in ast.walk(stmt.value) if isinstance(n, ast.Name))
+                    elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == name:
+                        found.update(string_constants(stmt.value))
+                        pending.extend(n.id for n in ast.walk(stmt.value) if isinstance(n, ast.Name))
+                    elif (isinstance(stmt, ast.Call) and isinstance(stmt.func, ast.Attribute)
+                          and isinstance(stmt.func.value, ast.Name) and stmt.func.value.id == name
+                          and stmt.func.attr in ("append", "extend")):
+                        found.update(string_constants(stmt))
+            return found
+
         for rel in swept_files:
             path = ROOT / rel
             source_text = path.read_text(encoding="utf-8")
@@ -202,28 +239,41 @@ class GameApiTest(unittest.TestCase):
                     k.value.id for k in call.keywords
                     if k.arg is None and isinstance(k.value, ast.Name)
                 }
-                in_hidden_stdio_with = False
+                hidden_stdio_calls = []
                 cursor = parent_map.get(call)
                 while cursor is not None:
                     if isinstance(cursor, ast.With):
                         for item in cursor.items:
-                            if (isinstance(item.optional_vars, ast.Name)
-                                    and item.optional_vars.id in unpacked_vars
-                                    and "hidden_stdio" in {n.id for n in ast.walk(item.context_expr) if isinstance(n, ast.Name)}):
-                                in_hidden_stdio_with = True
+                            if isinstance(item.optional_vars, ast.Name) and item.optional_vars.id in unpacked_vars:
+                                for sub in ast.walk(item.context_expr):
+                                    if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+                                            and sub.func.id == "hidden_stdio"):
+                                        hidden_stdio_calls.append(sub)
                     cursor = parent_map.get(cursor)
                 routes_streams = (
                     "capture_output" in kw_names
                     or ("stdout" in kw_names and "stderr" in kw_names)
-                    or in_hidden_stdio_with
+                    or bool(hidden_stdio_calls)
                 )
                 self.assertTrue(
                     routes_streams,
                     f"{rel}:{call.lineno} subprocess.{call.func.attr} must route stdout/stderr via explicit pipes or with hidden_stdio()",
                 )
-            if "csc.exe" in source_text:
-                self.assertIn("/utf8output", source_text, f"{rel} invokes csc.exe without /utf8output")
-                self.assertIn('hidden_stdio(encoding="utf-8")', source_text, f"{rel} must pair csc.exe /utf8output with hidden_stdio(encoding=\"utf-8\")")
+                if call.args:
+                    cmd_strings = resolve_command_strings(call.args[0], enclosing_scope(call, parent_map))
+                    if any("csc.exe" in s for s in cmd_strings):
+                        self.assertIn(
+                            "/utf8output", cmd_strings,
+                            f"{rel}:{call.lineno} invokes csc.exe without /utf8output",
+                        )
+                        self.assertTrue(
+                            hidden_stdio_calls and all(
+                                any(k.arg == "encoding" and isinstance(k.value, ast.Constant) and k.value.value == "utf-8"
+                                    for k in hs.keywords)
+                                for hs in hidden_stdio_calls
+                            ),
+                            f"{rel}:{call.lineno} must pair csc.exe /utf8output with hidden_stdio(encoding='utf-8') at the call boundary",
+                        )
 
     def test_hidden_stdio_preserves_nested_piped_stdout_and_stderr(self):
         launcher = (
@@ -373,6 +423,34 @@ class GameApiTest(unittest.TestCase):
         self.assertEqual(oem_buf.getvalue(), "miss_caf\u00e9_\u252c\u2310_test.cs")
         self.assertNotIn("\u00a9", oem_buf.getvalue())
 
+        # 2b. Preserve redirected destination encoder state (no duplicate BOMs on UTF-8-SIG / UTF-16
+        #     after an existing parent message and across fragmented child chunks).
+        for dest_enc in ("utf-8-sig", "utf-16"):
+            raw_dest = io.BytesIO()
+            dest_wrapper = io.TextIOWrapper(raw_dest, encoding=dest_enc, errors="strict")
+            dest_wrapper.write("PARENT_BEFORE\n")
+            dest_wrapper.flush()
+            st_read_fd, st_write_fd = os.pipe()
+            os.close(st_write_fd)
+            st_chunks = iter([b"CHUNK1_miss_\xe2\x82\xac_\xe6\xbc\xa2\r", b"\nCHUNK2_done\r\n", b""])
+
+            def stateful_read(fd, size, _rfd=st_read_fd, _it=st_chunks):
+                if fd == _rfd:
+                    return next(_it, b"")
+                return real_read(fd, size)
+
+            with mock.patch.object(shared_game.os, "read", side_effect=stateful_read):
+                shared_game._pump_pipe(st_read_fd, dest_wrapper, encoding="utf-8")
+            dest_wrapper.flush()
+            dest_wrapper.detach()
+            raw_bytes = raw_dest.getvalue()
+            decoded_dest = raw_bytes.decode(dest_enc)
+            self.assertEqual(decoded_dest.count("\ufeff"), 0, f"Extra BOM injected for {dest_enc}: {decoded_dest!r}")
+            self.assertNotIn("\r\r\n", decoded_dest)
+            self.assertIn("PARENT_BEFORE", decoded_dest)
+            self.assertIn("CHUNK1_miss_\u20ac_\u6f22", decoded_dest)
+            self.assertIn("CHUNK2_done", decoded_dest)
+
         if os.name == "nt" and (framework_dir() / "csc.exe").is_file():
             with tempfile.TemporaryDirectory(prefix="hidden-stdio-nonascii-") as temp:
                 work = Path(temp)
@@ -420,6 +498,23 @@ class GameApiTest(unittest.TestCase):
                 self.assertIn("miss_\u20ac_?_test.cs", cp1252_pipe.stdout)
                 self.assertNotIn("\u00e2\u201a\u00ac", cp1252_pipe.stdout)
                 self.assertIn("CS2001", cp1252_pipe.stdout)
+
+                # Redirected stateful/BOM pipes (utf-8-sig & utf-16) after a parent message must emit zero extra BOMs.
+                for bom_enc in ("utf-8-sig", "utf-16"):
+                    bom_pipe = subprocess.run(
+                        [sys.executable, "-X", "utf8=0", "-B", str(csc_script)],
+                        capture_output=True,
+                        env=dict(os.environ, PYTHONUTF8="0", PYTHONIOENCODING=bom_enc),
+                        creationflags=NO_WINDOW,
+                    )
+                    self.assertEqual(bom_pipe.returncode, 0, bom_pipe.stderr)
+                    bom_text = bom_pipe.stdout.decode(bom_enc)
+                    self.assertEqual(bom_text.count("\ufeff"), 0, f"Extra BOM in redirected {bom_enc}: {bom_text!r}")
+                    self.assertNotIn("\r\r\n", bom_text)
+                    self.assertIn("TTY: False False", bom_text)
+                    self.assertIn("miss_\u20ac_\u6f22_test.cs", bom_text)
+                    self.assertIn("CS2001", bom_text)
+                    self.assertIn("CSC_RC: 1", bom_text)
 
                 # 4. Real Windows ConPTY: explicit UTF-8 .NET stdout/stderr, explicit UTF-8 & CP1252 Python,
                 #    plus host-OEM .NET using a character representable in the actual host OEM code page.
@@ -500,11 +595,15 @@ class GameApiTest(unittest.TestCase):
                 self.assertIn("MIXED_RC: 0 0 0 0", mixed_out)
 
     def test_find_game_prioritizes_steam_registry_and_vdf_over_legacy_fallback(self):
-        def make_install(library):
+        def make_install(library, native_bytes=b"native"):
             game_dir = library / "steamapps/common" / GAME_NAME
-            (game_dir / (GAME_NAME + "_Data") / "Managed").mkdir(parents=True, exist_ok=True)
+            data = game_dir / (GAME_NAME + "_Data")
+            (data / "Managed").mkdir(parents=True, exist_ok=True)
+            (data / "Plugins/x86_64").mkdir(parents=True, exist_ok=True)
             (game_dir / (GAME_NAME + ".exe")).write_bytes(b"")
-            (game_dir / (GAME_NAME + "_Data") / "Managed/Assembly-CSharp.dll").write_bytes(b"")
+            (data / "Managed/Assembly-CSharp.dll").write_bytes(b"")
+            if native_bytes is not None:
+                (data / "Plugins/x86_64/CrusaderDE.dll").write_bytes(native_bytes)
             return game_dir
 
         with tempfile.TemporaryDirectory() as temp:
@@ -570,6 +669,28 @@ class GameApiTest(unittest.TestCase):
                     mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                     mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library):
                 self.assertEqual(shared_game.find_game(), expected_legacy)
+
+            # 4c. Partial registry install with EXE + managed assembly but missing Plugins/x86_64/CrusaderDE.dll
+            #     must fall back to a complete legacy install; when no complete install exists, partial is still returned.
+            incomplete_no_native = root / "IncompleteNoNative"
+            partial_game = make_install(incomplete_no_native, native_bytes=None)
+            with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[incomplete_no_native]), \
+                    mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                    mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library):
+                self.assertEqual(shared_game.find_game(), expected_legacy)
+            with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[incomplete_no_native]), \
+                    mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                    mock.patch.object(shared_game, "_LEGACY_FALLBACK", missing_legacy):
+                self.assertEqual(shared_game.find_game(), partial_game)
+
+            # 4d. A preferred install WITH CrusaderDE.dll (even an unsupported build fingerprint) is still selected
+            #     so callers' supported-build SHA256 fingerprint checks run rather than silently hiding it.
+            other_build_steam = root / "OtherBuildSteam"
+            other_build_game = make_install(other_build_steam, native_bytes=b"different-build-bytes")
+            with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[other_build_steam]), \
+                    mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                    mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library):
+                self.assertEqual(shared_game.find_game(), other_build_game)
 
             # 5. Legacy fallback is still used if present and Steam registry lacks the game.
             with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[]), \

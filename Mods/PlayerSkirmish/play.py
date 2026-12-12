@@ -55,14 +55,32 @@ def _read_json_dict(path):
     return payload if isinstance(payload, dict) else None
 
 
+_FG_GENERIC_HEADER = (
+    "An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
+    "and uses its own startup flags."
+)
+_FG_OVERRIDE_HEADER = (
+    "An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
+    "and was started without --allow-fork, so this match's --allow-fork flag cannot override it."
+)
+_FG_RESTART_CMD = '& ".\\Start Terra Adviser.cmd" --allow-fork'
+_FG_PLAY_CMD = "py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork"
+
+
 def _note_foreground_allow_fork_override(message):
     if "cannot override" in message:
         return message
+    if _FG_GENERIC_HEADER in message:
+        return message.replace(_FG_GENERIC_HEADER, _FG_OVERRIDE_HEADER, 1)
+    if _FG_RESTART_CMD in message and _FG_PLAY_CMD in message:
+        return message + "\n" + _FG_OVERRIDE_HEADER
     return (
         message
-        + " Because that foreground adviser was started without --allow-fork, this match's --allow-fork flag cannot override it; "
-        + 'restart it in PowerShell with: & ".\\Start Terra Adviser.cmd" --allow-fork '
-        + "(or close it and run: py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork)."
+        + "\n" + _FG_OVERRIDE_HEADER
+        + "\nRestart the foreground adviser in PowerShell:\n"
+        + _FG_RESTART_CMD
+        + "\nOr close it and launch this match in PowerShell:\n"
+        + _FG_PLAY_CMD
     )
 
 

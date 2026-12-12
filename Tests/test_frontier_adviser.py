@@ -408,6 +408,43 @@ class FrontierAdviserTest(unittest.TestCase):
                 cwd=root, env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=NO_WINDOW,
             ) as fg:
+                def assert_powershell_recovery_lines(output):
+                    self.assertNotIn("`", output)
+                    lines = [line.strip() for line in output.splitlines() if line.strip()]
+                    restart_prompts = [i for i, line in enumerate(lines) if line == "Restart the foreground adviser in PowerShell:"]
+                    play_prompts = [i for i, line in enumerate(lines) if line == "Or close it and launch this match in PowerShell:"]
+                    self.assertEqual(len(restart_prompts), 1, f"Expected one restart prompt in:\n{output}")
+                    self.assertEqual(len(play_prompts), 1, f"Expected one play.py prompt in:\n{output}")
+                    restart_cmd = lines[restart_prompts[0] + 1]
+                    play_cmd = lines[play_prompts[0] + 1]
+                    self.assertEqual(lines.count(restart_cmd), 1, f"Duplicate restart command in:\n{output}")
+                    self.assertEqual(lines.count(play_cmd), 1, f"Duplicate play.py command in:\n{output}")
+                    self.assertEqual(restart_cmd, '& ".\\Start Terra Adviser.cmd" --allow-fork')
+                    self.assertEqual(play_cmd, "py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork")
+                    # Parse the ACTUAL captured diagnostic lines with PowerShell's AST parser and verify structure.
+                    ps_script = (
+                        "$lines = $env:PS_CAPTURED_LINES | ConvertFrom-Json; "
+                        "$parsed = @(); "
+                        "foreach ($line in $lines) { "
+                        "  $errs = $null; "
+                        "  $ast = [System.Management.Automation.Language.Parser]::ParseInput($line, [ref]$null, [ref]$errs); "
+                        "  if ($errs.Count -ne 0) { Write-Error ('Parse errors: ' + ($errs -join '; ')); exit 2 }; "
+                        "  $cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)); "
+                        "  if ($cmds.Count -ne 1) { Write-Error ('Expected 1 command, got ' + $cmds.Count + ' for: ' + $line); exit 3 }; "
+                        "  $parsed += [pscustomobject]@{ op = $cmds[0].InvocationOperator.ToString(); "
+                        "    elems = @($cmds[0].CommandElements | ForEach-Object { $_.Extent.Text }) } "
+                        "}; "
+                        "$parsed | ConvertTo-Json -Compress -Depth 4"
+                    )
+                    res = subprocess.run(
+                        ["powershell.exe", "-NoProfile", "-Command", ps_script],
+                        capture_output=True, text=True, check=True, creationflags=NO_WINDOW,
+                        env=dict(os.environ, PS_CAPTURED_LINES=json.dumps([restart_cmd, play_cmd])),
+                    )
+                    parsed = json.loads(res.stdout)
+                    self.assertEqual(parsed[0], {"op": "Ampersand", "elems": ['".\\Start Terra Adviser.cmd"', "--allow-fork"]})
+                    self.assertEqual(parsed[1], {"op": "Unknown", "elems": ["py", "-3", "-B", ".\\Mods\\PlayerSkirmish\\play.py", "--terra", "--allow-fork"]})
+
                 try:
                     deadline = time.monotonic() + 10
                     while not (adviser_dir / "listening").exists() and time.monotonic() < deadline:
@@ -461,10 +498,7 @@ class FrontierAdviserTest(unittest.TestCase):
                         self.assertLess(elapsed, 15, "Foreground adviser locked chat must not wait for 145s timeout")
                         surfaced = err_capture.getvalue()
                         self.assertIn("already has an active writer", surfaced)
-                        self.assertIn("--allow-fork", surfaced)
-                        self.assertIn('& ".\\Start Terra Adviser.cmd" --allow-fork', surfaced)
-                        self.assertIn("py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork", surfaced)
-                        self.assertNotIn("`", surfaced)
+                        assert_powershell_recovery_lines(surfaced)
                         invocations = log_file.read_text(encoding="utf-8").splitlines()
                         self.assertEqual(len(invocations), 1)
                         self.assertIn("resume", invocations[0])
@@ -516,10 +550,8 @@ class FrontierAdviserTest(unittest.TestCase):
                     self.assertLess(time.monotonic() - started, 15)
                     race_msg = race_err.getvalue()
                     self.assertIn("already has an active writer", race_msg)
-                    self.assertIn('& ".\\Start Terra Adviser.cmd" --allow-fork', race_msg)
-                    self.assertIn("py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork", race_msg)
-                    self.assertNotIn("`", race_msg)
                     self.assertIn("cannot override", race_msg)
+                    assert_powershell_recovery_lines(race_msg)
 
                     # Also verify the exact TOCTOU order where launch.json is published before an unbound error.json
                     # lands after the automatic wrapper has already exited.
@@ -535,24 +567,10 @@ class FrontierAdviserTest(unittest.TestCase):
                     resolved = play_mod.read_adviser_error(adviser_dir, 7777, "toctou-launch")
                     self.assertIsNotNone(resolved)
                     self.assertEqual(resolved["kind"], "locked_chat")
-                    self.assertIn('& ".\\Start Terra Adviser.cmd" --allow-fork', resolved["error"])
-                    self.assertIn("py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork", resolved["error"])
-                    self.assertNotIn("`", resolved["error"])
                     self.assertIn("cannot override", resolved["error"])
+                    assert_powershell_recovery_lines(resolved["error"])
                     self.assertIsNone(play_mod.read_adviser_error(adviser_dir, 7777, "different-launch"))
                     self.assertIsNone(play_mod.read_adviser_error(adviser_dir, 8888, "toctou-launch"))
-
-                    # Confirm both emitted PowerShell commands parse cleanly with zero syntax errors.
-                    ps_check = (
-                        '$errs = $null; '
-                        '[void][System.Management.Automation.Language.Parser]::ParseInput('
-                        '\'& ".\\Start Terra Adviser.cmd" --allow-fork\', [ref]$null, [ref]$errs); '
-                        'if ($errs.Count -ne 0) { exit 2 }; '
-                        '[void][System.Management.Automation.Language.Parser]::ParseInput('
-                        '\'py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork\', [ref]$null, [ref]$errs); '
-                        'if ($errs.Count -ne 0) { exit 3 }'
-                    )
-                    _run(["powershell.exe", "-NoProfile", "-Command", ps_check])
                 finally:
                     fg.terminate()
                     try:

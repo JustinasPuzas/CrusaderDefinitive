@@ -47,13 +47,8 @@ def _resolve_child_encoding(target, encoding=None):
     return _normalize_encoding(getattr(target, "encoding", None)) or "utf-8"
 
 
-def _write_decoded(target, text, *, raw_buffer=None, target_encoding=None):
+def _write_decoded(target, text):
     if not text:
-        return
-    if raw_buffer is not None and target_encoding:
-        raw_buffer.write(text.encode(target_encoding, errors="replace"))
-        if hasattr(raw_buffer, "flush"):
-            raw_buffer.flush()
         return
     try:
         target.write(text)
@@ -64,11 +59,27 @@ def _write_decoded(target, text, *, raw_buffer=None, target_encoding=None):
         target.flush()
 
 
-def _pump_pipe(read_fd, target, encoding=None, *, transcode_buffer=False):
+def _pump_pipe(read_fd, target, encoding=None):
     binary_target = isinstance(target, (io.RawIOBase, io.BufferedIOBase))
     decoder = None if binary_target else codecs.getincrementaldecoder(_resolve_child_encoding(target, encoding))(errors="replace")
-    raw_buffer = getattr(target, "buffer", None) if (transcode_buffer and not binary_target) else None
-    target_encoding = _normalize_encoding(getattr(target, "encoding", None)) if raw_buffer is not None else None
+    normalize_crlf = os.name == "nt" and isinstance(target, io.TextIOWrapper)
+    pending_cr = False
+
+    def emit(text, final=False):
+        nonlocal pending_cr
+        if normalize_crlf:
+            if pending_cr:
+                if text.startswith("\n"):
+                    text = "\n" + text[1:]
+                else:
+                    text = "\r" + text
+                pending_cr = False
+            text = text.replace("\r\n", "\n")
+            if not final and text.endswith("\r"):
+                text = text[:-1]
+                pending_cr = True
+        _write_decoded(target, text)
+
     try:
         while True:
             chunk = os.read(read_fd, 4096)
@@ -80,18 +91,12 @@ def _pump_pipe(read_fd, target, encoding=None, *, transcode_buffer=False):
                     if hasattr(target, "flush"):
                         target.flush()
                 else:
-                    _write_decoded(
-                        target, decoder.decode(chunk, final=False),
-                        raw_buffer=raw_buffer, target_encoding=target_encoding,
-                    )
+                    emit(decoder.decode(chunk, final=False), final=False)
             except (OSError, ValueError):
                 break
         if not binary_target:
             try:
-                _write_decoded(
-                    target, decoder.decode(b"", final=True),
-                    raw_buffer=raw_buffer, target_encoding=target_encoding,
-                )
+                emit(decoder.decode(b"", final=True), final=True)
             except (OSError, ValueError):
                 pass
     except OSError:
@@ -122,7 +127,6 @@ def _prepare_stream(stream, write_fds, threads, encoding=None):
         fd = stream.fileno()
     except (AttributeError, OSError, ValueError):
         fd = None
-    transcode_buffer = False
     if fd is not None and fd >= 0:
         is_console = False
         if os.name == "nt":
@@ -145,7 +149,6 @@ def _prepare_stream(stream, write_fds, threads, encoding=None):
             stream_enc = _normalize_encoding(getattr(stream, "encoding", None))
             if stream_enc is not None and child_enc != stream_enc:
                 needs_relay = True
-                transcode_buffer = True
         if not needs_relay:
             try:
                 stream.flush()
@@ -162,10 +165,7 @@ def _prepare_stream(stream, write_fds, threads, encoding=None):
         pass
     read_fd, write_fd = os.pipe()
     write_fds.append(write_fd)
-    worker = threading.Thread(
-        target=_pump_pipe, args=(read_fd, stream, encoding),
-        kwargs={"transcode_buffer": transcode_buffer}, daemon=True,
-    )
+    worker = threading.Thread(target=_pump_pipe, args=(read_fd, stream, encoding), daemon=True)
     worker.start()
     threads.append(worker)
     return write_fd
@@ -199,10 +199,16 @@ def _is_file(path):
         return False
 
 
-def _is_valid_install(game):
+def _is_managed_install(game):
     data = game / (GAME_NAME + "_Data")
     return (_is_file(game / (GAME_NAME + ".exe"))
             and _is_file(data / "Managed/Assembly-CSharp.dll"))
+
+
+def _is_valid_install(game):
+    data = game / (GAME_NAME + "_Data")
+    return (_is_managed_install(game)
+            and _is_file(data / "Plugins/x86_64/CrusaderDE.dll"))
 
 
 def _steam_registry_roots():
@@ -267,13 +273,16 @@ def _iter_libraries():
 
 def find_game():
     first = None
+    partial = None
     for library in _iter_libraries():
         candidate = library / "steamapps/common" / GAME_NAME
         if first is None:
             first = candidate
         if _is_valid_install(candidate):
             return candidate
-    return first
+        if partial is None and _is_managed_install(candidate):
+            partial = candidate
+    return partial if partial is not None else first
 
 
 def default_profile():
