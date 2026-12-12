@@ -273,6 +273,9 @@ internal static class ForwardPadControlTests
         var report = ForwardPadSupply.TopUpStone(port, 15, true);
         Require(report.Funded && report.After.Stone >= 15, "Expected stone top-up to reach 15.");
         Require(report.QuietAfterSupply, "Expected quiet stock wait after top-up.");
+        Require(report.BeforeQuietWait != null && report.AfterClear.Tick <= report.BeforeQuietWait.Tick
+            && report.After.Tick - report.BeforeQuietWait.Tick >= 192,
+            "Expected BeforeQuietWait recorded before the 192-frame quiet wait.");
         Require(ForwardPadControl.IsTopUpFunded(report, 15), "Expected real top-up transition to pass IsTopUpFunded.");
     }
 
@@ -325,11 +328,27 @@ internal static class ForwardPadControlTests
             StoneBuyOrders = 4,
             Before = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 530, Tick = 530 },
             AfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532, Tick = 532 },
-            AfterClear = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 15, Clock = 536, Tick = 550 },
+            AfterClear = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 536, Tick = 580 },
+            BeforeQuietWait = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 536, Tick = 580 },
             After = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 542, Tick = 780 }
         };
         Require(ForwardPadControl.IsTopUpFunded(valid, 25),
             "Funded stone top-up with positive stone gain, ordered stages, buy orders, and clock/tick advance must pass.");
+
+        var missingBeforeQuiet = new SupplyReport {
+            TargetStone = 25,
+            Funded = true,
+            FundedStone = true,
+            QuietAfterSupply = true,
+            StoneBuyOrders = 4,
+            Before = valid.Before,
+            AfterMarket = valid.AfterMarket,
+            AfterClear = valid.AfterClear,
+            BeforeQuietWait = null,
+            After = valid.After
+        };
+        Require(!ForwardPadControl.IsTopUpFunded(missingBeforeQuiet, 25),
+            "Top-up missing BeforeQuietWait stage snapshot must fail IsTopUpFunded.");
 
         var zeroFrame = new SupplyReport {
             TargetStone = 25,
@@ -340,6 +359,7 @@ internal static class ForwardPadControlTests
             Before = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 530, Tick = 530 },
             AfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532, Tick = 530 },
             AfterClear = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 15, Clock = 536, Tick = 530 },
+            BeforeQuietWait = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 538, Tick = 530 },
             After = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 542, Tick = 530 }
         };
         Require(!ForwardPadControl.IsTopUpFunded(zeroFrame, 25),
@@ -353,7 +373,8 @@ internal static class ForwardPadControlTests
             StoneBuyOrders = 0,
             Before = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 530, Tick = 530 },
             AfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532, Tick = 532 },
-            AfterClear = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 15, Clock = 536, Tick = 550 },
+            AfterClear = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 15, Clock = 536, Tick = 580 },
+            BeforeQuietWait = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 538, Tick = 580 },
             After = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 542, Tick = 780 }
         };
         Require(!ForwardPadControl.IsTopUpFunded(zeroBuys, 25),
@@ -369,10 +390,11 @@ internal static class ForwardPadControlTests
             FundedWood = true,
             FundedStone = false,
             Funded = false,
-            Before = new StockSnapshot { Gold = 10000, Wood = 192, Stone = 0, Clock = 450 },
-            AfterMarket = new StockSnapshot { Gold = 10000, Wood = 187, Stone = 0, Clock = 462 },
-            AfterClear = new StockSnapshot { Gold = 10000, Wood = 35, Stone = 0, Clock = 474 },
-            After = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 500 }
+            Before = new StockSnapshot { Gold = 10000, Wood = 192, Stone = 0, Clock = 450, Tick = 450 },
+            AfterMarket = new StockSnapshot { Gold = 10000, Wood = 187, Stone = 0, Clock = 462, Tick = 474 },
+            AfterClear = new StockSnapshot { Gold = 10000, Wood = 35, Stone = 0, Clock = 474, Tick = 510 },
+            BeforeQuietWait = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 490, Tick = 558 },
+            After = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Clock = 500, Tick = 750 }
         };
         var nearTowerDenied = ForwardPadControl.CanAttemptNearTower(underfundedStone, underfundedStone.After);
         Require(!nearTowerDenied.Allowed && nearTowerDenied.Code == GateCodes.SupplyUnfunded
@@ -389,10 +411,11 @@ internal static class ForwardPadControlTests
             FundedWood = true,
             FundedStone = true,
             Funded = true,
-            Before = new StockSnapshot { Gold = 10000, Wood = 192, Stone = 0, Clock = 450 },
-            AfterMarket = new StockSnapshot { Gold = 10000, Wood = 187, Stone = 0, Clock = 462 },
-            AfterClear = new StockSnapshot { Gold = 10000, Wood = 35, Stone = 0, Clock = 474 },
-            After = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500 }
+            Before = new StockSnapshot { Gold = 10000, Wood = 192, Stone = 0, Clock = 450, Tick = 450 },
+            AfterMarket = new StockSnapshot { Gold = 10000, Wood = 187, Stone = 0, Clock = 462, Tick = 474 },
+            AfterClear = new StockSnapshot { Gold = 10000, Wood = 35, Stone = 0, Clock = 474, Tick = 510 },
+            BeforeQuietWait = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 490, Tick = 582 },
+            After = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 30, Clock = 500, Tick = 774 }
         };
         var nearTowerAllowed = ForwardPadControl.CanAttemptNearTower(fullyFunded, fullyFunded.After);
         Require(nearTowerAllowed.Allowed && nearTowerAllowed.Code == null && nearTowerAllowed.Reason == null,
@@ -408,13 +431,14 @@ internal static class ForwardPadControlTests
             Before = fullyFunded.Before,
             AfterMarket = null,
             AfterClear = fullyFunded.AfterClear,
+            BeforeQuietWait = fullyFunded.BeforeQuietWait,
             After = fullyFunded.After
         };
         var missingStageDecision = ForwardPadControl.CanAttemptNearTower(missingMarketStage, fullyFunded.After);
         Require(!missingStageDecision.Allowed && missingStageDecision.Code == GateCodes.SupplyUnfunded,
             "Near tower must fail if supply report is missing AfterMarket stage snapshot.");
 
-        var belowTargetCurrent = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 25, Clock = 520 };
+        var belowTargetCurrent = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 25, Clock = 520, Tick = 780 };
         var belowTargetDecision = ForwardPadControl.CanAttemptNearTower(fullyFunded, belowTargetCurrent);
         Require(!belowTargetDecision.Allowed && belowTargetDecision.Code == GateCodes.SupplyUnfunded
             && belowTargetDecision.Reason.Contains("stone"),

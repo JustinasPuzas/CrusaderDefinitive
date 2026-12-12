@@ -99,7 +99,7 @@ internal sealed class SupplyReport
     public int UnusedSellOrders, WoodSellOrders, StoneBuyOrders, WoodBuyOrders;
     public Dictionary<string, int> ClearedGoods = new Dictionary<string, int>();
     public List<string> StalledGoods = new List<string>();
-    public StockSnapshot Before, AfterMarket, AfterClear, After;
+    public StockSnapshot Before, AfterMarket, AfterClear, BeforeQuietWait, After;
     public string FailureReason;
 }
 
@@ -128,6 +128,7 @@ internal static class ForwardPadSupply
             report.MarketPlaced = report.Before.GotMarket;
             report.AfterMarket = report.Before;
             report.AfterClear = report.Before;
+            report.BeforeQuietWait = report.Before;
             report.After = report.Before;
             report.QuietAfterSupply = true;
             report.FundedStone = true;
@@ -141,6 +142,7 @@ internal static class ForwardPadSupply
         report.AfterMarket = port.ReadStock();
         if (!report.MarketPlaced) {
             report.AfterClear = report.AfterMarket;
+            report.BeforeQuietWait = report.AfterMarket;
             report.After = report.AfterMarket;
             report.FailureReason = "market placement failed before stone supply";
             return report;
@@ -168,6 +170,7 @@ internal static class ForwardPadSupply
         if (port.ReadStock().Wood < minWood)
             BuyUntil(port, StockpileGoods.WoodPlanks, minWood, report, false);
 
+        report.BeforeQuietWait = port.ReadStock();
         report.QuietAfterSupply = port.WaitForQuietStock();
         report.After = port.ReadStock();
         report.FundedStone = report.After.Stone >= targetStone;
@@ -203,6 +206,7 @@ internal static class ForwardPadSupply
             report.MarketPlaced = marketAlreadyPlaced || report.Before.GotMarket;
             report.AfterMarket = report.Before;
             report.AfterClear = report.Before;
+            report.BeforeQuietWait = report.Before;
             report.After = report.Before;
             report.QuietAfterSupply = true;
             report.FundedStone = true;
@@ -216,6 +220,7 @@ internal static class ForwardPadSupply
         report.AfterMarket = port.ReadStock();
         if (!report.MarketPlaced) {
             report.AfterClear = report.AfterMarket;
+            report.BeforeQuietWait = report.AfterMarket;
             report.After = report.AfterMarket;
             report.FailureReason = "market unavailable for stone top-up";
             return report;
@@ -235,6 +240,7 @@ internal static class ForwardPadSupply
         }
         if (report.AfterClear == null) report.AfterClear = port.ReadStock();
 
+        report.BeforeQuietWait = port.ReadStock();
         report.QuietAfterSupply = port.WaitForQuietStock();
         report.After = port.ReadStock();
         report.FundedStone = report.After.Stone >= requiredStone;
@@ -449,13 +455,16 @@ internal static class ForwardPadControl
             report.Before != null &&
             report.AfterMarket != null &&
             report.AfterClear != null &&
+            report.BeforeQuietWait != null &&
             report.After != null &&
             report.Before.Clock <= report.AfterMarket.Clock &&
             report.AfterMarket.Clock <= report.AfterClear.Clock &&
-            report.AfterClear.Clock <= report.After.Clock &&
+            report.AfterClear.Clock <= report.BeforeQuietWait.Clock &&
+            report.BeforeQuietWait.Clock <= report.After.Clock &&
             report.Before.Tick <= report.AfterMarket.Tick &&
             report.AfterMarket.Tick <= report.AfterClear.Tick &&
-            report.AfterClear.Tick <= report.After.Tick;
+            report.AfterClear.Tick <= report.BeforeQuietWait.Tick &&
+            report.BeforeQuietWait.Tick <= report.After.Tick;
     }
 
     internal static bool IsTopUpFunded(SupplyReport topUp, int requiredStone)

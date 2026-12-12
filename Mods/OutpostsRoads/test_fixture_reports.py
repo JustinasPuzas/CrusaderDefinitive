@@ -43,12 +43,13 @@ def stock(gold=100, wood=50, stone=40, clock=300, tick=None, got_market=True, **
 
 def supply_record(*, target_stone=30, min_wood=30, market_required=True, market_placed=True,
                   funded_stone=True, funded_wood=True, funded=True, quiet=True,
-                  before=None, after_market=None, after_clear=None, after=None,
+                  before=None, after_market=None, after_clear=None, before_quiet=None, after=None,
                   unused_sells=0, wood_sells=2, stone_buys=6, wood_buys=0,
                   failure_reason=None, **extra):
     before = before if before is not None else stock(gold=10000, wood=55, stone=0, clock=250, tick=250, got_market=False)
     after_market = after_market if after_market is not None else stock(gold=10000, wood=50, stone=0, clock=274, tick=274, got_market=True)
     after_clear = after_clear if after_clear is not None else stock(gold=10000, wood=35, stone=0, clock=298, tick=298, got_market=True)
+    before_quiet = before_quiet if before_quiet is not None else stock(gold=10200, wood=35, stone=30, clock=400, tick=400, got_market=True)
     after = after if after is not None else stock(gold=10200, wood=35, stone=30, clock=600, tick=600, got_market=True)
     rec = {
         "TargetStone": target_stone,
@@ -70,6 +71,7 @@ def supply_record(*, target_stone=30, min_wood=30, market_required=True, market_
         "Before": before,
         "AfterMarket": after_market,
         "AfterClear": after_clear,
+        "BeforeQuietWait": before_quiet,
         "After": after,
         "FailureReason": failure_reason,
     }
@@ -101,15 +103,18 @@ def market_placement(seat, request_tick=262, clock=262, building_id=10):
 
 def top_up_record(*, target_stone=25, funded_stone=True, funded_wood=True, funded=True, quiet=True,
                   before_stone=5, after_stone=25, start_clock=670, end_clock=920,
-                  after_market_clock=None, after_clear_clock=None,
+                  after_market_clock=None, after_clear_clock=None, before_quiet_clock=None,
                   start_tick=None, end_tick=None, after_market_tick=None, after_clear_tick=None,
-                  stone_buys=4, failure_reason=None, **extra):
-    am_clk = start_clock if after_market_clock is None else after_market_clock
-    ac_clk = start_clock if after_clear_clock is None else after_clear_clock
+                  before_quiet_tick=None, stone_buys=4, failure_reason=None, **extra):
     st_t = start_clock if start_tick is None else start_tick
     et_t = end_clock if end_tick is None else end_tick
-    am_t = am_clk if after_market_tick is None else after_market_tick
-    ac_t = ac_clk if after_clear_tick is None else after_clear_tick
+    am_clk = start_clock if after_market_clock is None else after_market_clock
+    am_t = st_t if after_market_tick is None else after_market_tick
+    default_buy_frames = max(stone_buys, 1) * 12
+    ac_t = min(am_t + default_buy_frames, et_t) if after_clear_tick is None else after_clear_tick
+    ac_clk = min(am_clk + default_buy_frames, end_clock) if after_clear_clock is None else after_clear_clock
+    bq_t = ac_t if before_quiet_tick is None else before_quiet_tick
+    bq_clk = ac_clk if before_quiet_clock is None else before_quiet_clock
     return supply_record(
         target_stone=target_stone,
         min_wood=0,
@@ -121,7 +126,8 @@ def top_up_record(*, target_stone=25, funded_stone=True, funded_wood=True, funde
         quiet=quiet,
         before=stock(gold=9000, wood=32, stone=before_stone, clock=start_clock, tick=st_t, got_market=True),
         after_market=stock(gold=9000, wood=32, stone=before_stone, clock=am_clk, tick=am_t, got_market=True),
-        after_clear=stock(gold=9000, wood=32, stone=before_stone, clock=ac_clk, tick=ac_t, got_market=True),
+        after_clear=stock(gold=8900, wood=32, stone=after_stone, clock=ac_clk, tick=ac_t, got_market=True),
+        before_quiet=stock(gold=8900, wood=32, stone=after_stone, clock=bq_clk, tick=bq_t, got_market=True),
         after=stock(gold=8900, wood=32, stone=after_stone, clock=end_clock, tick=et_t, got_market=True),
         unused_sells=0,
         wood_sells=0,
@@ -805,27 +811,30 @@ class PairReports(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "top-up|precede"):
             read_results(self.folder)
 
-        # Real funded top-up transition preceding forward-hovel must pass and preserve all 4 stage clocks/ticks in result.json.
+        # Real funded top-up transition preceding forward-hovel must pass and preserve all 5 stage clocks/ticks in result.json.
         valid_topup = {
             **base,
             "towerTopUp": top_up_record(
-                start_clock=670, after_market_clock=672, after_clear_clock=680, end_clock=920,
-                start_tick=670, after_market_tick=672, after_clear_tick=680, end_tick=920,
+                start_clock=670, after_market_clock=670, after_clear_clock=718, before_quiet_clock=718, end_clock=920,
+                start_tick=670, after_market_tick=670, after_clear_tick=718, before_quiet_tick=718, end_tick=920,
             ),
         }
         save_json(path, valid_topup)
         result = read_results(self.folder)
         self.assertEqual(result[0]["forward"]["tower"], "accepted at matched debit")
         self.assertEqual(result[0]["towerTopUp"]["clockBefore"], 670)
-        self.assertEqual(result[0]["towerTopUp"]["clockAfterMarket"], 672)
-        self.assertEqual(result[0]["towerTopUp"]["clockAfterClear"], 680)
+        self.assertEqual(result[0]["towerTopUp"]["clockAfterMarket"], 670)
+        self.assertEqual(result[0]["towerTopUp"]["clockAfterClear"], 718)
+        self.assertEqual(result[0]["towerTopUp"]["clockBeforeQuietWait"], 718)
         self.assertEqual(result[0]["towerTopUp"]["clockAfter"], 920)
         self.assertEqual(result[0]["towerTopUp"]["tickBefore"], 670)
+        self.assertEqual(result[0]["towerTopUp"]["tickAfterClear"], 718)
+        self.assertEqual(result[0]["towerTopUp"]["tickBeforeQuietWait"], 718)
         self.assertEqual(result[0]["towerTopUp"]["tickAfter"], 920)
         self.assertEqual(result[0]["towerTopUp"]["stoneBefore"], 5)
         self.assertEqual(result[0]["towerTopUp"]["stoneAfter"], 25)
 
-        # Failed non-quiet top-up (WaitForQuietStock ran 40*64=2560 frames + 4*12=48 buys) with gated forward orders is preserved.
+        # Failed non-quiet top-up (4*12=48 buys + WaitForQuietStock 40*64=2560 frames) with gated forward orders is preserved.
         failed_topup = read_json(path)
         failed_topup["quietStock"] = False
         failed_topup["finalTick"] = 3400
@@ -836,12 +845,14 @@ class PairReports(unittest.TestCase):
             quiet=False,
             after_stone=5,
             start_clock=670,
-            after_market_clock=672,
-            after_clear_clock=680,
+            after_market_clock=670,
+            after_clear_clock=718,
+            before_quiet_clock=718,
             end_clock=3300,
             start_tick=670,
-            after_market_tick=672,
-            after_clear_tick=680,
+            after_market_tick=670,
+            after_clear_tick=718,
+            before_quiet_tick=718,
             end_tick=3300,
             failure_reason="stocks did not stabilize after stone top-up",
         )
@@ -867,8 +878,9 @@ class PairReports(unittest.TestCase):
         self.assertIn("towerTopUp", inconclusive[0])
         self.assertFalse(inconclusive[0]["towerTopUp"]["funded"])
         self.assertEqual(inconclusive[0]["towerTopUp"]["clockBefore"], 670)
-        self.assertEqual(inconclusive[0]["towerTopUp"]["clockAfterMarket"], 672)
-        self.assertEqual(inconclusive[0]["towerTopUp"]["clockAfterClear"], 680)
+        self.assertEqual(inconclusive[0]["towerTopUp"]["clockAfterMarket"], 670)
+        self.assertEqual(inconclusive[0]["towerTopUp"]["clockAfterClear"], 718)
+        self.assertEqual(inconclusive[0]["towerTopUp"]["clockBeforeQuietWait"], 718)
         self.assertEqual(inconclusive[0]["towerTopUp"]["clockAfter"], 3300)
 
     def test_submitted_record_completeness_boolean_state_and_bounded_failed_supply(self):
@@ -1004,13 +1016,18 @@ class PairReports(unittest.TestCase):
             "Building": stockpile_b,
             "Footprint": [[355, 398]],
         }
-        # Insert after the supply market placement (index 0).
+        # Insert after the supply market placement (index 0) and set matching stockpile fallback flags.
+        payload["supply"]["UsedAdjacentStockpileFallback"] = True
+        payload["supply"]["AdjacentStockpilePlaced"] = True
         payload["placements"] = [payload["placements"][0], failed_attempt, succeeded_attempt, *payload["placements"][1:]]
         payload["buildings"] = [stockpile_b, *payload["buildings"]]
         replica["buildings"] = [stockpile_b, *replica["buildings"]]
         save_json(path, payload)
         save_json(replica_path, replica)
-        self.assertEqual(read_results(self.folder)[0]["forward"]["tower"], "accepted at matched debit")
+        fb_res = read_results(self.folder)
+        self.assertEqual(fb_res[0]["forward"]["tower"], "accepted at matched debit")
+        self.assertTrue(fb_res[0]["supply"]["usedAdjacentStockpileFallback"])
+        self.assertTrue(fb_res[0]["supply"]["adjacentStockpilePlaced"])
 
         # Unexpected structure observed on the unsuccessful stockpile attempt must reconcile with replica.
         payload["placements"][1]["Observed"] = [{"Id": 89, "Owner": 1, "Type": 10, "X": 352, "Y": 398, "Health": 200}]
@@ -1254,6 +1271,8 @@ class PairReports(unittest.TestCase):
 
         # Two fallback submissions at the same tick 300 with overlapping clocks 300-309 and 305-314 must fail.
         overlapping = read_json(path)
+        overlapping["supply"]["UsedAdjacentStockpileFallback"] = True
+        overlapping["supply"]["AdjacentStockpilePlaced"] = True
         overlapping["placements"] = [
             original["placements"][0],
             make_fallback("supply-stockpile", [352, 398], 300, 300, 309, None),
@@ -1277,6 +1296,8 @@ class PairReports(unittest.TestCase):
             (lambda fb: fb.update({"Observed": []}), "Observed"),
         ):
             payload = read_json(path)
+            payload["supply"]["UsedAdjacentStockpileFallback"] = True
+            payload["supply"]["AdjacentStockpilePlaced"] = True
             fb = make_fallback("supply-stockpile", [355, 398], 300, 300, 312, stockpile_b)
             mutate(fb)
             payload["placements"] = [original["placements"][0], fb, *original["placements"][1:]]
@@ -1302,8 +1323,8 @@ class PairReports(unittest.TestCase):
                 p.update(gated_placement(p, "insufficient_resources", "stone top-up did not fund comparison"))
         overlapping["towerTopUp"] = top_up_record(
             funded_stone=False, funded=False, quiet=True, after_stone=5,
-            start_clock=670, after_market_clock=672, after_clear_clock=680, end_clock=920,
-            start_tick=670, after_market_tick=672, after_clear_tick=680, end_tick=920,
+            start_clock=670, after_market_clock=670, after_clear_clock=718, before_quiet_clock=718, end_clock=920,
+            start_tick=670, after_market_tick=670, after_clear_tick=718, before_quiet_tick=718, end_tick=920,
             failure_reason="native stone top-up remained at 5",
         )
         remaining = [p["Building"] for p in overlapping["placements"] if p.get("Building")]
@@ -1320,20 +1341,22 @@ class PairReports(unittest.TestCase):
             elif p["Role"] == "route-orchard":
                 shift_placement(p, 1034)
         overlapping["route"]["Samples"] = [[1110, 400, 432], [1150, 370, 430], [1214, 344, 429]]
-        overlapping["towerTopUp"]["AfterClear"] = stock(gold=9000, wood=32, stone=5, clock=10000, tick=680)
+        overlapping["towerTopUp"]["AfterClear"] = stock(gold=9000, wood=32, stone=5, clock=10000, tick=718)
         save_json(path, overlapping)
         with self.assertRaisesRegex(ValueError, "AfterClear must precede"):
             read_results(self.folder)
 
-        # Valid bounded AfterMarket and AfterClear on failed top-up preceding route-granary must pass.
-        overlapping["towerTopUp"]["AfterMarket"] = stock(gold=9000, wood=32, stone=5, clock=672, tick=672)
-        overlapping["towerTopUp"]["AfterClear"] = stock(gold=9000, wood=32, stone=5, clock=680, tick=680)
+        # Valid bounded AfterMarket, AfterClear, and BeforeQuietWait on failed top-up preceding route-granary must pass.
+        overlapping["towerTopUp"]["AfterMarket"] = stock(gold=9000, wood=32, stone=5, clock=670, tick=670)
+        overlapping["towerTopUp"]["AfterClear"] = stock(gold=9000, wood=32, stone=5, clock=718, tick=718)
+        overlapping["towerTopUp"]["BeforeQuietWait"] = stock(gold=9000, wood=32, stone=5, clock=718, tick=718)
         save_json(path, overlapping)
         result = read_results(self.folder)
         self.assertTrue(result[0]["workerRoute"])
         self.assertFalse(result[0]["towerTopUp"]["funded"])
-        self.assertEqual(result[0]["towerTopUp"]["clockAfterMarket"], 672)
-        self.assertEqual(result[0]["towerTopUp"]["clockAfterClear"], 680)
+        self.assertEqual(result[0]["towerTopUp"]["clockAfterMarket"], 670)
+        self.assertEqual(result[0]["towerTopUp"]["clockAfterClear"], 718)
+        self.assertEqual(result[0]["towerTopUp"]["clockBeforeQuietWait"], 718)
 
     def test_non_boolean_funding_and_quiet_stock_flags_are_rejected(self):
         path = self.folder / "acting-1/local-1/seat-1.json"
@@ -1527,7 +1550,14 @@ class PairReports(unittest.TestCase):
 
         # Two supply fallbacks overlapping in frames (300 -> [300..312] vs 306 -> [306..318]) must fail even with disjoint clocks.
         stockpile_b = {"Id": 88, "Owner": 1, "Type": 10, "X": 355, "Y": 398, "Health": 200}
-        overlap_fb = {**original, "placements": [
+        overlap_fb = {
+            **original,
+            "supply": {
+                **original["supply"],
+                "UsedAdjacentStockpileFallback": True,
+                "AdjacentStockpilePlaced": True,
+            },
+            "placements": [
             original["placements"][0],
             {
                 "Role": "supply-stockpile", "Name": "stockpile", "Seat": 1, "ExpectedType": 10,
@@ -1836,7 +1866,7 @@ class PairReports(unittest.TestCase):
         bad_hud_market["supply"]["AfterMarket"]["GotMarket"] = False
         save_json(path, bad_hud_market)
         save_json(replica_path, original_replica)
-        with self.assertRaisesRegex(ValueError, "GotMarket=true"):
+        with self.assertRaisesRegex(ValueError, "disagrees with AfterMarket|GotMarket=true"):
             read_results(self.folder)
 
         # Already-funded start (MarketRequired=False, MarketPlaced=False, 0 trades, no market order or building) passes cleanly.
@@ -1850,6 +1880,7 @@ class PairReports(unittest.TestCase):
             before=snap_funded,
             after_market=snap_funded,
             after_clear=snap_funded,
+            before_quiet=snap_funded,
             after=snap_funded,
             unused_sells=0,
             wood_sells=0,
@@ -1870,6 +1901,7 @@ class PairReports(unittest.TestCase):
             before=stock(gold=10000, wood=55, stone=0, clock=250, tick=250, got_market=True),
             after_market=stock(gold=10000, wood=55, stone=0, clock=250, tick=250, got_market=True),
             after_clear=stock(gold=10000, wood=35, stone=0, clock=274, tick=274, got_market=True),
+            before_quiet=stock(gold=10200, wood=35, stone=30, clock=400, tick=400, got_market=True),
             after=stock(gold=10200, wood=35, stone=30, clock=600, tick=600, got_market=True),
         )
         save_json(path, pre_existing)
@@ -1893,12 +1925,212 @@ class PairReports(unittest.TestCase):
         self.assertEqual(result[0]["forwardDetails"]["tower"]["footprintTiles"], 0)
         self.assertTrue(result[0]["forwardDetails"]["tower"]["replicaMatched"])
 
+        # Clearing only route-orchard or route-granary Footprint to [] preserves ingestion and yields workerRoute=False.
+        for route_role in ("route-orchard", "route-granary"):
+            empty_route = {**original, "placements": [dict(p) for p in original["placements"]]}
+            next(p for p in empty_route["placements"] if p["Role"] == route_role)["Footprint"] = []
+            save_json(path, empty_route)
+            route_res = read_results(self.folder)
+            self.assertEqual(route_res[0]["forward"]["tower"], "accepted at matched debit")
+            self.assertFalse(route_res[0]["workerRoute"])
+
         # Missing Footprint (None) on a placed building must still be rejected.
         null_fp = {**original, "placements": [dict(p) for p in original["placements"]]}
         next(p for p in null_fp["placements"] if p["Role"] == "forward-tower")["Footprint"] = None
         save_json(path, null_fp)
         with self.assertRaisesRegex(ValueError, "missing its Footprint list"):
             read_results(self.folder)
+
+    def test_supply_sub_window_clearing_fallback_and_quiet_wait_boundaries(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        replica_path = self.folder / "acting-1/local-2/replica.json"
+        original = read_json(path)
+        original_replica = read_json(replica_path)
+
+        # Positive check: BeforeQuietWait tick/clock preserved in result.json.
+        baseline = read_results(self.folder)
+        self.assertEqual(baseline[0]["supply"]["clockBeforeQuietWait"], 400)
+        self.assertEqual(baseline[0]["supply"]["tickBeforeQuietWait"], 400)
+
+        # 2 wood sells and 15-wood drop between equal-tick AfterMarket (274) and AfterClear (274) must fail.
+        equal_clear = read_json(path)
+        equal_clear["supply"]["AfterClear"] = {
+            **equal_clear["supply"]["AfterClear"], "Clock": 274, "Tick": 274,
+        }
+        save_json(path, equal_clear)
+        with self.assertRaisesRegex(ValueError, "clearing window.*shorter than minimum required"):
+            read_results(self.folder)
+
+        # Adjacent stockpile attempt spanning 588..600 with supply ending at 600 (overlapping quiet wait) must fail.
+        stockpile_b = {"Id": 88, "Owner": 1, "Type": 10, "X": 355, "Y": 398, "Health": 200}
+        late_fb = {
+            **original,
+            "supply": {
+                **original["supply"],
+                "UsedAdjacentStockpileFallback": True,
+                "AdjacentStockpilePlaced": True,
+            },
+            "placements": [
+                original["placements"][0],
+                {
+                    "Role": "supply-stockpile", "Name": "stockpile", "Seat": 1, "ExpectedType": 10,
+                    "Requested": [355, 398], "RequestTick": 588, "Submitted": True,
+                    "Pad": {"Blocked": 0, "Elevation": 8}, "TroopsWithin12": [],
+                    "Before": stock(gold=10200, wood=35, stone=30, clock=588, tick=588, got_market=True),
+                    "After": stock(gold=10200, wood=35, stone=30, clock=600, tick=600, got_market=True),
+                    "Observed": [stockpile_b], "Building": stockpile_b, "Footprint": [[355, 398]],
+                },
+                *original["placements"][1:],
+            ],
+            "buildings": [stockpile_b, *original["buildings"]],
+        }
+        save_json(path, late_fb)
+        save_json(replica_path, {**original_replica, "buildings": late_fb["buildings"]})
+        with self.assertRaisesRegex(ValueError, "BeforeQuietWait|frame overlap"):
+            read_results(self.folder)
+
+        # Even if BeforeQuietWait is pushed to 600 to enclose the 588..600 fallback, quiet wait becomes 0 < 192 and fails.
+        late_fb["supply"]["BeforeQuietWait"] = stock(gold=10200, wood=35, stone=30, clock=600, tick=600, got_market=True)
+        save_json(path, late_fb)
+        with self.assertRaisesRegex(ValueError, "quiet-stock wait.*shorter than minimum required"):
+            read_results(self.folder)
+
+        # Missing BeforeQuietWait snapshot on supply must fail.
+        missing_bq = {**original, "supply": {k: v for k, v in original["supply"].items() if k != "BeforeQuietWait"}}
+        save_json(path, missing_bq)
+        save_json(replica_path, original_replica)
+        with self.assertRaisesRegex(ValueError, "missing required BeforeQuietWait"):
+            read_results(self.folder)
+
+        # Funded top-up with AfterClear only 10 frames after AfterMarket (670 -> 680 < 12) must fail.
+        save_json(path, original)
+        short_top_clear = read_json(path)
+        for p in short_top_clear["placements"]:
+            if p["Role"] == "near-tower":
+                p["IdleBefore"] = {**p["IdleBefore"], "Stone": 30}
+                p["Before"] = {**p["Before"], "Stone": 30}
+                p["After"] = {**p["After"], "Stone": 5}
+            elif p["Role"] == "forward-hovel":
+                shift_placement(p, 944)
+            elif p["Role"] == "forward-tower":
+                shift_placement(p, 974)
+                p["IdleBefore"] = {**p["IdleBefore"], "Stone": 25}
+                p["Before"] = {**p["Before"], "Stone": 25}
+                p["After"] = {**p["After"], "Stone": 0}
+            elif p["Role"] == "route-granary":
+                shift_placement(p, 1004)
+            elif p["Role"] == "route-orchard":
+                shift_placement(p, 1034)
+        short_top_clear["route"]["Samples"] = [[1110, 400, 432], [1150, 370, 430], [1214, 344, 429]]
+        short_top_clear["towerTopUp"] = top_up_record(
+            start_clock=670, after_market_clock=670, after_clear_clock=680, before_quiet_clock=718, end_clock=920,
+            start_tick=670, after_market_tick=670, after_clear_tick=680, before_quiet_tick=718, end_tick=920,
+        )
+        save_json(path, short_top_clear)
+        with self.assertRaisesRegex(ValueError, "pre-AfterClear buy/clear window"):
+            read_results(self.folder)
+
+    def test_market_branch_same_frame_hud_readback_and_placement_got_market_reconciled(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        replica_path = self.folder / "acting-1/local-2/replica.json"
+        original = read_json(path)
+        original_replica = read_json(replica_path)
+
+        # Logging a successful replicated supply market order on the MarketRequired=False skip branch must fail.
+        skip_with_market = read_json(path)
+        snap_funded = stock(gold=10000, wood=55, stone=40, clock=250, tick=250, got_market=False)
+        skip_with_market["supply"] = supply_record(
+            market_required=False,
+            market_placed=False,
+            before=snap_funded,
+            after_market=stock(gold=10000, wood=50, stone=40, clock=274, tick=274, got_market=True),
+            after_clear=stock(gold=10000, wood=50, stone=40, clock=274, tick=274, got_market=True),
+            before_quiet=stock(gold=10000, wood=50, stone=40, clock=274, tick=274, got_market=True),
+            after=stock(gold=10000, wood=50, stone=40, clock=274, tick=274, got_market=True),
+            unused_sells=0, wood_sells=0, stone_buys=0, wood_buys=0,
+        )
+        save_json(path, skip_with_market)
+        with self.assertRaisesRegex(ValueError, "MarketRequired=false"):
+            read_results(self.folder)
+
+        # Market order whose After.GotMarket is False while AfterMarket.GotMarket is True on the same frame must fail.
+        mismatch_hud = {**original, "placements": [dict(p) for p in original["placements"]]}
+        mkt = next(p for p in mismatch_hud["placements"] if p["Role"] == "supply")
+        mkt["After"] = {**mkt["After"], "GotMarket": False}
+        save_json(path, mismatch_hud)
+        with self.assertRaisesRegex(ValueError, "disagrees with AfterMarket"):
+            read_results(self.folder)
+
+        # Missing or null GotMarket on a placement stock snapshot must be rejected.
+        for bad_got in ("missing", None):
+            bad_snap = {**original, "placements": [dict(p) for p in original["placements"]]}
+            fwd_tower = next(p for p in bad_snap["placements"] if p["Role"] == "forward-tower")
+            before_copy = dict(fwd_tower["Before"])
+            if bad_got == "missing":
+                before_copy.pop("GotMarket", None)
+            else:
+                before_copy["GotMarket"] = None
+            fwd_tower["Before"] = before_copy
+            save_json(path, bad_snap)
+            with self.assertRaisesRegex(ValueError, "incomplete Before stock snapshot"):
+                read_results(self.folder)
+        save_json(replica_path, original_replica)
+
+    def test_stockpile_fallback_flags_reconciled_with_attempts_and_zero_pad_path_preserved(self):
+        path = self.folder / "acting-1/local-1/seat-1.json"
+        replica_path = self.folder / "acting-1/local-2/replica.json"
+        original = read_json(path)
+        original_replica = read_json(replica_path)
+        stockpile_b = {"Id": 88, "Owner": 1, "Type": 10, "X": 355, "Y": 398, "Health": 200}
+        fb_ok = {
+            "Role": "supply-stockpile", "Name": "stockpile", "Seat": 1, "ExpectedType": 10,
+            "Requested": [355, 398], "RequestTick": 312, "Submitted": True,
+            "Pad": {"Blocked": 0, "Elevation": 8}, "TroopsWithin12": [],
+            "Before": stock(gold=10000, wood=35, stone=0, clock=312, tick=312, got_market=True),
+            "After": stock(gold=10000, wood=35, stone=0, clock=324, tick=324, got_market=True),
+            "Observed": [stockpile_b], "Building": stockpile_b, "Footprint": [[355, 398]],
+        }
+
+        # Successful replicated adjacent stockpile with both fallback flags False must fail.
+        flags_false = {
+            **original,
+            "placements": [original["placements"][0], fb_ok, *original["placements"][1:]],
+            "buildings": [stockpile_b, *original["buildings"]],
+        }
+        save_json(path, flags_false)
+        save_json(replica_path, {**original_replica, "buildings": flags_false["buildings"]})
+        with self.assertRaisesRegex(ValueError, "UsedAdjacentStockpileFallback=false"):
+            read_results(self.folder)
+
+        # UsedAdjacentStockpileFallback=True but AdjacentStockpilePlaced=False with a placed stockpile must fail.
+        flags_mismatch = {
+            **flags_false,
+            "supply": {**original["supply"], "UsedAdjacentStockpileFallback": True, "AdjacentStockpilePlaced": False},
+        }
+        save_json(path, flags_mismatch)
+        with self.assertRaisesRegex(ValueError, "AdjacentStockpilePlaced=false despite placing"):
+            read_results(self.folder)
+
+        # AdjacentStockpilePlaced=True with no placed stockpile attempt must fail.
+        phantom_placed = {
+            **original,
+            "supply": {**original["supply"], "UsedAdjacentStockpileFallback": True, "AdjacentStockpilePlaced": True},
+        }
+        save_json(path, phantom_placed)
+        save_json(replica_path, original_replica)
+        with self.assertRaisesRegex(ValueError, "without a matching successful final supply-stockpile attempt"):
+            read_results(self.folder)
+
+        # Fallback ran (UsedAdjacentStockpileFallback=True) but found no eligible clear pad (0 attempts, AdjacentStockpilePlaced=False) passes.
+        no_eligible_pad = {
+            **original,
+            "supply": {**original["supply"], "UsedAdjacentStockpileFallback": True, "AdjacentStockpilePlaced": False},
+        }
+        save_json(path, no_eligible_pad)
+        res = read_results(self.folder)
+        self.assertEqual(res[0]["forward"]["tower"], "accepted at matched debit")
+        self.assertTrue(res[0]["supply"]["usedAdjacentStockpileFallback"])
+        self.assertFalse(res[0]["supply"]["adjacentStockpilePlaced"])
 
 
 class FrozenBuild(unittest.TestCase):
