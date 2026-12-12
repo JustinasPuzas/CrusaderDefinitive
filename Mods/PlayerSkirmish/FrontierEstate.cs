@@ -22,6 +22,11 @@ public sealed unsafe partial class Captain
     private static readonly int[][] OrchardSteps = {
         new[]{0,-1,1,16}, new[]{1,0,4,64}, new[]{0,1,16,1}, new[]{-1,0,64,4}
     };
+    // Exact native mapper 72 planted apple-tree offsets within the 10x10 plot [ox..ox+9, oy..oy+9]
+    // (verified 8/8 on Crater Lake & Border Patrol: each becomes impassable with path_linkage_layer == 0).
+    private static readonly int[][] OrchardAppleTreeOffsets = {
+        new[]{1,5}, new[]{1,9}, new[]{5,1}, new[]{5,5}, new[]{5,9}, new[]{9,1}, new[]{9,5}, new[]{9,9}
+    };
 
     private bool CopperOrchardPlacement(int type) { return frontierName == "The Copper Rider" && type == 32; }
     private bool CopperInnPlacement(int type) { return frontierName == "The Copper Rider" && type == 22; }
@@ -34,17 +39,13 @@ public sealed unsafe partial class Captain
         return timeouts.TryGetValue(cell,out when) ? when : -1;
     }
 
-    private static void AddOrchardExit(Dictionary<int,int> exits,int exit,int cell,
-        Dictionary<int,int> timeouts,Func<int,int,E.LogicDebugInfo> read)
+    private static bool ReciprocalStep(E.LogicDebugInfo from,int nx,int ny,int[] step,
+        Func<int,int,E.LogicDebugInfo> read,out E.LogicDebugInfo to)
     {
-        int previous;
-        if(exits.TryGetValue(exit,out previous)) {
-            int currentTimeout=OrchardLastTimeout(timeouts,cell), previousTimeout=OrchardLastTimeout(timeouts,previous);
-            if(currentTimeout>previousTimeout || currentTimeout==previousTimeout &&
-                read(cell/GameWorld.NativeWidth,cell%GameWorld.NativeWidth).town_oasis<=
-                read(previous/GameWorld.NativeWidth,previous%GameWorld.NativeWidth).town_oasis)return;
-        }
-        exits[exit]=cell;
+        to=default(E.LogicDebugInfo);
+        if((from.path_linkage_layer & step[2])==0)return false;
+        to=read(nx,ny);
+        return (to.path_linkage_layer & step[3])!=0;
     }
 
     private bool FindCopperOrchardSite(Plan plan,List<Building> own,List<Building> world,
@@ -78,12 +79,35 @@ public sealed unsafe partial class Captain
         return px>=ox && px<ox+OrchardWidth && py>=oy && py<oy+OrchardWidth;
     }
 
+    private static bool OrchardAppleTreeContains(int siteX,int siteY,int px,int py)
+    {
+        int rx=px-(siteX-OrchardOriginOffset), ry=py-(siteY-OrchardOriginOffset);
+        return (rx==1 || rx==5 || rx==9) && (ry==1 || ry==5 || ry==9) && !(rx==1 && ry==1);
+    }
+
+    private static bool OrchardPlacementBlocks(int siteX,int siteY,int px,int py)
+    {
+        return OrchardShedContains(siteX,siteY,px,py) || OrchardAppleTreeContains(siteX,siteY,px,py);
+    }
+
     private static bool OrchardShedIntersects(int siteX,int siteY,HashSet<int> cells)
     {
         if(cells==null || cells.Count==0)return false;
         int ox=siteX-OrchardOriginOffset, oy=siteY-OrchardOriginOffset;
         for(int px=ox;px<ox+OrchardWidth;px++)for(int py=oy;py<oy+OrchardWidth;py++)
             if(GameWorld.ContainsCoordinate(px,py) && cells.Contains(OrchardCell(px,py)))return true;
+        return false;
+    }
+
+    private static bool OrchardPlacementIntersects(int siteX,int siteY,HashSet<int> cells)
+    {
+        if(OrchardShedIntersects(siteX,siteY,cells))return true;
+        if(cells==null || cells.Count==0)return false;
+        int ox=siteX-OrchardOriginOffset, oy=siteY-OrchardOriginOffset;
+        foreach(var offset in OrchardAppleTreeOffsets) {
+            int tx=ox+offset[0], ty=oy+offset[1];
+            if(GameWorld.ContainsCoordinate(tx,ty) && cells.Contains(OrchardCell(tx,ty)))return true;
+        }
         return false;
     }
 
@@ -140,7 +164,7 @@ public sealed unsafe partial class Captain
         Func<int,int,bool> eligible=(px,py)=>
             OrchardFootprintClear(px,py,read,isReserved) && WithinKeepEstate(keep,world,px,py) &&
             (allowed==null || allowed(px,py));
-        int site=SelectPostPlacementOrchard(candidates,keepSeeds,granarySeeds,workerGround,preGranaryDist,read,eligible,false,out distance);
+        int site=SelectPostPlacementOrchard(candidates,keepSeeds,granarySeeds,workerGround,preGranaryDist,read,eligible,out distance);
         if(site<0)return false;
         x=site/GameWorld.NativeWidth;
         y=site%GameWorld.NativeWidth;
@@ -171,8 +195,11 @@ public sealed unsafe partial class Captain
 
     private static bool OrchardWalkable(E.LogicDebugInfo tile,HashSet<int> openGates,HashSet<int> camps)
     {
+        // Wild forest trees with open path_linkage_layer are natively walkable (matching
+        // CastleLayers.cs ground traversal) and off-shed plot trees are cleared by mapper 72;
+        // impassable trunks (such as planted apple trees) carry path_linkage_layer == 0.
         if(tile.path_connection_layer<=0 || tile.path_linkage_layer<=0 ||
-            (tile.logic_layer&(PlannedMoatFlag|MoatFlag))!=0 || EstateTree(tile))return false;
+            (tile.logic_layer&(PlannedMoatFlag|MoatFlag))!=0)return false;
         if(openGates.Contains(tile.structure_layer))return true;
         return (tile.structure_layer==0 || camps.Contains(tile.structure_layer)) &&
             tile.height_layer==tile.default_height_layer && !TeamEnclosure.Wall(tile);
@@ -271,20 +298,6 @@ public sealed unsafe partial class Captain
         return true;
     }
 
-    private static IEnumerable<int> OrchardExits(int x,int y,Func<int,int,E.LogicDebugInfo> read,
-        HashSet<int> openGates=null,HashSet<int> camps=null)
-    {
-        int ox=x-OrchardOriginOffset, oy=y-OrchardOriginOffset;
-        for(int px=ox-1;px<=ox+OrchardWidth;px++)for(int py=oy-1;py<=oy+OrchardWidth;py++) {
-            bool outsideX=px<ox || px>=ox+OrchardWidth, outsideY=py<oy || py>=oy+OrchardWidth;
-            if(outsideX!=outsideY && GameWorld.ContainsCoordinate(px,py)) {
-                var tile=read(px,py);
-                if(openGates!=null && camps!=null ? OrchardWalkable(tile,openGates,camps) : OrchardGround(tile))
-                    yield return OrchardCell(px,py);
-            }
-        }
-    }
-
     private static HashSet<int> WorkerGroundComponent(Building keep,int radius,IList<Building> world,
         HashSet<int> openGates,HashSet<int> camps,Func<int,int,E.LogicDebugInfo> read,out HashSet<int> seeds)
     {
@@ -318,9 +331,9 @@ public sealed unsafe partial class Captain
                 foreach(var step in OrchardSteps) {
                     int nx=px+step[0], ny=py+step[1];
                     if(!GameWorld.ContainsCoordinate(nx,ny) || SupportDistance(keep.X,keep.Y,nx,ny)>radius)continue;
-                    var ground=read(nx,ny);
+                    E.LogicDebugInfo ground;
+                    if(!ReciprocalStep(via,nx,ny,step,read,out ground))continue;
                     if(!OrchardWalkable(ground,openGates,camps) || openGates.Contains(ground.structure_layer))continue;
-                    if((via.path_linkage_layer&step[2])==0 || (ground.path_linkage_layer&step[3])==0)continue;
                     int next=OrchardCell(nx,ny);
                     seeds.Add(next);
                     if(component.Add(next))queue.Enqueue(next);
@@ -335,9 +348,9 @@ public sealed unsafe partial class Captain
                 int nx=px+step[0], ny=py+step[1];
                 if(!GameWorld.ContainsCoordinate(nx,ny) || SupportDistance(keep.X,keep.Y,nx,ny)>radius)continue;
                 int next=OrchardCell(nx,ny);
-                if(component.Contains(next) || (tile.path_linkage_layer&step[2])==0)continue;
-                var neighbor=read(nx,ny);
-                if((neighbor.path_linkage_layer&step[3])==0 || !OrchardWalkable(neighbor,openGates,camps))continue;
+                if(component.Contains(next))continue;
+                E.LogicDebugInfo neighbor;
+                if(!ReciprocalStep(tile,nx,ny,step,read,out neighbor) || !OrchardWalkable(neighbor,openGates,camps))continue;
                 component.Add(next);
                 queue.Enqueue(next);
             }
@@ -357,8 +370,8 @@ public sealed unsafe partial class Captain
                     foreach(var step in OrchardSteps) {
                         int nx=px+step[0], ny=py+step[1];
                         if(!GameWorld.ContainsCoordinate(nx,ny) || SupportDistance(keep.X,keep.Y,nx,ny)>radius)continue;
-                        if(granaryTile.path_linkage_layer!=0 &&
-                            ((granaryTile.path_linkage_layer&step[2])==0 || (read(nx,ny).path_linkage_layer&step[3])==0))
+                        E.LogicDebugInfo approach;
+                        if(granaryTile.path_linkage_layer!=0 && !ReciprocalStep(granaryTile,nx,ny,step,read,out approach))
                             continue;
                         int cell=OrchardCell(nx,ny);
                         if(workerGround.Contains(cell))approaches.Add(cell);
@@ -389,8 +402,9 @@ public sealed unsafe partial class Captain
                 int nx=px+step[0], ny=py+step[1];
                 if(!GameWorld.ContainsCoordinate(nx,ny))continue;
                 int next=OrchardCell(nx,ny);
-                if(!workerGround.Contains(next) || reached.ContainsKey(next) || (tile.path_linkage_layer&step[2])==0)continue;
-                if((read(nx,ny).path_linkage_layer&step[3])==0)continue;
+                if(!workerGround.Contains(next) || reached.ContainsKey(next))continue;
+                E.LogicDebugInfo neighbor;
+                if(!ReciprocalStep(tile,nx,ny,step,read,out neighbor))continue;
                 reached.Add(next,steps+1);
                 queue.Enqueue(next);
             }
@@ -410,13 +424,13 @@ public sealed unsafe partial class Captain
         return best;
     }
 
-    private static bool ShedRingLocallyConnected(int ox,int oy,HashSet<int> workerGround,
+    private static bool BoxRingLocallyConnected(int minX,int maxX,int minY,int maxY,HashSet<int> workerGround,
         Func<int,int,E.LogicDebugInfo> read)
     {
         var ring=new HashSet<int>();
         var perimeter=new List<int>(12);
-        for(int px=ox-1;px<=ox+OrchardWidth;px++)for(int py=oy-1;py<=oy+OrchardWidth;py++) {
-            bool outX=px<ox || px>=ox+OrchardWidth, outY=py<oy || py>=oy+OrchardWidth;
+        for(int px=minX-1;px<=maxX+1;px++)for(int py=minY-1;py<=maxY+1;py++) {
+            bool outX=px<minX || px>maxX, outY=py<minY || py>maxY;
             if(!outX && !outY || !GameWorld.ContainsCoordinate(px,py))continue;
             int cell=OrchardCell(px,py);
             if(!workerGround.Contains(cell))continue;
@@ -436,8 +450,9 @@ public sealed unsafe partial class Captain
                 int nx=px+step[0], ny=py+step[1];
                 if(!GameWorld.ContainsCoordinate(nx,ny))continue;
                 int next=OrchardCell(nx,ny);
-                if(!ring.Contains(next) || seen.Contains(next) || (tile.path_linkage_layer&step[2])==0)continue;
-                if((read(nx,ny).path_linkage_layer&step[3])==0)continue;
+                if(!ring.Contains(next) || seen.Contains(next))continue;
+                E.LogicDebugInfo neighbor;
+                if(!ReciprocalStep(tile,nx,ny,step,read,out neighbor))continue;
                 seen.Add(next);
                 queue.Enqueue(next);
             }
@@ -446,33 +461,107 @@ public sealed unsafe partial class Captain
         return true;
     }
 
+    private static bool OrchardBlockedRingsConnected(int ox,int oy,HashSet<int> workerGround,
+        Func<int,int,E.LogicDebugInfo> read)
+    {
+        // The 3x3 shed [0..2, 0..2] and the 8 planted apple trees at {1,5,9}x{1,5,9}\{(1,1)} have
+        // pairwise disjoint 1-rings, so verifying each intersecting box's 1-ring guarantees that
+        // workerGround \ B remains connected without a full keep-ingress re-flood.
+        if(OrchardShedIntersects(ox+OrchardOriginOffset,oy+OrchardOriginOffset,workerGround) &&
+            !BoxRingLocallyConnected(ox,ox+OrchardWidth-1,oy,oy+OrchardWidth-1,workerGround,read))
+            return false;
+        foreach(var offset in OrchardAppleTreeOffsets) {
+            int tx=ox+offset[0], ty=oy+offset[1];
+            if(GameWorld.ContainsCoordinate(tx,ty) && workerGround.Contains(OrchardCell(tx,ty)) &&
+                !BoxRingLocallyConnected(tx,tx,ty,ty,workerGround,read))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool GranaryToOrchardDistance(HashSet<int> granarySeeds,HashSet<int> allowedGround,
+        int siteX,int siteY,bool excludeBlocked,Func<int,int,E.LogicDebugInfo> read,out int distance)
+    {
+        distance=0;
+        int ox=siteX-OrchardOriginOffset, oy=siteY-OrchardOriginOffset;
+        var postExits=new HashSet<int>();
+        for(int px=ox-1;px<=ox+OrchardWidth;px++)for(int py=oy-1;py<=oy+OrchardWidth;py++) {
+            bool outX=px<ox || px>=ox+OrchardWidth, outY=py<oy || py>=oy+OrchardWidth;
+            if(outX!=outY && GameWorld.ContainsCoordinate(px,py)) {
+                int cell=OrchardCell(px,py);
+                if(allowedGround.Contains(cell) && (!excludeBlocked || !OrchardPlacementBlocks(siteX,siteY,px,py)))
+                    postExits.Add(cell);
+            }
+        }
+        if(postExits.Count==0)return false;
+        var dist=new Dictionary<int,int>();
+        var queue=new Queue<int>();
+        foreach(int seed in granarySeeds) {
+            int sx=seed/GameWorld.NativeWidth, sy=seed%GameWorld.NativeWidth;
+            if(allowedGround.Contains(seed) && (!excludeBlocked || !OrchardPlacementBlocks(siteX,siteY,sx,sy)) &&
+                !dist.ContainsKey(seed)) {
+                dist.Add(seed,0);
+                queue.Enqueue(seed);
+            }
+        }
+        if(queue.Count==0)return false;
+        while(queue.Count>0) {
+            int current=queue.Dequeue();
+            int steps=dist[current];
+            if(postExits.Contains(current)) { distance=steps; return true; }
+            int px=current/GameWorld.NativeWidth, py=current%GameWorld.NativeWidth;
+            var tile=read(px,py);
+            foreach(var step in OrchardSteps) {
+                int nx=px+step[0], ny=py+step[1];
+                if(!GameWorld.ContainsCoordinate(nx,ny))continue;
+                if(excludeBlocked && OrchardPlacementBlocks(siteX,siteY,nx,ny))continue;
+                int next=OrchardCell(nx,ny);
+                if(!allowedGround.Contains(next) || dist.ContainsKey(next))continue;
+                E.LogicDebugInfo neighbor;
+                if(!ReciprocalStep(tile,nx,ny,step,read,out neighbor))continue;
+                dist.Add(next,steps+1);
+                queue.Enqueue(next);
+            }
+        }
+        return false;
+    }
+
     private static bool TryPostPlacementOrchardDistance(HashSet<int> keepSeeds,HashSet<int> granarySeeds,
         HashSet<int> workerGround,Dictionary<int,int> preGranaryDist,Func<int,int,E.LogicDebugInfo> read,
         int siteX,int siteY,out int distance)
     {
         distance=0;
         int ox=siteX-OrchardOriginOffset, oy=siteY-OrchardOriginOffset;
-        if(!OrchardShedIntersects(siteX,siteY,workerGround)) {
+        if(!OrchardPlacementIntersects(siteX,siteY,workerGround)) {
             int preBest=MinPreGranaryExitDistance(siteX,siteY,preGranaryDist);
             if(preBest==int.MaxValue)return false;
             distance=preBest;
             return true;
         }
-        bool touchesSeeds=OrchardShedIntersects(siteX,siteY,keepSeeds) ||
-            OrchardShedIntersects(siteX,siteY,granarySeeds);
-        if(!touchesSeeds && ShedRingLocallyConnected(ox,oy,workerGround,read)) {
+        bool touchesSeeds=OrchardPlacementIntersects(siteX,siteY,keepSeeds) ||
+            OrchardPlacementIntersects(siteX,siteY,granarySeeds);
+        if(!touchesSeeds && OrchardBlockedRingsConnected(ox,oy,workerGround,read)) {
             int preBest=MinPreGranaryExitDistance(siteX,siteY,preGranaryDist);
             if(preBest==int.MaxValue)return false;
-            distance=preBest;
-            return true;
+            bool appleCloser=false;
+            foreach(var offset in OrchardAppleTreeOffsets) {
+                int tx=ox+offset[0], ty=oy+offset[1], td;
+                if(GameWorld.ContainsCoordinate(tx,ty) &&
+                    preGranaryDist.TryGetValue(OrchardCell(tx,ty),out td) && td<preBest) {
+                    appleCloser=true;
+                    break;
+                }
+            }
+            if(!appleCloser) { distance=preBest; return true; }
+            return GranaryToOrchardDistance(granarySeeds,workerGround,siteX,siteY,true,read,out distance);
         }
-        // Exact post-placement reachability with the nine shed tiles occupied:
-        // keep ingress must still reach a valid granary approach and an orchard exit in G \ S.
+        // Exact post-placement reachability with the 3x3 shed and 8 planted apple trees blocked:
+        // keep ingress must still reach a valid granary approach and an orchard exit in G \ B.
         var postGround=new HashSet<int>();
         var queue=new Queue<int>();
         foreach(int seed in keepSeeds) {
             int sx=seed/GameWorld.NativeWidth, sy=seed%GameWorld.NativeWidth;
-            if(!OrchardShedContains(siteX,siteY,sx,sy) && postGround.Add(seed))queue.Enqueue(seed);
+            if(!OrchardPlacementBlocks(siteX,siteY,sx,sy) && postGround.Add(seed))queue.Enqueue(seed);
         }
         if(queue.Count==0)return false;
         while(queue.Count>0) {
@@ -481,54 +570,21 @@ public sealed unsafe partial class Captain
             var tile=read(px,py);
             foreach(var step in OrchardSteps) {
                 int nx=px+step[0], ny=py+step[1];
-                if(!GameWorld.ContainsCoordinate(nx,ny) || OrchardShedContains(siteX,siteY,nx,ny))continue;
+                if(!GameWorld.ContainsCoordinate(nx,ny) || OrchardPlacementBlocks(siteX,siteY,nx,ny))continue;
                 int next=OrchardCell(nx,ny);
-                if(!workerGround.Contains(next) || postGround.Contains(next) || (tile.path_linkage_layer&step[2])==0)continue;
-                if((read(nx,ny).path_linkage_layer&step[3])==0)continue;
+                if(!workerGround.Contains(next) || postGround.Contains(next))continue;
+                E.LogicDebugInfo neighbor;
+                if(!ReciprocalStep(tile,nx,ny,step,read,out neighbor))continue;
                 postGround.Add(next);
                 queue.Enqueue(next);
             }
         }
-        var postExits=new HashSet<int>();
-        for(int px=ox-1;px<=ox+OrchardWidth;px++)for(int py=oy-1;py<=oy+OrchardWidth;py++) {
-            bool outX=px<ox || px>=ox+OrchardWidth, outY=py<oy || py>=oy+OrchardWidth;
-            if(outX!=outY && GameWorld.ContainsCoordinate(px,py)) {
-                int cell=OrchardCell(px,py);
-                if(postGround.Contains(cell))postExits.Add(cell);
-            }
-        }
-        if(postExits.Count==0)return false;
-        var dist=new Dictionary<int,int>();
-        var gqueue=new Queue<int>();
-        foreach(int seed in granarySeeds) {
-            if(postGround.Contains(seed) && !dist.ContainsKey(seed)) {
-                dist.Add(seed,0);
-                gqueue.Enqueue(seed);
-            }
-        }
-        if(gqueue.Count==0)return false;
-        while(gqueue.Count>0) {
-            int current=gqueue.Dequeue();
-            int steps=dist[current];
-            if(postExits.Contains(current)) { distance=steps; return true; }
-            int px=current/GameWorld.NativeWidth, py=current%GameWorld.NativeWidth;
-            var tile=read(px,py);
-            foreach(var step in OrchardSteps) {
-                int nx=px+step[0], ny=py+step[1];
-                if(!GameWorld.ContainsCoordinate(nx,ny))continue;
-                int next=OrchardCell(nx,ny);
-                if(!postGround.Contains(next) || dist.ContainsKey(next) || (tile.path_linkage_layer&step[2])==0)continue;
-                if((read(nx,ny).path_linkage_layer&step[3])==0)continue;
-                dist.Add(next,steps+1);
-                gqueue.Enqueue(next);
-            }
-        }
-        return false;
+        return GranaryToOrchardDistance(granarySeeds,postGround,siteX,siteY,false,read,out distance);
     }
 
     private static int SelectPostPlacementOrchard(List<OrchardCandidate> candidates,HashSet<int> keepSeeds,
         HashSet<int> granarySeeds,HashSet<int> workerGround,Dictionary<int,int> preGranaryDist,
-        Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> eligible,bool allowSyntheticOutsideGround,out int distance)
+        Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> eligible,out int distance)
     {
         distance=0;
         if(candidates.Count==0)return -1;
@@ -551,10 +607,9 @@ public sealed unsafe partial class Captain
                 if(c.Timeout>bestTimeout)break;
                 if(c.Timeout==bestTimeout && c.PreDistance>bestDistance)break;
             }
-            int cx=c.Cell/GameWorld.NativeWidth, cy=c.Cell%GameWorld.NativeWidth, postDist=c.PreDistance;
+            int cx=c.Cell/GameWorld.NativeWidth, cy=c.Cell%GameWorld.NativeWidth, postDist;
             if(eligible!=null && !eligible(cx,cy))continue;
-            bool checkShed=!allowSyntheticOutsideGround || OrchardShedIntersects(cx,cy,workerGround);
-            if(checkShed && !TryPostPlacementOrchardDistance(keepSeeds,granarySeeds,workerGround,preGranaryDist,read,cx,cy,out postDist))
+            if(!TryPostPlacementOrchardDistance(keepSeeds,granarySeeds,workerGround,preGranaryDist,read,cx,cy,out postDist))
                 continue;
             if(bestSite<0 || postDist<bestDistance ||
                 postDist==bestDistance && (c.Oasis>bestOasis || c.Oasis==bestOasis && c.Cell<bestSite)) {
@@ -567,42 +622,6 @@ public sealed unsafe partial class Captain
         if(bestSite<0)return -1;
         distance=bestDistance;
         return bestSite;
-    }
-
-    private static int FindLinkedOrchard(Building keep,int radius,List<Building> granaries,IList<Building> world,
-        IEnumerable<int> closedGates,Dictionary<int,int> exits,Dictionary<int,int> timeouts,
-        Func<int,int,E.LogicDebugInfo> read,out int distance)
-    {
-        distance=0;
-        if(exits.Count==0 || keep==null)return -1;
-        HashSet<int> openGates, camps, keepSeeds;
-        WorkerRoutePassages(keep,world,closedGates,out openGates,out camps);
-        var workerGround=WorkerGroundComponent(keep,radius,world,openGates,camps,read,out keepSeeds);
-        if(workerGround.Count==0)return -1;
-        var granarySeeds=CollectGranaryApproaches(keep,radius,granaries,workerGround,read);
-        if(granarySeeds.Count==0)return -1;
-        var preGranaryDist=GranaryDistances(granarySeeds,workerGround,read);
-        if(preGranaryDist.Count==0)return -1;
-        var siteBestDist=new Dictionary<int,int>();
-        foreach(var entry in exits) {
-            int steps;
-            if(!preGranaryDist.TryGetValue(entry.Key,out steps))continue;
-            int prev;
-            if(!siteBestDist.TryGetValue(entry.Value,out prev) || steps<prev)siteBestDist[entry.Value]=steps;
-        }
-        if(siteBestDist.Count==0)return -1;
-        var candidates=new List<OrchardCandidate>(siteBestDist.Count);
-        foreach(var entry in siteBestDist) {
-            int sx=entry.Key/GameWorld.NativeWidth, sy=entry.Key%GameWorld.NativeWidth;
-            int oasis=GameWorld.ContainsCoordinate(sx,sy) ? read(sx,sy).town_oasis : 0;
-            candidates.Add(new OrchardCandidate {
-                Cell=entry.Key,
-                Timeout=OrchardLastTimeout(timeouts,entry.Key),
-                PreDistance=entry.Value,
-                Oasis=oasis
-            });
-        }
-        return SelectPostPlacementOrchard(candidates,keepSeeds,granarySeeds,workerGround,preGranaryDist,read,null,true,out distance);
     }
 
     private bool TryTimberImport(int tick, E.PlayStateReturnData* hud)
@@ -637,10 +656,16 @@ public sealed unsafe partial class Captain
 
     private bool FrontierTimberServed(E.PlayStateReturnData* hud)
     {
-        if (workforce.TimberStaffed)
-            return timberOutput.Delivered && (!timberOutput.Stalled(hud->game_time) || hud->resources[2] >= 40);
-        return Count(counts,26)>0 && WorkforceBudget.PaidSupply(hud->game_time,previousWoodBuy,lastWoodBuy,
-            hud->gold,hud->resources[2],16);
+        return TimberSupplyServed(workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),
+            Count(counts,26)>0,hud->game_time,previousWoodBuy,lastWoodBuy,hud->gold,hud->resources[2]);
+    }
+
+    private static bool TimberSupplyServed(bool timberStaffed,bool delivered,bool stalled,bool hasMarket,
+        int clock,int previousBuy,int lastBuy,int gold,int wood)
+    {
+        if (timberStaffed)
+            return delivered && (!stalled || wood >= 40);
+        return hasMarket && WorkforceBudget.PaidSupply(clock,previousBuy,lastBuy,gold,wood,16);
     }
 
     private bool FrontierFoodServed(E.PlayStateReturnData* hud)

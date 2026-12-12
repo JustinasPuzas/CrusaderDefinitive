@@ -341,11 +341,26 @@ public sealed unsafe partial class Captain
         return population>=(first?22:55) && gold>=(first?250:600) && wood>=20;
     }
 
+    private static bool CopperTimberBuildAllowed(string lord,int type,bool firstInn,
+        bool timberDelivered,bool timberStalled,bool latePeace,int wood)
+    {
+        if(lord!="The Copper Rider" || !timberDelivered || (!timberStalled && !latePeace))return true;
+        // Core and low-wood opening structures (<=6 wood, barracks 0 wood) plus the first inn
+        // stay unblocked; defer 20-wood non-core expansion until wood >= 60 so spending never
+        // drops stock below FrontierTimberServed's 40-wood floor during a stall or before the bell.
+        if(type==3 || type==Hovel || type==9 || type==10 || type==11 || type==19 || type==26 ||
+            type==32 || (type==22 && firstInn))return true;
+        return wood>=60;
+    }
+
     private bool FrontierBuildAllowed(Plan plan,E.PlayStateReturnData* hud)
     {
         if(!FrontierEconomyActive) return true;
         if(plan.Goal==0) return false;
         if(closeWorkforceThreat>=7 && (plan.Type==8 || plan.Type==108) && Count(counts,plan.Type)==0)return true;
+        bool latePeace=peaceActive && peaceEndClock>hud->game_time && peaceEndClock-hud->game_time<=6000;
+        if(!CopperTimberBuildAllowed(frontierName,plan.Type,Count(counts,22)==0,
+            timberOutput.Delivered,timberOutput.Stalled(hud->game_time),latePeace,hud->resources[2]))return false;
         if(plan.Type==22) {
             if(!InnResourcesReady(Count(counts,22)==0,hud->population,hud->gold,hud->resources[2]))return false;
         }
@@ -435,6 +450,20 @@ public sealed unsafe partial class Captain
             gold>FrontierBreadBudget(lord,food,population);
     }
 
+    private static bool ShouldBuyFrontierWood(string lord,bool missingGranary,bool hasStockpile,
+        bool timberStaffed,bool timberDelivered,bool timberStalled,bool latePeace,int wood,int gold,int food,int population)
+    {
+        if(wood<5 && missingGranary && gold>=30)return true;
+        // Recover Copper's stockpile above FrontierTimberServed's 40-wood stall floor (with a 6-wood
+        // margin for hovels/orchards) once staffed woodcutters have delivered and either stall or enter
+        // the pre-bell window, keeping food service and the 200-gold operating cash reserve ahead of wood.
+        bool foodSafe=food>=Math.Max(25,population);
+        if(lord=="The Copper Rider" && hasStockpile && timberStaffed && timberDelivered &&
+            (timberStalled || latePeace) && foodSafe)
+            return wood<46 && gold>250;
+        return wood<15 && gold>300;
+    }
+
     private bool RunFrontierEconomy(int tick,E.PlayStateReturnData* hud)
     {
         if(!FrontierEconomyActive) return false;
@@ -447,8 +476,11 @@ public sealed unsafe partial class Captain
         // After the granary is destroyed there is nowhere to store purchased bread.
         // The replacement costs five wood. The market and stockpile can still work.
         bool missingGranary=hadGranary && Count(counts,19)==0;
-        if(wood<5 && missingGranary && gold>=30)playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
-        else if(wood<15 && gold>300)playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
+        bool latePeace=peaceActive && peaceEndClock>hud->game_time && peaceEndClock-hud->game_time<=6000;
+        if(ShouldBuyFrontierWood(frontierName,missingGranary,Count(counts,10)>0,
+            workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),latePeace,
+            wood,gold,hud->total_food,hud->population))
+            playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
         bool armed=specialty==FrontierLords.Specialty.Armour || specialty==FrontierLords.Specialty.Siege || forgingForTeam;
         for(int good=17;good<=24;good++) {
             bool crossbowSupply=good==18 || good==23;
