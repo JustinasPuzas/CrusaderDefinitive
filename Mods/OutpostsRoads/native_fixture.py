@@ -2,9 +2,10 @@
 
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,10 @@ ORCHARD_STRUCTURE_TYPE = 32
 TOWER_STRUCTURE_TYPE = 74
 TARGET_STONE = 30
 MIN_WOOD = 30
+FORWARD_HOVEL_POINT = [400, 409]
+FORWARD_TOWER_POINT = [400, 389]
+ORCHARD_PAD_POINT = [400, 432]
+PLACEMENT_ORIGIN_TOLERANCE = 5
 NATIVE_TIMEOUT = 180
 
 KIND_STRUCTURE_TYPES = {
@@ -43,32 +48,67 @@ ROLE_STRUCTURE_TYPES = {
 }
 
 
-def fixture_sources():
-    here = Path(__file__).resolve().parent
+@dataclass(frozen=True)
+class BuildPlan:
+    root: Path
+    data: Path
+    framework: Path
+    sources: tuple
+    references: tuple
+    engine: Path
+    engine_key: str
+    repo_entries: dict
+    runtime_entries: dict
+    entries: dict
+
+
+def fixture_sources(root=ROOT):
+    root = Path(root).resolve()
+    shared_rel = [path.resolve().relative_to(ROOT.resolve()) for path in api_sources(online=True)]
     return [
-        here / "ForwardPadProbe.cs",
-        here / "ForwardPadSession.cs",
-        here / "ForwardPadControl.cs",
-        ROOT / "Mods/LargeMaps/NativeMapSession.cs",
-        *api_sources(online=True),
+        root / "Mods/OutpostsRoads/ForwardPadProbe.cs",
+        root / "Mods/OutpostsRoads/ForwardPadSession.cs",
+        root / "Mods/OutpostsRoads/ForwardPadControl.cs",
+        root / "Mods/LargeMaps/NativeMapSession.cs",
+        *(root / rel for rel in shared_rel),
     ]
 
 
-def expected_inputs(data):
-    framework = framework_dir().resolve()
+def build_plan(data, root=ROOT):
+    root = Path(root).resolve()
     data = Path(data).resolve()
-    references = [
+    framework = framework_dir().resolve()
+    sources = tuple(path.resolve() for path in fixture_sources(root=root))
+    references = tuple([
         framework / "System.Web.Extensions.dll",
         *(data / "Managed" / (name + ".dll") for name in MANAGED),
+    ])
+    engine = (data / "Plugins/x86_64/CrusaderDE.dll").resolve()
+    repo_files = [
+        *sources,
+        (root / "Mods/OutpostsRoads/native_fixture.py").resolve(),
+        (root / "Shared/game.py").resolve(),
     ]
-    engine = data / "Plugins/x86_64/CrusaderDE.dll"
-    return [
-        *(path.resolve() for path in fixture_sources()),
-        Path(__file__).resolve(),
-        (ROOT / "Shared/game.py").resolve(),
-        engine,
-        *references,
-    ]
+    repo_entries = {path.relative_to(root).as_posix(): path for path in repo_files}
+    runtime_files = [engine, *references]
+    runtime_entries = {str(path): path for path in runtime_files}
+    entries = {**repo_entries, **runtime_entries}
+    return BuildPlan(
+        root=root,
+        data=data,
+        framework=framework,
+        sources=sources,
+        references=references,
+        engine=engine,
+        engine_key=str(engine),
+        repo_entries=repo_entries,
+        runtime_entries=runtime_entries,
+        entries=entries,
+    )
+
+
+def expected_inputs(data, root=ROOT):
+    return list(build_plan(data, root=root).entries.values())
 
 
 def digest(path):
@@ -80,61 +120,73 @@ def save_json(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def compile_fixture(output, data):
-    data = Path(data).resolve()
-    inputs = fixture_sources()
-    framework = framework_dir().resolve()
-    references = [framework / "System.Web.Extensions.dll",
-                  *(data / "Managed" / (name + ".dll") for name in MANAGED)]
-    engine = data / "Plugins/x86_64/CrusaderDE.dll"
+def normalize_manifest_key(key):
+    if not isinstance(key, str) or not key:
+        raise ValueError("Invalid input key in frozen build manifest.")
+    candidate = Path(key)
+    if candidate.is_absolute():
+        return str(candidate.resolve())
+    posix = PurePosixPath(key.replace("\\", "/"))
+    if posix.is_absolute() or ".." in posix.parts:
+        raise ValueError(f"Unsafe relative input key in frozen build manifest: {key!r}")
+    return posix.as_posix()
+
+
+def compile_fixture(output, data, root=ROOT):
+    plan = build_plan(data, root=root)
     exe = output / "ForwardPadProbe.exe"
-    if digest(engine) != NATIVE_SHA256:
+    if digest(plan.engine) != NATIVE_SHA256:
         raise ValueError("The fixture uses the supported DE 2.8.2 native build.")
-    tracked = expected_inputs(data)
-    before = {path: digest(path) for path in tracked}
-    cmd = [str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
-    cmd += ["/r:" + str(p) for p in references]
-    cmd += [str(p) for p in inputs]
+    before = {key: digest(path) for key, path in plan.entries.items()}
+    cmd = [str(plan.framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe)]
+    cmd += ["/r:" + str(p) for p in plan.references]
+    cmd += [str(p) for p in plan.sources]
     subprocess.run(cmd, cwd=output, check=True)
     manifest = {
-        "inputs": {str(path): sha for path, sha in before.items()},
+        "inputs": before,
         "executable": digest(exe),
     }
     save_json(output / "build.json", manifest)
-    return exe, before, data
+    tracked_paths = {path: before[key] for key, path in plan.entries.items()}
+    return exe, tracked_paths, plan.data
 
 
-def copy_frozen_fixture(source, output, data, *, expected_engine_sha=NATIVE_SHA256):
-    data = Path(data).resolve()
+def copy_frozen_fixture(source, output, data, *, expected_engine_sha=NATIVE_SHA256, root=ROOT):
+    plan = build_plan(data, root=root)
     manifest = read_json(source / "build.json")
     raw_inputs = manifest.get("inputs")
     if not isinstance(raw_inputs, dict):
         raise ValueError("Frozen build manifest is missing its inputs table.")
     inputs = {}
-    for path, sha in raw_inputs.items():
-        resolved = Path(path).resolve()
-        if resolved in inputs and inputs[resolved] != sha:
-            raise ValueError("Conflicting duplicate input paths in frozen build manifest.")
-        inputs[resolved] = sha
-    required = set(expected_inputs(data))
-    missing = sorted(str(path) for path in required - set(inputs.keys()))
+    for key, sha in raw_inputs.items():
+        normalized = normalize_manifest_key(key)
+        if normalized in inputs and inputs[normalized] != sha:
+            raise ValueError("Conflicting duplicate input keys in frozen build manifest.")
+        inputs[normalized] = sha
+    required_keys = set(plan.entries.keys())
+    missing = sorted(required_keys - set(inputs.keys()))
     if missing:
         raise ValueError("Frozen build manifest is missing required inputs: " + ", ".join(missing))
-    extra = sorted(str(path) for path in set(inputs.keys()) - required)
+    extra = sorted(set(inputs.keys()) - required_keys)
     if extra:
         raise ValueError("Frozen build manifest does not match the active runtime paths: " + ", ".join(extra))
-    engine = data / "Plugins/x86_64/CrusaderDE.dll"
-    if inputs[engine] != expected_engine_sha or digest(engine) != expected_engine_sha:
+    if inputs[plan.engine_key] != expected_engine_sha or not plan.engine.is_file() or digest(plan.engine) != expected_engine_sha:
         raise ValueError("The fixture uses the supported DE 2.8.2 native build.")
     exe = source / "ForwardPadProbe.exe"
-    if digest(exe) != manifest["executable"] or any(digest(path) != sha for path, sha in inputs.items()):
+    if not exe.is_file() or any(not path.is_file() for path in plan.entries.values()):
+        raise ValueError("A frozen executable or its input is missing.")
+    if digest(exe) != manifest["executable"] or any(
+        digest(path) != inputs[key] for key, path in plan.entries.items()
+    ):
         raise ValueError("A frozen executable or its input has changed.")
     target = output / exe.name
     shutil.copyfile(exe, target)
-    save_json(output / "build.json", manifest)
+    normalized_manifest = {"inputs": inputs, "executable": manifest["executable"]}
+    save_json(output / "build.json", normalized_manifest)
     if digest(target) != manifest["executable"]:
         raise ValueError("The staged executable differs from the frozen build.")
-    return target, inputs, data
+    tracked_paths = {path: inputs[key] for key, path in plan.entries.items()}
+    return target, tracked_paths, plan.data
 
 
 def debit(placement, start="Before", end="After"):
@@ -151,7 +203,7 @@ def valid_footprint(footprint):
         return False
     seen = set()
     for cell in footprint:
-        if not (isinstance(cell, list) and len(cell) == 2 and all(isinstance(v, int) for v in cell)):
+        if not valid_point(cell):
             return False
         seen.add((cell[0], cell[1]))
     return len(seen) == len(footprint)
@@ -159,6 +211,101 @@ def valid_footprint(footprint):
 
 def is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def valid_stock(snapshot):
+    return (
+        isinstance(snapshot, dict)
+        and all(is_int(snapshot.get(k)) for k in ("Gold", "Wood", "Stone", "Clock"))
+        and all(is_int(snapshot.get(k, 0)) for k in STOCKPILE_EXTRA_KEYS)
+    )
+
+
+def valid_point(point):
+    return isinstance(point, list) and len(point) == 2 and all(is_int(v) for v in point)
+
+
+def chebyshev(a, b):
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]))
+
+
+def footprint_matches_pad(footprint, requested, building):
+    if not (valid_footprint(footprint) and valid_point(requested) and isinstance(building, dict)):
+        return False
+    bx, by = building.get("X"), building.get("Y")
+    if not (is_int(bx) and is_int(by)):
+        return False
+    origin = [bx, by]
+    if chebyshev(origin, requested) > PLACEMENT_ORIGIN_TOLERANCE:
+        return False
+    if any(
+        chebyshev(cell, requested) > PLACEMENT_ORIGIN_TOLERANCE
+        or chebyshev(cell, origin) > PLACEMENT_ORIGIN_TOLERANCE
+        for cell in footprint
+    ):
+        return False
+    return any(chebyshev(cell, origin) <= 1 for cell in footprint)
+
+
+def surveyed_points(terrain, seat):
+    if not isinstance(terrain, dict):
+        raise ValueError(f"Invalid game-terrain.json in pair {seat}.")
+    index = seat - 1
+    points = {}
+    for role, key in (
+        ("near-hovel", "hovels"),
+        ("near-tower", "towers"),
+        ("route-granary", "granaries"),
+        ("supply", "markets"),
+    ):
+        entries = terrain.get(key)
+        if isinstance(entries, list) and len(entries) == 2 and isinstance(entries[index], dict):
+            pt = entries[index].get("Point")
+            pad = entries[index].get("Pad")
+            if valid_point(pt):
+                if not isinstance(pad, dict) or pad.get("Blocked") != 0:
+                    raise ValueError(f"Surveyed pad for {role} is blocked or missing Pad telemetry in pair {seat}.")
+                points[role] = pt
+    for role, key, fixed in (
+        ("forward-hovel", "forwardHovel", FORWARD_HOVEL_POINT),
+        ("forward-tower", "forwardTower", FORWARD_TOWER_POINT),
+        ("route-orchard", "orchardSite", ORCHARD_PAD_POINT),
+    ):
+        site = terrain.get(key)
+        if isinstance(site, dict) and valid_point(site.get("Point")):
+            if site["Point"] != fixed:
+                raise ValueError(f"Surveyed {role} point {site['Point']} differs from pinned pad {fixed}.")
+            pad = site.get("Pad")
+            if not isinstance(pad, dict) or pad.get("Blocked") != 0:
+                raise ValueError(f"Surveyed pad for {role} is blocked or missing Pad telemetry in pair {seat}.")
+            points[role] = site["Point"]
+    for required_role in (
+        "near-hovel", "near-tower", "forward-hovel", "forward-tower",
+        "route-granary", "route-orchard", "supply",
+    ):
+        if required_role not in points:
+            raise ValueError(f"Missing surveyed pad point for {required_role} in pair {seat}.")
+    for name in PLACEMENT_TYPES:
+        if chebyshev(points[f"near-{name}"], points[f"forward-{name}"]) <= PLACEMENT_ORIGIN_TOLERANCE:
+            raise ValueError(f"Surveyed near-{name} and forward-{name} pads overlap in pair {seat}.")
+    return points
+
+
+def require_precedes(earlier_label, earlier_clock, later_label, later_clock, seat,
+                     earlier_tick=None, later_tick=None):
+    if not (is_int(earlier_clock) and is_int(later_clock)):
+        raise ValueError(
+            f"Missing clock to verify {earlier_label} precedes {later_label} in pair {seat}."
+        )
+    if earlier_clock > later_clock:
+        raise ValueError(f"{earlier_label} must precede {later_label} in pair {seat}.")
+    if earlier_tick is not None or later_tick is not None:
+        if not (is_int(earlier_tick) and is_int(later_tick)):
+            raise ValueError(
+                f"Missing RequestTick to verify {earlier_label} precedes {later_label} in pair {seat}."
+            )
+        if earlier_tick >= later_tick:
+            raise ValueError(f"{earlier_label} must precede {later_label} in pair {seat}.")
 
 
 def role_structure_type(role):
@@ -190,8 +337,11 @@ def required_resource_index(placement, kind=None):
 def supply_funded_for(supply, kind):
     if not isinstance(supply, dict) or not supply.get("QuietAfterSupply"):
         return False
+    before = supply.get("Before")
     after = supply.get("After")
-    if not isinstance(after, dict):
+    if not (isinstance(before, dict) and isinstance(after, dict)
+            and is_int(before.get("Clock")) and is_int(after.get("Clock"))
+            and before["Clock"] <= after["Clock"]):
         return False
     if kind == "tower":
         target_stone = supply.get("TargetStone")
@@ -214,7 +364,7 @@ def supply_funded_for(supply, kind):
     return False
 
 
-def paid(placement, seat=None, kind=None):
+def paid(placement, seat=None, kind=None, expected_point=None):
     if not placement or placement.get("Submitted") is not True:
         return False
     pad = placement.get("Pad")
@@ -222,7 +372,11 @@ def paid(placement, seat=None, kind=None):
     before = placement.get("Before")
     after = placement.get("After")
     building = placement.get("Building")
-    if not (isinstance(pad, dict) and pad.get("Blocked") == 0 and idle and before and after and building is not None):
+    requested = placement.get("Requested")
+    if not (isinstance(pad, dict) and pad.get("Blocked") == 0 and valid_point(requested)
+            and valid_stock(idle) and valid_stock(before) and valid_stock(after) and building is not None):
+        return False
+    if expected_point is not None and requested != expected_point:
         return False
     expected_seat = seat if seat is not None else placement.get("Seat")
     if expected_seat not in (1, 2) or placement.get("Seat") != expected_seat or building.get("Owner") != expected_seat:
@@ -233,17 +387,16 @@ def paid(placement, seat=None, kind=None):
             return False
     elif building.get("Type") != placement.get("ExpectedType"):
         return False
+    observed = placement.get("Observed")
+    if not (isinstance(observed, list) and len(observed) == 1
+            and building_identity(observed[0]) == building_identity(building)):
+        return False
     cost = debit(placement)
     required_index = required_resource_index(placement, kind)
     resource_paid = cost[required_index] > 0 if required_index is not None else any(cost)
-    observed = placement.get("Observed")
-    observed_matches = observed is None or (
-        isinstance(observed, list) and len(observed) == 1
-        and building_identity(observed[0]) == building_identity(building)
-    )
     return (
-        observed_matches
-        and valid_footprint(placement.get("Footprint"))
+        footprint_matches_pad(placement.get("Footprint"), requested, building)
+        and is_int(idle.get("Clock")) and is_int(before.get("Clock")) and is_int(after.get("Clock"))
         and before["Clock"] > idle["Clock"]
         and after["Clock"] >= before["Clock"] + 6
         and debit(placement, "IdleBefore", "Before") == (0, 0, 0)
@@ -254,8 +407,9 @@ def paid(placement, seat=None, kind=None):
     )
 
 
-def assess(control, forward, seat=None, kind=None):
-    if not control or not paid(control, seat=seat, kind=kind):
+def assess(control, forward, seat=None, kind=None, expected_control_point=None,
+           expected_forward_point=None, final_buildings=None):
+    if not control or not paid(control, seat=seat, kind=kind, expected_point=expected_control_point):
         return "inconclusive: matched near-home placement or debit failed"
     cost = debit(control)
     if not forward:
@@ -265,6 +419,9 @@ def assess(control, forward, seat=None, kind=None):
     fixed_type = expected_structure_type(forward, kind) or expected_structure_type(control, kind)
     if fixed_type is not None and forward.get("ExpectedType") != fixed_type:
         return "inconclusive: forward placement type differs from expected structure"
+    requested = forward.get("Requested")
+    if not valid_point(requested) or (expected_forward_point is not None and requested != expected_forward_point):
+        return "inconclusive: forward request differs from surveyed pad"
     if forward.get("Submitted") is not True:
         gate_reason = (forward.get("GateReason") or "").lower()
         if "insufficient" in gate_reason or "fewer resources" in gate_reason:
@@ -280,7 +437,7 @@ def assess(control, forward, seat=None, kind=None):
     idle = forward.get("IdleBefore")
     before = forward.get("Before")
     after = forward.get("After")
-    if not (idle and before and after):
+    if not (valid_stock(idle) and valid_stock(before) and valid_stock(after)):
         return "inconclusive: pad was blocked or resource reading was unstable"
     if after["Clock"] < before["Clock"] + 6:
         return "inconclusive: native clock did not advance through the placement window"
@@ -290,11 +447,19 @@ def assess(control, forward, seat=None, kind=None):
             or debit(forward, "IdleBefore", "Before") != (0, 0, 0)
             or not stockpile_unchanged(idle, before)):
         return "inconclusive: pad was blocked or resource reading was unstable"
-    if paid(forward, seat=seat, kind=kind) and debit(forward) == cost:
+    observed = forward.get("Observed")
+    if not isinstance(observed, list):
+        return "inconclusive: missing placement observations"
+    if paid(forward, seat=seat, kind=kind, expected_point=expected_forward_point) and debit(forward) == cost:
         return "accepted at matched debit"
-    if (not forward.get("Observed") and forward.get("Building") is None
+    if (len(observed) == 0 and forward.get("Building") is None
             and debit(forward) == (0, 0, 0)
             and stockpile_unchanged(before, after)):
+        if final_buildings is not None and any(
+            chebyshev([b["X"], b["Y"]], requested) <= PLACEMENT_ORIGIN_TOLERANCE
+            for b in final_buildings
+        ):
+            return "inconclusive: conflicting structure present at the forward pad"
         return "rejected on this pad without debit"
     return "inconclusive: readback or debit differs from control"
 
@@ -336,7 +501,7 @@ def summarize_supply(supply):
     }
 
 
-def summarize_placement(placement, twin_buildings, seat=None, kind=None):
+def summarize_placement(placement, twin_buildings, seat=None, kind=None, expected_point=None):
     if not placement:
         return None
     building = placement.get("Building")
@@ -346,7 +511,7 @@ def summarize_placement(placement, twin_buildings, seat=None, kind=None):
     expected_seat = seat if seat is not None else placement.get("Seat")
     return {
         "role": placement["Role"],
-        "passed": paid(placement, seat=seat, kind=kind),
+        "passed": paid(placement, seat=seat, kind=kind, expected_point=expected_point),
         "submitted": bool(placement.get("Submitted")),
         "gateReason": placement.get("GateReason"),
         "building": building,
@@ -375,7 +540,12 @@ def read_json(path):
 
 
 def building_identity(building):
-    return tuple(building[key] for key in ("Id", "Owner", "Type", "X", "Y"))
+    if not isinstance(building, dict):
+        raise ValueError("Invalid building record.")
+    values = tuple(building.get(key) for key in ("Id", "Owner", "Type", "X", "Y"))
+    if not all(is_int(v) for v in values):
+        raise ValueError(f"Building record is missing integer identity fields: {building!r}")
+    return values
 
 
 def observed_route(route, orchard, granary):
@@ -410,7 +580,13 @@ def read_results(output):
         terrain = read_json(active / "game-terrain.json")
         if terrain != read_json(passive / "game-terrain.json"):
             raise ValueError(f"Independent native terrain surveys disagree in pair {seat}.")
-        twin_identities = Counter(building_identity(b) for b in twin["buildings"])
+        pad_points = surveyed_points(terrain, seat)
+        actor_buildings = row.get("buildings")
+        twin_buildings = twin.get("buildings")
+        if not isinstance(actor_buildings, list) or not isinstance(twin_buildings, list):
+            raise ValueError(f"Missing final building list in pair {seat}.")
+        actor_identities = Counter(building_identity(b) for b in actor_buildings)
+        twin_identities = Counter(building_identity(b) for b in twin_buildings)
         orders = {}
         for p in row["placements"]:
             role = p["Role"]
@@ -433,61 +609,164 @@ def read_results(output):
                         raise ValueError(
                             f"Seat {seat} placement {role} building type {building.get('Type')} does not match expected structure type {fixed_type}."
                         )
-            if building and twin_identities[building_identity(building)] == 0:
-                raise ValueError(f"Seat {seat} placement {role} missing on the other replica.")
-            for observed in p.get("Observed") or []:
-                if twin_identities[building_identity(observed)] == 0:
+            if p.get("Submitted") is True and not isinstance(p.get("Observed"), list):
+                raise ValueError(f"Seat {seat} submitted placement {role} is missing its Observed list.")
+            if role in pad_points:
+                requested = p.get("Requested")
+                if requested != pad_points[role]:
+                    raise ValueError(
+                        f"Seat {seat} placement {role} requested {requested} instead of surveyed pad {pad_points[role]}."
+                    )
+                if building is not None and chebyshev([building["X"], building["Y"]], pad_points[role]) > PLACEMENT_ORIGIN_TOLERANCE:
+                    raise ValueError(
+                        f"Seat {seat} placement {role} building origin {[building['X'], building['Y']]} exceeds surveyed pad tolerance."
+                    )
+            if building:
+                identity = building_identity(building)
+                if twin_identities[identity] == 0:
+                    raise ValueError(f"Seat {seat} placement {role} missing on the other replica.")
+                if actor_identities[identity] == 0:
+                    raise ValueError(f"Seat {seat} placement {role} missing from actor final building list.")
+            for observed in (p.get("Observed") if isinstance(p.get("Observed"), list) else []):
+                identity = building_identity(observed)
+                if role in pad_points and chebyshev([observed["X"], observed["Y"]], pad_points[role]) > PLACEMENT_ORIGIN_TOLERANCE:
+                    raise ValueError(
+                        f"Seat {seat} observed structure in {role} at {[observed['X'], observed['Y']]} exceeds surveyed pad tolerance."
+                    )
+                if twin_identities[identity] == 0:
                     raise ValueError(f"Seat {seat} observed structure in {role} missing on the other replica.")
-        if "buildings" in row:
-            actor_identities = Counter(building_identity(b) for b in row["buildings"])
-            if actor_identities != twin_identities:
-                raise ValueError(f"Final building sets disagree between replicas in pair {seat}.")
+                if actor_identities[identity] == 0:
+                    raise ValueError(f"Seat {seat} observed structure in {role} missing from actor final building list.")
+        if actor_identities != twin_identities:
+            raise ValueError(f"Final building sets disagree between replicas in pair {seat}.")
 
         raw_supply = row.get("supply")
         raw_top_up = row.get("towerTopUp")
+        any_measured_submitted = any(
+            (orders.get(f"near-{name}") and orders[f"near-{name}"].get("Submitted"))
+            or (orders.get(f"forward-{name}") and orders[f"forward-{name}"].get("Submitted"))
+            for name in PLACEMENT_TYPES
+        )
+        if any_measured_submitted and isinstance(raw_supply, dict):
+            require_precedes(
+                "Supply start",
+                (raw_supply.get("Before") or {}).get("Clock"),
+                "supply completion",
+                (raw_supply.get("After") or {}).get("Clock"),
+                seat,
+            )
         for name in PLACEMENT_TYPES:
             control = orders.get(f"near-{name}")
             forward = orders.get(f"forward-{name}")
+            control_point = pad_points[f"near-{name}"]
+            forward_point = pad_points[f"forward-{name}"]
             if ((control and control.get("Submitted")) or (forward and forward.get("Submitted"))) and not supply_funded_for(raw_supply, name):
                 resource_word = "stone" if name == "tower" else "wood"
                 raise ValueError(f"{name.capitalize()} placement was submitted without funded native {resource_word} supply in pair {seat}.")
             if control and control.get("Submitted"):
-                supply_after_clock = (raw_supply.get("After") or {}).get("Clock") if isinstance(raw_supply, dict) else None
-                ctrl_idle_clock = (control.get("IdleBefore") or {}).get("Clock")
-                if is_int(supply_after_clock) and is_int(ctrl_idle_clock) and supply_after_clock > ctrl_idle_clock:
-                    raise ValueError(f"Supply must finish before near-home {name} control in pair {seat}.")
+                supply_after_clock = (raw_supply.get("After") or {}).get("Clock")
+                ctrl_idle = control.get("IdleBefore") or {}
+                ctrl_before = control.get("Before") or {}
+                require_precedes("Supply", supply_after_clock, f"near-home {name} control", ctrl_idle.get("Clock"), seat)
+                if name == "tower":
+                    stone_target = max(raw_supply["TargetStone"], TARGET_STONE)
+                    if not (is_int(ctrl_idle.get("Stone")) and is_int(ctrl_before.get("Stone"))
+                            and ctrl_idle["Stone"] >= stone_target and ctrl_before["Stone"] >= stone_target):
+                        raise ValueError(
+                            f"Near-home tower control began below the funded stone target ({stone_target}) in pair {seat}."
+                        )
+                else:
+                    wood_target = max(raw_supply["MinWood"], MIN_WOOD)
+                    if not (is_int(ctrl_idle.get("Wood")) and is_int(ctrl_before.get("Wood"))
+                            and ctrl_idle["Wood"] >= wood_target and ctrl_before["Wood"] >= wood_target):
+                        raise ValueError(
+                            f"Near-home hovel control began below the funded wood target ({wood_target}) in pair {seat}."
+                        )
             if forward and forward.get("Submitted"):
-                if not (control and paid(control, seat=seat, kind=name)):
+                if not (control and paid(control, seat=seat, kind=name, expected_point=control_point)):
                     raise ValueError(f"Forward {name} was submitted without a passing near-home {name} control.")
-                if not (is_int(control.get("RequestTick")) and is_int(forward.get("RequestTick"))):
-                    raise ValueError(f"Missing RequestTick for near-home/forward {name} sequence check in pair {seat}.")
-                fwd_idle = forward.get("IdleBefore")
-                if control["RequestTick"] >= forward["RequestTick"] or not fwd_idle or control["After"]["Clock"] > fwd_idle["Clock"]:
-                    raise ValueError(f"Near-home {name} control must precede forward {name} in pair {seat}.")
+                fwd_idle = forward.get("IdleBefore") or {}
+                require_precedes(
+                    f"Near-home {name} control",
+                    control["After"].get("Clock"),
+                    f"forward {name}",
+                    fwd_idle.get("Clock"),
+                    seat,
+                    earlier_tick=control.get("RequestTick"),
+                    later_tick=forward.get("RequestTick"),
+                )
                 control_cost = debit(control)
                 fwd_before = forward.get("Before")
-                if not fwd_before or any(fwd_before[k] < amount for k, amount in zip(("Gold", "Wood", "Stone"), control_cost)):
+                if not valid_stock(fwd_before) or any(fwd_before[k] < amount for k, amount in zip(("Gold", "Wood", "Stone"), control_cost)):
                     raise ValueError(f"Forward {name} was submitted underfunded relative to near-home {name} cost in pair {seat}.")
                 if name == "tower" and raw_top_up is not None:
-                    if not (raw_top_up.get("Funded") and raw_top_up.get("FundedStone") and raw_top_up.get("QuietAfterSupply")):
+                    top_before = raw_top_up.get("Before") if isinstance(raw_top_up, dict) else None
+                    top_after = raw_top_up.get("After") if isinstance(raw_top_up, dict) else None
+                    if not (isinstance(raw_top_up, dict) and isinstance(top_before, dict) and isinstance(top_after, dict)
+                            and is_int(top_before.get("Stone"))
+                            and raw_top_up.get("Funded") is True and raw_top_up.get("FundedStone") is True
+                            and raw_top_up.get("QuietAfterSupply") is True
+                            and is_int(raw_top_up.get("TargetStone")) and raw_top_up["TargetStone"] >= control_cost[2]
+                            and is_int(top_after.get("Stone")) and top_after["Stone"] >= raw_top_up["TargetStone"]
+                            and top_after["Stone"] >= control_cost[2]):
                         raise ValueError(f"Forward tower was submitted after an unfunded stone top-up in pair {seat}.")
+                    require_precedes("Near-home tower control", control["After"].get("Clock"),
+                                     "stone top-up", top_before.get("Clock"), seat)
+                    require_precedes("Stone top-up start", top_before.get("Clock"),
+                                     "stone top-up completion", top_after.get("Clock"), seat)
+                    require_precedes("Stone top-up", top_after.get("Clock"),
+                                     "forward tower", fwd_idle.get("Clock"), seat)
+        if raw_top_up is not None and not (orders.get("forward-tower") and orders["forward-tower"].get("Submitted")):
+            near_tower = orders.get("near-tower")
+            top_before = raw_top_up.get("Before") if isinstance(raw_top_up, dict) else None
+            top_after = raw_top_up.get("After") if isinstance(raw_top_up, dict) else None
+            if not (isinstance(raw_top_up, dict) and isinstance(top_before, dict) and isinstance(top_after, dict)
+                    and near_tower and near_tower.get("After")):
+                raise ValueError(f"Recorded stone top-up is missing prerequisite snapshots in pair {seat}.")
+            require_precedes("Near-home tower control", near_tower["After"].get("Clock"),
+                             "stone top-up", top_before.get("Clock"), seat)
+            require_precedes("Stone top-up start", top_before.get("Clock"),
+                             "stone top-up completion", top_after.get("Clock"), seat)
+
         fwd_hovel = orders.get("forward-hovel")
         fwd_tower = orders.get("forward-tower")
         if fwd_tower and fwd_tower.get("Submitted"):
-            if not (fwd_hovel and fwd_hovel.get("Submitted")
-                    and is_int(fwd_hovel.get("RequestTick")) and is_int(fwd_tower.get("RequestTick"))):
+            if not (fwd_hovel and fwd_hovel.get("Submitted")):
                 raise ValueError(f"Forward tower requires an earlier submitted forward hovel in pair {seat}.")
-            hovel_after_clock = (fwd_hovel.get("After") or {}).get("Clock")
-            tower_idle_clock = (fwd_tower.get("IdleBefore") or {}).get("Clock")
-            if (fwd_hovel["RequestTick"] >= fwd_tower["RequestTick"]
-                    or (is_int(hovel_after_clock) and is_int(tower_idle_clock) and hovel_after_clock > tower_idle_clock)):
-                raise ValueError(f"Forward hovel must precede forward tower in pair {seat}.")
+            hovel_idle = fwd_hovel.get("IdleBefore") or {}
+            hovel_before = fwd_hovel.get("Before") or {}
+            hovel_after = fwd_hovel.get("After") or {}
+            if not (is_int(hovel_idle.get("Clock")) and is_int(hovel_before.get("Clock"))
+                    and is_int(hovel_after.get("Clock"))
+                    and hovel_before["Clock"] > hovel_idle["Clock"]
+                    and hovel_after["Clock"] >= hovel_before["Clock"] + 6):
+                raise ValueError(f"Forward hovel is missing a valid completion snapshot before forward tower in pair {seat}.")
+            tower_idle = fwd_tower.get("IdleBefore") or {}
+            require_precedes(
+                "Forward hovel",
+                hovel_after.get("Clock"),
+                "forward tower",
+                tower_idle.get("Clock"),
+                seat,
+                earlier_tick=fwd_hovel.get("RequestTick"),
+                later_tick=fwd_tower.get("RequestTick"),
+            )
 
         supply = summarize_supply(raw_supply)
-        controls = {name: summarize_placement(orders.get(f"near-{name}"), twin["buildings"], seat=seat, kind=name)
-                    for name in PLACEMENT_TYPES}
-        forward_details = {name: summarize_placement(orders.get(f"forward-{name}"), twin["buildings"], seat=seat, kind=name)
-                           for name in PLACEMENT_TYPES}
+        controls = {
+            name: summarize_placement(
+                orders.get(f"near-{name}"), twin_buildings, seat=seat, kind=name,
+                expected_point=pad_points[f"near-{name}"],
+            )
+            for name in PLACEMENT_TYPES
+        }
+        forward_details = {
+            name: summarize_placement(
+                orders.get(f"forward-{name}"), twin_buildings, seat=seat, kind=name,
+                expected_point=pad_points[f"forward-{name}"],
+            )
+            for name in PLACEMENT_TYPES
+        }
         if not row["quietStock"]:
             summaries.append({
                 "seat": seat,
@@ -505,7 +784,15 @@ def read_results(output):
                 resource_word = "stone" if name == "tower" else "wood"
                 findings[name] = f"inconclusive: native {resource_word} supply was not funded"
             else:
-                findings[name] = assess(orders.get(f"near-{name}"), orders.get(f"forward-{name}"), seat=seat, kind=name)
+                findings[name] = assess(
+                    orders.get(f"near-{name}"),
+                    orders.get(f"forward-{name}"),
+                    seat=seat,
+                    kind=name,
+                    expected_control_point=pad_points[f"near-{name}"],
+                    expected_forward_point=pad_points[f"forward-{name}"],
+                    final_buildings=twin_buildings,
+                )
         route = row["route"]
         orchard = (orders.get("route-orchard") or {}).get("Building")
         granary = (orders.get("route-granary") or {}).get("Building")
@@ -629,7 +916,11 @@ def main():
     output = args.output.resolve()
     if output.is_relative_to(game) or output.is_relative_to(default_profile().resolve()):
         parser.error("use a disposable directory outside the game and its profile")
-    if (args.run or args.preflight_only) and (not args.baseline or digest(args.baseline) != BASELINE_MAP_SHA256):
+    if (args.run or args.preflight_only) and not args.frozen_build:
+        parser.error("native execution requires --frozen-build pointing to a verified compile-only build")
+    if (args.run or args.preflight_only) and (
+        not args.baseline or not args.baseline.is_file() or digest(args.baseline) != BASELINE_MAP_SHA256
+    ):
         parser.error("pass the verified archived 4922814 forward-pad.map as --baseline")
     output.mkdir(parents=True)
     data = (game / (GAME_NAME + "_Data")).resolve()
@@ -639,6 +930,8 @@ def main():
         exe, inputs, verified_data = compile_fixture(output, data)
     if args.run or args.preflight_only:
         run_fixture(exe, output, verified_data, inputs, args.baseline.resolve(), args.preflight_only)
+    elif args.frozen_build:
+        print(f"Verified and staged frozen build without launching the simulation. Artifacts under {output}")
     else:
         print(f"Compiled without launching the simulation. Artifacts under {output}")
 
