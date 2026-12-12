@@ -35,7 +35,7 @@ public sealed unsafe partial class Captain
     private List<int[]> TowerCurtains(int[] bounds)
     {
         var result=new List<int[]>();
-        var surveyed=new HashSet<int>(MoatMasonry().Where(p=>p.Mapper==25 && !p.TowerAccess &&
+        var surveyed=new HashSet<int>(MoatMasonry().Where(p=>p.Mapper==WallMapper && !p.TowerAccess &&
             p.X>=bounds[0]-4 && p.X<=bounds[2]+4 && p.Y>=bounds[1]-4 && p.Y<=bounds[3]+4 &&
             FriendlyCourse(p.X,p.Y)).Select(p=>p.X*800+p.Y));
         for(int axis=0;axis<2;axis++) {
@@ -70,7 +70,7 @@ public sealed unsafe partial class Captain
         if(curtains.Count==0) {
             // A detached firing post leaves its physical stair side open. A
             // planned staircase alone is not evidence of a usable rear door.
-            var stair=MoatMasonry().Where(p=>p.Mapper==27 &&
+            var stair=MoatMasonry().Where(p=>p.Mapper==StairMapper &&
                 SupportDistance(p.X,p.Y,centerX,centerY)<=12 && TeamEnclosure.Stair(castleTerrain(p.X,p.Y)))
                 .OrderBy(p=>SupportDistance(p.X,p.Y,centerX,centerY)).FirstOrDefault();
             int dx=stair==null ? (home==null?centerX:home.X+3)-centerX : stair.EndX-centerX;
@@ -107,8 +107,8 @@ public sealed unsafe partial class Captain
             (tile.logic_layer&(MoatFlag|PlannedMoatFlag|0x100000|0x200000|0x80|1))!=0 ||
             tile.town_oasis>0 || tile.town_iron>0 || tile.town_stone_value>0)return false;
         foreach(var post in MoatMasonry()) {
-            if((post.Mapper==144 || post.Mapper==145) && NearGateRoad(x,y,post.X,post.Y,post.Mapper==145))return false;
-            if(post.Mapper==27 && MoatLane(x,y,post.X,post.Y,post.EndX,post.EndY,2))return false;
+            if(IsStoneGateMapper(post.Mapper) && NearGateRoad(x,y,post.X,post.Y,post.Mapper==GateEastWestMapper))return false;
+            if(post.Mapper==StairMapper && MoatLane(x,y,post.X,post.Y,post.EndX,post.EndY,2))return false;
         }
         foreach(var site in sites.Where(b=>b.Owner==seat || alliedLords.Contains(b.Owner))) {
             if(site.Id==tower.Id)continue;
@@ -123,11 +123,11 @@ public sealed unsafe partial class Captain
     {
         // Reserve enough for access and repairs; complete protective courses in
         // small paid purchases instead of waiting for a large stone surplus.
-        if(hud->resources[4]<18 || hud->total_food<25 || hud->gold<350 || frontierThreat>=5)return false;
+        if(hud->resources[GoodStone]<18 || hud->total_food<25 || hud->gold<350 || frontierThreat>=5)return false;
         var access=(curtain ?? Enumerable.Empty<Site>()).Concat(frontierEarlyPost ?? Enumerable.Empty<Site>())
             .Concat(firstCurtain ?? Enumerable.Empty<Site>()).Concat(resourceCurtain ?? Enumerable.Empty<Site>());
-        if(access.Any(p=>(p.TowerAccess || p.Mapper==27) && p.Tries<3 &&
-            (p.Mapper==27 ? !TeamEnclosure.Stair(castleTerrain(p.X,p.Y)) : !FriendlyCourse(p.X,p.Y)) &&
+        if(access.Any(p=>(p.TowerAccess || p.Mapper==StairMapper) && p.Tries<3 &&
+            (p.Mapper==StairMapper ? !TeamEnclosure.Stair(castleTerrain(p.X,p.Y)) : !FriendlyCourse(p.X,p.Y)) &&
             sites.Any(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) && SupportDistance(p.X,p.Y,b.X,b.Y)<=10)))return false;
         var towers=sites.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) && CastleHasStairs(b) &&
             !MoatMasonry().Any(p=>p.KeepPost && CastleTowerMapper(p.Mapper) && SupportDistance(p.X,p.Y,b.X,b.Y)<=4))
@@ -145,10 +145,10 @@ public sealed unsafe partial class Captain
                 // The outer course follows actual paid masonry, including the
                 // corners. A rejected first course remains eligible for retry.
                 if(depth==2 && !FriendlyCourse(innerX,innerY))continue;
-                pendingWallCourse=new Site{Mapper=25,X=x,Y=y};pendingWallDepth=depth;pendingTowerScreen=true;
+                pendingWallCourse=new Site{Mapper=WallMapper,X=x,Y=y};pendingWallDepth=depth;pendingTowerScreen=true;
                 drawing=pendingWallCourse;drawPhase=0;MouseX=x;MouseY=y;
                 LogEstateOrder(tick,hud,"wall widening",drawing.Mapper,x,y,"inner support course");
-                E.DLL_StartMapAction(drawing.Mapper);nextWidthTrial[key]=tick+1200;
+                playerOrders.BeginMapTool((Enums.eMappers)drawing.Mapper);nextWidthTrial[key]=tick+1200;
                 nextWidthSurvey=tick+60;
                 return true;
             }
@@ -204,8 +204,8 @@ public sealed unsafe partial class Captain
         // approaches and stair landings, including work assigned to a teammate.
         IEnumerable<Site> plan=(shared==null ? (IEnumerable<Site>)curtain : shared.Sites.Select(LocalSite)).Concat(previousPerimeters.SelectMany(p=>p.Sites).Select(LocalSite));
         foreach(var post in plan.Concat(frontierEarlyPost ?? Enumerable.Empty<Site>())) {
-            if((post.Mapper==144 || post.Mapper==145) && NearGateRoad(x,y,post.X,post.Y,post.Mapper==145))return false;
-            if(post.Mapper==27 && x>=Math.Min(post.X,post.EndX)-2 && x<=Math.Max(post.X,post.EndX)+2 &&
+            if(IsStoneGateMapper(post.Mapper) && NearGateRoad(x,y,post.X,post.Y,post.Mapper==GateEastWestMapper))return false;
+            if(post.Mapper==StairMapper && x>=Math.Min(post.X,post.EndX)-2 && x<=Math.Max(post.X,post.EndX)+2 &&
                 y>=Math.Min(post.Y,post.EndY)-2 && y<=Math.Max(post.Y,post.EndY)+2)return false;
             if(CastleTowerMapper(post.Mapper) && SupportDistance(x,y,post.X,post.Y)<=4)return false;
         }
@@ -225,13 +225,13 @@ public sealed unsafe partial class Captain
             pendingWallCourse=null;
             pendingTowerScreen=false;
         }
-        if(curtain.Any(s=>s.Mapper==25 && !s.TowerAccess && !OwnWall(castleTerrain(s.X,s.Y),seat) && castleTerrain(s.X,s.Y).structure_layer==0))return false;
+        if(curtain.Any(s=>s.Mapper==WallMapper && !s.TowerAccess && !OwnWall(castleTerrain(s.X,s.Y),seat) && castleTerrain(s.X,s.Y).structure_layer==0))return false;
         if(ShieldFrontierTower(tick,hud,sites))return true;
-        int stone=hud->resources[4];
+        int stone=hud->resources[GoodStone];
         if(stone<35 || hud->total_food<35 || hud->gold<650 || frontierThreat>=5 ||
             !sites.Any(b=>b.Owner==seat && TeamEnclosure.Gate(b.Type)) ||
             !sites.Any(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) && CastleHasStairs(b)))return false;
-        var line=previousPerimeters.SelectMany(p=>p.Sites).Select(LocalSite).Concat(curtain).Where(p=>p.Mapper==25 && !p.TowerAccess).GroupBy(p=>p.X*800+p.Y).Select(g=>g.First()).ToList();
+        var line=previousPerimeters.SelectMany(p=>p.Sites).Select(LocalSite).Concat(curtain).Where(p=>p.Mapper==WallMapper && !p.TowerAccess).GroupBy(p=>p.X*800+p.Y).Select(g=>g.First()).ToList();
         foreach(var p in line)p.Confirmed=OwnWall(castleTerrain(p.X,p.Y),seat);
         if(line.Count==0 || line.Count(p=>p.Confirmed)*4<line.Count*3)return false;
         var keys=new HashSet<int>(line.Select(p=>p.X*800+p.Y));
@@ -239,7 +239,7 @@ public sealed unsafe partial class Captain
         int centerY=shared==null ? home.Y : (int)shared.Keeps.Average(k=>k.Y);
         var exposed=line.Where(s=>s.Confirmed)
             .OrderBy(s=>SupportDistance(s.X,s.Y,enemy.X,enemy.Y)).ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
-        bool surplus=stone>=65 || stone>=48 && hud->gold>=1800 && Count(counts,20)>=3 &&
+        bool surplus=stone>=65 || stone>=48 && hud->gold>=1800 && Count(counts,Quarry)>=3 &&
             hud->total_food>=65 && (peaceActive || frontierThreat==0);
         // Reinforce the best exposed run before covering the quiet rear walls.
         foreach(var site in exposed)for(int depth=2;depth<=(surplus?5:2);depth++) {
@@ -254,10 +254,10 @@ public sealed unsafe partial class Captain
                 !OwnWall(castleTerrain(site.X+dy,site.Y+dx),seat) || !OwnWall(castleTerrain(site.X-dy,site.Y-dx),seat))continue;
             int id=x*800+y,until;
             if(nextWidthTrial.TryGetValue(id,out until) && tick<until || !WallCourseClear(x,y,sites))continue;
-            pendingWallDepth=depth;pendingWallCourse=new Site{X=x,Y=y,Mapper=25};
+            pendingWallDepth=depth;pendingWallCourse=new Site{X=x,Y=y,Mapper=WallMapper};
             drawing=pendingWallCourse;drawPhase=0;MouseX=x;MouseY=y;
             LogEstateOrder(tick,hud,"wall widening",drawing.Mapper,drawing.X,drawing.Y,"additional wall course");
-            E.DLL_StartMapAction(drawing.Mapper);
+            playerOrders.BeginMapTool((Enums.eMappers)drawing.Mapper);
             nextWidthTrial[id]=tick+7200;
             return true;
         }

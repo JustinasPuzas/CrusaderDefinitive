@@ -19,7 +19,7 @@ public sealed unsafe partial class Captain
 
     private List<Soldier> FreeShieldEngineers(int tick,List<Soldier> ours)
     {
-        return ours.Where(u=>u.Type==30 && EngineerAvailable(u,tick) && !IsShieldCrew(u) &&
+        return ours.Where(u=>u.Type==Engineer && EngineerAvailable(u,tick) && !IsShieldCrew(u) &&
             !assignedTowerCrew.ContainsKey(u.Serial) && !FrontierMoatReserved(u) &&
             !reliefParty.Contains(u.Serial) && !FrontierSupportReserved(u))
             .OrderBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).ToList();
@@ -30,7 +30,7 @@ public sealed unsafe partial class Captain
         FrontierShieldCrewNeeded=0;
         lastShieldCrewSurvey=tick;
         if(frontierName==null || peaceActive || home==null || enemy==null)return false;
-        var shields=ours.Where(u=>u.Owner==seat && u.Type==60).OrderBy(u=>u.Serial).ToList();
+        var shields=ours.Where(u=>u.Owner==seat && u.Type==PortableShield).OrderBy(u=>u.Serial).ToList();
         foreach(uint serial in shieldOperators.Keys.Where(id=>shields.All(u=>u.Serial!=id)).ToArray())shieldOperators.Remove(serial);
         foreach(var shield in shields) {
             if(observedShields.Add(shield.Serial)) {
@@ -46,14 +46,14 @@ public sealed unsafe partial class Captain
         if(pendingShieldBuilder!=0 && tick-pendingShieldTick>1800)pendingShieldBuilder=0;
         var field=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial) &&
             !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) && !FrontierMoatReserved(u)).ToList();
-        var pieces=ours.Where(u=>u.Type==39 || u.Type==40).ToList();
+        var pieces=ours.Where(u=>u.Type==FieldCatapult || u.Type==FieldTrebuchet).ToList();
         bool activeSiege=pieces.Any(u=>u.Distance(home.X,home.Y)>25) || frontierMarching;
-        bool arrowThreat=foes.Any(u=>(Ranged(u.Type)||u.Type==82) && u.Distance(enemy.X,enemy.Y)<90) ||
+        bool arrowThreat=foes.Any(u=>(Ranged(u.Type)||u.Type==BedouinSkirmisher) && u.Distance(enemy.X,enemy.Y)<90) ||
             sites.Any(b=>Opposes(b.Owner) && TeamEnclosure.Tower(b.Type));
         if(frontierThreat>=5 || !activeSiege || !arrowThreat || field.Count<12)return false;
         int desired=Math.Max(1,(field.Count+23)/24);
         var free=FreeShieldEngineers(tick,ours);
-        int reserve=pieces.Sum(p=>p.Type==40?3:2)+Math.Max(0,ours.Count(u=>u.Type==MountedBallista)*2-assignedTowerCrew.Count);
+        int reserve=pieces.Sum(p=>p.Type==FieldTrebuchet?3:2)+Math.Max(0,ours.Count(u=>u.Type==MountedBallista)*2-assignedTowerCrew.Count);
         int uncrewed=shields.Count(s=>!shieldOperators.ContainsKey(s.Serial));
         int missing=Math.Max(0,desired-shields.Count-(pendingShieldBuilder==0?0:1))+uncrewed;
         FrontierShieldCrewNeeded=missing==0?0:Math.Max(0,reserve+missing-free.Count);

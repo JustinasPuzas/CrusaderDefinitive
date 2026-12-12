@@ -59,10 +59,10 @@ public sealed unsafe partial class Captain
         if(previousPerimeters.Any(p=>p.Reserved(x,y)) || shared!=null && shared.Reserved(x,y) ||
             reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
         foreach(var site in masonry) {
-            int margin=CastleTowerMapper(site.Mapper)?8:site.Mapper==144 || site.Mapper==145?7:4;
-            if(SupportDistance(x,y,site.X,site.Y)<=margin || site.Mapper==27 &&
+            int margin=CastleTowerMapper(site.Mapper)?8:IsStoneGateMapper(site.Mapper)?7:4;
+            if(SupportDistance(x,y,site.X,site.Y)<=margin || site.Mapper==StairMapper &&
                 MoatLane(x,y,site.X,site.Y,site.EndX,site.EndY,4))return false;
-            if(site.Mapper==144 || site.Mapper==145) {
+            if(IsStoneGateMapper(site.Mapper)) {
                 int dx=site.X-home.X,dy=site.Y-home.Y,span=Math.Max(1,Math.Max(Math.Abs(dx),Math.Abs(dy)));
                 if(MoatLane(x,y,home.X,home.Y,site.X+dx*28/span,site.Y+dy*28/span,7))return false;
             }
@@ -134,7 +134,7 @@ public sealed unsafe partial class Captain
             .Concat(proposed.Select(p=>new[]{p.X,p.Y})))
             for(int dx=-1;dx<=1;dx++)for(int dy=-1;dy<=1;dy++)blocked.Add((patch[0]+dx)*800+patch[1]+dy);
         var forts=new HashSet<int>(buildings.Where(b=>(b.Owner==seat || alliedLords.Contains(b.Owner)) &&
-            (TeamEnclosure.Gate(b.Type) || b.Type>=40 && b.Type<=44)).Select(b=>b.Id));
+            (TeamEnclosure.Gate(b.Type) || IsKeep(b.Type))).Select(b=>b.Id));
         int left=Math.Max(1,home.X-112),right=Math.Min(798,home.X+112),top=Math.Max(1,home.Y-112),bottom=Math.Min(798,home.Y+112);
         var checkedGround=new Dictionary<int,bool>();
         Func<int,int,bool> dry=(x,y)=>{
@@ -172,7 +172,7 @@ public sealed unsafe partial class Captain
         var after=MoatDryGround(buildings,chain);
         if(chain.Any(p=>!after.Contains((p.X-3*p.OutX)*800+p.Y-3*p.OutY)))return false;
         return buildings.Where(b=>(b.Owner==seat || alliedLords.Contains(b.Owner)) && SupportDistance(b.X,b.Y,home.X,home.Y)<=100 &&
-            (TeamEnclosure.Gate(b.Type) || new[]{3,5,20,30,32,34}.Contains(b.Type)))
+            (TeamEnclosure.Gate(b.Type) || new[]{Woodcutter,IronMine,Quarry,WheatFarm,Orchard,Mill}.Contains(b.Type)))
             .All(b=>!MoatReaches(before,b) || MoatReaches(after,b));
     }
 
@@ -289,7 +289,7 @@ public sealed unsafe partial class Captain
     {
         if(markingMoat==null || OnlineBuildUp)return false;
         MouseX=markingMoat.X;MouseY=markingMoat.Y;
-        E.DLL_MapAction((int)Enums.eMappers.MAPPER_MOAT,MouseX,MouseY,0,seat,true,false,moatMarkPhase);
+        playerOrders.StepMapTool(Enums.eMappers.MAPPER_MOAT,MouseX,MouseY,moatMarkPhase);
         if(++moatMarkPhase==4) {
             markingMoat=null;moatMarkPhase=0;MouseX=MouseY=-1;
         }
@@ -303,16 +303,16 @@ public sealed unsafe partial class Captain
             !frontierMoat.Any(p=>!p.Completed && p.Attempts<4 && p.MarkAttempts<4) ||
             frontierHomeGuard.Count<12 ||
             hud->peasants_available_for_troops<3 || hud->total_food<40 || hud->gold<350)return false;
-        int engineers=Count(frontierRoster,30),crewReserve=Count(frontierRoster,MountedBallista)*2;
-        if(Count(frontierRoster,24)+Math.Max(0,engineers-crewReserve)>=3)return false;
+        int engineers=Count(frontierRoster,Engineer),crewReserve=Count(frontierRoster,MountedBallista)*2;
+        if(Count(frontierRoster,Spearman)+Math.Max(0,engineers-crewReserve)>=3)return false;
         // Engineers also dig in the supported native build. Keep two engineers
         // for each mounted ballista; those crews never join the excavation party.
-        if(Count(counts,24)>0 && engineers<crewReserve+3) {
+        if(Count(counts,EngineersGuild)>0 && engineers<crewReserve+3) {
             return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER);
         }
-        if(Count(counts,9)==0 || Count(counts,11)==0)return false;
-        if(hud->resources[(int)Enums.Goods.STORED_SPEARS]==0) {
-            if(Count(counts,26)==0)return false;
+        if(Count(counts,StoneBarracks)==0 || Count(counts,Armoury)==0)return false;
+        if(hud->resources[GoodSpears]==0) {
+            if(Count(counts,Market)==0)return false;
             return TryBuyFrontierGoods(hud,Enums.Goods.STORED_SPEARS);
         }
         return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_SPEARMAN);
@@ -349,11 +349,11 @@ public sealed unsafe partial class Captain
         if(target==null){frontierDiggers.Clear();return false;}
         var engineerReserve=new HashSet<uint>();
         foreach(var gun in ours.Where(u=>u.Type==MountedBallista))
-            engineerReserve.UnionWith(ours.Where(u=>u.Type==30 && !engineerReserve.Contains(u.Serial))
+            engineerReserve.UnionWith(ours.Where(u=>u.Type==Engineer && !engineerReserve.Contains(u.Serial))
                 .OrderBy(u=>u.Distance(gun.X,gun.Y)).ThenBy(u=>u.Serial).Take(2).Select(u=>u.Serial));
-        var diggers=ours.Where(u=>(u.Type==24 || u.Type==30 && !engineerReserve.Contains(u.Serial) && !assignedTowerCrew.ContainsKey(u.Serial) && EngineerAvailable(u,tick)) && u.Distance(home.X,home.Y)<100 && !frontierHomeGuard.Contains(u.Serial) &&
+        var diggers=ours.Where(u=>(u.Type==Spearman || u.Type==Engineer && !engineerReserve.Contains(u.Serial) && !assignedTowerCrew.ContainsKey(u.Serial) && EngineerAvailable(u,tick)) && u.Distance(home.X,home.Y)<100 && !frontierHomeGuard.Contains(u.Serial) &&
             !frontierColumn.Contains(u.Serial) && !reliefParty.Contains(u.Serial) && !FrontierSupportReserved(u) && !castleFlank.Contains(u.Serial))
-            .OrderBy(u=>u.Type==24?0:1).ThenBy(u=>u.Distance(target.X,target.Y)).ThenBy(u=>u.Serial).Take(4).ToList();
+            .OrderBy(u=>u.Type==Spearman?0:1).ThenBy(u=>u.Distance(target.X,target.Y)).ThenBy(u=>u.Serial).Take(4).ToList();
         if(diggers.Count==0)return false;
         frontierDiggers.Clear();frontierDiggers.UnionWith(diggers.Select(u=>u.Serial));
         int digX=target.X,digY=target.Y;
@@ -375,7 +375,7 @@ public sealed unsafe partial class Captain
             }
             target.MarkAttempts++;target.Next=tick+100;
             LogEstateOrder(tick,hud,"moat",(int)Enums.eMappers.MAPPER_MOAT,target.X,target.Y,"approved defensive frontage");
-            E.DLL_StartMapAction((int)Enums.eMappers.MAPPER_MOAT);
+            playerOrders.BeginMapTool(Enums.eMappers.MAPPER_MOAT);
             markingMoat=target;moatMarkPhase=0;MouseX=target.X;MouseY=target.Y;return true;
         }
         target.Attempts++;target.Next=tick+1800;nextMoatOrder=tick+1800;

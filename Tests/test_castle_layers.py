@@ -55,7 +55,7 @@ class CastleLayerRules(unittest.TestCase):
         self.assertIn("LayerGatePresent(site,buildings)", castle)
         self.assertIn("LayerGatePresent(p,buildings)", layers)
         breach = layers.split("private bool HasObservedLayerBreach", 1)[1].split("private bool LayerOptionalDefenseFunded", 1)[0]
-        self.assertIn("p.Mapper==25 && !p.TowerAccess", breach)
+        self.assertIn("p.Mapper==WallMapper && !p.TowerAccess", breach)
         self.assertIn("if(breach && name==\"barracks\")continue", layers)
         self.assertIn("service fallback", layers)
         self.assertIn("gateDiagnostics", layers)

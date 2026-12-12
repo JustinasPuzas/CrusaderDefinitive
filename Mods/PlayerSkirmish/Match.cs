@@ -94,7 +94,7 @@ public static unsafe class Match
                 captain.ObservePeaceTimer(hud->game_time, remaining);
             if (peaceMinutes > 0 && tick == 110 && !captain.SawPeaceTimer)
                 throw new InvalidDataException("The engine did not report the requested peace timer.");
-            if (tick == 110 && board.Buildings().Where(b=>b.Type>=40 && b.Type<=44).Select(b=>b.Owner).Distinct().Count()!=rivals+1)
+            if (tick == 110 && board.Buildings().Where(b=>b.Type>=(int)Enums.eStructs.STRUCT_KEEP_ONE && b.Type<=(int)Enums.eStructs.STRUCT_KEEP_FIVE).Select(b=>b.Owner).Distinct().Count()!=rivals+1)
                 throw new InvalidDataException("Missing starting keeps.");
             if(capture) {
                 captain.ObserveRecordingStep(tick,hud,board);
