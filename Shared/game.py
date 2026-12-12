@@ -253,10 +253,11 @@ def _is_managed_install(game):
             and _is_file(data / "Managed/Assembly-CSharp.dll"))
 
 
-def _is_valid_install(game):
+def _is_valid_install(game, extra_managed=()):
     data = game / (GAME_NAME + "_Data")
+    required = tuple(MANAGED) + tuple(extra_managed)
     return (_is_managed_install(game)
-            and all(_is_file(data / "Managed" / (name + ".dll")) for name in MANAGED)
+            and all(_is_file(data / "Managed" / (name + ".dll")) for name in required)
             and _is_file(data / "Plugins/x86_64/CrusaderDE.dll"))
 
 
@@ -320,14 +321,14 @@ def _iter_libraries():
         yield _LEGACY_FALLBACK
 
 
-def find_game():
+def find_game(*, extra_managed=()):
     first = None
     partial = None
     for library in _iter_libraries():
         candidate = library / "steamapps/common" / GAME_NAME
         if first is None:
             first = candidate
-        if _is_valid_install(candidate):
+        if _is_valid_install(candidate, extra_managed=extra_managed):
             return candidate
         if partial is None and _is_managed_install(candidate):
             partial = candidate

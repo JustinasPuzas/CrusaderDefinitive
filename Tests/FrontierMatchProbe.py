@@ -17,7 +17,7 @@ from Shared.game import (
     api_sources, emit_output, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
 )
 from Shared.bepinex import get_loader
-from Mods.CaptainDuel.setup import build, PLUGIN
+from Mods.CaptainDuel.setup import EXTRA_MANAGED, PLUGIN, build
 from Mods.LargeMaps.generate import generate
 
 
@@ -79,7 +79,8 @@ def main():
     work = (args.work or Path(tempfile.mkdtemp(prefix="frontier-native-probe-"))).resolve()
     work.mkdir(parents=True, exist_ok=True)
     print(work, flush=True)
-    data = find_game() / (GAME_NAME + "_Data")
+    game = find_game(extra_managed=EXTRA_MANAGED)
+    data = game / (GAME_NAME + "_Data")
     before = source_hashes()
     stage = work / "build"
     stage.mkdir()
@@ -97,7 +98,7 @@ def main():
     if args.map:
         map_path = args.map.resolve()
     else:
-        map_path, report = generate(find_game(), work / "maps", "2v4", 42, title="Frontier native test")
+        map_path, report = generate(game, work / "maps", "2v4", 42, title="Frontier native test")
         print(report, flush=True)
     modes = ("split", "all") if args.teams == "both" else (args.teams,)
     starts = (False, True) if args.prebuilt == "both" else (args.prebuilt == "on",)

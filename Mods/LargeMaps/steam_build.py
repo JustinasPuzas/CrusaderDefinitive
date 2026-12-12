@@ -15,11 +15,15 @@ from probe import compile_engine, wide_environment
 from generate import generate
 from wide_path import build_path_plan
 from Shared.catalog import custom_lords
-from Shared.game import GAME_NAME, NO_WINDOW, ROOT, find_game, framework_dir, NATIVE_SHA256, hidden_stdio
+from Shared.game import GAME_NAME, MANAGED, NO_WINDOW, ROOT, find_game, framework_dir, NATIVE_SHA256, hidden_stdio
 from Shared.bepinex import get_loader
 
 TITLE = "Six Keeps Crossing 1600"
 HERE = Path(__file__).resolve().parent
+EXTRA_MANAGED = (
+    "UnityEngine", "UnityEngine.ImageConversionModule", "UnityEngine.IMGUIModule",
+    "UnityEngine.InputLegacyModule", "com.rlabrecque.steamworks.net",
+)
 
 
 def build(game, stage, previous=None):
@@ -160,8 +164,7 @@ def add_briefing(data, stage):
 
 def compile_plugin(data, core, output, sources=None):
     refs = [core / "BepInEx.dll", core / "0Harmony.dll"]
-    refs += [data / "Managed" / (s+".dll") for s in ["Assembly-CSharp","UnityEngine",
-        "UnityEngine.CoreModule","UnityEngine.ImageConversionModule","UnityEngine.IMGUIModule","UnityEngine.InputLegacyModule","Noesis.NoesisGUI","com.rlabrecque.steamworks.net"]]
+    refs += [data / "Managed" / (s + ".dll") for s in (*MANAGED, *EXTRA_MANAGED)]
     with hidden_stdio(encoding="utf-8") as stdio:
         subprocess.run([str(framework_dir()/"csc.exe"),"/nologo","/utf8output","/target:library","/optimize+","/out:"+str(output)] +
                        ["/r:"+str(r) for r in refs] +
@@ -170,7 +173,7 @@ def compile_plugin(data, core, output, sources=None):
                        check=True, creationflags=NO_WINDOW, **stdio)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--game", type=Path)
@@ -178,9 +181,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="six-keeps-release-") as folder:
         stage = Path(folder)
-        build(args.game or find_game(), stage, args.previous)
+        build(args.game or find_game(extra_managed=EXTRA_MANAGED), stage, args.previous)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(args.output, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(stage.rglob("*")):
                 if path.is_file():
                     archive.write(path, path.relative_to(stage))
+
+
+if __name__ == "__main__":
+    main()

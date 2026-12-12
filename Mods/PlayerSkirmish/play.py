@@ -1,8 +1,7 @@
 """Run the Captain against one to three allied lords with the installed DE engine."""
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -17,6 +16,9 @@ sys.path.insert(0, str(HERE.parents[1]))
 from Shared.game import (
     ROOT, GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW,
     api_sources, emit_output, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
+)
+from Mods.PlayerSkirmish.adviser import (
+    _FG_PLAY_CMD, _FG_RESTART_CMD, _open_shared_read, _read_json_dict,
 )
 
 
@@ -43,56 +45,6 @@ def build_parser():
     return parser
 
 
-_MAX_DIAGNOSTIC_BYTES = 65536
-
-
-@contextmanager
-def _open_shared_read(path):
-    if os.name == "nt":
-        import ctypes
-        import msvcrt
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateFileW.argtypes = [
-            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
-        ]
-        kernel32.CreateFileW.restype = ctypes.c_void_p
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        kernel32.CloseHandle.restype = ctypes.c_int
-        handle = kernel32.CreateFileW(
-            os.fspath(path), 0x80000000, 0x00000007, None, 3, 0x00000080, None,
-        )
-        if not handle or handle == ctypes.c_void_p(-1).value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
-        except OSError:
-            kernel32.CloseHandle(handle)
-            raise
-        try:
-            stream = os.fdopen(fd, "rb")
-        except OSError:
-            os.close(fd)
-            raise
-        with stream:
-            yield stream
-        return
-    with path.open("rb") as stream:
-        yield stream
-
-
-def _read_json_dict(path):
-    try:
-        with _open_shared_read(path) as handle:
-            raw = handle.read(_MAX_DIAGNOSTIC_BYTES + 1)
-        if len(raw) > _MAX_DIAGNOSTIC_BYTES:
-            return None
-        payload = json.loads(raw.decode("utf-8-sig"))
-    except (OSError, UnicodeError, ValueError, RecursionError):
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
 _FG_GENERIC_HEADER = (
     "An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
     "and uses its own startup flags."
@@ -101,8 +53,6 @@ _FG_OVERRIDE_HEADER = (
     "An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
     "and was started without --allow-fork, so this match's --allow-fork flag cannot override it."
 )
-_FG_RESTART_CMD = '& ".\\Start Terra Adviser.cmd" --allow-fork'
-_FG_PLAY_CMD = "py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork"
 
 
 def _note_foreground_allow_fork_override(message):

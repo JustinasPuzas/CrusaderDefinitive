@@ -18,6 +18,9 @@ from Shared.game import (
 )
 
 NAME = "The March Marshal"
+PACKAGE_EXTRA_MANAGED = (
+    "UnityEngine", "UnityEngine.InputLegacyModule", "UnityEngine.IMGUIModule", "com.rlabrecque.steamworks.net",
+)
 
 
 def compile_game(data, sources, target, extra_refs, library=False, defines=(), entry_type=None):
@@ -45,7 +48,7 @@ def package(args, data, work):
         p = work / name
         p.write_bytes(files["game", "BepInEx/core/" + name])
         refs.append(p)
-    refs.extend(data / "Managed" / (n + ".dll") for n in ("UnityEngine", "UnityEngine.InputLegacyModule", "UnityEngine.IMGUIModule", "com.rlabrecque.steamworks.net"))
+    refs.extend(data / "Managed" / (n + ".dll") for n in PACKAGE_EXTRA_MANAGED)
     dest = work / "MarchMarshal.dll"
     common = api_sources(online=True) + [HERE / n for n in ("Marshal.cs", "PeaceClock.cs", "PrivateMatch.cs")]
     transport = ROOT / "Mods/CaptainDuel"
@@ -54,7 +57,8 @@ def package(args, data, work):
     compile_game(data, common + host + [ROOT / "Shared/Online/SteamLobby.cs"] +
                  [HERE / n for n in ("MarshalPlugin.cs", "PrivateGame.cs", "PrivateMenu.cs")], dest, refs, True, ["MARSHAL_PICKER"])
     peer = work / "MarchMarshalPeer.exe"
-    compile_game(data, common + [HERE / "MarshalPeer.cs", transport / "Peer.cs"], peer, [], defines=["MARSHAL_PICKER"])
+    compile_game(data, common + [HERE / "MarshalPeer.cs", transport / "Peer.cs"], peer, [],
+                 defines=["MARSHAL_PICKER"], entry_type="MarchMarshal.MarshalPeer")
     args.output.mkdir(parents=True, exist_ok=True)
     for pack, entries in [
         ("March Marshal Controller", [(dest, "MarchMarshal.dll"), (peer, "MarchMarshalPeer.exe")]),
@@ -180,7 +184,7 @@ def private_probe(args, data, work):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--game", type=Path, default=find_game())
+    p.add_argument("--game", type=Path)
     sub = p.add_subparsers(dest="mode", required=True)
     build = sub.add_parser("package")
     build.add_argument("--output", type=Path, default=ROOT/"dist/MarchMarshal")
@@ -202,7 +206,9 @@ def main():
     args = p.parse_args()
     if args.mode == "duel" and not (0 <= args.peace <= 60 and 1 <= args.ticks < 2147483647 and -2147483648 <= args.seed < 2147483648):
         p.error("Invalid peacetime, tick limit or seed.")
-    data = args.game.resolve() / (GAME_NAME + "_Data")
+    extra_managed = PACKAGE_EXTRA_MANAGED if args.mode in ("package", "picker-probe") else ()
+    game = (args.game or find_game(extra_managed=extra_managed)).resolve()
+    data = game / (GAME_NAME + "_Data")
     if hashlib.sha256((data / "Plugins/x86_64/CrusaderDE.dll").read_bytes()).hexdigest() != NATIVE_SHA256:
         p.error("This controller requires Stronghold Crusader DE 2.8.2.")
     with tempfile.TemporaryDirectory(prefix="march-marshal-") as tmp:

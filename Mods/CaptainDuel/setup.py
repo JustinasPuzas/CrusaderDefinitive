@@ -9,10 +9,11 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[1]))
-from Shared.game import ROOT, MANAGED, NO_WINDOW, api_sources, find_game, framework_dir, hidden_stdio
+from Shared.game import ROOT, MANAGED, NO_WINDOW, api_sources, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap
 
 PLUGIN = Path("BepInEx/plugins/CaptainDuel")
 PLUGIN_FILES = ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py", "replay.html")
+EXTRA_MANAGED = ("UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule", "com.rlabrecque.steamworks.net")
 PACKAGE_VERSION = re.search(r'const string PackageVersion = "([0-9]+\.[0-9]+\.[0-9]+)";',
                             (HERE / "DuelWire.cs").read_text(encoding="utf-8")).group(1)
 PLUGIN_VERSION = PACKAGE_VERSION + ".0"
@@ -29,11 +30,12 @@ def build(data, files, stage):
         dll.write_bytes(files["game", "BepInEx/core/" + name])
         libs.append(dll)
     game_refs = [managed / (n + ".dll") for n in MANAGED]
-    extra = [managed / (n + ".dll") for n in ["UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule", "com.rlabrecque.steamworks.net"]]
+    extra = [managed / (n + ".dll") for n in EXTRA_MANAGED]
     captain = [ROOT / "Mods/PlayerSkirmish" / (n + ".cs") for n in ["Captain", "Commands", "Orders", "Strategy", "Castle", "WarRoom", "Allies", "AllyDefenses", "Frontier", "FrontierEconomy", "FrontierEstate", "FrontierSettlement", "FrontierWorkforce", "CopperRecruitPlacementTrace", "FrontierRecruitPlacement", "FrontierSupport", "FrontierSiege", "FrontierCastleDefense", "FrontierTowerBattery", "FrontierGateApproach", "FrontierMoat", "FrontierWallWidth", "FrontierCastleLayers", "FrontierResourcePerimeter", "FrontierWorkerGates", "FrontierShields", "FrontierCavalry", "FrontierRecording", "FrontierTacticalRecording", "ReplayEconomy", "FrontierFormation", "SteamReplay"]]
+    peer_shim, peer_main = write_utf8_bootstrap(stage, "PeerMain")
     for name, refs, sources, options in [
         ("CaptainDuel.dll", game_refs + extra + libs, [HERE / n for n in ["Host.cs", "LocalAutosave.cs", "TeamGame.cs", "TeamMenu.cs", "TeamLeaderPicker.cs", "PickerSeats.cs", "PrivateLobby.cs", "SteamCaptain.cs", "SteamOrders.cs"]] + api_sources(online=True, steam=True), ["/target:library"]),
-        ("CaptainPeer.exe", game_refs + [fw / "System.Web.Extensions.dll"], [HERE / "Peer.cs"] + api_sources(online=True) + captain + [ROOT / "Mods/MarchMarshal" / n for n in ("Marshal.cs","PeaceClock.cs")], []),
+        ("CaptainPeer.exe", game_refs + [fw / "System.Web.Extensions.dll"], [HERE / "Peer.cs", peer_shim] + api_sources(online=True) + captain + [ROOT / "Mods/MarchMarshal" / n for n in ("Marshal.cs","PeaceClock.cs")], [peer_main]),
     ]:
         output = stage / name
         command = [str(fw / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/optimize+", "/platform:x64", "/out:" + str(output)]
@@ -65,16 +67,21 @@ def remove(game):
     print("Disabled Frontier Lords; profiles and edits are parked for later use.")
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--game", type=Path, default=find_game())
+    parser.add_argument("--game", type=Path)
     parser.add_argument("--loader", type=Path, help="Verified BepInEx 5.4.23.4 Windows x64 zip")
     parser.add_argument("--remove", action="store_true")
     args = parser.parse_args()
     try:
+        game = (args.game or find_game(extra_managed=() if args.remove else EXTRA_MANAGED)).resolve()
         if args.remove:
-            remove(args.game.resolve())
+            remove(game)
         else:
-            install(args.game.resolve(), args.loader)
+            install(game, args.loader)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         sys.exit(str(error))
+
+
+if __name__ == "__main__":
+    main()

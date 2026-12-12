@@ -9,16 +9,15 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import GAME_NAME, NATIVE_SHA256, NO_WINDOW, find_game, framework_dir, hidden_stdio
+from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, find_game, framework_dir, hidden_stdio
+
+EXTRA_MANAGED = ("UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule")
 
 
 def compile_plugin(data, core, assembly):
     managed = data / "Managed"
     references = [core / "BepInEx.dll", core / "0Harmony.dll"]
-    references += [managed / (name + ".dll") for name in [
-        "Assembly-CSharp", "UnityEngine", "UnityEngine.CoreModule", "UnityEngine.IMGUIModule",
-        "UnityEngine.InputLegacyModule", "Noesis.NoesisGUI",
-    ]]
+    references += [managed / (name + ".dll") for name in (*MANAGED, *EXTRA_MANAGED)]
     for reference in references:
         if not reference.is_file():
             raise FileNotFoundError("Missing dependency: " + str(reference))
@@ -41,7 +40,7 @@ def main():
     args = parser.parse_args()
     if args.install and args.remove:
         parser.error("Choose install or remove.")
-    game = (args.game or find_game()).resolve()
+    game = (args.game or find_game(extra_managed=() if args.remove else EXTRA_MANAGED)).resolve()
     target = game / "BepInEx/plugins/LargeTerrainEditor.dll"
     if args.remove:
         target.unlink(missing_ok=True)

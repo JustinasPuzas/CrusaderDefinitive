@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Web.Script.Serialization;
 using Crusader.Game;
 using E = EngineInterface;
@@ -40,6 +41,34 @@ internal static unsafe class FrontierMatchProbe
     private static void Require(bool condition, string reason)
     {
         if (!condition) throw new InvalidDataException(reason);
+    }
+
+    internal static Process StartPeerProcess(
+        string data, string helper, int port, string token, string session, string work, int seat,
+        ICollection<StreamWriter> logs)
+    {
+        var utf8 = new UTF8Encoding(false);
+        var stdout = new StreamWriter(Path.Combine(work, "peer-" + seat + ".log"), false, utf8) { AutoFlush = true };
+        var stderr = new StreamWriter(Path.Combine(work, "peer-" + seat + ".err"), false, utf8) { AutoFlush = true };
+        logs.Add(stdout);
+        logs.Add(stderr);
+        var launch = new ProcessStartInfo {
+            FileName = helper,
+            WorkingDirectory = Path.GetDirectoryName(helper),
+            Arguments = "\"" + data + "\" " + port + " " + token + " steam",
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = utf8, StandardErrorEncoding = utf8
+        };
+        launch.EnvironmentVariables["CRUSADER_CONSOLE_UTF8"] = "1";
+        launch.EnvironmentVariables["FRONTIER_SESSION"] = session;
+        launch.EnvironmentVariables["FRONTIER_TEAM_RULES"] = "default=local";
+        var process = Process.Start(launch);
+        process.OutputDataReceived += (sender, line) => { if (line.Data != null) stdout.WriteLine(line.Data); };
+        process.ErrorDataReceived += (sender, line) => { if (line.Data != null) stderr.WriteLine(line.Data); };
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+        return process;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -117,25 +146,9 @@ internal static unsafe class FrontierMatchProbe
                 try
                 {
                     string token = Guid.NewGuid().ToString("N");
-                    var stdout = new StreamWriter(Path.Combine(work, "peer-" + seat + ".log")) { AutoFlush = true };
-                    var stderr = new StreamWriter(Path.Combine(work, "peer-" + seat + ".err")) { AutoFlush = true };
-                    logs.Add(stdout);
-                    logs.Add(stderr);
-                    var launch = new ProcessStartInfo {
-                        FileName = helper,
-                        WorkingDirectory = Path.GetDirectoryName(helper),
-                        Arguments = "\"" + data + "\" " + ((IPEndPoint)server.LocalEndpoint).Port + " " + token + " steam",
-                        UseShellExecute = false, CreateNoWindow = true,
-                        RedirectStandardOutput = true, RedirectStandardError = true
-                    };
-                    launch.EnvironmentVariables["FRONTIER_SESSION"] = session;
-                    launch.EnvironmentVariables["FRONTIER_TEAM_RULES"] = "default=local";
-                    var process = Process.Start(launch);
+                    var process = StartPeerProcess(
+                        data, helper, ((IPEndPoint)server.LocalEndpoint).Port, token, session, work, seat, logs);
                     processes.Add(seat, process);
-                    process.OutputDataReceived += (sender, line) => { if (line.Data != null) stdout.WriteLine(line.Data); };
-                    process.ErrorDataReceived += (sender, line) => { if (line.Data != null) stderr.WriteLine(line.Data); };
-                    process.BeginOutputReadLine();
-                    process.BeginErrorReadLine();
                     var pending = server.BeginAcceptTcpClient(null, null);
                     using (var wait = pending.AsyncWaitHandle)
                         if (!wait.WaitOne(15000)) throw new IOException("Controller seat " + seat + " did not connect.");
@@ -265,7 +278,8 @@ internal static unsafe class FrontierMatchProbe
             foreach (var wire in wires.Values) wire.Dispose();
             foreach (var process in processes.Values)
             {
-                if (!process.WaitForExit(3000)) { process.Kill(); process.WaitForExit(); }
+                if (!process.WaitForExit(3000)) process.Kill();
+                process.WaitForExit();
                 process.Dispose();
             }
             foreach (var log in logs) log.Dispose();
