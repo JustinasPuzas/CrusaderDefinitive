@@ -510,12 +510,19 @@ internal sealed unsafe class WideMatchProbe : NativeMapSession
         Init(160); Load("six-keeps.map",true);
         if(verifyResources) CheckResources();
         Register();
-        if(Cooperative) E.DLL_SetMPRandSeed(Seed());
+#if HEADLESS_LOCKSTEP
+        const bool synchronizedStart=true;
+#else
+        bool synchronizedStart=Cooperative;
+#endif
+        if(synchronizedStart) E.DLL_SetMPRandSeed(Seed());
         var d=LoadMultiplayer("six-keeps.map");
         if(d.multiplayerMap!=1) throw new IOException("Skirmish launch failed.");
+#if !HEADLESS_LOCKSTEP
         if(!Cooperative || LocalSeat==1) E.StartMultiplayerGame(false);
+#endif
         E.DLL_SetMPRandSeed(Seed());
-        if(Cooperative) E.DLL_StartMultiplayerGameSynced();
+        if(synchronizedStart) E.DLL_StartMultiplayerGameSynced();
         Console.WriteLine("Loaded lord registrations: {0}, {1}, {2}, {3}, {4}, {5}.",
             d.computer_register0,d.computer_register1,d.computer_register2,d.computer_register3,d.computer_register4,d.computer_register5);
 #if WIDE_PLAY

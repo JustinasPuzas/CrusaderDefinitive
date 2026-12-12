@@ -122,7 +122,7 @@ def layout(preset, seed, landscape="classic"):
     return strokes
 
 
-def generate(game, maps, preset, seed, *, title=None, landscape="classic"):
+def generate(game, maps, preset, seed, *, title=None, landscape="classic", slot=None):
     if preset not in PRESETS or not 0 <= seed <= 2147483647:
         raise ValueError("Choose a listed layout and a seed between 0 and 2147483647.")
     if landscape not in LANDSCAPES and not (landscape=="twinwall" and preset=="2v4"):
@@ -152,13 +152,19 @@ def generate(game, maps, preset, seed, *, title=None, landscape="classic"):
         compile_args += [str(HERE / f) for f in ("SkirmishMap.cs", "NativeMapSession.cs")]
         compile_args.extend(str(path) for path in api_sources())
         def run(args):
-            proc = subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=180,
-                                  creationflags=subprocess.CREATE_NO_WINDOW)
+            if slot is not None:
+                proc = slot.run(args, cwd=work, timeout=180)
+            else:
+                proc = subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=180,
+                                      creationflags=subprocess.CREATE_NO_WINDOW)
             if proc.returncode:
                 raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or
                                    f"Native map process exited with code {proc.returncode}.")
             return proc.stdout.strip()
-        run(compile_args)
+        if slot is not None:
+            slot.compile(compile_args)
+        else:
+            run(compile_args)
         args = [str(exe), str(data), title, str(seed), preset]
         run(args + ["write"])
         report = run(args + ["verify"])

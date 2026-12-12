@@ -10,6 +10,7 @@ HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[1]))
 from Shared.game import ROOT, MANAGED, api_sources, find_game, framework_dir
+from Shared.headless import compile_hidden
 
 PLUGIN = Path("BepInEx/plugins/CaptainDuel")
 PLUGIN_FILES = ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py", "replay.html")
@@ -18,7 +19,7 @@ PACKAGE_VERSION = re.search(r'const string PackageVersion = "([0-9]+\.[0-9]+\.[0
 PLUGIN_VERSION = PACKAGE_VERSION + ".0"
 
 
-def build(data, files, stage):
+def build(data, files, stage, *, compile_command=compile_hidden, lockstep=False):
     fw = framework_dir()
     managed = data / "Managed"
     core = stage / "refs"
@@ -37,9 +38,11 @@ def build(data, files, stage):
     ]:
         output = stage / name
         command = [str(fw / "csc.exe"), "/nologo", "/unsafe", "/optimize+", "/platform:x64", "/out:" + str(output)]
-        subprocess.run(command + options + ["/r:" + str(r) for r in refs] +
+        if lockstep and name == "CaptainPeer.exe":
+            command.append("/define:HEADLESS_LOCKSTEP")
+        compile_command(command + options + ["/r:" + str(r) for r in refs] +
                        [str(s) for s in sources + [HERE / "DuelWire.cs", HERE / "DuelState.cs", HERE / "TeamMatch.cs",
-                                                   HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"]], check=True)
+                                                   HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"]])
         files["game", (PLUGIN / name).as_posix()] = output.read_bytes()
     files["game", (PLUGIN / "adviser.py").as_posix()] = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
     viewer = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()

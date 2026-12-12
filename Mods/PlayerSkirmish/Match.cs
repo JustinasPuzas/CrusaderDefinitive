@@ -30,15 +30,17 @@ public static class Program
     {
         return Match.Run(args[0], args[1], int.Parse(args[2]), int.Parse(args[3]), args[4], bool.Parse(args[5]), bool.Parse(args[6]),
             args.Length>7 ? int.Parse(args[7]) : 1,args.Length>8 && bool.Parse(args[8]),args.Length>9 && bool.Parse(args[9]),
-            args.Length>10 ? int.Parse(args[10]) : 0,args.Length>11 ? args[11] : "Border Patrol",args.Length<=12 || bool.Parse(args[12]), args.Length>13 ? args[13] : null);
+            args.Length>10 ? int.Parse(args[10]) : 0,args.Length>11 ? args[11] : "Border Patrol",args.Length<=12 || bool.Parse(args[12]), args.Length>13 ? args[13] : null,
+            args.Length>14 && bool.Parse(args[14]));
     }
 }
 
 public static unsafe class Match
 {
     public static readonly string[] Lords={"The Captain","The Iron Warden","The Kestrel","The Sapper"};
-    public static int Run(string data, string work, int limit, int seed, string report, bool capture, bool interactive,int rivals,bool terra,bool warChest,int peaceMinutes,string mapName,bool prebuilt,string frontier=null)
+    public static int Run(string data, string work, int limit, int seed, string report, bool capture, bool interactive,int rivals,bool terra,bool warChest,int peaceMinutes,string mapName,bool prebuilt,string frontier=null,bool lockstep=false)
     {
+        if(lockstep && (interactive || terra)) throw new ArgumentException("Lockstep requires autonomous controllers.");
         string assets = Path.Combine(data, "StreamingAssets");
         string map = Path.Combine(assets, "Maps", mapName+".map");
         if (!File.Exists(map)) throw new FileNotFoundException(map);
@@ -68,7 +70,7 @@ public static unsafe class Match
         if (loaded.mapSize <= 0 || loaded.computer_register0 != 0 || loaded.computer_register1 != 31 ||
             (rivals>=2 && loaded.computer_register2!=32) || (rivals==3 && loaded.computer_register3!=33))
             throw new InvalidDataException("Map did not register the expected player and custom AI seats.");
-        var simulation = OfflineSimulation.Start(seed);
+        var simulation = OfflineSimulation.Start(seed,lockstep);
         var captain = new Captain(1,names[1],false,Enumerable.Range(2,rivals).ToArray());
         if(!String.IsNullOrEmpty(frontier)) {
             captain.SetFrontier(frontier,new[]{1},1);
