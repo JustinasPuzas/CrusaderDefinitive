@@ -391,9 +391,23 @@ def build_case_rows(
 
     valid_start = True if starting_state_valid is None else starting_state_valid
     stock_init = 750 if width == 800 else 0
-    center_after_struct = placed_ov.get((0, 0), {}).get("structure", base_struct)
-    center_base = (center_packed, base_struct, None, 8, 8, base_logic, 2, 0, 0)
-    center_final = (center_packed, base_struct, center_after_struct, 8, 8, base_logic, 2, 0, 0)
+    center_b_ov = base_ov.get((0, 0), {})
+    center_b_struct = center_b_ov.get("structure", base_struct)
+    center_b_wall = center_b_ov.get("wall", 0)
+    center_b_org = center_b_ov.get("organism", 0)
+    center_b_height = center_b_ov.get("height", 8)
+    center_b_gheight = center_b_ov.get("ground_height", 8)
+    center_b_logic = center_b_ov.get("logic", base_logic)
+    center_b_logic2 = center_b_ov.get("logic2", 2)
+    center_after_struct = placed_ov.get((0, 0), {}).get("structure", center_b_struct)
+    center_base = (
+        center_packed, center_b_struct, None,
+        center_b_height, center_b_gheight, center_b_logic, center_b_logic2, center_b_wall, center_b_org,
+    )
+    center_final = (
+        center_packed, center_b_struct, center_after_struct,
+        center_b_height, center_b_gheight, center_b_logic, center_b_logic2, center_b_wall, center_b_org,
+    )
     total_attempts = attempt if attempts is None else attempts
 
     preview_packed_sorted = sorted(
@@ -613,6 +627,7 @@ internal static unsafe class EngineInterface
     internal static Dictionary<long, int> PlacedTiles = new Dictionary<long, int>();
     internal static Dictionary<long, int> WallTiles = new Dictionary<long, int>();
     internal static bool HoverActive = false;
+    internal static bool AlphaOnlyHover = false;
     internal static int HoverX = -1, HoverY = -1, HoverMinOff = -2, HoverMaxOff = 2;
     internal static int ActiveClickX = -1, ActiveClickY = -1, ActiveClickMapper = 52;
 
@@ -630,7 +645,7 @@ internal static unsafe class EngineInterface
         MutatedRelocatedStructure = 0;
         PlacedTiles.Clear();
         WallTiles.Clear();
-        HoverActive = false; HoverX = -1; HoverY = -1; HoverMinOff = -2; HoverMaxOff = 2;
+        HoverActive = false; AlphaOnlyHover = false; HoverX = -1; HoverY = -1; HoverMinOff = -2; HoverMaxOff = 2;
         ActiveClickX = -1; ActiveClickY = -1; ActiveClickMapper = 52;
         Clock = 1150; Gold = 10000; Wood = 150; Stone = 0;
         LiveBuildings = new List<Crusader.Game.Building>
@@ -750,6 +765,7 @@ internal static unsafe class EngineInterface
     {
         StartActionCalls++;
         HoverActive = false;
+        AlphaOnlyHover = false;
         ClearStockConstruction();
         if (Scenario == "activation-imm-relocated-mut" && StartActionCalls == 1)
             MutatedRelocatedStructure = 88;
@@ -799,8 +815,16 @@ internal static unsafe class EngineInterface
                 // Immediate hover leaves stock 0x4411fb0 untouched (written only later during TickAt!).
                 PaintStockPreview(mapper, x, y, HoverCalls > 1);
             }
+            else if (Scenario == "alpha-only-immediate-hover-then-tick1-stock-800" && HoverCalls == 1)
+            {
+                // Draw full immediate footprint using alpha alone (0 local construction, 0 stock construction);
+                // TickAt will populate construction + stock construction on tick 1.
+                AlphaOnlyHover = true;
+                PaintStockPreview(mapper, x, y, false);
+            }
             else
             {
+                AlphaOnlyHover = false;
                 PaintStockPreview(mapper, x, y, MapWidth == 800);
             }
             if ((Scenario == "stock-hover-imm" || Scenario == "seam-taint-isolation") && HoverCalls == 1)
@@ -816,8 +840,9 @@ internal static unsafe class EngineInterface
             PostClickTicks = 0;
             ActiveClickX = x; ActiveClickY = y; ActiveClickMapper = mapper;
             HoverActive = false;
+            AlphaOnlyHover = false;
             ClearStockConstruction();
-            if (Scenario == "displaced-preview-and-placement")
+            if (Scenario == "displaced-preview-and-placement" || Scenario == "displaced-placement-only")
             {
                 int newId = 55;
                 LiveBuildings.Add(new Crusader.Game.Building { Id = newId, Type = 10, Owner = 1, X = x + 10, Y = y + 10 });
@@ -892,6 +917,25 @@ internal static unsafe class EngineInterface
                 MutateStockStructure(203, 50);
                 LiveBuildings.Add(new Crusader.Game.Building { Id = 47, Type = 10, Owner = 1, X = x, Y = y });
             }
+            else if (Scenario == "transient-funds-drop-stops-fallback")
+            {
+                // Click 1 (stockpile-near-home) succeeds cleanly; Click 2 (hovel-west-of-seam attempt 1) refuses with 0 occupancy change
+                // while TickAt transiently drops timber 150 -> 140 on tick 1 and restores 150 before settle.
+                if (mapper == 52)
+                    PlaceFullBuilding(mapper, x, y, true, 55);
+                else if (ClickCalls >= 3)
+                    PlaceFullBuilding(mapper, x, y, true, 65);
+            }
+            else if (Scenario == "clean-refusal-retries-fallback")
+            {
+                // Attempt 1 (ClickCalls == 1) cleanly refuses with 0 occupancy / 0 funds change;
+                // Attempt 2 (ClickCalls == 2) places a full valid 4x4 hovel.
+                if (ClickCalls >= 2)
+                {
+                    PlaceFullBuilding(mapper, x, y, true, 55);
+                    Wood -= 6;
+                }
+            }
             else if (Scenario == "missing-home-stockpile" || Scenario == "normal" ||
                      Scenario == "seam-taint-isolation" || Scenario == "timber-spend-then-activation-abort" ||
                      Scenario == "single-seam-clean" || Scenario == "interrupt-click-settle" ||
@@ -921,9 +965,11 @@ internal static unsafe class EngineInterface
         int wallVal;
         info->wall_gfx_layer = WallTiles.TryGetValue(TileKey(x, y), out wallVal) ? wallVal : 0;
         info->organism_layer = 0;
-        info->gfx_layer = 10; info->alpha_gfx_layer = 0;
-        info->construction_gfx_layer = (HoverActive && x >= HoverX + HoverMinOff && x <= HoverX + HoverMaxOff &&
-                                        y >= HoverY + HoverMinOff && y <= HoverY + HoverMaxOff) ? 42 : 0;
+        info->gfx_layer = 10;
+        bool inHoverBox = HoverActive && x >= HoverX + HoverMinOff && x <= HoverX + HoverMaxOff &&
+                          y >= HoverY + HoverMinOff && y <= HoverY + HoverMaxOff;
+        info->alpha_gfx_layer = (inHoverBox && AlphaOnlyHover) ? 42 : 0;
+        info->construction_gfx_layer = (inHoverBox && !AlphaOnlyHover) ? 42 : 0;
         int mid = MapWidth / 2;
         int placedId;
         if (x == mid - 35 && y == mid - 26) info->structure_layer = 1;
@@ -994,6 +1040,16 @@ internal sealed unsafe partial class WideMatchProbe
         if (EngineInterface.ClickCalls > 0) EngineInterface.PostClickTicks++;
         if (EngineInterface.Scenario == "stock-preview-missing-on-immediate-hover-800" && EngineInterface.HoverCalls == 1 && EngineInterface.ClickCalls == 0)
             EngineInterface.PaintStockPreview(52, EngineInterface.HoverX, EngineInterface.HoverY, true);
+        if (EngineInterface.Scenario == "alpha-only-immediate-hover-then-tick1-stock-800" && EngineInterface.HoverCalls == 1 && EngineInterface.ClickCalls == 0)
+        {
+            EngineInterface.AlphaOnlyHover = false;
+            EngineInterface.PaintStockPreview(52, EngineInterface.HoverX, EngineInterface.HoverY, true);
+        }
+        if (EngineInterface.Scenario == "transient-funds-drop-stops-fallback" && EngineInterface.ActiveClickMapper == 54 && EngineInterface.ClickCalls == 2)
+        {
+            if (EngineInterface.PostClickTicks == 1) EngineInterface.Wood -= 10;
+            else if (EngineInterface.PostClickTicks == 2) EngineInterface.Wood += 10;
+        }
         if (EngineInterface.Scenario == "interrupt-activation-tick" && EngineInterface.StartActionCalls == 1 && EngineInterface.HoverCalls == 0)
             EngineInterface.KillAbruptly();
         if (EngineInterface.Scenario == "activation-tick-stock" && EngineInterface.StartActionCalls == 1 && EngineInterface.HoverCalls == 0)
@@ -1081,6 +1137,8 @@ internal sealed unsafe partial class WideMatchProbe
             }
             else if (scenario == "start-fail" || scenario == "keep-check-fail" ||
                      scenario == "displaced-preview-and-placement" ||
+                     scenario == "displaced-placement-only" ||
+                     scenario == "alpha-only-immediate-hover-then-tick1-stock-800" ||
                      scenario == "stockpile-wrong-mapper-size-4" ||
                      scenario == "bad-hover-packed-address" ||
                      scenario == "wide1600-activation-stock-construction-write" ||
@@ -1094,7 +1152,8 @@ internal sealed unsafe partial class WideMatchProbe
                 try { probe.CheckStockpileControl(true); }
                 catch (Exception ex) { Console.WriteLine("CAUGHT:" + ex.Message); }
             }
-            else if (scenario == "single-seam-clean" || scenario == "hovel-neighbor-blocker-at-plus2")
+            else if (scenario == "single-seam-clean" || scenario == "hovel-neighbor-blocker-at-plus2" ||
+                     scenario == "clean-refusal-retries-fallback")
             {
                 probe.CheckSingleSeamCase("hovel-west-of-seam");
             }
@@ -1111,6 +1170,7 @@ internal sealed unsafe partial class WideMatchProbe
                      scenario == "valid-stockpile-partial-single-tile" ||
                      scenario == "stock-preview-displaced-800" ||
                      scenario == "stock-preview-missing-on-immediate-hover-800" ||
+                     scenario == "transient-funds-drop-stops-fallback" ||
                      scenario == "interrupt-click-watched-write")
             {
                 try { probe.CheckPlacementFootprints(); }
@@ -2772,8 +2832,139 @@ class PlacementPreviewTests(unittest.TestCase):
                         self.assertEqual(len(hw["prior_attempts"]), 1)
                         self.assertTrue(any("prior attempt 1" in e for e in report["comparison_errors"]))
 
+    def test_round9_prior_attempt_affirmative_readback_actions_and_out_of_footprint_writes(self):
+        """QA Round 9 Finding 1: reject prior retry attempts with omitted stock/watched readbacks, contradictory action results, cursor drift, or transient out-of-footprint stock construction writes."""
+        scenarios = (
+            "clean_refusal_omitted_stock_and_watched_observations",
+            "clean_refusal_contradictory_hover_result",
+            "clean_refusal_out_of_footprint_const_at_alternate_activation",
+            "clean_refusal_out_of_footprint_const_at_click_immediate",
+            "blocked_start_omitted_stock_and_watched_observations",
+            "clean_refusal_intermediate_cursor_drift",
+        )
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                game = write_fake_game(root)
+                out = root / "out"
+
+                def fake_compile(data, work, expanded=False, navigation=False, width=1600):
+                    exe = work / f"EditorProbe-{width}.exe"
+                    exe.write_bytes(b"fake-exe")
+                    return exe
+
+                def fake_run(exe, data, work, width, phase, log_file):
+                    log_file.write_text(f"{width} {phase}\n", encoding="utf-8")
+                    if phase == "write":
+                        (work / "six-keeps.map").write_bytes(f"map-{width}".encode())
+                        return 0
+                    if phase == "stockpile-valid":
+                        write_case_artifacts(work, "stockpile-valid", width=width, passed=True, occupied=False)
+                        return 0
+                    if phase == "stockpile-occupied":
+                        write_case_artifacts(
+                            work, "stockpile-occupied", width=width, passed=True, occupied=True,
+                            preview_tiles=0, placed_tiles=0, added_buildings="", added_matching=0,
+                            stock_preview=0, stock_hover_struct=0, stock_struct=0,
+                        )
+                        return 0
+                    if phase in SEAM_CASE_SPECS:
+                        if width == 800 and phase == "hovel-west-of-seam":
+                            a2_tiles, a2_sum = build_case_rows(
+                                "hovel-west-of-seam", width=800, mapper=54, mapper_size=4, struct_type=1,
+                                passed=True, extended_hover=True, attempt=2, attempts=2,
+                                cx_override=388, cy_override=415, vx_override=388, vy_override=415,
+                            )
+                            if scenario == "blocked_start_omitted_stock_and_watched_observations":
+                                a1_tiles, a1_sum = build_case_rows(
+                                    "hovel-west-of-seam", width=800, mapper=54, mapper_size=4, struct_type=1,
+                                    passed=None, extended_hover=True, attempt=1, attempts=1,
+                                    checkpoint="before", checkpoint_seq=["pre-activation", "mapper-activation", "before"],
+                                    include_hover=False, include_click=False, include_placed_stage=False,
+                                    starting_state_valid=False, clear_footprint_override=False,
+                                    before_overrides={(0, 0): {"wall": 5}},
+                                    failure_reason="Starting tile state invalid.",
+                                    click_skipped_reason="Skipped hover and click because starting tile state was invalid.",
+                                )
+                                for idx, line in enumerate(a1_sum):
+                                    parts = line.split("\t")
+                                    for col in ("stockHoverStructureChanges", "observedStockStructureChanges",
+                                                "observedWatchedStructureChanges", "watchedHoverStructureChanges"):
+                                        parts[SUMMARY_COL_IDX[col]] = ""
+                                    a1_sum[idx] = "\t".join(parts)
+                            else:
+                                a1_tiles, a1_sum = build_case_rows(
+                                    "hovel-west-of-seam", width=800, mapper=54, mapper_size=4, struct_type=1,
+                                    passed=None, extended_hover=True, attempt=1, attempts=1,
+                                    checkpoint="placed", checkpoint_seq=list(preview.REQUIRED_SEAM_CHECKPOINTS[:-1]),
+                                    include_hover=True, include_click=True, include_placed_stage=True,
+                                    placed_tiles=0, stock_struct=0, added_buildings="", added_matching=0,
+                                    failure_reason="Placement click refused cleanly with zero side effects.",
+                                )
+                                if scenario == "clean_refusal_omitted_stock_and_watched_observations":
+                                    for idx, line in enumerate(a1_sum):
+                                        parts = line.split("\t")
+                                        for col in ("stockHoverStructureChanges", "stockStructureChanges",
+                                                    "observedStockStructureChanges", "observedWatchedStructureChanges",
+                                                    "watchedHoverStructureChanges", "watchedClickStructureChanges"):
+                                            parts[SUMMARY_COL_IDX[col]] = ""
+                                        a1_sum[idx] = "\t".join(parts)
+                                elif scenario == "clean_refusal_contradictory_hover_result":
+                                    for idx, line in enumerate(a1_sum):
+                                        parts = line.split("\t")
+                                        if parts[SUMMARY_COL_IDX["hoverResult"]] != "":
+                                            parts[SUMMARY_COL_IDX["hoverResult"]] = "0"
+                                        a1_sum[idx] = "\t".join(parts)
+                                elif scenario in ("clean_refusal_out_of_footprint_const_at_alternate_activation",
+                                                  "clean_refusal_out_of_footprint_const_at_click_immediate"):
+                                    target_stage = (
+                                        "alternate-mapper-activation"
+                                        if scenario == "clean_refusal_out_of_footprint_const_at_alternate_activation"
+                                        else "click-immediate"
+                                    )
+                                    # Write construction tile 10 cells from cursor (dx=+10, dy=0 -> 398,410) in BOTH tile grid and summary, clearing on next stage.
+                                    far_packed = str(preview._packed_diamond_address(388 + 10, 410, 800))
+                                    for idx, line in enumerate(a1_tiles):
+                                        parts = line.split("\t")
+                                        if parts[3] == target_stage and parts[9] == "10" and parts[10] == "0":
+                                            parts[13] = "99"
+                                            a1_tiles[idx] = "\t".join(parts)
+                                    for idx, line in enumerate(a1_sum):
+                                        parts = line.split("\t")
+                                        if parts[SUMMARY_COL_IDX["checkpoint"]] == target_stage:
+                                            parts[SUMMARY_COL_IDX["observedStockPreviewChanges"]] = "1"
+                                            parts[SUMMARY_COL_IDX["observedStockPreviewMismatches"]] = "0"
+                                            parts[SUMMARY_COL_IDX["observedStockPreviewPacked"]] = far_packed
+                                            a1_sum[idx] = "\t".join(parts)
+                                elif scenario == "clean_refusal_intermediate_cursor_drift":
+                                    for idx, line in enumerate(a1_sum):
+                                        parts = line.split("\t")
+                                        if parts[SUMMARY_COL_IDX["checkpoint"]] == "hover-immediate":
+                                            parts[SUMMARY_COL_IDX["cursorX"]] = "389"
+                                            a1_sum[idx] = "\t".join(parts)
+                            (work / "placement-tiles.tsv").write_text("\n".join([TILES_HEADER, *a1_tiles, *a2_tiles]) + "\n", encoding="utf-8")
+                            (work / "placement-summary.tsv").write_text("\n".join([SUMMARY_HEADER, *a1_sum, *a2_sum]) + "\n", encoding="utf-8")
+                            return 0
+                        write_seam_phase_artifacts(work, phase, width=width, passed=True, extended_hover=True)
+                        return 0
+                    raise AssertionError(phase)
+
+                old_sha = preview.NATIVE_SHA256
+                preview.NATIVE_SHA256 = hashlib.sha256(b"stub-dll").hexdigest()
+                try:
+                    rc = preview.measure(out, game, runner=fake_run, compiler=fake_compile)
+                finally:
+                    preview.NATIVE_SHA256 = old_sha
+
+                self.assertEqual(rc, 1)
+                report = json.loads((out / "placement-result.json").read_text(encoding="utf-8"))
+                self.assertTrue(report["controls_valid"])
+                self.assertTrue(report["comparison_executed"])
+                self.assertFalse(report["comparison_valid"])
+                self.assertTrue(any("prior attempt 1" in e for e in report["comparison_errors"]), report["comparison_errors"])
+
     def test_csharp_sampler_guards_bounds_activation_flushing_and_phase_isolation(self):
-        """QA Rounds 2-8: compile real PlacementFootprintProbe.cs against a 38-scenario x64 C# stub with abrupt OS process kills."""
+        """QA Rounds 2-9: compile real PlacementFootprintProbe.cs against a 42-scenario x64 C# stub with abrupt OS process kills."""
         csc = framework_dir() / "csc.exe"
         if not csc.is_file():
             self.skipTest(".NET Framework csc.exe is unavailable")
@@ -3058,18 +3249,16 @@ class PlacementPreviewTests(unittest.TestCase):
                 [],
             )
 
-            # 19. Finding 1 (round 5): Displaced preview and placement at (382,380) when targeting (372,370) MUST fail in C# helper.
+            # 19. Finding 1 (round 5) + Finding 2 (round 9): Displaced hover preview at (382,380) when targeting (372,370) on width-800 stock control MUST fail AND suppress the placement click!
             counts, cases, errs, _ = run_scenario("displaced-preview-and-placement")
             self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 1)
+            self.assertEqual(counts["clicks"], 0)
             disp = cases["stockpile-valid"]
             self.assertFalse(disp["passed"])
-            self.assertIn("outside permitted [-2..2] footprint", disp["failure_reason"])
-            self.assertIn("disagrees with placed tiles", disp["failure_reason"])
-            out_errs = preview._validate_case_outcome(
-                disp, "stockpile-valid", occupied=False, check_pre_click_funds=True,
-                extended_hover=False, expected_structure_type=10, require_adjacent=True,
-            )
-            self.assertTrue(any("outside permitted [-2..2]" in e for e in out_errs))
+            self.assertFalse(disp["collection"]["click_collected"])
+            self.assertIsNone(disp["placed"])
+            self.assertIn("width-800 stock construction footprint mismatch", disp["failure_reason"])
 
             # 20. Finding 2A (round 5) + Finding 2 (round 6): Occupied click transiently writes stock tile that clears on tick 1 -> MUST fail, preserve individual 1->0->0 observed stock diffs, and retain peak=1.
             counts, cases, errs, _ = run_scenario("occupied-transient-click-stock")
@@ -3359,6 +3548,81 @@ class PlacementPreviewTests(unittest.TestCase):
             self.assertIn("packed tile addresses disagreed", bad_p["failure_reason"])
             self.assertGreater(bad_p["stage_completeness"]["hover-immediate"]["packed_address_mismatches"], 0)
             self.assertIsNone(bad_p["placed"])
+
+            # 39. Displaced placement only (valid hover preview inside [-2..2], click places at (382,380)) -> MUST fail both C# and Python footprint & anchor validation!
+            counts, cases, errs, _ = run_scenario("displaced-placement-only")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 1)
+            self.assertEqual(counts["clicks"], 1)
+            disp_pl = cases["stockpile-valid"]
+            self.assertFalse(disp_pl["passed"])
+            self.assertIn("outside permitted [-2..2] footprint", disp_pl["failure_reason"])
+            self.assertIn("disagrees with placed tiles", disp_pl["failure_reason"])
+            out_errs = preview._validate_case_outcome(
+                disp_pl, "stockpile-valid", occupied=False, check_pre_click_funds=True,
+                extended_hover=False, expected_structure_type=10, require_adjacent=True,
+            )
+            self.assertTrue(any("outside permitted [-2..2]" in e for e in out_errs))
+
+            # 40. Finding 2 (round 9): Width-800 stockpile control draws immediate hover with alpha alone (0 construction / 0 stock construction), then 25 stock construction writes on tick 1 -> MUST fail AND suppress the placement click (0 clicks) while preserving both hover checkpoints!
+            counts, cases, errs, _ = run_scenario("alpha-only-immediate-hover-then-tick1-stock-800")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["hovers"], 1)
+            self.assertEqual(counts["clicks"], 0)
+            ao = cases["stockpile-valid"]
+            self.assertFalse(ao["passed"])
+            self.assertTrue(ao["collection"]["hover_collected"])
+            self.assertFalse(ao["collection"]["click_collected"])
+            self.assertIsNone(ao["placed"])
+            self.assertIn("hover-immediate width-800 stock construction footprint mismatch", ao["failure_reason"])
+            ao_by_cp = {rec["checkpoint"]: rec for rec in ao["checkpoint_records"]}
+            self.assertEqual(ao_by_cp["hover-immediate"]["stock_buffer_readback"]["observed_preview_changes"], 0)
+            self.assertEqual(ao_by_cp["hover-after-tick"]["stock_buffer_readback"]["observed_preview_changes"], 25)
+
+            # 41. Finding 3A (round 9): West-hovel attempt 1 click leaves occupancy unchanged and transiently drops timber 150 -> 140 on tick 1 before returning to 150 at settle -> MUST stop fallback (0 second hovel click!), preserve 150/150/140/150, fail attempt 1, and isolate remaining seam cases!
+            counts, cases, errs, _ = run_scenario("transient-funds-drop-stops-fallback")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["clicks"], 2)  # 1 stockpile-near-home + 1 hovel-west-of-seam attempt 1; ZERO fallback or later-case clicks!
+            self.assertTrue(cases["stockpile-near-home"]["passed"])
+            tf = cases["hovel-west-of-seam"]
+            self.assertFalse(tf["passed"])
+            self.assertEqual(tf["attempt"], 1)
+            self.assertEqual(tf["attempts"], 1)
+            self.assertEqual(tf["funds"]["before"]["timber"], 150)
+            self.assertEqual(tf["funds"]["at_click"]["timber"], 150)
+            self.assertEqual(tf["funds"]["after_first_tick"]["timber"], 140)
+            self.assertEqual(tf["funds"]["after_settle"]["timber"], 150)
+            for isolated in ("hovel-east-of-seam", "granary-east-of-seam"):
+                self.assertEqual(cases[isolated]["checkpoint"], "setup-failed")
+                self.assertFalse(cases[isolated]["passed"])
+                self.assertFalse(cases[isolated]["collection"]["hover_collected"])
+                self.assertFalse(cases[isolated]["collection"]["click_collected"])
+
+            # 42. Finding 3B (round 9) positive control: Clean-refusal west-hovel attempt 1 (0 occupancy / 0 funds change, valid 16-tile hover) retries candidate 2 (388,415) and passes BOTH C# and full Python validation (including unified prior-attempt certification)!
+            counts, cases, errs, _ = run_scenario("clean-refusal-retries-fallback")
+            self.assertEqual(errs, [])
+            self.assertEqual(counts["clicks"], 2)
+            cr = cases["hovel-west-of-seam"]
+            self.assertTrue(cr["passed"])
+            self.assertEqual(cr["attempt"], 2)
+            self.assertEqual(cr["attempts"], 2)
+            self.assertEqual(cr["cursor"], [388, 415])
+            self.assertEqual(len(cr["prior_attempts"]), 1)
+            self.assertEqual(
+                preview._validate_case_evidence(
+                    cr, 800, "hovel-west-of-seam",
+                    require_pass=True, expected_occupied=False, require_adjacent=False,
+                    extended_hover=True, expected_mapper=54,
+                ),
+                [],
+            )
+            self.assertEqual(
+                preview._validate_case_outcome(
+                    cr, "hovel-west-of-seam", occupied=False, extended_hover=True,
+                    expected_structure_type=1, require_adjacent=False,
+                ),
+                [],
+            )
 
 
 if __name__ == "__main__":

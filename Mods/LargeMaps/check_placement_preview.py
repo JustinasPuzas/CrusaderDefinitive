@@ -736,32 +736,41 @@ def _packed_diamond_address(x, y, width):
     return row_start + (x - left)
 
 
-def configured_case_sites(case_name, width, *, occupied=False):
+def configured_case_candidates(case_name, width, *, occupied=False):
     mid = width // 2
     start_x, start_y = mid - 35, mid - 26
     ctrl_cam = (start_x + 7, start_y - 4)
     if case_name == "stockpile-occupied" or occupied:
-        return (start_x, start_y, ctrl_cam[0], ctrl_cam[1])
+        return ((start_x, start_y, ctrl_cam[0], ctrl_cam[1]),)
     if case_name in ("stockpile-valid", "stockpile-near-home"):
-        return (ctrl_cam[0], ctrl_cam[1], ctrl_cam[0], ctrl_cam[1])
+        return ((ctrl_cam[0], ctrl_cam[1], ctrl_cam[0], ctrl_cam[1]),)
     if case_name == "hovel-west-of-seam":
-        return (mid - 12, mid + 10, mid - 12, mid + 10)
+        return (
+            (mid - 12, mid + 10, mid - 12, mid + 10),
+            (mid - 12, mid + 15, mid - 12, mid + 15),
+        )
     if case_name == "hovel-east-of-seam":
-        return (mid + 12, mid + 10, mid + 12, mid + 10)
+        return (
+            (mid + 12, mid + 10, mid + 12, mid + 10),
+            (mid + 12, mid + 15, mid + 12, mid + 15),
+        )
     if case_name == "granary-east-of-seam":
-        return (mid + 21, mid + 22, mid + 21, mid + 22)
-    return (ctrl_cam[0], ctrl_cam[1], ctrl_cam[0], ctrl_cam[1])
+        return (
+            (mid + 21, mid + 22, mid + 21, mid + 22),
+            (mid + 27, mid + 22, mid + 27, mid + 22),
+        )
+    return ((ctrl_cam[0], ctrl_cam[1], ctrl_cam[0], ctrl_cam[1]),)
+
+
+def configured_case_sites(case_name, width, *, occupied=False):
+    return configured_case_candidates(case_name, width, occupied=occupied)[0]
 
 
 def _allowed_case_sites(case_name, width, initial_stockpiles=None):
-    if not _is_int(width) or width <= 0:
+    if not _is_int(width) or width <= 0 or case_name not in EXPECTED_CASE_MAPPERS:
         return None
-    mid = width // 2
-    cx, cy, vx, vy = configured_case_sites(case_name, width)
-    if case_name in ("stockpile-valid", "stockpile-occupied"):
-        return {(cx, cy)}
+    sites = {(cx, cy) for cx, cy, _, _ in configured_case_candidates(case_name, width)}
     if case_name == "stockpile-near-home":
-        sites = {(vx, vy)}
         for sp in (initial_stockpiles or ()):
             anchor = sp.get("anchor") if isinstance(sp, dict) else None
             if isinstance(anchor, list) and len(anchor) == 2 and all(_is_int(v) for v in anchor):
@@ -769,14 +778,7 @@ def _allowed_case_sites(case_name, width, initial_stockpiles=None):
                 for radius in range(1, 10):
                     for ox, oy in ((1, 0), (0, 1), (-1, 0), (0, -1)):
                         sites.add((ax + ox * radius, ay + oy * radius))
-        return sites
-    if case_name == "hovel-west-of-seam":
-        return {(mid - 12, mid + 10), (mid - 12, mid + 15)}
-    if case_name == "hovel-east-of-seam":
-        return {(mid + 12, mid + 10), (mid + 12, mid + 15)}
-    if case_name == "granary-east-of-seam":
-        return {(mid + 21, mid + 22), (mid + 27, mid + 22)}
-    return None
+    return sites
 
 
 def _inspect_attempt_stages(stages, expected_width):
@@ -910,6 +912,62 @@ def _changed_structure_map(before_tiles, stage_tiles):
     return changed
 
 
+def _build_hover_masks_and_preview(stages, activation_diffs):
+    before = stages["before"]["tiles"] if "before" in stages else None
+    masks = {}
+    if before is not None:
+        for method, stage_obj in stages.items():
+            if not method.startswith("hover"):
+                continue
+            table = stage_obj["tiles"]
+            masks[method] = {
+                flag: compact([pos for pos, tile in table.items() if pos in before and tile[flag] != before[pos][flag]])
+                for flag in ("construction", "alpha", "graphic", "structure")
+            }
+
+    def preview_union(stage_key):
+        if stage_key not in masks:
+            return None
+        changed = set(tuple(p) for p in masks[stage_key]["construction"]["tiles"])
+        changed.update(tuple(p) for p in masks[stage_key]["alpha"]["tiles"])
+        return len(changed)
+
+    raw_act_mut = any(cnt > 0 for cnt in activation_diffs.values()) if activation_diffs else False
+    if masks or activation_diffs:
+        raw_hover_mutated = any(layer["structure"]["count"] > 0 for layer in masks.values()) or raw_act_mut
+    else:
+        raw_hover_mutated = None
+    raw_preview = {
+        "immediate_count": preview_union("hover-immediate"),
+        "settled_count": preview_union("hover-after-tick"),
+        "pan_immediate_count": preview_union("hover-after-pan-immediate"),
+        "pan_count": preview_union("hover-after-pan"),
+        "alternate_immediate_count": preview_union("hover-after-alternate-mapper-immediate"),
+        "alternate_count": preview_union("hover-after-alternate-mapper"),
+        "restored_immediate_count": preview_union("hover-after-restoring-mapper-immediate"),
+        "restored_count": preview_union("hover-after-restoring-mapper"),
+        "hover_mutated_structure": raw_hover_mutated,
+    }
+    return masks, raw_preview
+
+
+def _build_stockpile_grid_matches(before, summary_rec, resolved_cursor):
+    if before is None or summary_rec is None or resolved_cursor is None:
+        return None
+    matches = []
+    for sp in ((summary_rec.get("starting_state") or {}).get("initial_stockpiles") or ()):
+        dx = sp["anchor"][0] - resolved_cursor[0]
+        dy = sp["anchor"][1] - resolved_cursor[1]
+        if abs(dx) <= PLACEMENT_RADIUS and abs(dy) <= PLACEMENT_RADIUS and (dx, dy) in before:
+            matches.append({
+                "id": sp["id"],
+                "anchor": list(sp["anchor"]),
+                "offset": [dx, dy],
+                "observed_structure": before[(dx, dy)]["structure"],
+            })
+    return matches
+
+
 def summarize_with_errors(tiles_path, summary_path=None):
     parse_errors = []
     by_case = parse_tiles(tiles_path, parse_errors)
@@ -933,8 +991,9 @@ def summarize_with_errors(tiles_path, summary_path=None):
         )
 
         # Retain all non-selected attempts from the same simulation (including full
-        # stage completeness, packed-address verification, and derived starting clearance)
-        # so incomplete or tainted retry histories are preserved and rejected.
+        # stage completeness, packed-address verification, hover masks, raw preview,
+        # center tile snapshots, and derived starting clearance) so incomplete or
+        # inconsistent retry histories are preserved and rejected.
         attempt_histories = (meta.get("attempt_histories") or {}) if meta is not None else {}
         all_attempt_ids = sorted(set(attempts_map.keys()) | {int(k) for k in attempt_histories.keys()})
         prior_attempts = []
@@ -942,17 +1001,31 @@ def summarize_with_errors(tiles_path, summary_path=None):
             if aid == selected_attempt:
                 continue
             cp_recs = list(attempt_histories.get(str(aid), []))
+            last_pa = cp_recs[-1] if cp_recs else None
             a_stages = attempts_map.get(aid, {})
             a_width = (
-                cp_recs[-1]["width"]
-                if cp_recs and _is_int(cp_recs[-1].get("width")) and cp_recs[-1]["width"] > 0
+                last_pa["width"]
+                if last_pa is not None and _is_int(last_pa.get("width")) and last_pa["width"] > 0
                 else summary_width
             )
             a_comp, a_meta, a_res, a_const_packed = _inspect_attempt_stages(a_stages, a_width)
             a_before = a_stages["before"]["tiles"] if "before" in a_stages else None
-            a_mapper_size = cp_recs[-1].get("mapper_size") if cp_recs else None
+            a_placed = a_stages["placed"]["tiles"] if "placed" in a_stages else None
+            a_mapper_size = last_pa.get("mapper_size") if last_pa is not None else None
             a_raw_clear, a_fp_blocked = _derive_clear_footprint(a_before, a_mapper_size)
             raw_act, raw_hov, raw_clk = _summarize_attempt_tile_diffs(a_stages)
+            a_masks, a_raw_preview = _build_hover_masks_and_preview(a_stages, raw_act)
+            a_identity = (
+                a_meta.get("before")
+                or a_meta.get("pre-activation")
+                or (next(iter(a_meta.values())) if a_meta else None)
+            )
+            a_cursor = (
+                list(a_identity["cursor"])
+                if a_identity is not None
+                else (list(last_pa["cursor"]) if last_pa is not None else None)
+            )
+            a_sp_matches = _build_stockpile_grid_matches(a_before, last_pa, a_cursor)
             prior_attempts.append({
                 "attempt": aid,
                 "checkpoints": [r["checkpoint"] for r in cp_recs],
@@ -962,9 +1035,14 @@ def summarize_with_errors(tiles_path, summary_path=None):
                 "stage_meta": a_meta,
                 "action_results": a_res,
                 "stage_construction_packed": a_const_packed,
+                "hover": a_masks,
+                "raw_preview": a_raw_preview,
                 "tile_state": {
+                    "center_before": dict(a_before[(0, 0)]) if (a_before is not None and (0, 0) in a_before) else None,
+                    "center_after": dict(a_placed[(0, 0)]) if (a_placed is not None and (0, 0) in a_placed) else None,
                     "raw_clear_footprint": a_raw_clear,
                     "footprint_blocked_tiles": a_fp_blocked,
+                    "initial_stockpile_grid_matches": a_sp_matches,
                 },
                 "raw_activation_diffs": raw_act,
                 "raw_hover_structure_diffs": raw_hov,
@@ -982,58 +1060,9 @@ def summarize_with_errors(tiles_path, summary_path=None):
             or (next(iter(stage_meta.values())) if stage_meta else None)
         )
 
-        activation_structure_diffs = {}
-        if pre_act is not None:
-            for act_stage in ("mapper-activation", "mapper-activation-tick", "before"):
-                if act_stage in stages:
-                    table = stages[act_stage]["tiles"]
-                    activation_structure_diffs[act_stage] = sum(
-                        1 for pos, tile in table.items()
-                        if pos in pre_act and tile["structure"] != pre_act[pos]["structure"]
-                    )
-        if before is not None:
-            for act_stage in ("alternate-mapper-activation", "restoring-mapper-activation"):
-                if act_stage in stages:
-                    table = stages[act_stage]["tiles"]
-                    activation_structure_diffs[act_stage] = sum(
-                        1 for pos, tile in table.items()
-                        if pos in before and tile["structure"] != before[pos]["structure"]
-                    )
-
-        masks = {}
-        if before is not None:
-            for method, stage_obj in stages.items():
-                if not method.startswith("hover"):
-                    continue
-                table = stage_obj["tiles"]
-                masks[method] = {
-                    flag: compact([pos for pos, tile in table.items() if pos in before and tile[flag] != before[pos][flag]])
-                    for flag in ("construction", "alpha", "graphic", "structure")
-                }
-
-        def preview_union(stage_key):
-            if stage_key not in masks:
-                return None
-            changed = set(tuple(p) for p in masks[stage_key]["construction"]["tiles"])
-            changed.update(tuple(p) for p in masks[stage_key]["alpha"]["tiles"])
-            return len(changed)
-
-        raw_act_mut = any(cnt > 0 for cnt in activation_structure_diffs.values()) if activation_structure_diffs else False
-        if masks or activation_structure_diffs:
-            raw_hover_mutated = any(layer["structure"]["count"] > 0 for layer in masks.values()) or raw_act_mut
-        else:
-            raw_hover_mutated = None
-        raw_preview = {
-            "immediate_count": preview_union("hover-immediate"),
-            "settled_count": preview_union("hover-after-tick"),
-            "pan_immediate_count": preview_union("hover-after-pan-immediate"),
-            "pan_count": preview_union("hover-after-pan"),
-            "alternate_immediate_count": preview_union("hover-after-alternate-mapper-immediate"),
-            "alternate_count": preview_union("hover-after-alternate-mapper"),
-            "restored_immediate_count": preview_union("hover-after-restoring-mapper-immediate"),
-            "restored_count": preview_union("hover-after-restoring-mapper"),
-            "hover_mutated_structure": raw_hover_mutated,
-        }
+        activation_structure_diffs, _, _ = _summarize_attempt_tile_diffs(stages)
+        masks, raw_preview = _build_hover_masks_and_preview(stages, activation_structure_diffs)
+        raw_hover_mutated = raw_preview["hover_mutated_structure"]
 
         placed_tiles = (
             compact([
@@ -1088,19 +1117,7 @@ def summarize_with_errors(tiles_path, summary_path=None):
             before, meta["mapper_size"] if meta is not None else None
         )
         resolved_cursor = list(identity["cursor"]) if identity else (list(meta["cursor"]) if meta is not None else None)
-        stockpile_grid_matches = None
-        if before is not None and meta is not None and resolved_cursor is not None:
-            stockpile_grid_matches = []
-            for sp in meta["starting_state"]["initial_stockpiles"]:
-                dx = sp["anchor"][0] - resolved_cursor[0]
-                dy = sp["anchor"][1] - resolved_cursor[1]
-                if abs(dx) <= PLACEMENT_RADIUS and abs(dy) <= PLACEMENT_RADIUS and (dx, dy) in before:
-                    stockpile_grid_matches.append({
-                        "id": sp["id"],
-                        "anchor": list(sp["anchor"]),
-                        "offset": [dx, dy],
-                        "observed_structure": before[(dx, dy)]["structure"],
-                    })
+        stockpile_grid_matches = _build_stockpile_grid_matches(before, meta, resolved_cursor)
 
         # Prefer raw observed tile metrics over summary counts so a contradictory summary
         # can never mask a raw tile readback; reconciliation checks compare both explicitly.
@@ -1269,32 +1286,200 @@ def _expected_footprint_packed_list(cursor, mapper_size, width):
     return sorted(packed)
 
 
-def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
-                                  expected_occupied=None, expected_mapper_size=None):
+def _reconcile_action_results(ars, action_results, label, *, extended_hover=False):
     errors = []
-    records = case.get("checkpoint_records")
+    if not isinstance(ars, dict):
+        return [f"{label}: missing summary action results."]
+    if not isinstance(action_results, dict):
+        return [f"{label}: missing tile stage action results."]
+    if not _is_int(ars.get("hover")):
+        errors.append(f"{label}: missing integer summary hoverResult.")
+    else:
+        for st in ("hover-immediate", "hover-after-tick"):
+            if st in action_results and action_results[st] != ars["hover"]:
+                errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary hoverResult {ars['hover']}.")
+    if not _is_int(ars.get("click")):
+        errors.append(f"{label}: missing integer summary clickResult.")
+    else:
+        for st in ("click-immediate", "click-after-tick", "placed"):
+            if st in action_results and action_results[st] != ars["click"]:
+                errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary clickResult {ars['click']}.")
+    if extended_hover:
+        for key, stages_for_key in (
+            ("pan", ("hover-after-pan-immediate", "hover-after-pan")),
+            ("alternate", ("hover-after-alternate-mapper-immediate", "hover-after-alternate-mapper")),
+            ("restored", ("hover-after-restoring-mapper-immediate", "hover-after-restoring-mapper")),
+        ):
+            if not _is_int(ars.get(key)):
+                errors.append(f"{label}: missing integer summary {key}Result.")
+            else:
+                for st in stages_for_key:
+                    if st in action_results and action_results[st] != ars[key]:
+                        errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary {key}Result {ars[key]}.")
+    return errors
+
+
+def _reconcile_center_summary(center_summary, tile_state, cursor, expected_width, label, *, require_after=True):
+    errors = []
+    if not isinstance(tile_state, dict) or tile_state.get("center_before") is None:
+        return [f"{label}: missing center_before tile_state."]
+    if require_after and tile_state.get("center_after") is None:
+        return [f"{label}: missing center_after tile_state."]
+    if not isinstance(center_summary, dict):
+        return [f"{label}: missing summary center tile snapshot."]
+    cb = tile_state["center_before"]
+    ca = tile_state.get("center_after")
+    cursor_ok = isinstance(cursor, list) and len(cursor) == 2 and all(_is_int(v) for v in cursor)
+    if cursor_ok and _is_int(expected_width) and expected_width > 0 and _inside_active_diamond(cursor[0], cursor[1], expected_width):
+        exp_center_packed = _packed_diamond_address(cursor[0], cursor[1], expected_width)
+        if cb.get("packed") != exp_center_packed:
+            errors.append(
+                f"{label}: center_before.packed ({cb.get('packed')}) != "
+                f"expected diamond address {exp_center_packed} for {cursor} at width {expected_width}."
+            )
+    if center_summary.get("packed") != cb.get("packed"):
+        errors.append(f"{label}: centerPacked {center_summary.get('packed')} != tile {cb.get('packed')}.")
+    if center_summary.get("structure_before") != cb.get("structure"):
+        errors.append(f"{label}: centerStructureBefore {center_summary.get('structure_before')} != tile {cb.get('structure')}.")
+    if require_after and center_summary.get("structure_after") != ca.get("structure"):
+        errors.append(f"{label}: centerStructureAfter {center_summary.get('structure_after')} != tile {ca.get('structure')}.")
+    for field in ("height", "ground_height", "logic", "logic2", "wall", "organism"):
+        if center_summary.get(field) != cb.get(field):
+            errors.append(f"{label}: summary center {field}={center_summary.get(field)} != tile {cb.get(field)}.")
+    return errors
+
+
+def _validate_stock_construction_checkpoint(
+    rec, cp_name, label, *, expected_width, expected_occupied, resolved_size,
+    expected_fp_packed, expected_fp_packed_set, hover_cp_set, stage_const_packed,
+    expected_peak, require_full_hover_footprint=True,
+):
+    errors = []
+    cp_stock = rec.get("stock_buffer_readback") or {}
+    cp_obs_prev = cp_stock.get("observed_preview_changes")
+    cp_obs_prev_mis = cp_stock.get("observed_preview_mismatches")
+    cp_obs_prev_packed = cp_stock.get("observed_preview_packed")
+    cp_obs_prev_trunc = bool(cp_stock.get("observed_preview_packed_truncated"))
+    cp_peak_prev = cp_stock.get("hover_preview_changes")
+
+    if not _is_int(cp_peak_prev):
+        errors.append(f"{label} checkpoint {cp_name!r}: missing stockPreviewChanges.")
+    if not _is_int(cp_obs_prev):
+        errors.append(f"{label} checkpoint {cp_name!r}: missing observedStockPreviewChanges.")
+    if not _is_int(cp_obs_prev_mis):
+        errors.append(f"{label} checkpoint {cp_name!r}: missing observedStockPreviewMismatches.")
+    elif cp_obs_prev_mis != 0:
+        errors.append(
+            f"{label} checkpoint {cp_name!r}: observedStockPreviewMismatches={cp_obs_prev_mis} "
+            f"(changed={cp_obs_prev}, packed={cp_obs_prev_packed})."
+        )
+    if not isinstance(cp_obs_prev_packed, list):
+        errors.append(f"{label} checkpoint {cp_name!r}: missing observedStockPreviewPacked list.")
+    elif _is_int(cp_obs_prev):
+        if cp_obs_prev_trunc:
+            errors.append(
+                f"{label} checkpoint {cp_name!r}: observedStockPreviewPacked was truncated "
+                f"({cp_obs_prev} cells); cannot certify exact packed cells."
+            )
+        elif len(cp_obs_prev_packed) != cp_obs_prev:
+            errors.append(
+                f"{label} checkpoint {cp_name!r}: len(observedStockPreviewPacked) "
+                f"({len(cp_obs_prev_packed)}) != observedStockPreviewChanges ({cp_obs_prev})."
+            )
+        if cp_obs_prev_packed != sorted(set(cp_obs_prev_packed)):
+            errors.append(
+                f"{label} checkpoint {cp_name!r}: observedStockPreviewPacked is not sorted unique."
+            )
+
+    new_peak = expected_peak
+    if _is_int(cp_obs_prev):
+        new_peak = cp_obs_prev if expected_peak is None else max(expected_peak, cp_obs_prev)
+        if _is_int(cp_peak_prev) and cp_peak_prev != new_peak:
+            errors.append(
+                f"{label} checkpoint {cp_name!r}: stockPreviewChanges peak ({cp_peak_prev}) != "
+                f"running peak of observedStockPreviewChanges ({new_peak})."
+            )
+        if expected_width != 800:
+            if cp_obs_prev != 0 or cp_obs_prev_packed or (_is_int(cp_peak_prev) and cp_peak_prev != 0):
+                errors.append(
+                    f"{label} checkpoint {cp_name!r}: wide width {expected_width} wrote "
+                    f"{cp_obs_prev} cells into stock construction layer (packed={cp_obs_prev_packed})."
+                )
+        else:
+            stage_key = "placed" if cp_name == "final" else cp_name
+            raw_const_packed = stage_const_packed.get(stage_key)
+            if cp_name in ("mapper-activation", "mapper-activation-tick", "before") or expected_occupied is True:
+                if cp_obs_prev != 0 or cp_obs_prev_packed:
+                    errors.append(
+                        f"{label} checkpoint {cp_name!r}: expected 0 stock construction changes, "
+                        f"got {cp_obs_prev} (packed={cp_obs_prev_packed})."
+                    )
+                if isinstance(raw_const_packed, list) and raw_const_packed:
+                    errors.append(
+                        f"{label} checkpoint {cp_name!r}: expected 0 local construction diffs, "
+                        f"got {len(raw_const_packed)}."
+                    )
+            elif expected_occupied is False:
+                if isinstance(raw_const_packed, list) and not cp_obs_prev_trunc and cp_obs_prev_packed != raw_const_packed:
+                    errors.append(
+                        f"{label} checkpoint {cp_name!r}: width-800 stock construction packed cells "
+                        f"({len(cp_obs_prev_packed)}) disagreed with local construction diffs ({len(raw_const_packed)})."
+                    )
+                if require_full_hover_footprint and cp_name in hover_cp_set and isinstance(expected_fp_packed, list):
+                    if cp_obs_prev != len(expected_fp_packed) or (not cp_obs_prev_trunc and cp_obs_prev_packed != expected_fp_packed):
+                        errors.append(
+                            f"{label} checkpoint {cp_name!r}: width-800 hover stock construction packed cells "
+                            f"(count={cp_obs_prev}) disagreed with expected {resolved_size}x{resolved_size} footprint."
+                        )
+                elif isinstance(expected_fp_packed, list) and not cp_obs_prev_trunc:
+                    outside_packed = [p for p in cp_obs_prev_packed if p not in expected_fp_packed_set]
+                    if outside_packed:
+                        errors.append(
+                            f"{label} checkpoint {cp_name!r}: width-800 stock construction wrote outside "
+                            f"permitted footprint: {outside_packed[:5]}."
+                        )
+    return errors, new_peak
+
+
+def _validate_checkpoint_sequence(
+    records, terminal_rec, label, *, expected_cps, expected_width, expected_seat,
+    expected_mapper, expected_mapper_size, extended_hover, expected_occupied,
+    stage_const_packed, mode="winning",
+):
+    """Shared progressive checkpoint validator for winning and prior retry attempts."""
+    errors = []
     if not isinstance(records, list) or not records:
-        return [f"{label}: missing retained checkpoint_records for selected attempt."]
-    expected_cps = list(REQUIRED_SEAM_CHECKPOINTS if extended_hover else REQUIRED_CONTROL_CHECKPOINTS)
+        return [f"{label}: missing retained checkpoint_records."]
     observed_cps = [rec.get("checkpoint") for rec in records]
     if observed_cps != expected_cps:
         errors.append(f"{label}: expected checkpoint sequence {expected_cps}, got {observed_cps}.")
 
-    summary_id = case.get("summary_identity") or {}
-    final_starting = case.get("starting_state") or {}
-    final_ars = case.get("action_results_summary") or {}
-    final_ps = case.get("preview_summary") or {}
-    final_funds = case.get("funds") or {}
-    final_buildings = case.get("buildings") or {}
-    final_center = case.get("center_summary") or {}
-    final_stock = case.get("stock_buffer_readback") or {}
-    final_watched = case.get("watched_readback") or {}
-    final_collection = case.get("collection") or {}
-    stage_const_packed = case.get("stage_construction_packed") or {}
-    resolved_size = expected_mapper_size if _is_int(expected_mapper_size) else case.get("mapper_size")
+    is_winning = mode == "winning"
+    is_blocked = mode == "prior-blocked-start"
+    is_clean_refusal = mode == "prior-clean-refusal"
+
+    term_attempt = terminal_rec.get("attempt")
+    term_width = terminal_rec.get("width")
+    term_seat = terminal_rec.get("seat")
+    term_id = terminal_rec.get("summary_identity") if is_winning else terminal_rec
+    term_mapper = (term_id or {}).get("mapper")
+    term_cursor = (term_id or {}).get("cursor")
+    term_camera = (term_id or {}).get("camera")
+    term_size = terminal_rec.get("mapper_size")
+    term_starting = terminal_rec.get("starting_state") or {}
+    term_ars = terminal_rec.get("action_results_summary") or {}
+    term_ps = terminal_rec.get("preview_summary") or {}
+    term_funds = terminal_rec.get("funds") or {}
+    term_buildings = terminal_rec.get("buildings") or {}
+    term_center = terminal_rec.get("center_summary") or {}
+    term_stock = terminal_rec.get("stock_buffer_readback") or {}
+    term_watched = terminal_rec.get("watched_readback") or {}
+    term_collection = terminal_rec.get("collection") or {}
+
+    resolved_size = expected_mapper_size if _is_int(expected_mapper_size) else term_size
     expected_fp_packed = (
-        _expected_footprint_packed_list(summary_id.get("cursor"), resolved_size, case.get("width"))
-        if case.get("width") == 800 and expected_occupied is False else []
+        _expected_footprint_packed_list(term_cursor, resolved_size, expected_width)
+        if expected_width == 800 and expected_occupied is False else []
     )
     expected_fp_packed_set = set(expected_fp_packed) if isinstance(expected_fp_packed, list) else set()
     hover_cp_set = set(HOVER_STAGES_SEAM if extended_hover else HOVER_STAGES_CONTROL)
@@ -1307,7 +1492,7 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
     prev_added_matching = None
     prev_added_count = None
     prev_added_items = []
-    final_added_list = list(final_buildings.get("added") or [])
+    final_added_list = list(term_buildings.get("added") or [])
     final_added_ids = [b.get("id") for b in final_added_list if isinstance(b, dict) and _is_int(b.get("id"))]
     if len(set(final_added_ids)) != len(final_added_ids):
         errors.append(f"{label}: final buildings.added contains duplicate building IDs (slot reuse): {final_added_list}.")
@@ -1319,71 +1504,78 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
     for rec in records:
         cp_name = rec.get("checkpoint")
         cp_order = CHECKPOINT_ORDER.get(cp_name, -1)
-        if rec.get("attempt") != case.get("attempt"):
-            errors.append(f"{label} checkpoint {cp_name!r}: attempt {rec.get('attempt')} != final {case.get('attempt')}.")
-        if rec.get("width") != case.get("width"):
-            errors.append(f"{label} checkpoint {cp_name!r}: width {rec.get('width')} != final {case.get('width')}.")
-        if rec.get("seat") != case.get("seat"):
-            errors.append(f"{label} checkpoint {cp_name!r}: seat {rec.get('seat')} != final {case.get('seat')}.")
-        if rec.get("mapper") != summary_id.get("mapper"):
-            errors.append(f"{label} checkpoint {cp_name!r}: mapper {rec.get('mapper')} != final {summary_id.get('mapper')}.")
-        if rec.get("cursor") != summary_id.get("cursor"):
-            errors.append(f"{label} checkpoint {cp_name!r}: cursor {rec.get('cursor')} != final {summary_id.get('cursor')}.")
-        if rec.get("camera") != summary_id.get("camera"):
-            errors.append(f"{label} checkpoint {cp_name!r}: camera {rec.get('camera')} != final {summary_id.get('camera')}.")
-        if rec.get("mapper_size") is not None and rec.get("mapper_size") != case.get("mapper_size"):
-            errors.append(f"{label} checkpoint {cp_name!r}: mapper_size {rec.get('mapper_size')} != final {case.get('mapper_size')}.")
+        if not is_winning and cp_name in ("final", "setup-failed"):
+            errors.append(f"{label} checkpoint {cp_name!r}: emitted terminal checkpoint before retry.")
+        if rec.get("attempt") != term_attempt:
+            errors.append(f"{label} checkpoint {cp_name!r}: attempt {rec.get('attempt')} != {term_attempt}.")
+        if rec.get("width") != expected_width or rec.get("width") != term_width:
+            errors.append(f"{label} checkpoint {cp_name!r}: width {rec.get('width')} != {expected_width}.")
+        if expected_seat is not None and rec.get("seat") != expected_seat:
+            errors.append(f"{label} checkpoint {cp_name!r}: seat {rec.get('seat')} != {expected_seat}.")
+        elif rec.get("seat") != term_seat:
+            errors.append(f"{label} checkpoint {cp_name!r}: seat {rec.get('seat')} != {term_seat}.")
+        if _is_int(expected_mapper) and rec.get("mapper") != expected_mapper:
+            errors.append(f"{label} checkpoint {cp_name!r}: mapper {rec.get('mapper')} != expected {expected_mapper}.")
+        elif rec.get("mapper") != term_mapper:
+            errors.append(f"{label} checkpoint {cp_name!r}: mapper {rec.get('mapper')} != {term_mapper}.")
+        if rec.get("cursor") != term_cursor:
+            errors.append(f"{label} checkpoint {cp_name!r}: cursor {rec.get('cursor')} != {term_cursor}.")
+        if rec.get("camera") != term_camera:
+            errors.append(f"{label} checkpoint {cp_name!r}: camera {rec.get('camera')} != {term_camera}.")
+        if rec.get("mapper_size") is not None and rec.get("mapper_size") != term_size:
+            errors.append(f"{label} checkpoint {cp_name!r}: mapper_size {rec.get('mapper_size')} != {term_size}.")
 
         cp_col = rec.get("collection") or {}
-        if cp_col.get("funds_settled") is not None and cp_col.get("funds_settled") != final_collection.get("funds_settled"):
-            errors.append(f"{label} checkpoint {cp_name!r}: funds_settled disagrees with final.")
-        if rec.get("passed") is False and case.get("passed") is True:
-            errors.append(f"{label} checkpoint {cp_name!r}: recorded passed=false later overridden by final passed=true.")
-        if rec.get("failure_reason") and not case.get("failure_reason"):
-            errors.append(f"{label} checkpoint {cp_name!r}: recorded failure_reason {rec.get('failure_reason')!r} later cleared.")
-        if cp_col.get("click_skipped_reason") and not final_collection.get("click_skipped_reason"):
-            errors.append(
-                f"{label} checkpoint {cp_name!r}: recorded click_skipped_reason "
-                f"{cp_col.get('click_skipped_reason')!r} later cleared."
-            )
+        if cp_col.get("funds_settled") is not None and cp_col.get("funds_settled") != term_collection.get("funds_settled"):
+            errors.append(f"{label} checkpoint {cp_name!r}: funds_settled disagrees with attempt terminal record.")
+        if is_winning:
+            if rec.get("passed") is False and terminal_rec.get("passed") is True:
+                errors.append(f"{label} checkpoint {cp_name!r}: recorded passed=false later overridden by final passed=true.")
+            if rec.get("failure_reason") and not terminal_rec.get("failure_reason"):
+                errors.append(f"{label} checkpoint {cp_name!r}: recorded failure_reason {rec.get('failure_reason')!r} later cleared.")
+            if cp_col.get("click_skipped_reason") and not term_collection.get("click_skipped_reason"):
+                errors.append(
+                    f"{label} checkpoint {cp_name!r}: recorded click_skipped_reason "
+                    f"{cp_col.get('click_skipped_reason')!r} later cleared."
+                )
 
         cp_start = rec.get("starting_state") or {}
         for key in ("valid", "clear_footprint", "owned_keep_at_center", "adjacent_stockpile"):
-            if cp_start.get(key) is not None and cp_start.get(key) != final_starting.get(key):
-                errors.append(f"{label} checkpoint {cp_name!r}: starting_state.{key} disagrees with final.")
-        if cp_name != "setup-failed" and cp_start.get("initial_stockpiles") != final_starting.get("initial_stockpiles"):
-            errors.append(f"{label} checkpoint {cp_name!r}: initial_stockpiles disagrees with final.")
+            if cp_start.get(key) is not None and cp_start.get(key) != term_starting.get(key):
+                errors.append(f"{label} checkpoint {cp_name!r}: starting_state.{key} disagrees with attempt terminal record.")
+        if cp_name != "setup-failed" and cp_start.get("initial_stockpiles") != term_starting.get("initial_stockpiles"):
+            errors.append(f"{label} checkpoint {cp_name!r}: initial_stockpiles disagrees with attempt terminal record.")
 
         cp_ars = rec.get("action_results_summary") or {}
         for key in ("hover", "pan", "alternate", "restored", "click"):
-            if cp_ars.get(key) is not None and cp_ars.get(key) != final_ars.get(key):
+            if cp_ars.get(key) is not None and cp_ars.get(key) != term_ars.get(key):
                 errors.append(
                     f"{label} checkpoint {cp_name!r}: action_results_summary.{key} ({cp_ars.get(key)}) "
-                    f"!= final ({final_ars.get(key)})."
+                    f"!= terminal ({term_ars.get(key)})."
                 )
 
         cp_ps = rec.get("preview_summary") or {}
         for key in PREVIEW_COUNT_KEYS_SEAM:
-            if cp_ps.get(key) is not None and cp_ps.get(key) != final_ps.get(key):
+            if cp_ps.get(key) is not None and cp_ps.get(key) != term_ps.get(key):
                 errors.append(
                     f"{label} checkpoint {cp_name!r}: preview_summary.{key} ({cp_ps.get(key)}) "
-                    f"!= final ({final_ps.get(key)})."
+                    f"!= terminal ({term_ps.get(key)})."
                 )
-        if cp_ps.get("hover_mutated_structure") is True and final_ps.get("hover_mutated_structure") is not True:
+        if cp_ps.get("hover_mutated_structure") is True and term_ps.get("hover_mutated_structure") is not True:
             errors.append(f"{label} checkpoint {cp_name!r}: recorded hover_mutated_structure=true later cleared.")
 
         cp_funds = rec.get("funds") or {}
         for key in REQUIRED_FUNDS_CHECKPOINTS:
-            if cp_funds.get(key) is not None and cp_funds.get(key) != final_funds.get(key):
-                errors.append(f"{label} checkpoint {cp_name!r}: funds.{key} disagrees with final.")
+            if cp_funds.get(key) is not None and cp_funds.get(key) != term_funds.get(key):
+                errors.append(f"{label} checkpoint {cp_name!r}: funds.{key} disagrees with attempt terminal record.")
 
         cp_bld = rec.get("buildings") or {}
         for key in ("click_immediate_structure_changes", "click_after_tick_structure_changes",
                     "settled_structure_changes", "committed_structure_tiles"):
-            if cp_bld.get(key) is not None and cp_bld.get(key) != final_buildings.get(key):
-                errors.append(f"{label} checkpoint {cp_name!r}: buildings.{key} disagrees with final.")
+            if cp_bld.get(key) is not None and cp_bld.get(key) != term_buildings.get(key):
+                errors.append(f"{label} checkpoint {cp_name!r}: buildings.{key} disagrees with attempt terminal record.")
         cp_added_match = cp_bld.get("added_matching_count")
-        final_added_match = final_buildings.get("added_matching_count")
+        final_added_match = term_buildings.get("added_matching_count")
         if _is_int(cp_added_match):
             if prev_added_matching is not None and cp_added_match < prev_added_matching:
                 errors.append(
@@ -1393,23 +1585,19 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
             if _is_int(final_added_match) and cp_added_match > final_added_match:
                 errors.append(
                     f"{label} checkpoint {cp_name!r}: added_matching_count ({cp_added_match}) "
-                    f"exceeds final ({final_added_match})."
+                    f"exceeds terminal ({final_added_match})."
                 )
             if cp_order >= CHECKPOINT_ORDER["placed"] and cp_added_match != final_added_match:
-                errors.append(f"{label} checkpoint {cp_name!r}: buildings.added_matching_count disagrees with final.")
+                errors.append(f"{label} checkpoint {cp_name!r}: buildings.added_matching_count disagrees with terminal.")
             prev_added_matching = cp_added_match
         cp_added = cp_bld.get("added") or []
         cp_obs_added = cp_bld.get("observed_added") or []
         cp_obs_init_changes = cp_bld.get("observed_initial_changes") or []
         cp_init_changes = cp_bld.get("initial_changes") or []
         if cp_obs_init_changes:
-            errors.append(
-                f"{label} checkpoint {cp_name!r}: unexpected observed_initial_changes ({cp_obs_init_changes})."
-            )
+            errors.append(f"{label} checkpoint {cp_name!r}: unexpected observed_initial_changes ({cp_obs_init_changes}).")
         if cp_init_changes:
-            errors.append(
-                f"{label} checkpoint {cp_name!r}: unexpected initial_changes ({cp_init_changes})."
-            )
+            errors.append(f"{label} checkpoint {cp_name!r}: unexpected initial_changes ({cp_init_changes}).")
         if cp_order >= CHECKPOINT_ORDER["click-immediate"]:
             cp_added_ids = [b.get("id") for b in cp_added if isinstance(b, dict) and _is_int(b.get("id"))]
             if len(set(cp_added_ids)) != len(cp_added_ids):
@@ -1432,10 +1620,12 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
                 bid = b.get("id") if isinstance(b, dict) else None
                 if bid not in final_added_by_id or final_added_by_id[bid] != b:
                     errors.append(
-                        f"{label} checkpoint {cp_name!r}: building {b} missing or altered in final buildings.added."
+                        f"{label} checkpoint {cp_name!r}: building {b} missing or altered in terminal buildings.added."
                     )
-            if cp_order >= CHECKPOINT_ORDER["placed"] and cp_added != final_buildings.get("added"):
-                errors.append(f"{label} checkpoint {cp_name!r}: buildings.added disagrees with final.")
+            if cp_order >= CHECKPOINT_ORDER["placed"] and cp_added != term_buildings.get("added"):
+                errors.append(f"{label} checkpoint {cp_name!r}: buildings.added disagrees with terminal.")
+            if is_clean_refusal and (cp_added or cp_obs_added):
+                errors.append(f"{label} checkpoint {cp_name!r}: clean-refusal retry added buildings ({cp_added}).")
             prev_added_count = len(cp_added)
             prev_added_items = list(cp_added)
         elif cp_added or cp_obs_added:
@@ -1445,7 +1635,7 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
             )
 
         cp_center = rec.get("center_summary")
-        if isinstance(cp_center, dict) and isinstance(final_center, dict):
+        if isinstance(cp_center, dict) and isinstance(term_center, dict):
             center_keys = (
                 ("packed", "structure_before")
                 if cp_name in ("pre-activation", "mapper-activation", "mapper-activation-tick")
@@ -1453,31 +1643,31 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
             )
             for key in center_keys:
                 val = cp_center.get(key)
-                if val is not None and val != final_center.get(key):
-                    errors.append(f"{label} checkpoint {cp_name!r}: center_summary.{key} disagrees with final.")
+                if val is not None and val != term_center.get(key):
+                    errors.append(f"{label} checkpoint {cp_name!r}: center_summary.{key} disagrees with terminal.")
 
         cp_stock = rec.get("stock_buffer_readback") or {}
         cp_watched = rec.get("watched_readback") or {}
         if (cp_stock.get("initial_non_zero_tiles") is not None
-                and cp_stock.get("initial_non_zero_tiles") != final_stock.get("initial_non_zero_tiles")):
-            errors.append(f"{label} checkpoint {cp_name!r}: stock initial_non_zero_tiles disagrees with final.")
+                and cp_stock.get("initial_non_zero_tiles") != term_stock.get("initial_non_zero_tiles")):
+            errors.append(f"{label} checkpoint {cp_name!r}: stock initial_non_zero_tiles disagrees with terminal.")
         for mono_key in ("hover_preview_changes", "hover_structure_changes"):
             cval = cp_stock.get(mono_key)
-            fval = final_stock.get(mono_key)
+            fval = term_stock.get(mono_key)
             if _is_int(cval) and _is_int(fval) and cval > fval:
-                errors.append(f"{label} checkpoint {cp_name!r}: stock {mono_key} ({cval}) decreased to final ({fval}).")
+                errors.append(f"{label} checkpoint {cp_name!r}: stock {mono_key} ({cval}) decreased to terminal ({fval}).")
         cp_obs_stock = cp_stock.get("observed_structure_changes")
         cp_obs_watched = cp_watched.get("observed_structure_changes")
         cp_watched_hover = cp_watched.get("hover_structure_changes")
         cp_watched_click = cp_watched.get("click_structure_changes")
-        if _is_int(cp_watched_hover) and _is_int(final_watched.get("hover_structure_changes")):
-            if cp_watched_hover > final_watched["hover_structure_changes"]:
+        if _is_int(cp_watched_hover) and _is_int(term_watched.get("hover_structure_changes")):
+            if cp_watched_hover > term_watched["hover_structure_changes"]:
                 errors.append(
                     f"{label} checkpoint {cp_name!r}: watched hover_structure_changes ({cp_watched_hover}) "
-                    f"decreased to final ({final_watched['hover_structure_changes']})."
+                    f"decreased to terminal ({term_watched['hover_structure_changes']})."
                 )
         cp_click_stock = cp_stock.get("click_structure_changes")
-        final_click_stock = final_stock.get("click_structure_changes")
+        final_click_stock = term_stock.get("click_structure_changes")
         if _is_int(cp_click_stock):
             if prev_click_stock is not None and cp_click_stock < prev_click_stock:
                 errors.append(
@@ -1487,13 +1677,13 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
             if _is_int(final_click_stock) and cp_click_stock > final_click_stock:
                 errors.append(
                     f"{label} checkpoint {cp_name!r}: stock click_structure_changes ({cp_click_stock}) "
-                    f"decreased to final ({final_click_stock})."
+                    f"decreased to terminal ({final_click_stock})."
                 )
             if cp_order >= CHECKPOINT_ORDER["placed"] and cp_click_stock != final_click_stock:
-                errors.append(f"{label} checkpoint {cp_name!r}: stock click_structure_changes disagrees with final.")
+                errors.append(f"{label} checkpoint {cp_name!r}: stock click_structure_changes disagrees with terminal.")
             prev_click_stock = cp_click_stock
 
-        # Enforce required populated fields at each progressive checkpoint emitted by the sampler.
+        # Affirmative progressive field requirements shared across winning and prior attempts.
         if cp_order >= CHECKPOINT_ORDER["pre-activation"]:
             if cp_col.get("funds_settled") is not True:
                 errors.append(f"{label} checkpoint {cp_name!r}: funds_settled must be true.")
@@ -1523,96 +1713,31 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
                 errors.append(f"{label} checkpoint {cp_name!r}: missing observedWatchedStructureChanges.")
             if cp_watched_hover != 0:
                 errors.append(f"{label} checkpoint {cp_name!r}: expected watchedHoverStructureChanges=0, got {cp_watched_hover!r}.")
-            cp_obs_prev = cp_stock.get("observed_preview_changes")
-            cp_obs_prev_mis = cp_stock.get("observed_preview_mismatches")
-            cp_obs_prev_packed = cp_stock.get("observed_preview_packed")
-            cp_obs_prev_trunc = bool(cp_stock.get("observed_preview_packed_truncated"))
-            cp_peak_prev = cp_stock.get("hover_preview_changes")
-            if not _is_int(cp_peak_prev):
-                errors.append(f"{label} checkpoint {cp_name!r}: missing stockPreviewChanges.")
-            if not _is_int(cp_obs_prev):
-                errors.append(f"{label} checkpoint {cp_name!r}: missing observedStockPreviewChanges.")
-            if not _is_int(cp_obs_prev_mis):
-                errors.append(f"{label} checkpoint {cp_name!r}: missing observedStockPreviewMismatches.")
-            elif cp_obs_prev_mis != 0:
-                errors.append(
-                    f"{label} checkpoint {cp_name!r}: observedStockPreviewMismatches={cp_obs_prev_mis} "
-                    f"(changed={cp_obs_prev}, packed={cp_obs_prev_packed})."
-                )
-            if not isinstance(cp_obs_prev_packed, list):
-                errors.append(f"{label} checkpoint {cp_name!r}: missing observedStockPreviewPacked list.")
-            elif _is_int(cp_obs_prev):
-                if cp_obs_prev_trunc:
-                    errors.append(
-                        f"{label} checkpoint {cp_name!r}: observedStockPreviewPacked was truncated "
-                        f"({cp_obs_prev} cells); cannot certify exact packed cells."
-                    )
-                elif len(cp_obs_prev_packed) != cp_obs_prev:
-                    errors.append(
-                        f"{label} checkpoint {cp_name!r}: len(observedStockPreviewPacked) "
-                        f"({len(cp_obs_prev_packed)}) != observedStockPreviewChanges ({cp_obs_prev})."
-                    )
-                if cp_obs_prev_packed != sorted(set(cp_obs_prev_packed)):
-                    errors.append(
-                        f"{label} checkpoint {cp_name!r}: observedStockPreviewPacked is not sorted unique."
-                    )
-            if _is_int(cp_obs_prev):
-                expected_stock_preview_peak = (
-                    cp_obs_prev if expected_stock_preview_peak is None
-                    else max(expected_stock_preview_peak, cp_obs_prev)
-                )
-                if _is_int(cp_peak_prev) and cp_peak_prev != expected_stock_preview_peak:
-                    errors.append(
-                        f"{label} checkpoint {cp_name!r}: stockPreviewChanges peak ({cp_peak_prev}) != "
-                        f"running peak of observedStockPreviewChanges ({expected_stock_preview_peak})."
-                    )
-                if rec.get("width") != 800:
-                    if cp_obs_prev != 0 or cp_obs_prev_packed:
-                        errors.append(
-                            f"{label} checkpoint {cp_name!r}: wide width {rec.get('width')} wrote "
-                            f"{cp_obs_prev} cells into stock construction layer (packed={cp_obs_prev_packed})."
-                        )
-                else:
-                    stage_key = "placed" if cp_name == "final" else cp_name
-                    raw_const_packed = stage_const_packed.get(stage_key)
-                    if cp_name in ("mapper-activation", "mapper-activation-tick", "before") or expected_occupied is True:
-                        if cp_obs_prev != 0 or cp_obs_prev_packed:
-                            errors.append(
-                                f"{label} checkpoint {cp_name!r}: expected 0 stock construction changes, "
-                                f"got {cp_obs_prev} (packed={cp_obs_prev_packed})."
-                            )
-                        if isinstance(raw_const_packed, list) and raw_const_packed:
-                            errors.append(
-                                f"{label} checkpoint {cp_name!r}: expected 0 local construction diffs, "
-                                f"got {len(raw_const_packed)}."
-                            )
-                    elif expected_occupied is False:
-                        if isinstance(raw_const_packed, list) and not cp_obs_prev_trunc and cp_obs_prev_packed != raw_const_packed:
-                            errors.append(
-                                f"{label} checkpoint {cp_name!r}: width-800 stock construction packed cells "
-                                f"({len(cp_obs_prev_packed)}) disagreed with local construction diffs ({len(raw_const_packed)})."
-                            )
-                        if cp_name in hover_cp_set and isinstance(expected_fp_packed, list):
-                            if cp_obs_prev != len(expected_fp_packed) or (not cp_obs_prev_trunc and cp_obs_prev_packed != expected_fp_packed):
-                                errors.append(
-                                    f"{label} checkpoint {cp_name!r}: width-800 hover stock construction packed cells "
-                                    f"(count={cp_obs_prev}) disagreed with expected {resolved_size}x{resolved_size} footprint."
-                                )
-                        elif isinstance(expected_fp_packed, list) and not cp_obs_prev_trunc:
-                            outside_packed = [p for p in cp_obs_prev_packed if p not in expected_fp_packed_set]
-                            if outside_packed:
-                                errors.append(
-                                    f"{label} checkpoint {cp_name!r}: width-800 stock construction wrote outside "
-                                    f"permitted footprint: {outside_packed[:5]}."
-                                )
+            sc_errs, expected_stock_preview_peak = _validate_stock_construction_checkpoint(
+                rec, cp_name, label,
+                expected_width=expected_width,
+                expected_occupied=expected_occupied,
+                resolved_size=resolved_size,
+                expected_fp_packed=expected_fp_packed,
+                expected_fp_packed_set=expected_fp_packed_set,
+                hover_cp_set=hover_cp_set,
+                stage_const_packed=stage_const_packed,
+                expected_peak=expected_stock_preview_peak,
+                require_full_hover_footprint=is_winning,
+            )
+            errors.extend(sc_errs)
             if cp_order < CHECKPOINT_ORDER["click-immediate"]:
                 if _is_int(cp_obs_stock) and cp_obs_stock != 0:
                     errors.append(f"{label} checkpoint {cp_name!r}: expected pre-click observedStockStructureChanges=0, got {cp_obs_stock}.")
                 if _is_int(cp_obs_watched) and cp_obs_watched != 0:
                     errors.append(f"{label} checkpoint {cp_name!r}: expected pre-click observedWatchedStructureChanges=0, got {cp_obs_watched}.")
         if cp_order >= CHECKPOINT_ORDER["before"]:
-            if cp_start.get("valid") is not True:
-                errors.append(f"{label} checkpoint {cp_name!r}: missing starting_state.valid=true.")
+            want_valid_start = False if is_blocked else True
+            if cp_start.get("valid") is not want_valid_start:
+                errors.append(
+                    f"{label} checkpoint {cp_name!r}: expected starting_state.valid={want_valid_start}, "
+                    f"got {cp_start.get('valid')!r}."
+                )
             for s_key in ("clear_footprint", "owned_keep_at_center", "adjacent_stockpile"):
                 if not isinstance(cp_start.get(s_key), bool):
                     errors.append(f"{label} checkpoint {cp_name!r}: missing boolean starting_state.{s_key}.")
@@ -1623,9 +1748,9 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
                 errors.append(f"{label} checkpoint {cp_name!r}: missing previewImmediate.")
             if not _is_int(cp_stock.get("hover_preview_changes")):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing stockPreviewChanges.")
-            elif rec.get("width") != 800 and cp_stock["hover_preview_changes"] != 0:
+            elif expected_width != 800 and cp_stock["hover_preview_changes"] != 0:
                 errors.append(
-                    f"{label} checkpoint {cp_name!r}: wide width {rec.get('width')} wrote "
+                    f"{label} checkpoint {cp_name!r}: wide width {expected_width} wrote "
                     f"{cp_stock['hover_preview_changes']} preview tiles into stock construction layer."
                 )
         if cp_order >= CHECKPOINT_ORDER["hover-after-tick"]:
@@ -1659,10 +1784,16 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
                 errors.append(f"{label} checkpoint {cp_name!r}: missing clickResult.")
             if not _is_int(cp_bld.get("click_immediate_structure_changes")):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing clickImmediateStructureChanges.")
+            elif is_clean_refusal and cp_bld["click_immediate_structure_changes"] != 0:
+                errors.append(f"{label} checkpoint {cp_name!r}: clean-refusal clickImmediateStructureChanges != 0.")
             if not _is_int(cp_bld.get("added_matching_count")):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing buildings.added_matching_count.")
+            elif is_clean_refusal and cp_bld["added_matching_count"] != 0:
+                errors.append(f"{label} checkpoint {cp_name!r}: clean-refusal added_matching_count != 0.")
             if not _is_int(cp_stock.get("click_structure_changes")):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing stockStructureChanges.")
+            elif is_clean_refusal and cp_stock["click_structure_changes"] != 0:
+                errors.append(f"{label} checkpoint {cp_name!r}: clean-refusal stockStructureChanges != 0.")
             if not _is_int(cp_watched_click):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing watchedClickStructureChanges.")
             if not _valid_funds_snapshot(cp_funds.get("at_click")):
@@ -1683,26 +1814,30 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
                         f"{prev_click_obs_stock} to {cp_obs_stock} (transient stock write)."
                     )
                 prev_click_obs_stock = cp_obs_stock
-                stage_local_changes = (
-                    cp_bld.get("click_immediate_structure_changes")
-                    if cp_name == "click-immediate"
-                    else (
-                        cp_bld.get("click_after_tick_structure_changes")
-                        if cp_name == "click-after-tick"
-                        else cp_bld.get("settled_structure_changes")
-                    )
-                )
-                if rec.get("width") == 800:
-                    if not _is_int(stage_local_changes) or cp_obs_stock != stage_local_changes:
-                        errors.append(
-                            f"{label} checkpoint {cp_name!r}: width-800 observedStockStructureChanges "
-                            f"({cp_obs_stock}) != local changed tiles ({stage_local_changes})."
+                if is_clean_refusal:
+                    if cp_obs_stock != 0:
+                        errors.append(f"{label} checkpoint {cp_name!r}: clean-refusal observedStockStructureChanges={cp_obs_stock} != 0.")
+                else:
+                    stage_local_changes = (
+                        cp_bld.get("click_immediate_structure_changes")
+                        if cp_name == "click-immediate"
+                        else (
+                            cp_bld.get("click_after_tick_structure_changes")
+                            if cp_name == "click-after-tick"
+                            else cp_bld.get("settled_structure_changes")
                         )
-                elif cp_obs_stock != 0:
-                    errors.append(
-                        f"{label} checkpoint {cp_name!r}: wide width {rec.get('width')} wrote "
-                        f"{cp_obs_stock} cells into stock structure buffer."
                     )
+                    if expected_width == 800:
+                        if not _is_int(stage_local_changes) or cp_obs_stock != stage_local_changes:
+                            errors.append(
+                                f"{label} checkpoint {cp_name!r}: width-800 observedStockStructureChanges "
+                                f"({cp_obs_stock}) != local changed tiles ({stage_local_changes})."
+                            )
+                    elif cp_obs_stock != 0:
+                        errors.append(
+                            f"{label} checkpoint {cp_name!r}: wide width {expected_width} wrote "
+                            f"{cp_obs_stock} cells into stock structure buffer."
+                        )
             if _is_int(cp_obs_watched):
                 expected_click_watched_peak = (
                     cp_obs_watched if expected_click_watched_peak is None
@@ -1724,6 +1859,8 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
                 errors.append(f"{label} checkpoint {cp_name!r}: missing funds.after_first_tick snapshot.")
             if not _is_int(cp_bld.get("click_after_tick_structure_changes")):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing clickAfterTickStructureChanges.")
+            elif is_clean_refusal and cp_bld["click_after_tick_structure_changes"] != 0:
+                errors.append(f"{label} checkpoint {cp_name!r}: clean-refusal clickAfterTickStructureChanges != 0.")
         if cp_order >= CHECKPOINT_ORDER["placed"]:
             if cp_col.get("click_collected") is not True:
                 errors.append(f"{label} checkpoint {cp_name!r}: expected click_collected=true.")
@@ -1731,27 +1868,50 @@ def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
                 errors.append(f"{label} checkpoint {cp_name!r}: missing funds.after_settle snapshot.")
             if not _is_int(cp_stock.get("click_structure_changes")):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing stockStructureChanges.")
-            if cp_obs_stock != final_stock.get("observed_structure_changes"):
-                errors.append(f"{label} checkpoint {cp_name!r}: observedStockStructureChanges disagrees with final.")
-            if cp_stock.get("observed_preview_changes") != final_stock.get("observed_preview_changes"):
-                errors.append(f"{label} checkpoint {cp_name!r}: observedStockPreviewChanges disagrees with final.")
-            if cp_stock.get("observed_preview_mismatches") != final_stock.get("observed_preview_mismatches"):
-                errors.append(f"{label} checkpoint {cp_name!r}: observedStockPreviewMismatches disagrees with final.")
-            if cp_stock.get("observed_preview_packed") != final_stock.get("observed_preview_packed"):
-                errors.append(f"{label} checkpoint {cp_name!r}: observedStockPreviewPacked disagrees with final.")
-            if cp_stock.get("hover_preview_changes") != final_stock.get("hover_preview_changes"):
-                errors.append(f"{label} checkpoint {cp_name!r}: stockPreviewChanges disagrees with final.")
-            if cp_obs_watched != final_watched.get("observed_structure_changes"):
-                errors.append(f"{label} checkpoint {cp_name!r}: observedWatchedStructureChanges disagrees with final.")
-            if cp_watched_click != final_watched.get("click_structure_changes"):
-                errors.append(f"{label} checkpoint {cp_name!r}: watchedClickStructureChanges disagrees with final.")
+            if cp_obs_stock != term_stock.get("observed_structure_changes"):
+                errors.append(f"{label} checkpoint {cp_name!r}: observedStockStructureChanges disagrees with terminal.")
+            if cp_stock.get("observed_preview_changes") != term_stock.get("observed_preview_changes"):
+                errors.append(f"{label} checkpoint {cp_name!r}: observedStockPreviewChanges disagrees with terminal.")
+            if cp_stock.get("observed_preview_mismatches") != term_stock.get("observed_preview_mismatches"):
+                errors.append(f"{label} checkpoint {cp_name!r}: observedStockPreviewMismatches disagrees with terminal.")
+            if cp_stock.get("observed_preview_packed") != term_stock.get("observed_preview_packed"):
+                errors.append(f"{label} checkpoint {cp_name!r}: observedStockPreviewPacked disagrees with terminal.")
+            if cp_stock.get("hover_preview_changes") != term_stock.get("hover_preview_changes"):
+                errors.append(f"{label} checkpoint {cp_name!r}: stockPreviewChanges disagrees with terminal.")
+            if cp_obs_watched != term_watched.get("observed_structure_changes"):
+                errors.append(f"{label} checkpoint {cp_name!r}: observedWatchedStructureChanges disagrees with terminal.")
+            if cp_watched_click != term_watched.get("click_structure_changes"):
+                errors.append(f"{label} checkpoint {cp_name!r}: watchedClickStructureChanges disagrees with terminal.")
             for b_key in ("settled_structure_changes", "committed_structure_tiles", "added_matching_count"):
                 if not _is_int(cp_bld.get(b_key)):
                     errors.append(f"{label} checkpoint {cp_name!r}: missing buildings.{b_key}.")
+                elif is_clean_refusal and cp_bld[b_key] != 0:
+                    errors.append(f"{label} checkpoint {cp_name!r}: clean-refusal buildings.{b_key} != 0.")
             if not isinstance(cp_center, dict) or not _is_int(cp_center.get("structure_after")):
                 errors.append(f"{label} checkpoint {cp_name!r}: missing centerStructureAfter.")
 
     return errors
+
+
+def _reconcile_checkpoint_records(case, label, *, extended_hover=False,
+                                  expected_occupied=None, expected_mapper_size=None):
+    records = case.get("checkpoint_records")
+    if not isinstance(records, list) or not records:
+        return [f"{label}: missing retained checkpoint_records for selected attempt."]
+    expected_cps = list(REQUIRED_SEAM_CHECKPOINTS if extended_hover else REQUIRED_CONTROL_CHECKPOINTS)
+    summary_id = case.get("summary_identity") or {}
+    return _validate_checkpoint_sequence(
+        records, case, label,
+        expected_cps=expected_cps,
+        expected_width=case.get("width"),
+        expected_seat=case.get("seat"),
+        expected_mapper=summary_id.get("mapper"),
+        expected_mapper_size=expected_mapper_size,
+        extended_hover=extended_hover,
+        expected_occupied=expected_occupied,
+        stage_const_packed=case.get("stage_construction_packed") or {},
+        mode="winning",
+    )
 
 
 def _validate_prior_attempts(case, expected_width, label, *, strict_stockpile_control=False,
@@ -1800,6 +1960,7 @@ def _validate_prior_attempts(case, expected_width, label, *, strict_stockpile_co
         if not isinstance(pa, dict):
             continue
         aid = pa.get("attempt")
+        pa_label = f"{label}: prior attempt {aid}"
         cp_recs = pa.get("checkpoint_records") or []
         observed_cps = [r.get("checkpoint") for r in cp_recs]
         tile_stages = pa.get("tile_stages") or []
@@ -1808,11 +1969,13 @@ def _validate_prior_attempts(case, expected_width, label, *, strict_stockpile_co
         pa_res = pa.get("action_results") or {}
         pa_const_packed = pa.get("stage_construction_packed") or {}
         pa_tile_state = pa.get("tile_state") or {}
+        pa_hover = pa.get("hover") or {}
+        pa_raw_preview = pa.get("raw_preview") or {}
 
         if not cp_recs:
-            errors.append(f"{label}: prior attempt {aid} is missing summary checkpoints (cannot certify safe retry).")
+            errors.append(f"{pa_label} is missing summary checkpoints (cannot certify safe retry).")
         if not tile_stages:
-            errors.append(f"{label}: prior attempt {aid} is missing tile grids (cannot certify safe retry).")
+            errors.append(f"{pa_label} is missing tile grids (cannot certify safe retry).")
 
         if observed_cps == blocked_start_cps:
             retry_mode = "blocked-start"
@@ -1828,7 +1991,7 @@ def _validate_prior_attempts(case, expected_width, label, *, strict_stockpile_co
             zero_stages = ()
             if cp_recs:
                 errors.append(
-                    f"{label}: prior attempt {aid} checkpoint sequence {observed_cps} does not prove "
+                    f"{pa_label} checkpoint sequence {observed_cps} does not prove "
                     f"a complete blocked-start ({blocked_start_cps}) or clean-refusal retry."
                 )
 
@@ -1837,7 +2000,7 @@ def _validate_prior_attempts(case, expected_width, label, *, strict_stockpile_co
             mutated = {st: cnt for st, cnt in diff_map.items() if _is_int(cnt) and cnt > 0}
             if mutated:
                 errors.append(
-                    f"{label}: prior attempt {aid} mutated relocated structure tiles ({diff_key}={mutated}) "
+                    f"{pa_label} mutated relocated structure tiles ({diff_key}={mutated}) "
                     f"before retry attempt {selected_attempt}."
                 )
 
@@ -1848,54 +2011,62 @@ def _validate_prior_attempts(case, expected_width, label, *, strict_stockpile_co
             pa_cursor_ok = isinstance(pa_cursor, list) and len(pa_cursor) == 2 and all(_is_int(v) for v in pa_cursor)
             pa_camera_ok = isinstance(pa_camera, list) and len(pa_camera) == 2 and all(_is_int(v) for v in pa_camera)
             if not pa_cursor_ok or not pa_camera_ok:
-                errors.append(f"{label}: prior attempt {aid} missing valid cursor/camera.")
+                errors.append(f"{pa_label} missing valid cursor/camera.")
             else:
                 if pa_cursor != pa_camera:
-                    errors.append(f"{label}: prior attempt {aid} cursor {pa_cursor} != camera {pa_camera}.")
+                    errors.append(f"{pa_label} cursor {pa_cursor} != camera {pa_camera}.")
                 if not _sampling_window_in_bounds(pa_cursor[0], pa_cursor[1], expected_width):
-                    errors.append(f"{label}: prior attempt {aid} cursor {pa_cursor} sampling window out of bounds.")
+                    errors.append(f"{pa_label} cursor {pa_cursor} sampling window out of bounds.")
                 if allowed_sites is not None and tuple(pa_cursor) not in allowed_sites:
                     errors.append(
-                        f"{label}: prior attempt {aid} cursor {pa_cursor} is not an allowed configured site for {case_name!r}."
+                        f"{pa_label} cursor {pa_cursor} is not an allowed configured site for {case_name!r}."
                     )
                 if winning_cursor is not None and tuple(pa_cursor) == winning_cursor:
-                    errors.append(
-                        f"{label}: prior attempt {aid} reused winning cursor {pa_cursor}."
-                    )
+                    errors.append(f"{pa_label} reused winning cursor {pa_cursor}.")
                 if tuple(pa_cursor) in seen_prior_cursors:
-                    errors.append(f"{label}: prior attempt {aid} duplicated earlier cursor {pa_cursor}.")
+                    errors.append(f"{pa_label} duplicated earlier cursor {pa_cursor}.")
                 seen_prior_cursors.add(tuple(pa_cursor))
 
             if retry_mode is not None:
+                # Shared progressive checkpoint & stock-construction validation (eliminates drift vs winning attempts).
+                errors.extend(_validate_checkpoint_sequence(
+                    cp_recs, last_rec, pa_label,
+                    expected_cps=blocked_start_cps if retry_mode == "blocked-start" else clean_refusal_cps,
+                    expected_width=expected_width,
+                    expected_seat=case.get("seat"),
+                    expected_mapper=expected_mapper,
+                    expected_mapper_size=expected_mapper_size,
+                    extended_hover=(retry_mode == "clean-refusal"),
+                    expected_occupied=False,
+                    stage_const_packed=pa_const_packed,
+                    mode="prior-blocked-start" if retry_mode == "blocked-start" else "prior-clean-refusal",
+                ))
+
                 missing_pa_stages = [s for s in req_stages if s not in pa_comp or not _is_int(pa_res.get(s))]
                 if missing_pa_stages:
-                    errors.append(
-                        f"{label}: prior attempt {aid} ({retry_mode}) missing complete tile stages {missing_pa_stages}."
-                    )
+                    errors.append(f"{pa_label} ({retry_mode}) missing complete tile stages {missing_pa_stages}.")
                 unexpected_pa_stages = [s for s in tile_stages if s not in req_stages]
                 if unexpected_pa_stages:
-                    errors.append(
-                        f"{label}: prior attempt {aid} ({retry_mode}) recorded unexpected tile stages {unexpected_pa_stages}."
-                    )
+                    errors.append(f"{pa_label} ({retry_mode}) recorded unexpected tile stages {unexpected_pa_stages}.")
                 for st_name in req_stages:
                     comp = pa_comp.get(st_name)
                     if not isinstance(comp, dict):
                         continue
                     if not comp.get("complete_grid") or comp.get("tile_count") != EXPECTED_GRID_SIZE:
                         errors.append(
-                            f"{label}: prior attempt {aid} stage {st_name!r} incomplete grid "
+                            f"{pa_label} stage {st_name!r} incomplete grid "
                             f"({comp.get('tile_count')}/{EXPECTED_GRID_SIZE})."
                         )
                     if comp.get("packed_address_checked_width") != expected_width or comp.get("packed_address_mismatches") != 0:
                         errors.append(
-                            f"{label}: prior attempt {aid} stage {st_name!r} invalid packed addresses "
+                            f"{pa_label} stage {st_name!r} invalid packed addresses "
                             f"(checked={comp.get('packed_address_checked_width')}, mismatches={comp.get('packed_address_mismatches')})."
                         )
                     smeta = pa_meta.get(st_name) or {}
                     if smeta.get("mapper") != last_rec.get("mapper"):
-                        errors.append(f"{label}: prior attempt {aid} stage {st_name!r} mapper disagrees with summary.")
+                        errors.append(f"{pa_label} stage {st_name!r} mapper disagrees with summary.")
                     if smeta.get("cursor") != pa_cursor:
-                        errors.append(f"{label}: prior attempt {aid} stage {st_name!r} cursor disagrees with summary.")
+                        errors.append(f"{pa_label} stage {st_name!r} cursor disagrees with summary.")
                     if (retry_mode == "clean-refusal"
                             and st_name in ("hover-after-pan", "alternate-mapper-activation", "hover-after-alternate-mapper-immediate")
                             and pa_cursor_ok):
@@ -1903,27 +2074,41 @@ def _validate_prior_attempts(case, expected_width, label, *, strict_stockpile_co
                     else:
                         exp_cam = pa_camera
                     if smeta.get("camera") != exp_cam:
-                        errors.append(f"{label}: prior attempt {aid} stage {st_name!r} camera {smeta.get('camera')} != {exp_cam}.")
+                        errors.append(f"{pa_label} stage {st_name!r} camera {smeta.get('camera')} != {exp_cam}.")
                 for zstage in zero_stages:
                     if zstage in pa_res and pa_res[zstage] != 0:
-                        errors.append(f"{label}: prior attempt {aid} stage {zstage!r} result expected 0, got {pa_res[zstage]}.")
+                        errors.append(f"{pa_label} stage {zstage!r} result expected 0, got {pa_res[zstage]}.")
+
+                errors.extend(_reconcile_center_summary(
+                    last_rec.get("center_summary"), pa_tile_state, pa_cursor, expected_width, pa_label,
+                    require_after=(retry_mode == "clean-refusal"),
+                ))
+
+                sp_matches = pa_tile_state.get("initial_stockpile_grid_matches")
+                if isinstance(sp_matches, list):
+                    for m in sp_matches:
+                        if m.get("observed_structure") != m.get("id"):
+                            errors.append(
+                                f"{pa_label}: initial stockpile {m.get('id')}@{m.get('anchor')} "
+                                f"disagreed with before grid (observed structure={m.get('observed_structure')})."
+                            )
 
                 last_start = last_rec.get("starting_state") or {}
                 last_col = last_rec.get("collection") or {}
                 if retry_mode == "blocked-start":
                     if last_start.get("valid") is not False:
                         errors.append(
-                            f"{label}: prior attempt {aid} blocked-start retry expected starting_state.valid=false, "
+                            f"{pa_label} blocked-start retry expected starting_state.valid=false, "
                             f"got {last_start.get('valid')!r}."
                         )
                     if last_col.get("hover_collected") is not False or last_col.get("click_collected") is not False:
-                        errors.append(f"{label}: prior attempt {aid} blocked-start retry unexpectedly collected hover/click.")
+                        errors.append(f"{pa_label} blocked-start retry unexpectedly collected hover/click.")
                     raw_clear = pa_tile_state.get("raw_clear_footprint")
                     if not isinstance(raw_clear, bool):
-                        errors.append(f"{label}: prior attempt {aid} unable to derive footprint clearance from before grid.")
+                        errors.append(f"{pa_label} unable to derive footprint clearance from before grid.")
                     elif last_start.get("clear_footprint") != raw_clear:
                         errors.append(
-                            f"{label}: prior attempt {aid} summary clear_footprint ({last_start.get('clear_footprint')}) "
+                            f"{pa_label} summary clear_footprint ({last_start.get('clear_footprint')}) "
                             f"!= raw before grid ({raw_clear})."
                         )
                     derived_adj = True
@@ -1936,152 +2121,119 @@ def _validate_prior_attempts(case, expected_width, label, *, strict_stockpile_co
                         )
                         if last_start.get("adjacent_stockpile") != derived_adj:
                             errors.append(
-                                f"{label}: prior attempt {aid} summary adjacent_stockpile "
+                                f"{pa_label} summary adjacent_stockpile "
                                 f"({last_start.get('adjacent_stockpile')}) != derived ({derived_adj})."
                             )
                     if raw_clear is True and derived_adj is True:
                         errors.append(
-                            f"{label}: prior attempt {aid} claimed blocked starting state despite clear, adjacent before grid."
+                            f"{pa_label} claimed blocked starting state despite clear, adjacent before grid."
                         )
                 elif retry_mode == "clean-refusal":
                     if last_start.get("valid") is not True:
-                        errors.append(f"{label}: prior attempt {aid} clean-refusal retry missing starting_state.valid=true.")
+                        errors.append(f"{pa_label} clean-refusal retry missing starting_state.valid=true.")
                     if last_col.get("hover_collected") is not True or last_col.get("click_collected") is not True:
-                        errors.append(f"{label}: prior attempt {aid} clean-refusal retry did not complete hover/click.")
+                        errors.append(f"{pa_label} clean-refusal retry did not complete hover/click.")
                     if not last_rec.get("failure_reason"):
-                        errors.append(f"{label}: prior attempt {aid} clean-refusal retry missing failure_reason.")
+                        errors.append(f"{pa_label} clean-refusal retry missing failure_reason.")
+                    errors.extend(_reconcile_action_results(
+                        last_rec.get("action_results_summary"), pa_res, pa_label, extended_hover=True,
+                    ))
+                    last_ps = last_rec.get("preview_summary") or {}
+                    for pkey in PREVIEW_COUNT_KEYS_SEAM:
+                        rval = pa_raw_preview.get(pkey)
+                        sval = last_ps.get(pkey)
+                        if not _is_int(rval) or not _is_int(sval) or rval != sval:
+                            errors.append(
+                                f"{pa_label} summary preview.{pkey} ({sval}) disagrees with raw tiles ({rval})."
+                            )
+                    resolved_pa_size = expected_mapper_size if _is_int(expected_mapper_size) else last_rec.get("mapper_size")
+                    if _footprint_fits_window(resolved_pa_size):
+                        pa_min_off, pa_max_off = _footprint_bounds(resolved_pa_size)
+                        for h_stage in HOVER_STAGES_SEAM:
+                            stage_mask = pa_hover.get(h_stage)
+                            if not isinstance(stage_mask, dict):
+                                errors.append(f"{pa_label} missing hover mask for {h_stage!r}.")
+                                continue
+                            preview_pts = set(tuple(p) for p in stage_mask["construction"]["tiles"])
+                            preview_pts.update(tuple(p) for p in stage_mask["alpha"]["tiles"])
+                            out_pts = _outside_footprint(preview_pts, pa_min_off, pa_max_off)
+                            if out_pts:
+                                errors.append(
+                                    f"{pa_label} hover stage {h_stage!r} drew preview outside permitted "
+                                    f"footprint (samples={out_pts[:4]})."
+                                )
+                    pa_fp_packed = (
+                        _expected_footprint_packed_list(pa_cursor, resolved_pa_size, expected_width)
+                        if pa_cursor_ok and _footprint_fits_window(resolved_pa_size) else None
+                    )
+                    if isinstance(pa_fp_packed, list):
+                        pa_fp_set = set(pa_fp_packed)
+                        for st_name, packed_list in pa_const_packed.items():
+                            if st_name in ("pre-activation", "mapper-activation", "mapper-activation-tick", "before"):
+                                if packed_list:
+                                    errors.append(
+                                        f"{pa_label} stage {st_name!r} unexpectedly modified local construction "
+                                        f"before hover ({len(packed_list)} tiles)."
+                                    )
+                            else:
+                                out_const = [p for p in packed_list if p not in pa_fp_set]
+                                if out_const:
+                                    errors.append(
+                                        f"{pa_label} stage {st_name!r} modified local construction outside "
+                                        f"permitted footprint: {out_const[:5]}."
+                                    )
                     last_funds = last_rec.get("funds") or {}
-                    for fk in REQUIRED_FUNDS_CHECKPOINTS:
-                        if not _valid_funds_snapshot(last_funds.get(fk)):
-                            errors.append(f"{label}: prior attempt {aid} clean-refusal retry missing funds.{fk}.")
+                    missing_f = [fk for fk in REQUIRED_FUNDS_CHECKPOINTS if not _valid_funds_snapshot(last_funds.get(fk))]
+                    if missing_f:
+                        errors.append(f"{pa_label} clean-refusal retry missing funds {missing_f}.")
+                    else:
+                        pa_clocks = [last_funds[fk]["clock"] for fk in REQUIRED_FUNDS_CHECKPOINTS]
+                        if not (pa_clocks[0] < pa_clocks[1] < pa_clocks[2] < pa_clocks[3]):
+                            errors.append(f"{pa_label} funds clocks did not advance across checkpoints ({pa_clocks}).")
 
-        pa_expected_prev_peak = None
+        # Cross-attempt invariants and side-effect checks (also run on incomplete prior attempts for diagnosis).
         for rec in cp_recs:
             cp_name = rec.get("checkpoint")
-            cp_order = CHECKPOINT_ORDER.get(cp_name, -1)
-            if cp_name in ("final", "setup-failed"):
-                errors.append(
-                    f"{label}: prior attempt {aid} emitted terminal checkpoint {cp_name!r} before retry."
-                )
-            if rec.get("width") != expected_width:
-                errors.append(f"{label}: prior attempt {aid} checkpoint {cp_name!r} width {rec.get('width')} != {expected_width}.")
-            if rec.get("seat") != case.get("seat"):
-                errors.append(f"{label}: prior attempt {aid} checkpoint {cp_name!r} seat {rec.get('seat')} != {case.get('seat')}.")
-            if _is_int(expected_mapper) and rec.get("mapper") != expected_mapper:
-                errors.append(f"{label}: prior attempt {aid} checkpoint {cp_name!r} mapper {rec.get('mapper')} != {expected_mapper}.")
-            if cp_order >= CHECKPOINT_ORDER["mapper-activation"] and _is_int(expected_mapper_size):
-                if rec.get("mapper_size") != expected_mapper_size:
-                    errors.append(
-                        f"{label}: prior attempt {aid} checkpoint {cp_name!r} mapper_size "
-                        f"{rec.get('mapper_size')} != expected {expected_mapper_size}."
-                    )
-            if (rec.get("collection") or {}).get("funds_settled") is not True:
-                errors.append(f"{label}: prior attempt {aid} checkpoint {cp_name!r} funds_settled is not true.")
             if (rec.get("starting_state") or {}).get("initial_stockpiles") != final_sp:
-                errors.append(f"{label}: prior attempt {aid} checkpoint {cp_name!r} initial_stockpiles disagrees with winning attempt.")
-            ps = rec.get("preview_summary") or {}
-            if ps.get("hover_mutated_structure") is True:
-                errors.append(
-                    f"{label}: prior attempt {aid} checkpoint {cp_name!r} mutated structure during hover before retry."
-                )
+                errors.append(f"{pa_label} checkpoint {cp_name!r} initial_stockpiles disagrees with winning attempt.")
             srb = rec.get("stock_buffer_readback") or {}
             if final_stock_init is not None and srb.get("initial_non_zero_tiles") != final_stock_init:
-                errors.append(
-                    f"{label}: prior attempt {aid} checkpoint {cp_name!r} stock initial_non_zero_tiles disagrees with winning attempt."
-                )
+                errors.append(f"{pa_label} checkpoint {cp_name!r} stock initial_non_zero_tiles disagrees with winning attempt.")
+            ps = rec.get("preview_summary") or {}
+            if ps.get("hover_mutated_structure") is True:
+                errors.append(f"{pa_label} checkpoint {cp_name!r} mutated structure during hover before retry.")
             for skey in ("hover_structure_changes", "click_structure_changes", "observed_structure_changes"):
                 if _is_int(srb.get(skey)) and srb[skey] > 0:
-                    errors.append(
-                        f"{label}: prior attempt {aid} checkpoint {cp_name!r} mutated stock buffer "
-                        f"({skey}={srb[skey]}) before retry."
-                    )
-            if cp_order >= CHECKPOINT_ORDER["mapper-activation"]:
-                obs_p = srb.get("observed_preview_changes")
-                obs_pm = srb.get("observed_preview_mismatches")
-                obs_pp = srb.get("observed_preview_packed")
-                peak_p = srb.get("hover_preview_changes")
-                if not _is_int(obs_p) or not _is_int(obs_pm) or not _is_int(peak_p) or not isinstance(obs_pp, list):
-                    errors.append(
-                        f"{label}: prior attempt {aid} checkpoint {cp_name!r} missing stock construction readback."
-                    )
-                else:
-                    pa_expected_prev_peak = obs_p if pa_expected_prev_peak is None else max(pa_expected_prev_peak, obs_p)
-                    if peak_p != pa_expected_prev_peak:
-                        errors.append(
-                            f"{label}: prior attempt {aid} checkpoint {cp_name!r} stockPreviewChanges peak "
-                            f"({peak_p}) != running peak ({pa_expected_prev_peak})."
-                        )
-                    if obs_pm != 0:
-                        errors.append(
-                            f"{label}: prior attempt {aid} checkpoint {cp_name!r} observedStockPreviewMismatches={obs_pm}."
-                        )
-                    if srb.get("observed_preview_packed_truncated"):
-                        errors.append(
-                            f"{label}: prior attempt {aid} checkpoint {cp_name!r} truncated observedStockPreviewPacked."
-                        )
-                    elif len(obs_pp) != obs_p or obs_pp != sorted(set(obs_pp)):
-                        errors.append(
-                            f"{label}: prior attempt {aid} checkpoint {cp_name!r} invalid observedStockPreviewPacked."
-                        )
-                    if expected_width != 800 and (obs_p != 0 or peak_p != 0 or obs_pp):
-                        errors.append(
-                            f"{label}: prior attempt {aid} checkpoint {cp_name!r} wrote stock construction layer "
-                            f"on wide width {expected_width} before retry."
-                        )
-                    elif cp_name in ("mapper-activation", "mapper-activation-tick", "before") and (obs_p != 0 or obs_pp):
-                        errors.append(
-                            f"{label}: prior attempt {aid} checkpoint {cp_name!r} unexpectedly wrote stock construction "
-                            f"layer before hover (changed={obs_p})."
-                        )
-                    elif expected_width == 800 and cp_name in pa_const_packed:
-                        if not srb.get("observed_preview_packed_truncated") and obs_pp != pa_const_packed[cp_name]:
-                            errors.append(
-                                f"{label}: prior attempt {aid} checkpoint {cp_name!r} width-800 stock construction "
-                                f"packed cells disagreed with local construction diffs."
-                            )
+                    errors.append(f"{pa_label} checkpoint {cp_name!r} mutated stock buffer ({skey}={srb[skey]}) before retry.")
             if expected_width != 800 and _is_int(srb.get("hover_preview_changes")) and srb["hover_preview_changes"] > 0:
                 errors.append(
-                    f"{label}: prior attempt {aid} checkpoint {cp_name!r} leaked {srb['hover_preview_changes']} "
+                    f"{pa_label} checkpoint {cp_name!r} leaked {srb['hover_preview_changes']} "
                     f"stock preview tiles on wide width {expected_width} before retry."
                 )
             if (ps.get("immediate_count") == 0
                     and _is_int(srb.get("hover_preview_changes")) and srb["hover_preview_changes"] > 0):
-                errors.append(
-                    f"{label}: prior attempt {aid} checkpoint {cp_name!r} had split-brain stock preview write before retry."
-                )
+                errors.append(f"{pa_label} checkpoint {cp_name!r} had split-brain stock preview write before retry.")
             wrb = rec.get("watched_readback") or {}
             for wkey in ("hover_structure_changes", "click_structure_changes", "observed_structure_changes"):
                 if _is_int(wrb.get(wkey)) and wrb[wkey] > 0:
-                    errors.append(
-                        f"{label}: prior attempt {aid} checkpoint {cp_name!r} mutated watched relocated tiles "
-                        f"({wkey}={wrb[wkey]}) before retry."
-                    )
+                    errors.append(f"{pa_label} checkpoint {cp_name!r} mutated watched relocated tiles ({wkey}={wrb[wkey]}) before retry.")
             bld = rec.get("buildings") or {}
             if bld.get("added") or bld.get("observed_added") or (_is_int(bld.get("added_matching_count")) and bld["added_matching_count"] > 0):
-                errors.append(
-                    f"{label}: prior attempt {aid} checkpoint {cp_name!r} added buildings before retry."
-                )
+                errors.append(f"{pa_label} checkpoint {cp_name!r} added buildings before retry.")
             if bld.get("initial_changes") or bld.get("observed_initial_changes"):
-                errors.append(
-                    f"{label}: prior attempt {aid} checkpoint {cp_name!r} mutated initial buildings before retry."
-                )
+                errors.append(f"{pa_label} checkpoint {cp_name!r} mutated initial buildings before retry.")
             for bkey in ("click_immediate_structure_changes", "click_after_tick_structure_changes",
                          "settled_structure_changes", "committed_structure_tiles"):
                 if _is_int(bld.get(bkey)) and bld[bkey] > 0:
-                    errors.append(
-                        f"{label}: prior attempt {aid} checkpoint {cp_name!r} changed structure tiles "
-                        f"({bkey}={bld[bkey]}) before retry."
-                    )
+                    errors.append(f"{pa_label} checkpoint {cp_name!r} changed structure tiles ({bkey}={bld[bkey]}) before retry.")
             rec_funds = rec.get("funds") or {}
             f_before = rec_funds.get("before")
             if not _valid_funds_snapshot(f_before):
-                errors.append(f"{label}: prior attempt {aid} checkpoint {cp_name!r} missing funds.before snapshot.")
+                errors.append(f"{pa_label} checkpoint {cp_name!r} missing funds.before snapshot.")
             else:
                 for fk in ("at_click", "after_first_tick", "after_settle"):
                     if _valid_funds_snapshot(rec_funds.get(fk)) and not _same_funds(f_before, rec_funds[fk]):
-                        errors.append(
-                            f"{label}: prior attempt {aid} checkpoint {cp_name!r} changed native funds before retry."
-                        )
+                        errors.append(f"{pa_label} checkpoint {cp_name!r} changed native funds before retry.")
                 if _valid_funds_snapshot(final_funds_before):
                     if not _same_funds(f_before, final_funds_before):
                         errors.append(
@@ -2089,7 +2241,7 @@ def _validate_prior_attempts(case, expected_width, label, *, strict_stockpile_co
                         )
                     if f_before["clock"] > final_funds_before["clock"]:
                         errors.append(
-                            f"{label}: prior attempt {aid} funds clock ({f_before['clock']}) > winning attempt ({final_funds_before['clock']})."
+                            f"{pa_label} funds clock ({f_before['clock']}) > winning attempt ({final_funds_before['clock']})."
                         )
     return errors
 
@@ -2321,34 +2473,9 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
                 errors.append(f"{label}: stage {stage_name!r} camera {smeta.get('camera')} != expected {expected_cam}.")
 
     # Reconcile summary action results against tile stage results.
-    ars = case.get("action_results_summary")
-    if not isinstance(ars, dict):
-        errors.append(f"{label}: missing summary action results.")
-    elif isinstance(action_results, dict):
-        if not _is_int(ars.get("hover")):
-            errors.append(f"{label}: missing integer summary hoverResult.")
-        else:
-            for st in ("hover-immediate", "hover-after-tick"):
-                if st in action_results and action_results[st] != ars["hover"]:
-                    errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary hoverResult {ars['hover']}.")
-        if not _is_int(ars.get("click")):
-            errors.append(f"{label}: missing integer summary clickResult.")
-        else:
-            for st in ("click-immediate", "click-after-tick", "placed"):
-                if st in action_results and action_results[st] != ars["click"]:
-                    errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary clickResult {ars['click']}.")
-        if extended_hover:
-            for key, stages_for_key in (
-                ("pan", ("hover-after-pan-immediate", "hover-after-pan")),
-                ("alternate", ("hover-after-alternate-mapper-immediate", "hover-after-alternate-mapper")),
-                ("restored", ("hover-after-restoring-mapper-immediate", "hover-after-restoring-mapper")),
-            ):
-                if not _is_int(ars.get(key)):
-                    errors.append(f"{label}: missing integer summary {key}Result.")
-                else:
-                    for st in stages_for_key:
-                        if st in action_results and action_results[st] != ars[key]:
-                            errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary {key}Result {ars[key]}.")
+    errors.extend(_reconcile_action_results(
+        case.get("action_results_summary"), action_results, label, extended_hover=extended_hover,
+    ))
 
     # Reconcile hover diffs, raw preview counts, and summary preview counts/mutation flag.
     hover = case.get("hover")
@@ -2369,29 +2496,11 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
 
     tile_state = case.get("tile_state")
     center_summary = case.get("center_summary")
-    if not isinstance(tile_state, dict) or tile_state.get("center_before") is None or tile_state.get("center_after") is None:
-        errors.append(f"{label}: missing center_before or center_after tile_state.")
-    elif not isinstance(center_summary, dict):
-        errors.append(f"{label}: missing summary center tile snapshot.")
-    else:
+    errors.extend(_reconcile_center_summary(
+        center_summary, tile_state, cursor, expected_width, label, require_after=True,
+    ))
+    if isinstance(tile_state, dict) and tile_state.get("center_before") is not None:
         cb = tile_state["center_before"]
-        ca = tile_state["center_after"]
-        if cursor_ok and _inside_active_diamond(cursor[0], cursor[1], expected_width):
-            exp_center_packed = _packed_diamond_address(cursor[0], cursor[1], expected_width)
-            if cb.get("packed") != exp_center_packed:
-                errors.append(
-                    f"{label}: center_before.packed ({cb.get('packed')}) != "
-                    f"expected diamond address {exp_center_packed} for {cursor} at width {expected_width}."
-                )
-        if center_summary.get("packed") != cb.get("packed"):
-            errors.append(f"{label}: centerPacked {center_summary.get('packed')} != tile {cb.get('packed')}.")
-        if center_summary.get("structure_before") != cb.get("structure"):
-            errors.append(f"{label}: centerStructureBefore {center_summary.get('structure_before')} != tile {cb.get('structure')}.")
-        if center_summary.get("structure_after") != ca.get("structure"):
-            errors.append(f"{label}: centerStructureAfter {center_summary.get('structure_after')} != tile {ca.get('structure')}.")
-        for field in ("height", "ground_height", "logic", "logic2", "wall", "organism"):
-            if center_summary.get(field) != cb.get(field):
-                errors.append(f"{label}: summary center {field}={center_summary.get(field)} != tile {cb.get(field)}.")
         raw_clear = tile_state.get("raw_clear_footprint")
         if not isinstance(raw_clear, bool):
             errors.append(f"{label}: unable to derive full footprint clearance from before tile grid.")

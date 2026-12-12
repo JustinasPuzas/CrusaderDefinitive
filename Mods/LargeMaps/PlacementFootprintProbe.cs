@@ -84,6 +84,8 @@ internal sealed unsafe partial class WideMatchProbe
         internal string Name;
         internal int AttemptId, Width, Seat, Mapper, CursorX, CursorY, ViewX, ViewY, Attempts;
         internal int? MapperSize;
+        internal bool ExpectedOccupied;
+        internal int ExpectedMapperSize;
         internal bool? Passed, FundsSettled;
         internal bool HoverCollected, ClickCollected, RemoteRelocatedMutation, TransientClickSideEffect;
         internal bool StockConstructionDisagreement;
@@ -287,9 +289,21 @@ internal sealed unsafe partial class WideMatchProbe
                 attempt.RemoteRelocatedMutation);
     }
 
+    private static bool HasAnyFundsChange(PlacementAttempt attempt)
+    {
+        if (attempt == null) return false;
+        var baseline = attempt.FundsBefore ?? attempt.FundsAtClick;
+        if (baseline == null) return false;
+        if (attempt.FundsAtClick != null && !SamePlacementFunds(baseline, attempt.FundsAtClick)) return true;
+        if (attempt.FundsAfterTick != null && !SamePlacementFunds(baseline, attempt.FundsAfterTick)) return true;
+        if (attempt.FundsAfter != null && !SamePlacementFunds(baseline, attempt.FundsAfter)) return true;
+        return false;
+    }
+
     // Any unexpected activation/hover/remote occupancy write, transient click side effect,
-    // or failed click that wrote stock/relocated occupancy or added buildings taints an
-    // in-process multi-case simulation so subsequent cases cannot run against corrupted state.
+    // stock construction disagreement, or failed click that wrote stock/relocated occupancy,
+    // added buildings, or changed native funds (even transiently on tick 1) taints an
+    // in-process simulation so neither fallback retries nor subsequent cases run on corrupted state.
     private static bool IsSimulationTainted(PlacementAttempt attempt)
     {
         if (attempt == null) return false;
@@ -300,7 +314,8 @@ internal sealed unsafe partial class WideMatchProbe
             !String.IsNullOrEmpty(attempt.InitialBuildingChanges))
             return true;
         if (attempt.Passed == true) return false;
-        return (attempt.StockStructureChanges ?? 0) > 0 ||
+        return HasAnyFundsChange(attempt) ||
+               (attempt.StockStructureChanges ?? 0) > 0 ||
                (attempt.SettledStructureChanges ?? 0) > 0 ||
                (attempt.ClickImmediateStructureChanges ?? 0) > 0 ||
                (attempt.ClickAfterTickStructureChanges ?? 0) > 0 ||
@@ -617,14 +632,13 @@ internal sealed unsafe partial class WideMatchProbe
             }
 
             // Stop immediately on split-brain side effects (mapper-activation/hover/remote
-            // occupancy mutation, stock preview write with zero relocated preview, building
-            // created, funds spent, or stock/relocated structure write without clean pass)
-            // so failed runs do not spam phantom buildings or drift to fallback sites.
+            // occupancy mutation, stock construction disagreement, stock preview write with zero
+            // relocated preview, building created, any funds change including transient tick-1
+            // changes, or stock/relocated structure write without clean pass) so failed runs do
+            // not spam phantom buildings or drift to fallback sites.
             bool sideEffect = IsSimulationTainted(attempt) ||
                               (loaded.mapSize != 800 && (attempt.StockPreviewChanges ?? 0) > 0) ||
-                              ((attempt.PreviewImmediate ?? 0) == 0 && (attempt.StockPreviewChanges ?? 0) > 0) ||
-                              (attempt.ClickCollected && attempt.FundsAtClick != null && attempt.FundsAfter != null &&
-                               !SamePlacementFunds(attempt.FundsAtClick, attempt.FundsAfter));
+                              ((attempt.PreviewImmediate ?? 0) == 0 && (attempt.StockPreviewChanges ?? 0) > 0);
             if (sideEffect)
             {
                 Console.WriteLine("{0} FAILED (side effect at attempt {1}): width {2}, cursor ({3},{4}), hover {5}, click {6}, " +
@@ -723,12 +737,14 @@ internal sealed unsafe partial class WideMatchProbe
 
         // Capture and immediately flush pre-activation baseline BEFORE DLL_StartMapAction
         // or its tick so interruptions or activation mutations preserve full evidence.
+        int expectedSize = ExpectedMapperSizeForCase(name, type);
         var preActivationTiles = PlacementTiles(x, y);
         var watchedBefore = SnapshotWatchedTiles(watchSites, x, y);
         var attempt = new PlacementAttempt
         {
             Name = name, AttemptId = attemptId, Width = loaded.mapSize, Seat = loaded.playerID,
             Mapper = mapper, MapperSize = null,
+            ExpectedOccupied = occupied, ExpectedMapperSize = expectedSize,
             CursorX = x, CursorY = y, ViewX = viewX, ViewY = viewY, Attempts = totalAttempts,
             Passed = null,
             FundsSettled = settle.HasValue ? (bool?)settle.Value.Settled : null,
@@ -768,7 +784,7 @@ internal sealed unsafe partial class WideMatchProbe
             var postTickTiles = PlacementTiles(x, y);
             int tickRelDiff, tickRemoteDiff, tickStockDiff, tickConstDiff, tickConstMismatch;
             bool tickMutated = CheckAllBuffers(attempt, preActivationTiles, postTickTiles, stockConstBefore,
-                stockStructBefore, watchedBefore, "mapper-activation-tick",
+                stockStructBefore, watchedBefore, "mapper-activation-tick", false,
                 out tickRelDiff, out tickRemoteDiff, out tickStockDiff, out tickConstDiff, out tickConstMismatch);
             int tickPackedMismatches = CountPackedAddressMismatches(postTickTiles, x, y, loaded.mapSize);
             if (tickMutated || tickPackedMismatches > 0 || tickConstDiff > 0 || tickConstMismatch > 0)
@@ -794,7 +810,6 @@ internal sealed unsafe partial class WideMatchProbe
 
         int center = PlacementRadius * PlacementSide + PlacementRadius;
         int? size = attempt.MapperSize;
-        int expectedSize = ExpectedMapperSizeForCase(name, type);
         bool sizeMatches = size.HasValue && expectedSize > 0 && size.Value == expectedSize && FootprintFitsWindow(size.Value);
         bool clear = before != null && sizeMatches && IsClearFootprint(before, size.Value);
         Building obstructing;
@@ -924,6 +939,17 @@ internal sealed unsafe partial class WideMatchProbe
         attempt.FundsAtClick = Economy();
         attempt.HoverCollected = true;
 
+        // Suppress the placement click on a width-800 stock control whose hover checkpoints
+        // already failed the expected stock construction footprint check.
+        if (strictStockpileControl && loaded.mapSize == 800 && attempt.StockConstructionDisagreement)
+        {
+            attempt.ClickSkippedReason = "Stopped before click because width-800 stock control failed hover stock construction footprint check.";
+            attempt.Passed = false;
+            attempt.FailureReason = String.Join(" ", attempt.StockConstructionErrors);
+            if (emitFinalCheckpoint) WriteSummaryRow(summary, attempt, "final");
+            return attempt;
+        }
+
         // Click sampling: capture and flush local tiles, individual and peak stock construction
         // and structure occupancy, individual and peak watched relocated occupancy, currently live
         // added buildings, current initial-building differences, and cumulative verdict state
@@ -1037,7 +1063,7 @@ internal sealed unsafe partial class WideMatchProbe
             failures.AddRange(attempt.StockConstructionErrors);
         }
 
-        if (strictStockpileControl && !SamePlacementFunds(preFunds, attempt.FundsAtClick))
+        if (!SamePlacementFunds(preFunds, attempt.FundsAtClick))
             failures.Add("Native funds drifted between hover and click.");
 
         if (occupied)
@@ -1137,12 +1163,17 @@ internal sealed unsafe partial class WideMatchProbe
             {
                 int outPrev = CountPreviewOutsideFootprint(before, hs.Value, sz);
                 int inPrev = PreviewCount(before, hs.Value) - outPrev;
+                int outConst = CountConstructionDiffOutsideFootprint(before, hs.Value, sz);
+                int inConst = CountConstructionDiffInsideFootprint(before, hs.Value, sz);
                 if (outPrev > 0)
                     failures.Add(String.Format("Preview stage {0} drew {1} tiles outside permitted [{2}..{3}] footprint for mapperSize={4}.",
                         hs.Key, outPrev, minOff, maxOff, sz));
                 else if (inPrev != expectedPreviewTiles)
                     failures.Add(String.Format("Preview stage {0} drew {1}/{2} tiles inside [{3}..{4}] footprint for mapperSize={5}.",
                         hs.Key, inPrev, expectedPreviewTiles, minOff, maxOff, sz));
+                if (outConst > 0 || inConst != expectedPreviewTiles)
+                    failures.Add(String.Format("Preview stage {0} construction layer drew {1}/{2} inside and {3} outside [{4}..{5}] footprint for mapperSize={6}.",
+                        hs.Key, inConst, expectedPreviewTiles, outConst, minOff, maxOff, sz));
             }
 
             if (disappearedAdded.Count > 0)
@@ -1295,7 +1326,7 @@ internal sealed unsafe partial class WideMatchProbe
         observed = PlacementTiles(x, y);
         int relDiff, remoteDiff, stockDiff, constDiff, constMismatch;
         bool mutated = CheckAllBuffers(attempt, baseline, observed, stockConstBefore,
-            stockStructBefore, watchedBefore, stageName,
+            stockStructBefore, watchedBefore, stageName, false,
             out relDiff, out remoteDiff, out stockDiff, out constDiff, out constMismatch);
         int packedMismatches = CountPackedAddressMismatches(observed, x, y, attempt.Width);
         WritePlacement(report, attempt.Name, attempt.AttemptId, displayMapper, stageName, x, y, camX, camY, 0, observed);
@@ -1331,7 +1362,7 @@ internal sealed unsafe partial class WideMatchProbe
         var sample = PlacementTiles(x, y);
         int relDiff, remoteDiff, stockDiff, constDiff, constMismatch;
         bool mutated = CheckAllBuffers(attempt, before, sample, stockConstBefore,
-            stockStructBefore, watchedBefore, stageName,
+            stockStructBefore, watchedBefore, stageName, true,
             out relDiff, out remoteDiff, out stockDiff, out constDiff, out constMismatch);
         int packedMismatches = CountPackedAddressMismatches(sample, x, y, attempt.Width);
         record(result, sample, PreviewCount(before, sample));
@@ -1362,7 +1393,7 @@ internal sealed unsafe partial class WideMatchProbe
         var sample = PlacementTiles(x, y);
         int relDiff, remoteDiff, stockDiff, constDiff, constMismatch;
         bool mutated = CheckAllBuffers(attempt, before, sample, stockConstBefore,
-            stockStructBefore, watchedBefore, stageName,
+            stockStructBefore, watchedBefore, stageName, true,
             out relDiff, out remoteDiff, out stockDiff, out constDiff, out constMismatch);
         int packedMismatches = CountPackedAddressMismatches(sample, x, y, attempt.Width);
         record(sample, PreviewCount(before, sample));
@@ -1381,15 +1412,11 @@ internal sealed unsafe partial class WideMatchProbe
         return true;
     }
 
-    private static bool CheckAllBuffers(
+    private static void RecordStockConstructionObservation(
         PlacementAttempt attempt, PlacementTile[] before, PlacementTile[] sample,
-        uint[] stockConstBefore, ushort[] stockStructBefore,
-        List<WatchedTile> watchedBefore, string stageLabel,
-        out int relocatedChanges, out int remoteRelocatedChanges, out int stockStructChanges,
+        uint[] stockConstBefore, string stageLabel, bool isHoverStage,
         out int stockConstChanges, out int stockConstMismatches)
     {
-        relocatedChanges = CountStructureDiff(before, sample);
-        remoteRelocatedChanges = CountWatchedRelocatedDiff(watchedBefore);
         string stockConstPacked;
         InspectStockConstruction(attempt.Width, attempt.CursorX, attempt.CursorY, sample, stockConstBefore,
             out stockConstChanges, out stockConstMismatches, out stockConstPacked);
@@ -1404,6 +1431,74 @@ internal sealed unsafe partial class WideMatchProbe
                 "Stage {0} stock construction layer disagreed with width-{1} expectation (changed={2}, mismatches={3}, packed=[{4}]).",
                 stageLabel, attempt.Width, stockConstChanges, stockConstMismatches, stockConstPacked));
         }
+
+        if (attempt.Width == 800 && before != null && sample != null)
+        {
+            int sz = attempt.ExpectedMapperSize;
+            int inConst = sz > 0 ? CountConstructionDiffInsideFootprint(before, sample, sz) : 0;
+            int outConst = CountConstructionDiffOutsideFootprint(before, sample, attempt.ExpectedOccupied ? 0 : sz);
+            if (isHoverStage)
+            {
+                if (attempt.ExpectedOccupied)
+                {
+                    if (stockConstChanges != 0 || inConst != 0 || outConst != 0)
+                    {
+                        attempt.StockConstructionDisagreement = true;
+                        attempt.StockConstructionErrors.Add(String.Format(
+                            "Stage {0} width-800 occupied hover unexpectedly wrote stock construction layer (stock={1}, local={2}, packed=[{3}]).",
+                            stageLabel, stockConstChanges, inConst + outConst, stockConstPacked));
+                    }
+                }
+                else if (sz > 0)
+                {
+                    int want = sz * sz;
+                    if (stockConstChanges != want || inConst != want || outConst != 0)
+                    {
+                        int minOff, maxOff;
+                        FootprintBounds(sz, out minOff, out maxOff);
+                        attempt.StockConstructionDisagreement = true;
+                        attempt.StockConstructionErrors.Add(String.Format(
+                            "Stage {0} width-800 stock construction footprint mismatch (expected {1} cells inside [{2}..{3}], observed stock={4}, localInFootprint={5}, localOutsideFootprint={6}).",
+                            stageLabel, want, minOff, maxOff, stockConstChanges, inConst, outConst));
+                    }
+                }
+            }
+            else if (stageLabel != "mapper-activation" && stageLabel != "mapper-activation-tick")
+            {
+                if (attempt.ExpectedOccupied)
+                {
+                    if (stockConstChanges != 0 || outConst != 0)
+                    {
+                        attempt.StockConstructionDisagreement = true;
+                        attempt.StockConstructionErrors.Add(String.Format(
+                            "Stage {0} width-800 occupied stage unexpectedly wrote stock construction layer (stock={1}, local={2}).",
+                            stageLabel, stockConstChanges, outConst));
+                    }
+                }
+                else if (sz > 0 && outConst > 0)
+                {
+                    int minOff, maxOff;
+                    FootprintBounds(sz, out minOff, out maxOff);
+                    attempt.StockConstructionDisagreement = true;
+                    attempt.StockConstructionErrors.Add(String.Format(
+                        "Stage {0} width-800 wrote {1} construction cells outside permitted [{2}..{3}] footprint.",
+                        stageLabel, outConst, minOff, maxOff));
+                }
+            }
+        }
+    }
+
+    private static bool CheckAllBuffers(
+        PlacementAttempt attempt, PlacementTile[] before, PlacementTile[] sample,
+        uint[] stockConstBefore, ushort[] stockStructBefore,
+        List<WatchedTile> watchedBefore, string stageLabel, bool isHoverStage,
+        out int relocatedChanges, out int remoteRelocatedChanges, out int stockStructChanges,
+        out int stockConstChanges, out int stockConstMismatches)
+    {
+        relocatedChanges = CountStructureDiff(before, sample);
+        remoteRelocatedChanges = CountWatchedRelocatedDiff(watchedBefore);
+        RecordStockConstructionObservation(attempt, before, sample, stockConstBefore, stageLabel, isHoverStage,
+            out stockConstChanges, out stockConstMismatches);
         stockStructChanges = CountStockStructureDiff(stockStructBefore);
         attempt.ObservedStockStructureChanges = stockStructChanges;
         attempt.ObservedWatchedStructureChanges = remoteRelocatedChanges;
@@ -1618,20 +1713,8 @@ internal sealed unsafe partial class WideMatchProbe
         int stockDiff = CountUshortDiff(stockStructBefore, stockSnap);
         int remoteDiff = CountWatchedRelocatedDiff(watchedBefore);
         int stockConstChanges, stockConstMismatches;
-        string stockConstPacked;
-        InspectStockConstruction(attempt.Width, x, y, tiles, stockConstBefore,
-            out stockConstChanges, out stockConstMismatches, out stockConstPacked);
-        attempt.ObservedStockPreviewChanges = stockConstChanges;
-        attempt.ObservedStockPreviewMismatches = stockConstMismatches;
-        attempt.ObservedStockPreviewPacked = stockConstPacked;
-        attempt.StockPreviewChanges = Math.Max(attempt.StockPreviewChanges ?? 0, stockConstChanges);
-        if (stockConstMismatches > 0)
-        {
-            attempt.StockConstructionDisagreement = true;
-            attempt.StockConstructionErrors.Add(String.Format(
-                "Stage {0} stock construction layer disagreed with width-{1} expectation (changed={2}, mismatches={3}, packed=[{4}]).",
-                stageLabel, attempt.Width, stockConstChanges, stockConstMismatches, stockConstPacked));
-        }
+        RecordStockConstructionObservation(attempt, before, tiles, stockConstBefore, stageLabel, false,
+            out stockConstChanges, out stockConstMismatches);
 
         var allBuildings = board.Buildings().ToDictionary(b => b.Id);
         var stageAdded = allBuildings.Values.Where(b => !initial.ContainsKey(b.Id)).OrderBy(b => b.Id).ToList();
@@ -1663,6 +1746,20 @@ internal sealed unsafe partial class WideMatchProbe
             AllBuildings = allBuildings, StageAdded = stageAdded,
             StageInitialChanges = stageInitialChanges
         };
+    }
+
+    private static int CountConstructionDiffInsideFootprint(PlacementTile[] before, PlacementTile[] after, int mapperSize)
+    {
+        if (before == null || after == null || mapperSize <= 0) return 0;
+        int count = 0;
+        for (int i = 0; i < before.Length; i++)
+        {
+            if (before[i].Construction == after[i].Construction) continue;
+            int dx = i % PlacementSide - PlacementRadius;
+            int dy = i / PlacementSide - PlacementRadius;
+            if (InsideFootprint(dx, dy, mapperSize)) count++;
+        }
+        return count;
     }
 
     private static int CountConstructionDiffOutsideFootprint(PlacementTile[] before, PlacementTile[] after, int mapperSize)
