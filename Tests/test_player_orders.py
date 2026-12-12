@@ -83,9 +83,9 @@ class PlayerOrdersTest(unittest.TestCase):
             sources.extend(path for path in sorted((ROOT / "Mods/PlayerSkirmish").glob("*.cs")) if path.name != "Match.cs")
             sources.append(Path(__file__).with_name("PlayerOrdersChecks.cs"))
             compile_res = subprocess.run(
-                [str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe),
+                [str(framework / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64", "/out:" + str(exe),
                  *["/r:" + str(path) for path in refs], *map(str, sources)],
-                capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
             )
             if compile_res.stdout:
                 sys.stdout.write(compile_res.stdout)
@@ -95,7 +95,7 @@ class PlayerOrdersTest(unittest.TestCase):
 
             run_res = subprocess.run(
                 [str(exe), str(data / "Managed")],
-                cwd=folder, capture_output=True, text=True, errors="replace",
+                cwd=folder, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 creationflags=NO_WINDOW, timeout=30,
             )
             if run_res.stdout:

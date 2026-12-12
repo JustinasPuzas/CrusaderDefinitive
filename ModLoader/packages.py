@@ -175,7 +175,7 @@ def frontier_lords(root):
     from manager import captain
     members = [lord_folder(root / name) for name in FRONTIER_LORDS]
     units = tuple(replace(member.units[0], owner=member.key) for member in members) + (
-        Unit("game", PLUGIN_ROOT + "CaptainDuel", captain.PLUGIN_FILES, owner="captain"),)
+        Unit("game", captain.PLUGIN.as_posix(), captain.PLUGIN_FILES, owner=captain.CAPTAIN_OWNER),)
     return Mod("frontier-lords", "Frontier Lords", "Custom lords",
                "Four custom opponents, each running their own strategy in a player controller.",
                "Enable the pack, then choose Frontier Lords for CPU seats in Custom Skirmish or a Steam lobby. "

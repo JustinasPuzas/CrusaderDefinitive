@@ -9,26 +9,31 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import GAME_NAME, NATIVE_SHA256, find_game, framework_dir
+from Shared.game import (
+    GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW,
+    find_game, find_installed_game, framework_dir, hidden_stdio, ps_quote,
+)
+
+EXTRA_MANAGED = ("UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule")
+CORE_REFS = ("BepInEx.dll", "0Harmony.dll")
+REQUIRED_FILES = tuple("BepInEx/core/" + name for name in CORE_REFS)
 
 
 def compile_plugin(data, core, assembly):
     managed = data / "Managed"
-    references = [core / "BepInEx.dll", core / "0Harmony.dll"]
-    references += [managed / (name + ".dll") for name in [
-        "Assembly-CSharp", "UnityEngine", "UnityEngine.CoreModule", "UnityEngine.IMGUIModule",
-        "UnityEngine.InputLegacyModule", "Noesis.NoesisGUI",
-    ]]
+    references = [core / name for name in CORE_REFS]
+    references += [managed / (name + ".dll") for name in (*MANAGED, *EXTRA_MANAGED)]
     for reference in references:
         if not reference.is_file():
             raise FileNotFoundError("Missing dependency: " + str(reference))
     folder = Path(__file__).resolve().parent
     sources = [folder / "EditorPlugin.cs", folder / "TerrainDocument.cs"]
     compiler = framework_dir() / "csc.exe"
-    subprocess.run([str(compiler), "/nologo", "/target:library", "/unsafe", "/platform:x64",
-                    "/r:System.Web.Extensions.dll", "/out:" + str(assembly)] +
-                   ["/r:" + str(reference) for reference in references] +
-                   [str(source) for source in sources], check=True)
+    with hidden_stdio(encoding="utf-8") as stdio:
+        subprocess.run([str(compiler), "/nologo", "/utf8output", "/target:library", "/unsafe", "/platform:x64",
+                        "/r:System.Web.Extensions.dll", "/out:" + str(assembly)] +
+                       ["/r:" + str(reference) for reference in references] +
+                       [str(source) for source in sources], check=True, creationflags=NO_WINDOW, **stdio)
 
 
 def main():
@@ -40,8 +45,20 @@ def main():
     args = parser.parse_args()
     if args.install and args.remove:
         parser.error("Choose install or remove.")
-    game = (args.game or find_game()).resolve()
-    target = game / "BepInEx/plugins/LargeTerrainEditor.dll"
+    plugin_rel = Path("BepInEx/plugins/LargeTerrainEditor.dll")
+    if args.game:
+        game = args.game.resolve()
+    elif args.remove:
+        script = Path(__file__).resolve()
+        game = find_installed_game(
+            (plugin_rel,),
+            extra_managed=EXTRA_MANAGED,
+            required_files=REQUIRED_FILES,
+            command_hint=f"py -3 -B {ps_quote(script)} --remove",
+        ).resolve()
+    else:
+        game = find_game(extra_managed=EXTRA_MANAGED, required_files=REQUIRED_FILES).resolve()
+    target = game / plugin_rel
     if args.remove:
         target.unlink(missing_ok=True)
         print("Removed", target)
@@ -71,5 +88,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))
