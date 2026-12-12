@@ -137,10 +137,28 @@ class ReplayTheaterTests(unittest.TestCase):
             assert.equal(prepareReplay([owner]).match.constructionChanges.length,9);
         """)
 
+    def test_partial_helper_lifecycle_does_not_hide_final_publisher_rebuild(self):
+        self.run_js("""
+            const base={schemaVersion:3,matchId:'lake',map:'Lake',battlefieldSeat:1,
+                clockMap:[[1,500]],nativeTick:1000};
+            const site=(tick,action)=>[tick-499,2,action,3,20,20];
+            const world={...base,recordingSeat:1,
+                frames:[{tick:501,nativeTick:1000,buildings:[[2,3,20,20]]}],
+                constructionChanges:[site(501,'built'),site(600,'lost'),site(900,'built')]};
+            const helper={...base,recordingSeat:2,frames:[],nativeTick:850,
+                constructionChanges:[site(502,'built'),site(601,'lost'),
+                    site(750,'built'),site(850,'lost')]};
+            for(const pair of [[world,helper],[helper,world]]){
+                const rows=prepareReplay(pair).match.constructionChanges;
+                assert.deepEqual(rows.map(r=>[r[0],r[2]]),[
+                    [501,'built'],[600,'lost'],[750,'built'],[850,'lost'],[900,'built']]);
+            }
+        """)
+
     def test_tactical_gaps_split_army_observations(self):
         self.run_js("""
             const m = prepareReplay([{schemaVersion:3, recordingSeat:1,
-                frames:[{tick:120,troops:[]}], tactical:{
+                frames:[{tick:120,buildings:[]}], tactical:{
                     gaps:[{start:110,end:130,reason:'Unavailable'}],
                     chunks:[{tick:100,units:[[1,22,10,10,7]],samples:[]},
                             {tick:140,units:[],samples:[]}]}}]);
@@ -151,4 +169,25 @@ class ReplayTheaterTests(unittest.TestCase):
             assert.equal(armyObservation(m,rows,120),null);
             assert.equal(armyObservation(m,rows,135),null);
             assert.equal(armyObservation(m,rows,140).v,0);
+        """)
+
+    def test_exact_world_censuses_survive_tactical_thinning(self):
+        self.run_js("""
+            const troops=n=>Array.from({length:n},(_,i)=>[1,22,10+i,10,i+1]);
+            const m=prepareReplay([{schemaVersion:3, recordingSeat:1, battlefieldSeat:1,
+                clockMap:[[1,500]], nativeTick:1800, frames:[
+                    {tick:600,nativeTick:1099,worldRecorded:true,troops:troops(2)},
+                    {tick:1200,nativeTick:1699,worldRecorded:true,troops:troops(4)}],
+                tactical:{gaps:[{start:501,end:1799,reason:'Thinned'}],
+                    chunks:[{tick:500,units:troops(1)},{tick:1800,units:troops(1)}]}}]);
+            const series=armyHistory(m,[1,2]),rows=series.get(1);
+            assert.deepEqual(rows.map(p=>[p.tick,p.v]),[[500,1],[1099,2],[1699,4],[1800,1]]);
+            assert.ok(rows.slice(1).every(p=>p.breakBefore));
+            assert.equal(Math.max(...rows.map(p=>p.v)),4);
+            assert.equal(armyObservation(m,rows,1099).v,2);
+            assert.equal(armyObservation(m,rows,1699).v,4);
+            assert.equal(armyObservation(m,series.get(2),1099).v,0);
+            for(const tick of [501,1098,1100,1500,1698,1700,1799]){
+                assert.equal(armyObservation(m,rows,tick),null);
+            }
         """)

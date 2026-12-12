@@ -213,24 +213,26 @@ function mergedOutcome(scores,records){
   return records.every(r=>r.outcome===records[0].outcome)?records[0].outcome:'Partial seat recordings';
 }
 function mergeConstruction(observations){
-  // The publisher and owner sample the same site on independent checkpoints.
-  // Match each observer's ordered transitions against those already reported,
-  // including a lost/built pair on one tick when the building serial changes.
+  // Compare each observation to the latest state of that site. A recorder may
+  // miss an entire build/loss cycle observed by the other seat.
   const sites=new Map(),result=[];
-  for(const {row,seat} of observations.sort((a,b)=>a.row[0]-b.row[0])){
-    const [,owner,action,kind,x,y,sx=x,sy=y]=row;
-    const key=[owner,kind,x,y,sx,sy].join('/');
-    if(!sites.has(key))sites.set(key,{sequence:0,reported:new Map(),cursor:new Map()});
-    const site=sites.get(key),previous=site.cursor.get(seat) ?? site.sequence;
-    let index=site.reported.get(action);
-    // Repeated state is not a transition. A delayed observer can also be
-    // catching up on a loss that the other seat already followed with a build.
-    if(index!==site.sequence && (index===undefined || index<=previous)){
-      index=++site.sequence;
-      site.reported.set(action,index);
+  const keyOf=([,owner,,kind,x,y,sx=x,sy=y])=>[owner,kind,x,y,sx,sy].join('/');
+  observations.sort((a,b)=>a.row[0]-b.row[0]);
+  for(let i=0;i<observations.length;i++){
+    const {row,seat}=observations[i],key=keyOf(row),action=row[2];
+    let site=sites.get(key);
+    // RecordConstruction emits adjacent lost/built rows at one checkpoint
+    // for a changed serial. If this observer hasn't seen the current building
+    // yet, its pair confirms the replacement already reported by the other.
+    const next=observations[i+1];
+    if(action==='lost' && site?.action==='built' && !site.observers.has(seat) &&
+       next?.seat===seat && next.row[0]===row[0] && next.row[2]==='built' && keyOf(next.row)===key)continue;
+    if(site?.action!==action){
+      site={action,observers:new Set()};
+      sites.set(key,site);
       result.push(row);
     }
-    site.cursor.set(seat,index);
+    site.observers.add(seat);
   }
   return result;
 }
@@ -298,7 +300,7 @@ function prepareReplay(records){
       const tick=frameTick(f),sample={tick,seat};
       for(const key of ['population','housing','idlePeasants','popularity','taxAmount','food','gold'])if(Number.isFinite(f[key]))sample[key==='idlePeasants'?'idle':key]=f[key];
       if(!eco.samples?.length && Object.keys(sample).length>2)addSample(sample);
-      if(worldRecords.includes(r) && (Array.isArray(f.troops)||Array.isArray(f.buildings))){
+      if(worldRecords.includes(r) && f.worldRecorded!==false && (Array.isArray(f.troops)||Array.isArray(f.buildings))){
         const old=worldFrames.get(tick);
         if(!old || (f.troops?.length||0)>(old.troops?.length||0))worldFrames.set(tick,{...f,tick,sourceSeat:seat});
       }
@@ -360,11 +362,15 @@ function tacticalGap(model,from,to=from){
 }
 function armyObservation(model,rows,tick){
   const point=rows[atOrBefore(rows,tick)];
-  return point && tick<=model.worldEnd && !tacticalGap(model,point.tick,tick)?point:null;
+  if(!point || tick>model.worldEnd)return null;
+  return point.tick===tick || !tacticalGap(model,point.tick,tick)?point:null;
+}
+function isolatedPoint(rows,i){
+  return (!i || rows[i].breakBefore) && (i===rows.length-1 || rows[i+1].breakBefore);
 }
 function tacticalReader(model){
 let unitCache=null;
-function unitsAt(tick){
+function unitsAt(tick,frame){
   const chunks=model.tactical?.chunks || [],ci=atOrBefore(chunks,tick);
   const gap=tacticalGap(model,tick);
   if(ci<0 || gap)return {gap};
@@ -378,7 +384,9 @@ function unitsAt(tick){
     unitCache.rows=null;
   }
   unitCache.last=last;unitCache.rows ||= [...unitCache.units.values()];
-  return {rows:unitCache.rows,tick:last>=0?deltas[last].tick:chunk.tick};
+  const sampleTick=last>=0?deltas[last].tick:chunk.tick;
+  if(frame?.tick>sampleTick && Array.isArray(frame.troops))return {rows:frame.troops,tick:frame.tick};
+  return {rows:unitCache.rows,tick:sampleTick};
 }
 return unitsAt;
 }
@@ -394,8 +402,10 @@ function armyHistory(model,seats){
   let previous;
   for(const tick of [...ticks].sort((a,b)=>a-b)){
     const sample=read(tick),frames=model.match.frames,frame=frames[atOrBefore(frames,tick)];
-    if(sample.gap || sample.tick!=null && tacticalGap(model,sample.tick,tick))continue;
-    const rows=sample.rows || (frame?.tick===tick && frame.troops);
+    // Thinning removes tactical deltas independently of the full world frames.
+    // An exact census (even an empty array) is still evidence at that tick.
+    const census=frame?.tick===tick?frame.troops:null;
+    const rows=sample.tick===tick?sample.rows:census;
     if(!rows)continue;
     const counts=new Map();
     for(const [seat,type] of rows)if(type!==55)counts.set(seat,(counts.get(seat)||0)+1);
@@ -541,7 +551,7 @@ const unitsAt=tacticalReader(model);
 function displayedFrame(){
   const tick=clockTick(),i=atOrBefore(frames,tick),base=i<0?{}:frames[i];
   if(model.hasWorld && tick>model.worldEnd)return {tick,troops:[],worldEnded:true};
-  const tactical=unitsAt(tick);
+  const tactical=unitsAt(tick,base);
   return {...base,tick,sampledTick:model.hasWorld?base.tick:null,unitTick:tactical.tick ?? (Array.isArray(base.troops)?base.tick:null),
     troops:tactical.rows || base.troops || [],gap:tactical.gap};
 }
@@ -1445,7 +1455,11 @@ function renderGraph(key,tick){
       else {c.lineTo(X(p.tick),Y(pts[i-1].v));c.lineTo(X(p.tick),Y(p.v));}
     });
     c.stroke();
-    if(pts.length<50)for(const p of pts){c.beginPath();c.arc(X(p.tick),Y(p.v),2,0,2*Math.PI);c.fill();}
+    // An isolated census has no connecting segment, even on a dense chart.
+    for(let i=0;i<pts.length;i++){
+      const p=pts[i];
+      if(pts.length<50 || isolatedPoint(pts,i)){c.beginPath();c.arc(X(p.tick),Y(p.v),2,0,2*Math.PI);c.fill();}
+    }
     if(current){c.beginPath();c.arc(X(tick),Y(current.v),4,0,2*Math.PI);c.fill();}
   }
   const markers=chartMarkers.filter(d=>!d.seat || econSeat.value==='all' || d.seat===Number(econSeat.value));
@@ -1572,7 +1586,11 @@ for(const p of players){
   if(rows.length){
     const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),line=document.createElementNS(ns,'path');
     svg.setAttribute('viewBox','0 0 80 24');svg.setAttribute('aria-label','Observed army over time');
-    line.setAttribute('d',rows.map((r,i)=>(!i || r.breakBefore?'M':'L')+Math.round(fraction(r.tick)*79)+','+Math.round(22-20*r.v/Math.max(1,peak))).join(' '));
+    line.setAttribute('stroke-linecap','round');
+    line.setAttribute('d',rows.map((r,i)=>{
+      const x=Math.round(fraction(r.tick)*79),y=Math.round(22-20*r.v/Math.max(1,peak));
+      return (!i || r.breakBefore?'M':'L')+x+','+y+(isolatedPoint(rows,i)?'h0':'');
+    }).join(' '));
     line.setAttribute('stroke',sides[p.seat]);line.setAttribute('stroke-width','1.6');line.setAttribute('fill','none');svg.append(line);row.append(svg);
   }
   const figures=document.createElement('div');figures.className='figures';
@@ -1612,7 +1630,7 @@ function turningPoints(){
   const read=tacticalReader(model);
   for(const point of armies.values().next().value || []){
     const frame=frames[atOrBefore(frames,point.tick)];
-    const contact=contactAt(read(point.tick).rows || frame?.troops || [],players);
+    const contact=contactAt(read(point.tick,frame).rows || frame?.troops || [],players);
     if(contact){
       const detail=lordName(contact.seat)+' and '+lordName(contact.other)+' within eight tiles.';
       add(point.tick,contact.teamsKnown?'First close encounter':'Troops nearby',
