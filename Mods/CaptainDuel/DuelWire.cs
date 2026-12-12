@@ -44,6 +44,7 @@ internal sealed class DuelFrameStream : Stream
     private int writeLen, readPos, readLen;
 
     internal bool IsAuthenticated { get { return authEnabled; } }
+    internal Action BeforeInnerRead { get; set; }
     public override bool CanRead { get { return inner.CanRead; } }
     public override bool CanSeek { get { return false; } }
     public override bool CanWrite { get { return inner.CanWrite; } }
@@ -119,11 +120,13 @@ internal sealed class DuelFrameStream : Stream
         writeLen = 0;
     }
 
-    private static bool ReadExactOrEof(Stream stream, byte[] buffer, int offset, int count)
+    private bool ReadExactOrEof(Stream stream, byte[] buffer, int offset, int count)
     {
         int read = 0;
         while (read < count)
         {
+            Action beforeRead = BeforeInnerRead;
+            if (beforeRead != null) beforeRead();
             int n = stream.Read(buffer, offset + read, count - read);
             if (n <= 0)
             {
@@ -135,11 +138,13 @@ internal sealed class DuelFrameStream : Stream
         return true;
     }
 
-    private static void ReadExact(Stream stream, byte[] buffer, int offset, int count)
+    private void ReadExact(Stream stream, byte[] buffer, int offset, int count)
     {
         int read = 0;
         while (read < count)
         {
+            Action beforeRead = BeforeInnerRead;
+            if (beforeRead != null) beforeRead();
             int n = stream.Read(buffer, offset + read, count - read);
             if (n <= 0) throw new EndOfStreamException("Truncated authenticated wire frame.");
             read += n;
@@ -290,6 +295,10 @@ internal sealed class DuelWire : IDisposable
     internal void EnableAuthentication(byte[] sendKey, byte[] receiveKey)
     {
         frameStream.EnableAuthentication(sendKey, receiveKey);
+    }
+    internal void SetReadGuard(Action beforeRead)
+    {
+        frameStream.BeforeInnerRead = beforeRead;
     }
     internal void Timeout(int milliseconds) { client.ReceiveTimeout = milliseconds; }
     internal void WriteBlock(byte[] bytes)

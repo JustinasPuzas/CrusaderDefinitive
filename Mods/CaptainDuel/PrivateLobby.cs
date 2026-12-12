@@ -30,6 +30,8 @@ internal sealed class PrivateLobby : IDisposable
     private static readonly byte[] ServerAuthLabel = Encoding.ASCII.GetBytes("CaptainDuel-Auth-Server-v1");
     private static readonly byte[] HostToGuestKeyLabel = Encoding.ASCII.GetBytes("CaptainDuel-Frame-HostToGuest-v1");
     private static readonly byte[] GuestToHostKeyLabel = Encoding.ASCII.GetBytes("CaptainDuel-Frame-GuestToHost-v1");
+    private static readonly byte[] HostCommitToken = Encoding.ASCII.GetBytes("CD-COMMIT-v1");
+    private static readonly byte[] RejectPacket = new byte[] { 0 };
 
     private sealed class PeerThrottle
     {
@@ -49,8 +51,10 @@ internal sealed class PrivateLobby : IDisposable
     private readonly HashSet<TcpClient> pendingClients=new HashSet<TcpClient>();
     private readonly Dictionary<IPAddress,PeerThrottle> peerThrottles=new Dictionary<IPAddress,PeerThrottle>();
     private readonly Queue<long> recentGlobalFailures=new Queue<long>();
+    private readonly List<int> handshakeSendTimeouts=new List<int>();
     private TcpListener listener;
     private TcpClient reservedClient;
+    private TcpClient committingClient;
     private DuelWire connected;
     private IPEndPoint boundEndPoint;
     private readonly byte[] mapHash;
@@ -73,8 +77,10 @@ internal sealed class PrivateLobby : IDisposable
     private int failedHandshakes;
     private int rejectedByRateLimit;
     private bool runExited;
+    private bool committingWire;
     internal Func<long> ClockProvider { get; set; }
     internal Action BeforeAcceptTcpClient { get; set; }
+    internal Action BeforeSendClientAuth { get; set; }
     internal Action BeforeSendServerAck { get; set; }
     internal Action BeforeFinalHandoff { get; set; }
 
@@ -89,6 +95,7 @@ internal sealed class PrivateLobby : IDisposable
     internal int GlobalCooldownWaitChecks { get { return Thread.VolatileRead(ref globalCooldownWaitChecks); } }
     internal int AcceptShutdownInterruptions { get { return Thread.VolatileRead(ref acceptShutdownInterruptions); } }
     internal int LastHandshakeSendTimeoutMs { get { return Thread.VolatileRead(ref lastHandshakeSendTimeoutMs); } }
+    internal int[] HandshakeSendTimeouts { get { lock(gate) { return handshakeSendTimeouts.ToArray(); } } }
     internal int GlobalCooldownDurationMs { get { return ComputeGlobalCooldownMs(baseBackoffMs,peerBlockMs,handshakeDeadlineMs); } }
     internal bool IsGlobalCooldownActive { get { lock(gate) { return GetElapsedMs() < globalCooldownUntilMs; } } }
     internal long GlobalCooldownRemainingMs
@@ -211,17 +218,65 @@ internal sealed class PrivateLobby : IDisposable
         return remaining>int.MaxValue ? int.MaxValue : (int)remaining;
     }
 
+    private static void WriteInt32LE(byte[] buffer,int offset,int value)
+    {
+        buffer[offset]=(byte)(value & 0xff);
+        buffer[offset+1]=(byte)((value >> 8) & 0xff);
+        buffer[offset+2]=(byte)((value >> 16) & 0xff);
+        buffer[offset+3]=(byte)((value >> 24) & 0xff);
+    }
+
+    private static byte[] PackChallenge(int protocol,byte version,byte[] hostNonce)
+    {
+        var packet=new byte[5+hostNonce.Length];
+        WriteInt32LE(packet,0,protocol);
+        packet[4]=version;
+        Buffer.BlockCopy(hostNonce,0,packet,5,hostNonce.Length);
+        return packet;
+    }
+
+    private static byte[] PackClientAuth(int protocol,byte version,byte[] guestNonce,byte[] clientProof)
+    {
+        var packet=new byte[5+guestNonce.Length+clientProof.Length];
+        WriteInt32LE(packet,0,protocol);
+        packet[4]=version;
+        Buffer.BlockCopy(guestNonce,0,packet,5,guestNonce.Length);
+        Buffer.BlockCopy(clientProof,0,packet,5+guestNonce.Length,clientProof.Length);
+        return packet;
+    }
+
+    private static byte[] PackServerAck(byte[] serverProof)
+    {
+        var packet=new byte[1+serverProof.Length];
+        packet[0]=1;
+        Buffer.BlockCopy(serverProof,0,packet,1,serverProof.Length);
+        return packet;
+    }
+
+    private void RecordHandshakeSendTimeout(int timeoutMs)
+    {
+        Interlocked.Exchange(ref lastHandshakeSendTimeoutMs,timeoutMs);
+        lock(gate) {
+            if(handshakeSendTimeouts.Count<64) handshakeSendTimeouts.Add(timeoutMs);
+        }
+    }
+
     private byte[] ReadExactWithDeadline(DuelWire wire,int count,long startMs)
     {
         if(count<0) throw new ArgumentOutOfRangeException("count");
         var buffer=new byte[count];
         Stream stream=wire.Input.BaseStream;
         int offset=0;
-        while(offset<count) {
-            wire.Timeout(RemainingDeadlineMs(startMs));
-            int n=stream.Read(buffer,offset,count-offset);
-            if(n<=0) throw new EndOfStreamException("Unexpected end of stream during handshake.");
-            offset+=n;
+        wire.SetReadGuard(delegate { wire.Timeout(RemainingDeadlineMs(startMs)); });
+        try {
+            while(offset<count) {
+                wire.Timeout(RemainingDeadlineMs(startMs));
+                int n=stream.Read(buffer,offset,count-offset);
+                if(n<=0) throw new EndOfStreamException("Unexpected end of stream during handshake.");
+                offset+=n;
+            }
+        } finally {
+            wire.SetReadGuard(null);
         }
         RemainingDeadlineMs(startMs);
         return buffer;
@@ -243,13 +298,14 @@ internal sealed class PrivateLobby : IDisposable
         return ReadByteWithDeadline(wire,startMs)!=0;
     }
 
-    private void WriteWithDeadline(TcpClient client,DuelWire wire,long startMs,Action writeAction)
+    private void WriteBytesWithDeadline(TcpClient client,DuelWire wire,long startMs,byte[] payload)
     {
         int remaining=RemainingDeadlineMs(startMs);
         client.SendTimeout=remaining;
-        Interlocked.Exchange(ref lastHandshakeSendTimeoutMs,remaining);
-        writeAction();
-        wire.Output.Flush();
+        RecordHandshakeSendTimeout(remaining);
+        Stream stream=wire.Output.BaseStream;
+        stream.Write(payload,0,payload.Length);
+        stream.Flush();
         RemainingDeadlineMs(startMs);
     }
 
@@ -259,9 +315,10 @@ internal sealed class PrivateLobby : IDisposable
         if(remaining<=0) return;
         int timeout=remaining>int.MaxValue ? int.MaxValue : (int)remaining;
         client.SendTimeout=timeout;
-        Interlocked.Exchange(ref lastHandshakeSendTimeoutMs,timeout);
-        wire.Output.Write(false);
-        wire.Output.Flush();
+        RecordHandshakeSendTimeout(timeout);
+        Stream stream=wire.Output.BaseStream;
+        stream.Write(RejectPacket,0,RejectPacket.Length);
+        stream.Flush();
     }
 
     internal static byte[] ComputeTranscriptMac(byte[] secret,byte[] label,int protocol,byte version,byte[] map,byte[] hostNonce,byte[] guestNonce)
@@ -610,11 +667,8 @@ internal sealed class PrivateLobby : IDisposable
         try {
             if(IsHost) {
                 hostNonce=RandomBytes(NonceSize);
-                WriteWithDeadline(client,wire,handshakeStartMs,delegate {
-                    wire.Output.Write(TeamMatch.Protocol);
-                    wire.Output.Write(HandshakeVersion);
-                    wire.Output.Write(hostNonce);
-                });
+                WriteBytesWithDeadline(client,wire,handshakeStartMs,
+                    PackChallenge(TeamMatch.Protocol,HandshakeVersion,hostNonce));
 
                 int clientProtocol=ReadInt32WithDeadline(wire,handshakeStartMs);
                 byte clientVersion=ReadByteWithDeadline(wire,handshakeStartMs);
@@ -656,10 +710,8 @@ internal sealed class PrivateLobby : IDisposable
                     secret,HostToGuestKeyLabel,TeamMatch.Protocol,HandshakeVersion,mapHash,hostNonce,guestNonce);
                 guestToHostKey=ComputeTranscriptMac(
                     secret,GuestToHostKeyLabel,TeamMatch.Protocol,HandshakeVersion,mapHash,hostNonce,guestNonce);
-                WriteWithDeadline(client,wire,handshakeStartMs,delegate {
-                    wire.Output.Write(true);
-                    wire.Output.Write(serverProof);
-                });
+                WriteBytesWithDeadline(client,wire,handshakeStartMs,PackServerAck(serverProof));
+                wire.EnableAuthentication(hostToGuestKey,guestToHostKey);
             } else {
                 int hostProtocol=ReadInt32WithDeadline(wire,handshakeStartMs);
                 byte hostVersion=ReadByteWithDeadline(wire,handshakeStartMs);
@@ -669,12 +721,10 @@ internal sealed class PrivateLobby : IDisposable
                 guestNonce=RandomBytes(NonceSize);
                 byte[] clientProof=ComputeTranscriptMac(
                     secret,ClientAuthLabel,TeamMatch.Protocol,HandshakeVersion,mapHash,hostNonce,guestNonce);
-                WriteWithDeadline(client,wire,handshakeStartMs,delegate {
-                    wire.Output.Write(TeamMatch.Protocol);
-                    wire.Output.Write(HandshakeVersion);
-                    wire.Output.Write(guestNonce);
-                    wire.Output.Write(clientProof);
-                });
+                var clientAuthHook=BeforeSendClientAuth;
+                if(clientAuthHook!=null) clientAuthHook();
+                WriteBytesWithDeadline(client,wire,handshakeStartMs,
+                    PackClientAuth(TeamMatch.Protocol,HandshakeVersion,guestNonce,clientProof));
 
                 if(!ReadBooleanWithDeadline(wire,handshakeStartMs)) return false;
                 byte[] serverProof=ReadExactWithDeadline(wire,DuelWire.MacSize,handshakeStartMs);
@@ -686,14 +736,18 @@ internal sealed class PrivateLobby : IDisposable
                     secret,HostToGuestKeyLabel,TeamMatch.Protocol,HandshakeVersion,mapHash,hostNonce,guestNonce);
                 guestToHostKey=ComputeTranscriptMac(
                     secret,GuestToHostKeyLabel,TeamMatch.Protocol,HandshakeVersion,mapHash,hostNonce,guestNonce);
-            }
+                wire.EnableAuthentication(guestToHostKey,hostToGuestKey);
 
-            if(IsHost) wire.EnableAuthentication(hostToGuestKey,guestToHostKey);
-            else wire.EnableAuthentication(guestToHostKey,hostToGuestKey);
+                // Guest must not publish Ready until receiving the host's authenticated
+                // post-commit frame (seq 0 under hostToGuestKey).
+                byte[] commit=ReadExactWithDeadline(wire,HostCommitToken.Length,handshakeStartMs);
+                if(!DuelWire.ConstantTimeEquals(commit,HostCommitToken)) return false;
+            }
 
             var handoffHook=BeforeFinalHandoff;
             if(handoffHook!=null) handoffHook();
 
+            int commitRemaining=0;
             lock(gate) {
                 if(Closed || Ready || (IsHost && !ReferenceEquals(reservedClient,client))) {
                     return false;
@@ -701,9 +755,15 @@ internal sealed class PrivateLobby : IDisposable
                 if(GetElapsedMs()-handshakeStartMs>=handshakeDeadlineMs) {
                     throw new IOException("Lobby handshake deadline exceeded.");
                 }
-                if(IsHost) reservedClient=null;
-                wire.Timeout(30000);
-                client.SendTimeout=8000;
+                if(IsHost) {
+                    commitRemaining=RemainingDeadlineMs(handshakeStartMs);
+                    reservedClient=null;
+                    committingWire=true;
+                    committingClient=client;
+                } else {
+                    wire.Timeout(30000);
+                    client.SendTimeout=8000;
+                }
                 connected=wire;
                 handedOff=true;
                 recordFailure=false;
@@ -717,8 +777,39 @@ internal sealed class PrivateLobby : IDisposable
                 if(toStop!=null){try { toStop.Stop(); } catch { }}
                 for(int i=0;i<toClose.Count;i++) SafeClose(toClose[i]);
                 Monitor.PulseAll(gate);
-                return true;
             }
+
+            if(IsHost) {
+                try {
+                    client.SendTimeout=commitRemaining;
+                    RecordHandshakeSendTimeout(commitRemaining);
+                    // Emit seq-0 authenticated commitment frame in one DuelFrameStream write
+                    // strictly AFTER committing connected + Ready under gate; Take() waits
+                    // on committingWire until this send completes.
+                    wire.Output.Write(HostCommitToken);
+                    wire.Output.Flush();
+                    lock(gate) {
+                        if(!Closed && ReferenceEquals(connected,wire)) {
+                            wire.Timeout(30000);
+                            client.SendTimeout=8000;
+                        }
+                    }
+                }
+                catch(IOException) { }
+                catch(SocketException) { }
+                catch(ObjectDisposedException) { }
+                finally {
+                    bool disposeAfterCommit=false;
+                    lock(gate) {
+                        committingWire=false;
+                        committingClient=null;
+                        if(Closed && !ReferenceEquals(connected,wire)) disposeAfterCommit=true;
+                        Monitor.PulseAll(gate);
+                    }
+                    if(disposeAfterCommit) wire.Dispose();
+                }
+            }
+            return true;
         } finally {
             if(reserved && !handedOff) {
                 lock(gate) {
@@ -751,13 +842,20 @@ internal sealed class PrivateLobby : IDisposable
         if(listener!=null){try { listener.Stop(); } catch { } listener=null;}
         foreach(var pending in pendingClients) SafeClose(pending);
         pendingClients.Clear();
-        if(connected!=null){connected.Dispose();connected=null;}
+        if(committingWire) {
+            SafeClose(committingClient);
+            connected=null;
+        } else if(connected!=null) {
+            connected.Dispose();
+            connected=null;
+        }
         Monitor.PulseAll(gate);
     }
 
     internal DuelWire Take()
     {
         lock(gate) {
+            while(committingWire && !Closed) Monitor.Wait(gate);
             var wire=connected;
             connected=null;
             reservedClient=null;

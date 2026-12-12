@@ -1479,8 +1479,8 @@ internal static class PrivateLobbyHardeningChecks
     {
         byte[] map = MakeMapHash(137);
 
-        // 1. Real live AcceptTcpClient overlap with Handshake stopping TcpListener:
-        //    accept thread must exit cleanly without disposing the published wire.
+        // 1. Live shutdown smoke: overlapping accept loop with Handshake stopping TcpListener
+        //    must exit cleanly without disposing the published wire (no sleep/scheduling assumptions).
         using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 3000))
         using (var guestReachedAck = new ManualResetEvent(false))
         using (var secondAcceptReached = new ManualResetEvent(false))
@@ -1509,7 +1509,6 @@ internal static class PrivateLobbyHardeningChecks
                     guest.Begin();
                     Require(guestReachedAck.WaitOne(3000), "guest did not reach BeforeSendServerAck");
                     Require(secondAcceptReached.WaitOne(3000), "accept loop did not re-enter 2nd AcceptTcpClient");
-                    Thread.Sleep(25); // Let accept thread block inside Winsock AcceptTcpClient.
                     releaseAck.Set();
 
                     Require(host.WaitUntilRunExited(3000), "host accept thread did not exit after listener shutdown");
@@ -1517,8 +1516,6 @@ internal static class PrivateLobbyHardeningChecks
                         "atomic-shutdown host and guest did not both become Ready");
                     Require(host.Ready && !host.Closed,
                         "host must remain Ready and NOT Closed after overlapping listener shutdown");
-                    Require(host.AcceptShutdownInterruptions >= 1,
-                        "expected live AcceptTcpClient shutdown interruption (got " + host.AcceptShutdownInterruptions + ")");
 
                     using (var hw = host.Take())
                     using (var gw = guest.Take())
@@ -1542,11 +1539,13 @@ internal static class PrivateLobbyHardeningChecks
             }
         }
 
-        // 2. Deterministic ObjectDisposedException and unexpected IOException on the accept thread
-        //    overlapping handoff must NEVER clear Ready, Status, or connected under FailAndDispose.
-        for (int mode = 0; mode < 2; mode++)
+        // 2. Deterministic accept-thread exceptions overlapping handoff across all Run() catch paths
+        //    (ObjectDisposedException, InvalidOperationException, SocketException, and IOException -> FailAndDispose)
+        //    must NEVER clear Ready, Status, or connected.
+        for (int mode = 0; mode < 4; mode++)
         {
-            bool throwUnexpected = (mode == 1);
+            int currentMode = mode;
+            bool expectShutdownInterruption = (currentMode < 3);
             using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 3000))
             using (var secondAcceptPaused = new ManualResetEvent(false))
             using (var triggerAcceptError = new ManualResetEvent(false))
@@ -1558,8 +1557,10 @@ internal static class PrivateLobbyHardeningChecks
                     {
                         secondAcceptPaused.Set();
                         triggerAcceptError.WaitOne(3000);
-                        if (throwUnexpected) throw new IOException("simulated late accept error");
-                        throw new ObjectDisposedException("TcpListener");
+                        if (currentMode == 0) throw new ObjectDisposedException("TcpListener");
+                        if (currentMode == 1) throw new InvalidOperationException("TcpListener stopped");
+                        if (currentMode == 2) throw new SocketException(10004);
+                        throw new IOException("simulated late accept error");
                     }
                 };
                 host.Begin();
@@ -1576,24 +1577,24 @@ internal static class PrivateLobbyHardeningChecks
                         triggerAcceptError.Set();
 
                         Require(host.WaitUntilRunExited(3000),
-                            "host Run() did not exit after simulated accept exception (mode=" + mode + ")");
+                            "host Run() did not exit after simulated accept exception (mode=" + currentMode + ")");
                         Require(host.Ready && !host.Closed,
-                            "late accept exception must NOT dispose published Ready host (mode=" + mode + ")");
+                            "late accept exception must NOT dispose published Ready host (mode=" + currentMode + ")");
                         Require(host.Status.StartsWith("Friend connected"),
                             "late accept exception must NOT overwrite Ready Status (got '" + host.Status + "')");
-                        if (!throwUnexpected)
+                        if (expectShutdownInterruption)
                         {
                             Require(host.AcceptShutdownInterruptions == 1,
-                                "ObjectDisposedException after Ready must be counted as clean shutdown interruption");
+                                "accept shutdown exception after Ready must be counted as clean interruption (mode=" + currentMode + ")");
                         }
                         using (var hw = host.Take())
                         using (var gw = guest.Take())
                         {
                             Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
-                                "Take() must still return live authenticated wire after late accept exception (mode=" + mode + ")");
-                            hw.Output.Write(77700 + mode);
+                                "Take() must still return live authenticated wire after late accept exception (mode=" + currentMode + ")");
+                            hw.Output.Write(77700 + currentMode);
                             hw.Output.Flush();
-                            Require(gw.Input.ReadInt32() == 77700 + mode, "wire roundtrip failed after late accept exception");
+                            Require(gw.Input.ReadInt32() == 77700 + currentMode, "wire roundtrip failed after late accept exception");
                         }
                     }
                     finally
@@ -1609,31 +1610,77 @@ internal static class PrivateLobbyHardeningChecks
     {
         byte[] map = MakeMapHash(139);
 
-        // 1. Handshake writes must use the exact remaining deadline budget (not the initial fixed timeout).
-        long now1 = 1000;
+        // 1a. Every serialized handshake message issues a single bounded write using the exact shrinking remaining budget:
+        //     host writes Challenge (2000ms), ServerAck (800ms), and HostCommit (300ms); guest writes ClientAuth (700ms).
+        long hostNow1 = 1000, guestNow1 = 5000;
         using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 2000))
         {
-            host.ClockProvider = delegate { return Interlocked.Read(ref now1); };
+            host.ClockProvider = delegate { return Interlocked.Read(ref hostNow1); };
             host.BeforeSendServerAck = delegate
             {
-                Interlocked.Exchange(ref now1, 2600); // 1600ms elapsed of 2000ms -> 400ms remaining.
+                Interlocked.Exchange(ref hostNow1, 2200); // 1200ms elapsed -> 800ms remaining for ServerAck.
+            };
+            host.BeforeFinalHandoff = delegate
+            {
+                Interlocked.Exchange(ref hostNow1, 2700); // 1700ms elapsed -> 300ms remaining for HostCommit.
             };
             host.Begin();
             Require(host.WaitUntilListening(3000), "send-budget host did not bind");
 
             using (var guest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
             {
+                guest.ClockProvider = delegate { return Interlocked.Read(ref guestNow1); };
+                guest.BeforeSendClientAuth = delegate
+                {
+                    Interlocked.Exchange(ref guestNow1, 6300); // 1300ms elapsed -> 700ms remaining for ClientAuth.
+                };
                 guest.Begin();
                 WaitUntil(delegate { return host.Ready && guest.Ready; }, 3000,
-                    "send-budget host/guest did not complete within remaining 400ms");
-                Require(host.LastHandshakeSendTimeoutMs == 400,
-                    "host ack write must use remaining 400ms budget (got " + host.LastHandshakeSendTimeoutMs + "ms)");
+                    "send-budget host/guest did not complete within remaining budgets");
+
+                int[] hostTimeouts = host.HandshakeSendTimeouts;
+                Require(hostTimeouts.Length == 3 && hostTimeouts[0] == 2000 && hostTimeouts[1] == 800 && hostTimeouts[2] == 300,
+                    "host must emit 3 single-buffer handshake writes with shrinking budgets [2000,800,300], got [" +
+                    string.Join(",", Array.ConvertAll(hostTimeouts, delegate(int v) { return v.ToString(); })) + "]");
+                int[] guestTimeouts = guest.HandshakeSendTimeouts;
+                Require(guestTimeouts.Length == 1 && guestTimeouts[0] == 700,
+                    "guest must emit 1 single-buffer ClientAuth write with remaining budget [700], got [" +
+                    string.Join(",", Array.ConvertAll(guestTimeouts, delegate(int v) { return v.ToString(); })) + "]");
+
                 using (var hw = host.Take())
                 using (var gw = guest.Take())
                 {
                     Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
                         "remaining-budget handshake must yield authenticated wires");
+                    byte[] check = Encoding.ASCII.GetBytes("all-writes-bounded-ok");
+                    hw.WriteBlock(check);
+                    hw.Output.Flush();
+                    Require(BytesEqual(gw.ReadBlock(), check), "wire exchange after bounded handshake failed");
                 }
+            }
+        }
+
+        // 1b. Guest expiring before ClientAuth must fail closed BEFORE issuing any socket write.
+        long guestExpireNow = 5000;
+        using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 3000))
+        {
+            host.Begin();
+            Require(host.WaitUntilListening(3000), "guest-prewrite-expiry host did not bind");
+
+            using (var guest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 500))
+            {
+                guest.ClockProvider = delegate { return Interlocked.Read(ref guestExpireNow); };
+                guest.BeforeSendClientAuth = delegate
+                {
+                    Interlocked.Exchange(ref guestExpireNow, 5500); // Expired before ClientAuth send!
+                };
+                guest.Begin();
+                WaitUntil(delegate { return guest.Closed; }, 3000,
+                    "guest did not close when deadline expired before ClientAuth write");
+                Require(!guest.Ready && guest.HandshakeSendTimeouts.Length == 0,
+                    "expired guest must NOT publish Ready or emit ClientAuth write (writes=" + guest.HandshakeSendTimeouts.Length + ")");
+                Require(guest.Status.IndexOf("deadline", StringComparison.OrdinalIgnoreCase) >= 0,
+                    "expired pre-write guest should report deadline status (got '" + guest.Status + "')");
             }
         }
 
@@ -1663,7 +1710,7 @@ internal static class PrivateLobbyHardeningChecks
                     "expired pre-ack handshake must NOT publish Ready on host or guest");
             }
 
-            // Advance past per-IP backoff so a clean valid guest from another IP (or after backoff) succeeds.
+            // Advance past per-IP backoff so a clean valid guest succeeds.
             Interlocked.Exchange(ref now2, 2000);
             using (var goodGuest = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
             {
@@ -1679,8 +1726,9 @@ internal static class PrivateLobbyHardeningChecks
             }
         }
 
-        // 3. Host deadline expiring right before final handoff (after ack) must NOT publish Ready
-        //    and must release reservation + dispose socket so a later valid guest succeeds.
+        // 3. Host deadline expiring at BeforeFinalHandoff (after ServerAck, BEFORE host commitment):
+        //    host must NOT send HostCommit or publish Ready, guest1 MUST NOT publish Ready and must close cleanly,
+        //    and retry guest2 must recover and exchange authenticated frames with host.
         long now3 = 1000;
         using (var host = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 500, 500))
         {
@@ -1690,7 +1738,7 @@ internal static class PrivateLobbyHardeningChecks
             {
                 if (Interlocked.Increment(ref handoffAttempts) == 1)
                 {
-                    Interlocked.Exchange(ref now3, 1500); // Expired right before final handoff!
+                    Interlocked.Exchange(ref now3, 1500); // Expired right before host commits!
                 }
             };
             host.Begin();
@@ -1699,10 +1747,12 @@ internal static class PrivateLobbyHardeningChecks
             using (var guest1 = new PrivateLobby(false, "127.0.0.1", host.Code, map, host.BoundPort, 5, 20, 500, 2000))
             {
                 guest1.Begin();
-                WaitUntil(delegate { return host.FailedHandshakes >= 1; }, 3000,
-                    "host final-handoff deadline expiry did not record failure");
+                WaitUntil(delegate { return host.FailedHandshakes >= 1 && guest1.Closed; }, 3000,
+                    "host pre-commit deadline expiry did not fail both host and guest1 cleanly");
                 Require(!host.Ready && !host.Closed,
-                    "host must NOT publish Ready when deadline expires before final handoff");
+                    "host must NOT publish Ready when deadline expires before commitment");
+                Require(!guest1.Ready && guest1.Closed,
+                    "guest1 must NOT publish Ready when host expires before sending authenticated HostCommit");
             }
 
             Interlocked.Exchange(ref now3, 2000);
@@ -1710,12 +1760,20 @@ internal static class PrivateLobbyHardeningChecks
             {
                 guest2.Begin();
                 WaitUntil(delegate { return host.Ready && guest2.Ready; }, 3000,
-                    "host did not recover after final-handoff deadline expiry");
+                    "host did not recover after pre-commit deadline expiry");
                 using (var hw = host.Take())
                 using (var gw = guest2.Take())
                 {
                     Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
-                        "guest after host final-handoff expiry must obtain authenticated wire");
+                        "retry guest2 after host pre-commit expiry must obtain authenticated wire");
+                    byte[] ping = Encoding.ASCII.GetBytes("retry-after-host-commit-expiry");
+                    hw.WriteBlock(ping);
+                    hw.Output.Flush();
+                    Require(BytesEqual(gw.ReadBlock(), ping), "host->guest2 payload failed after pre-commit recovery");
+                    byte[] pong = Encoding.ASCII.GetBytes("retry-guest2-ack");
+                    gw.WriteBlock(pong);
+                    gw.Output.Flush();
+                    Require(BytesEqual(hw.ReadBlock(), pong), "guest2->host payload failed after pre-commit recovery");
                 }
             }
         }
