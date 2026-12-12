@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any, BinaryIO
@@ -24,13 +25,37 @@ else:
     from .win32_backend import Win32WindowBackend
 
 SERVER_NAME = "crusader-gui-mcp"
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.5.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 MAX_MESSAGE_BYTES = 10 * 1024 * 1024
 MAX_HEADER_LINE_BYTES = 8192
 MAX_HEADER_COUNT = 64
+MAX_JSON_INT_DIGITS = 1000
+MAX_JSON_FLOAT_CHARS = 1000
+
+
+def _parse_bounded_int(raw_digits: str) -> int:
+    """Enforce a product-side JSON integer length bound independent of CPython's int_max_str_digits setting."""
+    stripped = raw_digits[1:] if raw_digits.startswith("-") else raw_digits
+    if len(stripped) > MAX_JSON_INT_DIGITS:
+        raise ValueError(
+            f"JSON integer exceeds maximum supported length of {MAX_JSON_INT_DIGITS} digits"
+        )
+    return int(raw_digits)
+
+
+def _parse_bounded_float(raw_num: str) -> float:
+    """Enforce a product-side JSON float token length and finiteness bound."""
+    if len(raw_num) > MAX_JSON_FLOAT_CHARS:
+        raise ValueError(
+            f"JSON number exceeds maximum supported length of {MAX_JSON_FLOAT_CHARS} characters"
+        )
+    val = float(raw_num)
+    if not math.isfinite(val):
+        raise ValueError("JSON float is out of finite range")
+    return val
 
 _WINDOW_ID_SCHEMA = {
     "oneOf": [
@@ -187,7 +212,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "move_mouse",
-        "description": "Move the pointer to window-client coordinates inside an allowlisted window.",
+        "description": "Deliver a strictly HWND-bound window-scoped WM_MOUSEMOVE hover event at window-client coordinates inside an allowlisted window without moving the global OS cursor (GetCursorPos is unchanged; system_cursor_moved is false).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -270,7 +295,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "hotkey",
-        "description": "Send a single shortcut key (e.g. 'F8', 'Escape') via HWND-bound PostMessageW, or a supported zero-clipboard Win32 Edit control chord ('Ctrl+A' -> EM_SETSEL, 'Ctrl+Z' -> EM_UNDO) to a verified focused Edit control. OS-escape chords (Alt+Tab, Ctrl+Alt+Delete, Win+*) are blocked with SHORTCUT_BLOCKED; modifier chords without window-scoped delivery fail closed with MODIFIER_CHORD_UNSUPPORTED.",
+        "description": "Send a shortcut key or modifier chord (e.g. 'F8', 'Escape', 'Ctrl+S', 'Alt+A', 'Ctrl+Shift+S') strictly bound to the allowlisted window/thread without global SendInput. Single keys use PostMessageW; zero-clipboard Win32 Edit control chords ('Ctrl+A' -> EM_SETSEL, 'Ctrl+Z' -> EM_UNDO) send a single control message (omit hold_ms/step_delay_ms); all other modifier chords use target-thread-scoped AttachThreadInput + SetKeyboardState + PostMessageW (respecting hold_ms/step_delay_ms with per-step live revalidation and zero cross-process leakage). OS-escape chords (Alt+Tab, Ctrl+Alt+Delete, Win+*) are blocked with SHORTCUT_BLOCKED.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -281,8 +306,18 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                         {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 5},
                     ],
                 },
-                "hold_ms": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 45},
-                "step_delay_ms": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 15},
+                "hold_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 5000,
+                    "description": "Hold duration in ms for keydown/keyup sequences (default 45). Do not pass for single-message Win32 Edit control commands (Ctrl+A / Ctrl+Z).",
+                },
+                "step_delay_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 1000,
+                    "description": "Delay in ms between modifier/key steps (default 15). Do not pass for single-message Win32 Edit control commands (Ctrl+A / Ctrl+Z).",
+                },
                 "focus_policy": _FOCUS_POLICY_SCHEMA,
             },
             "required": ["window_id", "keys"],
@@ -699,7 +734,11 @@ def run_stdio_server(
         if raw is None:
             break
         try:
-            message = json.loads(raw.decode("utf-8"))
+            message = json.loads(
+                raw.decode("utf-8"),
+                parse_int=_parse_bounded_int,
+                parse_float=_parse_bounded_float,
+            )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             _write_framed_message(
                 out_stream,

@@ -495,6 +495,57 @@ def _publish_session_hint(
     return session
 
 
+def _build_loader_session(
+    *,
+    launch_mode,
+    automation_supported,
+    loader_pid,
+    loader_creation_time,
+    loader_exe,
+    port,
+    url,
+    fallback=None,
+    reason=None,
+    window_title=None,
+    browser_pid=None,
+    browser_creation_time=None,
+    browser_exe=None,
+    user_data_dir=None,
+    attestation_url=None,
+    sessions_dir=None,
+):
+    session = {
+        "version": SESSION_HINT_VERSION,
+        "launch_mode": launch_mode,
+        "automation_supported": bool(automation_supported),
+        "fallback": fallback,
+        "reason": reason,
+        "loader_pid": loader_pid,
+        "loader_creation_time": loader_creation_time,
+        "loader_exe": loader_exe,
+        "loader_script": str(Path(__file__).resolve()),
+        "port": port,
+        "app_url_sha256": url_sha256(url),
+        "hint_published": False,
+        "hint_error": None,
+    }
+    if window_title is not None:
+        session["window_title"] = window_title
+    if browser_pid is not None:
+        session["browser_pid"] = browser_pid
+        session["browser_creation_time"] = browser_creation_time
+        session["browser_exe"] = browser_exe
+        session["user_data_dir"] = user_data_dir
+    if attestation_url:
+        _publish_session_hint(
+            session,
+            port=port,
+            attestation_url=attestation_url,
+            sessions_dir=sessions_dir,
+        )
+    return session
+
+
 def open_window(
     url,
     *,
@@ -538,61 +589,39 @@ def open_window(
                 continue
 
             # Browser launch succeeded: never fall through to launch a duplicate browser if hint I/O fails.
-            session = {
-                "version": SESSION_HINT_VERSION,
-                "launch_mode": "isolated_browser",
-                "automation_supported": True,
-                "fallback": None,
-                "reason": None,
-                "loader_pid": loader_pid,
-                "loader_creation_time": loader_created,
-                "loader_exe": loader_exe,
-                "loader_script": str(Path(__file__).resolve()),
-                "port": port,
-                "app_url_sha256": url_sha256(url),
-                "browser_pid": proc.pid,
-                "browser_creation_time": process_creation_time(proc.pid),
-                "browser_exe": str(exe.resolve()),
-                "user_data_dir": str(user_data_dir.resolve()),
-                "window_title": "Crusader Mod Loader",
-                "hint_published": False,
-                "hint_error": None,
-            }
-            if attestation_url:
-                _publish_session_hint(
-                    session,
-                    port=port,
-                    attestation_url=attestation_url,
-                    sessions_dir=sessions_dir,
-                )
-            return session
+            return _build_loader_session(
+                launch_mode="isolated_browser",
+                automation_supported=True,
+                loader_pid=loader_pid,
+                loader_creation_time=loader_created,
+                loader_exe=loader_exe,
+                port=port,
+                url=url,
+                window_title="Crusader Mod Loader",
+                browser_pid=proc.pid,
+                browser_creation_time=process_creation_time(proc.pid),
+                browser_exe=str(exe.resolve()),
+                user_data_dir=str(user_data_dir.resolve()),
+                attestation_url=attestation_url,
+                sessions_dir=sessions_dir,
+            )
 
     if not webbrowser.open(url):
         raise OSError("Windows could not open a browser. Set a default browser, then reopen the loader.")
-    fallback_session = {
-        "version": SESSION_HINT_VERSION,
-        "launch_mode": "default_browser",
-        "automation_supported": False,
-        "fallback": "default_browser",
-        "reason": "No supported isolated Chromium app browser (Edge/Chrome) was found; default browser tabs are excluded from GUI MCP automation.",
-        "loader_pid": loader_pid,
-        "loader_creation_time": loader_created,
-        "loader_exe": loader_exe,
-        "loader_script": str(Path(__file__).resolve()),
-        "port": port,
-        "app_url_sha256": url_sha256(url),
-        "window_title": "Crusader Mod Loader",
-        "hint_published": False,
-        "hint_error": None,
-    }
-    if attestation_url:
-        _publish_session_hint(
-            fallback_session,
-            port=port,
-            attestation_url=attestation_url,
-            sessions_dir=sessions_dir,
-        )
-    return fallback_session
+    return _build_loader_session(
+        launch_mode="default_browser",
+        automation_supported=False,
+        fallback="default_browser",
+        reason="No supported isolated Chromium app browser (Edge/Chrome) was found; default browser tabs are excluded from GUI MCP automation.",
+        loader_pid=loader_pid,
+        loader_creation_time=loader_created,
+        loader_exe=loader_exe,
+        port=port,
+        url=url,
+        window_title="Crusader Mod Loader",
+        attestation_url=attestation_url,
+        sessions_dir=sessions_dir,
+    )
 
 
 @contextmanager
@@ -620,28 +649,17 @@ def window_session(url, *, open_browser=True, sessions_dir=None, server=None):
         else:
             # Publish a lifecycle-bound read-only discovery hint in --no-browser mode so
             # registered native pickers remain discoverable independently of browser launch.
-            session = {
-                "version": SESSION_HINT_VERSION,
-                "launch_mode": "no_browser",
-                "automation_supported": True,
-                "fallback": None,
-                "reason": None,
-                "loader_pid": loader_pid,
-                "loader_creation_time": loader_created,
-                "loader_exe": loader_exe,
-                "loader_script": str(Path(__file__).resolve()),
-                "port": port,
-                "app_url_sha256": url_sha256(url),
-                "hint_published": False,
-                "hint_error": None,
-            }
-            if attestation_url:
-                _publish_session_hint(
-                    session,
-                    port=port,
-                    attestation_url=attestation_url,
-                    sessions_dir=target_sessions_dir,
-                )
+            session = _build_loader_session(
+                launch_mode="no_browser",
+                automation_supported=True,
+                loader_pid=loader_pid,
+                loader_creation_time=loader_created,
+                loader_exe=loader_exe,
+                port=port,
+                url=url,
+                attestation_url=attestation_url,
+                sessions_dir=target_sessions_dir,
+            )
         if server is not None:
             server.set_automation_session(session)
         if isinstance(session, dict) and sys.stderr is not None:

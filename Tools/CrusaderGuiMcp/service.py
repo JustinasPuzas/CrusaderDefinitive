@@ -32,8 +32,10 @@ from .errors import (
 )
 from .keys import (
     KeySpec,
+    WIN32_EDIT_CHORDS,
     check_effective_chord,
     check_physical_modifiers_for_text,
+    modifier_family,
     parse_hotkey,
     parse_key,
 )
@@ -182,13 +184,32 @@ def _final_path_for_fd(fd: int) -> Path | None:
     return _final_path_for_handle(fh)
 
 
+def _file_id_from_info(info: _BY_HANDLE_FILE_INFORMATION) -> tuple[int, int]:
+    return (
+        int(info.dwVolumeSerialNumber),
+        (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow),
+    )
+
+
+def _assert_no_reparse_ancestors(path: Path) -> None:
+    """Reject any symlink or NTFS reparse point along path or any of its existing ancestors."""
+    for comp in list(reversed(path.parents)) + [path]:
+        if _is_link_or_reparse(comp):
+            raise PathPolicyError(
+                f"Configured screenshot directory '{path}' traverses a symlink or reparse point at '{comp}'.",
+                details={"path": str(path), "reparse_component": str(comp)},
+            )
+
+
 def _open_pinned_dir_handle(
     path: Path,
     *,
     expected_root: Path | None = None,
     expected_parent: Path | None = None,
-) -> tuple[int, Path]:
-    """Open a non-reparse Windows directory handle omitting FILE_SHARE_DELETE to prevent rename/swap races."""
+    expected_exact_path: Path | None = None,
+    expected_file_id: tuple[int, int] | None = None,
+) -> tuple[int, Path, tuple[int, int]]:
+    """Open a non-reparse Windows directory handle omitting FILE_SHARE_DELETE and verifying canonical identity."""
     k = _kernel32()
     handle = k.CreateFileW(
         str(path),
@@ -224,11 +245,31 @@ def _open_pinned_dir_handle(
                 f"Path '{path}' is not a regular directory.",
                 details={"path": str(path)},
             )
+        file_id = _file_id_from_info(info)
         final_path = _final_path_for_handle(handle)
         if final_path is None:
             raise PathPolicyError(
                 f"Failed to resolve kernel final path for screenshot directory '{path}'; refusing write.",
                 details={"path": str(path)},
+            )
+        if expected_exact_path is not None:
+            if _norm_case(final_path) != _norm_case(expected_exact_path):
+                raise PathPolicyError(
+                    f"Kernel-resolved screenshot directory '{final_path}' does not match "
+                    f"operator-configured canonical root '{expected_exact_path}'.",
+                    details={
+                        "path": str(final_path),
+                        "expected_path": str(expected_exact_path),
+                    },
+                )
+        if expected_file_id is not None and file_id != expected_file_id:
+            raise PathPolicyError(
+                f"Screenshot directory '{path}' NTFS file identity changed unexpectedly; refusing write.",
+                details={
+                    "path": str(final_path),
+                    "expected_file_id": list(expected_file_id),
+                    "actual_file_id": list(file_id),
+                },
             )
         if expected_parent is not None:
             if _norm_case(final_path.parent) != _norm_case(expected_parent):
@@ -244,10 +285,36 @@ def _open_pinned_dir_handle(
                     f"Kernel-resolved directory '{final_path}' escaped screenshot root '{expected_root}'.",
                     details={"path": str(final_path), "screenshot_dir": str(expected_root)},
                 )
-        return int(handle), final_path
+        return int(handle), final_path, file_id
     except BaseException:
         k.CloseHandle(handle)
         raise
+
+
+def _anchor_configured_root(
+    configured_root: Path,
+) -> tuple[Path, tuple[int, int] | None, Path | None, tuple[int, int] | None]:
+    """Resolve and pin the operator-configured screenshot root identity from a verified non-reparse anchor."""
+    raw = Path(os.path.abspath(str(configured_root)))
+    _assert_no_reparse_ancestors(raw)
+    if os.name != "nt":
+        resolved = raw.resolve() if raw.exists() else raw
+        return resolved, None, None, None
+    k = _kernel32()
+    if raw.exists():
+        h_root, final_root, root_fid = _open_pinned_dir_handle(raw)
+        k.CloseHandle(h_root)
+        return final_root, root_fid, None, None
+    # Root does not yet exist: anchor against the nearest existing non-reparse ancestor.
+    for anc in raw.parents:
+        if anc.exists():
+            h_anc, final_anc, anc_fid = _open_pinned_dir_handle(anc)
+            k.CloseHandle(h_anc)
+            rel = raw.relative_to(anc)
+            return final_anc / rel, None, final_anc, anc_fid
+    raise PathPolicyError(
+        f"Configured screenshot directory '{raw}' has no existing local ancestor directory."
+    )
 
 
 def _assert_no_link_components(root: Path, relative_parts: tuple[str, ...]) -> None:
@@ -305,40 +372,108 @@ def _validate_raw_output_path_syntax(raw_str: str) -> str:
     return stripped
 
 
-def _write_confined_png(root: Path, dest: Path, png_bytes: bytes) -> Path:
-    """Write PNG bytes strictly confined inside root with kernel-pinned directory handles."""
-    if root.exists() and _is_link_or_reparse(root):
-        raise PathPolicyError(
-            f"Configured screenshot directory '{root}' must not be a symlink or reparse point."
+def _write_confined_png_anchored(
+    root: Path,
+    dest: Path,
+    png_bytes: bytes,
+    *,
+    expected_root_path: Path | None = None,
+    expected_root_file_id: tuple[int, int] | None = None,
+    expected_ancestor_path: Path | None = None,
+    expected_ancestor_file_id: tuple[int, int] | None = None,
+) -> tuple[Path, Path, tuple[int, int] | None]:
+    """Write PNG bytes strictly confined inside an operator-anchored, kernel-pinned root."""
+    raw_root = Path(os.path.abspath(str(root)))
+    _assert_no_reparse_ancestors(raw_root)
+
+    if expected_root_path is not None:
+        anchor_root = expected_root_path
+    else:
+        anchor_root, expected_root_file_id, expected_ancestor_path, expected_ancestor_file_id = (
+            _anchor_configured_root(raw_root)
         )
-    root.mkdir(parents=True, exist_ok=True)
-    if _is_link_or_reparse(root):
-        raise PathPolicyError(
-            f"Configured screenshot directory '{root}' must not be a symlink or reparse point."
-        )
-    real_root = root.resolve()
 
     try:
-        rel_parts = dest.relative_to(real_root).parts
-    except ValueError as exc:
-        raise PathPolicyError(
-            f"Destination '{dest}' is outside screenshot directory '{real_root}'.",
-            details={"screenshot_dir": str(real_root)},
-        ) from exc
+        rel_parts = dest.relative_to(anchor_root).parts
+    except ValueError:
+        try:
+            rel_parts = dest.relative_to(raw_root).parts
+        except ValueError as exc:
+            raise PathPolicyError(
+                f"Destination '{dest}' is outside screenshot directory '{anchor_root}'.",
+                details={"screenshot_dir": str(anchor_root)},
+            ) from exc
 
     if not rel_parts or any(part in ("", ".", "..") for part in rel_parts):
         raise PathPolicyError(f"Invalid destination path '{dest}'")
 
     pinned_handles: list[int] = []
     k = _kernel32() if os.name == "nt" else None
+    root_file_id: tuple[int, int] | None = None
+    h_root = 0
     try:
         if os.name == "nt":
-            h_root, pinned_root = _open_pinned_dir_handle(real_root)
-            pinned_handles.append(h_root)
+            if raw_root.exists():
+                h_root, pinned_root, root_file_id = _open_pinned_dir_handle(
+                    raw_root,
+                    expected_exact_path=anchor_root,
+                    expected_file_id=expected_root_file_id,
+                )
+                pinned_handles.append(h_root)
+            else:
+                # Pin the verified existing ancestor before creating the missing root components step by step.
+                anc_base: Path | None = None
+                for anc in raw_root.parents:
+                    if anc.exists():
+                        anc_base = anc
+                        break
+                if anc_base is None:
+                    raise PathPolicyError(
+                        f"Configured screenshot directory '{raw_root}' has no existing ancestor."
+                    )
+                h_anc, pinned_anc, _ = _open_pinned_dir_handle(
+                    anc_base,
+                    expected_exact_path=expected_ancestor_path if expected_ancestor_path is not None else anc_base,
+                    expected_file_id=expected_ancestor_file_id,
+                )
+                pinned_handles.append(h_anc)
+                cur_anc = pinned_anc
+                missing_parts = raw_root.relative_to(anc_base).parts
+                if not missing_parts:
+                    raise PathPolicyError(f"Invalid screenshot root '{raw_root}'")
+                for part in missing_parts:
+                    nxt_root = cur_anc / part
+                    if _is_link_or_reparse(nxt_root):
+                        raise PathPolicyError(
+                            f"Refusing to traverse symlink/reparse point '{nxt_root}' while creating screenshot root."
+                        )
+                    nxt_root.mkdir(exist_ok=True)
+                    h_step, pinned_step, step_fid = _open_pinned_dir_handle(
+                        nxt_root, expected_parent=cur_anc
+                    )
+                    pinned_handles.append(h_step)
+                    cur_anc = pinned_step
+                    h_root = h_step
+                    root_file_id = step_fid
+                pinned_root = cur_anc
+                if _norm_case(pinned_root) != _norm_case(anchor_root):
+                    raise PathPolicyError(
+                        f"Created screenshot root '{pinned_root}' does not match expected canonical root '{anchor_root}'."
+                    )
+                if expected_root_file_id is not None and root_file_id != expected_root_file_id:
+                    raise PathPolicyError(
+                        f"Screenshot root '{pinned_root}' file identity mismatch after open."
+                    )
         else:
-            pinned_root = real_root
+            anchor_root.mkdir(parents=True, exist_ok=True)
+            if _is_link_or_reparse(anchor_root):
+                raise PathPolicyError(
+                    f"Configured screenshot directory '{anchor_root}' must not be a symlink or reparse point."
+                )
+            pinned_root = anchor_root.resolve()
 
         cur = pinned_root
+        cur_dir_handle = h_root
         for part in rel_parts[:-1]:
             nxt = cur / part
             if _is_link_or_reparse(nxt):
@@ -349,11 +484,12 @@ def _write_confined_png(root: Path, dest: Path, png_bytes: bytes) -> Path:
             if not nxt.exists():
                 nxt.mkdir(exist_ok=True)
             if os.name == "nt":
-                h_dir, pinned_dir = _open_pinned_dir_handle(
+                h_dir, pinned_dir, _ = _open_pinned_dir_handle(
                     nxt, expected_root=pinned_root, expected_parent=cur
                 )
                 pinned_handles.append(h_dir)
                 cur = pinned_dir
+                cur_dir_handle = h_dir
             else:
                 if _is_link_or_reparse(nxt) or not nxt.is_dir():
                     raise PathPolicyError(f"Parent '{nxt}' is not a regular directory.")
@@ -392,6 +528,20 @@ def _write_confined_png(root: Path, dest: Path, png_bytes: bytes) -> Path:
                 handle.write(png_bytes)
                 handle.flush()
 
+            if os.name == "nt":
+                # Re-verify pinned root and parent kernel paths right before atomic replace.
+                live_root_final = _final_path_for_handle(h_root)
+                live_cur_final = _final_path_for_handle(cur_dir_handle)
+                if (
+                    live_root_final is None
+                    or _norm_case(live_root_final) != _norm_case(anchor_root)
+                    or live_cur_final is None
+                    or _norm_case(live_cur_final) != _norm_case(cur)
+                ):
+                    raise PathPolicyError(
+                        "Pinned screenshot directory identity shifted before replacement; aborted write.",
+                        details={"screenshot_dir": str(anchor_root)},
+                    )
             if _is_link_or_reparse(leaf):
                 raise PathPolicyError(
                     f"Refusing to overwrite symlink/reparse point '{leaf}' inside screenshot directory.",
@@ -419,11 +569,30 @@ def _write_confined_png(root: Path, dest: Path, png_bytes: bytes) -> Path:
             raise PathPolicyError(
                 f"Final screenshot path '{resolved_leaf}' escaped '{pinned_root}'."
             )
-        return resolved_leaf
+        return resolved_leaf, pinned_root, root_file_id
     finally:
         if k is not None:
             for handle in reversed(pinned_handles):
                 k.CloseHandle(handle)
+
+
+def _write_confined_png(
+    root: Path,
+    dest: Path,
+    png_bytes: bytes,
+    *,
+    expected_root_path: Path | None = None,
+    expected_root_file_id: tuple[int, int] | None = None,
+) -> Path:
+    """Write PNG bytes strictly confined inside an operator-anchored, kernel-pinned root."""
+    written, _, _ = _write_confined_png_anchored(
+        root,
+        dest,
+        png_bytes,
+        expected_root_path=expected_root_path,
+        expected_root_file_id=expected_root_file_id,
+    )
+    return written
 
 
 def _parse_focus_policy(value: object) -> FocusPolicy:
@@ -497,9 +666,6 @@ def _validate_unicode_text(text: object) -> str:
     return text
 
 
-_SUPPORTED_EDIT_CHORDS: frozenset[str] = frozenset({"ctrl+a", "ctrl+z"})
-
-
 class CrusaderGuiService:
     """Allowlist-scoped window inspection, window-scoped screenshot capture, and strictly HWND-bound input."""
 
@@ -519,7 +685,21 @@ class CrusaderGuiService:
         self._allowlist.bind_process_lookup(backend.get_process_identity)
         self._allowlist.bind_loopback_listener_lookup(backend.get_loopback_listener_pid)
         self._safety = safety or SafetyGuard()
-        self._screenshot_dir = Path(screenshot_dir or default_screenshot_dir()).absolute()
+        self._screenshot_dir = Path(os.path.abspath(str(screenshot_dir or default_screenshot_dir())))
+        self._root_anchor_error: PathPolicyError | None = None
+        self._root_expected_path: Path | None = None
+        self._root_expected_file_id: tuple[int, int] | None = None
+        self._root_ancestor_path: Path | None = None
+        self._root_ancestor_file_id: tuple[int, int] | None = None
+        try:
+            (
+                self._root_expected_path,
+                self._root_expected_file_id,
+                self._root_ancestor_path,
+                self._root_ancestor_file_id,
+            ) = _anchor_configured_root(self._screenshot_dir)
+        except PathPolicyError as exc:
+            self._root_anchor_error = exc
         self._sleep = sleeper or time.sleep
         self._clock = clock or time.monotonic
         self._now_utc = now_utc or (lambda: datetime.now(timezone.utc))
@@ -581,12 +761,11 @@ class CrusaderGuiService:
         if filename is not None and output_path is not None:
             raise ValidationError("Specify at most one of 'filename' or 'output_path', not both")
 
+        if self._root_anchor_error is not None:
+            raise self._root_anchor_error
         raw_root = self._screenshot_dir
-        if raw_root.exists() and _is_link_or_reparse(raw_root):
-            raise PathPolicyError(
-                f"Configured screenshot directory '{raw_root}' must not be a symlink or reparse point."
-            )
-        root = raw_root.resolve()
+        _assert_no_reparse_ancestors(raw_root)
+        root = self._root_expected_path if self._root_expected_path is not None else raw_root.resolve()
 
         if output_path is not None:
             if not isinstance(output_path, str):
@@ -920,13 +1099,20 @@ class CrusaderGuiService:
         target_hwnd: int,
         step_delay_ms: int = 0,
         aborted: bool = False,
+        alt_down: bool = False,
     ) -> None:
         """Attempt independent HWND-bound release of EVERY held key even if one release call fails."""
         first_error: OSError | None = None
         for spec in reversed(pressed):
             try:
                 if self._can_safely_release_hwnd(live_info.hwnd, live_info.pid, target_hwnd):
-                    self._backend.post_key(live_info.hwnd, spec, down=False, target_hwnd=target_hwnd)
+                    self._backend.post_key(
+                        live_info.hwnd,
+                        spec,
+                        down=False,
+                        target_hwnd=target_hwnd,
+                        alt_down=alt_down,
+                    )
             except OSError as exc:
                 if first_error is None:
                     first_error = exc
@@ -946,20 +1132,40 @@ class CrusaderGuiService:
         policy: FocusPolicy,
         double_click_msg: bool = False,
         target_hwnd: int,
+        require_exact_target: bool = False,
         before_down_hook: Callable[[], None] | None = None,
-    ) -> tuple[int, int]:
-        """Unified strictly HWND-bound press/hold/release lifecycle with guaranteed HWND-bound cleanup."""
-        live, screen_pt, _ = self._revalidate_live_target(
+    ) -> tuple[tuple[int, int], int]:
+        """Unified strictly HWND-bound press/hold/release lifecycle targeting the latest verified hit HWND."""
+        live, screen_pt, hit_hwnd = self._revalidate_live_target(
             info.window_id,
             policy,
             client_point=(client_x, client_y),
-            target_hwnd=target_hwnd,
+            target_hwnd=target_hwnd if require_exact_target else None,
             check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
         )
         assert screen_pt is not None
+        dispatch_target = self._resolve_pointer_target(
+            live,
+            client_x,
+            client_y,
+            hit_hwnd=hit_hwnd if policy == FocusPolicy.VERIFY_ALLOWLISTED else None,
+        )
+        if require_exact_target and dispatch_target != target_hwnd:
+            raise FocusPolicyError(
+                f"Target control at ({client_x}, {client_y}) changed mid-action from "
+                f"0x{target_hwnd:08X} to 0x{dispatch_target:08X}; aborted safely before second click.",
+                code="DOUBLE_CLICK_TARGET_CHANGED",
+                details={
+                    "window_id": live.window_id,
+                    "initial_target_hwnd_hex": f"0x{target_hwnd:08X}",
+                    "current_target_hwnd_hex": f"0x{dispatch_target:08X}",
+                    "first_click_delivered": True,
+                    "second_click_delivered": False,
+                },
+            )
         if before_down_hook is not None:
             before_down_hook()
-        self._backend.post_mouse_move(live.hwnd, client_x, client_y, target_hwnd=target_hwnd)
+        self._backend.post_mouse_move(live.hwnd, client_x, client_y, target_hwnd=dispatch_target)
         self._backend.post_mouse_button(
             live.hwnd,
             client_x,
@@ -967,7 +1173,7 @@ class CrusaderGuiService:
             button,
             down=True,
             double_click=double_click_msg,
-            target_hwnd=target_hwnd,
+            target_hwnd=dispatch_target,
         )
         aborted = False
         try:
@@ -976,15 +1182,15 @@ class CrusaderGuiService:
             aborted = True
             raise
         finally:
-            if self._can_safely_release_hwnd(live.hwnd, live.pid, target_hwnd):
+            if self._can_safely_release_hwnd(live.hwnd, live.pid, dispatch_target):
                 try:
                     self._backend.post_mouse_button(
-                        live.hwnd, client_x, client_y, button, down=False, target_hwnd=target_hwnd
+                        live.hwnd, client_x, client_y, button, down=False, target_hwnd=dispatch_target
                     )
                 except OSError:
                     if not aborted:
                         raise
-        return screen_pt
+        return screen_pt, dispatch_target
 
     # ------------------------------------------------------------------
     # Discovery & Status Tools
@@ -1036,11 +1242,17 @@ class CrusaderGuiService:
             "global_sendinput_enabled": False,
             "input_delivery_capabilities": {
                 "pointer": "hwnd_post_message",
+                "move_mouse": "hwnd_wm_mousemove_hover_only (system_cursor_moved=false)",
                 "single_key": "hwnd_post_message",
                 "unicode_text": "hwnd_post_message_utf16",
                 "modifier_chords": {
-                    "win32_edit": ["ctrl+a (EM_SETSEL)", "ctrl+z (EM_UNDO)"],
-                    "other_targets": "unsupported_fail_closed",
+                    "win32_edit": [
+                        f"{chord} ({entry[0]})" for chord, entry in sorted(WIN32_EDIT_CHORDS.items())
+                    ],
+                    "thread_scoped_hwnd": (
+                        "AttachThreadInput + SetKeyboardState + PostMessageW "
+                        "(strictly target-thread & HWND bound; zero global SendInput)"
+                    ),
                 },
             },
             "loader_automation_notices": self._allowlist.collect_loader_automation_notices(),
@@ -1141,7 +1353,19 @@ class CrusaderGuiService:
 
         blank = is_blank_black_rgb(rgb)
         png_bytes = encode_png_rgb(rgb, out_w, out_h)
-        written_path = _write_confined_png(self._screenshot_dir, dest_path, png_bytes)
+        written_path, pinned_root, root_file_id = _write_confined_png_anchored(
+            self._screenshot_dir,
+            dest_path,
+            png_bytes,
+            expected_root_path=self._root_expected_path,
+            expected_root_file_id=self._root_expected_file_id,
+            expected_ancestor_path=self._root_ancestor_path,
+            expected_ancestor_file_id=self._root_ancestor_file_id,
+        )
+        if self._root_expected_path is None:
+            self._root_expected_path = pinned_root
+        if self._root_expected_file_id is None and root_file_id is not None:
+            self._root_expected_file_id = root_file_id
 
         return {
             "ok": True,
@@ -1193,19 +1417,23 @@ class CrusaderGuiService:
         )
 
         budget = self._safety.acquire_action_slot("move_mouse")
-        live_info, delivery, _, hit_hwnd = self._prepare_target(
+        live_info, delivery, _, _ = self._prepare_target(
             info, policy, client_point=(cx, cy), check_mouse_capture=True
         )
-        target = self._resolve_pointer_target(live_info, cx, cy, hit_hwnd=hit_hwnd)
-        live_info, screen_pt, _ = self._revalidate_live_target(
+        live_info, screen_pt, latest_hit_hwnd = self._revalidate_live_target(
             live_info.window_id,
             policy,
             client_point=(cx, cy),
-            target_hwnd=target,
             check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
         )
         assert screen_pt is not None
         sx, sy = screen_pt
+        target = self._resolve_pointer_target(
+            live_info,
+            cx,
+            cy,
+            hit_hwnd=latest_hit_hwnd if policy == FocusPolicy.VERIFY_ALLOWLISTED else None,
+        )
         self._backend.post_mouse_move(live_info.hwnd, cx, cy, target_hwnd=target)
 
         return {
@@ -1216,6 +1444,8 @@ class CrusaderGuiService:
             "client_point": {"x": cx, "y": cy},
             "screen_point": {"x": sx, "y": sy},
             "dpi_scale": live_info.dpi_scale,
+            "event_scope": "window_hover_message",
+            "system_cursor_moved": False,
             **delivery,
             "safety": budget,
         }
@@ -1252,9 +1482,16 @@ class CrusaderGuiService:
         live_info, delivery, _, hit_hwnd = self._prepare_target(
             info, policy, client_point=(cx, cy), check_mouse_capture=True
         )
-        target = self._resolve_pointer_target(live_info, cx, cy, hit_hwnd=hit_hwnd)
-        sx, sy = self._execute_button_tap(
-            live_info, cx, cy, btn, hold_ms=hold, policy=policy, target_hwnd=target
+        initial_target = self._resolve_pointer_target(live_info, cx, cy, hit_hwnd=hit_hwnd)
+        (sx, sy), target = self._execute_button_tap(
+            live_info,
+            cx,
+            cy,
+            btn,
+            hold_ms=hold,
+            policy=policy,
+            target_hwnd=initial_target,
+            require_exact_target=False,
         )
 
         return {
@@ -1339,14 +1576,14 @@ class CrusaderGuiService:
         live_info, delivery, _, hit_hwnd = self._prepare_target(
             info, policy, client_point=(cx, cy), check_mouse_capture=True
         )
-        target = self._resolve_pointer_target(live_info, cx, cy, hit_hwnd=hit_hwnd)
+        initial_target = self._resolve_pointer_target(live_info, cx, cy, hit_hwnd=hit_hwnd)
 
         first_down_at = [0.0]
 
         def _mark_first_down() -> None:
             first_down_at[0] = self._clock()
 
-        sx, sy = self._execute_button_tap(
+        (sx, sy), tap1_target = self._execute_button_tap(
             live_info,
             cx,
             cy,
@@ -1354,7 +1591,8 @@ class CrusaderGuiService:
             hold_ms=hold,
             policy=policy,
             double_click_msg=False,
-            target_hwnd=target,
+            target_hwnd=initial_target,
+            require_exact_target=False,
             before_down_hook=_mark_first_down,
         )
         self._sleep_ms(interval)
@@ -1371,7 +1609,7 @@ class CrusaderGuiService:
                     code="DOUBLE_CLICK_TIMEOUT_EXCEEDED",
                     details={
                         "window_id": live_info.window_id,
-                        "target_hwnd_hex": f"0x{target:08X}",
+                        "target_hwnd_hex": f"0x{tap1_target:08X}",
                         "first_click_delivered": True,
                         "second_click_delivered": False,
                         "elapsed_between_downs_ms": elapsed_ms,
@@ -1379,7 +1617,7 @@ class CrusaderGuiService:
                     },
                 )
 
-        sx, sy = self._execute_button_tap(
+        (sx, sy), target = self._execute_button_tap(
             live_info,
             cx,
             cy,
@@ -1387,7 +1625,8 @@ class CrusaderGuiService:
             hold_ms=hold,
             policy=policy,
             double_click_msg=True,
-            target_hwnd=target,
+            target_hwnd=tap1_target,
+            require_exact_target=True,
             before_down_hook=_assert_double_click_deadline_at_delivery,
         )
 
@@ -1452,29 +1691,33 @@ class CrusaderGuiService:
         )
 
         budget = self._safety.acquire_action_slot("drag")
-        live_info, delivery, start_screen, hit_hwnd = self._prepare_target(
+        live_info, delivery, start_screen, _ = self._prepare_target(
             info, policy, client_point=(scx, scy), check_mouse_capture=True
         )
         assert start_screen is not None
-        ssx, ssy = start_screen
-        gesture_target = self._resolve_pointer_target(live_info, scx, scy, hit_hwnd=hit_hwnd)
         _, end_screen, _ = self._revalidate_live_target(
             live_info.window_id,
             policy,
             client_point=(ecx, ecy),
-            target_hwnd=gesture_target,
             check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
         )
         assert end_screen is not None
         esx, esy = end_screen
 
         step_delay = (duration / step_count) if step_count > 0 else 0.0
-        self._revalidate_live_target(
+        live_info, pre_down_screen, pre_down_hit = self._revalidate_live_target(
             live_info.window_id,
             policy,
             client_point=(scx, scy),
-            target_hwnd=gesture_target,
             check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
+        )
+        assert pre_down_screen is not None
+        ssx, ssy = pre_down_screen
+        gesture_target = self._resolve_pointer_target(
+            live_info,
+            scx,
+            scy,
+            hit_hwnd=pre_down_hit if policy == FocusPolicy.VERIFY_ALLOWLISTED else None,
         )
         self._backend.post_mouse_move(live_info.hwnd, scx, scy, target_hwnd=gesture_target)
         self._backend.post_mouse_button(
@@ -1576,19 +1819,23 @@ class CrusaderGuiService:
             )
 
         budget = self._safety.acquire_action_slot("scroll")
-        live_info, delivery, _, hit_hwnd = self._prepare_target(
+        live_info, delivery, _, _ = self._prepare_target(
             info, policy, client_point=(cx, cy), check_mouse_capture=True
         )
-        wheel_target = self._resolve_pointer_target(live_info, cx, cy, hit_hwnd=hit_hwnd)
-        live_info, screen_pt, _ = self._revalidate_live_target(
+        live_info, screen_pt, latest_hit_hwnd = self._revalidate_live_target(
             live_info.window_id,
             policy,
             client_point=(cx, cy),
-            target_hwnd=wheel_target,
             check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
         )
         assert screen_pt is not None
         sx, sy = screen_pt
+        wheel_target = self._resolve_pointer_target(
+            live_info,
+            cx,
+            cy,
+            hit_hwnd=latest_hit_hwnd if policy == FocusPolicy.VERIFY_ALLOWLISTED else None,
+        )
         self._backend.post_mouse_wheel(
             live_info.hwnd, cx, cy, sx, sy, detents, horizontal=horiz, target_hwnd=wheel_target
         )
@@ -1673,11 +1920,12 @@ class CrusaderGuiService:
         *,
         window_id: object,
         keys: object,
-        hold_ms: object = 45,
-        step_delay_ms: object = 15,
+        hold_ms: object = None,
+        step_delay_ms: object = None,
         focus_policy: object = "background_message_only",
     ) -> dict[str, Any]:
         specs = parse_hotkey(keys)
+        explicit_timing = hold_ms is not None or step_delay_ms is not None
         hold = _require_int_range(hold_ms, "hold_ms", default=45, min_val=0, max_val=5000)
         step_delay = _require_int_range(step_delay_ms, "step_delay_ms", default=15, min_val=0, max_val=1000)
         policy = _parse_focus_policy(focus_policy)
@@ -1687,15 +1935,28 @@ class CrusaderGuiService:
         )
         if policy == FocusPolicy.VERIFY_ALLOWLISTED:
             self._assert_physical_modifiers_safe(specs)
+
+        modifiers = [s for s in specs if s.is_modifier]
+        primaries = [s for s in specs if not s.is_modifier]
+        has_modifiers = bool(modifiers)
+
         budget = self._safety.acquire_action_slot("hotkey")
         live_info, delivery, _, _ = self._prepare_target(info, policy)
         kb_target = self._resolve_keyboard_target(live_info)
 
-        has_modifiers = any(spec.is_modifier for spec in specs)
         if has_modifiers:
             chord_sig = "+".join(spec.canonical_name for spec in specs)
             target_class = self._backend.get_window_class_name(kb_target)
-            if target_class.strip().lower() == "edit" and chord_sig in _SUPPORTED_EDIT_CHORDS:
+            if target_class.strip().lower() == "edit" and chord_sig in WIN32_EDIT_CHORDS:
+                if explicit_timing:
+                    raise ValidationError(
+                        "'hold_ms' and 'step_delay_ms' do not apply to single-message Win32 Edit "
+                        f"control command '{chord_sig}' ({WIN32_EDIT_CHORDS[chord_sig][0]}); omit timing options.",
+                        details={
+                            "chord": chord_sig,
+                            "control_message": WIN32_EDIT_CHORDS[chord_sig][0],
+                        },
+                    )
                 live_info = self._revalidate_keyboard_step(
                     live_info.window_id, policy, kb_target, specs=specs
                 )
@@ -1710,32 +1971,108 @@ class CrusaderGuiService:
                     "target_class": target_class,
                     "keys": [s.canonical_name for s in specs],
                     "vks": [s.vk for s in specs],
-                    "hold_ms": hold,
-                    "step_delay_ms": step_delay,
+                    "timing_applied": False,
                     "focus_policy": policy.value,
                     "focus_changed": False,
                     "delivery_method": "hwnd_edit_control_message",
                     "control_message": control_msg,
                     "safety": budget,
                 }
-            raise ShortcutError(
-                f"Modifier chord '{chord_sig}' cannot be delivered reliably via strictly HWND-bound "
-                "Win32 window messages because PostMessageW does not update Windows GetKeyState modifier state, "
-                "and global desktop-stream SendInput is absent to preserve the strict HWND allowlist boundary. "
-                "Supported HWND-bound hotkey routes: single non-modifier keys (e.g. 'F8', 'Escape') and "
-                "zero-clipboard Win32 Edit control chords ('Ctrl+A' -> EM_SETSEL, 'Ctrl+Z' -> EM_UNDO).",
-                code="MODIFIER_CHORD_UNSUPPORTED",
-                details={
-                    "window_id": live_info.window_id,
-                    "target_hwnd_hex": f"0x{kb_target:08X}",
-                    "target_class": target_class,
-                    "keys": [s.canonical_name for s in specs],
-                    "supported_delivery_modes": [
-                        "single_key_hwnd_post_message",
-                        "win32_edit_control_chords:ctrl+a,ctrl+z",
-                    ],
-                },
+
+            # Strictly target-thread & HWND-bound modifier chord delivery (zero global SendInput).
+            mod_families = {modifier_family(s.vk) for s in modifiers}
+            alt_without_ctrl = ("alt" in mod_families) and ("ctrl" not in mod_families)
+            non_alt_mods = [s for s in modifiers if modifier_family(s.vk) != "alt"]
+
+            def _deliver_thread_chord(clear_thread_modifiers: Callable[[], None]) -> WindowInfo:
+                cur_live = live_info
+                pressed_mods: list[KeySpec] = []
+                pressed_primaries: list[KeySpec] = []
+                aborted = False
+                try:
+                    for mod_spec in non_alt_mods:
+                        cur_live = self._revalidate_keyboard_step(
+                            cur_live.window_id, policy, kb_target, specs=specs
+                        )
+                        self._backend.post_key(
+                            cur_live.hwnd, mod_spec, down=True, target_hwnd=kb_target
+                        )
+                        pressed_mods.append(mod_spec)
+                        self._sleep_ms(step_delay)
+                    for idx, prim_spec in enumerate(primaries):
+                        cur_live = self._revalidate_keyboard_step(
+                            cur_live.window_id, policy, kb_target, specs=specs
+                        )
+                        self._backend.post_key(
+                            cur_live.hwnd,
+                            prim_spec,
+                            down=True,
+                            target_hwnd=kb_target,
+                            alt_down=alt_without_ctrl,
+                        )
+                        pressed_primaries.append(prim_spec)
+                        if idx + 1 < len(primaries):
+                            self._sleep_ms(step_delay)
+                    self._sleep_ms(hold)
+                except BaseException:
+                    aborted = True
+                    raise
+                finally:
+                    first_err: BaseException | None = None
+                    try:
+                        self._release_pressed_keys(
+                            cur_live,
+                            pressed_primaries,
+                            target_hwnd=kb_target,
+                            step_delay_ms=step_delay,
+                            aborted=aborted,
+                            alt_down=alt_without_ctrl,
+                        )
+                    except BaseException as exc:
+                        first_err = exc
+                    try:
+                        clear_thread_modifiers()
+                    except BaseException as exc:
+                        if first_err is None:
+                            first_err = exc
+                    try:
+                        self._release_pressed_keys(
+                            cur_live,
+                            pressed_mods,
+                            target_hwnd=kb_target,
+                            step_delay_ms=step_delay,
+                            aborted=aborted or (first_err is not None),
+                        )
+                    except BaseException as exc:
+                        if first_err is None:
+                            first_err = exc
+                    if first_err is not None and not aborted:
+                        raise first_err
+                return cur_live
+
+            live_info = self._backend.run_with_target_thread_modifiers(
+                live_info.hwnd,
+                kb_target,
+                live_info.pid,
+                modifiers,
+                _deliver_thread_chord,
             )
+            return {
+                "ok": True,
+                "action": "hotkey",
+                "window_id": live_info.window_id,
+                "target_hwnd_hex": f"0x{kb_target:08X}",
+                "target_class": target_class,
+                "keys": [s.canonical_name for s in specs],
+                "vks": [s.vk for s in specs],
+                "hold_ms": hold,
+                "step_delay_ms": step_delay,
+                "timing_applied": True,
+                "focus_policy": policy.value,
+                "focus_changed": False,
+                "delivery_method": "hwnd_thread_scoped_chord",
+                "safety": budget,
+            }
 
         # Single non-modifier key via strictly HWND-bound PostMessageW.
         pressed: list[KeySpec] = []
@@ -1770,6 +2107,7 @@ class CrusaderGuiService:
             "vks": [s.vk for s in specs],
             "hold_ms": hold,
             "step_delay_ms": step_delay,
+            "timing_applied": True,
             **delivery,
             "safety": budget,
         }

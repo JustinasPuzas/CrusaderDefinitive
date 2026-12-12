@@ -193,6 +193,15 @@ _WM_APP_FOCUS_EDIT2 = 0x8004
 _WM_APP_CLEAR_FOCUS = 0x8005
 _WM_APP_FREEZE = 0x8006
 _WM_APP_QUIT = 0x8007
+_WM_APP_VALIDATE = 0x8008
+_ISMEX_SEND = 0x0001
+_FVIRTKEY = 0x01
+_FSHIFT = 0x04
+_FCONTROL = 0x08
+_FALT = 0x10
+_ID_ACCEL_CTRL_S = 4101
+_ID_ACCEL_ALT_A = 4102
+_ID_ACCEL_CTRL_SHIFT_S = 4103
 _MK_LBUTTON = 0x0001
 _DT_CENTER = 0x0001
 _DT_VCENTER = 0x0004
@@ -217,6 +226,14 @@ class _WNDCLASSEXW(ctypes.Structure):
         ("lpszMenuName", wintypes.LPCWSTR),
         ("lpszClassName", wintypes.LPCWSTR),
         ("hIconSm", wintypes.HICON),
+    ]
+
+
+class _ACCEL(ctypes.Structure):
+    _fields_ = [
+        ("fVirt", ctypes.c_ubyte),
+        ("key", wintypes.WORD),
+        ("cmd", wintypes.WORD),
     ]
 
 
@@ -260,7 +277,9 @@ class _LiveSmokeWindowFixture:
             "child1_ups": [],
             "child1_wheels": [],
             "child2_events": [],
+            "accel_commands": [],
             "wm_null_after_arm": 0,
+            "synchronous_print_stall_msg": None,
             "error": None,
         }
 
@@ -290,6 +309,20 @@ class _LiveSmokeWindowFixture:
         u.ShowWindow.restype = wintypes.BOOL
         u.UpdateWindow.argtypes = [wintypes.HWND]
         u.UpdateWindow.restype = wintypes.BOOL
+        u.ValidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u.ValidateRect.restype = wintypes.BOOL
+        u.InSendMessageEx.argtypes = [ctypes.c_void_p]
+        u.InSendMessageEx.restype = wintypes.DWORD
+        u.CreateAcceleratorTableW.argtypes = [ctypes.POINTER(_ACCEL), ctypes.c_int]
+        u.CreateAcceleratorTableW.restype = wintypes.HANDLE
+        u.DestroyAcceleratorTable.argtypes = [wintypes.HANDLE]
+        u.DestroyAcceleratorTable.restype = wintypes.BOOL
+        u.TranslateAcceleratorW.argtypes = [wintypes.HWND, wintypes.HANDLE, ctypes.POINTER(wintypes.MSG)]
+        u.TranslateAcceleratorW.restype = ctypes.c_int
+        u.GetKeyState.argtypes = [ctypes.c_int]
+        u.GetKeyState.restype = ctypes.c_short
+        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u.GetAsyncKeyState.restype = ctypes.c_short
         u.InvalidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
         u.InvalidateRect.restype = wintypes.BOOL
         u.SetActiveWindow.argtypes = [wintypes.HWND]
@@ -320,6 +353,13 @@ class _LiveSmokeWindowFixture:
         u.DrawTextW.restype = ctypes.c_int
         u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         u.GetClientRect.restype = wintypes.BOOL
+        u.MapWindowPoints.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.POINT),
+            wintypes.UINT,
+        ]
+        u.MapWindowPoints.restype = ctypes.c_int
         u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
         u.GetWindowTextLengthW.restype = ctypes.c_int
         u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -372,7 +412,9 @@ class _LiveSmokeWindowFixture:
         return int(start.value), int(end.value)
 
     def arm_print_window_stall(self) -> None:
+        self._send_ui_cmd(_WM_APP_VALIDATE)
         self.state["wm_null_after_arm"] = 0
+        self.state["synchronous_print_stall_msg"] = None
         self._print_stall_entered.clear()
         self._unblock_print_stall.clear()
         self._stall_print_armed = True
@@ -472,9 +514,12 @@ class _LiveSmokeWindowFixture:
                 if self._stall_print_armed:
                     self.state["wm_null_after_arm"] += 1
                 return 0
-            if msg in (_WM_PAINT, _WM_PRINT, _WM_PRINTCLIENT):
+            if msg in (_WM_PRINT, _WM_PRINTCLIENT) or (
+                msg == _WM_PAINT and (int(u.InSendMessageEx(None)) & _ISMEX_SEND) != 0
+            ):
                 if self._stall_print_armed and self.state["wm_null_after_arm"] >= 1:
                     self._stall_print_armed = False
+                    self.state["synchronous_print_stall_msg"] = f"0x{msg:04X}"
                     self._print_stall_entered.set()
                     self._unblock_print_stall.wait(timeout=5.0)
             if msg == _WM_PAINT:
@@ -488,14 +533,26 @@ class _LiveSmokeWindowFixture:
                     self._paint_rect(hdc, 16, 14, 464, 56, _rgb(15, 23, 42))
                     status = (
                         f"CrusaderGuiMcp Smoke | Clicks={len(self.state['child1_downs'])} "
-                        f"Wheels={len(self.state['child1_wheels'])} Edit1={self.read_edit1_text()}"
+                        f"Accels={len(self.state['accel_commands'])} Edit1={self.read_edit1_text()}"
                     )
                     self._draw_label(hdc, status, 16, 14, 464, 56, _rgb(248, 250, 252), height=15, bold=True)
                 finally:
                     u.EndPaint(hwnd, ctypes.byref(ps))
                 return 0
-            if msg == _WM_COMMAND and ((wparam >> 16) & 0xFFFF) == _EN_CHANGE:
-                u.InvalidateRect(hwnd, None, True)
+            if msg == _WM_COMMAND:
+                cmd_id = int(wparam & 0xFFFF)
+                notify = int((wparam >> 16) & 0xFFFF)
+                if lparam == 0 and cmd_id in (_ID_ACCEL_CTRL_S, _ID_ACCEL_ALT_A, _ID_ACCEL_CTRL_SHIFT_S):
+                    self.state["accel_commands"].append(cmd_id)
+                    u.InvalidateRect(hwnd, None, True)
+                    return 0
+                if notify == _EN_CHANGE:
+                    u.InvalidateRect(hwnd, None, True)
+                    return 0
+            if msg == _WM_APP_VALIDATE:
+                u.UpdateWindow(hwnd)
+                u.ValidateRect(hwnd, None)
+                self._ack.set()
                 return 0
             if msg == _WM_APP_FOCUS_EDIT1:
                 u.SetActiveWindow(hwnd)
@@ -679,6 +736,13 @@ class _LiveSmokeWindowFixture:
                 overlay_hwnd=overlay_hwnd,
             )
 
+            accels = (_ACCEL * 3)(
+                _ACCEL(_FVIRTKEY | _FCONTROL, ord("S"), _ID_ACCEL_CTRL_S),
+                _ACCEL(_FVIRTKEY | _FALT, ord("A"), _ID_ACCEL_ALT_A),
+                _ACCEL(_FVIRTKEY | _FCONTROL | _FSHIFT, ord("S"), _ID_ACCEL_CTRL_SHIFT_S),
+            )
+            haccel = u.CreateAcceleratorTableW(accels, 3)
+
             u.ShowWindow(main_hwnd, _SW_SHOWNOACTIVATE)
             u.UpdateWindow(main_hwnd)
             u.ShowWindow(denied_hwnd, _SW_SHOWNOACTIVATE)
@@ -686,9 +750,14 @@ class _LiveSmokeWindowFixture:
             self._ready.set()
 
             msg = wintypes.MSG()
-            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                u.TranslateMessage(ctypes.byref(msg))
-                u.DispatchMessageW(ctypes.byref(msg))
+            try:
+                while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    if not (haccel and u.TranslateAcceleratorW(main_hwnd, haccel, ctypes.byref(msg))):
+                        u.TranslateMessage(ctypes.byref(msg))
+                        u.DispatchMessageW(ctypes.byref(msg))
+            finally:
+                if haccel:
+                    u.DestroyAcceleratorTable(haccel)
         except Exception as exc:  # pragma: no cover - diagnostic capture
             self.state["error"] = repr(exc)
             self._ready.set()
@@ -757,6 +826,28 @@ def _verify_background_pointer_and_scroll(
     client: McpStdioClient, fixture: _LiveSmokeWindowFixture, window_id: str
 ) -> dict[str, Any]:
     # Default focus_policy is strictly window-bound background_message_only.
+    # Verify move_mouse delivers an authentic window-scoped WM_MOUSEMOVE hover event without moving OS cursor.
+    err_move, bg_move = client.call_tool("move_mouse", {"window_id": window_id, "x": 90, "y": 124})
+    assert not err_move and bg_move["delivery_method"] == "hwnd_post_message", bg_move
+    assert bg_move.get("system_cursor_moved") is False, bg_move
+    assert bg_move.get("event_scope") == "window_hover_message", bg_move
+    assert bg_move.get("target_hwnd_hex") == f"0x{fixture.state['child1_hwnd']:08X}", bg_move
+    exp_pt = wintypes.POINT(90, 124)
+    fixture._u.MapWindowPoints(
+        fixture.state["allowlisted_hwnd"],
+        fixture.state["child1_hwnd"],
+        ctypes.byref(exp_pt),
+        1,
+    )
+    expected_hover = (int(exp_pt.x), int(exp_pt.y))
+    _wait_until(
+        lambda: any(m[2] == 0 and (m[0], m[1]) == expected_hover for m in fixture.state["child1_moves"]),
+        description=f"native Win32 Child 1 WM_MOUSEMOVE hover receipt at mapped {expected_hover}",
+    )
+    assert fixture.state["child2_events"] == [], (
+        f"move_mouse leaked into Child 2: {fixture.state['child2_events']}"
+    )
+
     err_click, bg_click = client.call_tool("click", {"window_id": window_id, "x": 120, "y": 154})
     assert not err_click and bg_click["delivery_method"] == "hwnd_post_message", bg_click
 
@@ -800,6 +891,8 @@ def _verify_background_pointer_and_scroll(
         f"Background pointer/scroll leaked into Child 2: {fixture.state['child2_events']}"
     )
     return {
+        "child1_hover_verified_at": list(expected_hover),
+        "move_mouse_system_cursor_moved": bg_move.get("system_cursor_moved"),
         "child1_downs": len(fixture.state["child1_downs"]),
         "child1_ups": len(fixture.state["child1_ups"]),
         "child1_drag_moves_with_mk_lbutton": len(drag_moves_with_mk),
@@ -841,19 +934,73 @@ def _verify_background_unmodified_edits(
     )
     assert fixture.read_edit2_text() == ""
 
-    # 3. Verify honest hotkey chord semantics on unmodified EDIT #1:
-    #    - Unsupported modifier chord (Ctrl+S) fails closed with ZERO stray characters typed.
-    #    - Supported zero-clipboard Edit chord Ctrl+A selects all text (EM_GETSEL verified).
+    # 3. Verify target-thread-scoped modifier chords AND Win32 Edit control commands:
+    #    - Ctrl+S, Alt+A, and Ctrl+Shift+S fire real Win32 TranslateAcceleratorW WM_COMMANDs
+    #      with zero stray characters in EDIT #1 and zero modifier leakage to an unrelated thread.
+    #    - Explicit timing options on single-message Edit commands (Ctrl+A) are rejected.
+    #    - Supported zero-clipboard Edit chord Ctrl+A selects all text (EM_GETSEL verified, timing_applied=False).
     #    - Backspace clears selection and Ctrl+Z restores it (EM_UNDO verified).
-    err_unsup, unsup_hk = client.call_tool("hotkey", {"window_id": window_id, "keys": "Ctrl+S"})
-    assert err_unsup and unsup_hk["error"]["code"] == "MODIFIER_CHORD_UNSUPPORTED", unsup_hk
+    leak_stop = threading.Event()
+    leak_detected: list[tuple[int, bool]] = []
+
+    def _poll_unrelated_thread_keys() -> None:
+        u_local = ctypes.WinDLL("user32", use_last_error=True)
+        u_local.GetKeyState.argtypes = [ctypes.c_int]
+        u_local.GetKeyState.restype = ctypes.c_short
+        while not leak_stop.is_set():
+            for vk in (0x10, 0x11, 0x12):
+                if u_local.GetKeyState(vk) & 0x8000:
+                    leak_detected.append((vk, True))
+            time.sleep(0.005)
+
+    leak_watcher = threading.Thread(target=_poll_unrelated_thread_keys, daemon=True)
+    leak_watcher.start()
+    try:
+        err_cs, cs_res = client.call_tool(
+            "hotkey",
+            {"window_id": window_id, "keys": "Ctrl+S", "hold_ms": 35, "step_delay_ms": 10},
+        )
+        assert not err_cs and cs_res["delivery_method"] == "hwnd_thread_scoped_chord", cs_res
+        assert cs_res.get("timing_applied") is True and cs_res.get("hold_ms") == 35, cs_res
+
+        err_aa, aa_res = client.call_tool(
+            "hotkey",
+            {"window_id": window_id, "keys": "Alt+A", "hold_ms": 35, "step_delay_ms": 10},
+        )
+        assert not err_aa and aa_res["delivery_method"] == "hwnd_thread_scoped_chord", aa_res
+
+        err_css, css_res = client.call_tool(
+            "hotkey",
+            {"window_id": window_id, "keys": "Ctrl+Shift+S", "hold_ms": 35, "step_delay_ms": 10},
+        )
+        assert not err_css and css_res["delivery_method"] == "hwnd_thread_scoped_chord", css_res
+
+        _wait_until(
+            lambda: fixture.state["accel_commands"] == [
+                _ID_ACCEL_CTRL_S,
+                _ID_ACCEL_ALT_A,
+                _ID_ACCEL_CTRL_SHIFT_S,
+            ],
+            description="real Win32 TranslateAcceleratorW receipt of Ctrl+S, Alt+A, and Ctrl+Shift+S",
+        )
+    finally:
+        leak_stop.set()
+        leak_watcher.join(timeout=2.0)
+
+    assert leak_detected == [], f"Modifier chord leaked into unrelated thread GetKeyState: {leak_detected}"
     assert fixture.read_edit1_text() == expected_final, (
-        f"Unsupported Ctrl+S modified EDIT #1: {fixture.read_edit1_text()!r}"
+        f"Modifier chords inserted stray text into EDIT #1: {fixture.read_edit1_text()!r}"
     )
+
+    err_bad_timing, bad_timing_res = client.call_tool(
+        "hotkey", {"window_id": window_id, "keys": "Ctrl+A", "hold_ms": 10}
+    )
+    assert err_bad_timing and bad_timing_res["error"]["code"] == "INVALID_ARGUMENT", bad_timing_res
 
     expected_utf16_len = len(expected_final.encode("utf-16-le")) // 2
     err_sel, sel_res = client.call_tool("hotkey", {"window_id": window_id, "keys": "Ctrl+A"})
     assert not err_sel and sel_res["control_message"] == "EM_SETSEL", sel_res
+    assert sel_res.get("timing_applied") is False and "hold_ms" not in sel_res and "step_delay_ms" not in sel_res, sel_res
     _wait_until(
         lambda: fixture.read_edit1_selection() == (0, expected_utf16_len),
         description=f"unmodified Win32 EDIT #1 Ctrl+A selection == (0, {expected_utf16_len})",
@@ -864,6 +1011,7 @@ def _verify_background_unmodified_edits(
 
     err_undo, undo_res = client.call_tool("hotkey", {"window_id": window_id, "keys": "Ctrl+Z"})
     assert not err_undo and undo_res["control_message"] == "EM_UNDO", undo_res
+    assert undo_res.get("timing_applied") is False and "hold_ms" not in undo_res, undo_res
     # Win32 EDIT coalesces consecutive Backspace deletions into one undo buffer (restoring typed_input).
     _wait_until(
         lambda: fixture.read_edit1_text() in (expected_final, typed_input),
@@ -914,9 +1062,11 @@ def _verify_background_unmodified_edits(
         "focused_edit1_hwnd_hex": f"0x{fixture.state['edit1_hwnd']:08X}",
         "focused_edit2_hwnd_hex": f"0x{fixture.state['edit2_hwnd']:08X}",
         "unmodified_edit1_before_switch": expected_final,
+        "thread_scoped_accel_commands_received": list(fixture.state["accel_commands"]),
+        "unrelated_thread_modifier_leaks": len(leak_detected),
         "edit1_ctrl_a_selection_verified": [0, expected_utf16_len],
         "edit1_ctrl_z_undo_verified": True,
-        "unsupported_ctrl_s_code": unsup_hk["error"]["code"],
+        "edit1_explicit_timing_rejection_code": bad_timing_res["error"]["code"],
         "unmodified_edit1_after_focus_switch_abort": edit1_after_abort,
         "unmodified_edit2_leaked_text": fixture.read_edit2_text(),
         "focus_switch_abort_code": shift_res["error"]["code"],
@@ -927,7 +1077,8 @@ def _verify_background_unmodified_edits(
 def _verify_overlay_timeout_and_screenshots(
     client: McpStdioClient, fixture: _LiveSmokeWindowFixture, window_id: str, out_dir: Path
 ) -> dict[str, Any]:
-    # 1. Live always-on-top magenta (#EC4899) overlapping window regression.
+    # 1. Live always-on-top magenta (#EC4899) overlapping window regression:
+    #    Assert BOTH expected non-blank harness target pixels AND zero overlay magenta.
     fixture.show_overlay()
     err_pw_occ, pw_occ_shot = client.call_tool(
         "capture_screenshot",
@@ -935,6 +1086,10 @@ def _verify_overlay_timeout_and_screenshots(
     )
     assert not err_pw_occ, pw_occ_shot
     _, _, occ_rgb = decode_png_rgb(Path(pw_occ_shot["path"]).read_bytes())
+    assert not is_blank_black_rgb(occ_rgb), "PrintWindow under overlay returned an all-black frame!"
+    assert bytes((15, 23, 42)) in occ_rgb and bytes((192, 57, 43)) in occ_rgb, (
+        "Expected synthetic harness target pixels missing from PrintWindow capture under overlay!"
+    )
     assert bytes((236, 72, 153)) not in occ_rgb, "Overlay pixels leaked into PrintWindow capture!"
 
     # 2. Window-scoped WGC mode under overlay with a unique per-run probe filename.
@@ -979,7 +1134,9 @@ def _verify_overlay_timeout_and_screenshots(
     assert hung_res["error"]["details"].get("foreground_required") is True, hung_res
     assert hung_res["error"]["details"].get("active_print_window_workers") == 0, hung_res
     assert fixture.state["wm_null_after_arm"] >= 1, "WM_NULL preflight did not succeed before PrintWindow stall"
-    assert fixture.print_stall_entered, "PrintWindow did not enter the post-preflight stalled paint handler"
+    assert fixture.print_stall_entered and fixture.state["synchronous_print_stall_msg"] is not None, (
+        "PrintWindow did not enter the post-preflight synchronous stall handler"
+    )
     assert hung_elapsed_s < 2.5, f"Bounded PrintWindow took too long on stalled capture: {hung_elapsed_s}s"
     assert ping_after_hung.get("result") == {}, ping_after_hung
     assert not err_st and status_after_hung["active_print_window_workers"] == 0, status_after_hung
@@ -1018,6 +1175,7 @@ def _verify_overlay_timeout_and_screenshots(
         "post_preflight_stalled_print_window_verified": {
             "wm_null_preflight_succeeded": fixture.state["wm_null_after_arm"] >= 1,
             "entered_post_preflight_stall": fixture.print_stall_entered,
+            "synchronous_print_stall_msg": fixture.state["synchronous_print_stall_msg"],
             "error_code": hung_res["error"]["code"],
             "foreground_required": hung_res["error"]["details"].get("foreground_required"),
             "active_workers_after_timeout": status_after_hung["active_print_window_workers"],

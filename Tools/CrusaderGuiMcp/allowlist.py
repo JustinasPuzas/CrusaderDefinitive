@@ -379,7 +379,12 @@ class WindowAllowlist:
         return verified
 
     def collect_loader_automation_notices(self) -> list[dict[str, Any]]:
-        """Surface live ModLoader/app.py sessions with unsupported fallback or unpublished hints."""
+        """Surface discovered live ModLoader/app.py sessions running in unsupported browser fallback.
+
+        Only sessions whose read-only discovery hint was published can be discovered by MCP;
+        hint-publishing failures are reported directly by ModLoader via its UI issues banner,
+        /api/state['automation'], GET /attestation/<token>, and stderr.
+        """
         notices: list[dict[str, Any]] = []
         for loader, live_session in self._iter_verified_live_sessions():
             if live_session.get("automation_supported") is False and live_session.get("fallback"):
@@ -390,6 +395,15 @@ class WindowAllowlist:
                     "fallback": live_session.get("fallback"),
                     "reason": live_session.get("reason")
                     or "Mod Loader is running in an unsupported browser fallback and excluded from automation.",
+                })
+            elif live_session.get("hint_published") is False:
+                notices.append({
+                    "loader_pid": loader.pid,
+                    "automation_supported": bool(live_session.get("automation_supported", False)),
+                    "launch_mode": live_session.get("launch_mode"),
+                    "hint_published": False,
+                    "reason": live_session.get("hint_error")
+                    or "Mod Loader failed to publish its read-only automation discovery hint.",
                 })
         return notices
 

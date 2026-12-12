@@ -66,6 +66,7 @@ from Tools.CrusaderGuiMcp.keys import (
     VK_LMENU,
     VK_LSHIFT,
     VK_LWIN,
+    WIN32_EDIT_CHORDS,
     check_effective_chord,
     check_physical_modifiers_for_text,
     parse_hotkey,
@@ -105,14 +106,15 @@ from Tools.CrusaderGuiMcp.service import CrusaderGuiService
 from Tools.CrusaderGuiMcp import wgc_capture as wgc_mod
 from Tools.CrusaderGuiMcp.wgc_capture import validate_wgc_crop_rect
 from Tools.CrusaderGuiMcp.win32_backend import (
-    BITMAPINFOHEADER,
-    EM_SETSEL,
-    EM_UNDO,
     GUITHREADINFO,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     MIB_TCPROW_OWNER_PID,
     MONITORINFOEXW,
     WM_CHAR,
+    WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
     Win32WindowBackend,
+    _PrintWindowSubprocessWorker,
 )
 
 
@@ -248,6 +250,7 @@ class FakeWindowBackend:
         self.foreground_gui_state: tuple[int, int, int] | None = (0, 0, 0)
         self.double_click_time_ms = 500
         self.hit_override_by_point: dict[tuple[int, int], tuple[int, int]] = {}
+        self.hit_sequence: list[tuple[int, int]] = []
         self.virtual_screen = Rect(-1920, 0, 1920, 1080)
         self.events: list[tuple] = []
         self.capture_override = None
@@ -271,6 +274,7 @@ class FakeWindowBackend:
         self.on_key_callback = None
         self.on_move_callback = None
         self.fail_key_up_vks: set[int] = set()
+        self.fail_thread_chord_exc: BaseException | None = None
 
     @property
     def active_print_window_workers(self) -> int:
@@ -320,6 +324,8 @@ class FakeWindowBackend:
         return self.foreground_hwnd
 
     def get_hit_hwnd_at_point(self, screen_x: int, screen_y: int) -> tuple[int, int]:
+        if self.hit_sequence:
+            return self.hit_sequence.pop(0)
         if (screen_x, screen_y) in self.hit_override_by_point:
             return self.hit_override_by_point[(screen_x, screen_y)]
         return self.foreground_hwnd, self.foreground_hwnd
@@ -432,9 +438,17 @@ class FakeWindowBackend:
             ("post_mouse_wheel", hwnd, target, client_x, client_y, screen_x, screen_y, delta_detents, horizontal)
         )
 
-    def post_key(self, hwnd: int, key: KeySpec, *, down: bool, target_hwnd: int | None = None) -> None:
+    def post_key(
+        self,
+        hwnd: int,
+        key: KeySpec,
+        *,
+        down: bool,
+        target_hwnd: int | None = None,
+        alt_down: bool = False,
+    ) -> None:
         target = target_hwnd if target_hwnd is not None else hwnd
-        self.events.append(("post_key", hwnd, target, key.canonical_name, key.vk, down))
+        self.events.append(("post_key", hwnd, target, key.canonical_name, key.vk, down, alt_down))
         if not down and key.vk in self.fail_key_up_vks:
             raise OSError(f"Simulated PostMessageW failure releasing {key.canonical_name}")
         if self.on_key_callback is not None:
@@ -448,9 +462,29 @@ class FakeWindowBackend:
 
     def post_edit_control_chord(self, hwnd: int, chord_name: str, *, target_hwnd: int) -> str:
         key = chord_name.strip().lower()
-        msg_name = "EM_SETSEL" if key == "ctrl+a" else "EM_UNDO"
+        msg_name = WIN32_EDIT_CHORDS[key][0]
         self.events.append(("post_edit_control_chord", hwnd, target_hwnd, key, msg_name))
         return msg_name
+
+    def run_with_target_thread_modifiers(
+        self, hwnd: int, target_hwnd: int, expected_pid: int, modifier_specs, action
+    ):
+        if self.fail_thread_chord_exc is not None:
+            raise self.fail_thread_chord_exc
+        mod_names = [m.canonical_name for m in modifier_specs]
+        self.events.append(("thread_mods_enter", hwnd, target_hwnd, expected_pid, mod_names))
+        cleared = [False]
+
+        def _clear():
+            if not cleared[0]:
+                cleared[0] = True
+                self.events.append(("thread_mods_clear", target_hwnd))
+
+        try:
+            return action(_clear)
+        finally:
+            _clear()
+            self.events.append(("thread_mods_exit", target_hwnd))
 
 
 def _sample_windows() -> list[RawWindowRecord]:
@@ -1405,11 +1439,73 @@ class ServiceAndMcpServerTests(unittest.TestCase):
                     self.service.capture_screenshot(window_id=self.game_wid, filename="handle_fail.png")
             self.assertFalse((self.shot_dir / "handle_fail.png").exists())
 
+            # Ancestor junction on configured screenshot root fails closed!
+            anc_junc = Path(self.tempdir.name) / "junc_ancestor"
+            res_anc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(anc_junc), str(outside_dir)],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(res_anc.returncode, 0, f"mklink /J ancestor must succeed: {res_anc.stderr}")
+            svc_junc = CrusaderGuiService(
+                self.backend,
+                allowlist=self.allowlist,
+                safety=self.safety,
+                screenshot_dir=anc_junc / "sub",
+                sleeper=lambda s: self.clock.advance(s),
+                clock=self.clock,
+                now_utc=lambda: self.fixed_time,
+            )
+            with self.assertRaises(PathPolicyError):
+                svc_junc.capture_screenshot(window_id=self.game_wid, filename="anc_escape.png")
+            self.assertFalse((outside_dir / "sub" / "anc_escape.png").exists())
+
+            # Mismatched canonical root identity (simulating ancestor redirection before open) fails closed!
+            with self.assertRaises(PathPolicyError):
+                gui_service_mod._write_confined_png(
+                    self.shot_dir,
+                    self.shot_dir / "redir.png",
+                    b"PNG",
+                    expected_root_path=outside_dir,
+                )
+            self.assertFalse((self.shot_dir / "redir.png").exists())
+            self.assertFalse((outside_dir / "redir.png").exists())
+
+            # Swapping/recreating screenshot_dir after service startup changes its NTFS File ID -> fail closed!
+            swapped_dir = Path(self.tempdir.name) / "swapped_shots"
+            swapped_dir.mkdir()
+            svc_pinned = CrusaderGuiService(
+                self.backend,
+                allowlist=self.allowlist,
+                safety=self.safety,
+                screenshot_dir=swapped_dir,
+                sleeper=lambda s: self.clock.advance(s),
+                clock=self.clock,
+                now_utc=lambda: self.fixed_time,
+            )
+            ok_before = svc_pinned.capture_screenshot(window_id=self.game_wid, filename="before_swap.png")
+            self.assertTrue(Path(ok_before["path"]).is_file())
+            Path(ok_before["path"]).unlink()
+            swapped_dir.rmdir()
+            swapped_dir.mkdir()  # Fresh directory at same pathname -> different NTFS file index!
+            with self.assertRaises(PathPolicyError):
+                svc_pinned.capture_screenshot(window_id=self.game_wid, filename="after_swap.png")
+            self.assertFalse((swapped_dir / "after_swap.png").exists())
+
         self.assertTrue(ran_symlink or ran_junction)
 
         full = self.service.capture_screenshot(window_id=self.game_wid, output_path=r"nested\castle_view.png")
         self.assertEqual((full["width"], full["height"]), (944, 532))
         self.assertEqual(inspect_png(Path(full["path"]).read_bytes())["width"], 944)
+
+        # Live Mod Loader browser navigation changing title immediately revokes authorization!
+        loader_rec = self.backend.windows[0x00100200]
+        self.backend.windows[0x00100200] = RawWindowRecord(**{**loader_rec.__dict__, "title": "Example Domain"})
+        try:
+            with self.assertRaises(AllowlistDeniedError):
+                self.service.get_window_info(window_id=self.loader_wid)
+        finally:
+            self.backend.windows[0x00100200] = loader_rec
 
     def test_window_scoped_capture_invariance_wgc_and_bounded_printwindow_workers(self):
         def _resize_during_capture(rec, mode):
@@ -1458,37 +1554,78 @@ class ServiceAndMcpServerTests(unittest.TestCase):
                     wb.capture_window(game, mode=CaptureMode.AUTO)
                 self.assertEqual(ctx_unavail.exception.code, "ISOLATED_CAPTURE_UNAVAILABLE")
 
-            # 4. Post-preflight stalled PrintWindow worker MUST NEVER accumulate across repeated timeouts!
-            release_stall = threading.Event()
-            spawn_count = [0]
-
-            def _stalled_dib(_w, _h, _fn):
-                spawn_count[0] += 1
-                release_stall.wait(timeout=3.0)
-                return None
-
+            # 4. Production _PrintWindowSubprocessWorker: repeated stalled captures kill & reap cleanly (0 lingering),
+            #    confirmed-exit tracking refuses new spawns while an unexited process remains, AND Windows Job Object
+            #    KILL_ON_JOB_CLOSE kills a stalled helper automatically on abrupt server crash!
+            stall_helper_cmd = [
+                sys.executable,
+                "-B",
+                "-c",
+                "import sys, time; sys.stdin.buffer.read(20); time.sleep(30)",
+            ]
             wb_bound = Win32WindowBackend(
                 init_dpi_awareness=False,
-                print_window_timeout_s=0.1,
-                use_subprocess_print_window=False,
+                print_window_timeout_s=0.12,
+                print_window_helper_command=stall_helper_cmd,
             )
             self.addCleanup(wb_bound.close)
-            wb_bound._capture_with_dib = _stalled_dib
-            try:
-                with patch.object(wb_bound, "_is_window_responsive", return_value=True):
-                    for _ in range(3):
-                        data, timed_out = wb_bound._run_print_window_bounded(0x1234, 64, 64, 3)
-                        self.assertIsNone(data)
-                        self.assertTrue(timed_out)
-                    # Hard bounded to AT MOST 1 outstanding worker across 3 consecutive timeouts!
-                    self.assertEqual(spawn_count[0], 1)
-                    self.assertEqual(wb_bound.active_print_window_workers, 1)
-            finally:
-                release_stall.set()
-            deadline = time.monotonic() + 2.0
-            while wb_bound.active_print_window_workers != 0 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertEqual(wb_bound.active_print_window_workers, 0)
+            with patch.object(wb_bound, "_is_window_responsive", return_value=True):
+                for _ in range(3):
+                    data, timed_out = wb_bound._run_print_window_bounded(0x1234, 64, 64, 3)
+                    self.assertIsNone(data)
+                    self.assertTrue(timed_out)
+                    self.assertEqual(wb_bound.active_print_window_workers, 0)
+
+            # Confirmed-exit tracking: if a terminating process hasn't exited yet (poll() is None),
+            # active_workers remains 1 and capture() refuses to spawn another worker until poll() confirms exit.
+            worker = _PrintWindowSubprocessWorker(helper_command=stall_helper_cmd)
+            self.addCleanup(worker.close)
+            fake_stubborn = MagicMock()
+            fake_stubborn.stdin = None
+            fake_stubborn.stdout = None
+            fake_stubborn.poll.return_value = None
+            worker._terminating_procs.append(fake_stubborn)
+            self.assertEqual(worker.active_workers, 1)
+            data_blk, to_blk = worker.capture(0x1234, 64, 64, 3, timeout_s=0.1)
+            self.assertIsNone(data_blk)
+            self.assertTrue(to_blk)
+            self.assertEqual(worker.active_workers, 1)
+            fake_stubborn.poll.return_value = 1
+            self.assertEqual(worker.active_workers, 0)
+
+            # Real Windows Job Object KILL_ON_JOB_CLOSE verification: parent spawns a helper via
+            # _PrintWindowSubprocessWorker and crashes via os._exit(1); kernel MUST kill the grandchild helper!
+            job_probe_script = (
+                "import os, sys; "
+                f"sys.path.insert(0, {str(ROOT)!r}); "
+                "from Tools.CrusaderGuiMcp.win32_backend import _PrintWindowSubprocessWorker; "
+                "w = _PrintWindowSubprocessWorker(helper_command=[sys.executable, '-B', '-c', 'import time; time.sleep(30)']); "
+                "p = w._ensure_proc(); "
+                "print(p.pid, flush=True); "
+                "os._exit(1)"
+            )
+            parent_res = subprocess.run(
+                [sys.executable, "-B", "-c", job_probe_script],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(parent_res.returncode, 1)
+            grandchild_pid = int(parent_res.stdout.strip().splitlines()[-1])
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.WaitForSingleObject.restype = ctypes.c_uint32
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            gh = k32.OpenProcess(0x00100000, False, grandchild_pid)  # SYNCHRONIZE
+            if gh:
+                try:
+                    wait_rc = int(k32.WaitForSingleObject(gh, 3000))
+                    self.assertEqual(wait_rc, 0, f"Grandchild helper PID {grandchild_pid} survived parent exit!")
+                finally:
+                    k32.CloseHandle(gh)
 
     def test_background_keyboard_aborts_on_mid_action_focus_shift_and_cross_pid_child(self):
         typed: list[str] = []
@@ -1594,29 +1731,143 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.assertEqual(dbl_ok["double_click_time_ms"], 500)
         self.assertTrue(dbl_ok["within_double_click_time"])
 
-        # 3. Honest hotkey semantics:
-        #    - Single key (F8) succeeds via HWND-bound post_key
-        #    - Win32 Edit control chords Ctrl+A / Ctrl+Z succeed via EM_SETSEL / EM_UNDO
-        #    - Unsupported chords (Ctrl+S on Edit, Ctrl+A on UnityWndClass) fail closed with ZERO posted messages!
+        # 2b. Sibling control change between initial resolution and final dispatch under verify_allowlisted!
+        #     - Fresh click, move_mouse, and scroll MUST target the latest verified hit HWND (0xC2, NOT 0xC1).
+        #     - double_click MUST abort tap 2 (DOUBLE_CLICK_TARGET_CHANGED) if hit HWND changes between taps.
+        #     - drag MUST preserve the initial authorized gesture_target (0xC1) across steps and release.
+        self.backend.foreground_hwnd = 0x00100200
+        self.backend.events.clear()
+        self.backend.hit_sequence = [(0xC1, 0x00100200), (0xC2, 0x00100200)]
+        clk_sib = self.service.click(window_id=self.loader_wid, x=10, y=10, hold_ms=0, focus_policy="verify_allowlisted")
+        self.assertEqual(clk_sib["target_hwnd_hex"], "0x000000C2")
+        self.assertEqual({ev[2] for ev in self.backend.events}, {0xC2})
+
+        self.backend.events.clear()
+        self.backend.hit_sequence = [(0xC1, 0x00100200), (0xC2, 0x00100200)]
+        mv_sib = self.service.move_mouse(window_id=self.loader_wid, x=10, y=10, focus_policy="verify_allowlisted")
+        self.assertEqual(mv_sib["target_hwnd_hex"], "0x000000C2")
+        self.assertFalse(mv_sib["system_cursor_moved"])
+        self.assertEqual(mv_sib["event_scope"], "window_hover_message")
+        self.assertEqual([ev[2] for ev in self.backend.events], [0xC2])
+
+        self.backend.events.clear()
+        self.backend.hit_sequence = [(0xC1, 0x00100200), (0xC2, 0x00100200)]
+        scr_sib = self.service.scroll(window_id=self.loader_wid, delta=1, x=10, y=10, focus_policy="verify_allowlisted")
+        self.assertEqual(scr_sib["target_hwnd_hex"], "0x000000C2")
+        self.assertEqual([ev[2] for ev in self.backend.events], [0xC2])
+
+        self.backend.events.clear()
+        # Tap 1 prepare -> 0xC1, Tap 1 dispatch -> 0xC1, Tap 2 dispatch -> sibling 0xC2!
+        self.backend.hit_sequence = [(0xC1, 0x00100200), (0xC1, 0x00100200), (0xC2, 0x00100200)]
+        with self.assertRaises(FocusPolicyError) as ctx_dbl_sib:
+            self.service.double_click(
+                window_id=self.loader_wid, x=10, y=10, hold_ms=10, interval_ms=20, focus_policy="verify_allowlisted"
+            )
+        self.assertEqual(ctx_dbl_sib.exception.code, "DOUBLE_CLICK_TARGET_CHANGED")
+        self.assertTrue(ctx_dbl_sib.exception.details["first_click_delivered"])
+        self.assertFalse(ctx_dbl_sib.exception.details["second_click_delivered"])
+        self.assertEqual({ev[2] for ev in self.backend.events}, {0xC1})
+
+        self.backend.events.clear()
+        # Drag: prepare start (0xC1), check end (0xC2), pre-down start (0xC1), step 1..2 (0xC2) -> all go to 0xC1!
+        self.backend.hit_sequence = [
+            (0xC1, 0x00100200),
+            (0xC2, 0x00100200),
+            (0xC1, 0x00100200),
+            (0xC2, 0x00100200),
+            (0xC2, 0x00100200),
+        ]
+        drag_sib = self.service.drag(
+            window_id=self.loader_wid,
+            start_x=10,
+            start_y=10,
+            end_x=50,
+            end_y=10,
+            steps=2,
+            duration_ms=0,
+            hold_ms=0,
+            focus_policy="verify_allowlisted",
+        )
+        self.assertEqual(drag_sib["target_hwnd_hex"], "0x000000C1")
+        self.assertEqual({ev[2] for ev in self.backend.events}, {0xC1})
+        self.backend.hit_sequence.clear()
+        self.backend.foreground_hwnd = 0x00100100
+
+        # 3. Target-thread & HWND-bound hotkey semantics:
+        #    - Single key (F8) succeeds via HWND-bound post_key (timing_applied=True)
+        #    - Win32 Edit control chords Ctrl+A / Ctrl+Z succeed via EM_SETSEL / EM_UNDO (timing_applied=False,
+        #      omitting unused hold_ms/step_delay_ms, and rejecting explicit timing arguments!)
+        #    - Ctrl+S, Alt+A, and Ctrl+Alt+S succeed via strictly target-thread-scoped AttachThreadInput+SetKeyboardState+PostMessageW!
         self.backend.events.clear()
         hk_single = self.service.hotkey(window_id=self.loader_wid, keys="F8")
         self.assertEqual(hk_single["delivery_method"], "hwnd_post_message")
+        self.assertTrue(hk_single["timing_applied"])
 
         hk_edit_a = self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+A")
         self.assertEqual(hk_edit_a["delivery_method"], "hwnd_edit_control_message")
         self.assertEqual(hk_edit_a["control_message"], "EM_SETSEL")
+        self.assertFalse(hk_edit_a["timing_applied"])
+        self.assertNotIn("hold_ms", hk_edit_a)
+        self.assertNotIn("step_delay_ms", hk_edit_a)
+
+        with self.assertRaises(ValidationError):
+            self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+A", hold_ms=10)
+        with self.assertRaises(ValidationError):
+            self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+Z", step_delay_ms=5)
 
         hk_edit_z = self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+Z")
         self.assertEqual(hk_edit_z["control_message"], "EM_UNDO")
+        self.assertFalse(hk_edit_z["timing_applied"])
 
+        # Ctrl+S on focused Edit runs through target-thread-scoped chord delivery with configured delays!
         self.backend.events.clear()
-        with self.assertRaises(ShortcutError) as ctx_unsup1:
-            self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+S")
-        self.assertEqual(ctx_unsup1.exception.code, "MODIFIER_CHORD_UNSUPPORTED")
-        with self.assertRaises(ShortcutError) as ctx_unsup2:
-            self.service.hotkey(window_id=self.game_wid, keys="Ctrl+A")
-        self.assertEqual(ctx_unsup2.exception.code, "MODIFIER_CHORD_UNSUPPORTED")
-        self.assertEqual(self.backend.events, [])
+        hk_ctrl_s = self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+S", hold_ms=30, step_delay_ms=10)
+        self.assertEqual(hk_ctrl_s["delivery_method"], "hwnd_thread_scoped_chord")
+        self.assertTrue(hk_ctrl_s["timing_applied"])
+        self.assertEqual(hk_ctrl_s["hold_ms"], 30)
+        self.assertEqual(hk_ctrl_s["step_delay_ms"], 10)
+        self.assertEqual(self.backend.events[0][0], "thread_mods_enter")
+        self.assertEqual(self.backend.events[0][4], ["ctrl"])
+        key_ev_cs = [(ev[3], ev[5], ev[6]) for ev in self.backend.events if ev[0] == "post_key"]
+        self.assertEqual(key_ev_cs, [("ctrl", True, False), ("s", True, False), ("s", False, False), ("ctrl", False, False)])
+        # Thread modifiers cleared BEFORE ctrl WM_KEYUP and exited cleanly!
+        clear_idx = next(i for i, ev in enumerate(self.backend.events) if ev[0] == "thread_mods_clear")
+        ctrl_up_idx = next(i for i, ev in enumerate(self.backend.events) if ev[0] == "post_key" and ev[3] == "ctrl" and ev[5] is False)
+        self.assertLess(clear_idx, ctrl_up_idx)
+
+        # Alt+A sets alt_down=True (WM_SYSKEYDOWN/WM_SYSKEYUP + KF_ALTDOWN) without standalone Alt tap!
+        self.backend.events.clear()
+        hk_alt_a = self.service.hotkey(window_id=self.loader_wid, keys="Alt+A", hold_ms=25, step_delay_ms=5)
+        self.assertEqual(hk_alt_a["delivery_method"], "hwnd_thread_scoped_chord")
+        key_ev_aa = [(ev[3], ev[5], ev[6]) for ev in self.backend.events if ev[0] == "post_key"]
+        self.assertEqual(key_ev_aa, [("a", True, True), ("a", False, True)])
+
+        # Ctrl+Alt+S keeps alt_down=False (matching Windows WM_KEYDOWN semantics when Ctrl+Alt are combined).
+        self.backend.events.clear()
+        self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+Alt+S")
+        key_ev_cas = [(ev[3], ev[5], ev[6]) for ev in self.backend.events if ev[0] == "post_key"]
+        self.assertEqual(key_ev_cas, [("ctrl", True, False), ("s", True, False), ("s", False, False), ("ctrl", False, False)])
+
+        # Mid-chord focus shift aborts before primary key, clears thread modifiers, and releases held modifier!
+        self.backend.events.clear()
+        self.backend.thread_focus_by_hwnd[0x00100200] = 0x001002E1
+
+        def _shift_after_ctrl_down(spec, down: bool) -> None:
+            if down and spec.canonical_name == "ctrl":
+                self.backend.thread_focus_by_hwnd[0x00100200] = 0x001002E2
+
+        self.backend.on_key_callback = _shift_after_ctrl_down
+        try:
+            with self.assertRaises(FocusPolicyError) as ctx_mid_chord:
+                self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+S")
+            self.assertEqual(ctx_mid_chord.exception.code, "BACKGROUND_FOCUS_CHANGED")
+        finally:
+            self.backend.on_key_callback = None
+            self.backend.thread_focus_by_hwnd[0x00100200] = 0x001002E1
+        posted_keys_abort = [(ev[3], ev[5]) for ev in self.backend.events if ev[0] == "post_key"]
+        self.assertEqual(posted_keys_abort, [("ctrl", True), ("ctrl", False)])
+        self.assertTrue(any(ev[0] == "thread_mods_clear" for ev in self.backend.events))
+        self.assertTrue(any(ev[0] == "thread_mods_exit" for ev in self.backend.events))
 
         # 4. Independent per-key release cleanup continues releasing remaining keys even if one fails!
         live_info = self.allowlist.authorize(self.backend.get_window_record(0x00100200))
@@ -1633,9 +1884,10 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.assertEqual(released, ["s", "shift", "ctrl"])
 
     def test_mcp_stdio_survives_parser_limits_framing_bounds_and_invalid_tool_args(self):
-        # 1. JSONL parser-limit errors (int digit limit ValueError, deep nesting RecursionError, oversized line)
-        #    plus invalid tool args MUST all return structured errors while keeping subsequent requests working!
-        int_limit_line = '{"jsonrpc":"2.0","id":10,"method":"ping","params":{"x":' + ("9" * 5000) + '}}\n'
+        # 1. Product-side bounded JSON integer/float limits MUST reject oversized numbers even if CPython's
+        #    int_max_str_digits setting is disabled (0) or absent (Python 3.10.0-3.10.6)!
+        int_limit_line = '{"jsonrpc":"2.0","id":10,"method":"ping","params":{"x":' + ("9" * 1500) + '}}\n'
+        huge_float_line = '{"jsonrpc":"2.0","id":12,"method":"ping","params":{"x":1e500}}\n'
         deep_nest_line = ("[" * 3500) + ("]" * 3500) + "\n"
         oversized_jsonl = '{"jsonrpc":"2.0","id":11,"method":"ping","pad":"' + ("a" * 9000) + '"}\n'
         huge_int_req = (
@@ -1670,6 +1922,7 @@ class ServiceAndMcpServerTests(unittest.TestCase):
 
         raw_in = (
             int_limit_line
+            + huge_float_line
             + deep_nest_line
             + oversized_jsonl
             + huge_int_req
@@ -1682,17 +1935,25 @@ class ServiceAndMcpServerTests(unittest.TestCase):
             + ping_req
         ).encode("utf-8")
         out = io.BytesIO()
-        run_stdio_server(self.server, stdin=io.BytesIO(raw_in), stdout=out, max_message_bytes=8192)
+        prev_digits = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None
+        try:
+            if hasattr(sys, "set_int_max_str_digits"):
+                sys.set_int_max_str_digits(0)
+            run_stdio_server(self.server, stdin=io.BytesIO(raw_in), stdout=out, max_message_bytes=8192)
+        finally:
+            if prev_digits is not None and hasattr(sys, "set_int_max_str_digits"):
+                sys.set_int_max_str_digits(prev_digits)
         responses = [json.loads(line) for line in out.getvalue().decode("utf-8").splitlines()]
-        self.assertEqual(len(responses), 11)
-        # First 3 are protocol/parse errors (-32700 / -32600), next 7 are tool isError=True, final is ping ok!
+        self.assertEqual(len(responses), 12)
+        # First 4 are protocol/parse errors (-32700 / -32600), next 7 are tool isError=True, final is ping ok!
         self.assertEqual(responses[0]["error"]["code"], -32700)
         self.assertEqual(responses[1]["error"]["code"], -32700)
-        self.assertEqual(responses[2]["error"]["code"], -32600)
-        self.assertEqual([r["id"] for r in responses[3:]], [1, 8, 2, 3, 4, 5, 6, 7])
-        for err_resp in responses[3:10]:
+        self.assertEqual(responses[2]["error"]["code"], -32700)
+        self.assertEqual(responses[3]["error"]["code"], -32600)
+        self.assertEqual([r["id"] for r in responses[4:]], [1, 8, 2, 3, 4, 5, 6, 7])
+        for err_resp in responses[4:11]:
             self.assertTrue(err_resp["result"]["isError"], err_resp)
-        self.assertEqual(responses[10]["result"], {})
+        self.assertEqual(responses[11]["result"], {})
         self.assertEqual(self.safety.status()["total_session_actions"], 0)
         self.assertEqual(self.backend.events, [])
 
@@ -1718,9 +1979,9 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.assertEqual(fp_schema["enum"], ["background_message_only", "verify_allowlisted"])
 
     def test_win32_ctypes_structure_sizes_and_hwnd_messages(self):
-        self.assertEqual(ctypes.sizeof(BITMAPINFOHEADER), 40)
         self.assertEqual(ctypes.sizeof(MIB_TCPROW_OWNER_PID), 24)
         self.assertGreaterEqual(ctypes.sizeof(GUITHREADINFO), 48)
+        self.assertGreaterEqual(ctypes.sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION), 112)
         if os.name == "nt":
             self.assertEqual(ctypes.sizeof(MONITORINFOEXW), 104)
             wb = Win32WindowBackend(init_dpi_awareness=False)
@@ -1732,7 +1993,17 @@ class ServiceAndMcpServerTests(unittest.TestCase):
             posted.clear()
             self.assertEqual(wb.post_edit_control_chord(0x1234, "ctrl+a", target_hwnd=0x5678), "EM_SETSEL")
             self.assertEqual(wb.post_edit_control_chord(0x1234, "ctrl+z", target_hwnd=0x5678), "EM_UNDO")
-            self.assertEqual([(h, m) for h, m, _, _ in posted], [(0x5678, EM_SETSEL), (0x5678, EM_UNDO)])
+            self.assertEqual(
+                [(h, m) for h, m, _, _ in posted],
+                [(0x5678, WIN32_EDIT_CHORDS["ctrl+a"][1]), (0x5678, WIN32_EDIT_CHORDS["ctrl+z"][1])],
+            )
+            posted.clear()
+            wb.post_key(0x1234, parse_key("a"), down=True, target_hwnd=0x5678, alt_down=True)
+            wb.post_key(0x1234, parse_key("a"), down=False, target_hwnd=0x5678, alt_down=True)
+            self.assertEqual([(h, m, bool(lp & (1 << 29))) for h, m, _, lp in posted], [
+                (0x5678, WM_SYSKEYDOWN, True),
+                (0x5678, WM_SYSKEYUP, True),
+            ])
 
 
 if __name__ == "__main__":

@@ -12,10 +12,10 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, Sequence, TypeVar, runtime_checkable
 
 from .allowlist import HARNESS_PROP_NAME, HARNESS_PROP_VALUE
-from .errors import CaptureError, WindowNotFoundError
+from .errors import CaptureError, ShortcutError, WindowNotFoundError
 from .keys import (
     KeySpec,
     VK_LCONTROL,
@@ -26,6 +26,8 @@ from .keys import (
     VK_RMENU,
     VK_RSHIFT,
     VK_RWIN,
+    WIN32_EDIT_CHORDS,
+    modifier_state_vks,
 )
 from .models import (
     CapturedFrame,
@@ -38,6 +40,8 @@ from .models import (
 )
 from .png_codec import bgra_to_rgb, is_blank_black_rgb
 from .wgc_capture import capture_window_wgc, is_wgc_supported
+
+_T = TypeVar("_T")
 
 
 @runtime_checkable
@@ -118,11 +122,28 @@ class WindowBackend(Protocol):
         target_hwnd: int | None = None,
     ) -> None: ...
 
-    def post_key(self, hwnd: int, key: KeySpec, *, down: bool, target_hwnd: int | None = None) -> None: ...
+    def post_key(
+        self,
+        hwnd: int,
+        key: KeySpec,
+        *,
+        down: bool,
+        target_hwnd: int | None = None,
+        alt_down: bool = False,
+    ) -> None: ...
 
     def post_char(self, hwnd: int, ch: str, *, target_hwnd: int | None = None) -> None: ...
 
     def post_edit_control_chord(self, hwnd: int, chord_name: str, *, target_hwnd: int) -> str: ...
+
+    def run_with_target_thread_modifiers(
+        self,
+        hwnd: int,
+        target_hwnd: int,
+        expected_pid: int,
+        modifier_specs: Sequence[KeySpec],
+        action: Callable[[Callable[[], None]], _T],
+    ) -> _T: ...
 
     def supports_wgc(self) -> bool: ...
 
@@ -169,13 +190,14 @@ SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 
-# GDI / PrintWindow flags (window-scoped only; desktop BitBlt and SendInput are intentionally absent)
+# PrintWindow flags (window-scoped only; desktop BitBlt and SendInput are intentionally absent)
 PW_CLIENTONLY = 0x00000001
 PW_RENDERFULLCONTENT = 0x00000002
-BI_RGB = 0
-DIB_RGB_COLORS = 0
 WHEEL_DELTA = 120
 MAPVK_VK_TO_VSC = 0
+PM_NOREMOVE = 0x0000
+JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
 # Window messages for strictly HWND-bound delivery
 WM_KEYDOWN = 0x0100
@@ -195,10 +217,6 @@ WM_MBUTTONUP = 0x0208
 WM_MBUTTONDBLCLK = 0x0209
 WM_MOUSEWHEEL = 0x020A
 WM_MOUSEHWHEEL = 0x020E
-
-# Strictly HWND-bound, zero-clipboard Win32 Edit control messages
-EM_SETSEL = 0x00B1
-EM_UNDO = 0x00C7
 
 _PW_HELPER_SCRIPT = Path(__file__).resolve().with_name("_print_window_helper.py")
 _PW_REQ_STRUCT = struct.Struct("<QIII")
@@ -286,35 +304,39 @@ class MONITORINFOEXW(ctypes.Structure):
     ]
 
 
-class BITMAPINFOHEADER(ctypes.Structure):
+class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
     _fields_ = [
-        ("biSize", wintypes.DWORD),
-        ("biWidth", wintypes.LONG),
-        ("biHeight", wintypes.LONG),
-        ("biPlanes", wintypes.WORD),
-        ("biBitCount", wintypes.WORD),
-        ("biCompression", wintypes.DWORD),
-        ("biSizeImage", wintypes.DWORD),
-        ("biXPelsPerMeter", wintypes.LONG),
-        ("biYPelsPerMeter", wintypes.LONG),
-        ("biClrUsed", wintypes.DWORD),
-        ("biClrImportant", wintypes.DWORD),
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
     ]
 
 
-class RGBQUAD(ctypes.Structure):
+class IO_COUNTERS(ctypes.Structure):
     _fields_ = [
-        ("rgbBlue", ctypes.c_ubyte),
-        ("rgbGreen", ctypes.c_ubyte),
-        ("rgbRed", ctypes.c_ubyte),
-        ("rgbReserved", ctypes.c_ubyte),
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
     ]
 
 
-class BITMAPINFO(ctypes.Structure):
+class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     _fields_ = [
-        ("bmiHeader", BITMAPINFOHEADER),
-        ("bmiColors", RGBQUAD * 1),
+        ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
     ]
 
 
@@ -349,70 +371,196 @@ def _read_pipe_exact(stream, size: int) -> bytes:
     return b"".join(chunks)
 
 
-class _PrintWindowSubprocessWorker:
-    """Single-slot, terminable headless helper subprocess for PrintWindow.
+def _create_kill_on_close_job(kernel32) -> int:
+    """Create a Windows Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE."""
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise OSError(f"CreateJobObjectW failed (WinError {ctypes.get_last_error()})")
+    info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel32.SetInformationJobObject(
+        job,
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+    ):
+        err = ctypes.get_last_error()
+        kernel32.CloseHandle(job)
+        raise OSError(f"SetInformationJobObject(KILL_ON_JOB_CLOSE) failed (WinError {err})")
+    return int(job)
 
-    On timeout, the helper OS process is immediately killed and reaped so its
-    thread and GDI objects (HDC, HBITMAP, DIB buffer) never accumulate.
+
+class _PrintWindowSubprocessWorker:
+    """Single-slot, Job-Object-bound terminable headless helper subprocess for PrintWindow.
+
+    Every helper process is bound to a Windows Job Object with
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so abrupt MCP server termination cannot
+    leave a stalled helper alive. Process references are retained until
+    proc.poll() observes actual OS termination.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, helper_command: Sequence[str] | None = None) -> None:
         self._lock = threading.Lock()
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._in_flight = False
-
-    @property
-    def active_workers(self) -> int:
-        with self._lock:
-            return 1 if self._in_flight else 0
-
-    def _ensure_proc(self) -> subprocess.Popen[bytes]:
-        if self._proc is not None and self._proc.poll() is None:
-            return self._proc
-        self._terminate_locked()
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self._proc = subprocess.Popen(
-            [sys.executable, "-B", str(_PW_HELPER_SCRIPT)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
+        self._helper_command: list[str] = (
+            list(helper_command)
+            if helper_command is not None
+            else [sys.executable, "-B", str(_PW_HELPER_SCRIPT)]
         )
-        return self._proc
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._terminating_procs: list[subprocess.Popen[bytes]] = []
+        self._in_flight = False
+        self._job_handle: int = 0
+        self._kernel32 = None
+        if os.name == "nt":
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k.CreateJobObjectW.restype = wintypes.HANDLE
+            k.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            k.SetInformationJobObject.restype = wintypes.BOOL
+            k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k.AssignProcessToJobObject.restype = wintypes.BOOL
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.CloseHandle.restype = wintypes.BOOL
+            self._kernel32 = k
 
-    def _terminate_locked(self) -> None:
-        proc = self._proc
-        self._proc = None
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None:
-                proc.kill()
-        except OSError:
-            pass
+    def _reap_exited_locked(self) -> None:
+        if self._proc is not None and self._proc.poll() is not None:
+            self._close_pipes(self._proc)
+            self._proc = None
+        still_alive: list[subprocess.Popen[bytes]] = []
+        for proc in self._terminating_procs:
+            if proc.poll() is not None:
+                self._close_pipes(proc)
+            else:
+                still_alive.append(proc)
+        self._terminating_procs = still_alive
+
+    @staticmethod
+    def _close_pipes(proc: subprocess.Popen[bytes]) -> None:
         for pipe in (proc.stdin, proc.stdout):
             if pipe is not None:
                 try:
                     pipe.close()
                 except OSError:
                     pass
+
+    def _ensure_job_locked(self) -> int:
+        if self._kernel32 is None:
+            return 0
+        if not self._job_handle:
+            self._job_handle = _create_kill_on_close_job(self._kernel32)
+        return self._job_handle
+
+    @property
+    def active_workers(self) -> int:
+        with self._lock:
+            self._reap_exited_locked()
+            return (1 if self._in_flight else 0) + len(self._terminating_procs)
+
+    def _terminate_proc_locked(
+        self,
+        proc: subprocess.Popen[bytes],
+        *,
+        wait_timeout_s: float = 2.0,
+        reader: threading.Thread | None = None,
+    ) -> bool:
+        """Kill proc first (unblocking any reader thread on stdout), join reader, then close pipes."""
         try:
-            proc.wait(timeout=2.0)
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=wait_timeout_s)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        if reader is not None:
+            reader.join(timeout=1.0)
+        if proc.poll() is not None:
+            self._close_pipes(proc)
+            return True
+        if proc not in self._terminating_procs:
+            self._terminating_procs.append(proc)
+        return False
+
+    def _terminate_locked(self, *, reader: threading.Thread | None = None) -> None:
+        self._reap_exited_locked()
+        proc = self._proc
+        if proc is not None:
+            exited = self._terminate_proc_locked(proc, reader=reader)
+            self._proc = None
+            if not exited and proc not in self._terminating_procs:
+                self._terminating_procs.append(proc)
+        for pending in list(self._terminating_procs):
+            if self._terminate_proc_locked(pending, wait_timeout_s=0.5):
+                self._terminating_procs.remove(pending)
+
+    def _ensure_proc(self) -> subprocess.Popen[bytes]:
+        self._reap_exited_locked()
+        if self._terminating_procs:
+            raise OSError(
+                "Previous PrintWindow helper process has not confirmed exit yet; refusing to spawn another worker."
+            )
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._terminate_locked()
+        if self._terminating_procs:
+            raise OSError(
+                "Previous PrintWindow helper process has not confirmed exit yet; refusing to spawn another worker."
+            )
+        job = self._ensure_job_locked()
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            list(self._helper_command),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+        if self._kernel32 is not None and job:
+            proc_handle = int(getattr(proc, "_handle", 0) or 0)
+            if not proc_handle or not self._kernel32.AssignProcessToJobObject(job, proc_handle):
+                err = ctypes.get_last_error()
+                self._terminate_proc_locked(proc)
+                raise OSError(
+                    f"AssignProcessToJobObject failed for PrintWindow helper (WinError {err})"
+                )
+        self._proc = proc
+        return proc
 
     def close(self) -> None:
         with self._lock:
             self._terminate_locked()
+            if self._kernel32 is not None and self._job_handle:
+                # Closing the Job Object instructs the Windows kernel to terminate all job members immediately.
+                self._kernel32.CloseHandle(self._job_handle)
+                self._job_handle = 0
+                for pending in list(self._terminating_procs):
+                    try:
+                        pending.wait(timeout=1.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                self._reap_exited_locked()
             self._in_flight = False
 
     def capture(
         self, hwnd: int, width: int, height: int, flags: int, *, timeout_s: float
     ) -> tuple[bytes | None, bool]:
         with self._lock:
+            self._reap_exited_locked()
+            if self._terminating_procs:
+                return None, True
             self._in_flight = True
             try:
-                proc = self._ensure_proc()
+                try:
+                    proc = self._ensure_proc()
+                except OSError:
+                    return None, True
                 assert proc.stdin is not None and proc.stdout is not None
                 req = _PW_REQ_STRUCT.pack(int(hwnd), int(width), int(height), int(flags))
                 try:
@@ -447,9 +595,8 @@ class _PrintWindowSubprocessWorker:
                 reader = threading.Thread(target=_read_response, daemon=True)
                 reader.start()
                 if not done.wait(timeout=timeout_s):
-                    # Kill and reap the stalled worker process immediately to release GDI resources.
-                    self._terminate_locked()
-                    reader.join(timeout=1.0)
+                    # Kill the stalled worker, join reader, and retain ownership until OS termination is observed.
+                    self._terminate_locked(reader=reader)
                     return None, True
                 reader.join(timeout=0.5)
                 if proc.poll() is not None:
@@ -467,19 +614,17 @@ class Win32WindowBackend:
         *,
         init_dpi_awareness: bool = True,
         print_window_timeout_s: float = 1.5,
-        use_subprocess_print_window: bool = True,
+        print_window_helper_command: Sequence[str] | None = None,
     ) -> None:
         if os.name != "nt":
             raise RuntimeError("Win32WindowBackend is only supported on Windows.")
 
         self._print_window_timeout_s = max(0.1, float(print_window_timeout_s))
-        self._use_subprocess_print_window = bool(use_subprocess_print_window)
-        self._pw_worker = _PrintWindowSubprocessWorker()
-        self._inprocess_lock = threading.Lock()
-        self._inprocess_workers = 0
+        self._pw_worker = _PrintWindowSubprocessWorker(
+            helper_command=print_window_helper_command
+        )
         atexit.register(self.close)
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
-        self._gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         try:
             self._iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
@@ -504,7 +649,6 @@ class Win32WindowBackend:
 
     def _configure_signatures(self) -> None:
         u = self._user32
-        g = self._gdi32
         k = self._kernel32
 
         self._enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -576,16 +720,24 @@ class Win32WindowBackend:
             wintypes.UINT,
         ]
         u.MapWindowPoints.restype = ctypes.c_int
-        u.GetDC.argtypes = [wintypes.HWND]
-        u.GetDC.restype = wintypes.HDC
-        u.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
-        u.ReleaseDC.restype = ctypes.c_int
-        u.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
-        u.PrintWindow.restype = wintypes.BOOL
         u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u.PostMessageW.restype = wintypes.BOOL
         u.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
         u.MapVirtualKeyW.restype = wintypes.UINT
+        u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        u.AttachThreadInput.restype = wintypes.BOOL
+        u.GetKeyboardState.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
+        u.GetKeyboardState.restype = wintypes.BOOL
+        u.SetKeyboardState.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
+        u.SetKeyboardState.restype = wintypes.BOOL
+        u.PeekMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        u.PeekMessageW.restype = wintypes.BOOL
 
         if hasattr(u, "GetDpiForWindow"):
             u.GetDpiForWindow.argtypes = [wintypes.HWND]
@@ -597,27 +749,8 @@ class Win32WindowBackend:
             u.SetProcessDPIAware.argtypes = []
             u.SetProcessDPIAware.restype = wintypes.BOOL
 
-        g.CreateCompatibleDC.argtypes = [wintypes.HDC]
-        g.CreateCompatibleDC.restype = wintypes.HDC
-        g.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
-        g.CreateCompatibleBitmap.restype = wintypes.HBITMAP
-        g.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
-        g.SelectObject.restype = wintypes.HGDIOBJ
-        g.GetDIBits.argtypes = [
-            wintypes.HDC,
-            wintypes.HBITMAP,
-            wintypes.UINT,
-            wintypes.UINT,
-            ctypes.c_void_p,
-            ctypes.POINTER(BITMAPINFO),
-            wintypes.UINT,
-        ]
-        g.GetDIBits.restype = ctypes.c_int
-        g.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-        g.DeleteObject.restype = wintypes.BOOL
-        g.DeleteDC.argtypes = [wintypes.HDC]
-        g.DeleteDC.restype = wintypes.BOOL
-
+        k.GetCurrentThreadId.argtypes = []
+        k.GetCurrentThreadId.restype = wintypes.DWORD
         k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k.OpenProcess.restype = wintypes.HANDLE
         k.QueryFullProcessImageNameW.argtypes = [
@@ -969,9 +1102,7 @@ class Win32WindowBackend:
 
     @property
     def active_print_window_workers(self) -> int:
-        with self._inprocess_lock:
-            inproc = self._inprocess_workers
-        return self._pw_worker.active_workers + inproc
+        return self._pw_worker.active_workers
 
     def close(self) -> None:
         self._pw_worker.close()
@@ -1043,50 +1174,6 @@ class Win32WindowBackend:
     def supports_wgc(self) -> bool:
         return is_wgc_supported()
 
-    def _capture_with_dib(self, width: int, height: int, draw_fn) -> bytes | None:
-        screen_dc = self._user32.GetDC(0)
-        if not screen_dc:
-            return None
-        mem_dc = None
-        hbitmap = None
-        try:
-            mem_dc = self._gdi32.CreateCompatibleDC(screen_dc)
-            if not mem_dc:
-                return None
-            hbitmap = self._gdi32.CreateCompatibleBitmap(screen_dc, width, height)
-            if not hbitmap:
-                return None
-            old_obj = self._gdi32.SelectObject(mem_dc, hbitmap)
-            try:
-                ok = draw_fn(mem_dc)
-            finally:
-                # MSDN requires deselecting hbitmap from DC before GetDIBits.
-                self._gdi32.SelectObject(mem_dc, old_obj)
-            if not ok:
-                return None
-
-            bmi = BITMAPINFO()
-            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-            bmi.bmiHeader.biWidth = width
-            bmi.bmiHeader.biHeight = -height  # top-down DIB
-            bmi.bmiHeader.biPlanes = 1
-            bmi.bmiHeader.biBitCount = 32
-            bmi.bmiHeader.biCompression = BI_RGB
-
-            buf = (ctypes.c_ubyte * (width * height * 4))()
-            lines = self._gdi32.GetDIBits(
-                mem_dc, hbitmap, 0, height, buf, ctypes.byref(bmi), DIB_RGB_COLORS
-            )
-            if lines != height:
-                return None
-            return bytes(buf)
-        finally:
-            if hbitmap:
-                self._gdi32.DeleteObject(hbitmap)
-            if mem_dc:
-                self._gdi32.DeleteDC(mem_dc)
-            self._user32.ReleaseDC(0, screen_dc)
-
     def _is_window_responsive(self, hwnd: int, timeout_ms: int) -> bool:
         result = ULONG_PTR(0)
         ok = self._user32.SendMessageTimeoutW(
@@ -1100,50 +1187,16 @@ class Win32WindowBackend:
         )
         return bool(ok)
 
-    def _run_print_window_inprocess_bounded(
-        self, hwnd: int, width: int, height: int, flags: int
-    ) -> tuple[bytes | None, bool]:
-        """Strictly bounded (max 1 concurrent) in-process PrintWindow fallback for test overrides."""
-        with self._inprocess_lock:
-            if self._inprocess_workers >= 1:
-                return None, True
-            self._inprocess_workers += 1
-
-        result_box: list[bytes | None] = [None]
-        done = threading.Event()
-
-        def _worker() -> None:
-            try:
-                result_box[0] = self._capture_with_dib(
-                    width,
-                    height,
-                    lambda mdc: bool(self._user32.PrintWindow(hwnd, mdc, flags)),
-                )
-            finally:
-                with self._inprocess_lock:
-                    self._inprocess_workers = max(0, self._inprocess_workers - 1)
-                done.set()
-
-        thread = threading.Thread(target=_worker, daemon=True)
-        thread.start()
-        if not done.wait(timeout=self._print_window_timeout_s):
-            return None, True
-        return result_box[0], False
-
     def _run_print_window_bounded(
         self, hwnd: int, width: int, height: int, flags: int
     ) -> tuple[bytes | None, bool]:
-        """Run PrintWindow with hung-window preflight and a hard terminable wall-clock deadline."""
+        """Run PrintWindow with hung-window preflight and a Job-Object-bound terminable helper."""
         probe_ms = min(500, max(50, int(self._print_window_timeout_s * 1000)))
         if not self._is_window_responsive(hwnd, probe_ms):
             return None, True
-
-        use_subproc = self._use_subprocess_print_window and "_capture_with_dib" not in self.__dict__
-        if use_subproc:
-            return self._pw_worker.capture(
-                hwnd, width, height, flags, timeout_s=self._print_window_timeout_s
-            )
-        return self._run_print_window_inprocess_bounded(hwnd, width, height, flags)
+        return self._pw_worker.capture(
+            hwnd, width, height, flags, timeout_s=self._print_window_timeout_s
+        )
 
     def _try_print_window_client(self, record: RawWindowRecord) -> tuple[bytes | None, bool]:
         w, h = record.client_rect.width, record.client_rect.height
@@ -1411,17 +1464,27 @@ class Win32WindowBackend:
         if not self._user32.PostMessageW(target, msg, wparam, lparam):
             raise OSError(f"PostMessageW(0x{msg:04X}) failed (WinError {ctypes.get_last_error()})")
 
-    def post_key(self, hwnd: int, key: KeySpec, *, down: bool, target_hwnd: int | None = None) -> None:
+    def post_key(
+        self,
+        hwnd: int,
+        key: KeySpec,
+        *,
+        down: bool,
+        target_hwnd: int | None = None,
+        alt_down: bool = False,
+    ) -> None:
         target = target_hwnd if target_hwnd is not None else hwnd
         scan = int(self._user32.MapVirtualKeyW(key.vk, MAPVK_VK_TO_VSC)) & 0xFF
         ext_bit = (1 << 24) if key.is_extended else 0
-        is_alt = key.vk in (0x12, 0xA4, 0xA5)
+        is_alt_key = key.vk in (0x12, 0xA4, 0xA5)
+        use_sys = is_alt_key or alt_down
+        alt_bit = (1 << 29) if alt_down else 0
         if down:
-            msg = WM_SYSKEYDOWN if is_alt else WM_KEYDOWN
-            lparam = 1 | (scan << 16) | ext_bit
+            msg = WM_SYSKEYDOWN if use_sys else WM_KEYDOWN
+            lparam = 1 | (scan << 16) | ext_bit | alt_bit
         else:
-            msg = WM_SYSKEYUP if is_alt else WM_KEYUP
-            lparam = 1 | (scan << 16) | ext_bit | (1 << 30) | (1 << 31)
+            msg = WM_SYSKEYUP if use_sys else WM_KEYUP
+            lparam = 1 | (scan << 16) | ext_bit | alt_bit | (1 << 30) | (1 << 31)
         if not self._user32.PostMessageW(target, msg, key.vk, lparam):
             raise OSError(f"PostMessageW(0x{msg:04X}) failed (WinError {ctypes.get_last_error()})")
 
@@ -1434,15 +1497,141 @@ class Win32WindowBackend:
                 raise OSError(f"PostMessageW(WM_CHAR) failed (WinError {ctypes.get_last_error()})")
 
     def post_edit_control_chord(self, hwnd: int, chord_name: str, *, target_hwnd: int) -> str:
-        """Deliver strictly HWND-bound, zero-clipboard Edit control messages (EM_SETSEL / EM_UNDO)."""
+        """Deliver strictly HWND-bound, zero-clipboard Edit control messages from WIN32_EDIT_CHORDS."""
         target = target_hwnd if target_hwnd else hwnd
         key = chord_name.strip().lower()
-        if key == "ctrl+a":
-            if not self._user32.PostMessageW(target, EM_SETSEL, 0, -1):
-                raise OSError(f"PostMessageW(EM_SETSEL) failed (WinError {ctypes.get_last_error()})")
-            return "EM_SETSEL"
-        if key == "ctrl+z":
-            if not self._user32.PostMessageW(target, EM_UNDO, 0, 0):
-                raise OSError(f"PostMessageW(EM_UNDO) failed (WinError {ctypes.get_last_error()})")
-            return "EM_UNDO"
-        raise ValueError(f"Unsupported Win32 Edit control chord '{chord_name}'")
+        entry = WIN32_EDIT_CHORDS.get(key)
+        if entry is None:
+            raise ValueError(f"Unsupported Win32 Edit control chord '{chord_name}'")
+        msg_name, msg_id, wparam, lparam = entry
+        if not self._user32.PostMessageW(target, msg_id, wparam, lparam):
+            raise OSError(f"PostMessageW({msg_name}) failed (WinError {ctypes.get_last_error()})")
+        return msg_name
+
+    def run_with_target_thread_modifiers(
+        self,
+        hwnd: int,
+        target_hwnd: int,
+        expected_pid: int,
+        modifier_specs: Sequence[KeySpec],
+        action: Callable[[Callable[[], None]], _T],
+    ) -> _T:
+        """Execute a modifier chord with AttachThreadInput + SetKeyboardState scoped strictly to target_hwnd's thread.
+
+        Runs on a dedicated short-lived windowless worker thread so the MCP server
+        main thread is never attached, preflights target responsiveness first, raises
+        only missing modifier bits in the target thread's synchronous GetKeyState
+        table (never global SendInput or GetAsyncKeyState), and unconditionally
+        clears only the raised bits and detaches in finally.
+        """
+        probe_ms = min(500, max(50, int(self._print_window_timeout_s * 1000)))
+        if not self.is_descendant_or_self(hwnd, target_hwnd, expected_pid=expected_pid):
+            raise ShortcutError(
+                f"Target control 0x{target_hwnd:08X} is not a same-PID descendant of allowlisted window 0x{hwnd:08X}.",
+                code="CHILD_TARGET_LOST",
+                details={"hwnd_hex": f"0x{hwnd:08X}", "target_hwnd_hex": f"0x{target_hwnd:08X}"},
+            )
+        pid_dword = wintypes.DWORD(0)
+        target_tid = int(self._user32.GetWindowThreadProcessId(target_hwnd, ctypes.byref(pid_dword)) or 0)
+        if target_tid <= 0 or int(pid_dword.value) != int(expected_pid):
+            raise ShortcutError(
+                f"Target control 0x{target_hwnd:08X} does not belong to expected PID {expected_pid}.",
+                code="CHILD_TARGET_LOST",
+                details={"target_hwnd_hex": f"0x{target_hwnd:08X}", "expected_pid": expected_pid},
+            )
+        if not self._is_window_responsive(target_hwnd, probe_ms):
+            raise ShortcutError(
+                f"Target window thread (HWND 0x{target_hwnd:08X}) is unresponsive; refusing thread-scoped chord delivery.",
+                code="TARGET_UNRESPONSIVE",
+                details={"target_hwnd_hex": f"0x{target_hwnd:08X}", "timeout_ms": probe_ms},
+            )
+
+        mod_vks: list[int] = []
+        seen_vks: set[int] = set()
+        for spec in modifier_specs:
+            for vk in modifier_state_vks(spec):
+                if 0 <= vk < 256 and vk not in seen_vks:
+                    seen_vks.add(vk)
+                    mod_vks.append(vk)
+
+        result_box: list[_T] = []
+        error_box: list[BaseException] = []
+
+        def _worker() -> None:
+            msg = wintypes.MSG()
+            self._user32.PeekMessageW(ctypes.byref(msg), 0, 0, 0, PM_NOREMOVE)
+            worker_tid = int(self._kernel32.GetCurrentThreadId() or 0)
+            if worker_tid <= 0 or worker_tid == target_tid:
+                error_box.append(
+                    ShortcutError(
+                        "Cannot attach a thread to itself for thread-scoped modifier delivery.",
+                        code="MODIFIER_CHORD_DELIVERY_FAILED",
+                    )
+                )
+                return
+            if not self._user32.AttachThreadInput(worker_tid, target_tid, True):
+                err = ctypes.get_last_error()
+                error_box.append(
+                    ShortcutError(
+                        f"AttachThreadInput to allowlisted window thread failed (WinError {err}); "
+                        "target may run at a higher integrity level (UIPI) or lack an input queue.",
+                        code="MODIFIER_CHORD_DELIVERY_FAILED",
+                        details={"target_hwnd_hex": f"0x{target_hwnd:08X}", "win_error": err},
+                    )
+                )
+                return
+
+            raised_vks: list[int] = []
+            cleared = [False]
+            attached_at = time.monotonic()
+
+            def _clear_modifiers(*, settle: bool = False) -> None:
+                if cleared[0]:
+                    return
+                cleared[0] = True
+                if settle:
+                    elapsed = time.monotonic() - attached_at
+                    if elapsed < 0.015:
+                        time.sleep(0.015 - elapsed)
+                if raised_vks:
+                    cur_state = (ctypes.c_ubyte * 256)()
+                    if self._user32.GetKeyboardState(cur_state):
+                        for vk in raised_vks:
+                            cur_state[vk] &= 0x7F
+                        self._user32.SetKeyboardState(cur_state)
+
+            try:
+                state = (ctypes.c_ubyte * 256)()
+                if not self._user32.GetKeyboardState(state):
+                    err = ctypes.get_last_error()
+                    raise ShortcutError(
+                        f"GetKeyboardState failed on attached allowlisted thread (WinError {err}).",
+                        code="MODIFIER_CHORD_DELIVERY_FAILED",
+                        details={"win_error": err},
+                    )
+                for vk in mod_vks:
+                    if not (state[vk] & 0x80):
+                        state[vk] |= 0x80
+                        raised_vks.append(vk)
+                if raised_vks and not self._user32.SetKeyboardState(state):
+                    err = ctypes.get_last_error()
+                    raised_vks.clear()
+                    raise ShortcutError(
+                        f"SetKeyboardState failed on attached allowlisted thread (WinError {err}).",
+                        code="MODIFIER_CHORD_DELIVERY_FAILED",
+                        details={"win_error": err},
+                    )
+                res = action(lambda: _clear_modifiers(settle=True))
+                result_box.append(res)
+            except BaseException as exc:
+                error_box.append(exc)
+            finally:
+                _clear_modifiers(settle=False)
+                self._user32.AttachThreadInput(worker_tid, target_tid, False)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        thread.join()
+        if error_box:
+            raise error_box[0]
+        return result_box[0]
