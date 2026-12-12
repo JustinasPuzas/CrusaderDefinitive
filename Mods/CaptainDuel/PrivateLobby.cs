@@ -30,8 +30,8 @@ internal sealed class PrivateLobby : IDisposable
     private static readonly byte[] ServerAuthLabel = Encoding.ASCII.GetBytes("CaptainDuel-Auth-Server-v1");
     private static readonly byte[] HostToGuestKeyLabel = Encoding.ASCII.GetBytes("CaptainDuel-Frame-HostToGuest-v1");
     private static readonly byte[] GuestToHostKeyLabel = Encoding.ASCII.GetBytes("CaptainDuel-Frame-GuestToHost-v1");
-    private static readonly byte[] HostCommitToken = Encoding.ASCII.GetBytes("CD-COMMIT-v1");
-    private static readonly byte[] GuestCommitToken = Encoding.ASCII.GetBytes("CD-GUEST-COMMIT-v1");
+    private static readonly byte[] GuestReadyToken = Encoding.ASCII.GetBytes("CD-GUEST-READY-v1");
+    private static readonly byte[] HostAcceptToken = Encoding.ASCII.GetBytes("CD-HOST-ACCEPT-v1");
     private static readonly byte[] RejectPacket = new byte[] { 0 };
 
     private sealed class PeerThrottle
@@ -81,10 +81,9 @@ internal sealed class PrivateLobby : IDisposable
     internal Action BeforeSendClientAuth { get; set; }
     internal Action BeforeSendServerAck { get; set; }
     internal Action BeforeFinalHandoff { get; set; }
-    internal Action<DuelWire> BeforeSendHostCommit { get; set; }
-    internal Action AfterSendHostCommit { get; set; }
-    internal Action<DuelWire> BeforeSendGuestCommit { get; set; }
-    internal Action AfterSendGuestCommit { get; set; }
+    internal Action<DuelWire> BeforeSendGuestReady { get; set; }
+    internal Action<DuelWire> BeforeSendHostAccept { get; set; }
+    internal Action AfterSendHostAccept { get; set; }
     internal Action<int> OnHandshakeSendTimeout { get; set; }
 
     internal IPEndPoint BoundEndPoint { get { lock(gate) { return boundEndPoint; } } }
@@ -256,7 +255,7 @@ internal sealed class PrivateLobby : IDisposable
         return packet;
     }
 
-    private byte[] ReadExactWithDeadline(DuelWire wire,int count,long startMs)
+    private byte[] ReadExactWithDeadline(DuelWire wire,int count,long startMs,bool enforcePostReadDeadline=true)
     {
         if(count<0) throw new ArgumentOutOfRangeException("count");
         var buffer=new byte[count];
@@ -273,7 +272,7 @@ internal sealed class PrivateLobby : IDisposable
         } finally {
             wire.SetReadGuard(null);
         }
-        RemainingDeadlineMs(startMs);
+        if(enforcePostReadDeadline) RemainingDeadlineMs(startMs);
         return buffer;
     }
 
@@ -568,6 +567,7 @@ internal sealed class PrivateLobby : IDisposable
             accepted=Handshake(client,out recordFailure);
         }
         catch(IOException) { }
+        catch(InvalidDataException) { }
         catch(SocketException) { }
         catch(ObjectDisposedException) { }
         catch(InvalidOperationException) { }
@@ -756,20 +756,21 @@ internal sealed class PrivateLobby : IDisposable
                 WriteBytesWithDeadline(wire,handshakeStartMs,PackServerAck(serverProof));
                 wire.EnableAuthentication(hostToGuestKey,guestToHostKey);
 
+                // Keep reservedClient and keep the listener active while awaiting the guest's
+                // authenticated GuestReadyToken (seq 0 under guestToHostKey) and through the
+                // authoritative HostAcceptToken send (seq 0 under hostToGuestKey). If the guest
+                // expires, drops, or sends an invalid frame, or if the host expires/fails before
+                // inner.Write(HostAcceptToken), neither endpoint publishes Ready and the host
+                // releases reservedClient, updates Status, and stays open for retry.
+                byte[] guestReady=ReadExactWithDeadline(wire,GuestReadyToken.Length,handshakeStartMs);
+                if(!DuelWire.ConstantTimeEquals(guestReady,GuestReadyToken)) return false;
+
                 var handoffHook=BeforeFinalHandoff;
                 if(handoffHook!=null) handoffHook();
 
-                // Keep reservedClient and keep the listener active through HostCommit send AND
-                // while awaiting the guest's authenticated GuestCommitToken (seq 0 under
-                // guestToHostKey). If the guest expires or drops before confirming, the host
-                // never retires the listener, releases reservedClient, reports the incomplete
-                // handshake in Status, and remains open for retry.
-                SendAuthenticatedCommit(wire,client,handshakeStartMs,HostCommitToken,BeforeSendHostCommit);
-                var afterCommitHook=AfterSendHostCommit;
-                if(afterCommitHook!=null) afterCommitHook();
-
-                byte[] guestCommit=ReadExactWithDeadline(wire,GuestCommitToken.Length,handshakeStartMs);
-                if(!DuelWire.ConstantTimeEquals(guestCommit,GuestCommitToken)) return false;
+                SendAuthenticatedCommit(wire,client,handshakeStartMs,HostAcceptToken,BeforeSendHostAccept);
+                var afterAcceptHook=AfterSendHostAccept;
+                if(afterAcceptHook!=null) afterAcceptHook();
             } else {
                 int hostProtocol=ReadInt32WithDeadline(wire,handshakeStartMs);
                 byte hostVersion=ReadByteWithDeadline(wire,handshakeStartMs);
@@ -796,34 +797,27 @@ internal sealed class PrivateLobby : IDisposable
                     secret,GuestToHostKeyLabel,TeamMatch.Protocol,HandshakeVersion,mapHash,hostNonce,guestNonce);
                 wire.EnableAuthentication(guestToHostKey,hostToGuestKey);
 
-                // Guest must authenticate the host's commitment frame (seq 0 under hostToGuestKey),
-                // verify its remaining deadline after ownership checks right before inner.Write,
-                // and emit GuestCommitToken (seq 0 under guestToHostKey) before publishing Ready.
-                byte[] commit=ReadExactWithDeadline(wire,HostCommitToken.Length,handshakeStartMs);
-                if(!DuelWire.ConstantTimeEquals(commit,HostCommitToken)) return false;
-
                 var handoffHook=BeforeFinalHandoff;
                 if(handoffHook!=null) handoffHook();
 
-                SendAuthenticatedCommit(wire,client,handshakeStartMs,GuestCommitToken,BeforeSendGuestCommit);
-                var afterGuestCommitHook=AfterSendGuestCommit;
-                if(afterGuestCommitHook!=null) afterGuestCommitHook();
+                // Guest confirms readiness within its own deadline (recomputed after lock(gate)
+                // right before inner.Write), then remains provisional (Ready == false, no wire
+                // available to Take()) until receiving and authenticating the host's authoritative
+                // HostAcceptToken (seq 0 under hostToGuestKey).
+                SendAuthenticatedCommit(wire,client,handshakeStartMs,GuestReadyToken,BeforeSendGuestReady);
+
+                byte[] hostAccept=ReadExactWithDeadline(wire,HostAcceptToken.Length,handshakeStartMs,false);
+                if(!DuelWire.ConstantTimeEquals(hostAccept,HostAcceptToken)) return false;
             }
 
             lock(gate) {
                 if(Closed || Ready || (IsHost && !ReferenceEquals(reservedClient,client))) {
                     return false;
                 }
-                // On the host, enforce the elapsed deadline right up to publication: if the host
-                // clock expired before committing, fail closed without retiring the listener so
-                // the guest sees EOF immediately and the host stays open for retry.
-                // On the guest, inner.Write(GuestCommitToken) has already succeeded under the
-                // remaining-budget SendTimeout enforced right before inner.Write (after gate check),
-                // so completing handoff (unless externally Closed) stays mutually consistent with
-                // an accepting host rather than stranding the host after GuestCommitToken is sent.
-                if(IsHost && GetElapsedMs()-handshakeStartMs>=handshakeDeadlineMs) {
-                    throw new IOException("Lobby handshake deadline exceeded.");
-                }
+                // Authoritative host acceptance occurs when inner.Write(HostAcceptToken) succeeds
+                // under the remaining-budget SendTimeout recomputed after lock(gate). Once that
+                // frame is written (on host) and authenticated (on guest), completing handoff unless
+                // externally Closed keeps both endpoints consistent without stranding either peer.
                 if(IsHost) reservedClient=null;
                 wire.Timeout(30000);
                 wire.SetSendTimeout(8000);

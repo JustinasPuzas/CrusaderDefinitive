@@ -123,7 +123,7 @@ internal sealed class DuelFrameStream : Stream
         writeLen = 0;
     }
 
-    private bool ReadExactOrEof(Stream stream, byte[] buffer, int offset, int count)
+    private bool ReadExactCore(Stream stream, byte[] buffer, int offset, int count, bool allowCleanEof)
     {
         int read = 0;
         while (read < count)
@@ -133,7 +133,7 @@ internal sealed class DuelFrameStream : Stream
             int n = stream.Read(buffer, offset + read, count - read);
             if (n <= 0)
             {
-                if (read == 0) return false;
+                if (allowCleanEof && read == 0) return false;
                 throw new EndOfStreamException("Truncated authenticated wire frame.");
             }
             read += n;
@@ -141,28 +141,15 @@ internal sealed class DuelFrameStream : Stream
         return true;
     }
 
-    private void ReadExact(Stream stream, byte[] buffer, int offset, int count)
-    {
-        int read = 0;
-        while (read < count)
-        {
-            Action beforeRead = BeforeInnerRead;
-            if (beforeRead != null) beforeRead();
-            int n = stream.Read(buffer, offset + read, count - read);
-            if (n <= 0) throw new EndOfStreamException("Truncated authenticated wire frame.");
-            read += n;
-        }
-    }
-
     private bool ReadNextFrame()
     {
-        if (!ReadExactOrEof(inner, lenHeader, 0, 4)) return false;
+        if (!ReadExactCore(inner, lenHeader, 0, 4, true)) return false;
         int frameLen = ReadInt32LE(lenHeader, 0);
         if (frameLen <= 0 || frameLen > MaxFramePayload)
             throw new InvalidDataException("Invalid authenticated wire frame size.");
         if (recvSeq == ulong.MaxValue) throw new IOException("Authenticated wire frame sequence exhausted.");
-        ReadExact(inner, readBuf, 0, frameLen);
-        ReadExact(inner, recvTag, 0, MacSize);
+        ReadExactCore(inner, readBuf, 0, frameLen, false);
+        ReadExactCore(inner, recvTag, 0, MacSize, false);
         byte[] expected = ComputeFrameTag(recvMac, recvMacHeader, recvSeq, readBuf, 0, frameLen);
         if (!DuelWire.ConstantTimeEquals(expected, recvTag))
             throw new InvalidDataException("Authenticated wire frame failed HMAC verification.");
