@@ -255,6 +255,7 @@ internal sealed class DuelWire : IDisposable
     internal const int MacSize = DuelFrameStream.MacSize;
     internal const int MaxFramePayload = DuelFrameStream.MaxFramePayload;
     private readonly TcpClient client;
+    private readonly Socket socket;
     private readonly DuelFrameStream frameStream;
     internal readonly BinaryReader Input;
     internal readonly BinaryWriter Output;
@@ -288,9 +289,13 @@ internal sealed class DuelWire : IDisposable
 
     internal DuelWire(TcpClient client)
     {
+        if (client == null) throw new ArgumentNullException("client");
+        Socket raw = client.Client;
+        if (raw == null) throw new ObjectDisposedException("TcpClient");
         this.client = client;
-        client.NoDelay = true;
-        client.SendTimeout = 8000;
+        this.socket = raw;
+        raw.NoDelay = true;
+        raw.SendTimeout = 8000;
         frameStream = new DuelFrameStream(client.GetStream());
         Input = new BinaryReader(frameStream);
         Output = new BinaryWriter(frameStream);
@@ -307,7 +312,9 @@ internal sealed class DuelWire : IDisposable
     {
         frameStream.BeforeInnerWrite = beforeWrite;
     }
-    internal void Timeout(int milliseconds) { client.ReceiveTimeout = milliseconds; }
+    internal void Timeout(int milliseconds) { socket.ReceiveTimeout = milliseconds; }
+    internal void SetSendTimeout(int milliseconds) { socket.SendTimeout = milliseconds; }
+    internal void ShutdownSend() { socket.Shutdown(SocketShutdown.Send); }
     internal void WriteBlock(byte[] bytes)
     {
         if (bytes == null) throw new ArgumentNullException("bytes");
