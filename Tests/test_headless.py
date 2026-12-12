@@ -44,7 +44,7 @@ class HeadlessTests(unittest.TestCase):
                     self.assertEqual(slot.env["FRONTIER_TEAM_RULES"], "default=local")
                     for key in ("TMP", "TEMP", "TMPDIR", "CAPTAIN_ADVISER_DIR"):
                         directory = Path(slot.env[key])
-                        self.assertTrue(directory.is_dir() and directory.is_relative_to(slot.work))
+                        self.assertTrue(directory.is_dir() and slot.work in directory.parents)
                 self.assertEqual(os.environ["FRONTIER_SESSION"], "parent")
                 self.assertEqual(os.environ["FRONTIER_REPLAY_DIR"], "shared")
         self.assertFalse(first.work.exists())
@@ -56,22 +56,62 @@ class HeadlessTests(unittest.TestCase):
                 slot.run(["unused"], timeout=1)
             start.assert_not_called()
 
-    def test_peers_inherit_identical_session_and_hidden_tree_cleanup(self):
+    def test_peers_inherit_identical_session(self):
         with headless.temporary_slot() as slot, patch.object(headless, "available_bytes", return_value=2684354560):
             command = [sys.executable, "-c", "import os;print(os.environ['FRONTIER_SESSION'])"]
             for _ in range(2):
                 result = slot.run(command, timeout=10)
                 self.assertEqual(result.stdout.strip(), slot.env["FRONTIER_SESSION"])
-            with patch.object(subprocess, "Popen") as start, patch.object(subprocess, "run") as cleanup:
-                child = start.return_value
-                child.pid = 42
-                child.poll.return_value = None
-                child.communicate.side_effect = subprocess.TimeoutExpired(command, 1)
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    slot.run(command, timeout=1)
-                self.assertEqual(start.call_args.kwargs["creationflags"], headless.NO_WINDOW)
-                self.assertEqual(cleanup.call_args.args[0], ["taskkill", "/PID", "42", "/T", "/F"])
-                self.assertEqual(cleanup.call_args.kwargs["creationflags"], headless.NO_WINDOW)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job lifetime")
+    def test_root_exit_cleans_up_descendants_with_pipes_and_log_files(self):
+        worker = ("import pathlib,time; lock=open('busy','w'); pathlib.Path('ready').touch(); "
+                  "time.sleep(8); pathlib.Path('orphan').touch()")
+        launcher = f"""import pathlib,subprocess,sys,time
+subprocess.Popen([sys.executable, '-B', '-c', {worker!r}], creationflags=subprocess.CREATE_NO_WINDOW)
+while not pathlib.Path('ready').exists(): time.sleep(0.01)
+sys.exit(3)
+"""
+        for piped, timeout in ((False, False), (True, False), (True, True)):
+            with self.subTest(piped=piped, timeout=timeout), headless.temporary_slot() as slot, \
+                    (slot.work / "log").open("wb") as log:
+                if timeout:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        slot.run([sys.executable, "-B", "-c", launcher.replace("sys.exit(3)", "time.sleep(8)")],
+                                 timeout=2)
+                else:
+                    result = slot.run([sys.executable, "-B", "-c", launcher], timeout=5,
+                                      stdout=subprocess.PIPE if piped else log, stderr=subprocess.STDOUT)
+                    self.assertEqual(result.returncode, 3)
+                self.assertTrue((slot.work / "ready").exists())
+                # Windows refuses to delete this file while the grandchild holds it.
+                (slot.work / "busy").unlink()
+                self.assertFalse((slot.work / "orphan").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows job lifetime")
+    def test_interrupt_during_captain_output_releases_scratch(self):
+        native = self.root / (GAME_NAME + "_Data/Plugins/x86_64/CrusaderDE.dll")
+        native.parent.mkdir(parents=True)
+        native.touch()
+        compile_hidden = headless.compile_hidden
+        def fake_build(command):
+            exe = Path(next(arg[5:] for arg in command if arg.startswith("/out:")))
+            source = exe.with_suffix(".cs")
+            source.write_text('''class Worker {
+                static void Main() {
+                    System.Console.WriteLine("ready");
+                    System.Threading.Thread.Sleep(2500);
+                    System.IO.File.WriteAllText(@"''' + str(self.root / "orphan") + '''", "done");
+                }
+            }''')
+            compile_hidden([command[0], "/nologo", "/out:" + str(exe), str(source)])
+        with patch.object(play, "NATIVE_SHA256", hashlib.sha256(b"").hexdigest()), \
+                patch.object(headless, "compile_hidden", side_effect=fake_build), \
+                patch.object(sys, "argv", ["play", "--game", str(self.root)]), \
+                patch.object(play, "print", side_effect=KeyboardInterrupt, create=True), \
+                self.assertRaises(KeyboardInterrupt):
+            play.main()
+        self.assertFalse((self.root / "orphan").exists())
 
     def test_build_cache_reuses_bytes_across_slots_and_invalidates_inputs(self):
         compiler, source, ref = [self.root / name for name in ("csc.exe", "source.cs", "ref.dll")]

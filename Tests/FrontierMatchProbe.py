@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = Path(__file__).resolve()
+ROOT = SCRIPT.parents[1]
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 
@@ -23,7 +24,7 @@ def source_hashes():
     for folder in ("Mods/CaptainDuel", "Mods/PlayerSkirmish", "Mods/MarchMarshal"):
         sources.extend((ROOT / folder).glob("*.cs"))
     sources.extend((ROOT / "Mods/CaptainDuel/setup.py", ROOT / "Shared/headless.py",
-                    Path(__file__), Path(__file__).with_suffix(".cs")))
+                    SCRIPT, SCRIPT.with_suffix(".cs")))
     return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(set(sources))}
 
@@ -62,7 +63,7 @@ def main():
     helper = stage / "CaptainPeer.exe"
     assert helper.read_bytes() == files["game", (PLUGIN / "CaptainPeer.exe").as_posix()]
     refs = [framework / "System.Web.Extensions.dll"] + [data / "Managed" / (n + ".dll") for n in MANAGED]
-    sources = [Path(__file__).with_suffix(".cs"), *api_sources(online=True)]
+    sources = [SCRIPT.with_suffix(".cs"), *api_sources(online=True)]
     sources.extend(ROOT / "Mods/CaptainDuel" / (n + ".cs")
                    for n in ("DuelWire", "DuelState", "TeamMatch", "SkirmishRoster", "LobbyFrames"))
     probe = stage / "FrontierMatchProbe.exe"

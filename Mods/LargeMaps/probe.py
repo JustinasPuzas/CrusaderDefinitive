@@ -8,7 +8,11 @@ import sys
 import tempfile
 import shutil
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+HERE = Path(__file__).resolve().parent
+# Embedded Python may omit the script directory needed by wide_path and its siblings.
+if __name__ == "__main__":
+    sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1]))
 from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, find_game, framework_dir
 from Shared import headless
 
@@ -21,7 +25,7 @@ def wide_environment():
 
 def compile_engine(data, work, expanded=False, navigation=False, window=False, width=1600, cache=None,
                    *, slot=None, lockstep=False):
-    here = Path(__file__).resolve().parent
+    here = HERE
     sources = ["EditorProbe.cs", "EditorRoundTrip.cs", "TerrainDocument.cs", "NativeMapSession.cs",
                "NativeWidthProbe.cs", "WideSaveProbe.cs", "WideMapSections.cs", "WideMatchProbe.cs"]
     exe = work / "EditorProbe.exe"

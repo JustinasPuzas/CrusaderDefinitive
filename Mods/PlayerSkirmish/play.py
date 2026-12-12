@@ -99,8 +99,7 @@ def main():
             returncode = subprocess.run(command, cwd=work, env=environment, creationflags=0).returncode
         else:
             # Keep live advice and progress visible when the child has no console.
-            with subprocess.Popen(command, cwd=work, env=environment, creationflags=headless.NO_WINDOW,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace") as child:
+            with headless.hidden_process(command, cwd=work, env=environment, stderr=subprocess.STDOUT) as child:
                 for line in child.stdout:
                     print(line, end="", flush=True)
                 returncode = child.wait()

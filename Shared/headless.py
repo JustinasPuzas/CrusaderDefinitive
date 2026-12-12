@@ -8,13 +8,136 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
+import threading
 import uuid
 
 
 ROOT = Path(r"D:\CrusaderHeadless")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 RAM_FLOOR = 5 * 1024**3 // 2
+
+
+# Popen does not expose a primary thread handle to resume a suspended process.
+# Gate the launch on a private pipe instead. No target code runs until the
+# waiting Python process is in the job, so even its first child is accounted for.
+_LAUNCH = """
+import subprocess, sys, time
+if sys.stdin.buffer.readline().strip() != b'go':
+    sys.exit(1)
+with subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL,
+                      creationflags=subprocess.CREATE_NO_WINDOW) as target:
+    start = time.monotonic_ns()
+    code = target.wait()
+    end = time.monotonic_ns()
+if sys.argv[1]:
+    with open(sys.argv[1], 'x') as timings:
+        print(start, end, file=timings)
+sys.exit(code)
+"""
+
+
+@contextmanager
+def _windows_job():
+    from ctypes import wintypes as w
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("times", ctypes.c_int64 * 2), ("flags", w.DWORD),
+                    ("working_set", ctypes.c_size_t * 2), ("process_limit", w.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD)]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("basic", BasicLimits), ("io", ctypes.c_uint64 * 6),
+                    ("memory", ctypes.c_size_t * 4)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    job = w.HANDLE(kernel.CreateJobObjectW(None, None))
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        yield kernel, job
+    finally:
+        kernel.CloseHandle(job)
+
+
+def _stop_members(kernel, job):
+    # A terminated process can leave the job's active count before its image
+    # and working directory are unlocked. Wait on the process handles themselves.
+    from ctypes import wintypes as w
+    kernel.OpenProcess.restype = w.HANDLE
+    handles = []
+    try:
+        capacity = 16
+        while True:
+            class Members(ctypes.Structure):
+                _fields_ = [("assigned", w.DWORD), ("count", w.DWORD), ("pids", ctypes.c_size_t * capacity)]
+            members = Members()
+            if kernel.QueryInformationJobObject(job, 3, ctypes.byref(members), ctypes.sizeof(members), None):
+                break
+            if ctypes.get_last_error() != 234:  # ERROR_MORE_DATA
+                raise ctypes.WinError(ctypes.get_last_error())
+            capacity *= 2
+        for pid in members.pids[:members.count]:
+            handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+            if handle:
+                handles.append(w.HANDLE(handle))
+        if not kernel.TerminateJobObject(job, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+        for handle in handles:
+            if kernel.WaitForSingleObject(handle, 10000) != 0:
+                raise TimeoutError("Hidden process tree did not exit.")
+    finally:
+        for handle in handles:
+            kernel.CloseHandle(handle)
+
+
+@contextmanager
+def hidden_process(command, *, cwd, env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timings=""):
+    """Keep the entire hidden tree bounded by this context, even with inherited pipes."""
+    options = dict(cwd=cwd, env=env, creationflags=NO_WINDOW, stdout=stdout, stderr=stderr,
+                   text=True, errors="replace")
+    if os.name != "nt":
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, **options) as child:
+            try:
+                yield child
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        return
+
+    with _windows_job() as (kernel, job):
+        launch = [sys.executable, "-I", "-S", "-B", "-c", _LAUNCH, str(timings), *command]
+        with subprocess.Popen(launch, stdin=subprocess.PIPE, **options) as child:
+            errors = []
+            def reap_tree():
+                # communicate() can still be waiting for EOF after the root is gone.
+                child.wait()
+                try:
+                    _stop_members(kernel, job)
+                except OSError as error:
+                    errors.append(error)
+                    kernel.TerminateJobObject(job, 1)
+
+            monitor = threading.Thread(target=reap_tree, daemon=True)
+            try:
+                if not kernel.AssignProcessToJobObject(job, ctypes.c_void_p(int(child._handle))):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                monitor.start()
+                child.stdin.write("go\n")
+                child.stdin.close()
+                child.stdin = None
+                yield child
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                if monitor.ident is not None:
+                    monitor.join()
+                if errors:
+                    raise errors[0]
 
 
 def on_d(path):
@@ -63,7 +186,7 @@ def _build_key(command):
         elif arg.startswith("/") and not arg.startswith("/r:") and "/" not in arg[1:]:
             value = arg
         else:
-            path = Path(arg.removeprefix("/r:"))
+            path = Path(arg[3:] if arg.startswith("/r:") else arg)
             value = path.name + ":" + hashlib.sha256(path.read_bytes()).hexdigest()
         digest.update(value.encode("utf-8") + b"\0")
     return digest.hexdigest()
@@ -113,22 +236,14 @@ class Slot:
     def run(self, command, *, timeout, cwd=None, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
         if available_bytes() < RAM_FLOOR:
             raise RuntimeError("Headless slot requires at least 2.5 GiB of free physical RAM.")
-        child = subprocess.Popen(command, cwd=cwd or self.work, env=self.env, creationflags=NO_WINDOW,
-                                 stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                                 text=True, errors="replace")
-        start = time.monotonic_ns()
-        try:
+        # Measure just the target lifetime, excluding gate startup and job cleanup.
+        timings = ""
+        if os.name == "nt" and self.env.get("CRUSADER_SLOT_TIMINGS") == "1":
+            timings = self.work / "temp" / (uuid.uuid4().hex + ".times")
+        with hidden_process(command, cwd=cwd or self.work, env=self.env, stdout=stdout, stderr=stderr,
+                            timings=timings) as child:
             out, err = child.communicate(timeout=timeout)
-        except BaseException:
-            if child.poll() is None:
-                try:
-                    subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"], env=self.env,
-                                   creationflags=NO_WINDOW, capture_output=True, timeout=15, check=True)
-                finally:
-                    if child.poll() is None:
-                        child.kill()
-                    child.wait(timeout=10)
-            raise
-        if self.env.get("CRUSADER_SLOT_TIMINGS") == "1":
-            print("slot-time", Path(command[0]).name, start, time.monotonic_ns(), flush=True)
+        if timings and timings.exists():
+            print("slot-time", Path(command[0]).name, timings.read_text().strip(), flush=True)
+            timings.unlink()
         return subprocess.CompletedProcess(command, child.returncode, out, err)

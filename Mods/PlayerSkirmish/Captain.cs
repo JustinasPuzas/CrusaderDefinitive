@@ -368,6 +368,9 @@ public sealed unsafe partial class Captain
     }
     public void Step(int tick, E.PlayStateReturnData* hud, Battlefield board, int* selected)
     {
+#if HEADLESS_LOCKSTEP
+        FlushFrontierWalls(tick);
+#endif
         ObserveCopperRecruitPlacement(hud,board);
         if(frontierName!=null) {
             ObserveReplayEconomy(hud);

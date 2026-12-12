@@ -28,6 +28,12 @@ def _run(command, **kwargs):
 
 class EnclosureSyncTest(unittest.TestCase):
     def test_shared_blueprint_and_peer_adoption(self):
+        self.check_enclosure(False)
+
+    def test_lockstep_publication_order_with_close_allies(self):
+        self.check_enclosure(True)
+
+    def check_enclosure(self, lockstep):
         data = find_game() / (GAME_NAME + "_Data")
         if not (data / "Managed/Assembly-CSharp.dll").is_file():
             self.skipTest("Crusader DE game assemblies are unavailable")
@@ -41,5 +47,6 @@ class EnclosureSyncTest(unittest.TestCase):
             sources.extend(path for path in (ROOT / "Mods/PlayerSkirmish").glob("*.cs") if path.name != "Match.cs")
             sources.append(Path(__file__).with_name("EnclosureSyncProbe.cs"))
             _run([str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(exe),
+                  *(["/define:HEADLESS_LOCKSTEP"] if lockstep else []),
                   *["/r:" + str(path) for path in refs], *map(str, sources)])
             _run([str(exe), str(data), str(folder)], cwd=folder, timeout=30)

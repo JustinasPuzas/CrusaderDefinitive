@@ -35,11 +35,40 @@ public sealed unsafe partial class Captain
         return councilFile==null ? null : councilFile+".walls-"+String.Join("-",group.OrderBy(k=>k.Owner).Select(k=>k.Owner));
     }
 
+#if HEADLESS_LOCKSTEP
+    // Building decisions only run every tenth step. The intervening step is
+    // behind the peer frame barrier and has no wall readers. Coalesce each
+    // writer's changes there, including follower requests to the architect.
+    private readonly Dictionary<string,string> pendingWalls=new Dictionary<string,string>();
+
+    private void FlushFrontierWalls(int tick)
+    {
+        if(tick%10!=1 || pendingWalls.Count==0) return;
+        foreach(var update in pendingWalls) Publish(update.Key,update.Value);
+        pendingWalls.Clear();
+    }
+#endif
+
+    private void SendWallUpdate(string path,string value)
+    {
+#if HEADLESS_LOCKSTEP
+        pendingWalls[path]=value;
+#else
+        Publish(path,value);
+#endif
+    }
+
     private bool ReadFrontierWall(string path,List<Building> group,out int stage,out string revision,out TeamEnclosure plan)
     {
         stage=0; revision=null; plan=null;
-        if(path==null || !File.Exists(path)) return false;
-        string[] parts=File.ReadAllText(path).Split('\n');
+        if(path==null) return false;
+        string value=null;
+#if HEADLESS_LOCKSTEP
+        // The architect can revise its own work more than once in a step.
+        pendingWalls.TryGetValue(path,out value);
+#endif
+        if(value==null && !File.Exists(path)) return false;
+        string[] parts=(value ?? File.ReadAllText(path)).Split('\n');
         Guid id;
         if(parts.Length!=3 || !int.TryParse(parts[0],out stage) || stage<0 || stage>3 || !Guid.TryParse(parts[1],out id))
             throw new InvalidDataException("Invalid Frontier enclosure publication.");
@@ -57,7 +86,7 @@ public sealed unsafe partial class Captain
     private void PublishFrontierWall()
     {
         wallRevision=Guid.NewGuid().ToString("N");
-        Publish(wallPlanPath,wallPlanStage+"\n"+wallRevision+"\n"+shared.Export());
+        SendWallUpdate(wallPlanPath,wallPlanStage+"\n"+wallRevision+"\n"+shared.Export());
     }
 
     private TeamEnclosure FrontierWallPlan(List<Building> group,Building opponent,List<Building> buildings,
@@ -82,7 +111,7 @@ public sealed unsafe partial class Captain
             plan=TeamEnclosure.Layered(group,opponent,buildings,Terrain,previous,previous==null?1:2);
             if(plan==null || ConflictsWithResourceRoad(plan)) return null;
             string nextRevision=Guid.NewGuid().ToString("N");
-            Publish(path,stage+"\n"+nextRevision+"\n"+plan.Export());
+            SendWallUpdate(path,stage+"\n"+nextRevision+"\n"+plan.Export());
             wallPlanPath=path; wallPlanStage=stage; wallRevision=nextRevision;
             return plan;
         } catch(IOException) {return null;}
@@ -133,7 +162,7 @@ public sealed unsafe partial class Captain
             return shared.TryBypass(x,y,buildings,Terrain);
         try {
             if(seat!=shared.Keeps.Min(k=>k.Owner)) {
-                Publish(wallPlanPath+".request-"+seat,wallRevision+"|"+x+"|"+y+"|"+Guid.NewGuid().ToString("N"));
+                SendWallUpdate(wallPlanPath+".request-"+seat,wallRevision+"|"+x+"|"+y+"|"+Guid.NewGuid().ToString("N"));
                 return false;
             }
             if(!shared.TryBypass(x,y,buildings,Terrain)) return false;
