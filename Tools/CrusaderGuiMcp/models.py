@@ -27,7 +27,7 @@ class MouseButton(str, Enum):
 class CaptureMode(str, Enum):
     AUTO = "auto"
     PRINT_WINDOW = "print_window"
-    FOREGROUND_BITBLT = "foreground_bitblt"
+    WGC = "wgc"
 
 
 @dataclass(frozen=True)
@@ -92,24 +92,13 @@ class MonitorInfo:
 
 @dataclass(frozen=True)
 class ProcessIdentity:
-    """Live OS process identity used to bind allowlist rules without PID recycling races."""
+    """Live kernel-verified OS process identity."""
 
     pid: int
     process_path: str
     creation_time: int
-
-
-@dataclass(frozen=True)
-class TrustedLoaderSession:
-    """Launch receipt written by ModLoader/app.py binding browser/dialog windows to the loader."""
-
-    loader_pid: int
-    loader_creation_time: int
-    loader_exe: str
-    browser_pid: int | None = None
-    browser_creation_time: int | None = None
-    browser_exe: str = ""
-    window_title: str = "Crusader Mod Loader"
+    parent_pid: int = 0
+    command_line: str = ""
 
 
 @dataclass(frozen=True)
@@ -132,6 +121,7 @@ class RawWindowRecord:
     process_path: str = ""
     process_creation_time: int = 0
     parent_pid: int = 0
+    command_line: str = ""
     has_harness_marker: bool = False
 
     @property
@@ -150,7 +140,8 @@ class AllowlistRule:
     class_names: tuple[str, ...] = ()
     process_names: tuple[str, ...] = ()
     require_game_install: bool = False
-    require_loader_session: bool = False
+    require_loader_browser: bool = False
+    require_loader_picker: bool = False
     require_harness_marker: bool = False
     trusted_pids: tuple[int, ...] = ()
 
@@ -220,7 +211,7 @@ class CropRegion:
 
 @dataclass(frozen=True)
 class CapturedFrame:
-    """Raw 32-bit BGRA frame captured from a window backend."""
+    """Raw 32-bit BGRA frame captured from a window-scoped surface."""
 
     width: int
     height: int

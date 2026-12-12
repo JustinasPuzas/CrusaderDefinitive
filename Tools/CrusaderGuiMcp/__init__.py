@@ -5,8 +5,6 @@ from .allowlist import (
     HARNESS_PROP_NAME,
     HARNESS_PROP_VALUE,
     WindowAllowlist,
-    default_loader_receipt_path,
-    load_trusted_loader_session,
     make_window_id,
     parse_window_ref,
     verify_game_install_exe,
@@ -27,7 +25,13 @@ from .errors import (
     WindowNotFoundError,
     WindowStateError,
 )
-from .keys import KeySpec, parse_hotkey, parse_key
+from .keys import (
+    KeySpec,
+    check_effective_chord,
+    check_physical_modifiers_for_text,
+    parse_hotkey,
+    parse_key,
+)
 from .models import (
     AllowlistRule,
     CapturedFrame,
@@ -40,13 +44,13 @@ from .models import (
     ProcessIdentity,
     RawWindowRecord,
     Rect,
-    TrustedLoaderSession,
     WindowInfo,
 )
 from .png_codec import bgra_to_rgb, crop_rgb, decode_png_rgb, encode_png_rgb, inspect_png, is_blank_black_rgb
 from .safety import SafetyConfig, SafetyGuard
 from .server import McpServer, TOOL_DEFINITIONS
 from .service import CrusaderGuiService
+from .wgc_capture import is_wgc_supported
 
 __all__ = [
     "AllowlistDeniedError",
@@ -80,21 +84,21 @@ __all__ = [
     "SafetyTrippedError",
     "ShortcutError",
     "TOOL_DEFINITIONS",
-    "TrustedLoaderSession",
     "ValidationError",
     "WindowAllowlist",
     "WindowInfo",
     "WindowNotFoundError",
     "WindowStateError",
     "bgra_to_rgb",
+    "check_effective_chord",
+    "check_physical_modifiers_for_text",
     "client_to_screen",
     "crop_rgb",
     "decode_png_rgb",
-    "default_loader_receipt_path",
     "encode_png_rgb",
     "inspect_png",
     "is_blank_black_rgb",
-    "load_trusted_loader_session",
+    "is_wgc_supported",
     "make_window_id",
     "parse_hotkey",
     "parse_key",

@@ -267,6 +267,31 @@ def _check_blocked_chord(specs: Sequence[KeySpec]) -> None:
         )
 
 
+def check_effective_chord(
+    specs: Sequence[KeySpec],
+    *,
+    held_modifier_vks: frozenset[int] = frozenset(),
+) -> None:
+    """Verify the combination of physically held OS modifiers and requested keys is not blocked."""
+    combined = list(specs)
+    for vk in held_modifier_vks:
+        fam = _MODIFIER_FAMILY.get(vk)
+        if fam is not None:
+            combined.append(KeySpec(canonical_name=fam, vk=vk, is_modifier=True, is_extended=vk in EXTENDED_VKS))
+    _check_blocked_chord(combined)
+
+
+def check_physical_modifiers_for_text(held_modifier_vks: frozenset[int]) -> None:
+    """Fail closed if Ctrl, Alt, or Win is physically held while injecting foreground text."""
+    families = {_MODIFIER_FAMILY[vk] for vk in held_modifier_vks if vk in _MODIFIER_FAMILY}
+    blocking = sorted(families & {"ctrl", "alt", "win"})
+    if blocking:
+        raise BlockedShortcutError(
+            f"Refusing foreground text injection while physical modifier(s) {', '.join(blocking)} are held.",
+            details={"held_modifiers": blocking},
+        )
+
+
 def parse_key(key_name: object) -> KeySpec:
     """Parse a single key name or alias into a KeySpec, enforcing OS-escape blocks."""
     if not isinstance(key_name, str) or not key_name.strip():

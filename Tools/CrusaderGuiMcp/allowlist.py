@@ -1,19 +1,26 @@
-"""Strict immutable HWND allowlist with trusted launch-identity binding."""
+"""Strict immutable HWND allowlist with kernel-verified launch identity."""
 from __future__ import annotations
 
-import json
+import hashlib
 import os
 from pathlib import Path
 import re
-import tempfile
 from typing import Callable, Iterable
+
+from Shared.game import GAME_NAME, NATIVE_SHA256
+from Shared.loader_session import (
+    default_modloader_app_path,
+    is_modloader_app_cmdline,
+    is_modloader_picker_cmdline,
+    iter_session_receipts,
+    parse_isolated_browser_cmdline,
+)
 
 from .errors import AllowlistDeniedError, ValidationError
 from .models import (
     AllowlistRule,
     ProcessIdentity,
     RawWindowRecord,
-    TrustedLoaderSession,
     WindowInfo,
 )
 
@@ -40,7 +47,7 @@ FORBIDDEN_CLASSES: frozenset[str] = frozenset({
 DEFAULT_ALLOWLIST_RULES: tuple[AllowlistRule, ...] = (
     AllowlistRule(
         name="crusader_de",
-        description="Stronghold Crusader Definitive Edition Unity game window (verified install path)",
+        description="Stronghold Crusader Definitive Edition Unity window (verified native DLL SHA-256 or pinned --game-exe)",
         exact_titles=(
             "stronghold crusader definitive edition",
             "stronghold crusader: definitive edition",
@@ -55,11 +62,23 @@ DEFAULT_ALLOWLIST_RULES: tuple[AllowlistRule, ...] = (
     ),
     AllowlistRule(
         name="crusader_mod_loader",
-        description="Crusader Mod Loader window bound to an active ModLoader/app.py launch receipt",
+        description="Crusader Mod Loader isolated Chromium --app window owned by live ModLoader/app.py process",
         exact_titles=("crusader mod loader",),
-        class_names=("chrome_widgetwin_1", "tktoplevel", "#32770"),
-        process_names=("msedge.exe", "chrome.exe", "python.exe", "pythonw.exe", "py.exe"),
-        require_loader_session=True,
+        class_names=("chrome_widgetwin_1",),
+        process_names=("msedge.exe", "chrome.exe"),
+        require_loader_browser=True,
+    ),
+    AllowlistRule(
+        name="crusader_mod_loader_picker",
+        description="Crusader Mod Loader native picker or dialog owned by live ModLoader/app.py process",
+        exact_titles=(
+            "choose your crusader definitive edition installation",
+            "import a crusader mod",
+            "crusader mod loader",
+        ),
+        class_names=("#32770", "tktoplevel"),
+        process_names=("python.exe", "pythonw.exe", "py.exe", "pyw.exe"),
+        require_loader_picker=True,
     ),
     AllowlistRule(
         name="test_harness",
@@ -71,7 +90,7 @@ DEFAULT_ALLOWLIST_RULES: tuple[AllowlistRule, ...] = (
             "crusaderguimcptest:",
         ),
         class_names=("crusaderguimcptestwindow", "tktoplevel"),
-        process_names=("python.exe", "pythonw.exe", "py.exe"),
+        process_names=("python.exe", "pythonw.exe", "py.exe", "pyw.exe"),
         require_harness_marker=True,
     ),
 )
@@ -80,13 +99,8 @@ _WINDOW_ID_RE = re.compile(r"^hwnd:0x([0-9a-fA-F]+):pid:([0-9]+)$")
 _HEX_HWND_RE = re.compile(r"^0x([0-9a-fA-F]+)$")
 _DEC_HWND_RE = re.compile(r"^([0-9]+)$")
 
-
-def default_loader_receipt_path() -> Path:
-    override = os.environ.get("CRUSADER_MOD_LOADER_SESSION_FILE", "").strip()
-    if override:
-        return Path(override).resolve()
-    base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
-    return (base / "CrusaderModLoader" / "active-window.json").resolve()
+# Cache verified native DLL hashes by (normalized_path, mtime_ns, size) to avoid re-hashing every call.
+_DLL_HASH_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 def _norm_path(path_str: str) -> str:
@@ -98,71 +112,42 @@ def _norm_path(path_str: str) -> str:
         return os.path.normcase(path_str)
 
 
-def verify_game_install_exe(exe_path: str, *, expected_game_exe: Path | None = None) -> bool:
-    """Verify an executable path belongs to a real Crusader DE game directory."""
+def _sha256_file_cached(path: Path) -> str:
+    st = path.stat()
+    key = (_norm_path(str(path)), st.st_mtime_ns, st.st_size)
+    cached = _DLL_HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    hex_digest = digest.hexdigest().lower()
+    _DLL_HASH_CACHE[key] = hex_digest
+    return hex_digest
+
+
+def verify_game_install_exe(
+    exe_path: str,
+    *,
+    expected_game_exe: Path | None = None,
+    expected_native_sha256: str = NATIVE_SHA256,
+) -> bool:
+    """Verify an executable belongs to a genuine Crusader DE install (SHA-256 of CrusaderDE.dll or pinned exe)."""
     if not exe_path:
         return False
     exe = Path(exe_path)
-    if exe.name.lower() != "stronghold crusader definitive edition.exe":
+    if exe.name.lower() != f"{GAME_NAME.lower()}.exe":
         return False
     if expected_game_exe is not None:
         return _norm_path(str(exe)) == _norm_path(str(expected_game_exe))
-    data_dir = exe.parent / "Stronghold Crusader Definitive Edition_Data"
-    return (
-        (data_dir / "Plugins" / "x86_64" / "CrusaderDE.dll").is_file()
-        or (data_dir / "Managed" / "Assembly-CSharp.dll").is_file()
-    )
-
-
-def load_trusted_loader_session(receipt_path: Path | None = None) -> TrustedLoaderSession | None:
-    """Read the runtime launch receipt emitted by ModLoader/app.py."""
-    path = receipt_path or default_loader_receipt_path()
+    native_dll = exe.parent / f"{GAME_NAME}_Data" / "Plugins" / "x86_64" / "CrusaderDE.dll"
     try:
-        if not path.is_file():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("version") != 1:
-            return None
-        loader_pid = data.get("loader_pid")
-        loader_created = data.get("loader_creation_time")
-        loader_exe = data.get("loader_exe")
-        if (
-            isinstance(loader_pid, bool)
-            or not isinstance(loader_pid, int)
-            or loader_pid <= 0
-            or isinstance(loader_created, bool)
-            or not isinstance(loader_created, int)
-            or loader_created <= 0
-            or not isinstance(loader_exe, str)
-            or not loader_exe.strip()
-        ):
-            return None
-        browser_pid = data.get("browser_pid")
-        browser_created = data.get("browser_creation_time")
-        browser_exe = data.get("browser_exe") or ""
-        if browser_pid is not None:
-            if (
-                isinstance(browser_pid, bool)
-                or not isinstance(browser_pid, int)
-                or browser_pid <= 0
-                or isinstance(browser_created, bool)
-                or not isinstance(browser_created, int)
-                or browser_created <= 0
-                or not isinstance(browser_exe, str)
-                or not browser_exe.strip()
-            ):
-                return None
-        return TrustedLoaderSession(
-            loader_pid=loader_pid,
-            loader_creation_time=loader_created,
-            loader_exe=loader_exe,
-            browser_pid=browser_pid,
-            browser_creation_time=browser_created,
-            browser_exe=browser_exe,
-            window_title=str(data.get("window_title") or "Crusader Mod Loader"),
-        )
-    except (OSError, ValueError):
-        return None
+        if not native_dll.is_file():
+            return False
+        return _sha256_file_cached(native_dll) == expected_native_sha256.lower()
+    except OSError:
+        return False
 
 
 def make_window_id(hwnd: int, pid: int) -> str:
@@ -245,14 +230,15 @@ def _normalize_rule(rule: AllowlistRule) -> AllowlistRule:
         class_names=classes,
         process_names=procs,
         require_game_install=bool(rule.require_game_install),
-        require_loader_session=bool(rule.require_loader_session),
+        require_loader_browser=bool(rule.require_loader_browser),
+        require_loader_picker=bool(rule.require_loader_picker),
         require_harness_marker=bool(rule.require_harness_marker),
         trusted_pids=pids,
     )
 
 
 class WindowAllowlist:
-    """Immutable allowlist enforcing strict multi-attribute + launch-identity window matching."""
+    """Immutable allowlist enforcing kernel-verified multi-attribute window matching."""
 
     def __init__(
         self,
@@ -261,8 +247,8 @@ class WindowAllowlist:
         extra_rules: Iterable[AllowlistRule] = (),
         game_exe_verifier: Callable[[str], bool] | None = None,
         expected_game_exe: Path | None = None,
-        loader_receipt_path: Path | None = None,
-        loader_session_provider: Callable[[], TrustedLoaderSession | None] | None = None,
+        expected_loader_app: Path | None = None,
+        sessions_dir: Path | None = None,
         process_lookup: Callable[[int], ProcessIdentity | None] | None = None,
     ) -> None:
         base = DEFAULT_ALLOWLIST_RULES if rules is None else tuple(rules)
@@ -271,12 +257,10 @@ class WindowAllowlist:
             raise ValidationError("WindowAllowlist requires at least one allowlist rule")
         self._rules: tuple[AllowlistRule, ...] = tuple(normalized)
         self._expected_game_exe = expected_game_exe
+        self._expected_loader_app = (expected_loader_app or default_modloader_app_path()).resolve()
+        self._sessions_dir = sessions_dir
         self._game_exe_verifier = game_exe_verifier or (
             lambda exe: verify_game_install_exe(exe, expected_game_exe=self._expected_game_exe)
-        )
-        self._loader_receipt_path = loader_receipt_path
-        self._loader_session_provider = loader_session_provider or (
-            lambda: load_trusted_loader_session(self._loader_receipt_path)
         )
         self._process_lookup = process_lookup
 
@@ -285,46 +269,76 @@ class WindowAllowlist:
         return self._rules
 
     def bind_process_lookup(self, lookup: Callable[[int], ProcessIdentity | None]) -> None:
-        """Bind a live process lookup function (used by CrusaderGuiService with its WindowBackend)."""
+        """Bind a live OS process lookup function (required for fail-closed loader identity checks)."""
         if self._process_lookup is None:
             self._process_lookup = lookup
 
-    def _verify_loader_identity(self, record: RawWindowRecord) -> bool:
-        session = self._loader_session_provider()
-        if session is None:
+    def _verify_live_loader_parent(self, parent_pid: int) -> ProcessIdentity | None:
+        """Verify parent_pid is a live Python process executing this repository's ModLoader/app.py."""
+        if self._process_lookup is None or parent_pid <= 0:
+            return None
+        parent = self._process_lookup(parent_pid)
+        if parent is None or parent.creation_time <= 0:
+            return None
+        if Path(parent.process_path).name.lower() not in {"python.exe", "pythonw.exe", "py.exe", "pyw.exe"}:
+            return None
+        if not is_modloader_app_cmdline(parent.command_line, expected_app_path=self._expected_loader_app):
+            return None
+        return parent
+
+    def _verify_loader_browser(self, record: RawWindowRecord) -> bool:
+        """Verify an isolated Chromium --app window directly via kernel PPID and live command lines."""
+        # Fail closed when process lookup is unbound: never trust a receipt file alone.
+        if self._process_lookup is None:
+            return False
+        parsed = parse_isolated_browser_cmdline(record.command_line)
+        if parsed is None:
+            return False
+        app_url, user_data_dir = parsed
+
+        # Browser process MUST be a direct child of a live ModLoader/app.py process (kernel-verified).
+        parent = self._verify_live_loader_parent(record.parent_pid)
+        if parent is None:
             return False
 
-        # Verify that the ModLoader/app.py launcher process itself is still alive and unrecycled.
-        if self._process_lookup is not None:
-            loader_proc = self._process_lookup(session.loader_pid)
-            if loader_proc is None:
-                return False
-            if loader_proc.creation_time != session.loader_creation_time:
-                return False
-            if _norm_path(loader_proc.process_path) != _norm_path(session.loader_exe):
-                return False
+        # Ensure browser started at or after its ModLoader/app.py parent (prevents recycled PPID spoofing).
+        if record.process_creation_time <= 0 or record.process_creation_time < parent.creation_time:
+            return False
 
-        class_norm = record.class_name.strip().lower()
-        if class_norm == "chrome_widgetwin_1":
-            if session.browser_pid is None or session.browser_creation_time is None:
+        # If a session receipt exists for this loader PID, cross-check consistency (cannot widen trust).
+        for receipt in iter_session_receipts(sessions_dir=self._sessions_dir):
+            if (
+                receipt.get("loader_pid") == parent.pid
+                and receipt.get("loader_creation_time") == parent.creation_time
+            ):
+                if receipt.get("browser_pid") != record.pid:
+                    return False
+                if receipt.get("browser_creation_time") not in (None, 0, record.process_creation_time):
+                    return False
+                if receipt.get("user_data_dir") and _norm_path(receipt["user_data_dir"]) != _norm_path(user_data_dir):
+                    return False
+                if receipt.get("app_url") and receipt["app_url"] != app_url:
+                    return False
+                break
+        return True
+
+    def _verify_loader_picker(self, record: RawWindowRecord) -> bool:
+        """Verify native Mod Loader pickers (--pick child) or in-process ModLoader/app.py dialogs."""
+        if self._process_lookup is None:
+            return False
+        title_norm = record.title.strip().lower()
+        if is_modloader_picker_cmdline(record.command_line, expected_app_path=self._expected_loader_app):
+            parent = self._verify_live_loader_parent(record.parent_pid)
+            if parent is None:
                 return False
-            if record.pid != session.browser_pid:
-                return False
-            if record.process_creation_time <= 0 or record.process_creation_time != session.browser_creation_time:
-                return False
-            if not record.process_path or _norm_path(record.process_path) != _norm_path(session.browser_exe):
+            if record.process_creation_time <= 0 or record.process_creation_time < parent.creation_time:
                 return False
             return True
-
-        # Native Python Tk/MessageBox window belonging to the running ModLoader/app.py or its --pick child.
-        if record.pid == session.loader_pid:
-            return (
-                record.process_creation_time > 0
-                and record.process_creation_time == session.loader_creation_time
-                and _norm_path(record.process_path) == _norm_path(session.loader_exe)
-            )
-        if record.parent_pid > 0 and record.parent_pid == session.loader_pid:
-            return Path(record.process_name).name.lower() in {"python.exe", "pythonw.exe", "py.exe"}
+        # In-process ModLoader/app.py native error/info MessageBox ("Crusader Mod Loader")
+        if title_norm == "crusader mod loader" and is_modloader_app_cmdline(
+            record.command_line, expected_app_path=self._expected_loader_app
+        ):
+            return True
         return False
 
     def match(self, record: RawWindowRecord) -> AllowlistRule | None:
@@ -353,7 +367,9 @@ class WindowAllowlist:
                     continue
             if rule.require_game_install and not self._game_exe_verifier(record.process_path):
                 continue
-            if rule.require_loader_session and not self._verify_loader_identity(record):
+            if rule.require_loader_browser and not self._verify_loader_browser(record):
+                continue
+            if rule.require_loader_picker and not self._verify_loader_picker(record):
                 continue
             if rule.require_harness_marker and not record.has_harness_marker:
                 continue

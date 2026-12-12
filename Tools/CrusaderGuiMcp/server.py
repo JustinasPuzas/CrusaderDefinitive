@@ -24,7 +24,7 @@ else:
     from .win32_backend import Win32WindowBackend
 
 SERVER_NAME = "crusader-gui-mcp"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
@@ -59,7 +59,7 @@ _MOUSE_BUTTON_SCHEMA = {
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "list_game_windows",
-        "description": "List ONLY allowlisted Crusader DE, Crusader Mod Loader (bound to active launch receipt), and explicit test harness windows with stable handle IDs, PID, title, client rect, DPI scale, foreground/minimized state, and monitor info.",
+        "description": "List ONLY allowlisted Crusader DE (verified native DLL SHA-256 or pinned --game-exe), Crusader Mod Loader browser & native picker windows (verified via kernel PPID and command line), and explicit test harness windows with stable handle IDs, PID, title, client rect, DPI scale, foreground/minimized state, and monitor info.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -86,7 +86,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "capture_screenshot",
-        "description": "Capture the client area or a cropped region of an allowlisted window into a PNG file confined inside --screenshot-dir. Prefers non-intrusive window-scoped PrintWindow (PW_RENDERFULLCONTENT) and fails closed on occlusion or when foreground capture is required unless explicitly enabled.",
+        "description": "Capture the client area or a cropped region of an allowlisted window into a PNG file confined inside --screenshot-dir with kernel-pinned directories. Uses strictly window-scoped PrintWindow (PW_RENDERFULLCONTENT) with window-scoped Windows Graphics Capture (WGC) fallback; never reads the desktop DC or changes focus, and discards frames if window geometry or DPI changes during capture.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -114,13 +114,9 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 },
                 "capture_mode": {
                     "type": "string",
-                    "enum": ["auto", "print_window", "foreground_bitblt"],
+                    "enum": ["auto", "print_window", "wgc"],
                     "default": "auto",
-                },
-                "allow_foreground_fallback": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Allow isolated foreground BitBlt fallback (with strict Z-order occlusion and geometry stability checks) if PrintWindow returns blank Direct3D output.",
+                    "description": "Window-scoped capture mode: 'auto' tries PrintWindow then WGC; 'print_window' uses PrintWindow only; 'wgc' uses Windows Graphics Capture only.",
                 },
             },
             "required": ["window_id"],
@@ -232,7 +228,13 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "type": "object",
             "properties": {
                 "window_id": _WINDOW_ID_SCHEMA,
-                "delta": {"type": "integer", "minimum": -50, "maximum": 50},
+                "delta": {
+                    "anyOf": [
+                        {"type": "integer", "minimum": -50, "maximum": -1},
+                        {"type": "integer", "minimum": 1, "maximum": 50},
+                    ],
+                    "description": "Non-zero integer wheel detent count (-50..-1 or 1..50).",
+                },
                 "x": {"type": "number"},
                 "y": {"type": "number"},
                 "coordinate_space": _COORDINATE_SPACE_SCHEMA,
@@ -325,15 +327,22 @@ def _validate_object_schema(schema: dict[str, Any], value: dict[str, Any], *, co
                 f"Unexpected argument(s) for '{context}': {', '.join(unknown)}",
                 details={"context": context, "unknown_arguments": unknown},
             )
-    missing = [req for req in schema.get("required", []) if req not in value or value[req] is None]
+    missing = [req for req in schema.get("required", []) if req not in value]
     if missing:
         raise ValidationError(
             f"Missing required argument(s) for '{context}': {', '.join(missing)}",
             details={"context": context, "missing_arguments": missing},
         )
     for key, sub_schema in props.items():
-        if key in value and value[key] is not None and sub_schema.get("type") == "object":
-            sub_val = value[key]
+        if key not in value:
+            continue
+        sub_val = value[key]
+        if sub_val is None:
+            raise ValidationError(
+                f"Argument '{context}.{key}' must not be null",
+                details={"context": context, "argument": key},
+            )
+        if sub_schema.get("type") == "object":
             if not isinstance(sub_val, dict):
                 raise ValidationError(f"'{context}.{key}' must be a JSON object")
             _validate_object_schema(sub_schema, sub_val, context=f"{context}.{key}")
@@ -384,13 +393,19 @@ class McpServer:
             }
         except GuiMcpError as exc:
             return {
-                "content": [{"type": "text", "text": json.dumps(exc.to_dict(), indent=2)}],
+                "content": [{"type": "text", "text": json.dumps(exc.to_dict(), indent=2, ensure_ascii=True)}],
+                "isError": True,
+            }
+        except UnicodeError as exc:
+            err = ValidationError(f"Invalid Unicode input: {exc}")
+            return {
+                "content": [{"type": "text", "text": json.dumps(err.to_dict(), indent=2, ensure_ascii=True)}],
                 "isError": True,
             }
         except OSError as exc:
             err = GuiMcpError(f"Win32 backend error: {exc}", code="BACKEND_OS_ERROR")
             return {
-                "content": [{"type": "text", "text": json.dumps(err.to_dict(), indent=2)}],
+                "content": [{"type": "text", "text": json.dumps(err.to_dict(), indent=2, ensure_ascii=True)}],
                 "isError": True,
             }
 
@@ -464,9 +479,9 @@ class McpServer:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                     "instructions": (
-                        "CrusaderGuiMcp enforces a strict launch-identity HWND allowlist (Stronghold Crusader Definitive Edition, "
-                        "active Crusader Mod Loader sessions, and explicitly marked test harness windows). Call list_game_windows first, "
-                        "prefer non-intrusive capture_screenshot, and respect focus_policy and kill-switch limits."
+                        "CrusaderGuiMcp enforces a strict kernel-verified HWND allowlist (Stronghold Crusader Definitive Edition, "
+                        "active Crusader Mod Loader browser and native picker windows owned by ModLoader/app.py, and explicitly marked test harness windows). "
+                        "Call list_game_windows first, use window-scoped capture_screenshot (PrintWindow / WGC), and respect focus_policy and kill-switch limits."
                     ),
                 },
             }
@@ -539,7 +554,7 @@ def _read_framed_message(stream: BinaryIO) -> tuple[bytes | None, str]:
 
 
 def _write_framed_message(stream: BinaryIO, payload: dict[str, Any], framing: str) -> None:
-    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     if framing == "content-length":
         header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
         stream.write(header + encoded)
@@ -599,10 +614,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional explicit Stronghold Crusader Definitive Edition.exe path to pin for crusader_de.",
     )
     parser.add_argument(
-        "--loader-session-file",
+        "--loader-sessions-dir",
         type=Path,
         default=None,
-        help="Optional override path for ModLoader/app.py active-window.json launch receipt.",
+        help="Optional override directory for per-session ModLoader/app.py launch receipts.",
+    )
+    parser.add_argument(
+        "--loader-app-script",
+        type=Path,
+        default=None,
+        help="Optional explicit path to ModLoader/app.py used to verify live loader parent command lines.",
     )
     parser.add_argument(
         "--max-actions-per-window",
@@ -693,7 +714,8 @@ def main(argv: list[str] | None = None) -> int:
     allowlist = WindowAllowlist(
         extra_rules=extra_rules,
         expected_game_exe=args.game_exe,
-        loader_receipt_path=args.loader_session_file,
+        expected_loader_app=args.loader_app_script,
+        sessions_dir=args.loader_sessions_dir,
     )
     safety = SafetyGuard(
         SafetyConfig(
