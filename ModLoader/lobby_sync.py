@@ -1,10 +1,12 @@
 """Prepare a reproducible lobby pack and temporarily activate it on a guest PC."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,10 +24,90 @@ SYNC = Path(STORE) / "lobby"
 LIMIT = 256 * 1024 * 1024
 MAX_FILES = 4096
 MAX_UNITS = 256
+MAX_LOBBY_ZIP_CD_BYTES = 2 * 1024 * 1024
 MAX_RETAINED_SESSIONS = 5
 SESSION_COMPLETED = ".completed"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+_ZIP_EOCD_SIG = b"PK\x05\x06"
+_ZIP_EOCD_FMT = "<4sHHHHIIH"
+_ZIP_EOCD_SIZE = struct.calcsize(_ZIP_EOCD_FMT)
+_ZIP64_LOC_SIG = b"PK\x06\x07"
+_ZIP64_LOC_FMT = "<4sIQI"
+_ZIP64_LOC_SIZE = struct.calcsize(_ZIP64_LOC_FMT)
+_ZIP64_EOCD_SIG = b"PK\x06\x06"
+_ZIP64_EOCD_FMT = "<4sQHHIIQQQQ"
+_ZIP64_EOCD_SIZE = struct.calcsize(_ZIP64_EOCD_FMT)
+
+
+class ZipDirectoryTooLargeError(ValueError):
+    """Raised when a ZIP archive's central directory exceeds memory or entry bounds."""
+
+
+def check_zip_directory_bounds(fp, *, max_cd_bytes, max_entries):
+    """Bound ZIP/Zip64 central directory size and entry count on an open stream before ZipFile parses it."""
+    fp.seek(0, os.SEEK_END)
+    filesize = fp.tell()
+    if filesize < _ZIP_EOCD_SIZE:
+        raise zipfile.BadZipFile("File is not a zip file")
+
+    fp.seek(filesize - _ZIP_EOCD_SIZE, os.SEEK_SET)
+    tail = fp.read(_ZIP_EOCD_SIZE)
+    if len(tail) == _ZIP_EOCD_SIZE and tail[:4] == _ZIP_EOCD_SIG and tail[-2:] == b"\x00\x00":
+        eocd_pos = filesize - _ZIP_EOCD_SIZE
+        eocd = struct.unpack(_ZIP_EOCD_FMT, tail)
+    else:
+        search_start = max(filesize - (1 << 16) - _ZIP_EOCD_SIZE, 0)
+        fp.seek(search_start, os.SEEK_SET)
+        window = fp.read(filesize - search_start)
+        idx = window.rfind(_ZIP_EOCD_SIG)
+        if idx < 0 or len(window) - idx < _ZIP_EOCD_SIZE:
+            raise zipfile.BadZipFile("File is not a zip file")
+        eocd_pos = search_start + idx
+        eocd = struct.unpack(_ZIP_EOCD_FMT, window[idx:idx + _ZIP_EOCD_SIZE])
+
+    _, _disk_num, _disk_cd, entries_disk, entries_total, cd_size, _cd_offset, _comment_len = eocd
+    is_zip64 = False
+    if eocd_pos >= _ZIP64_LOC_SIZE:
+        fp.seek(eocd_pos - _ZIP64_LOC_SIZE, os.SEEK_SET)
+        loc_data = fp.read(_ZIP64_LOC_SIZE)
+        if len(loc_data) == _ZIP64_LOC_SIZE:
+            loc_sig, loc_disk, loc_reloff, loc_disks = struct.unpack(_ZIP64_LOC_FMT, loc_data)
+            if loc_sig == _ZIP64_LOC_SIG:
+                if loc_disk != 0 or loc_disks > 1:
+                    raise zipfile.BadZipFile("zipfiles that span multiple disks are not supported")
+                eocd64_pos = eocd_pos - _ZIP64_LOC_SIZE - _ZIP64_EOCD_SIZE
+                if eocd64_pos >= 0:
+                    fp.seek(eocd64_pos, os.SEEK_SET)
+                    eocd64_data = fp.read(_ZIP64_EOCD_SIZE)
+                    if len(eocd64_data) == _ZIP64_EOCD_SIZE and eocd64_data[:4] == _ZIP64_EOCD_SIG:
+                        z64 = struct.unpack(_ZIP64_EOCD_FMT, eocd64_data)
+                        is_zip64 = True
+                        entries_disk, entries_total, cd_size = z64[6], z64[7], z64[8]
+                if not is_zip64 and 0 <= loc_reloff <= eocd_pos - _ZIP64_LOC_SIZE - _ZIP64_EOCD_SIZE:
+                    fp.seek(loc_reloff, os.SEEK_SET)
+                    eocd64_data = fp.read(_ZIP64_EOCD_SIZE)
+                    if len(eocd64_data) == _ZIP64_EOCD_SIZE and eocd64_data[:4] == _ZIP64_EOCD_SIG:
+                        z64 = struct.unpack(_ZIP64_EOCD_FMT, eocd64_data)
+                        if z64[6] > max_entries or z64[7] > max_entries or z64[8] > max_cd_bytes:
+                            raise ZipDirectoryTooLargeError("ZIP central directory exceeds allowed limits.")
+
+    if cd_size > max_cd_bytes or entries_disk > max_entries or entries_total > max_entries:
+        raise ZipDirectoryTooLargeError("ZIP central directory exceeds allowed limits.")
+
+    start_dir = eocd_pos - cd_size - ((_ZIP64_EOCD_SIZE + _ZIP64_LOC_SIZE) if is_zip64 else 0)
+    if start_dir < 0:
+        raise zipfile.BadZipFile("Bad offset for central directory")
+    fp.seek(0, os.SEEK_SET)
+
+
+@contextmanager
+def open_bounded_zip(path, *, max_cd_bytes, max_entries):
+    """Open a ZIP file once, enforce EOCD/Zip64 central-directory bounds, and yield ZipFile(fp)."""
+    with Path(path).open("rb") as fp:
+        check_zip_directory_bounds(fp, max_cd_bytes=max_cd_bytes, max_entries=max_entries)
+        with zipfile.ZipFile(fp) as archive:
+            yield archive
 
 
 def atomic(path, data):
@@ -488,7 +570,11 @@ def apply_pack(install, archive_path, expected):
         require_closed(install.game)
         if archive_path.stat().st_size > LIMIT:
             raise ValueError("Lobby download is too large.")
-        with zipfile.ZipFile(archive_path) as z:
+        with open_bounded_zip(
+            archive_path,
+            max_cd_bytes=MAX_LOBBY_ZIP_CD_BYTES,
+            max_entries=MAX_FILES + 1,
+        ) as z:
             index = {item.filename: item for item in z.infolist()}
             if (len(index) > MAX_FILES + 1 or len(index) != len(z.infolist())
                     or "manifest.json" not in index

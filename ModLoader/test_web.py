@@ -17,7 +17,7 @@ import zipfile
 from unittest.mock import patch
 
 import app
-from app import LibraryWindow, LocalServer, MAX_MODPAGE_ASSET_BYTES
+from app import LibraryWindow, LocalServer, MAX_MODPAGE_ASSET_BYTES, MAX_MODPAGE_ZIP_CD_BYTES, MAX_MODPAGE_ZIP_ENTRIES
 from manager import captain, DATA, GAME_EXE, Installation, find_game, import_mod
 from packages import library, lord_folder, package
 
@@ -281,3 +281,90 @@ class WebLibraryTests(unittest.TestCase):
             status, payload = self.request("GET", self.server.prefix + "pages/folder-cap/big.bin")
             self.assertEqual(status, 413)
             self.assertIn("too large", payload["error"].lower())
+
+    @staticmethod
+    def _write_custom_cd_zip(path, *, extra_size=0, dir_entries=1, spoof_entries=None, zip64_cd_size=None, zip64_entries=None, comment=b""):
+        out = bytearray()
+        cd = bytearray()
+        index_name = b"modpage/index.html"
+        index_body = b"<h1>OK</h1>"
+        out += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, len(index_body), len(index_body), len(index_name), 0) + index_name + index_body
+        cd += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, len(index_body), len(index_body), len(index_name), 0, 0, 0, 0, 0, 0) + index_name
+        extra = b"\xfe\xca" + struct.pack("<H", max(0, extra_size - 4)) + (b"X" * max(0, extra_size - 4)) if extra_size >= 4 else b""
+        for i in range(dir_entries):
+            name = f"d{i:06d}/".encode()
+            offset = len(out)
+            out += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 0, 0, len(name), 0) + name
+            cd += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, len(name), len(extra), 0, 0, 0, 0, offset) + name + extra
+        cd_offset = len(out)
+        cd_size = len(cd)
+        total_entries = 1 + dir_entries
+        out += cd
+        if zip64_cd_size is not None or zip64_entries is not None:
+            eocd64_offset = len(out)
+            z64_entries = total_entries if zip64_entries is None else zip64_entries
+            z64_cd_size = cd_size if zip64_cd_size is None else zip64_cd_size
+            out += struct.pack("<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, 0, 0, z64_entries, z64_entries, z64_cd_size, cd_offset)
+            out += struct.pack("<4sIQI", b"PK\x06\x07", 0, eocd64_offset, 1)
+            out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, len(comment)) + comment
+        else:
+            eocd_entries = total_entries if spoof_entries is None else spoof_entries
+            out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, min(eocd_entries, 0xFFFF), min(eocd_entries, 0xFFFF), cd_size, cd_offset, len(comment)) + comment
+        path.write_bytes(bytes(out))
+
+    def test_mod_page_rejects_oversized_zip_central_directory_before_parsing(self):
+        # 1. Real multi-MiB central directory (> MAX_MODPAGE_ZIP_CD_BYTES) via large extra fields
+        # is rejected with HTTP 413 BEFORE ZipFile._RealGetContents allocates or parses it.
+        huge_cd_zip = self.root / "HugeCD.zip"
+        self._write_custom_cd_zip(huge_cd_zip, extra_size=60 * 1024, dir_entries=50)
+        self.assertGreater(huge_cd_zip.stat().st_size, MAX_MODPAGE_ZIP_CD_BYTES)
+        self.server.window.pages["huge-cd"] = huge_cd_zip
+        tracemalloc.start()
+        try:
+            with patch.object(zipfile.ZipFile, "_RealGetContents", side_effect=AssertionError("ZipFile must not parse oversized CD")):
+                status, payload = self.request("GET", self.server.prefix + "pages/huge-cd/index.html")
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+        self.assertLess(peak_bytes, 1 * 1024 * 1024)
+
+        # 2. Standard EOCD exceeding MAX_MODPAGE_ZIP_ENTRIES (0-byte directory entries ignored by packages.py)
+        # is rejected with HTTP 413 BEFORE ZipFile._RealGetContents runs.
+        many_dirs_zip = self.root / "ManyDirs.zip"
+        self._write_custom_cd_zip(many_dirs_zip, dir_entries=MAX_MODPAGE_ZIP_ENTRIES + 5)
+        self.server.window.pages["many-dirs"] = many_dirs_zip
+        with patch.object(zipfile.ZipFile, "_RealGetContents", side_effect=AssertionError("ZipFile must not parse > max entries")):
+            status, payload = self.request("GET", self.server.prefix + "pages/many-dirs/index.html")
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+
+        # 3. Zip64 EOCD claiming oversized central directory or entry count is rejected BEFORE ZipFile parses it.
+        zip64_bomb = self.root / "Zip64Bomb.zip"
+        self._write_custom_cd_zip(zip64_bomb, dir_entries=1, zip64_cd_size=300 * 1024 * 1024, zip64_entries=100_000)
+        self.server.window.pages["zip64-bomb"] = zip64_bomb
+        with patch.object(zipfile.ZipFile, "_RealGetContents", side_effect=AssertionError("ZipFile must not parse oversized Zip64 CD")):
+            status, payload = self.request("GET", self.server.prefix + "pages/zip64-bomb/index.html")
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+
+        # 4. Spoofed-low EOCD entry count still fails closed after ZipFile parses the bounded CD.
+        spoofed_count_zip = self.root / "SpoofedCount.zip"
+        self._write_custom_cd_zip(spoofed_count_zip, dir_entries=15, spoof_entries=1)
+        self.server.window.pages["spoofed-count"] = spoofed_count_zip
+        with patch.object(app, "MAX_MODPAGE_ZIP_ENTRIES", 10):
+            status, payload = self.request("GET", self.server.prefix + "pages/spoofed-count/index.html")
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+
+        # 5. Legitimate mod ZIP whose plugin payload exceeds 32 MiB on disk (plus archive comment)
+        # still serves its modpage cleanly because its central directory is small.
+        big_plugin_zip = self.root / "BigPlugin.zip"
+        with zipfile.ZipFile(big_plugin_zip, "w", compression=zipfile.ZIP_STORED) as z:
+            z.comment = b"C" * 8192
+            z.writestr("BepInEx/plugins/BigPlugin.dll", b"\x00" * (MAX_MODPAGE_ASSET_BYTES + 1024))
+            z.writestr("modpage/index.html", b"<h1>Big Mod Guide</h1>")
+        self.assertGreater(big_plugin_zip.stat().st_size, MAX_MODPAGE_ASSET_BYTES)
+        self.server.window.pages["big-plugin"] = big_plugin_zip
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/big-plugin/index.html"), (200, b"<h1>Big Mod Guide</h1>"))

@@ -78,6 +78,26 @@ VERIFIED_MANAGED_REFERENCE_HASHES = {
     "UnityEngine.InputLegacyModule.dll": "5fa47c9e66e38a575d0ad43fec2318975a8484acf36d2c6a6a3b9069da16cec7",
     "com.rlabrecque.steamworks.net.dll": "71123ab0b6b8e8489a39ce16bfa3d7498b40904e0b43d7cb5369fe40b6552596",
 }
+# Immutable BepInEx 5.4.23.4 runtime reference assemblies compiled into CaptainDuel.dll.
+VERIFIED_RUNTIME_REFERENCE_HASHES = {
+    "BepInEx.dll": "a64ac503266928d4a939821fba912b0510ba4af50a9649072f0c408146abad63",
+    "0Harmony.dll": "1a21cc03424fc82c3dd1346905d16494536b9595ae4162228d99fb7c285c1031",
+}
+CSC_RSP_MAX_BYTES = 64 * 1024
+MAX_TOOLCHAIN_FILE_BYTES = 64 * 1024 * 1024
+CSC_RSP_REF_RE = re.compile(r"^/r:([A-Za-z][A-Za-z0-9_.]*\.[Dd][Ll]{2})$")
+BLOCKED_COMPILER_ENV_VARS = frozenset({
+    "LIB",
+    "DEVPATH",
+    "COR_ENABLE_PROFILING",
+    "COR_PROFILER",
+    "COR_PROFILER_PATH",
+    "COR_PROFILER_PATH_32",
+    "COR_PROFILER_PATH_64",
+    "DOTNET_STARTUP_HOOKS",
+    "DOTNET_ADDITIONAL_DEPS",
+})
+BLOCKED_COMPILER_ENV_PREFIXES = ("COMPLUS_",)
 
 TH32CS_SNAPPROCESS = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -87,6 +107,21 @@ ERROR_INVALID_PARAMETER = 87
 ERROR_INSUFFICIENT_BUFFER = 122
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 MAX_PROCESS_PATH = 32768
+GENERIC_READ = 0x80000000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_DELETE = 0x00000004
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+WTD_UI_NONE = 2
+WTD_REVOKE_NONE = 0
+WTD_CHOICE_FILE = 1
+WTD_CHOICE_CATALOG = 2
+WTD_STATEACTION_VERIFY = 1
+WTD_STATEACTION_CLOSE = 2
+WTD_CACHE_ONLY_URL_RETRIEVAL = 0x00001000
+CERT_CHAIN_POLICY_MICROSOFT_ROOT = ctypes.c_void_p(7)
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -102,6 +137,129 @@ class PROCESSENTRY32W(ctypes.Structure):
         ("dwFlags", wintypes.DWORD),
         ("szExeFile", wintypes.WCHAR * 260),
     ]
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", wintypes.FILETIME),
+        ("ftLastAccessTime", wintypes.FILETIME),
+        ("ftLastWriteTime", wintypes.FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
+
+
+class _CATALOG_INFO(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", wintypes.DWORD),
+        ("wszCatalogFile", wintypes.WCHAR * 260),
+    ]
+
+
+class _WINTRUST_FILE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", wintypes.DWORD),
+        ("pcwszFilePath", wintypes.LPCWSTR),
+        ("hFile", wintypes.HANDLE),
+        ("pgKnownSubject", ctypes.POINTER(_GUID)),
+    ]
+
+
+class _WINTRUST_CATALOG_INFO(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", wintypes.DWORD),
+        ("dwCatalogVersion", wintypes.DWORD),
+        ("pcwszCatalogFilePath", wintypes.LPCWSTR),
+        ("pcwszMemberTag", wintypes.LPCWSTR),
+        ("pcwszMemberFilePath", wintypes.LPCWSTR),
+        ("hMemberFile", wintypes.HANDLE),
+        ("pbCalculatedFileHash", ctypes.POINTER(ctypes.c_ubyte)),
+        ("cbCalculatedFileHash", wintypes.DWORD),
+        ("pcCatalogContext", ctypes.c_void_p),
+        ("hCatAdmin", wintypes.HANDLE),
+    ]
+
+
+class _WINTRUST_DATA_UNION(ctypes.Union):
+    _fields_ = [
+        ("pFile", ctypes.POINTER(_WINTRUST_FILE_INFO)),
+        ("pCatalog", ctypes.POINTER(_WINTRUST_CATALOG_INFO)),
+    ]
+
+
+class _WINTRUST_DATA(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", wintypes.DWORD),
+        ("pPolicyCallbackData", ctypes.c_void_p),
+        ("pSIPClientData", ctypes.c_void_p),
+        ("dwUIChoice", wintypes.DWORD),
+        ("fdwRevocationChecks", wintypes.DWORD),
+        ("dwUnionChoice", wintypes.DWORD),
+        ("u", _WINTRUST_DATA_UNION),
+        ("dwStateAction", wintypes.DWORD),
+        ("hWVTStateData", wintypes.HANDLE),
+        ("pwszURLReference", wintypes.LPCWSTR),
+        ("dwProvFlags", wintypes.DWORD),
+        ("dwUIContext", wintypes.DWORD),
+        ("pSignatureSettings", ctypes.c_void_p),
+    ]
+
+
+class _CRYPT_PROVIDER_SGNR(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", wintypes.DWORD),
+        ("sftVerifyAsOf", wintypes.FILETIME),
+        ("csCertChain", wintypes.DWORD),
+        ("pasCertChain", ctypes.c_void_p),
+        ("dwSignerType", wintypes.DWORD),
+        ("psSigner", ctypes.c_void_p),
+        ("dwError", wintypes.DWORD),
+        ("csCounterSigners", wintypes.DWORD),
+        ("pasCounterSigners", ctypes.c_void_p),
+        ("pChainContext", ctypes.c_void_p),
+    ]
+
+
+class _CERT_CHAIN_POLICY_PARA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("pvExtraPolicyPara", ctypes.c_void_p),
+    ]
+
+
+class _CERT_CHAIN_POLICY_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("dwError", wintypes.DWORD),
+        ("lChainIndex", wintypes.LONG),
+        ("lElementIndex", wintypes.LONG),
+        ("pvExtraPolicyStatus", ctypes.c_void_p),
+    ]
+
+
+_WINTRUST_ACTION_GENERIC_VERIFY_V2 = _GUID(
+    0x00AAC56B, 0xCD44, 0x11D0,
+    (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE),
+)
+_DRIVER_ACTION_VERIFY = _GUID(
+    0xF750E6C3, 0x38EE, 0x11D1,
+    (ctypes.c_ubyte * 8)(0x85, 0xE5, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE),
+)
 
 
 def file_version(path):
@@ -557,8 +715,426 @@ def _controller_source_manifest_digest(name_cf, cached_bytes=None):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _verified_controller_release_digests(game_data):
-    """Return pinned release digests iff loaded builder code, sources, static assets, and Managed refs match release."""
+def _win32_trust_apis():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetSystemWindowsDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    kernel.GetSystemWindowsDirectoryW.restype = wintypes.UINT
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    kernel.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel.ReadFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    kernel.ReadFile.restype = wintypes.BOOL
+    kernel.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD,
+    ]
+    kernel.SetFilePointerEx.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    wintrust = ctypes.WinDLL("wintrust", use_last_error=True)
+    wintrust.CryptCATAdminAcquireContext2.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE), ctypes.POINTER(_GUID), wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    wintrust.CryptCATAdminAcquireContext2.restype = wintypes.BOOL
+    wintrust.CryptCATAdminReleaseContext.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    wintrust.CryptCATAdminReleaseContext.restype = wintypes.BOOL
+    wintrust.CryptCATAdminCalcHashFromFileHandle2.argtypes = [
+        wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, wintypes.DWORD,
+    ]
+    wintrust.CryptCATAdminCalcHashFromFileHandle2.restype = wintypes.BOOL
+    wintrust.CryptCATAdminEnumCatalogFromHash.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+    ]
+    wintrust.CryptCATAdminEnumCatalogFromHash.restype = wintypes.HANDLE
+    wintrust.CryptCATCatalogInfoFromContext.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_CATALOG_INFO), wintypes.DWORD,
+    ]
+    wintrust.CryptCATCatalogInfoFromContext.restype = wintypes.BOOL
+    wintrust.CryptCATAdminReleaseCatalogContext.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.DWORD]
+    wintrust.CryptCATAdminReleaseCatalogContext.restype = wintypes.BOOL
+    wintrust.WinVerifyTrust.argtypes = [wintypes.HWND, ctypes.POINTER(_GUID), ctypes.c_void_p]
+    wintrust.WinVerifyTrust.restype = wintypes.LONG
+    wintrust.WTHelperProvDataFromStateData.argtypes = [wintypes.HANDLE]
+    wintrust.WTHelperProvDataFromStateData.restype = ctypes.c_void_p
+    wintrust.WTHelperGetProvSignerFromChain.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+    ]
+    wintrust.WTHelperGetProvSignerFromChain.restype = ctypes.POINTER(_CRYPT_PROVIDER_SGNR)
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    crypt32.CertVerifyCertificateChainPolicy.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_CERT_CHAIN_POLICY_PARA),
+        ctypes.POINTER(_CERT_CHAIN_POLICY_STATUS),
+    ]
+    crypt32.CertVerifyCertificateChainPolicy.restype = wintypes.BOOL
+    return kernel, wintrust, crypt32
+
+
+def _system_windows_dir(kernel=None):
+    """Return the authoritative OS Windows directory via Win32 GetSystemWindowsDirectoryW."""
+    if os.name != "nt":
+        return None
+    if kernel is None:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetSystemWindowsDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+        kernel.GetSystemWindowsDirectoryW.restype = wintypes.UINT
+    size = 1024
+    while size <= MAX_PROCESS_PATH:
+        buf = ctypes.create_unicode_buffer(size)
+        needed = kernel.GetSystemWindowsDirectoryW(buf, size)
+        if not needed:
+            return None
+        if needed < size:
+            return Path(buf.value)
+        size = min(max(size * 2, needed + 1), MAX_PROCESS_PATH)
+    return None
+
+
+def _has_reparse_component(path):
+    """Return True if path or any ancestor is a reparse point, uses '..' segments, or cannot be stat'd."""
+    raw_path = Path(path)
+    if ".." in raw_path.parts:
+        return True
+    try:
+        current = Path(os.path.abspath(raw_path))
+    except OSError:
+        return True
+    while True:
+        try:
+            st = os.lstat(current)
+        except OSError:
+            return True
+        if bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) or os.path.islink(current):
+            return True
+        if current.parent == current:
+            return False
+        current = current.parent
+
+
+def _path_exists_or_link(path):
+    """Return True if path exists, is a broken symlink/reparse point, or cannot be verified absent."""
+    try:
+        os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def _parse_stock_csc_rsp(raw_bytes):
+    """Parse <fw>/csc.rsp strictly, permitting only comments and bare '/r:<Name>.dll' framework references."""
+    if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) > CSC_RSP_MAX_BYTES:
+        return None
+    try:
+        text = bytes(raw_bytes).decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    refs = []
+    seen = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = CSC_RSP_REF_RE.fullmatch(stripped)
+        if not match:
+            return None
+        dll_name = match.group(1)
+        key = dll_name.casefold()
+        if key not in seen:
+            seen.add(key)
+            refs.append(dll_name)
+    if "system.dll" not in seen or "system.core.dll" not in seen:
+        return None
+    return refs
+
+
+def _verify_wvt_microsoft_root(wintrust, crypt32, wd):
+    """Run WinVerifyTrust and require the signer chain to terminate in a Microsoft Root CA."""
+    try:
+        res = wintrust.WinVerifyTrust(None, ctypes.byref(_WINTRUST_ACTION_GENERIC_VERIFY_V2), ctypes.byref(wd))
+        if res != 0 or not wd.hWVTStateData:
+            return False
+        prov = wintrust.WTHelperProvDataFromStateData(wd.hWVTStateData)
+        if not prov:
+            return False
+        sgnr = wintrust.WTHelperGetProvSignerFromChain(prov, 0, False, 0)
+        if not sgnr or not sgnr.contents.pChainContext:
+            return False
+        para = _CERT_CHAIN_POLICY_PARA(cbSize=ctypes.sizeof(_CERT_CHAIN_POLICY_PARA), dwFlags=0)
+        status = _CERT_CHAIN_POLICY_STATUS(cbSize=ctypes.sizeof(_CERT_CHAIN_POLICY_STATUS))
+        ok = crypt32.CertVerifyCertificateChainPolicy(
+            CERT_CHAIN_POLICY_MICROSOFT_ROOT,
+            sgnr.contents.pChainContext,
+            ctypes.byref(para),
+            ctypes.byref(status),
+        )
+        return bool(ok) and status.dwError == 0
+    finally:
+        if wd.hWVTStateData:
+            wd.dwStateAction = WTD_STATEACTION_CLOSE
+            wintrust.WinVerifyTrust(None, ctypes.byref(_WINTRUST_ACTION_GENERIC_VERIFY_V2), ctypes.byref(wd))
+
+
+def _verify_microsoft_signed_and_hash(
+    path,
+    *,
+    hcat,
+    kernel,
+    wintrust,
+    crypt32,
+    allow_embedded,
+    max_bytes=MAX_TOOLCHAIN_FILE_BYTES,
+    return_bytes=False,
+):
+    """Hash and verify Microsoft Windows Catalog / Authenticode signature on a single non-reparse OS file handle."""
+    try:
+        if is_reparse_point(path) or path.resolve() != path:
+            return (None, None)
+    except OSError:
+        return (None, None)
+
+    hf = kernel.CreateFileW(
+        str(path),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if not hf or hf == INVALID_HANDLE_VALUE:
+        return (None, None)
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not kernel.GetFileInformationByHandle(hf, ctypes.byref(info)):
+            return (None, None)
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
+            return (None, None)
+        file_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+        if file_size > max_bytes:
+            return (None, None)
+
+        hasher = hashlib.sha256()
+        chunks = [] if return_bytes else None
+        read_buf = ctypes.create_string_buffer(65536)
+        total = 0
+        nread = wintypes.DWORD(0)
+        while True:
+            if not kernel.ReadFile(hf, read_buf, 65536, ctypes.byref(nread), None):
+                return (None, None)
+            if not nread.value:
+                break
+            total += nread.value
+            if total > max_bytes:
+                return (None, None)
+            chunk = read_buf.raw[:nread.value]
+            hasher.update(chunk)
+            if chunks is not None:
+                chunks.append(chunk)
+        digest = hasher.hexdigest()
+        raw_bytes = b"".join(chunks) if chunks is not None else None
+
+        if not kernel.SetFilePointerEx(hf, 0, None, 0):
+            return (None, None)
+
+        verified = False
+        hash_size = wintypes.DWORD(0)
+        wintrust.CryptCATAdminCalcHashFromFileHandle2(hcat, hf, ctypes.byref(hash_size), None, 0)
+        if hash_size.value > 0:
+            hash_buf = (ctypes.c_ubyte * hash_size.value)()
+            if wintrust.CryptCATAdminCalcHashFromFileHandle2(hcat, hf, ctypes.byref(hash_size), hash_buf, 0):
+                tag = bytes(hash_buf).hex().upper()
+                prev_cat = wintypes.HANDLE(0)
+                current_hc = None
+                try:
+                    while True:
+                        current_hc = None
+                        hc = wintrust.CryptCATAdminEnumCatalogFromHash(
+                            hcat, hash_buf, hash_size.value, 0, ctypes.byref(prev_cat),
+                        )
+                        if not hc:
+                            break
+                        current_hc = hc
+                        prev_cat = wintypes.HANDLE(hc)
+                        ci = _CATALOG_INFO(cbStruct=ctypes.sizeof(_CATALOG_INFO))
+                        if not wintrust.CryptCATCatalogInfoFromContext(hc, ctypes.byref(ci), 0):
+                            continue
+                        wci = _WINTRUST_CATALOG_INFO(
+                            cbStruct=ctypes.sizeof(_WINTRUST_CATALOG_INFO),
+                            pcwszCatalogFilePath=ci.wszCatalogFile,
+                            pcwszMemberTag=tag,
+                            pcwszMemberFilePath=str(path),
+                            hMemberFile=hf,
+                            pbCalculatedFileHash=hash_buf,
+                            cbCalculatedFileHash=hash_size.value,
+                            hCatAdmin=hcat,
+                        )
+                        wd = _WINTRUST_DATA(
+                            cbStruct=ctypes.sizeof(_WINTRUST_DATA),
+                            dwUIChoice=WTD_UI_NONE,
+                            fdwRevocationChecks=WTD_REVOKE_NONE,
+                            dwUnionChoice=WTD_CHOICE_CATALOG,
+                            dwStateAction=WTD_STATEACTION_VERIFY,
+                            dwProvFlags=WTD_CACHE_ONLY_URL_RETRIEVAL,
+                        )
+                        wd.u.pCatalog = ctypes.pointer(wci)
+                        if _verify_wvt_microsoft_root(wintrust, crypt32, wd):
+                            verified = True
+                            break
+                finally:
+                    if current_hc:
+                        wintrust.CryptCATAdminReleaseCatalogContext(hcat, current_hc, 0)
+
+        if not verified and allow_embedded:
+            if not kernel.SetFilePointerEx(hf, 0, None, 0):
+                return (None, None)
+            wfi = _WINTRUST_FILE_INFO(
+                cbStruct=ctypes.sizeof(_WINTRUST_FILE_INFO),
+                pcwszFilePath=str(path),
+                hFile=hf,
+            )
+            wd = _WINTRUST_DATA(
+                cbStruct=ctypes.sizeof(_WINTRUST_DATA),
+                dwUIChoice=WTD_UI_NONE,
+                fdwRevocationChecks=WTD_REVOKE_NONE,
+                dwUnionChoice=WTD_CHOICE_FILE,
+                dwStateAction=WTD_STATEACTION_VERIFY,
+                dwProvFlags=WTD_CACHE_ONLY_URL_RETRIEVAL,
+            )
+            wd.u.pFile = ctypes.pointer(wfi)
+            verified = _verify_wvt_microsoft_root(wintrust, crypt32, wd)
+
+        return (digest, raw_bytes) if verified else (None, None)
+    finally:
+        kernel.CloseHandle(hf)
+
+
+def _verified_compiler_toolchain():
+    """Verify the effective .NET Framework 4 csc.exe environment, response files, and Microsoft-signed toolchain."""
+    if os.name != "nt":
+        return None
+    for key, value in os.environ.items():
+        if not value:
+            continue
+        upper = key.upper()
+        if upper in BLOCKED_COMPILER_ENV_VARS or upper.startswith(BLOCKED_COMPILER_ENV_PREFIXES):
+            return None
+
+    try:
+        kernel, wintrust, crypt32 = _win32_trust_apis()
+    except OSError:
+        return None
+
+    sys_win = _system_windows_dir(kernel)
+    if sys_win is None or _has_reparse_component(sys_win) or not sys_win.is_dir():
+        return None
+    windir = os.environ.get("WINDIR")
+    if not windir or not Path(windir).is_absolute() or _has_reparse_component(windir) or not _same_executable_path(windir, sys_win):
+        return None
+    sysroot = os.environ.get("SYSTEMROOT")
+    if sysroot and (not Path(sysroot).is_absolute() or _has_reparse_component(sysroot) or not _same_executable_path(sysroot, sys_win)):
+        return None
+
+    try:
+        fw = shared_game.framework_dir()
+    except (KeyError, OSError, TypeError, ValueError):
+        return None
+    expected_fw = sys_win / "Microsoft.NET/Framework64/v4.0.30319"
+    if _has_reparse_component(fw) or not fw.is_dir() or not _same_executable_path(fw, expected_fw):
+        return None
+    try:
+        fw_resolved = fw.resolve()
+        raw_cwd = Path.cwd()
+        cwd_resolved = raw_cwd.resolve()
+    except OSError:
+        return None
+
+    hcat = wintypes.HANDLE()
+    if not wintrust.CryptCATAdminAcquireContext2(
+        ctypes.byref(hcat), ctypes.byref(_DRIVER_ACTION_VERIFY), "SHA256", None, 0,
+    ):
+        return None
+    try:
+        rsp_digest, rsp_bytes = _verify_microsoft_signed_and_hash(
+            fw_resolved / "csc.rsp",
+            hcat=hcat,
+            kernel=kernel,
+            wintrust=wintrust,
+            crypt32=crypt32,
+            allow_embedded=False,
+            max_bytes=CSC_RSP_MAX_BYTES,
+            return_bytes=True,
+        )
+        rsp_dlls = _parse_stock_csc_rsp(rsp_bytes) if rsp_digest is not None else None
+        if rsp_digest is None or rsp_dlls is None:
+            return None
+
+        framework_dlls = []
+        seen_dlls = set()
+        for dll_name in ("mscorlib.dll", "System.Web.Extensions.dll", *rsp_dlls):
+            key = dll_name.casefold()
+            if key not in seen_dlls:
+                seen_dlls.add(key)
+                framework_dlls.append(dll_name)
+
+        # csc.exe (without /noconfig) loads <cwd>\csc.rsp and searches <cwd> before <fw> for bare /r: refs.
+        if not _same_executable_path(cwd_resolved, fw_resolved):
+            for cwd_dir in (raw_cwd, cwd_resolved):
+                if _path_exists_or_link(cwd_dir / "csc.rsp"):
+                    return None
+                for dll_name in framework_dlls:
+                    if _path_exists_or_link(cwd_dir / dll_name):
+                        return None
+
+        digests = {
+            "toolchain:cwd": os.path.normcase(str(cwd_resolved)),
+            "toolchain:raw_cwd": os.path.normcase(str(raw_cwd)),
+            "toolchain:fw": os.path.normcase(str(fw_resolved)),
+            "toolchain:csc.rsp": rsp_digest,
+        }
+        for filename in ("csc.exe", *framework_dlls):
+            digest, _ = _verify_microsoft_signed_and_hash(
+                fw_resolved / filename,
+                hcat=hcat,
+                kernel=kernel,
+                wintrust=wintrust,
+                crypt32=crypt32,
+                allow_embedded=True,
+            )
+            if digest is None:
+                return None
+            digests["toolchain:" + filename.casefold()] = digest
+
+        config_path = fw_resolved / "csc.exe.config"
+        if _path_exists_or_link(config_path):
+            config_digest, _ = _verify_microsoft_signed_and_hash(
+                config_path,
+                hcat=hcat,
+                kernel=kernel,
+                wintrust=wintrust,
+                crypt32=crypt32,
+                allow_embedded=False,
+                max_bytes=CSC_RSP_MAX_BYTES,
+            )
+            if config_digest is None:
+                return None
+            digests["toolchain:csc.exe.config"] = config_digest
+        else:
+            digests["toolchain:csc.exe.config"] = "absent"
+        return digests
+    finally:
+        wintrust.CryptCATAdminReleaseContext(hcat, 0)
+
+
+def _verified_controller_release_digests(game_data, binaries=None):
+    """Return pinned release digests iff loaded builder, toolchain, sources, static assets, and refs verify."""
     setup_path = ROOT / "Mods/CaptainDuel/setup.py"
     game_py_path = ROOT / "Shared/game.py"
     setup_bytes = _read_file_strict(setup_path)
@@ -583,11 +1159,26 @@ def _verified_controller_release_digests(game_data):
             return None
         digests[name_cf] = digest
     managed = Path(game_data) / "Managed"
+    if _has_reparse_component(managed):
+        return None
     for dll_name, expected_sha in VERIFIED_MANAGED_REFERENCE_HASHES.items():
         digest = _file_sha256_strict(managed / dll_name)
         if digest != expected_sha:
             return None
         digests["managed:" + dll_name.casefold()] = digest
+    if binaries is not None:
+        for dll_name, expected_sha in VERIFIED_RUNTIME_REFERENCE_HASHES.items():
+            payload = binaries.get(("game", "BepInEx/core/" + dll_name))
+            if not isinstance(payload, (bytes, bytearray)):
+                return None
+            digest = hashlib.sha256(payload).hexdigest()
+            if digest != expected_sha:
+                return None
+            digests["runtime:" + dll_name.casefold()] = digest
+    toolchain = _verified_compiler_toolchain()
+    if toolchain is None:
+        return None
+    digests.update(toolchain)
     return digests
 
 
@@ -1211,10 +1802,10 @@ class Installation:
                    file_version(binary) < tuple(map(int, captain.PLUGIN_VERSION.split("."))))
         binaries = dict(runtime)
         if upgrade:
-            before_release = _verified_controller_release_digests(self.game / DATA)
+            before_release = _verified_controller_release_digests(self.game / DATA, binaries)
             build = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="frontier-build-")))
             captain.build(self.game / DATA, binaries, build)
-            after_release = _verified_controller_release_digests(self.game / DATA)
+            after_release = _verified_controller_release_digests(self.game / DATA, binaries)
             if before_release is not None and after_release == before_release:
                 adviser_bytes = binaries.get(("game", "BepInEx/plugins/CaptainDuel/adviser.py"))
                 replay_bytes = binaries.get(("game", "BepInEx/plugins/CaptainDuel/replay.html"))

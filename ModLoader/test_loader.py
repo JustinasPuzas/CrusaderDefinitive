@@ -890,6 +890,7 @@ class LoaderTest(unittest.TestCase):
             "BepInEx.dll", "0Harmony.dll", "System.Web.Extensions.dll",
         }
         self.assertEqual(managed_refs, set(manager.VERIFIED_MANAGED_REFERENCE_HASHES))
+        self.assertEqual({"BepInEx.dll", "0Harmony.dll"}, set(manager.VERIFIED_RUNTIME_REFERENCE_HASHES))
 
         # 2. Verify a clean LF checkout (as permitted by .gitattributes) passes provenance verification,
         # compiles/installs/archives LF static assets + compiled binaries, and prunes cleanly.
@@ -965,6 +966,152 @@ class LoaderTest(unittest.TestCase):
         # Shipped prune (no test-injected hashes) verifies and removes the archived real parked build.
         self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 1)
         self.assertEqual(list((self.game / ".crusader-mod-loader/frontier-migrations").iterdir()), [])
+
+    def test_frontier_effective_compiler_toolchain_verification(self):
+        self._copy_managed_refs()
+        if not (self.game / DATA / "Managed/Assembly-CSharp.dll").is_file():
+            self.skipTest("Crusader DE game assemblies are unavailable")
+
+        # 1. Clean system toolchain verifies with Microsoft-signed csc.exe, csc.rsp, and framework assemblies.
+        toolchain = manager._verified_compiler_toolchain()
+        self.assertIsNotNone(toolchain)
+        for key in (
+            "toolchain:cwd",
+            "toolchain:fw",
+            "toolchain:csc.exe",
+            "toolchain:csc.rsp",
+            "toolchain:system.web.extensions.dll",
+            "toolchain:mscorlib.dll",
+        ):
+            self.assertIn(key, toolchain)
+
+        # 2. Redirected WINDIR (even pointing to a valid Framework64 directory) and relative WINDIR / redirected SYSTEMROOT fail closed.
+        fake_win = self.root / "fake-windows"
+        fake_fw = fake_win / "Microsoft.NET/Framework64/v4.0.30319"
+        fake_fw.mkdir(parents=True)
+        real_fw = Path(toolchain["toolchain:fw"])
+        shutil.copyfile(real_fw / "csc.exe", fake_fw / "csc.exe")
+        shutil.copyfile(real_fw / "csc.rsp", fake_fw / "csc.rsp")
+        with mock.patch.dict(os.environ, {"WINDIR": str(fake_win)}):
+            self.assertIsNone(manager._verified_compiler_toolchain())
+            self.assertIsNone(manager._verified_controller_release_digests(self.game / DATA))
+        with mock.patch.dict(os.environ, {"WINDIR": "WINDOWS"}):
+            self.assertIsNone(manager._verified_compiler_toolchain())
+        with mock.patch.dict(os.environ, {"SYSTEMROOT": str(fake_win)}):
+            self.assertIsNone(manager._verified_compiler_toolchain())
+
+        # 3. Compiler/CLR override environment variables fail closed.
+        for env_override in (
+            {"LIB": str(self.root)},
+            {"DEVPATH": str(self.root)},
+            {"COMPLUS_Version": "v4.0.30319"},
+            {"COR_ENABLE_PROFILING": "1"},
+            {"DOTNET_STARTUP_HOOKS": str(self.root / "hook.dll")},
+        ):
+            with self.subTest(env=env_override), mock.patch.dict(os.environ, env_override):
+                self.assertIsNone(manager._verified_compiler_toolchain())
+
+        # 4. Local csc.rsp in Path.cwd() fails closed during a real Installation.change() and preserves its backup.
+        local_rsp_cwd = self.root / "local-rsp-cwd"
+        local_rsp_cwd.mkdir()
+        (local_rsp_cwd / "csc.rsp").write_text("/define:LOCAL_CUSTOM_BUILD\r\n", encoding="utf-8")
+        orig_cwd = os.getcwd()
+        os.chdir(local_rsp_cwd)
+        try:
+            self.assertIsNone(manager._verified_compiler_toolchain())
+            self.assertIsNone(manager._verified_controller_release_digests(self.game / DATA))
+            self.install.change(self.captain, True)
+        finally:
+            os.chdir(orig_cwd)
+        runtime, _ = self.install.paths(self.captain, self.captain.units[-1])
+        custom_rsp_dll = (runtime / "CaptainDuel.dll").read_bytes()
+        self.assertNotIn(
+            hashlib.sha256(custom_rsp_dll).hexdigest(),
+            manager._load_controller_provenance(self.game).get("captainduel.dll", []),
+        )
+        # Park and upgrade from clean cwd -> backup compiled with local csc.rsp MUST survive max_backups=0.
+        self.install.change(self.captain, False)
+        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+            self.install.change(self.captain, True)
+        self.install.prune_frontier_migrations(max_backups=0)
+        game_migrations = self.game / ".crusader-mod-loader/frontier-migrations"
+        preserved = [p for p in game_migrations.rglob("CaptainDuel.dll") if p.read_bytes() == custom_rsp_dll]
+        self.assertEqual(len(preserved), 1)
+
+        # 5. Shadowed framework DLL (e.g. System.dll) in Path.cwd() fails closed because csc.exe searches cwd before fw.
+        shadow_cwd = self.root / "shadow-dll-cwd"
+        shadow_cwd.mkdir()
+        (shadow_cwd / "System.dll").write_bytes(b"MZshadow")
+        os.chdir(shadow_cwd)
+        try:
+            self.assertIsNone(manager._verified_compiler_toolchain())
+        finally:
+            os.chdir(orig_cwd)
+
+        # 6. Strict csc.rsp parser rejects custom flags/paths/nested @response files and accepts stock csc.rsp.
+        self.assertIsNotNone(manager._parse_stock_csc_rsp((real_fw / "csc.rsp").read_bytes()))
+        for bad_rsp in (
+            b"/r:System.dll\n/r:System.Core.dll\n/define:CUSTOM\n",
+            b"/r:System.dll\n/r:System.Core.dll\n/debug+\n",
+            b"/r:System.dll\n/r:System.Core.dll\n@extra.rsp\n",
+            b"/r:System.dll\n/r:System.Core.dll\n/r:C:\\evil.dll\n",
+            b"/r:System.dll\n/r:System.Core.dll\n/r:../evil.dll\n",
+            b"/r:Accessibility.dll\n",
+            b"\xff\xfeinvalid",
+            b"#" * (manager.CSC_RSP_MAX_BYTES + 1),
+        ):
+            self.assertIsNone(manager._parse_stock_csc_rsp(bad_rsp))
+
+        # 7. Single-handle Microsoft signature check rejects tampered PE code, tampered csc.rsp, unsigned DLL,
+        # and valid non-Microsoft third-party signed executables (python.exe).
+        kernel, wintrust, crypt32 = manager._win32_trust_apis()
+        hcat = ctypes.wintypes.HANDLE()
+        self.assertTrue(wintrust.CryptCATAdminAcquireContext2(
+            ctypes.byref(hcat), ctypes.byref(manager._DRIVER_ACTION_VERIFY), "SHA256", None, 0,
+        ))
+        try:
+            tampered_csc = self.root / "tampered-csc.exe"
+            raw_csc = bytearray((real_fw / "csc.exe").read_bytes())
+            raw_csc[4096] ^= 0xFF
+            tampered_csc.write_bytes(bytes(raw_csc))
+            self.assertEqual(
+                manager._verify_microsoft_signed_and_hash(
+                    tampered_csc, hcat=hcat, kernel=kernel, wintrust=wintrust, crypt32=crypt32, allow_embedded=True,
+                ),
+                (None, None),
+            )
+            tampered_rsp = self.root / "tampered-csc.rsp"
+            tampered_rsp.write_bytes((real_fw / "csc.rsp").read_bytes() + b"/define:EVIL\r\n")
+            self.assertEqual(
+                manager._verify_microsoft_signed_and_hash(
+                    tampered_rsp, hcat=hcat, kernel=kernel, wintrust=wintrust, crypt32=crypt32, allow_embedded=False,
+                ),
+                (None, None),
+            )
+            unsigned_dll = self.root / "unsigned.dll"
+            unsigned_dll.write_bytes(b"MZ" + b"\x00" * 512)
+            self.assertEqual(
+                manager._verify_microsoft_signed_and_hash(
+                    unsigned_dll, hcat=hcat, kernel=kernel, wintrust=wintrust, crypt32=crypt32, allow_embedded=True,
+                ),
+                (None, None),
+            )
+            self.assertEqual(
+                manager._verify_microsoft_signed_and_hash(
+                    Path(sys.executable).resolve(),
+                    hcat=hcat, kernel=kernel, wintrust=wintrust, crypt32=crypt32, allow_embedded=True,
+                ),
+                (None, None),
+            )
+        finally:
+            wintrust.CryptCATAdminReleaseContext(hcat, 0)
+
+        # 8. Modified BepInEx/0Harmony runtime references passed in binaries fail closed.
+        bad_binaries = {
+            ("game", "BepInEx/core/BepInEx.dll"): b"custom-bepinex",
+            ("game", "BepInEx/core/0Harmony.dll"): b"custom-harmony",
+        }
+        self.assertIsNone(manager._verified_controller_release_digests(self.game / DATA, bad_binaries))
 
 
 class Win32ProcessProbeTest(unittest.TestCase):

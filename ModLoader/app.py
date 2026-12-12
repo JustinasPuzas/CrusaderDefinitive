@@ -17,7 +17,7 @@ import webbrowser
 import zipfile
 
 from manager import Installation, check_game, find_game, import_mod
-from lobby_sync import restore, session_file, trusted_hosts
+from lobby_sync import ZipDirectoryTooLargeError, open_bounded_zip, restore, session_file, trusted_hosts
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Mods.LargeMaps.generate import PRESETS, LANDSCAPES, generate
 from Mods.LargeMaps.landscapes import STEAM_SCENARIOS, WIDE_LANDSCAPES
@@ -25,6 +25,8 @@ from Mods.LargeMaps.landscapes import STEAM_SCENARIOS, WIDE_LANDSCAPES
 LOADER_POLICY = ("default-src 'self'; object-src 'none'; base-uri 'none'; "
                  "frame-ancestors 'none'; form-action 'none'")
 MAX_MODPAGE_ASSET_BYTES = 32 * 1024 * 1024
+MAX_MODPAGE_ZIP_CD_BYTES = 2 * 1024 * 1024
+MAX_MODPAGE_ZIP_ENTRIES = 16384
 MODPAGE_CHUNK_BYTES = 64 * 1024
 # Only STORED and DEFLATED enforce per-chunk output limits in CPython's ZipExtFile._read1;
 # BZIP2 and LZMA decompress full blocks without an output cap before clipping.
@@ -278,7 +280,13 @@ class Handler(BaseHTTPRequestHandler):
             asset = unquote(encoded, errors="strict")
             parts = safe_parts(asset)
             if source.suffix.lower() == ".zip" and source.is_file():
-                with zipfile.ZipFile(source) as archive:
+                with open_bounded_zip(
+                    source,
+                    max_cd_bytes=MAX_MODPAGE_ZIP_CD_BYTES,
+                    max_entries=MAX_MODPAGE_ZIP_ENTRIES,
+                ) as archive:
+                    if len(archive.infolist()) > MAX_MODPAGE_ZIP_ENTRIES:
+                        raise _AssetTooLargeError("Mod page archive has too many entries.")
                     info = archive.getinfo("modpage/" + asset)
                     if info.compress_type not in SUPPORTED_MODPAGE_COMPRESSIONS:
                         raise _UnsupportedAssetEncodingError("Unsupported mod page compression method.")
@@ -296,7 +304,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise _AssetTooLargeError("Page asset is too large.")
                 with path.open("rb") as stream:
                     data = _read_bounded(stream, MAX_MODPAGE_ASSET_BYTES)
-        except _AssetTooLargeError:
+        except (_AssetTooLargeError, ZipDirectoryTooLargeError):
             return self.json({"error": "Mod page asset is too large."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         except _UnsupportedAssetEncodingError:
             return self.json({"error": "Unsupported mod page compression method."}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)

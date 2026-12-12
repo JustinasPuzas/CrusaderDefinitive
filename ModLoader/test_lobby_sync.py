@@ -611,6 +611,27 @@ class LobbySyncTest(unittest.TestCase):
         self.assertEqual((self.guest.game / "BepInEx/plugins/Mine.dll").read_bytes(), b"mine")
         self.assertFalse((self.guest.game / "BepInEx/plugins/Remote.dll").exists())
 
+    def test_apply_pack_rejects_oversized_central_directory_before_parsing(self):
+        import struct
+
+        out = bytearray()
+        cd = bytearray()
+        extra = b"\xfe\xca" + struct.pack("<H", 60 * 1024 - 4) + (b"X" * (60 * 1024 - 4))
+        for i in range(50):
+            name = f"files/{i:064x}".encode()
+            offset = len(out)
+            out += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 0, 0, len(name), 0) + name
+            cd += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, len(name), len(extra), 0, 0, 0, 0, offset) + name + extra
+        cd_offset = len(out)
+        cd_size = len(cd)
+        out += cd
+        out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 50, 50, cd_size, cd_offset, 0)
+        self.file.write_bytes(bytes(out))
+
+        with mock.patch.object(zipfile.ZipFile, "_RealGetContents", side_effect=AssertionError("ZipFile must not parse oversized CD")), \
+                self.assertRaises(ValueError):
+            apply_pack(self.guest, self.file, "0" * 64)
+
     def test_lobby_sync_cs_guard_trust_quoting_and_offer_validation(self):
         csc = framework_dir() / "csc.exe"
         if not csc.is_file():
