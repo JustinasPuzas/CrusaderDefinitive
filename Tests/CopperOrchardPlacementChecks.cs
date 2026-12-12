@@ -15,7 +15,7 @@ internal static class CopperOrchardPlacementChecks
             return File.Exists(path) ? Assembly.LoadFrom(path) : null;
         };
         Run();
-        Console.WriteLine("PASS: 10x10 exact terrain/oasis suitability, worker-linked/gatehouse/detour routing, timeout rotation, readback, inn 5x5/20-wood gate, pop-scaled bread/service recovery and equipment food floor.");
+        Console.WriteLine("PASS: 10x10 exact terrain/oasis suitability, post-placement worker-linked/gatehouse/detour routing, timeout rotation, readback, inn 5x5/20-wood gate, pop-scaled bread/Copper-scoped service recovery and equipment food floor.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -271,6 +271,83 @@ public sealed unsafe partial class Captain
             "selector must reject the closer detached-granary-rim orchard and reach the legal detour orchard through an open gatehouse");
         CheckOrchard(!SelectCopperOrchardSite(selKeep,30,selOwn,selOwn,new[]{301},selTimeouts,selRead,unreserved,null,out sx,out sy,out sdist),
             "selector must reject the orchard when the only gatehouse passage is closed");
+
+        // Post-placement route-sealing regression: the 3x3 shed [100..102, 115..117] of cursor (105,120)
+        // plugs the sole 3-tile-wide corridor between keep (west) and granary rim (110,116) (east).
+        // Before placement the 7-step route appears open, but occupying the nine shed cells severs keep
+        // ingress from the granary approach. Selector must reject (105,120) until an alternate bypass exists.
+        var sealKeep=new Building { Id=3, Owner=1, Type=41, X=88, Y=113 };
+        var sealDoor=new Building { Id=5, Owner=1, Type=73, X=95, Y=116 };
+        var sealGranary=new Building { Id=191, Owner=1, Type=19, X=111, Y=115 };
+        var sealOwn=new List<Building>{sealKeep,sealDoor,sealGranary};
+        var sealTiles=new Dictionary<int,E.LogicDebugInfo>();
+        for(int kx=88;kx<=94;kx++)for(int ky=113;ky<=119;ky++)
+            sealTiles[OrchardCell(kx,ky)]=new E.LogicDebugInfo { structure_layer=3, height_layer=220, default_height_layer=8, path_connection_layer=1, path_linkage_layer=0 };
+        sealTiles[OrchardCell(95,116)]=new E.LogicDebugInfo { structure_layer=5, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=255 };
+        for(int gx=111;gx<=114;gx++)for(int gy=115;gy<=118;gy++)
+            sealTiles[OrchardCell(gx,gy)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=0 };
+        // Build a sealed canyon enclosing the keep (x=86..99) on the west and the granary (x=103..116) on the east,
+        // with the ONLY bridge across x=100..102 at y=115..117 (exact 3x3 shed of cursor (105,120)).
+        for(int wx=85;wx<=117;wx++) { sealTiles[OrchardCell(wx,110)]=wallBlock; sealTiles[OrchardCell(wx,126)]=wallBlock; }
+        for(int wy=110;wy<=126;wy++) { sealTiles[OrchardCell(85,wy)]=wallBlock; sealTiles[OrchardCell(117,wy)]=wallBlock; }
+        for(int wy=110;wy<=114;wy++)for(int wx=100;wx<=102;wx++)sealTiles[OrchardCell(wx,wy)]=wallBlock;
+        for(int wy=118;wy<=126;wy++)sealTiles[OrchardCell(99,wy)]=wallBlock;
+        // Put the fertile 10x10 plot [100..109, 115..124] (cursor (105,120), shed [100..102, 115..117]).
+        for(int ox=100;ox<110;ox++)for(int oy=115;oy<125;oy++)sealTiles[OrchardCell(ox,oy)]=fertile;
+        Func<int,int,E.LogicDebugInfo> sealRead=(x,y)=>{
+            E.LogicDebugInfo c;
+            return sealTiles.TryGetValue(OrchardCell(x,y),out c) ? c : drySand;
+        };
+        CheckOrchard(!SelectCopperOrchardSite(sealKeep,35,sealOwn,sealOwn,noClosed,new Dictionary<int,int>(),sealRead,unreserved,null,out sx,out sy,out sdist),
+            "reject orchard cursor whose 3x3 shed severs the sole keep-to-granary corridor");
+        // Direct FindLinkedOrchard call with the same sealing cursor must also reject.
+        var sealDirect=new Dictionary<int,int> { {OrchardCell(103,116), OrchardCell(105,120)} };
+        CheckOrchard(FindLinkedOrchard(sealKeep,50,new List<Building>{sealGranary},sealOwn,noClosed,sealDirect,new Dictionary<int,int>(),sealRead,out distance)<0,
+            "FindLinkedOrchard must also reject a real sealing cursor");
+        // Opening a separate north bypass at y=112 restores keep-to-granary reachability with the shed occupied.
+        for(int wx=100;wx<=102;wx++)sealTiles.Remove(OrchardCell(wx,112));
+        CheckOrchard(SelectCopperOrchardSite(sealKeep,35,sealOwn,sealOwn,noClosed,new Dictionary<int,int>(),sealRead,unreserved,null,out sx,out sy,out sdist) &&
+            sx==105 && sy==120 && sdist==7,
+            "accept orchard cursor once an alternate bypass preserves keep-to-granary reachability");
+        // Re-close the bypass and extend the fertile strip 1 tile south to y=125 so cursor (105,121)
+        // [shed 100..102, 116..118] leaves y=115 open above the shed, while higher-oasis cursor (105,120)
+        // [shed 100..102, 115..117] still plugs the sole corridor (y=115..117 between walls at y=114 and (99,118..126)).
+        // Both cursors share exits (103,116) and (103,117); the sealing cursor must not shadow the valid sibling.
+        for(int wx=100;wx<=102;wx++)sealTiles[OrchardCell(wx,112)]=wallBlock;
+        for(int ox=100;ox<110;ox++)sealTiles[OrchardCell(ox,125)]=fertile;
+        var highOasis=fertile; highOasis.town_oasis=40;
+        sealTiles[OrchardCell(105,120)]=highOasis;
+        CheckOrchard(SelectCopperOrchardSite(sealKeep,35,sealOwn,sealOwn,noClosed,new Dictionary<int,int>(),sealRead,unreserved,null,out sx,out sy,out sdist) &&
+            sx==105 && sy==121,
+            "reject higher-oasis sealing cursor (105,120) and select non-sealing sibling (105,121) leaving y=115 open");
+        // Shed overlapping the granary's sole walkable rim tile must be rejected even though the rim tile is open pre-placement.
+        var rimKeep=new Building { Id=3, Owner=1, Type=41, X=196, Y=200 };
+        var rimDoor=new Building { Id=5, Owner=1, Type=73, X=203, Y=203 };
+        var rimGranary=new Building { Id=191, Owner=1, Type=19, X=210, Y=196 };
+        var rimOwn=new List<Building>{rimKeep,rimDoor,rimGranary};
+        var rimTiles=new Dictionary<int,E.LogicDebugInfo>();
+        for(int kx=196;kx<=202;kx++)for(int ky=200;ky<=206;ky++)
+            rimTiles[OrchardCell(kx,ky)]=new E.LogicDebugInfo { structure_layer=3, height_layer=220, default_height_layer=8, path_connection_layer=1, path_linkage_layer=0 };
+        rimTiles[OrchardCell(203,203)]=new E.LogicDebugInfo { structure_layer=5, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=255 };
+        for(int gx=209;gx<=214;gx++)rimTiles[OrchardCell(gx,195)]=wallBlock;
+        for(int gy=195;gy<=200;gy++) { rimTiles[OrchardCell(209,gy)]=wallBlock; rimTiles[OrchardCell(214,gy)]=wallBlock; }
+        // Granary at (210..213, 196..199) with directional link South ONLY from (211,199) -> (211,200),
+        // which lies inside the 3x3 shed [210..212, 200..202] of cursor (215,205).
+        for(int gx=210;gx<=213;gx++)for(int gy=196;gy<=199;gy++)
+            rimTiles[OrchardCell(gx,gy)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=1 };
+        rimTiles[OrchardCell(211,199)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=16 };
+        for(int ox=210;ox<220;ox++)for(int oy=200;oy<210;oy++)rimTiles[OrchardCell(ox,oy)]=fertile;
+        Func<int,int,E.LogicDebugInfo> rimRead=(x,y)=>{
+            E.LogicDebugInfo c;
+            return rimTiles.TryGetValue(OrchardCell(x,y),out c) ? c : drySand;
+        };
+        CheckOrchard(!SelectCopperOrchardSite(rimKeep,35,rimOwn,rimOwn,noClosed,new Dictionary<int,int>(),rimRead,unreserved,null,out sx,out sy,out sdist),
+            "reject orchard cursor whose 3x3 shed occupies the granary's sole valid approach tile");
+        // Opening a second valid granary approach at (213,199) -> (213,200) outside the 3x3 shed [210..212, 200..202] admits (215,205).
+        rimTiles[OrchardCell(213,199)]=new E.LogicDebugInfo { structure_layer=191, height_layer=8, default_height_layer=8, path_connection_layer=1, path_linkage_layer=16 };
+        CheckOrchard(SelectCopperOrchardSite(rimKeep,35,rimOwn,rimOwn,noClosed,new Dictionary<int,int>(),rimRead,unreserved,null,out sx,out sy,out sdist) &&
+            sx==215 && sy==205 && sdist==0,
+            "accept orchard cursor when a second valid granary approach remains open beside the shed");
         // If a granary cell explicitly carries directional linkage that excludes its adjacent open tile,
         // that non-linked side must not seed delivery even inside the keep component.
         routes[OrchardCell(30,50)]=new E.LogicDebugInfo { structure_layer=191, path_connection_layer=1, path_linkage_layer=1, height_layer=8, default_height_layer=8 }; // N only, excludes E(4) and S(16)
@@ -312,18 +389,26 @@ public sealed unsafe partial class Captain
             !ShouldBuyFrontierBread("The Copper Rider",true,80,80,95,1000) &&
             !ShouldBuyFrontierBread("Bellfounder",false,80,80,95,1000),
             "buy Copper bread past 80 food up to population + 5 while respecting cash and granary gates");
-        // Live food service decision: stalled local producer, staffed zero-delivery producer with
-        // demonstrated PaidSupply recovery, and workforce reserve enforcement.
-        CheckOrchard(!FoodSupplyServed(true,true,true,true,10000,-1,-1,1000,80,95) &&
-            FoodSupplyServed(true,true,true,true,10000,-1,-1,1000,95,95),
-            "require food >= population when local deliveries stall");
-        CheckOrchard(FoodSupplyServed(true,false,false,true,10000,8000,9500,1000,100,95),
-            "allow demonstrated paid supply to serve a staffed producer with zero deliveries yet");
-        CheckOrchard(!FoodSupplyServed(true,false,false,true,10000,8000,9500,150,100,95) &&
-            !FoodSupplyServed(true,false,false,true,10000,8000,9500,1000,94,95) &&
-            !FoodSupplyServed(true,false,false,true,10000,-1,9500,1000,100,95) &&
-            !FoodSupplyServed(true,false,false,false,10000,8000,9500,1000,100,95),
-            "reject paid-supply recovery when cash, food stock, purchase recency, or market/granary is missing");
+        // Live food service decision: stalled local producer, Copper-only staffed zero-delivery
+        // PaidSupply recovery, unchanged baseline for other lords (e.g., Bellfounder), and workforce reserve checks.
+        CheckOrchard(!FoodSupplyServed("The Copper Rider",true,true,true,true,10000,-1,-1,1000,80,95) &&
+            FoodSupplyServed("The Copper Rider",true,true,true,true,10000,-1,-1,1000,95,95),
+            "require food >= population when Copper local deliveries stall");
+        CheckOrchard(FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,1000,100,95),
+            "allow demonstrated paid supply to serve Copper's staffed producer with zero deliveries yet");
+        CheckOrchard(!FoodSupplyServed("The Bellfounder",true,false,false,true,10000,8000,9500,1000,100,95) &&
+            !FoodSupplyServed("Bellfounder",true,false,false,true,10000,8000,9500,1000,100,95),
+            "keep staffed zero-delivery paid fallback scoped to Copper without changing other Frontier lords");
+        CheckOrchard(FoodSupplyServed("The Bellfounder",false,false,false,true,10000,8000,9500,1000,100,95) &&
+            FoodSupplyServed("The Bellfounder",true,true,false,true,10000,-1,-1,1000,40,95) &&
+            !FoodSupplyServed("The Bellfounder",true,true,true,true,10000,-1,-1,1000,80,95) &&
+            FoodSupplyServed("The Bellfounder",true,true,true,true,10000,-1,-1,1000,95,95),
+            "preserve baseline unstaffed paid supply and delivered/stalled food service for other Frontier lords");
+        CheckOrchard(!FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,150,100,95) &&
+            !FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,1000,94,95) &&
+            !FoodSupplyServed("The Copper Rider",true,false,false,true,10000,-1,9500,1000,100,95) &&
+            !FoodSupplyServed("The Copper Rider",true,false,false,false,10000,8000,9500,1000,100,95),
+            "reject Copper paid-supply recovery when cash, food stock, purchase recency, or market/granary is missing");
         var wf=new Crusader.Game.WorkforceBudget();
         wf.Observe(3,0,1,1);
         wf.Observe(32,0,0,1); // core vacancy
@@ -333,6 +418,11 @@ public sealed unsafe partial class Captain
         wfReady.Observe(32,0,1,1);
         CheckOrchard(!wfReady.MayHireRegular(2,0,true,true) && wfReady.MayHireRegular(3,0,true,true),
             "demonstrated food service still honors worker reserve");
+        bool bellfounderFood=FoodSupplyServed("The Bellfounder",true,false,false,true,10000,8000,9500,1000,100,95);
+        bool copperFood=FoodSupplyServed("The Copper Rider",true,false,false,true,10000,8000,9500,1000,100,95);
+        CheckOrchard(!wfReady.CoreReady(true,bellfounderFood) && !wfReady.MayHireRegular(8,0,true,bellfounderFood) &&
+            wfReady.CoreReady(true,copperFood) && wfReady.MayHireRegular(8,0,true,copperFood),
+            "staffed zero-delivery paid supply keeps Bellfounder blocked while serving Copper with reserve intact");
 
         // Copper opening inn placement: 5x5 flat clear linked ground and 20-wood affordability.
         var innGround=new E.LogicDebugInfo { height_layer=8, default_height_layer=8,
