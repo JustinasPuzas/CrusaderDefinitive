@@ -15,6 +15,7 @@ import zipfile
 from packages import LIBRARY, RETIRED_LORDS, frontier_lords, check_overlap, library, lord_folder, package
 
 from Mods.CaptainDuel import setup as captain
+from Mods.LargeMaps import editor_plugin
 from Mods.LargeMaps.editor_plugin import compile_plugin
 from Shared.bepinex import get_loader
 from Shared.game import GAME_NAME, NATIVE_SHA256, default_profile, find_game
@@ -24,6 +25,7 @@ STORE = ".crusader-mod-loader"
 GAME_EXE = GAME_NAME + ".exe"
 DATA = GAME_NAME + "_Data"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+LOADER_EXTRA_MANAGED = tuple(dict.fromkeys((*captain.EXTRA_MANAGED, *editor_plugin.EXTRA_MANAGED)))
 
 
 def file_version(path):

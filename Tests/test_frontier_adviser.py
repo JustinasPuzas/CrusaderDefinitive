@@ -731,7 +731,7 @@ class FrontierAdviserTest(unittest.TestCase):
                 match_dir, "adviser_error", "transient before shared read",
                 match=match_id, parent=4242, launch="launch-shared",
             )
-            with play_mod._open_shared_read(error_path) as shared_reader:
+            with adviser._open_shared_read(error_path) as shared_reader:
                 adviser.write_error(
                     match_dir, "locked_chat", "replaced while play.py reader held open",
                     match=match_id, parent=4242, launch="launch-shared",
@@ -745,7 +745,7 @@ class FrontierAdviserTest(unittest.TestCase):
             self.assertIn("replaced while play.py reader held open", resolved_shared["error"])
 
             # 3. clear_error also succeeds while play.py's shared reader handle is held open.
-            with play_mod._open_shared_read(error_path) as shared_reader:
+            with adviser._open_shared_read(error_path) as shared_reader:
                 adviser.clear_error(match_dir)
                 still_readable = shared_reader.read(65536)
             self.assertIn(b"replaced while play.py reader held open", still_readable)
@@ -805,7 +805,7 @@ class FrontierAdviserTest(unittest.TestCase):
 
     def test_controller_validates_and_replays_team_advice(self):
         from Shared.game import GAME_NAME, MANAGED, api_sources, find_game, framework_dir
-        data = find_game() / (GAME_NAME+"_Data")
+        data = find_game(extra_managed=("UnityEngine.IMGUIModule", "com.rlabrecque.steamworks.net")) / (GAME_NAME+"_Data")
         if not (data/"Managed/Assembly-CSharp.dll").is_file():
             self.skipTest("Crusader DE game assemblies are unavailable")
         framework = framework_dir()
@@ -835,6 +835,148 @@ with (folder/'started.txt').open('a') as marker:
                  + ["/r:"+str(ref) for ref in refs] + [str(source) for source in sources])
             _run([str(exe), str(data)], cwd=folder, timeout=20,
                  env=dict(os.environ, CAPTAIN_ADVISER_DIR=str(folder/"advice")))
+
+    def test_mod_loader_upgrades_complete_2_4_4_install_to_local_default(self):
+        if os.name != "nt":
+            self.skipTest("Windows Mod Loader upgrade test")
+        import shutil
+        from Shared.bepinex import get_loader
+        from Shared.game import GAME_NAME, MANAGED, find_game, framework_dir
+        from Mods.CaptainDuel import setup as captain_setup
+        framework = framework_dir()
+        if not (framework / "csc.exe").is_file():
+            self.skipTest("Windows .NET compiler unavailable")
+        real_game = find_game(extra_managed=captain_setup.EXTRA_MANAGED)
+        real_data = real_game / (GAME_NAME + "_Data")
+        if not (real_data / "Plugins/x86_64/CrusaderDE.dll").is_file():
+            self.skipTest("Crusader DE game assemblies are unavailable")
+
+        modloader_dir = str(ROOT / "ModLoader")
+        added_path = modloader_dir not in sys.path
+        if added_path:
+            sys.path.insert(0, modloader_dir)
+        try:
+            import manager
+            from packages import frontier_lords
+
+            expected_ver = tuple(map(int, captain_setup.PLUGIN_VERSION.split(".")))
+            self.assertGreater(expected_ver, (2, 4, 4, 0), "PackageVersion must advance past 2.4.4 to deliver the update")
+
+            with tempfile.TemporaryDirectory(prefix="frontier-upgrade-244-") as temp:
+                root = Path(temp)
+                game = root / "game"
+                profile = root / "profile"
+                managed = game / (GAME_NAME + "_Data/Managed")
+                managed.mkdir(parents=True)
+                (game / (GAME_NAME + ".exe")).write_bytes(b"exe")
+                for dll_name in (*MANAGED, *captain_setup.EXTRA_MANAGED):
+                    shutil.copyfile(real_data / "Managed" / (dll_name + ".dll"), managed / (dll_name + ".dll"))
+                native_dest = game / (GAME_NAME + "_Data/Plugins/x86_64/CrusaderDE.dll")
+                native_dest.parent.mkdir(parents=True)
+                shutil.copyfile(real_data / "Plugins/x86_64/CrusaderDE.dll", native_dest)
+
+                # Seed a complete 2.4.4.0 installation: BepInEx runtime, all 4 Frontier lords,
+                # real 2.4.4.0 PE versioned binaries, and legacy adviser.py / replay.html.
+                for (_, rel), payload in get_loader().items():
+                    dest = game / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(payload)
+                mod = frontier_lords(ROOT / "CustomLords")
+                for index, unit in enumerate(mod.units):
+                    if unit.area != "lords":
+                        continue
+                    lord_dir = profile / "CustomLords" / unit.name
+                    lord_dir.mkdir(parents=True, exist_ok=True)
+                    for name in unit.files:
+                        shutil.copyfile(mod.roster[index] / name, lord_dir / name)
+
+                plugin_dir = game / "BepInEx/plugins/CaptainDuel"
+                plugin_dir.mkdir(parents=True, exist_ok=True)
+                old_dll_src = root / "Old244Dll.cs"
+                old_dll_src.write_text(
+                    'using System.Reflection;\n'
+                    '[assembly: AssemblyFileVersion("2.4.4.0")]\n'
+                    'public static class Old244Stub {}\n',
+                    encoding="utf-8",
+                )
+                old_exe_src = root / "Old244Peer.cs"
+                old_exe_src.write_text(
+                    'using System.Reflection;\n'
+                    '[assembly: AssemblyFileVersion("2.4.4.0")]\n'
+                    'public static class Old244Peer { public static int Main() { return 0; } }\n',
+                    encoding="utf-8",
+                )
+                _run([str(framework / "csc.exe"), "/nologo", "/utf8output", "/target:library",
+                      "/out:" + str(plugin_dir / "CaptainDuel.dll"), str(old_dll_src)])
+                _run([str(framework / "csc.exe"), "/nologo", "/utf8output", "/target:exe",
+                      "/out:" + str(plugin_dir / "CaptainPeer.exe"), str(old_exe_src)])
+                old_adviser = b"# legacy 2.4.4 adviser\n"
+                (plugin_dir / "adviser.py").write_bytes(old_adviser)
+                (plugin_dir / "replay.html").write_bytes(b"<html>legacy 2.4.4</html>")
+
+                self.assertEqual(manager.file_version(plugin_dir / "CaptainDuel.dll"), (2, 4, 4, 0))
+                self.assertEqual(manager.file_version(plugin_dir / "CaptainPeer.exe"), (2, 4, 4, 0))
+
+                install = manager.Installation(game, profile)
+                self.assertEqual(install.status(mod), "Update available")
+                with mock.patch.object(manager, "require_closed"):
+                    install.change(mod, True)
+
+                self.assertEqual(install.status(mod), "Enabled")
+                self.assertEqual(manager.file_version(plugin_dir / "CaptainDuel.dll"), expected_ver)
+                self.assertEqual(manager.file_version(plugin_dir / "CaptainPeer.exe"), expected_ver)
+                self.assertEqual(
+                    (plugin_dir / "adviser.py").read_bytes(),
+                    (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes(),
+                )
+                backups = game / ".crusader-mod-loader/frontier-migrations"
+                archived_advisers = list(backups.rglob("adviser.py"))
+                self.assertEqual(len(archived_advisers), 1)
+                self.assertEqual(archived_advisers[0].read_bytes(), old_adviser)
+                self.assertEqual(len(list(backups.rglob("CaptainDuel.dll"))), 1)
+                self.assertEqual(len(list(backups.rglob("CaptainPeer.exe"))), 1)
+
+                # Load BOTH newly upgraded CaptainPeer.exe and CaptainDuel.dll assemblies and verify
+                # their compiled FrontierLords.Rules defaults to "local" when unconfigured and honors "default=both".
+                checker_src = root / "CheckUpgradedPeer.cs"
+                checker_exe = root / "CheckUpgradedPeer.exe"
+                checker_src.write_text(
+                    'using System; using System.IO; using System.Reflection;\n'
+                    'internal static class CheckUpgradedPeer {\n'
+                    '  public static int Main(string[] args) {\n'
+                    '    string managedDir = args[0];\n'
+                    '    AppDomain.CurrentDomain.AssemblyResolve += (s, e) => {\n'
+                    '      string p = Path.Combine(managedDir, new AssemblyName(e.Name).Name + ".dll");\n'
+                    '      return File.Exists(p) ? Assembly.LoadFrom(p) : null;\n'
+                    '    };\n'
+                    '    for (int i = 1; i < args.Length; i++) {\n'
+                    '      var asm = Assembly.LoadFrom(args[i]);\n'
+                    '      var rulesType = asm.GetType("Crusader.Game.FrontierLords+Rules", true);\n'
+                    '      var adviser = rulesType.GetMethod("Adviser", BindingFlags.Public | BindingFlags.Instance);\n'
+                    '      string defMode = (string)adviser.Invoke(Activator.CreateInstance(rulesType, new object[] { "" }), new object[] { 1, 2 });\n'
+                    '      string optMode = (string)adviser.Invoke(Activator.CreateInstance(rulesType, new object[] { "default=both" }), new object[] { 1, 2 });\n'
+                    '      Console.WriteLine(Path.GetFileName(args[i]) + "=" + defMode + "|" + optMode);\n'
+                    '      if (defMode != "local" || optMode != "both") return 2;\n'
+                    '    }\n'
+                    '    return 0;\n'
+                    '  }\n'
+                    '}\n',
+                    encoding="utf-8",
+                )
+                _run([str(framework / "csc.exe"), "/nologo", "/utf8output", "/platform:x64",
+                      "/out:" + str(checker_exe), str(checker_src)])
+                checked = subprocess.run(
+                    [str(checker_exe), str(managed), str(plugin_dir / "CaptainPeer.exe"), str(plugin_dir / "CaptainDuel.dll")],
+                    capture_output=True, text=True, encoding="utf-8", check=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(
+                    checked.stdout.strip().splitlines(),
+                    ["CaptainPeer.exe=local|both", "CaptainDuel.dll=local|both"],
+                )
+        finally:
+            if added_path and modloader_dir in sys.path:
+                sys.path.remove(modloader_dir)
 
 
 if __name__ == "__main__":

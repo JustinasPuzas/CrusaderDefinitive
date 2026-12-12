@@ -335,6 +335,27 @@ def find_game(*, extra_managed=()):
     return partial if partial is not None else first
 
 
+def find_installed_game(relative_paths, *, extra_managed=()):
+    matches = []
+    seen = set()
+    for library in _iter_libraries():
+        candidate = library / "steamapps/common" / GAME_NAME
+        if any(_is_file(candidate / rel) or _is_dir(candidate / rel) for rel in relative_paths):
+            try:
+                key = os.path.normcase(str(candidate.resolve()))
+            except OSError:
+                key = os.path.normcase(os.path.normpath(str(candidate)))
+            if key not in seen:
+                seen.add(key)
+                matches.append(candidate)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        paths = ", ".join(str(p) for p in matches)
+        raise ValueError("Multiple game installations contain this mod; pass --game to choose one: " + paths)
+    return find_game(extra_managed=extra_managed)
+
+
 def default_profile():
     return Path(os.environ["USERPROFILE"]) / "AppData/LocalLow/Firefly Studios" / GAME_NAME
 

@@ -222,23 +222,31 @@ def read_launch_metadata(folder, expected_match=None):
     return parent, launch, allow_fork
 
 
+_FG_GENERIC_HEADER = (
+    "An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
+    "and uses its own startup flags."
+)
+_FG_OVERRIDE_HEADER = (
+    "An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
+    "and was started without --allow-fork, so this match's --allow-fork flag cannot override it."
+)
 _FG_RESTART_CMD = '& ".\\Start Terra Adviser.cmd" --allow-fork'
 _FG_PLAY_CMD = "py -3 -B .\\Mods\\PlayerSkirmish\\play.py --terra --allow-fork"
 
 
 def _format_foreground_locked_chat(message, allow_fork_requested=False):
-    if _FG_RESTART_CMD in message:
-        return message
     if allow_fork_requested:
-        header = (
-            "An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
-            "and was started without --allow-fork, so this match's --allow-fork flag cannot override it."
-        )
+        if "cannot override" in message:
+            return message
+        if _FG_GENERIC_HEADER in message:
+            return message.replace(_FG_GENERIC_HEADER, _FG_OVERRIDE_HEADER, 1)
+        if _FG_RESTART_CMD in message and _FG_PLAY_CMD in message:
+            return message + "\n" + _FG_OVERRIDE_HEADER
+        header = _FG_OVERRIDE_HEADER
     else:
-        header = (
-            "An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
-            "and uses its own startup flags."
-        )
+        if _FG_RESTART_CMD in message:
+            return message
+        header = _FG_GENERIC_HEADER
     return (
         message
         + "\n" + header

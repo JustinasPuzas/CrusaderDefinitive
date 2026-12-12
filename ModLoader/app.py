@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote, urlsplit
 import webbrowser
 import zipfile
 
-from manager import Installation, check_game, find_game, import_mod
+from manager import Installation, LOADER_EXTRA_MANAGED, check_game, find_game, import_mod
 from lobby_sync import restore, session_file, trusted_hosts
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Mods.LargeMaps.generate import PRESETS, LANDSCAPES, generate
@@ -357,7 +357,7 @@ def main():
     if args.pick:
         print(json.dumps(native_picker(args.pick)))
         return
-    with LocalServer(LibraryWindow(Installation(args.game or find_game()))) as server:
+    with LocalServer(LibraryWindow(Installation(args.game or find_game(extra_managed=LOADER_EXTRA_MANAGED)))) as server:
         if args.no_browser:
             print(server.url, flush=True)
         else:

@@ -554,7 +554,11 @@ def _audit_runtime_csc_records(records, label, *, min_calls=1, require_bootstrap
     return violations
 
 
-def _audit_runtime_compile_to_launch(captured, label, *, min_csc=0, min_launch=1, allow_interactive=False):
+def _audit_runtime_compile_to_launch(
+    captured, label, *, min_csc=0, min_launch=1, allow_interactive=False,
+    expected_exe=None, expected_reader_encoding=None, expected_env=None,
+    require_compiled_bootstrap=False,
+):
     violations = []
     if min_csc or captured["csc"]:
         violations.extend(_audit_runtime_csc_records(captured["csc"], label + " [csc]", min_calls=min_csc))
@@ -563,6 +567,11 @@ def _audit_runtime_compile_to_launch(captured, label, *, min_csc=0, min_launch=1
         out = rec.get("out")
         if out is not None and out.suffix.lower() == ".exe":
             compiled_exes[os.path.normcase(os.path.normpath(str(out.resolve())))] = bool(rec.get("bootstrapped"))
+
+    expected_names = None
+    if expected_exe is not None:
+        raw_names = (expected_exe,) if isinstance(expected_exe, str) else tuple(expected_exe)
+        expected_names = {name.lower() for name in raw_names}
 
     launches = captured["launch"]
     if len(launches) < min_launch:
@@ -586,22 +595,38 @@ def _audit_runtime_compile_to_launch(captured, label, *, min_csc=0, min_launch=1
                 violations.append(f"{label} launch #{idx}: stdout/stderr not routed at runtime")
         if rec["text"] is True and not rec["encoding"]:
             violations.append(f"{label} launch #{idx}: text=True without explicit encoding")
-        uses_utf8_reader = (
-            rec["encoding"] == "utf-8"
-            or (rec["hidden_stdio"] is not None and rec["hidden_stdio"][0] == "utf-8")
-        )
-        if rec["argv"]:
-            exe_key = os.path.normcase(os.path.normpath(str(Path(rec["argv"][0]).resolve())))
-            if exe_key in compiled_exes and uses_utf8_reader:
-                if not compiled_exes[exe_key]:
+
+        exe_name = Path(rec["argv"][0]).name.lower() if rec["argv"] else ""
+        if expected_names is not None and exe_name not in expected_names:
+            violations.append(f"{label} launch #{idx}: executable {exe_name!r} not in expected {sorted(expected_names)!r}")
+
+        reader_enc = rec["encoding"] or (rec["hidden_stdio"][0] if rec["hidden_stdio"] is not None else None)
+        if expected_reader_encoding is not None and reader_enc != expected_reader_encoding:
+            violations.append(
+                f"{label} launch #{idx}: reader encoding={reader_enc!r} != expected {expected_reader_encoding!r}"
+            )
+
+        env = rec["env"] or {}
+        if expected_env:
+            for key, val in expected_env.items():
+                if env.get(key) != val:
+                    violations.append(
+                        f"{label} launch #{idx}: env[{key!r}]={env.get(key)!r} != expected {val!r}"
+                    )
+
+        if require_compiled_bootstrap:
+            if not rec["argv"]:
+                violations.append(f"{label} launch #{idx}: missing executable argv")
+            else:
+                exe_key = os.path.normcase(os.path.normpath(str(Path(rec["argv"][0]).resolve())))
+                if exe_key not in compiled_exes:
+                    violations.append(
+                        f"{label} launch #{idx}: executable {rec['argv'][0]} was not compiled in this flow"
+                    )
+                elif not compiled_exes[exe_key]:
                     violations.append(
                         f"{label} launch #{idx}: compiled exe {rec['argv'][0]} was compiled without "
-                        "/main:_CrusaderUtf8ConsoleEntry but launched with UTF-8 reader"
-                    )
-                env = rec["env"] or {}
-                if env.get("CRUSADER_CONSOLE_UTF8") != "1":
-                    violations.append(
-                        f"{label} launch #{idx}: UTF-8-bootstrapped exe launched without CRUSADER_CONSOLE_UTF8=1"
+                        "/main:_CrusaderUtf8ConsoleEntry"
                     )
     return violations
 
@@ -800,12 +825,50 @@ class GameApiTest(unittest.TestCase):
                     exe = play_mod.compile_captain(data, root / "play_work")
                     play_mod.run_match([str(exe)], cwd=exe.parent, env=os.environ.copy(), interactive=False)
                 cap = _capture_runtime_subprocess_invocations([play_mod], run_play_flow)
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "play.py", min_csc=1, min_launch=1), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "play.py", min_csc=1, min_launch=1,
+                        expected_exe="Captain.exe", expected_reader_encoding="utf-8",
+                        expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                    ),
+                    [],
+                )
                 cap_int = _capture_runtime_subprocess_invocations(
                     [play_mod],
                     lambda: play_mod.run_match(["Captain.exe"], cwd=root, env=os.environ.copy(), interactive=True),
                 )
-                self.assertEqual(_audit_runtime_compile_to_launch(cap_int, "play.py interactive", min_launch=1, allow_interactive=True), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap_int, "play.py interactive", min_launch=1, allow_interactive=True,
+                        expected_exe="Captain.exe",
+                    ),
+                    [],
+                )
+                self.assertNotIn("CRUSADER_CONSOLE_UTF8", cap_int["launch"][0]["env"])
+
+                # Negative mutation: dropping encoding="utf-8" from play.py:run_match MUST FAIL independently.
+                play_src = (ROOT / "Mods/PlayerSkirmish/play.py").read_text(encoding="utf-8")
+                unencoded_play = play_src.replace(
+                    'with (nullcontext({}) if interactive else hidden_stdio(encoding="utf-8")) as stdio:',
+                    'with (nullcontext({}) if interactive else hidden_stdio()) as stdio:',
+                    1,
+                )
+                self.assertNotEqual(unencoded_play, play_src)
+                p_ns = {"__file__": str(ROOT / "Mods/PlayerSkirmish/play.py"), "__name__": "mutated_play"}
+                exec(compile(unencoded_play, str(ROOT / "Mods/PlayerSkirmish/play.py"), "exec"), p_ns)
+                def run_mutated_play():
+                    exe = p_ns["compile_captain"](data, root / "play_mut_work")
+                    p_ns["run_match"]([str(exe)], cwd=exe.parent, env=os.environ.copy(), interactive=False)
+                bad_play_cap = _capture_runtime_subprocess_invocations([p_ns], run_mutated_play)
+                bad_play_v = _audit_runtime_compile_to_launch(
+                    bad_play_cap, "mutated play.py", min_csc=1, min_launch=1,
+                    expected_exe="Captain.exe", expected_reader_encoding="utf-8",
+                    expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                )
+                self.assertTrue(
+                    any("reader encoding=None != expected 'utf-8'" in v for v in bad_play_v),
+                    f"Runtime launch audit missed dropped UTF-8 reader in play.py: {bad_play_v}",
+                )
 
                 # 6b. setup.py build (CaptainDuel.dll + UTF-8-bootstrapped CaptainPeer.exe).
                 files = {
@@ -832,17 +895,32 @@ class GameApiTest(unittest.TestCase):
                 self.assertEqual(_audit_runtime_csc_records(cap["csc"], "steam_build.compile_plugin"), [])
 
                 # 6d. probe.py real compile-to-launch (native EditorProbe.exe AND --geometry Python launch).
+                py_exe_name = Path(sys.executable).name
                 stub_hash = hashlib.sha256(b"native-stub").hexdigest()
                 with mock.patch.object(sys, "argv", ["probe.py", "--game", str(fake_game), "--size", "800"]), \
                         mock.patch.object(probe_mod, "NATIVE_SHA256", stub_hash), \
                         mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()):
                     cap = _capture_runtime_subprocess_invocations([probe_mod], probe_mod.main)
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "probe.main(native)", min_csc=1, min_launch=1), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "probe.main(native)", min_csc=1, min_launch=1,
+                        expected_exe="EditorProbe.exe", expected_reader_encoding="utf-8",
+                        expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                    ),
+                    [],
+                )
                 with mock.patch.object(sys, "argv", ["probe.py", "--game", str(fake_game), "--geometry", "--size", "800"]), \
                         mock.patch.object(probe_mod, "NATIVE_SHA256", stub_hash), \
                         mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()):
                     cap = _capture_runtime_subprocess_invocations([probe_mod], probe_mod.main)
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "probe.main(geometry)", min_launch=1), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "probe.main(geometry)", min_launch=1,
+                        expected_exe=py_exe_name, expected_reader_encoding="utf-8",
+                        expected_env={"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+                    ),
+                    [],
+                )
 
                 # 6e. play_wide.py real compile-to-launch (probe.compile_engine -> play_wide.play).
                 import wide_path as wide_path_mod
@@ -863,7 +941,14 @@ class GameApiTest(unittest.TestCase):
                     cap = _capture_runtime_subprocess_invocations(
                         [play_wide_mod, probe_mod], lambda: play_wide_mod.play(pw_args),
                     )
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "play_wide.play", min_csc=1, min_launch=1), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "play_wide.play", min_csc=1, min_launch=1,
+                        expected_exe="EditorProbe.exe", expected_reader_encoding="utf-8",
+                        expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                    ),
+                    [],
+                )
 
                 # 6f. twinwall_build.py real compile-to-launch (probe.compile_engine -> castle/castle-load/castle-peer).
                 tw_work = root / "tw_work"
@@ -879,7 +964,14 @@ class GameApiTest(unittest.TestCase):
                         lambda: twinwall_mod.certify(fake_game, tw_work, tw_map, [(tw_work / "a.lordjson", tw_work / "a.aivjson")]),
                         popen_stdout="Waiting for your ally.\n",
                     )
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "twinwall_build.certify", min_csc=1, min_launch=4), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "twinwall_build.certify", min_csc=1, min_launch=4,
+                        expected_exe="EditorProbe.exe", expected_reader_encoding="utf-8",
+                        expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                    ),
+                    [],
+                )
 
                 # 6g. check_coop.py & adviser.py non-compiler runtime launch checks.
                 with mock.patch.object(sys, "stdout", io.StringIO()):
@@ -888,12 +980,25 @@ class GameApiTest(unittest.TestCase):
                         lambda: coop_mod.check(1600, root / "coop_out", False, "classic", 42),
                         popen_stdout="Invite: 127.0.0.1/37842/1600/42/0123456789abcdef0123456789abcdef\n",
                     )
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "check_coop.check", min_launch=2), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "check_coop.check", min_launch=2,
+                        expected_exe=py_exe_name, expected_reader_encoding="utf-8",
+                        expected_env={"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+                    ),
+                    [],
+                )
                 cap = _capture_runtime_subprocess_invocations(
                     [adviser_mod],
                     lambda: adviser_mod.run_codex(["codex.exe", "exec"], "hi", root, threading.Event()),
                 )
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "adviser.run_codex", min_launch=1), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "adviser.run_codex", min_launch=1,
+                        expected_exe="codex.exe", expected_reader_encoding="utf-8",
+                    ),
+                    [],
+                )
 
                 # 6h. marshal.py REAL production caller compile-to-launch wiring for ALL 5 modes
                 #     (package, duel, lord_probe, picker_probe, private_probe).
@@ -919,7 +1024,14 @@ class GameApiTest(unittest.TestCase):
                     cap = _capture_runtime_subprocess_invocations(
                         [marshal_mod], lambda: marshal_mod.duel(duel_args, data, duel_work),
                     )
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "marshal.duel", min_csc=1, min_launch=2), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "marshal.duel", min_csc=1, min_launch=2,
+                        expected_exe="MarshalTrial.exe", expected_reader_encoding="utf-8",
+                        expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                    ),
+                    [],
+                )
 
                 lord_work = root / "m_lord_work"
                 lord_work.mkdir()
@@ -927,7 +1039,14 @@ class GameApiTest(unittest.TestCase):
                 cap = _capture_runtime_subprocess_invocations(
                     [marshal_mod], lambda: marshal_mod.lord_probe(lord_args, data, lord_work),
                 )
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "marshal.lord_probe", min_csc=1, min_launch=1), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "marshal.lord_probe", min_csc=1, min_launch=1,
+                        expected_exe="LordTrial.exe", expected_reader_encoding="utf-8",
+                        expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                    ),
+                    [],
+                )
 
                 pkg_zip = root / "marshal_ctrl.zip"
                 with ZipFile(pkg_zip, "w") as zf:
@@ -940,7 +1059,14 @@ class GameApiTest(unittest.TestCase):
                     cap = _capture_runtime_subprocess_invocations(
                         [marshal_mod, live_setup], lambda: marshal_mod.picker_probe(picker_args, data, picker_work),
                     )
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "marshal.picker_probe", min_csc=3, min_launch=2), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "marshal.picker_probe", min_csc=3, min_launch=2,
+                        expected_exe="PickerProbe.exe", expected_reader_encoding="utf-8",
+                        expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                    ),
+                    [],
+                )
 
                 priv_work = root / "m_priv_work"
                 priv_work.mkdir()
@@ -949,7 +1075,14 @@ class GameApiTest(unittest.TestCase):
                     cap = _capture_runtime_subprocess_invocations(
                         [marshal_mod], lambda: marshal_mod.private_probe(priv_args, data, priv_work),
                     )
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "marshal.private_probe", min_csc=1, min_launch=2), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "marshal.private_probe", min_csc=1, min_launch=2,
+                        expected_exe="PrivateProbe.exe", expected_reader_encoding="utf-8",
+                        expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                    ),
+                    [],
+                )
 
                 # Negative compile-to-launch mutation: removing entry_type from marshal.py:private_probe MUST FAIL.
                 marshal_src = (ROOT / "Mods/MarchMarshal/marshal.py").read_text(encoding="utf-8")
@@ -967,7 +1100,11 @@ class GameApiTest(unittest.TestCase):
                     bad_cap = _capture_runtime_subprocess_invocations(
                         [m_ns], lambda: m_ns["private_probe"](priv_args, data, bad_priv_work),
                     )
-                bad_priv_v = _audit_runtime_compile_to_launch(bad_cap, "mutated marshal.private_probe", min_csc=1, min_launch=2)
+                bad_priv_v = _audit_runtime_compile_to_launch(
+                    bad_cap, "mutated marshal.private_probe", min_csc=1, min_launch=2,
+                    expected_exe="PrivateProbe.exe", expected_reader_encoding="utf-8",
+                    expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                )
                 self.assertTrue(
                     any("compiled without /main:_CrusaderUtf8ConsoleEntry" in v for v in bad_priv_v),
                     f"Compile-to-launch audit missed unbootstrapped marshal.private_probe: {bad_priv_v}",
@@ -991,7 +1128,14 @@ class GameApiTest(unittest.TestCase):
                     )
                 with mock.patch.object(sys, "stdout", io.StringIO()):
                     cap = _capture_runtime_subprocess_invocations([fmp_mod], run_fmp_flow)
-                self.assertEqual(_audit_runtime_compile_to_launch(cap, "FrontierMatchProbe", min_csc=1, min_launch=1), [])
+                self.assertEqual(
+                    _audit_runtime_compile_to_launch(
+                        cap, "FrontierMatchProbe", min_csc=1, min_launch=1,
+                        expected_exe="FrontierMatchProbe.exe", expected_reader_encoding="utf-8",
+                        expected_env={"CRUSADER_CONSOLE_UTF8": "1"}, require_compiled_bootstrap=True,
+                    ),
+                    [],
+                )
 
                 # 6j. Negative mutations of Tests/compile_castle_layers.py executed at runtime AND audited statically.
                 remove_before_launch = original.replace(
@@ -1666,28 +1810,56 @@ class GameApiTest(unittest.TestCase):
             probe_exe = fmp.compile_probe(data, stage)
             self.assertTrue(probe_exe.is_file())
 
-            # Compile a UTF-8-bootstrapped peer stub emitting both stdout and stderr Unicode.
-            nested_src = work / "NestedPeerStub.cs"
-            nested_exe = work / "NestedPeerStub.exe"
-            nested_src.write_text(
-                "using System;\n"
-                "internal static class NestedStub {\n"
+            # 1. Exercise the REAL unmodified FrontierMatchProbe.exe entry point (Main -> Run ->
+            #    StartPeerProcess) launched via FrontierMatchProbe.py:run_probe_job() with a Unicode
+            #    work directory and a UTF-8-bootstrapped peer exe emitting BOTH stdout & stderr Unicode.
+            real_stub_src = work / "RealPeerStub.cs"
+            real_stub_exe = work / "RealPeerStub.exe"
+            real_stub_src.write_text(
+                "using System; using System.IO; using System.Net; using System.Net.Sockets;\n"
+                "internal static class RealPeerStub {\n"
                 "  public static int Main(string[] args) {\n"
                 "    Console.WriteLine(\"PEER_OUT_caf\\u00e9_\\u20ac_\\u2026_\\u6f22\");\n"
                 "    Console.Error.WriteLine(\"PEER_ERR_caf\\u00e9_\\u20ac_\\u2026_\\u6f22\");\n"
-                "    return 0;\n"
+                "    using (var client = new TcpClient()) {\n"
+                "      client.Connect(IPAddress.Loopback, int.Parse(args[1]));\n"
+                "      using (var bw = new BinaryWriter(client.GetStream())) { bw.Write(args[2]); bw.Flush(); }\n"
+                "    }\n"
+                "    return 1;\n"
                 "  }\n"
                 "}\n",
                 encoding="utf-8",
             )
-            stub_shim, stub_main = shared_game.write_utf8_bootstrap(work, "NestedStub")
+            stub_shim, stub_main = shared_game.write_utf8_bootstrap(work, "RealPeerStub")
             _run([str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/codepage:65001",
-                  stub_main, "/out:" + str(nested_exe), str(nested_src), str(stub_shim)])
+                  stub_main, "/out:" + str(real_stub_exe), str(real_stub_src), str(stub_shim)])
 
-            # Compile a driver TOGETHER WITH production Tests/FrontierMatchProbe.cs so it invokes
-            # the REAL FrontierMatchProbe.StartPeerProcess(...) launch configuration against both
-            # the REAL setup.py-built CaptainPeer.exe (missing Unicode map -> Peer.cs:31 stderr)
-            # and NestedPeerStub.exe (Unicode stdout + stderr).
+            probe_run_dir = work / "run_caf\u00e9_\u20ac_\u6f22"
+            probe_run_dir.mkdir()
+            probe_host_log = work / "real_probe_host.log"
+            stock_map = data / "StreamingAssets/Maps/Border Patrol.map"
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                probe_rc = fmp.run_probe_job(
+                    [str(probe_exe), str(data), str(stock_map), str(real_stub_exe),
+                     str(probe_run_dir), "split", "false", "5000",
+                     str(ROOT / "CustomLords/Hard Lords/The Iron Warden"), "0"],
+                    cwd=work, env=dict(os.environ, CRUSADER_CONSOLE_UTF8="1"),
+                    log_path=probe_host_log, timeout=45,
+                )
+            self.assertNotEqual(probe_rc, 0)
+            probe_host_text = probe_host_log.read_text(encoding="utf-8")
+            self.assertIn("run_caf\u00e9_\u20ac_\u6f22", probe_host_text)
+            self.assertNotIn("\ufffd", probe_host_text)
+            real_peer2_log = (probe_run_dir / "peer-2.log").read_text(encoding="utf-8")
+            real_peer2_err = (probe_run_dir / "peer-2.err").read_text(encoding="utf-8")
+            self.assertIn("PEER_OUT_caf\u00e9_\u20ac_\u2026_\u6f22", real_peer2_log)
+            self.assertIn("PEER_ERR_caf\u00e9_\u20ac_\u2026_\u6f22", real_peer2_err)
+            self.assertNotIn("\ufffd", real_peer2_log)
+            self.assertNotIn("\ufffd", real_peer2_err)
+
+            # 2. Also exercise the REAL setup.py-built CaptainPeer.exe through production
+            #    FrontierMatchProbe.StartPeerProcess(...) on a missing Unicode map path so
+            #    Peer.cs:31 writes a real FileNotFoundException containing café_€_漢 into peer-2.err.
             parent_src = work / "NestedParent.cs"
             parent_exe = work / "NestedParent.exe"
             parent_src.write_text(
@@ -1704,10 +1876,10 @@ class GameApiTest(unittest.TestCase):
                 "      return File.Exists(p) ? Assembly.LoadFrom(p) : null;\n"
                 "    };\n"
                 "    if (!SetDllDirectory(Path.Combine(args[0], \"Plugins\", \"x86_64\"))) return 2;\n"
-                "    return Run(args[0], args[1], args[2], args[3]);\n"
+                "    return Run(args[0], args[1], args[2]);\n"
                 "  }\n"
                 "  [MethodImpl(MethodImplOptions.NoInlining)]\n"
-                "  private static int Run(string data, string peerExe, string stubExe, string work) {\n"
+                "  private static int Run(string data, string peerExe, string work) {\n"
                 "    E.sendPath(Path.Combine(data, \"StreamingAssets\"), Path.Combine(work, \"auto.sav\"), work);\n"
                 "    var setup = E.initMultiplayerGame(false, new byte[0]);\n"
                 "    byte[] rules = E.Serialize(E.setMPSetup(setup));\n"
@@ -1739,15 +1911,10 @@ class GameApiTest(unittest.TestCase):
                 "          proc.WaitForExit();\n"
                 "        }\n"
                 "      }\n"
-                "      using (var proc = FrontierMatchProbe.StartPeerProcess(data, stubExe, 0, \"stub\", \"sess\", work, 3, logs)) {\n"
-                "        if (!proc.WaitForExit(10000)) { proc.Kill(); proc.WaitForExit(); return 6; }\n"
-                "        proc.WaitForExit();\n"
-                "      }\n"
                 "    } finally {\n"
                 "      server.Stop();\n"
                 "      foreach (var log in logs) log.Dispose();\n"
                 "    }\n"
-                "    Console.WriteLine(\"HOST_NESTED_OK_caf\\u00e9_\\u20ac_\\u2026_\\u6f22\");\n"
                 "    return 0;\n"
                 "  }\n"
                 "}\n",
@@ -1761,26 +1928,19 @@ class GameApiTest(unittest.TestCase):
             _run([str(framework_dir() / "csc.exe"), "/nologo", "/utf8output", "/codepage:65001", "/unsafe", "/platform:x64",
                   parent_main, "/out:" + str(parent_exe)] + ["/r:" + str(r) for r in refs] + [str(s) for s in sources])
 
+            captain_work = work / "captain_peer_work"
+            captain_work.mkdir()
             host_log = work / "host.log"
             with mock.patch.object(sys, "stdout", io.StringIO()):
                 rc = fmp.run_probe_job(
-                    [str(parent_exe), str(data), str(peer_exe), str(nested_exe), str(work)],
+                    [str(parent_exe), str(data), str(peer_exe), str(captain_work)],
                     cwd=work, env=dict(os.environ, CRUSADER_CONSOLE_UTF8="1"),
                     log_path=host_log, timeout=45,
                 )
-            host_text = host_log.read_text(encoding="utf-8")
-            self.assertEqual(rc, 0, host_text)
-            self.assertIn("HOST_NESTED_OK_caf\u00e9_\u20ac_\u2026_\u6f22", host_text)
-            self.assertNotIn("\ufffd", host_text)
-            peer2_err = (work / "peer-2.err").read_text(encoding="utf-8")
+            self.assertEqual(rc, 0, host_log.read_text(encoding="utf-8"))
+            peer2_err = (captain_work / "peer-2.err").read_text(encoding="utf-8")
             self.assertIn("caf\u00e9_\u20ac_\u6f22_missing.map", peer2_err)
             self.assertNotIn("\ufffd", peer2_err)
-            peer3_log = (work / "peer-3.log").read_text(encoding="utf-8")
-            peer3_err = (work / "peer-3.err").read_text(encoding="utf-8")
-            self.assertIn("PEER_OUT_caf\u00e9_\u20ac_\u2026_\u6f22", peer3_log)
-            self.assertIn("PEER_ERR_caf\u00e9_\u20ac_\u2026_\u6f22", peer3_err)
-            self.assertNotIn("\ufffd", peer3_log)
-            self.assertNotIn("\ufffd", peer3_err)
 
     def test_find_game_prioritizes_steam_registry_and_vdf_over_legacy_fallback(self):
         all_game_managed = (
@@ -1926,33 +2086,159 @@ class GameApiTest(unittest.TestCase):
                         mock.patch.object(shared_game, "_LEGACY_FALLBACK", missing_legacy):
                     self.assertEqual(shared_game.find_game(extra_managed=extra_refs), partial_extra, label)
 
-            # Verify EVERY extra-managed entry point forwards its EXTRA_MANAGED to find_game() and selects fallback.
+            # Verify EVERY extra-managed entry point forwards its EXTRA_MANAGED to find_game(), selects
+            # fallback consistently for BOTH install and --remove, and rejects ambiguous multi-copy --remove.
             native_hash = __import__("hashlib").sha256(b"native").hexdigest()
             missing_imgui = root / "MissingImGuiForEditorMain"
-            make_install(missing_imgui, omit_managed=("UnityEngine.IMGUIModule",))
+            partial_editor_game = make_install(missing_imgui, omit_managed=("UnityEngine.IMGUIModule",))
             seen_data = []
+            def stub_compile_editor(data, core, asm):
+                seen_data.append(data)
+                asm.write_bytes(b"editor-dll")
             with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[missing_imgui]), \
                     mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                     mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
                     mock.patch.object(editor_plugin_mod, "NATIVE_SHA256", native_hash), \
-                    mock.patch.object(editor_plugin_mod, "compile_plugin",
-                                      side_effect=lambda data, core, asm: seen_data.append(data)), \
-                    mock.patch.object(sys, "argv", ["editor_plugin.py"]), \
+                    mock.patch.object(editor_plugin_mod, "compile_plugin", side_effect=stub_compile_editor), \
                     mock.patch.object(sys, "stdout", io.StringIO()):
-                editor_plugin_mod.main()
-            self.assertEqual(seen_data, [expected_legacy.resolve() / (GAME_NAME + "_Data")])
+                with mock.patch.object(sys, "argv", ["editor_plugin.py", "--install"]):
+                    editor_plugin_mod.main()
+                legacy_editor_dll = expected_legacy / "BepInEx/plugins/LargeTerrainEditor.dll"
+                partial_editor_dll = partial_editor_game / "BepInEx/plugins/LargeTerrainEditor.dll"
+                self.assertEqual(seen_data, [expected_legacy.resolve() / (GAME_NAME + "_Data")])
+                self.assertTrue(legacy_editor_dll.is_file())
+                self.assertFalse(partial_editor_dll.exists())
+                # Automatic --remove MUST target the exact same fallback install and remove the active plugin.
+                with mock.patch.object(sys, "argv", ["editor_plugin.py", "--remove"]):
+                    editor_plugin_mod.main()
+                self.assertFalse(legacy_editor_dll.exists(), "Automatic --remove left LargeTerrainEditor.dll active on fallback")
+                # Ambiguous multi-copy --remove MUST require explicit --game.
+                legacy_editor_dll.parent.mkdir(parents=True, exist_ok=True)
+                legacy_editor_dll.write_bytes(b"dll-a")
+                partial_editor_dll.parent.mkdir(parents=True, exist_ok=True)
+                partial_editor_dll.write_bytes(b"dll-b")
+                with mock.patch.object(sys, "argv", ["editor_plugin.py", "--remove"]):
+                    with self.assertRaises(ValueError) as cm:
+                        editor_plugin_mod.main()
+                self.assertIn("Multiple game installations", str(cm.exception))
+                with mock.patch.object(sys, "argv", ["editor_plugin.py", "--remove", "--game", str(expected_legacy)]):
+                    editor_plugin_mod.main()
+                self.assertFalse(legacy_editor_dll.exists())
+                self.assertTrue(partial_editor_dll.is_file())
+                partial_editor_dll.unlink()
 
             missing_sw = root / "MissingSteamworksForSetupMain"
-            make_install(missing_sw, omit_managed=("com.rlabrecque.steamworks.net",))
-            seen_setup_games = []
+            partial_sw_game = make_install(missing_sw, omit_managed=("com.rlabrecque.steamworks.net",))
+            seen_setup_install = []
+            seen_setup_remove = []
+            def stub_setup_install(game, loader):
+                seen_setup_install.append(game)
+                (game / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
+                (game / captain_setup.PLUGIN / "CaptainDuel.dll").write_bytes(b"dll")
+            def stub_setup_remove(game):
+                seen_setup_remove.append(game)
+                if (game / captain_setup.PLUGIN).exists():
+                    __import__("shutil").rmtree(game / captain_setup.PLUGIN)
             with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[missing_sw]), \
                     mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                     mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
-                    mock.patch.object(captain_setup, "install",
-                                      side_effect=lambda game, loader: seen_setup_games.append(game)), \
-                    mock.patch.object(sys, "argv", ["setup.py"]):
-                captain_setup.main()
-            self.assertEqual(seen_setup_games, [expected_legacy.resolve()])
+                    mock.patch.object(captain_setup, "install", side_effect=stub_setup_install), \
+                    mock.patch.object(captain_setup, "remove", side_effect=stub_setup_remove):
+                with mock.patch.object(sys, "argv", ["setup.py"]):
+                    captain_setup.main()
+                self.assertEqual(seen_setup_install, [expected_legacy.resolve()])
+                self.assertTrue((expected_legacy / captain_setup.PLUGIN / "CaptainDuel.dll").is_file())
+                with mock.patch.object(sys, "argv", ["setup.py", "--remove"]):
+                    captain_setup.main()
+                self.assertEqual(seen_setup_remove, [expected_legacy.resolve()])
+                self.assertFalse((expected_legacy / captain_setup.PLUGIN).exists())
+                # Ambiguous multi-copy --remove MUST exit with a clear --game message.
+                (expected_legacy / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
+                (partial_sw_game / captain_setup.PLUGIN).mkdir(parents=True, exist_ok=True)
+                with mock.patch.object(sys, "argv", ["setup.py", "--remove"]):
+                    with self.assertRaises(SystemExit) as cm:
+                        captain_setup.main()
+                self.assertIn("Multiple game installations", str(cm.exception))
+                with mock.patch.object(sys, "argv", ["setup.py", "--remove", "--game", str(expected_legacy)]):
+                    captain_setup.main()
+                self.assertEqual(seen_setup_remove[-1], expected_legacy.resolve())
+                __import__("shutil").rmtree(partial_sw_game / captain_setup.PLUGIN)
+
+            # Verify documented Mod Loader entry point (ModLoader/app.py:main -> Installation.change)
+            # applies the shared Steam dependency fallback AND preserves the native fingerprint check.
+            modloader_dir = str(ROOT / "ModLoader")
+            added_ml = modloader_dir not in sys.path
+            if added_ml:
+                sys.path.insert(0, modloader_dir)
+            try:
+                import app as loader_app
+                import manager as loader_manager
+                from packages import frontier_lords
+
+                captured_installs = []
+                class CaptureServer:
+                    url = "http://127.0.0.1:0"
+                    def __init__(self, window):
+                        captured_installs.append(window.install)
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, exc_type, exc, tb):
+                        return False
+                    def serve_window(self):
+                        pass
+
+                with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[missing_sw]), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
+                        mock.patch.object(loader_app, "LocalServer", CaptureServer), \
+                        mock.patch.object(sys, "argv", ["app.py", "--no-browser"]), \
+                        mock.patch.object(sys, "stdout", io.StringIO()):
+                    loader_app.main()
+                self.assertEqual(len(captured_installs), 1)
+                self.assertEqual(captured_installs[0].game, expected_legacy)
+
+                # Fresh enable on that Mod Loader Installation passes expected_legacy's complete _Data
+                # (with com.rlabrecque.steamworks.net.dll present) into captain.build.
+                seen_loader_build_data = []
+                def stub_loader_build(data, files, stage):
+                    seen_loader_build_data.append(data)
+                    self.assertTrue((data / "Managed/com.rlabrecque.steamworks.net.dll").is_file())
+                    for fname in captain_setup.PLUGIN_FILES:
+                        files["game", (captain_setup.PLUGIN / fname).as_posix()] = b"built"
+                loader_profile = root / "loader_profile"
+                mod_inst = loader_manager.Installation(captured_installs[0].game, loader_profile)
+                fl_mod = frontier_lords(ROOT / "CustomLords")
+                with mock.patch.object(loader_manager, "require_closed"), \
+                        mock.patch.object(loader_manager, "NATIVE_SHA256", native_hash), \
+                        mock.patch.object(loader_manager.captain, "build", side_effect=stub_loader_build):
+                    mod_inst.change(fl_mod, True)
+                self.assertEqual(seen_loader_build_data, [expected_legacy / (GAME_NAME + "_Data")])
+                # Clean up staged Frontier files in expected_legacy so later subtests see a clean install.
+                with mock.patch.object(loader_manager, "require_closed"):
+                    mod_inst.change(fl_mod, False)
+
+                # Preferred install WITH all required DLLs + unsupported native hash is still selected by
+                # ModLoader/app.py:main() and rejected by Installation.change()'s native fingerprint check.
+                other_ml_steam = root / "OtherBuildForModLoader"
+                other_ml_game = make_install(other_ml_steam, native_bytes=b"unsupported-ml-build")
+                captured_installs.clear()
+                with mock.patch.object(shared_game, "_steam_registry_roots", return_value=[other_ml_steam]), \
+                        mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                        mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
+                        mock.patch.object(loader_app, "LocalServer", CaptureServer), \
+                        mock.patch.object(sys, "argv", ["app.py", "--no-browser"]), \
+                        mock.patch.object(sys, "stdout", io.StringIO()):
+                    loader_app.main()
+                self.assertEqual(captured_installs[0].game, other_ml_game)
+                bad_inst = loader_manager.Installation(captured_installs[0].game, root / "loader_profile_bad")
+                with mock.patch.object(loader_manager, "require_closed"), \
+                        mock.patch.object(loader_manager, "NATIVE_SHA256", native_hash):
+                    with self.assertRaises(ValueError) as cm:
+                        bad_inst.change(fl_mod, True)
+                self.assertIn("Crusader DE 2.8.2", str(cm.exception))
+            finally:
+                if added_ml and modloader_dir in sys.path:
+                    sys.path.remove(modloader_dir)
 
             missing_imgconv = root / "MissingImgConvForSteamBuildMain"
             make_install(missing_imgconv, omit_managed=("UnityEngine.ImageConversionModule",))

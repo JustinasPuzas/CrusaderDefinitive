@@ -18,7 +18,7 @@ from Shared.game import (
     api_sources, emit_output, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
 )
 from Mods.PlayerSkirmish.adviser import (
-    _FG_PLAY_CMD, _FG_RESTART_CMD, _open_shared_read, _read_json_dict,
+    _format_foreground_locked_chat, _read_json_dict,
 )
 
 
@@ -43,33 +43,6 @@ def build_parser():
     parser.add_argument("--open-replay", action="store_true", help="Open the saved replay in the default browser")
     parser.add_argument("--interactive", action="store_true", help="Pause the simulation for player commands in the terminal")
     return parser
-
-
-_FG_GENERIC_HEADER = (
-    "An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
-    "and uses its own startup flags."
-)
-_FG_OVERRIDE_HEADER = (
-    "An already-running foreground Terra adviser (Start Terra Adviser.cmd) owns the adviser lock "
-    "and was started without --allow-fork, so this match's --allow-fork flag cannot override it."
-)
-
-
-def _note_foreground_allow_fork_override(message):
-    if "cannot override" in message:
-        return message
-    if _FG_GENERIC_HEADER in message:
-        return message.replace(_FG_GENERIC_HEADER, _FG_OVERRIDE_HEADER, 1)
-    if _FG_RESTART_CMD in message and _FG_PLAY_CMD in message:
-        return message + "\n" + _FG_OVERRIDE_HEADER
-    return (
-        message
-        + "\n" + _FG_OVERRIDE_HEADER
-        + "\nRestart the foreground adviser in PowerShell:\n"
-        + _FG_RESTART_CMD
-        + "\nOr close it and launch this match in PowerShell:\n"
-        + _FG_PLAY_CMD
-    )
 
 
 def read_adviser_error(adviser_root, parent_pid, launch_id):
@@ -98,7 +71,7 @@ def read_adviser_error(adviser_root, parent_pid, launch_id):
                     parent = meta.get("parent")
                     launch = meta.get("launch")
                     if kind == "locked_chat" and payload.get("foreground") is True and meta.get("allowFork") is True:
-                        payload = dict(payload, error=_note_foreground_allow_fork_override(error))
+                        payload = dict(payload, error=_format_foreground_locked_chat(error, allow_fork_requested=True))
             if type(parent) is int and parent == parent_pid and launch == launch_id:
                 return payload
     return None

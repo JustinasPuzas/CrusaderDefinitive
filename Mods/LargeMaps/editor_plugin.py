@@ -9,7 +9,10 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW, find_game, framework_dir, hidden_stdio
+from Shared.game import (
+    GAME_NAME, MANAGED, NATIVE_SHA256, NO_WINDOW,
+    find_game, find_installed_game, framework_dir, hidden_stdio,
+)
 
 EXTRA_MANAGED = ("UnityEngine", "UnityEngine.IMGUIModule", "UnityEngine.InputLegacyModule")
 
@@ -40,8 +43,14 @@ def main():
     args = parser.parse_args()
     if args.install and args.remove:
         parser.error("Choose install or remove.")
-    game = (args.game or find_game(extra_managed=() if args.remove else EXTRA_MANAGED)).resolve()
-    target = game / "BepInEx/plugins/LargeTerrainEditor.dll"
+    plugin_rel = Path("BepInEx/plugins/LargeTerrainEditor.dll")
+    if args.game:
+        game = args.game.resolve()
+    elif args.remove:
+        game = find_installed_game((plugin_rel,), extra_managed=EXTRA_MANAGED).resolve()
+    else:
+        game = find_game(extra_managed=EXTRA_MANAGED).resolve()
+    target = game / plugin_rel
     if args.remove:
         target.unlink(missing_ok=True)
         print("Removed", target)
@@ -71,5 +80,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

@@ -9,7 +9,10 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[1]))
-from Shared.game import ROOT, MANAGED, NO_WINDOW, api_sources, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap
+from Shared.game import (
+    ROOT, MANAGED, NO_WINDOW,
+    api_sources, find_game, find_installed_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
+)
 
 PLUGIN = Path("BepInEx/plugins/CaptainDuel")
 PLUGIN_FILES = ("CaptainDuel.dll", "CaptainPeer.exe", "adviser.py", "replay.html")
@@ -74,7 +77,12 @@ def main():
     parser.add_argument("--remove", action="store_true")
     args = parser.parse_args()
     try:
-        game = (args.game or find_game(extra_managed=() if args.remove else EXTRA_MANAGED)).resolve()
+        if args.game:
+            game = args.game.resolve()
+        elif args.remove:
+            game = find_installed_game((PLUGIN,), extra_managed=EXTRA_MANAGED).resolve()
+        else:
+            game = find_game(extra_managed=EXTRA_MANAGED).resolve()
         if args.remove:
             remove(game)
         else:
