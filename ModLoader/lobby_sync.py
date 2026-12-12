@@ -23,11 +23,9 @@ SYNC = Path(STORE) / "lobby"
 LIMIT = 256 * 1024 * 1024
 MAX_FILES = 4096
 MAX_UNITS = 256
-TRUST_VERSION = 2
-MAX_TRUST_FILE_BYTES = 1024 * 1024
 MAX_RETAINED_SESSIONS = 5
+SESSION_COMPLETED = ".completed"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-PLUGIN_TOKEN_RE = re.compile(r"^(?:digest:)?[0-9a-f]{64}$")
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -72,130 +70,6 @@ def plugin_dll_hashes(units):
                     raise ValueError("Invalid plugin hash.")
                 hashes.add(signature)
     return sorted(hashes)
-
-
-def _normalize_plugin_tokens(plugin_hashes):
-    tokens = set()
-    for raw in plugin_hashes or ():
-        if not isinstance(raw, str):
-            raise ValueError("Invalid plugin hash.")
-        token = raw.strip()
-        if not PLUGIN_TOKEN_RE.fullmatch(token):
-            raise ValueError("Invalid plugin hash: " + raw)
-        tokens.add(token)
-    return sorted(tokens)
-
-
-def _valid_steam_id(value):
-    return isinstance(value, int) and not isinstance(value, bool) and 0 < value < 2**64
-
-
-def format_trust_record(guest_id, host_id, manifest_hash, plugin_hashes=()):
-    """Serialize a hash-pinned v2 host trust record matching LobbySync.cs."""
-    if not _valid_steam_id(guest_id):
-        raise ValueError("Invalid guest SteamID.")
-    if not _valid_steam_id(host_id):
-        raise ValueError("Invalid host SteamID.")
-    if not isinstance(manifest_hash, str) or not SHA256_RE.fullmatch(manifest_hash):
-        raise ValueError("Invalid manifest hash.")
-    plugins = _normalize_plugin_tokens(plugin_hashes)
-    lines = [
-        f"version={TRUST_VERSION}",
-        f"guest={guest_id}",
-        f"host={host_id}",
-        f"manifest={manifest_hash}",
-    ]
-    lines.extend(f"plugin={token}" for token in plugins)
-    return "\n".join(lines) + "\n"
-
-
-def parse_trust_record(text):
-    """Parse and strictly validate a hash-pinned v2 host trust record."""
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("Empty or legacy host trust record.")
-    lines = text.replace("\r\n", "\n").split("\n")
-    fields = {}
-    plugins = set()
-    for index, line in enumerate(lines):
-        if line == "":
-            if index == len(lines) - 1:
-                continue
-            raise ValueError("Blank line in host trust record.")
-        if "=" not in line:
-            raise ValueError("Malformed line in host trust record.")
-        key, value = line.split("=", 1)
-        if key in ("version", "guest", "host", "manifest"):
-            if key in fields:
-                raise ValueError("Duplicate field in host trust record: " + key)
-            fields[key] = value
-        elif key == "plugin":
-            if not PLUGIN_TOKEN_RE.fullmatch(value):
-                raise ValueError("Invalid plugin hash in trust record.")
-            plugins.add(value)
-        else:
-            raise ValueError("Unknown field in host trust record: " + key)
-    if set(fields) != {"version", "guest", "host", "manifest"}:
-        raise ValueError("Incomplete host trust record.")
-    if fields["version"] != str(TRUST_VERSION):
-        raise ValueError("Unsupported host trust record version.")
-    if not fields["guest"].isascii() or not fields["guest"].isdigit() or fields["guest"].startswith("0"):
-        raise ValueError("Invalid guest SteamID in trust record.")
-    if not fields["host"].isascii() or not fields["host"].isdigit() or fields["host"].startswith("0"):
-        raise ValueError("Invalid host SteamID in trust record.")
-    guest_id = int(fields["guest"])
-    host_id = int(fields["host"])
-    if not _valid_steam_id(guest_id) or not _valid_steam_id(host_id):
-        raise ValueError("Out-of-range SteamID in trust record.")
-    if not SHA256_RE.fullmatch(fields["manifest"]):
-        raise ValueError("Invalid manifest hash in trust record.")
-    return {
-        "version": TRUST_VERSION,
-        "guest": guest_id,
-        "host": host_id,
-        "manifest": fields["manifest"],
-        "plugins": sorted(plugins),
-    }
-
-
-def trust_file(install, guest_id, host_id):
-    if not _valid_steam_id(guest_id) or not _valid_steam_id(host_id):
-        raise ValueError("Invalid SteamID for trust file.")
-    return child(child(install.game, SYNC), f"trusted-{guest_id}-{host_id}.txt")
-
-
-def write_trust_record(install, guest_id, host_id, manifest_hash, plugin_hashes=()):
-    path = trust_file(install, guest_id, host_id)
-    if path.exists():
-        checked(path)
-    atomic(path, format_trust_record(guest_id, host_id, manifest_hash, plugin_hashes).encode("utf-8"))
-    return path
-
-
-def evaluate_trust(path, guest_id, host_id, manifest_hash, plugin_hashes=()):
-    """Evaluate a host trust file against an advertised pack manifest and plugin allowlist."""
-    path = Path(path)
-    if not path.exists():
-        return "untrusted"
-    try:
-        if is_reparse_point(path) or not path.is_file():
-            return "legacy"
-        size = path.stat().st_size
-        if size == 0 or size > MAX_TRUST_FILE_BYTES:
-            return "legacy"
-        record = parse_trust_record(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        return "legacy"
-    if record["guest"] != guest_id or record["host"] != host_id:
-        return "legacy"
-    if not isinstance(manifest_hash, str) or not SHA256_RE.fullmatch(manifest_hash):
-        return "changed"
-    try:
-        offered_plugins = _normalize_plugin_tokens(plugin_hashes)
-    except ValueError:
-        return "changed"
-    if record["manifest"] != manifest_hash or record["plugins"] != offered_plugins:
-        return "changed"
-    return "approved"
 
 
 def digest(data):
@@ -427,7 +301,7 @@ def session_file(install):
 def trusted_hosts(install):
     folder = child(install.game, SYNC)
     return [child(folder, path.name) for path in folder.glob("trusted-*-*.txt")
-            if re.fullmatch(r"trusted-[0-9]{1,20}-[0-9]{1,20}\.txt", path.name) and path.is_file()]
+            if re.fullmatch(r"trusted-(?:v2-)?[0-9]{1,20}-[0-9]{1,20}\.txt", path.name) and path.is_file()]
 
 
 def unit_paths(install, unit, token):
@@ -443,8 +317,32 @@ def unit_paths(install, unit, token):
     return live, child(base / "before", name), child(base / "after", name), child(base / "new", name)
 
 
+def _is_completed_session(session_dir):
+    marker = session_dir / SESSION_COMPLETED
+    try:
+        return marker.is_file() and not is_reparse_point(marker) and marker.resolve() == marker
+    except OSError:
+        return False
+
+
+def _mark_session_completed(install, token):
+    if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+        return
+    for root_base in (install.game, install.profile):
+        session_dir = root_base / SYNC / "sessions" / token
+        try:
+            if not session_dir.is_dir() or is_reparse_point(session_dir) or session_dir.resolve() != session_dir:
+                continue
+            marker = session_dir / SESSION_COMPLETED
+            if is_reparse_point(marker):
+                continue
+            atomic(marker, b"completed\n")
+        except OSError:
+            pass
+
+
 def _session_has_preserved_files(session_dir):
-    """Return True if a session directory has any preserved backups, user edits, reparse points, or read errors."""
+    """Return True if a completed session directory has preserved backups, user edits, reparse points, or read errors."""
     walk_failed = False
 
     def on_error(_err):
@@ -467,6 +365,8 @@ def _session_has_preserved_files(session_dir):
             for name in files:
                 if is_reparse_point(current_path / name):
                     return True
+                if rel == () and name == SESSION_COMPLETED:
+                    continue
                 if not in_disposable_staging:
                     return True
     except OSError:
@@ -475,7 +375,7 @@ def _session_has_preserved_files(session_dir):
 
 
 def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=()):
-    """Prune completed old sessions/<token>/ folders without touching active, preserved, or user-edited sessions."""
+    """Prune positively completed old sessions/<token>/ folders without touching active, uncompleted, or user-edited sessions."""
     if max_sessions < 0:
         raise ValueError("max_sessions must be non-negative.")
     protected_tokens = set(preserve_tokens)
@@ -507,6 +407,10 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=
                 if not entry.is_dir() or is_reparse_point(entry) or entry.resolve() != entry:
                     continue
             except OSError:
+                continue
+            # Require positive completion evidence so another installation's active or
+            # interrupted session sharing the same profile is never pruned or stripped.
+            if not _is_completed_session(entry):
                 continue
             if _session_has_preserved_files(entry):
                 continue
@@ -544,8 +448,11 @@ def restore_locked(install, *, prune=True):
     if not path.exists():
         return
     record = json.loads(path.read_bytes())
+    token = record.get("token") if isinstance(record, dict) else None
+    if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+        raise ValueError("Invalid lobby session record.")
     for unit in reversed(record["changes"]):
-        live, before, after, pending = unit_paths(install, unit, record["token"])
+        live, before, after, pending = unit_paths(install, unit, token)
         if before.exists() or (not unit["original"] and not pending.exists()):
             if live.exists() and not after.exists():
                 after.parent.mkdir(parents=True, exist_ok=True)
@@ -557,7 +464,7 @@ def restore_locked(install, *, prune=True):
     path.unlink()
     # Discard unchanged downloads. Keep only session copies with player edits.
     for unit in record.get("units", []):
-        _, _, after, _ = unit_paths(install, unit, record["token"])
+        _, _, after, _ = unit_paths(install, unit, token)
         if not after.exists():
             continue
         try:
@@ -571,6 +478,7 @@ def restore_locked(install, *, prune=True):
                     after.unlink()
         except (OSError, ValueError):
             pass  # Restoration succeeded. A locked session copy can be kept.
+    _mark_session_completed(install, token)
     if prune:
         _best_effort_prune_sessions(install)
 
@@ -624,6 +532,7 @@ def apply_pack(install, archive_path, expected):
             token = uuid.uuid4().hex
             dirs = set()
             read_total = 0
+            session_written = False
             committed = False
             try:
                 for u in wanted.values():
@@ -660,6 +569,7 @@ def apply_pack(install, archive_path, expected):
                         raise ValueError("A local file or folder already uses " + str(live))
                     unit["original"] = live.exists()
                     changes.append(unit)
+                session_written = True
                 atomic(session_file(install), json.dumps({"token": token, "changes": changes, "units": list(wanted.values()),
                                                          "scenario": manifest.get("scenario")}).encode())
                 try:
@@ -676,15 +586,35 @@ def apply_pack(install, archive_path, expected):
                     raise
                 committed = True
             finally:
-                # Uncommitted staging data is disposable. Never remove a backup
-                # or strand a committed session if staging cleanup fails.
-                for base in dirs:
-                    staging = base / "new"
+                # Remove staging only when the session committed, never wrote a
+                # journal, or finished rollback; leave pending files intact if
+                # rollback stopped with session.json still awaiting recovery.
+                if committed or not session_written:
+                    can_clean_staging = True
+                else:
                     try:
-                        if staging.is_dir() and not is_reparse_point(staging):
-                            shutil.rmtree(staging)
+                        can_clean_staging = not session_file(install).exists()
                     except OSError:
-                        pass
+                        can_clean_staging = False
+                if can_clean_staging:
+                    for base in dirs:
+                        staging = base / "new"
+                        try:
+                            if staging.is_dir() and not is_reparse_point(staging):
+                                shutil.rmtree(staging)
+                        except OSError:
+                            pass
+                    if not session_written:
+                        empty_candidates = set(dirs)
+                        for base in dirs:
+                            if base.name == "maps":
+                                empty_candidates.add(base.parent)
+                        for folder in sorted(empty_candidates, key=lambda p: len(p.parts), reverse=True):
+                            try:
+                                if folder.is_dir() and not is_reparse_point(folder):
+                                    folder.rmdir()
+                            except OSError:
+                                pass
             if committed:
                 _best_effort_prune_sessions(install, preserve_tokens=(token,))
 

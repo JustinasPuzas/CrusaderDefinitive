@@ -90,13 +90,16 @@ class WebLibraryTests(unittest.TestCase):
     def test_forget_steam_hosts_removes_only_local_trust_records(self):
         folder = self.install.game / ".crusader-mod-loader/lobby"
         folder.mkdir(parents=True)
-        token = folder / "trusted-76561198000000001-76561198000000002.txt"
-        token.touch()
+        legacy = folder / "trusted-76561198000000001-76561198000000002.txt"
+        legacy.touch()
+        v2 = folder / "trusted-v2-76561198000000001-76561198000000003.txt"
+        v2.write_text("version=2\n", encoding="utf-8")
         offer = folder / "offer.txt"
         offer.write_text("keep")
         self.assertTrue(self.request("GET", self.server.prefix + "api/state")[1]["hasTrustedHosts"])
         self.assertEqual(self.action("forget-hosts")[0], 200)
-        self.assertFalse(token.exists())
+        self.assertFalse(legacy.exists())
+        self.assertFalse(v2.exists())
         self.assertFalse(self.request("GET", self.server.prefix + "api/state")[1]["hasTrustedHosts"])
         self.assertEqual(offer.read_text(), "keep")
 

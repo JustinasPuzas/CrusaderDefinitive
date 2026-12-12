@@ -44,7 +44,24 @@ public static class LobbySyncGuard
 
     static bool IsReparsePoint(string path)
     {
-        return File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        if (String.IsNullOrEmpty(path)) return false;
+        try {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        } catch (IOException) {
+            return false;
+        } catch (UnauthorizedAccessException) {
+            return false;
+        }
+    }
+
+    public static string TrustFileName(ulong guestId, ulong hostId)
+    {
+        return "trusted-v2-" + guestId.ToString(CultureInfo.InvariantCulture) + "-" + hostId.ToString(CultureInfo.InvariantCulture) + ".txt";
+    }
+
+    public static string LegacyTrustFileName(ulong guestId, ulong hostId)
+    {
+        return "trusted-" + guestId.ToString(CultureInfo.InvariantCulture) + "-" + hostId.ToString(CultureInfo.InvariantCulture) + ".txt";
     }
 
     static string Sha256Hex(string text)
@@ -275,10 +292,13 @@ public static class LobbySyncGuard
         IEnumerable<string> offeredPluginHashes,
         bool offeredPluginsValid)
     {
-        if (String.IsNullOrEmpty(path) || !File.Exists(path))
+        if (String.IsNullOrEmpty(path))
+            return TrustDecision.Untrusted;
+        if (IsReparsePoint(path))
+            return TrustDecision.LegacyOrInvalid;
+        if (!File.Exists(path))
             return TrustDecision.Untrusted;
         try {
-            if (IsReparsePoint(path)) return TrustDecision.LegacyOrInvalid;
             var info = new FileInfo(path);
             if (info.Length == 0 || info.Length > MaxTrustFileBytes)
                 return TrustDecision.LegacyOrInvalid;
@@ -287,6 +307,22 @@ public static class LobbySyncGuard
         } catch (Exception) {
             return TrustDecision.LegacyOrInvalid;
         }
+    }
+
+    public static TrustDecision EvaluateTrustFiles(
+        string v2Path,
+        string legacyPath,
+        ulong expectedGuestId,
+        ulong expectedHostId,
+        string offeredManifestHash,
+        IEnumerable<string> offeredPluginHashes,
+        bool offeredPluginsValid)
+    {
+        if (!String.IsNullOrEmpty(v2Path) && (File.Exists(v2Path) || IsReparsePoint(v2Path)))
+            return EvaluateTrustFile(v2Path, expectedGuestId, expectedHostId, offeredManifestHash, offeredPluginHashes, offeredPluginsValid);
+        if (!String.IsNullOrEmpty(legacyPath) && (File.Exists(legacyPath) || IsReparsePoint(legacyPath)))
+            return TrustDecision.LegacyOrInvalid;
+        return TrustDecision.Untrusted;
     }
 
     public static void WriteTrustFile(string path, ulong guestId, ulong hostId, string manifestHash, IEnumerable<string> pluginHashes)
@@ -311,6 +347,23 @@ public static class LobbySyncGuard
             }
         } finally {
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch (IOException) { }
+        }
+    }
+
+    public static void SaveTrustApproval(
+        string v2Path,
+        string legacyPath,
+        ulong guestId,
+        ulong hostId,
+        string manifestHash,
+        IEnumerable<string> pluginHashes)
+    {
+        WriteTrustFile(v2Path, guestId, hostId, manifestHash, pluginHashes);
+        if (!String.IsNullOrEmpty(legacyPath)
+            && !String.Equals(legacyPath, v2Path, StringComparison.OrdinalIgnoreCase)
+            && File.Exists(legacyPath)
+            && !IsReparsePoint(legacyPath)) {
+            try { File.Delete(legacyPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
     }
 
@@ -652,8 +705,8 @@ public sealed class LobbyTransfer : MonoBehaviour
         if (autoPending && CurrentOffer()) {
             autoPending = false;
             if (!cancelled) {
-                TrustDecision decision = LobbySyncGuard.EvaluateTrustFile(
-                    TrustFile(), SteamUser.GetSteamID().m_SteamID, owner.m_SteamID,
+                TrustDecision decision = LobbySyncGuard.EvaluateTrustFiles(
+                    TrustFile(), LegacyTrustFile(), SteamUser.GetSteamID().m_SteamID, owner.m_SteamID,
                     offered, offeredPlugins, offeredPluginsValid);
                 if (decision == TrustDecision.Approved) {
                     Begin();
@@ -667,7 +720,12 @@ public sealed class LobbyTransfer : MonoBehaviour
     bool Mismatch() { return !host && (scenario.Length > 0 && offered.Length == 0 || offered.Length == 64 && offered != Local); }
     string TrustFile()
     {
-        return Path.Combine(Folder, "trusted-" + SteamUser.GetSteamID().m_SteamID + "-" + owner.m_SteamID + ".txt");
+        return Path.Combine(Folder, LobbySyncGuard.TrustFileName(SteamUser.GetSteamID().m_SteamID, owner.m_SteamID));
+    }
+
+    string LegacyTrustFile()
+    {
+        return Path.Combine(Folder, LobbySyncGuard.LegacyTrustFileName(SteamUser.GetSteamID().m_SteamID, owner.m_SteamID));
     }
 
     bool CurrentOffer()
@@ -838,7 +896,9 @@ public sealed class LobbyTransfer : MonoBehaviour
                 try {
                     if (CurrentOffer()) {
                         if (!offeredPluginsValid) throw new IOException("Host advertised invalid plugin hashes.");
-                        LobbySyncGuard.WriteTrustFile(TrustFile(), SteamUser.GetSteamID().m_SteamID, owner.m_SteamID, offered, offeredPlugins);
+                        LobbySyncGuard.SaveTrustApproval(
+                            TrustFile(), LegacyTrustFile(),
+                            SteamUser.GetSteamID().m_SteamID, owner.m_SteamID, offered, offeredPlugins);
                         Begin();
                     }
                 } catch (Exception e) { Fail(e); }

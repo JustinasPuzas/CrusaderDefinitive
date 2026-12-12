@@ -14,9 +14,9 @@ import lobby_helper
 import lobby_sync
 import steam_scenarios
 from lobby_sync import (
-    BRIDGE, SYNC, apply_pack, describe, digest, evaluate_trust, format_trust_record,
-    parse_trust_record, plugin_dll_hashes, prepare, prune_sessions, restore,
-    session_file, snapshot, trust_file, validate_manifest, write_pack, write_trust_record,
+    BRIDGE, MAX_RETAINED_SESSIONS, SESSION_COMPLETED, SYNC, apply_pack, describe, digest,
+    plugin_dll_hashes, prepare, prune_sessions, restore, session_file, snapshot,
+    trusted_hosts, validate_manifest, write_pack,
 )
 from manager import DATA, GAME_EXE, NO_WINDOW, Installation, captain, file_version, find_game
 from packages import ROOT, FRONTIER_LORDS, frontier_lords
@@ -256,9 +256,10 @@ class LobbySyncTest(unittest.TestCase):
         restore(self.guest)
         self.assertEqual(self.guest.status(mod), "Available")
 
-    def test_hash_pinned_trust_rejects_legacy_empty_and_changed_hashes(self):
+    def test_plugin_hashes_and_trusted_hosts_cover_v2_and_legacy_records(self):
         guest_id = 76561198000000001
         host_id = 76561198000000002
+        host_id_2 = 76561198000000003
         self.put(self.host.game / "BepInEx/plugins/Solo.dll", b"solo-v1")
         self.put(self.host.game / "BepInEx/plugins/Pack/core.dll", b"core-v1")
         self.put(self.host.game / "BepInEx/plugins/Pack/readme.txt", b"notes")
@@ -268,52 +269,18 @@ class LobbySyncTest(unittest.TestCase):
         self.assertEqual(plugins1, sorted([digest(b"solo-v1"), digest(b"core-v1")]))
 
         snapshot(self.host)
-        self.assertEqual((self.host.game / SYNC / "offer-plugins.txt").read_text().splitlines(), plugins1)
+        self.assertEqual((self.host.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], sig1)
+        self.assertEqual((self.host.game / SYNC / "offer-plugins.txt").read_text(encoding="utf-8").splitlines(), plugins1)
 
-        record_path = trust_file(self.guest, guest_id, host_id)
-        self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig1, plugins1), "untrusted")
+        lobby_dir = self.guest.game / SYNC
+        legacy_path = self.put(lobby_dir / f"trusted-{guest_id}-{host_id}.txt", b"")
+        v2_path = self.put(lobby_dir / f"trusted-v2-{guest_id}-{host_id_2}.txt", b"version=2\n")
+        self.put(lobby_dir / "offer.txt", b"keep")
+        self.put(lobby_dir / f"trusted-v3-{guest_id}-{host_id}.txt", b"ignored")
+        self.put(lobby_dir / "trusted-v2-notnum-123.txt", b"ignored")
+        (lobby_dir / f"trusted-v2-{guest_id}-999.txt").mkdir(parents=True)
 
-        # Legacy 0-byte trusted-<me>-<host>.txt must be treated as untrusted / legacy.
-        record_path.parent.mkdir(parents=True, exist_ok=True)
-        record_path.write_bytes(b"")
-        self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig1, plugins1), "legacy")
-        with self.assertRaises(ValueError):
-            parse_trust_record("")
-
-        # Explicit approval pins guest, host, exact manifest hash, and plugin DLL allowlist.
-        write_trust_record(self.guest, guest_id, host_id, sig1, plugins1)
-        parsed = parse_trust_record(record_path.read_text(encoding="utf-8"))
-        self.assertEqual(parsed, {
-            "version": 2,
-            "guest": guest_id,
-            "host": host_id,
-            "manifest": sig1,
-            "plugins": plugins1,
-        })
-        self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig1, plugins1), "approved")
-
-        # Wrong guest or host SteamID in the file is rejected.
-        self.assertEqual(evaluate_trust(record_path, guest_id + 1, host_id, sig1, plugins1), "legacy")
-        self.assertEqual(evaluate_trust(record_path, guest_id, host_id + 1, sig1, plugins1), "legacy")
-
-        # Changed plugin DLL hash or unrecognized manifest hash halts auto-sync.
-        self.put(self.host.game / "BepInEx/plugins/Solo.dll", b"solo-v2-evil")
-        sig2, units2 = write_pack(self.host, self.file)
-        plugins2 = plugin_dll_hashes(units2)
-        self.assertNotEqual(sig1, sig2)
-        self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig2, plugins2), "changed")
-        self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig1, plugins2), "changed")
-        self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig1, plugins1 + [digest(b"new.dll")]), "changed")
-
-        # Malformed trust files (wrong version, leading-zero version/SteamID) are rejected.
-        for bad in (
-            "version=1\nguest=1\nhost=2\n",
-            f"version=02\nguest={guest_id}\nhost={host_id}\nmanifest={sig1}\n",
-            f"version=2\nguest=0{guest_id}\nhost={host_id}\nmanifest={sig1}\n",
-            f"version=2\nguest={guest_id}\nhost=0{host_id}\nmanifest={sig1}\n",
-        ):
-            record_path.write_text(bad, encoding="utf-8")
-            self.assertEqual(evaluate_trust(record_path, guest_id, host_id, sig1, plugins1), "legacy")
+        self.assertEqual(set(trusted_hosts(self.guest)), {legacy_path, v2_path})
 
     def test_apply_pack_missing_manifest_and_malformed_units_raise_value_error(self):
         plugin = self.put(self.guest.game / "BepInEx/plugins/Keep.dll", b"mine")
@@ -358,6 +325,7 @@ class LobbySyncTest(unittest.TestCase):
                 (folder / "after").mkdir(parents=True)
                 if index in (0, len(completed_tokens) - 1):
                     self.put(folder / "new" / "stale.dll", b"disposable staging")
+                self.put(folder / SESSION_COMPLETED, b"completed\n")
                 stamp = 1_700_000_000 + index * 100
                 os.utime(folder, (stamp, stamp))
 
@@ -370,23 +338,31 @@ class LobbySyncTest(unittest.TestCase):
         # Completed session with a user-edited copy in after/ (oldest timestamp, must NEVER be deleted).
         edited_token = "b" * 32
         edited_file = self.put(profile_sessions / edited_token / "after" / "Guest Knight" / "edited.aivjson", b"custom")
+        self.put(profile_sessions / edited_token / SESSION_COMPLETED, b"completed\n")
         os.utime(profile_sessions / edited_token, (1_500_000_000, 1_500_000_000))
 
-        # Unrestored backup session with a file in before/ (must NEVER be deleted).
+        # Unrestored backup session with a file in before/ (even if marked completed, must NEVER be deleted).
         backup_token = "c" * 32
         backup_file = self.put(game_sessions / backup_token / "before" / "Parked.dll", b"parked")
+        self.put(game_sessions / backup_token / SESSION_COMPLETED, b"completed\n")
         os.utime(game_sessions / backup_token, (1_500_000_000, 1_500_000_000))
+
+        # Uncompleted session with only new/ staging (no .completed marker, must NEVER be deleted or stripped).
+        uncompleted_token = "9" * 32
+        uncompleted_staged = self.put(profile_sessions / uncompleted_token / "new" / "StagedLord" / "l.lordjson", b"pending")
+        os.utime(profile_sessions / uncompleted_token, (1_500_000_000, 1_500_000_000))
 
         removed = prune_sessions(self.guest, max_sessions=3)
         self.assertEqual(removed, 10)  # 5 oldest on game + 5 oldest on profile
         self.assertEqual(active_file.read_bytes(), b"active")
         self.assertEqual(edited_file.read_bytes(), b"custom")
         self.assertEqual(backup_file.read_bytes(), b"parked")
+        self.assertEqual(uncompleted_staged.read_bytes(), b"pending")
 
         kept_game = {p.name for p in game_sessions.iterdir()}
         kept_profile = {p.name for p in profile_sessions.iterdir()}
         self.assertEqual(kept_game, set(completed_tokens[-3:]) | {active_token, backup_token})
-        self.assertEqual(kept_profile, set(completed_tokens[-3:]) | {edited_token})
+        self.assertEqual(kept_profile, set(completed_tokens[-3:]) | {edited_token, uncompleted_token})
         self.assertFalse((game_sessions / completed_tokens[-1] / "new").exists())
         self.assertFalse((profile_sessions / completed_tokens[-1] / "new").exists())
 
@@ -394,6 +370,124 @@ class LobbySyncTest(unittest.TestCase):
         session_file(self.guest).write_text("{corrupt", encoding="utf-8")
         self.assertEqual(prune_sessions(self.guest, max_sessions=0), 0)
         self.assertEqual({p.name for p in game_sessions.iterdir()}, kept_game)
+
+    def test_prune_sessions_preserves_other_installation_active_and_uncompleted_profile_sessions(self):
+        # Two game installations share one Windows player profile.
+        shared_profile = self.root / "shared-profile"
+        install_a = Installation(self.root / "install-a/game", shared_profile)
+        install_b = Installation(self.root / "install-b/game", shared_profile)
+        for inst in (install_a, install_b):
+            for relative in [GAME_EXE, DATA + "/Managed/Assembly-CSharp.dll", DATA + "/Plugins/x86_64/CrusaderDE.dll"]:
+                self.put(inst.game / relative, b"same test build")
+
+        # Pre-populate > MAX_RETAINED_SESSIONS positively completed sessions on install A and shared profile.
+        profile_sessions = shared_profile / SYNC / "sessions"
+        game_a_sessions = install_a.game / SYNC / "sessions"
+        for i in range(1, 9):
+            token = f"{i:032x}"
+            for base in (game_a_sessions, profile_sessions):
+                folder = base / token
+                (folder / "before").mkdir(parents=True)
+                self.put(folder / SESSION_COMPLETED, b"completed\n")
+                stamp = 1_700_000_000 + i * 100
+                os.utime(folder, (stamp, stamp))
+
+        # Install B has an interrupted activation awaiting recovery (no .completed marker!):
+        # - unit 1 ("MovedLord", original=False) was already moved live; its new/ entry is gone.
+        # - unit 2 ("PendingLord", original=False) was NOT yet moved live; its staged file is still in new/.
+        # - unit 3 ("Pending.map", original=False) was NOT yet moved live; its staged file is still in maps/new/.
+        # - unit 4 ("LocalLord", original=True) was parked into before/.
+        token_b = "b" * 32
+        moved_live = self.put(shared_profile / "CustomLords/MovedLord/MovedLord.lordjson", b"from-host")
+        pending_lord = self.put(profile_sessions / token_b / "new/PendingLord/PendingLord.lordjson", b"staged-lord")
+        pending_map = self.put(profile_sessions / token_b / "maps/new/Pending.map", b"staged-map")
+        parked_orig = self.put(profile_sessions / token_b / "before/LocalLord/LocalLord.lordjson", b"my-local-lord")
+        unrelated_pending_live = self.put(shared_profile / "CustomLords/PendingLord/PendingLord.lordjson", b"keep-if-unmoved")
+        os.utime(profile_sessions / token_b, (1_500_000_000, 1_500_000_000))
+        self.put(session_file(install_b), json.dumps({
+            "token": token_b,
+            "changes": [
+                {"area": "lords", "name": "LocalLord", "original": True},
+                {"area": "lords", "name": "MovedLord", "original": False},
+                {"area": "lords", "name": "PendingLord", "original": False},
+                {"area": "maps", "name": "Pending.map", "original": False},
+            ],
+            "units": [
+                {"area": "lords", "name": "MovedLord", "files": {"MovedLord.lordjson": digest(b"from-host")}},
+                {"area": "lords", "name": "PendingLord", "files": {"PendingLord.lordjson": digest(b"staged-lord")}},
+                {"area": "maps", "name": "Pending.map", "files": {"": digest(b"staged-map")}},
+            ],
+            "scenario": None,
+        }).encode())
+
+        # Also simulate another uncompleted staging-only session from install B (e.g. crash before session.json).
+        token_c = "c" * 32
+        staging_only = self.put(profile_sessions / token_c / "new/OnlyStaged/OnlyStaged.lordjson", b"staging-only")
+        os.utime(profile_sessions / token_c, (1_400_000_000, 1_400_000_000))
+
+        # Install A runs prepare() and aggressive pruning; install B's uncompleted sessions MUST stay intact.
+        def fake_csc(cmd, **kwargs):
+            out_arg = next(arg for arg in cmd if arg.startswith("/out:"))
+            Path(out_arg[5:]).write_bytes(b"MZfake-bridge")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(lobby_sync.subprocess, "run", side_effect=fake_csc):
+            prepare(install_a)
+        self.assertEqual(len([p for p in game_a_sessions.iterdir()]), MAX_RETAINED_SESSIONS)
+        self.assertEqual(pending_lord.read_bytes(), b"staged-lord")
+        self.assertEqual(pending_map.read_bytes(), b"staged-map")
+        self.assertEqual(parked_orig.read_bytes(), b"my-local-lord")
+        self.assertEqual(staging_only.read_bytes(), b"staging-only")
+
+        prune_sessions(install_a, max_sessions=0)
+        self.assertEqual(list(game_a_sessions.iterdir()), [])
+        self.assertEqual({p.name for p in profile_sessions.iterdir()}, {token_b, token_c})
+        self.assertEqual(pending_lord.read_bytes(), b"staged-lord")
+        self.assertEqual(pending_map.read_bytes(), b"staged-map")
+        self.assertEqual(staging_only.read_bytes(), b"staging-only")
+
+        # Install B now recovers cleanly using its intact before/ and new/ state, then marks token_b completed.
+        restore(install_b)
+        self.assertFalse(session_file(install_b).exists())
+        self.assertFalse(moved_live.exists())
+        self.assertEqual((shared_profile / "CustomLords/LocalLord/LocalLord.lordjson").read_bytes(), b"my-local-lord")
+        # PendingLord was NOT moved live because its new/ staging remained intact during install A's prune!
+        self.assertEqual(unrelated_pending_live.read_bytes(), b"keep-if-unmoved")
+        self.assertTrue((profile_sessions / token_b / SESSION_COMPLETED).is_file())
+        self.assertEqual(staging_only.read_bytes(), b"staging-only")
+
+    def test_apply_pack_failed_rollback_preserves_staging_for_recovery(self):
+        self.put(self.guest.game / "BepInEx/plugins/Orig.dll", b"orig")
+        self.put(self.host.game / "BepInEx/plugins/NewA.dll", b"new-a")
+        self.put(self.host.game / "BepInEx/plugins/NewB.dll", b"new-b")
+        sig, _ = write_pack(self.host, self.file)
+
+        rename = Path.rename
+
+        def fail_on_new_b_and_rollback(src, dst):
+            if src.parent.name == "new" and src.name == "NewB.dll":
+                raise PermissionError("locked target")
+            if src.name == "NewA.dll" and dst.parent.name == "after":
+                raise PermissionError("locked during rollback")
+            return rename(src, dst)
+
+        with mock.patch.object(Path, "rename", fail_on_new_b_and_rollback), self.assertRaises(PermissionError):
+            apply_pack(self.guest, self.file, sig)
+
+        # Rollback did not complete: session.json remains AND new/NewB.dll MUST remain intact for recovery.
+        self.assertTrue(session_file(self.guest).is_file())
+        token = json.loads(session_file(self.guest).read_bytes())["token"]
+        staged_b = self.guest.game / SYNC / "sessions" / token / "new/NewB.dll"
+        self.assertEqual(staged_b.read_bytes(), b"new-b")
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token / SESSION_COMPLETED).exists())
+
+        # Subsequent restore succeeds and marks session completed.
+        restore(self.guest)
+        self.assertFalse(session_file(self.guest).exists())
+        self.assertEqual((self.guest.game / "BepInEx/plugins/Orig.dll").read_bytes(), b"orig")
+        self.assertFalse((self.guest.game / "BepInEx/plugins/NewA.dll").exists())
+        self.assertFalse((self.guest.game / "BepInEx/plugins/NewB.dll").exists())
+        self.assertTrue((self.guest.game / SYNC / "sessions" / token / SESSION_COMPLETED).is_file())
 
     def test_lobby_switch_with_many_old_sessions_activates_second_pack_and_rebuilds_offer(self):
         # Pre-populate > MAX_RETAINED_SESSIONS completed folders + an edited session.
@@ -405,8 +499,10 @@ class LobbySyncTest(unittest.TestCase):
                 folder = base / token
                 (folder / "before").mkdir(parents=True)
                 (folder / "after").mkdir(parents=True)
+                self.put(folder / SESSION_COMPLETED, b"completed\n")
                 os.utime(folder, (1_700_000_000 + i * 100, 1_700_000_000 + i * 100))
         edited = self.put(profile_sessions / ("e" * 32) / "after" / "EditedLord" / "custom.aivjson", b"edited")
+        self.put(profile_sessions / ("e" * 32) / SESSION_COMPLETED, b"completed\n")
         os.utime(profile_sessions / ("e" * 32), (1_500_000_000, 1_500_000_000))
 
         self.put(self.guest.game / "BepInEx/plugins/GuestOrig.dll", b"orig")
@@ -428,6 +524,9 @@ class LobbySyncTest(unittest.TestCase):
         snapshot(self.guest)
         self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], sig2)
         self.assertEqual(edited.read_bytes(), b"edited")
+        # Old completed sessions were pruned cleanly while keeping active token and edited session.
+        active_token = json.loads(session_file(self.guest).read_bytes())["token"]
+        self.assertLessEqual(len([p for p in game_sessions.iterdir() if p.name != active_token]), MAX_RETAINED_SESSIONS)
 
         # Restoring returns to the original baseline.
         restore(self.guest)
@@ -461,9 +560,10 @@ class LobbySyncTest(unittest.TestCase):
         expected_local_sig, _ = write_pack(self.guest, self.root / "restored.zip")
         self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], expected_local_sig)
 
-        # An os.walk failure on a session directory must fail closed (keep the directory).
+        # An os.walk failure on a completed session directory must fail closed (keep the directory).
         uncertain = self.guest.game / SYNC / "sessions" / ("d" * 32)
         (uncertain / "before").mkdir(parents=True)
+        self.put(uncertain / SESSION_COMPLETED, b"completed\n")
         real_walk = os.walk
 
         def failing_walk(top, *args, **kwargs):
@@ -555,22 +655,37 @@ public static class Program
         ulong guest = 76561198000000001UL;
         ulong host = 76561198000000002UL;
 
-        // 1. Trust evaluation: missing, legacy 0-byte, corrupt, pinned match, changed manifest/plugin.
-        string trust = Path.Combine(work, "trusted-" + guest + "-" + host + ".txt");
-        Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host, h1, new[] { dll1 }, true) == TrustDecision.Untrusted, "missing trust file");
+        // 1. Trust evaluation: distinct v2 filename prevents downgrade on older bridges,
+        // legacy 0-byte/unpinned markers force fresh confirmation, and changed hashes halt auto-sync.
+        string v2Name = LobbySyncGuard.TrustFileName(guest, host);
+        string legacyName = LobbySyncGuard.LegacyTrustFileName(guest, host);
+        Check(v2Name == "trusted-v2-" + guest + "-" + host + ".txt", "distinct v2 trust filename");
+        Check(legacyName == "trusted-" + guest + "-" + host + ".txt", "legacy trust filename");
+        string v2Trust = Path.Combine(work, v2Name);
+        string legacyTrust = Path.Combine(work, legacyName);
 
-        File.WriteAllBytes(trust, new byte[0]);
-        Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host, h1, new[] { dll1 }, true) == TrustDecision.LegacyOrInvalid, "legacy 0-byte trust file");
+        Check(LobbySyncGuard.EvaluateTrustFiles(v2Trust, legacyTrust, guest, host, h1, new[] { dll1 }, true) == TrustDecision.Untrusted, "missing trust files");
+
+        // Legacy 0-byte marker forces fresh prompt.
+        File.WriteAllBytes(legacyTrust, new byte[0]);
+        Check(LobbySyncGuard.EvaluateTrustFiles(v2Trust, legacyTrust, guest, host, h1, new[] { dll1 }, true) == TrustDecision.LegacyOrInvalid, "legacy 0-byte trust file");
         Check(LobbySyncGuard.PromptMessageForTrust(TrustDecision.LegacyOrInvalid).IndexOf("unpinned", StringComparison.OrdinalIgnoreCase) >= 0, "legacy prompt");
 
-        LobbySyncGuard.WriteTrustFile(trust, guest, host, h1, new[] { dll2, dll1 });
-        Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host, h1, new[] { dll1, dll2 }, true) == TrustDecision.Approved, "exact hash match approved");
-        Check(LobbySyncGuard.EvaluateTrustFile(trust, guest + 1, host, h1, new[] { dll1, dll2 }, true) == TrustDecision.LegacyOrInvalid, "wrong guest rejected");
-        Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host + 1, h1, new[] { dll1, dll2 }, true) == TrustDecision.LegacyOrInvalid, "wrong host rejected");
-        Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host, h2, new[] { dll1, dll2 }, true) == TrustDecision.Changed, "changed manifest hash rejected");
-        Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host, h1, new[] { dll1, dll3 }, true) == TrustDecision.Changed, "changed plugin dll hash rejected");
-        Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host, h1, new[] { dll1, dll2, dll3 }, true) == TrustDecision.Changed, "new plugin dll hash rejected");
-        Check(LobbySyncGuard.EvaluateTrustFile(trust, guest, host, h1, new[] { dll1, dll2 }, false) == TrustDecision.Changed, "invalid wire plugins rejected");
+        // Even structured text under the legacy filename must NOT auto-approve (avoids legacy bridge downgrade).
+        File.WriteAllText(legacyTrust, LobbySyncGuard.FormatTrustRecord(guest, host, h1, new[] { dll1 }), new UTF8Encoding(false));
+        Check(LobbySyncGuard.EvaluateTrustFiles(v2Trust, legacyTrust, guest, host, h1, new[] { dll1 }, true) == TrustDecision.LegacyOrInvalid, "legacy filename always re-prompts");
+
+        // Saving v2 approval writes ONLY trusted-v2-... and removes obsolete legacy trusted-... file.
+        LobbySyncGuard.SaveTrustApproval(v2Trust, legacyTrust, guest, host, h1, new[] { dll2, dll1 });
+        Check(File.Exists(v2Trust), "v2 trust file written");
+        Check(!File.Exists(legacyTrust), "legacy trust file removed on v2 approval");
+        Check(LobbySyncGuard.EvaluateTrustFiles(v2Trust, legacyTrust, guest, host, h1, new[] { dll1, dll2 }, true) == TrustDecision.Approved, "exact hash match approved");
+        Check(LobbySyncGuard.EvaluateTrustFiles(v2Trust, legacyTrust, guest + 1, host, h1, new[] { dll1, dll2 }, true) == TrustDecision.LegacyOrInvalid, "wrong guest rejected");
+        Check(LobbySyncGuard.EvaluateTrustFiles(v2Trust, legacyTrust, guest, host + 1, h1, new[] { dll1, dll2 }, true) == TrustDecision.LegacyOrInvalid, "wrong host rejected");
+        Check(LobbySyncGuard.EvaluateTrustFiles(v2Trust, legacyTrust, guest, host, h2, new[] { dll1, dll2 }, true) == TrustDecision.Changed, "changed manifest hash rejected");
+        Check(LobbySyncGuard.EvaluateTrustFiles(v2Trust, legacyTrust, guest, host, h1, new[] { dll1, dll3 }, true) == TrustDecision.Changed, "changed plugin dll hash rejected");
+        Check(LobbySyncGuard.EvaluateTrustFiles(v2Trust, legacyTrust, guest, host, h1, new[] { dll1, dll2, dll3 }, true) == TrustDecision.Changed, "new plugin dll hash rejected");
+        Check(LobbySyncGuard.EvaluateTrustFiles(v2Trust, legacyTrust, guest, host, h1, new[] { dll1, dll2 }, false) == TrustDecision.Changed, "invalid wire plugins rejected");
         Check(LobbySyncGuard.EvaluateTrustContent("version=02\nguest=" + guest + "\nhost=" + host + "\nmanifest=" + h1 + "\n", guest, host, h1, new string[0], true) == TrustDecision.LegacyOrInvalid, "leading-zero version rejected");
         Check(LobbySyncGuard.EvaluateTrustContent("version=2\nguest=0" + guest + "\nhost=" + host + "\nmanifest=" + h1 + "\n", guest, host, h1, new string[0], true) == TrustDecision.LegacyOrInvalid, "leading-zero guest rejected");
         Check(LobbySyncGuard.EvaluateTrustContent("version=2\nguest=" + guest + "\nhost=0" + host + "\nmanifest=" + h1 + "\n", guest, host, h1, new string[0], true) == TrustDecision.LegacyOrInvalid, "leading-zero host rejected");
@@ -663,10 +778,6 @@ public static class Program
         File.WriteAllText(pluginsFile, "bad-plugin-hash\n");
         Check(!LobbySyncGuard.TryReadPluginHashes(pluginsFile, out pluginList, out err), "corrupt offer-plugins.txt");
 
-        // 5. Cross-interop: read a trust file written by Python.
-        string pyTrust = Path.Combine(work, "py-trust.txt");
-        Check(LobbySyncGuard.EvaluateTrustFile(pyTrust, guest, host, h1, new[] { dll1, dll2 }, true) == TrustDecision.Approved, "python-written trust file approved by C#");
-
         return 0;
     }
 }
@@ -674,10 +785,6 @@ public static class Program
 
         work = self.root / "cs-work"
         work.mkdir()
-        (work / "py-trust.txt").write_text(
-            format_trust_record(76561198000000001, 76561198000000002, "1" * 64, ["a" * 64, "b" * 64]),
-            encoding="utf-8",
-        )
 
         # Compile against real CrusaderLobbySync.dll if installed, else compile LobbySync.cs with minimal stubs.
         real = find_game()
@@ -769,9 +876,9 @@ public class FatControler : UnityEngine.MonoBehaviour { public static FatControl
             "--pid", "4242",
         ])
 
-        # Verify C#-written trust file is parsed and approved identically by Python.
-        cs_trust = work / "trusted-76561198000000001-76561198000000002.txt"
-        self.assertEqual(
-            evaluate_trust(cs_trust, 76561198000000001, 76561198000000002, "1" * 64, ["a" * 64, "b" * 64]),
-            "approved",
-        )
+        # Verify C#-written v2 trust file is discovered by Python trusted_hosts() and never creates legacy filename.
+        cs_trust = work / "trusted-v2-76561198000000001-76561198000000002.txt"
+        self.assertTrue(cs_trust.is_file())
+        self.assertFalse((work / "trusted-76561198000000001-76561198000000002.txt").exists())
+        guest_v2 = self.put(self.guest.game / SYNC / cs_trust.name, cs_trust.read_bytes())
+        self.assertEqual(trusted_hosts(self.guest), [guest_v2])

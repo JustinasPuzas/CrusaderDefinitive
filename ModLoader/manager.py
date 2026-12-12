@@ -22,7 +22,7 @@ from packages import LIBRARY, RETIRED_LORDS, frontier_lords, check_overlap, libr
 from Mods.CaptainDuel import setup as captain
 from Mods.LargeMaps.editor_plugin import compile_plugin
 from Shared.bepinex import get_loader
-from Shared.game import GAME_NAME, NATIVE_SHA256, default_profile, find_game
+from Shared.game import GAME_NAME, NATIVE_SHA256, ROOT, api_sources, default_profile, find_game
 
 
 STORE = ".crusader-mod-loader"
@@ -30,13 +30,33 @@ GAME_EXE = GAME_NAME + ".exe"
 DATA = GAME_NAME + "_Data"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 MAX_MIGRATION_BACKUPS = 5
+MAX_PROVENANCE_FILE_BYTES = 256 * 1024
+MAX_PROVENANCE_HASHES = 64
 MIGRATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 ACTIVE_CONTROLLER_PREFIX = ("bepinex", "plugins", "captainduel")
 PARKED_CONTROLLER_PREFIX = (STORE.casefold(), "disabled", "captain", "bepinex", "plugins", "captainduel")
-# Immutable release digests per Frontier controller filename (casefolded -> collection of sha256).
-# Editable-checkout builds have no immutable release digest and are preserved fail-closed.
-VERIFIED_STOCK_CONTROLLER_HASHES = {}
+COMPILED_CONTROLLER_FILES = frozenset({"captainduel.dll", "captainpeer.exe"})
+# Immutable release digests for static Frontier controller assets.
+VERIFIED_STOCK_CONTROLLER_HASHES = {
+    "adviser.py": frozenset({
+        "476281e15b3d48c6c492941b74e92c3cbd9dc287d8d95c6d4eac8e558e5ad037",
+    }),
+    "replay.html": frozenset({
+        "bca080717cb647e56922de1508054cc0bbd0446dc5fba932d078bc0cbff9426e",
+    }),
+}
+# Immutable source-manifest digests for locally compiled Frontier binaries.
+# csc.exe embeds per-build MVID/timestamps, so output provenance is recorded
+# only when every shipped controller input matches a pinned release digest.
+VERIFIED_CONTROLLER_SOURCE_MANIFESTS = {
+    "captainduel.dll": frozenset({
+        "09b4f8f1bcc7226a2d151ce11b180c74b7c2e46b204325ef16db66c742206972",
+    }),
+    "captainpeer.exe": frozenset({
+        "3692e1a5c8b0e0ce881e3942847e04dfd2be3dab9a88498811d0f40fd5f9056c",
+    }),
+}
 
 TH32CS_SNAPPROCESS = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -258,39 +278,231 @@ def _stock_lord_manifests():
     if not isinstance(raw_manifest, dict):
         return manifests
     grouped = {}
+    seen_names = {}
     for member, digest in raw_manifest.items():
         if not isinstance(member, str) or not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
-            continue
+            return {}
         parts = member.split("/")
         if len(parts) == 4 and parts[0] == "profile" and parts[1] == "CustomLords":
+            if not parts[2] or not parts[3]:
+                return {}
             lord_cf = parts[2].casefold()
-            if lord_cf in retired_cf and parts[3]:
-                grouped.setdefault(lord_cf, set()).add((parts[3].casefold(), digest))
+            if lord_cf in retired_cf:
+                file_cf = parts[3].casefold()
+                lord_seen = seen_names.setdefault(lord_cf, set())
+                if file_cf in lord_seen:
+                    return {}
+                lord_seen.add(file_cf)
+                grouped.setdefault(lord_cf, set()).add((file_cf, digest))
     for lord_cf, entries in grouped.items():
         if entries:
             manifests.setdefault(lord_cf, set()).add(frozenset(entries))
     return manifests
 
 
-def _verified_controller_hashes(verified_controller=None):
+def _file_sha256_strict(path):
+    """Return SHA-256 hex for a regular non-reparse file, or None if missing, linked, or unreadable."""
+    try:
+        if _is_reparse_point(path) or not path.is_file() or path.resolve() != path:
+            return None
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _controller_source_files(name_cf):
+    """Return the exact input files compiled into each Frontier controller binary by Mods/CaptainDuel/setup.py."""
+    here = ROOT / "Mods/CaptainDuel"
+    build_meta = [here / "setup.py", ROOT / "Shared/game.py"]
+    shared_duel = [here / n for n in ("DuelWire.cs", "DuelState.cs", "TeamMatch.cs", "SkirmishRoster.cs", "LobbyFrames.cs")]
+    if name_cf == "captainduel.dll":
+        return (
+            build_meta
+            + [here / n for n in (
+                "Host.cs", "LocalAutosave.cs", "TeamGame.cs", "TeamMenu.cs",
+                "TeamLeaderPicker.cs", "PickerSeats.cs", "PrivateLobby.cs",
+                "SteamCaptain.cs", "SteamOrders.cs",
+            )]
+            + api_sources(online=True, steam=True)
+            + shared_duel
+        )
+    if name_cf == "captainpeer.exe":
+        captain_cs = [ROOT / "Mods/PlayerSkirmish" / (n + ".cs") for n in (
+            "Captain", "Commands", "Orders", "Strategy", "Castle", "WarRoom",
+            "Allies", "AllyDefenses", "Frontier", "FrontierEconomy", "FrontierEstate",
+            "FrontierSettlement", "FrontierWorkforce", "CopperRecruitPlacementTrace",
+            "FrontierRecruitPlacement", "FrontierSupport", "FrontierSiege",
+            "FrontierCastleDefense", "FrontierTowerBattery", "FrontierGateApproach",
+            "FrontierMoat", "FrontierWallWidth", "FrontierCastleLayers",
+            "FrontierResourcePerimeter", "FrontierWorkerGates", "FrontierShields",
+            "FrontierCavalry", "FrontierRecording", "FrontierTacticalRecording",
+            "ReplayEconomy", "FrontierFormation", "SteamReplay",
+        )]
+        return (
+            build_meta
+            + [here / "Peer.cs"]
+            + api_sources(online=True)
+            + captain_cs
+            + [ROOT / "Mods/MarchMarshal" / n for n in ("Marshal.cs", "PeaceClock.cs")]
+            + shared_duel
+        )
+    return None
+
+
+def _controller_source_manifest_digest(name_cf):
+    """Return canonical SHA-256 over all input source files for a compiled Frontier binary, or None on error."""
+    paths = _controller_source_files(name_cf)
+    if not paths:
+        return None
+    manifest = {}
+    for path in paths:
+        digest = _file_sha256_strict(path)
+        if digest is None:
+            return None
+        try:
+            rel = path.relative_to(ROOT).as_posix()
+        except ValueError:
+            rel = path.as_posix()
+        manifest[rel] = digest
+    raw = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _verified_controller_release_digests():
+    """Return pinned release digests iff every Frontier controller source/static input matches an immutable release."""
+    digests = {}
+    for name_cf, allowed in VERIFIED_CONTROLLER_SOURCE_MANIFESTS.items():
+        if not allowed:
+            return None
+        digest = _controller_source_manifest_digest(name_cf)
+        if digest is None or digest not in allowed:
+            return None
+        digests[name_cf] = digest
+    for name_cf, rel in (("adviser.py", "Mods/PlayerSkirmish/adviser.py"), ("replay.html", "Mods/PlayerSkirmish/replay.html")):
+        allowed = VERIFIED_STOCK_CONTROLLER_HASHES.get(name_cf, ())
+        digest = _file_sha256_strict(ROOT / rel)
+        if not allowed or digest is None or digest not in allowed:
+            return None
+        digests[name_cf] = digest
+    return digests
+
+
+def _provenance_path(game):
+    """Return the per-install compiled-binary provenance path if no segment under STORE is a reparse point."""
+    try:
+        base = Path(game).resolve()
+    except OSError:
+        return None
+    current = base
+    for segment in (STORE, "installed", "captain", "provenance.json"):
+        current = current / segment
+        try:
+            if _is_reparse_point(current):
+                return None
+            if current.exists() and current.resolve() != current:
+                return None
+        except OSError:
+            return None
+    return current
+
+
+def _parse_provenance_json(raw):
+    """Strictly parse compiled-controller provenance JSON, returning None on any malformed structure."""
+    if not isinstance(raw, dict):
+        return None
+    parsed = {}
+    for key, values in raw.items():
+        if not isinstance(key, str) or key not in COMPILED_CONTROLLER_FILES or not isinstance(values, list):
+            return None
+        clean = []
+        seen = set()
+        for item in values:
+            if not isinstance(item, str) or not SHA256_RE.fullmatch(item):
+                return None
+            if item not in seen:
+                seen.add(item)
+                clean.append(item)
+        parsed[key] = clean[-MAX_PROVENANCE_HASHES:]
+    return parsed
+
+
+def _load_controller_provenance(game):
+    """Load validated source-verified compiled binary digests for this installation, failing closed on any error."""
+    if game is None:
+        return {}
+    path = _provenance_path(game)
+    if path is None:
+        return {}
+    try:
+        if not path.is_file() or path.stat().st_size > MAX_PROVENANCE_FILE_BYTES:
+            return {}
+        raw = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    parsed = _parse_provenance_json(raw)
+    return parsed if parsed is not None else {}
+
+
+def _record_controller_provenance(game, installed_hashes):
+    """Atomically append source-verified compiled binary digests to this installation's provenance record."""
+    updates = {
+        key: value for key, value in (installed_hashes or {}).items()
+        if isinstance(key, str) and key in COMPILED_CONTROLLER_FILES
+        and isinstance(value, str) and SHA256_RE.fullmatch(value)
+    }
+    if not updates:
+        return
+    path = _provenance_path(game)
+    if path is None:
+        return
+    existing = {}
+    if path.exists():
+        if not path.is_file() or path.stat().st_size > MAX_PROVENANCE_FILE_BYTES:
+            return
+        try:
+            parsed = _parse_provenance_json(json.loads(path.read_bytes()))
+        except ValueError:
+            return
+        if parsed is None:
+            return
+        existing = parsed
+    for key, digest in updates.items():
+        items = [h for h in existing.get(key, []) if h != digest]
+        items.append(digest)
+        existing[key] = items[-MAX_PROVENANCE_HASHES:]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _provenance_path(game) != path:
+        return
+    payload = json.dumps(existing, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+    try:
+        temp.write_bytes(payload)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _verified_controller_hashes(game=None, verified_controller=None):
     """Return immutable verified release SHA-256 hashes per Frontier controller filename."""
     allowed_names = {name.casefold() for name in captain.PLUGIN_FILES}
     hashes = {name: set() for name in allowed_names}
-    source = VERIFIED_STOCK_CONTROLLER_HASHES if verified_controller is None else verified_controller
-    if not isinstance(source, dict):
-        return hashes
-    for name, values in source.items():
-        if not isinstance(name, str):
+    sources = [VERIFIED_STOCK_CONTROLLER_HASHES, _load_controller_provenance(game)] if verified_controller is None else [verified_controller]
+    for source in sources:
+        if not isinstance(source, dict):
             continue
-        key = name.casefold()
-        if key not in hashes or isinstance(values, (str, bytes)):
-            continue
-        try:
-            for value in values:
-                if isinstance(value, str) and SHA256_RE.fullmatch(value):
-                    hashes[key].add(value)
-        except TypeError:
-            continue
+        for name, values in source.items():
+            if not isinstance(name, str):
+                continue
+            key = name.casefold()
+            if key not in hashes or isinstance(values, (str, bytes)):
+                continue
+            try:
+                for value in values:
+                    if isinstance(value, str) and SHA256_RE.fullmatch(value):
+                        hashes[key].add(value)
+            except TypeError:
+                continue
     return hashes
 
 
@@ -522,6 +734,7 @@ class Installation:
                 raise ValueError("Restore your own mods in the loader before changing this lobby setup.")
             with ExitStack() as cleanup:
                 self._last_migration_id = None
+                self._verified_installed_controller = {}
                 moves = self._stage_change(mod, enable, cleanup)
                 completed = []
                 try:
@@ -541,6 +754,11 @@ class Installation:
                         dest.rename(src)
                     raise
                 if mod.key == "frontier-lords":
+                    if self._verified_installed_controller:
+                        try:
+                            _record_controller_provenance(self.game, self._verified_installed_controller)
+                        except OSError:
+                            pass
                     try:
                         self.prune_frontier_migrations(preserve_id=self._last_migration_id)
                     except OSError:
@@ -564,7 +782,7 @@ class Installation:
             if area == "lords" and stock_lords is None:
                 stock_lords = _stock_lord_manifests()
             if area == "game" and stock_controller is None:
-                stock_controller = _verified_controller_hashes(verified_controller)
+                stock_controller = _verified_controller_hashes(self.game, verified_controller)
             eligible = []
             for entry in entries:
                 if not MIGRATION_ID_RE.fullmatch(entry.name) or entry.name == preserve_id:
@@ -749,8 +967,21 @@ class Installation:
                    file_version(binary) < tuple(map(int, captain.PLUGIN_VERSION.split("."))))
         binaries = dict(runtime)
         if upgrade:
+            before_release = _verified_controller_release_digests()
             build = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="frontier-build-")))
             captain.build(self.game / DATA, binaries, build)
+            after_release = _verified_controller_release_digests()
+            if before_release is not None and after_release == before_release:
+                adviser_bytes = binaries.get(("game", "BepInEx/plugins/CaptainDuel/adviser.py"))
+                replay_bytes = binaries.get(("game", "BepInEx/plugins/CaptainDuel/replay.html"))
+                if (isinstance(adviser_bytes, (bytes, bytearray))
+                        and hashlib.sha256(adviser_bytes).hexdigest() == before_release["adviser.py"]
+                        and isinstance(replay_bytes, (bytes, bytearray))
+                        and hashlib.sha256(replay_bytes).hexdigest() == before_release["replay.html"]):
+                    for compiled_name in ("CaptainDuel.dll", "CaptainPeer.exe"):
+                        payload = binaries.get(("game", "BepInEx/plugins/CaptainDuel/" + compiled_name))
+                        if isinstance(payload, (bytes, bytearray)):
+                            self._verified_installed_controller[compiled_name.casefold()] = hashlib.sha256(payload).hexdigest()
         for index, unit in enumerate(mod.units):
             active, parked = self.paths(mod, unit)
             existing = active if active.exists() else parked
