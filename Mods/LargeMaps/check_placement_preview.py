@@ -40,7 +40,10 @@ REQUIRED_SUMMARY_COLUMNS = (
     "startingStateValid", "clearFootprint", "ownedKeepAtCenter",
     "adjacentStockpile", "initialStockpiles",
     "hoverResult", "panResult", "alternateResult", "restoredResult", "clickResult",
-    "previewImmediate", "previewSettled", "previewPan", "previewAlternate", "previewRestored",
+    "previewImmediate", "previewSettled",
+    "previewPanImmediate", "previewPan",
+    "previewAlternateImmediate", "previewAlternate",
+    "previewRestoredImmediate", "previewRestored",
     "hoverMutatedStructure",
     "clickImmediateStructureChanges", "settledStructureChanges", "committedStructureTiles",
     "addedBuildings", "addedMatchingCount",
@@ -52,25 +55,33 @@ REQUIRED_SUMMARY_COLUMNS = (
     "centerGroundHeight", "centerLogic", "centerLogic2", "centerWall", "centerOrganism",
     "stockStructureInitialNonZero", "stockPreviewChanges", "stockHoverStructureChanges", "stockStructureChanges",
 )
-VALID_CHECKPOINTS = frozenset((
-    "setup-failed",
-    "before",
-    "hover-immediate",
-    "hover-after-tick",
-    "hover-after-pan",
-    "hover-after-alternate-mapper",
-    "hover-after-restoring-mapper",
-    "click-immediate",
-    "placed",
-    "final",
-))
+CHECKPOINT_ORDER = {
+    "setup-failed": 0,
+    "before": 1,
+    "hover-immediate": 2,
+    "hover-after-tick": 3,
+    "hover-after-pan-immediate": 4,
+    "hover-after-pan": 5,
+    "hover-after-alternate-mapper-immediate": 6,
+    "hover-after-alternate-mapper": 7,
+    "hover-after-restoring-mapper-immediate": 8,
+    "hover-after-restoring-mapper": 9,
+    "click-immediate": 10,
+    "click-after-tick": 11,
+    "placed": 12,
+    "final": 13,
+}
+VALID_CHECKPOINTS = frozenset(CHECKPOINT_ORDER.keys())
 REQUIRED_CONTROL_STAGES = ("before", "hover-immediate", "hover-after-tick", "click-immediate", "placed")
 REQUIRED_SEAM_STAGES = (
     "before",
     "hover-immediate",
     "hover-after-tick",
+    "hover-after-pan-immediate",
     "hover-after-pan",
+    "hover-after-alternate-mapper-immediate",
     "hover-after-alternate-mapper",
+    "hover-after-restoring-mapper-immediate",
     "hover-after-restoring-mapper",
     "click-immediate",
     "placed",
@@ -79,8 +90,11 @@ HOVER_STAGES_CONTROL = ("hover-immediate", "hover-after-tick")
 HOVER_STAGES_SEAM = (
     "hover-immediate",
     "hover-after-tick",
+    "hover-after-pan-immediate",
     "hover-after-pan",
+    "hover-after-alternate-mapper-immediate",
     "hover-after-alternate-mapper",
+    "hover-after-restoring-mapper-immediate",
     "hover-after-restoring-mapper",
 )
 REQUIRED_FUNDS_CHECKPOINTS = ("before", "at_click", "after_first_tick", "after_settle")
@@ -88,6 +102,7 @@ COMPARISON_WIDTHS = (800, 1600, 3200)
 STOCK_CONTROL_PHASES = ("write", "stockpile-valid", "stockpile-occupied")
 WIDTH_PHASES = ("write", "stockpile-valid", "stockpile-occupied", "placement")
 REQUIRED_PHASE_CASES = {
+    "write": (),
     "stockpile-valid": ("stockpile-valid",),
     "stockpile-occupied": ("stockpile-occupied",),
     "placement": (
@@ -96,6 +111,11 @@ REQUIRED_PHASE_CASES = {
         "hovel-east-of-seam",
         "granary-east-of-seam",
     ),
+}
+CASE_OWNING_PHASE = {
+    case_name: phase_name
+    for phase_name, case_names in REQUIRED_PHASE_CASES.items()
+    for case_name in case_names
 }
 REQUIRED_COMPARISON_CASES = (
     "stockpile-valid",
@@ -121,6 +141,17 @@ EXPECTED_CASE_STRUCTURE_TYPES = {
     "hovel-east-of-seam": 1,
     "granary-east-of-seam": 19,
 }
+PREVIEW_COUNT_KEYS_CONTROL = ("immediate_count", "settled_count")
+PREVIEW_COUNT_KEYS_SEAM = (
+    "immediate_count",
+    "settled_count",
+    "pan_immediate_count",
+    "pan_count",
+    "alternate_immediate_count",
+    "alternate_count",
+    "restored_immediate_count",
+    "restored_count",
+)
 
 
 def sha(file):
@@ -280,7 +311,8 @@ def parse_summary(summary_path, errors=None):
     parse_errors = errors if errors is not None else []
     seen_keys = set()
     final_cases = set()
-    checkpoints_by_case = {}
+    attempt_checkpoints = {}
+    attempt_max_order = {}
     try:
         with path.open(newline="", encoding="utf-8", errors="replace") as source:
             reader = csv.reader(source, delimiter="\t")
@@ -313,6 +345,12 @@ def parse_summary(summary_path, errors=None):
                     if checkpoint in ("final", "setup-failed") and passed is None:
                         raise ValueError(f"terminal checkpoint {checkpoint!r} missing boolean passed status")
 
+                    if case_name in final_cases:
+                        parse_errors.append(
+                            f"{path.name} line {line_no}: summary row {checkpoint!r} appeared after final row for case {case_name!r}"
+                        )
+                        continue
+
                     key = (case_name, attempt_id, checkpoint)
                     if key in seen_keys:
                         parse_errors.append(
@@ -321,11 +359,17 @@ def parse_summary(summary_path, errors=None):
                         continue
                     seen_keys.add(key)
 
-                    if case_name in final_cases:
+                    attempt_key = (case_name, attempt_id)
+                    cp_order = CHECKPOINT_ORDER[checkpoint]
+                    prev_order = attempt_max_order.get(attempt_key, -1)
+                    if cp_order <= prev_order:
                         parse_errors.append(
-                            f"{path.name} line {line_no}: summary row {checkpoint!r} appeared after final row for case {case_name!r}"
+                            f"{path.name} line {line_no}: out-of-order summary checkpoint {checkpoint!r} "
+                            f"for case {case_name!r} attempt {attempt_id}"
                         )
                         continue
+                    attempt_max_order[attempt_key] = cp_order
+
                     if checkpoint == "final":
                         final_cases.add(case_name)
 
@@ -364,8 +408,11 @@ def parse_summary(summary_path, errors=None):
                         "preview_summary": {
                             "immediate_count": _parse_opt_int(row["previewImmediate"]),
                             "settled_count": _parse_opt_int(row["previewSettled"]),
+                            "pan_immediate_count": _parse_opt_int(row["previewPanImmediate"]),
                             "pan_count": _parse_opt_int(row["previewPan"]),
+                            "alternate_immediate_count": _parse_opt_int(row["previewAlternateImmediate"]),
                             "alternate_count": _parse_opt_int(row["previewAlternate"]),
+                            "restored_immediate_count": _parse_opt_int(row["previewRestoredImmediate"]),
                             "restored_count": _parse_opt_int(row["previewRestored"]),
                             "hover_mutated_structure": _parse_opt_bool(row["hoverMutatedStructure"]),
                         },
@@ -390,8 +437,7 @@ def parse_summary(summary_path, errors=None):
                             "click_structure_changes": _parse_opt_int(row["stockStructureChanges"]),
                         },
                     }
-                    history = checkpoints_by_case.setdefault(case_name, [])
-                    history.append(checkpoint)
+                    attempt_checkpoints.setdefault(attempt_key, []).append(dict(record))
                     existing = records.get(case_name)
                     if existing is None or existing["checkpoint"] != "final" or checkpoint == "final":
                         records[case_name] = record
@@ -400,7 +446,9 @@ def parse_summary(summary_path, errors=None):
     except OSError as exc:
         parse_errors.append(f"{path.name}: failed to read summary ({exc})")
     for case_name, record in records.items():
-        record["checkpoints"] = list(checkpoints_by_case.get(case_name, []))
+        history = list(attempt_checkpoints.get((case_name, record["attempt"]), []))
+        record["checkpoints"] = [cp["checkpoint"] for cp in history]
+        record["checkpoint_records"] = history
     return records
 
 
@@ -517,6 +565,23 @@ def parse_tiles(tiles_path, errors=None):
     return by_case
 
 
+def _derive_clear_footprint(before_tiles, mapper_size):
+    if before_tiles is None or not _is_int(mapper_size) or mapper_size <= 0:
+        return None, None
+    radius = mapper_size // 2
+    if radius > PLACEMENT_RADIUS:
+        return None, None
+    blocked = []
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            tile = before_tiles.get((dx, dy))
+            if tile is None:
+                return None, None
+            if tile["structure"] != 0 or tile["wall"] != 0 or tile["organism"] != 0:
+                blocked.append([dx, dy])
+    return len(blocked) == 0, blocked
+
+
 def summarize_with_errors(tiles_path, summary_path=None):
     parse_errors = []
     by_case = parse_tiles(tiles_path, parse_errors)
@@ -582,8 +647,11 @@ def summarize_with_errors(tiles_path, summary_path=None):
         raw_preview = {
             "immediate_count": preview_union("hover-immediate"),
             "settled_count": preview_union("hover-after-tick"),
+            "pan_immediate_count": preview_union("hover-after-pan-immediate"),
             "pan_count": preview_union("hover-after-pan"),
+            "alternate_immediate_count": preview_union("hover-after-alternate-mapper-immediate"),
             "alternate_count": preview_union("hover-after-alternate-mapper"),
+            "restored_immediate_count": preview_union("hover-after-restoring-mapper-immediate"),
             "restored_count": preview_union("hover-after-restoring-mapper"),
             "hover_mutated_structure": raw_hover_mutated,
         }
@@ -617,6 +685,10 @@ def summarize_with_errors(tiles_path, summary_path=None):
             if clicked is not None and before is not None else None
         )
 
+        raw_clear_fp, fp_blocked = _derive_clear_footprint(
+            before, meta["mapper_size"] if meta is not None else None
+        )
+
         # Prefer raw observed tile metrics over summary counts so a contradictory summary
         # can never mask a raw tile readback; reconciliation checks compare both explicitly.
         stock_hover_struct = (
@@ -634,6 +706,16 @@ def summarize_with_errors(tiles_path, summary_path=None):
         else:
             effective_hover_mut = None
 
+        preview_dict = {
+            key: (
+                raw_preview[key]
+                if raw_preview[key] is not None
+                else (meta["preview_summary"][key] if meta else None)
+            )
+            for key in PREVIEW_COUNT_KEYS_SEAM
+        }
+        preview_dict["hover_mutated_structure"] = effective_hover_mut
+
         entry = {
             "attempt": selected_attempt,
             "mapper": identity["mapper"] if identity else meta["mapper"],
@@ -645,6 +727,8 @@ def summarize_with_errors(tiles_path, summary_path=None):
             "tile_state": {
                 "center_before": dict(before[(0, 0)]) if (before is not None and (0, 0) in before) else None,
                 "center_after": dict(placed[(0, 0)]) if (placed is not None and (0, 0) in placed) else None,
+                "raw_clear_footprint": raw_clear_fp,
+                "footprint_blocked_tiles": fp_blocked,
             },
             "placed": placed_tiles,
             "settled_structure_diff": settled_structure_diff,
@@ -652,38 +736,12 @@ def summarize_with_errors(tiles_path, summary_path=None):
             "click_immediate": click_imm_tiles,
             "hover": masks,
             "raw_preview": raw_preview,
-            "preview": {
-                "immediate_count": (
-                    raw_preview["immediate_count"]
-                    if raw_preview["immediate_count"] is not None
-                    else (meta["preview_summary"]["immediate_count"] if meta else None)
-                ),
-                "settled_count": (
-                    raw_preview["settled_count"]
-                    if raw_preview["settled_count"] is not None
-                    else (meta["preview_summary"]["settled_count"] if meta else None)
-                ),
-                "pan_count": (
-                    raw_preview["pan_count"]
-                    if raw_preview["pan_count"] is not None
-                    else (meta["preview_summary"]["pan_count"] if meta else None)
-                ),
-                "alternate_count": (
-                    raw_preview["alternate_count"]
-                    if raw_preview["alternate_count"] is not None
-                    else (meta["preview_summary"]["alternate_count"] if meta else None)
-                ),
-                "restored_count": (
-                    raw_preview["restored_count"]
-                    if raw_preview["restored_count"] is not None
-                    else (meta["preview_summary"]["restored_count"] if meta else None)
-                ),
-                "hover_mutated_structure": effective_hover_mut,
-            },
+            "preview": preview_dict,
         }
         if meta is not None:
             entry["checkpoint"] = meta["checkpoint"]
             entry["checkpoints"] = meta["checkpoints"]
+            entry["checkpoint_records"] = meta["checkpoint_records"]
             entry["width"] = meta["width"]
             entry["seat"] = meta["seat"]
             entry["mapper_size"] = meta["mapper_size"]
@@ -731,8 +789,114 @@ def _same_funds(left, right):
     )
 
 
+def _reconcile_checkpoint_records(case, label):
+    errors = []
+    records = case.get("checkpoint_records")
+    if not isinstance(records, list) or not records:
+        return [f"{label}: missing retained checkpoint_records for selected attempt."]
+    summary_id = case.get("summary_identity") or {}
+    final_starting = case.get("starting_state") or {}
+    final_ars = case.get("action_results_summary") or {}
+    final_ps = case.get("preview_summary") or {}
+    final_funds = case.get("funds") or {}
+    final_buildings = case.get("buildings") or {}
+    final_center = case.get("center_summary") or {}
+    final_stock = case.get("stock_buffer_readback") or {}
+    final_collection = case.get("collection") or {}
+
+    for rec in records:
+        cp_name = rec.get("checkpoint")
+        if rec.get("attempt") != case.get("attempt"):
+            errors.append(f"{label} checkpoint {cp_name!r}: attempt {rec.get('attempt')} != final {case.get('attempt')}.")
+        if rec.get("width") != case.get("width"):
+            errors.append(f"{label} checkpoint {cp_name!r}: width {rec.get('width')} != final {case.get('width')}.")
+        if rec.get("seat") != case.get("seat"):
+            errors.append(f"{label} checkpoint {cp_name!r}: seat {rec.get('seat')} != final {case.get('seat')}.")
+        if rec.get("mapper") != summary_id.get("mapper"):
+            errors.append(f"{label} checkpoint {cp_name!r}: mapper {rec.get('mapper')} != final {summary_id.get('mapper')}.")
+        if rec.get("cursor") != summary_id.get("cursor"):
+            errors.append(f"{label} checkpoint {cp_name!r}: cursor {rec.get('cursor')} != final {summary_id.get('cursor')}.")
+        if rec.get("camera") != summary_id.get("camera"):
+            errors.append(f"{label} checkpoint {cp_name!r}: camera {rec.get('camera')} != final {summary_id.get('camera')}.")
+        if rec.get("mapper_size") is not None and rec.get("mapper_size") != case.get("mapper_size"):
+            errors.append(f"{label} checkpoint {cp_name!r}: mapper_size {rec.get('mapper_size')} != final {case.get('mapper_size')}.")
+
+        cp_col = rec.get("collection") or {}
+        if cp_col.get("funds_settled") is not None and cp_col.get("funds_settled") != final_collection.get("funds_settled"):
+            errors.append(f"{label} checkpoint {cp_name!r}: funds_settled disagrees with final.")
+        if rec.get("passed") is False and case.get("passed") is True:
+            errors.append(f"{label} checkpoint {cp_name!r}: recorded passed=false later overridden by final passed=true.")
+        if rec.get("failure_reason") and not case.get("failure_reason"):
+            errors.append(f"{label} checkpoint {cp_name!r}: recorded failure_reason {rec.get('failure_reason')!r} later cleared.")
+        if cp_col.get("click_skipped_reason") and not final_collection.get("click_skipped_reason"):
+            errors.append(
+                f"{label} checkpoint {cp_name!r}: recorded click_skipped_reason "
+                f"{cp_col.get('click_skipped_reason')!r} later cleared."
+            )
+
+        cp_start = rec.get("starting_state") or {}
+        for key in ("valid", "clear_footprint", "owned_keep_at_center", "adjacent_stockpile"):
+            if cp_start.get(key) is not None and cp_start.get(key) != final_starting.get(key):
+                errors.append(f"{label} checkpoint {cp_name!r}: starting_state.{key} disagrees with final.")
+        if cp_start.get("valid") is not None and cp_start.get("initial_stockpiles") != final_starting.get("initial_stockpiles"):
+            errors.append(f"{label} checkpoint {cp_name!r}: initial_stockpiles disagrees with final.")
+
+        cp_ars = rec.get("action_results_summary") or {}
+        for key in ("hover", "pan", "alternate", "restored", "click"):
+            if cp_ars.get(key) is not None and cp_ars.get(key) != final_ars.get(key):
+                errors.append(
+                    f"{label} checkpoint {cp_name!r}: action_results_summary.{key} ({cp_ars.get(key)}) "
+                    f"!= final ({final_ars.get(key)})."
+                )
+
+        cp_ps = rec.get("preview_summary") or {}
+        for key in PREVIEW_COUNT_KEYS_SEAM:
+            if cp_ps.get(key) is not None and cp_ps.get(key) != final_ps.get(key):
+                errors.append(
+                    f"{label} checkpoint {cp_name!r}: preview_summary.{key} ({cp_ps.get(key)}) "
+                    f"!= final ({final_ps.get(key)})."
+                )
+        if cp_ps.get("hover_mutated_structure") is True and final_ps.get("hover_mutated_structure") is not True:
+            errors.append(f"{label} checkpoint {cp_name!r}: recorded hover_mutated_structure=true later cleared.")
+
+        cp_funds = rec.get("funds") or {}
+        for key in REQUIRED_FUNDS_CHECKPOINTS:
+            if cp_funds.get(key) is not None and cp_funds.get(key) != final_funds.get(key):
+                errors.append(f"{label} checkpoint {cp_name!r}: funds.{key} disagrees with final.")
+
+        cp_bld = rec.get("buildings") or {}
+        for key in ("click_immediate_structure_changes", "settled_structure_changes",
+                    "committed_structure_tiles", "added_matching_count"):
+            if cp_bld.get(key) is not None and cp_bld.get(key) != final_buildings.get(key):
+                errors.append(f"{label} checkpoint {cp_name!r}: buildings.{key} disagrees with final.")
+        if cp_bld.get("added") and cp_bld.get("added") != final_buildings.get("added"):
+            errors.append(f"{label} checkpoint {cp_name!r}: buildings.added disagrees with final.")
+
+        cp_center = rec.get("center_summary")
+        if isinstance(cp_center, dict) and isinstance(final_center, dict):
+            for key, val in cp_center.items():
+                if val is not None and val != final_center.get(key):
+                    errors.append(f"{label} checkpoint {cp_name!r}: center_summary.{key} disagrees with final.")
+
+        cp_stock = rec.get("stock_buffer_readback") or {}
+        if (cp_stock.get("initial_non_zero_tiles") is not None
+                and cp_stock.get("initial_non_zero_tiles") != final_stock.get("initial_non_zero_tiles")):
+            errors.append(f"{label} checkpoint {cp_name!r}: stock initial_non_zero_tiles disagrees with final.")
+        for mono_key in ("hover_preview_changes", "hover_structure_changes"):
+            cval = cp_stock.get(mono_key)
+            fval = final_stock.get(mono_key)
+            if _is_int(cval) and _is_int(fval) and cval > fval:
+                errors.append(f"{label} checkpoint {cp_name!r}: stock {mono_key} ({cval}) decreased to final ({fval}).")
+        if (cp_stock.get("click_structure_changes") is not None
+                and cp_stock.get("click_structure_changes") != final_stock.get("click_structure_changes")):
+            errors.append(f"{label} checkpoint {cp_name!r}: stock click_structure_changes disagrees with final.")
+
+    return errors
+
+
 def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
                             expected_occupied=None, require_adjacent=False,
+                            strict_stockpile_control=False,
                             extended_hover=False, expected_mapper=None):
     errors = []
     if not isinstance(case, dict):
@@ -754,6 +918,8 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
         errors.append(f"{label}: expected mapper {expected_mapper}, got {case['mapper']}.")
     if not _is_int(case.get("mapper_size")) or case["mapper_size"] <= 0:
         errors.append(f"{label}: invalid or missing mapper_size {case.get('mapper_size')!r}.")
+    elif case["mapper_size"] // 2 > PLACEMENT_RADIUS:
+        errors.append(f"{label}: mapper_size {case['mapper_size']} exceeds sampling radius {PLACEMENT_RADIUS}.")
 
     cursor = case.get("cursor")
     camera = case.get("camera")
@@ -782,10 +948,44 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
     else:
         if starting.get("valid") is not True:
             errors.append(f"{label}: starting_state.valid is not true.")
-        if require_adjacent and starting.get("adjacent_stockpile") is not True:
-            errors.append(f"{label}: adjacent_stockpile is not true.")
-        if expected_occupied is True and starting.get("owned_keep_at_center") is not True:
-            errors.append(f"{label}: owned_keep_at_center is not true.")
+        if require_adjacent:
+            if starting.get("adjacent_stockpile") is not True:
+                errors.append(f"{label}: adjacent_stockpile is not true.")
+            stockpiles = starting.get("initial_stockpiles")
+            if not isinstance(stockpiles, list) or not stockpiles:
+                errors.append(f"{label}: require_adjacent is true but initial_stockpiles is empty.")
+            elif (isinstance(cursor, list) and len(cursor) == 2
+                  and isinstance(camera, list) and len(camera) == 2):
+                valid_entries = all(
+                    isinstance(sp, dict)
+                    and isinstance(sp.get("anchor"), list)
+                    and len(sp["anchor"]) == 2
+                    and all(_is_int(v) for v in sp["anchor"])
+                    for sp in stockpiles
+                )
+                if not valid_entries:
+                    errors.append(f"{label}: malformed initial_stockpiles anchors.")
+                else:
+                    if strict_stockpile_control:
+                        derived_adj = any(
+                            sp["anchor"][0] == camera[0] and sp["anchor"][1] == camera[1] + 3
+                            for sp in stockpiles
+                        )
+                    else:
+                        derived_adj = any(
+                            abs(sp["anchor"][0] - cursor[0]) <= 9 and abs(sp["anchor"][1] - cursor[1]) <= 9
+                            for sp in stockpiles
+                        )
+                    if not derived_adj:
+                        errors.append(
+                            f"{label}: initial_stockpiles {stockpiles} does not satisfy stockpile adjacency "
+                            f"for cursor={cursor}, camera={camera} (strict={strict_stockpile_control})."
+                        )
+        if expected_occupied is True:
+            if starting.get("owned_keep_at_center") is not True:
+                errors.append(f"{label}: owned_keep_at_center is not true.")
+            if starting.get("clear_footprint") is not False:
+                errors.append(f"{label}: occupied control reported clear_footprint={starting.get('clear_footprint')!r}.")
         if expected_occupied is False and starting.get("clear_footprint") is not True:
             errors.append(f"{label}: clear_footprint is not true.")
 
@@ -830,11 +1030,12 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
                 errors.append(f"{label}: stage {stage_name!r} mapper {smeta.get('mapper')} != summary mapper {sum_mapper}.")
             if smeta.get("cursor") != sum_cursor:
                 errors.append(f"{label}: stage {stage_name!r} cursor {smeta.get('cursor')} != summary cursor {sum_cursor}.")
-            expected_cam = (
-                [sum_cursor[0] + 8, sum_cursor[1] - 6]
-                if (extended_hover and stage_name == "hover-after-pan" and isinstance(sum_cursor, list) and len(sum_cursor) == 2)
-                else sum_camera
-            )
+            if (extended_hover
+                    and stage_name in ("hover-after-pan", "hover-after-alternate-mapper-immediate")
+                    and isinstance(sum_cursor, list) and len(sum_cursor) == 2):
+                expected_cam = [sum_cursor[0] + 8, sum_cursor[1] - 6]
+            else:
+                expected_cam = sum_camera
             if smeta.get("camera") != expected_cam:
                 errors.append(f"{label}: stage {stage_name!r} camera {smeta.get('camera')} != expected {expected_cam}.")
 
@@ -856,15 +1057,17 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
                 if st in action_results and action_results[st] != ars["click"]:
                     errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary clickResult {ars['click']}.")
         if extended_hover:
-            for key, st in (
-                ("pan", "hover-after-pan"),
-                ("alternate", "hover-after-alternate-mapper"),
-                ("restored", "hover-after-restoring-mapper"),
+            for key, stages_for_key in (
+                ("pan", ("hover-after-pan-immediate", "hover-after-pan")),
+                ("alternate", ("hover-after-alternate-mapper-immediate", "hover-after-alternate-mapper")),
+                ("restored", ("hover-after-restoring-mapper-immediate", "hover-after-restoring-mapper")),
             ):
                 if not _is_int(ars.get(key)):
                     errors.append(f"{label}: missing integer summary {key}Result.")
-                elif st in action_results and action_results[st] != ars[key]:
-                    errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary {key}Result {ars[key]}.")
+                else:
+                    for st in stages_for_key:
+                        if st in action_results and action_results[st] != ars[key]:
+                            errors.append(f"{label}: stage {st!r} result {action_results[st]} != summary {key}Result {ars[key]}.")
 
     # Reconcile hover diffs, raw preview counts, and summary preview counts/mutation flag.
     hover = case.get("hover")
@@ -898,6 +1101,21 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
         for field in ("height", "ground_height", "logic", "logic2", "wall", "organism"):
             if center_summary.get(field) != cb.get(field):
                 errors.append(f"{label}: summary center {field}={center_summary.get(field)} != tile {cb.get(field)}.")
+        raw_clear = tile_state.get("raw_clear_footprint")
+        if not isinstance(raw_clear, bool):
+            errors.append(f"{label}: unable to derive full footprint clearance from before tile grid.")
+        else:
+            if isinstance(starting, dict) and starting.get("clear_footprint") != raw_clear:
+                errors.append(
+                    f"{label}: summary clear_footprint ({starting.get('clear_footprint')}) != "
+                    f"derived before-grid clearance ({raw_clear}, blocked={tile_state.get('footprint_blocked_tiles')})."
+                )
+            if expected_occupied is False and not raw_clear:
+                errors.append(
+                    f"{label}: clear footprint contains blocked tiles {tile_state.get('footprint_blocked_tiles')}."
+                )
+            if expected_occupied is True and raw_clear:
+                errors.append(f"{label}: occupied control footprint has no occupied tiles.")
         if expected_occupied is True and cb.get("structure", 0) <= 0:
             errors.append(f"{label}: occupied control center_before.structure is {cb.get('structure')!r}, expected > 0.")
         if expected_occupied is False and (cb.get("structure", 0) != 0 or cb.get("wall", 0) != 0 or cb.get("organism", 0) != 0):
@@ -917,9 +1135,7 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
     if not isinstance(raw_preview, dict) or not isinstance(preview_summary, dict):
         errors.append(f"{label}: missing raw_preview or preview_summary.")
     else:
-        preview_keys = ["immediate_count", "settled_count"]
-        if extended_hover:
-            preview_keys.extend(["pan_count", "alternate_count", "restored_count"])
+        preview_keys = PREVIEW_COUNT_KEYS_SEAM if extended_hover else PREVIEW_COUNT_KEYS_CONTROL
         for key in preview_keys:
             rval = raw_preview.get(key)
             sval = preview_summary.get(key)
@@ -994,6 +1210,7 @@ def _validate_case_evidence(case, expected_width, label, *, require_pass=True,
                 f"!= raw placed structure diff ({case['settled_structure_diff']['count']})."
             )
 
+    errors.extend(_reconcile_checkpoint_records(case, label))
     return errors
 
 
@@ -1032,7 +1249,8 @@ def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False
         if raw_preview["immediate_count"] <= 0 or raw_preview["settled_count"] <= 0:
             errors.append(f"{label}: did not draw a native placement preview.")
         if extended_hover:
-            for key in ("pan_count", "alternate_count", "restored_count"):
+            for key in ("pan_immediate_count", "pan_count", "alternate_immediate_count",
+                        "alternate_count", "restored_immediate_count", "restored_count"):
                 if raw_preview[key] <= 0:
                     errors.append(f"{label}: extended hover {key} drew 0 preview tiles.")
         if case["placed"]["count"] <= 0:
@@ -1056,11 +1274,34 @@ def _validate_case_outcome(case, label, *, occupied, check_pre_click_funds=False
         else:
             matching_ids = {b["id"] for b in buildings["added"]}
         raw_ids = set(case.get("placed_added_ids") or [])
-        if not raw_ids or not raw_ids.issubset(matching_ids):
-            errors.append(f"{label}: raw placed structure IDs {sorted(raw_ids)} not reconciled with matching added buildings {sorted(matching_ids)}.")
+        if not raw_ids or raw_ids != matching_ids:
+            errors.append(
+                f"{label}: raw placed structure IDs {sorted(raw_ids)} != "
+                f"matching added building IDs {sorted(matching_ids)}."
+            )
         if check_pre_click_funds and not _same_funds(case["funds"]["before"], case["funds"]["at_click"]):
             errors.append(f"{label}: funds were not settled before click.")
     return errors
+
+
+def _phase_cases_map(phase, phase_name):
+    if not isinstance(phase, dict):
+        return {}
+    if isinstance(phase.get("cases"), dict):
+        return phase["cases"]
+    if "case" in phase and phase["case"] is not None:
+        return {phase_name: phase["case"]}
+    return {}
+
+
+def _resolve_width_phase_case(width_entry, case_name):
+    if not isinstance(width_entry, dict):
+        return None
+    phases = width_entry.get("phases")
+    owning_phase = CASE_OWNING_PHASE.get(case_name)
+    if isinstance(phases, dict) and owning_phase is not None:
+        return _phase_cases_map(phases.get(owning_phase), owning_phase).get(case_name)
+    return width_entry.get("cases", {}).get(case_name)
 
 
 def validate_stock_controls(stock_result):
@@ -1077,16 +1318,24 @@ def validate_stock_controls(stock_result):
             errors.append(f"Stock control phase '{phase_name}' exited with {phase.get('exit_code')}.")
         if phase.get("parse_errors"):
             errors.append(f"Stock control phase '{phase_name}' had parse errors: {phase['parse_errors']}")
+        phase_cases = _phase_cases_map(phase, phase_name)
+        allowed = set(REQUIRED_PHASE_CASES.get(phase_name, ()))
+        unexpected = sorted(set(phase_cases.keys()) - allowed)
+        if unexpected:
+            errors.append(f"Stock control phase '{phase_name}' emitted unexpected cases {unexpected}.")
+        if phase.get("unexpected_cases"):
+            errors.append(f"Stock control phase '{phase_name}' recorded unexpected_cases {phase['unexpected_cases']}.")
         if phase_name != "write":
             if not phase.get("tiles_file"):
                 errors.append(f"Stock control phase '{phase_name}' missing tiles_file.")
             if not phase.get("summary_file"):
                 errors.append(f"Stock control phase '{phase_name}' missing summary_file.")
 
-    valid_case = phases.get("stockpile-valid", {}).get("case")
+    valid_case = _phase_cases_map(phases.get("stockpile-valid"), "stockpile-valid").get("stockpile-valid")
     valid_errs = _validate_case_evidence(
         valid_case, 800, "stockpile-valid",
         require_pass=True, expected_occupied=False, require_adjacent=True,
+        strict_stockpile_control=True,
         extended_hover=False, expected_mapper=EXPECTED_CASE_MAPPERS["stockpile-valid"],
     )
     errors.extend(valid_errs)
@@ -1096,10 +1345,11 @@ def validate_stock_controls(stock_result):
             extended_hover=False, expected_structure_type=EXPECTED_CASE_STRUCTURE_TYPES["stockpile-valid"],
         ))
 
-    occupied_case = phases.get("stockpile-occupied", {}).get("case")
+    occupied_case = _phase_cases_map(phases.get("stockpile-occupied"), "stockpile-occupied").get("stockpile-occupied")
     occupied_errs = _validate_case_evidence(
         occupied_case, 800, "stockpile-occupied",
         require_pass=True, expected_occupied=True, require_adjacent=True,
+        strict_stockpile_control=True,
         extended_hover=False, expected_mapper=EXPECTED_CASE_MAPPERS["stockpile-occupied"],
     )
     errors.extend(occupied_errs)
@@ -1132,40 +1382,53 @@ def validate_width_comparison(widths_data):
                 errors.append(f"Width {width_key} phase '{phase_name}' exited with {phase.get('exit_code')}.")
             if phase.get("parse_errors"):
                 errors.append(f"Width {width_key} phase '{phase_name}' had parse errors: {phase['parse_errors']}")
+            phase_cases = _phase_cases_map(phase, phase_name)
+            allowed = set(REQUIRED_PHASE_CASES.get(phase_name, ()))
+            unexpected = sorted(set(phase_cases.keys()) - allowed)
+            if unexpected:
+                errors.append(f"Width {width_key} phase '{phase_name}' emitted unexpected cases {unexpected}.")
+            if phase.get("unexpected_cases"):
+                errors.append(f"Width {width_key} phase '{phase_name}' recorded unexpected_cases {phase['unexpected_cases']}.")
             if phase_name != "write":
                 if not phase.get("tiles_file"):
                     errors.append(f"Width {width_key} phase '{phase_name}' missing tiles_file.")
                 if not phase.get("summary_file"):
                     errors.append(f"Width {width_key} phase '{phase_name}' missing summary_file.")
-        cases = entry.get("cases", {})
-        for phase_name, expected_cases in REQUIRED_PHASE_CASES.items():
-            phase = phases.get(phase_name, {})
-            phase_cases = (
-                {phase_name: phase["case"]}
-                if "case" in phase else phase.get("cases", {})
-            )
-            is_extended = phase_name == "placement"
-            for case_name in expected_cases:
-                case = phase_cases.get(case_name)
-                if case is None or case_name not in cases:
-                    errors.append(f"Width {width_key}: missing required case '{case_name}' from phase '{phase_name}'.")
-                    continue
-                expected_occ = case_name == "stockpile-occupied"
-                require_adj = case_name in ("stockpile-valid", "stockpile-occupied", "stockpile-near-home")
-                case_label = f"width {width_key} {case_name}"
-                case_errs = _validate_case_evidence(
-                    case, width, case_label,
-                    require_pass=True, expected_occupied=expected_occ, require_adjacent=require_adj,
-                    extended_hover=is_extended, expected_mapper=EXPECTED_CASE_MAPPERS.get(case_name),
+
+        top_cases = entry.get("cases", {})
+        unexpected_top = sorted(set(top_cases.keys()) - set(REQUIRED_COMPARISON_CASES))
+        if unexpected_top:
+            errors.append(f"Width {width_key}: unexpected top-level cases {unexpected_top}.")
+
+        for case_name in REQUIRED_COMPARISON_CASES:
+            owning_phase = CASE_OWNING_PHASE[case_name]
+            case = _resolve_width_phase_case(entry, case_name)
+            if case is None:
+                errors.append(f"Width {width_key}: missing required case '{case_name}' from phase '{owning_phase}'.")
+                continue
+            if case_name in top_cases and top_cases[case_name] != case:
+                errors.append(
+                    f"Width {width_key}: top-level case '{case_name}' disagrees with owning phase '{owning_phase}' record."
                 )
-                errors.extend(case_errs)
-                if not case_errs:
-                    errors.extend(_validate_case_outcome(
-                        case, case_label, occupied=expected_occ,
-                        check_pre_click_funds=(case_name in ("stockpile-valid", "stockpile-occupied")),
-                        extended_hover=is_extended,
-                        expected_structure_type=EXPECTED_CASE_STRUCTURE_TYPES.get(case_name),
-                    ))
+            is_extended = owning_phase == "placement"
+            expected_occ = case_name == "stockpile-occupied"
+            require_adj = case_name in ("stockpile-valid", "stockpile-occupied", "stockpile-near-home")
+            strict_ctrl = case_name in ("stockpile-valid", "stockpile-occupied")
+            case_label = f"width {width_key} {case_name}"
+            case_errs = _validate_case_evidence(
+                case, width, case_label,
+                require_pass=True, expected_occupied=expected_occ, require_adjacent=require_adj,
+                strict_stockpile_control=strict_ctrl,
+                extended_hover=is_extended, expected_mapper=EXPECTED_CASE_MAPPERS.get(case_name),
+            )
+            errors.extend(case_errs)
+            if not case_errs:
+                errors.extend(_validate_case_outcome(
+                    case, case_label, occupied=expected_occ,
+                    check_pre_click_funds=strict_ctrl,
+                    extended_hover=is_extended,
+                    expected_structure_type=EXPECTED_CASE_STRUCTURE_TYPES.get(case_name),
+                ))
     return len(errors) == 0, errors
 
 
@@ -1210,12 +1473,14 @@ def _collect_phase_artifacts(work, dest, phase, details):
                     responses[stage_name] = value
         if responses:
             details["native_responses"] = responses
-        if phase in cases and len(cases) == 1:
-            details["case"] = cases[phase]
-        elif cases:
+        if cases:
             details["cases"] = cases
             if phase in cases:
                 details["case"] = cases[phase]
+        allowed = set(REQUIRED_PHASE_CASES.get(phase, ()))
+        unexpected = sorted(set(cases.keys()) - allowed)
+        if unexpected:
+            details["unexpected_cases"] = unexpected
     details["parse_errors"] = parse_errors
     return cases
 
@@ -1259,17 +1524,12 @@ def run_stock_controls(output, data, native, helper=None, *, runner=run_phase, c
 
 def build_width_comparison(widths_data):
     case_names = list(REQUIRED_COMPARISON_CASES)
-    for width_key in (str(w) for w in COMPARISON_WIDTHS):
-        entry = widths_data.get(width_key, {})
-        for case_name in entry.get("cases", {}):
-            if case_name not in case_names:
-                case_names.append(case_name)
     comparison = {}
     for case_name in case_names:
         per_width = {}
         for width in COMPARISON_WIDTHS:
             width_key = str(width)
-            case = widths_data.get(width_key, {}).get("cases", {}).get(case_name)
+            case = _resolve_width_phase_case(widths_data.get(width_key), case_name)
             if case is None:
                 per_width[width_key] = None
                 continue
@@ -1364,7 +1624,10 @@ def measure(output, game, *, stock_helper=None, runner=run_phase, compiler=compi
                 phase_info = {"exit_code": code}
                 details["phases"][stage] = phase_info
                 cases = _collect_phase_artifacts(work, evidence, stage, phase_info)
-                details["cases"].update(cases)
+                allowed_cases = set(REQUIRED_PHASE_CASES.get(stage, ()))
+                for case_name, case_data in cases.items():
+                    if case_name in allowed_cases and case_name not in details["cases"]:
+                        details["cases"][case_name] = case_data
                 if code and stage == "write":
                     break
             reference = work / "six-keeps.map"

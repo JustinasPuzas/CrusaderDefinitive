@@ -32,10 +32,13 @@ internal sealed unsafe partial class WideMatchProbe
         internal bool? HoverMutatedStructure;
         internal string FailureReason, ClickSkippedReason, InitialStockpiles, AddedBuildings;
         internal int? HoverResult, PanResult, AlternateResult, RestoredResult, ClickResult;
-        internal int? PreviewImmediate, PreviewSettled, PreviewPan, PreviewAlternate, PreviewRestored;
+        internal int? PreviewImmediate, PreviewSettled;
+        internal int? PreviewPanImmediate, PreviewPan, PreviewAlternateImmediate, PreviewAlternate;
+        internal int? PreviewRestoredImmediate, PreviewRestored;
         internal int? ClickImmediateStructureChanges, SettledStructureChanges, CommittedStructureTiles, AddedMatchingCount;
         internal PlayerEconomy FundsBefore, FundsAtClick, FundsAfterTick, FundsAfter;
-        internal PlacementTile[] Before, Immediate, Drawn, Panned, Alternate, Restored, Clicked, After;
+        internal PlacementTile[] Before, Immediate, Drawn, PannedImmediate, Panned;
+        internal PlacementTile[] AlternateImmediate, Alternate, RestoredImmediate, Restored, Clicked, After;
         internal int PanViewX, PanViewY;
         internal int? StockStructureInitialNonZero, StockPreviewChanges, StockHoverStructureChanges, StockStructureChanges;
         internal bool HasExtendedHover;
@@ -50,7 +53,7 @@ internal sealed unsafe partial class WideMatchProbe
         "passed\tfailureReason\tfundsSettled\thoverCollected\tclickCollected\tclickSkippedReason\t" +
         "startingStateValid\tclearFootprint\townedKeepAtCenter\t" +
         "adjacentStockpile\tinitialStockpiles\thoverResult\tpanResult\talternateResult\trestoredResult\tclickResult\t" +
-        "previewImmediate\tpreviewSettled\tpreviewPan\tpreviewAlternate\tpreviewRestored\thoverMutatedStructure\t" +
+        "previewImmediate\tpreviewSettled\tpreviewPanImmediate\tpreviewPan\tpreviewAlternateImmediate\tpreviewAlternate\tpreviewRestoredImmediate\tpreviewRestored\thoverMutatedStructure\t" +
         "clickImmediateStructureChanges\tsettledStructureChanges\tcommittedStructureTiles\t" +
         "addedBuildings\taddedMatchingCount\t" +
         "clockBefore\tgoldBefore\ttimberBefore\tstoneBefore\t" +
@@ -64,6 +67,67 @@ internal sealed unsafe partial class WideMatchProbe
     private const int PlacementRadius = 12, PlacementSide = PlacementRadius * 2 + 1;
     private const int SettleTicks = 32, FundsStabilityTicks = 32, MaxFundsSettleTicks = 2000;
     private const int StockCells = 320800, StockConstructionLayerRva = 0x4411fb0, StockStructureLayerRva = 0x4b6aa50;
+
+    internal static void WritePlacementConstructorFailure(string workDir, int mapWidth, string phase, string errorMessage)
+    {
+        if (String.IsNullOrEmpty(workDir) || !Directory.Exists(workDir)) return;
+        int center = mapWidth / 2;
+        using (var report = File.CreateText(Path.Combine(workDir, "placement-tiles.tsv")))
+        using (var summary = File.CreateText(Path.Combine(workDir, "placement-summary.tsv")))
+        {
+            report.WriteLine(PlacementHeader);
+            report.Flush();
+            summary.WriteLine(SummaryHeader);
+            summary.Flush();
+            string reason = "Match configuration failed: " + errorMessage;
+            const string skipped = "Match configuration failed before placement sampling.";
+            if (phase == "stockpile-valid" || phase == "stockpile-occupied")
+            {
+                WriteSetupFailure(summary, phase, mapWidth, 1, (int)BuildOption.Find("stockpile").Mapper,
+                    center, center, center, center, null, reason, skipped);
+            }
+            else if (phase == "placement")
+            {
+                var cases = new[]
+                {
+                    Tuple.Create("stockpile-near-home", (int)BuildOption.Find("stockpile").Mapper),
+                    Tuple.Create("hovel-west-of-seam", (int)BuildOption.Find("hovel").Mapper),
+                    Tuple.Create("hovel-east-of-seam", (int)BuildOption.Find("hovel").Mapper),
+                    Tuple.Create("granary-east-of-seam", (int)BuildOption.Find("granary").Mapper)
+                };
+                foreach (var entry in cases)
+                {
+                    WriteSetupFailure(summary, entry.Item1, mapWidth, 1, entry.Item2,
+                        center, center, center, center, null, reason, skipped);
+                }
+            }
+        }
+    }
+
+    private bool InsideActiveDiamond(int x, int y)
+    {
+        if (x < 0 || x >= width || y < 0 || y >= width) return false;
+        int left = mid - Math.Min(y + 1, width - y);
+        return x >= left && x < width - left;
+    }
+
+    // Validate the full (2 * PlacementRadius + 1) square sampling window against the
+    // active map bounds before calling DLL_GetLayerDebug so custom keep sites near an
+    // edge can never read outside the active tile array.
+    internal bool SamplingWindowInBounds(int x, int y)
+    {
+        if (!Inside(x, y)) return false;
+        for (int dy = -PlacementRadius; dy <= PlacementRadius; dy++)
+            for (int dx = -PlacementRadius; dx <= PlacementRadius; dx++)
+                if (!InsideActiveDiamond(x + dx, y + dy)) return false;
+        return true;
+    }
+
+    private static bool IsUnexpectedOccupancyMutation(PlacementAttempt attempt)
+    {
+        return attempt != null &&
+               ((attempt.HoverMutatedStructure ?? false) || (attempt.StockHoverStructureChanges ?? 0) > 0);
+    }
 
     // Skirmish starting_goods_level=3 delivers starting wood and gold incrementally
     // across early ticks. Wait until native funds remain unchanged for a full settle
@@ -140,7 +204,7 @@ internal sealed unsafe partial class WideMatchProbe
             }
             catch (Exception ex)
             {
-                WriteSetupFailure(summary, name, width, LocalSeat, mapper, x, y, viewX, viewY,
+                WriteSetupFailure(summary, name, width, LocalSeat, mapper, x, y, viewX, viewY, null,
                     "Match startup failed: " + ex.Message,
                     "Match startup failed before placement sampling.");
                 throw;
@@ -158,6 +222,17 @@ internal sealed unsafe partial class WideMatchProbe
                     occupied, false, null, "Keep check failed: " + keepError,
                     earlyStockpiles, true, true, true);
                 throw new IOException("Unexpected native placement readback for " + name + ": " + failed.FailureReason);
+            }
+
+            if (!SamplingWindowInBounds(x, y))
+            {
+                var oobStockpiles = board.Buildings()
+                    .Where(b => b.Owner == loaded.playerID && b.Type == (int)stockpile.Structure)
+                    .OrderBy(b => b.Id).ToList();
+                var oobAttempt = SamplePlacementAttempt(
+                    report, summary, loaded, board, name, stockpile, x, y, viewX, viewY, 1, 1,
+                    occupied, false, null, null, oobStockpiles, true, true, true);
+                throw new IOException("Unexpected native placement readback for " + name + ": " + oobAttempt.FailureReason);
             }
 
             var settle = SettlePlacementFunds(x, y, viewX, viewY);
@@ -217,7 +292,7 @@ internal sealed unsafe partial class WideMatchProbe
                 foreach (var spec in setupSpecs)
                 {
                     WriteSetupFailure(summary, spec.Item1, width, LocalSeat, (int)spec.Item2.Mapper,
-                        spec.Item3[0], spec.Item3[1], spec.Item3[0], spec.Item3[1],
+                        spec.Item3[0], spec.Item3[1], spec.Item3[0], spec.Item3[1], null,
                         "Match startup failed: " + ex.Message,
                         "Match startup failed before placement sampling.");
                 }
@@ -262,6 +337,7 @@ internal sealed unsafe partial class WideMatchProbe
                 }
                 else
                 {
+                    string taintedByCase = null;
                     if (existing.Count == 0)
                     {
                         var missingStockpile = SamplePlacementAttempt(
@@ -270,6 +346,8 @@ internal sealed unsafe partial class WideMatchProbe
                             1, 1, false, true, settle, null, existing, true, false, true);
                         Console.WriteLine("stockpile-near-home FAILED (setup): " + missingStockpile.FailureReason);
                         failedCases.Add("stockpile-near-home");
+                        if (IsUnexpectedOccupancyMutation(missingStockpile))
+                            taintedByCase = "stockpile-near-home";
                     }
                     else
                     {
@@ -282,20 +360,41 @@ internal sealed unsafe partial class WideMatchProbe
                         var stockpileResult = ProbePlacementCase(report, summary, loaded, board, settle,
                             "stockpile-near-home", stockpileOption, candidateSites, existing, true);
                         if (stockpileResult.Passed != true) failedCases.Add("stockpile-near-home");
+                        if (IsUnexpectedOccupancyMutation(stockpileResult))
+                            taintedByCase = "stockpile-near-home";
                     }
 
-                    // Independent seam controls run even when stockpile setup or placement failed.
-                    var hovelWest = ProbePlacementCase(report, summary, loaded, board, settle,
-                        "hovel-west-of-seam", hovelOption, hovelWestSites, existing, false);
-                    if (hovelWest.Passed != true) failedCases.Add("hovel-west-of-seam");
-
-                    var hovelEast = ProbePlacementCase(report, summary, loaded, board, settle,
-                        "hovel-east-of-seam", hovelOption, hovelEastSites, existing, false);
-                    if (hovelEast.Passed != true) failedCases.Add("hovel-east-of-seam");
-
-                    var granaryEast = ProbePlacementCase(report, summary, loaded, board, settle,
-                        "granary-east-of-seam", granaryOption, granaryEastSites, existing, false);
-                    if (granaryEast.Passed != true) failedCases.Add("granary-east-of-seam");
+                    // Independent seam controls run when the simulation has not suffered an
+                    // unexpected mapper-activation/hover occupancy mutation; once tainted,
+                    // remaining cases are explicitly reported as uncollected without running
+                    // further hovers or clicks against the mutated native state.
+                    var independentCases = new[]
+                    {
+                        Tuple.Create("hovel-west-of-seam", hovelOption, hovelWestSites),
+                        Tuple.Create("hovel-east-of-seam", hovelOption, hovelEastSites),
+                        Tuple.Create("granary-east-of-seam", granaryOption, granaryEastSites)
+                    };
+                    foreach (var spec in independentCases)
+                    {
+                        if (!String.IsNullOrEmpty(taintedByCase))
+                        {
+                            string skipReason = "Skipped because prior case '" + taintedByCase +
+                                                "' mutated native structure occupancy during mapper activation or hover.";
+                            string failReason = "Phase simulation tainted by unexpected occupancy mutation during " +
+                                                taintedByCase + "; case left uncollected.";
+                            Console.WriteLine("{0} UNCOLLECTED: {1}", spec.Item1, failReason);
+                            WriteSetupFailure(summary, spec.Item1, loaded.mapSize, loaded.playerID,
+                                (int)spec.Item2.Mapper, spec.Item3[0][0], spec.Item3[0][1],
+                                spec.Item3[0][0], spec.Item3[0][1], true, failReason, skipReason);
+                            failedCases.Add(spec.Item1);
+                            continue;
+                        }
+                        var caseResult = ProbePlacementCase(report, summary, loaded, board, settle,
+                            spec.Item1, spec.Item2, spec.Item3, existing, false);
+                        if (caseResult.Passed != true) failedCases.Add(spec.Item1);
+                        if (IsUnexpectedOccupancyMutation(caseResult))
+                            taintedByCase = spec.Item1;
+                    }
                 }
             }
         }
@@ -317,7 +416,7 @@ internal sealed unsafe partial class WideMatchProbe
         {
             if (firstCandidate == null) firstCandidate = cursor;
             int x = cursor[0], y = cursor[1];
-            if (!Inside(x, y)) continue;
+            if (!SamplingWindowInBounds(x, y)) continue;
             attempted++;
 
             var attempt = SamplePlacementAttempt(
@@ -338,12 +437,11 @@ internal sealed unsafe partial class WideMatchProbe
                 return attempt;
             }
 
-            // Stop immediately on split-brain side effects (hover occupancy mutation in
-            // either buffer, stock preview write with zero relocated preview, building
-            // created, funds spent, or stock structure corruption without relocated
-            // readback) so failed runs do not spam phantom buildings across remaining candidates.
-            bool sideEffect = (attempt.HoverMutatedStructure ?? false) ||
-                              (attempt.StockHoverStructureChanges ?? 0) > 0 ||
+            // Stop immediately on split-brain side effects (mapper-activation or hover
+            // occupancy mutation in either buffer, stock preview write with zero relocated
+            // preview, building created, funds spent, or stock structure corruption without
+            // relocated readback) so failed runs do not spam phantom buildings.
+            bool sideEffect = IsUnexpectedOccupancyMutation(attempt) ||
                               ((attempt.PreviewImmediate ?? 0) == 0 && (attempt.StockPreviewChanges ?? 0) > 0) ||
                               !String.IsNullOrEmpty(attempt.AddedBuildings) ||
                               (attempt.StockStructureChanges ?? 0) > 0 ||
@@ -373,7 +471,8 @@ internal sealed unsafe partial class WideMatchProbe
             representativeFailure = SamplePlacementAttempt(
                 report, summary, loaded, board, name, build, fx, fy, fx, fy, 1, 0,
                 false, true, settle, null, initialStockpiles, requireAdjacentStockpile, false, false);
-            representativeFailure.FailureReason = "No in-bounds placement candidates existed for " + name + ".";
+            representativeFailure.FailureReason = "No placement candidates with an in-bounds radius-" +
+                                                  PlacementRadius + " sampling window existed for " + name + ".";
         }
 
         representativeFailure.Attempts = attempted;
@@ -390,10 +489,10 @@ internal sealed unsafe partial class WideMatchProbe
     }
 
     // Unified native hover/click readback sampler shared by stock controls and wide
-    // seam placement probes with one consistent 32-tick settle window. Flushes each
-    // completed checkpoint immediately to disk, checks BOTH relocated and stock
-    // structure buffers immediately after every hover call and tick, and stops before
-    // any further actions if either buffer changes occupancy.
+    // seam placement probes with one consistent 32-tick settle window. Validates full
+    // radius-12 window bounds before reading native tiles, guards mapper activations
+    // and every hover/tick against BOTH relocated and stock structure mutations, and
+    // flushes every completed observation before issuing the next native call.
     internal PlacementAttempt SamplePlacementAttempt(
         StreamWriter report, StreamWriter summary,
         E.LoadMapReturnData loaded, Battlefield board, string name, BuildOption build,
@@ -407,29 +506,84 @@ internal sealed unsafe partial class WideMatchProbe
         int mapper = (int)build.Mapper;
         int type = (int)build.Structure;
         var initial = board.Buildings().ToDictionary(b => b.Id);
-        bool inBounds = Inside(x, y);
-        bool canStartAction = inBounds && String.IsNullOrEmpty(setupError) && settle.HasValue && settle.Value.Settled;
-
-        int? size = null;
-        PlacementTile[] before = null;
-        PlayerEconomy fundsBefore = (settle.HasValue && settle.Value.Snapshot != null) ? settle.Value.Snapshot : Economy();
-        if (canStartAction)
-        {
-            E.DLL_StartMapAction(mapper);
-            TickAt(x, y, viewX, viewY);
-            size = E.DLL_GetMapperSize(mapper);
-            before = PlacementTiles(x, y);
-            fundsBefore = Economy();
-        }
-        else if (inBounds)
-        {
-            size = E.DLL_GetMapperSize(mapper);
-            before = PlacementTiles(x, y);
-            fundsBefore = Economy();
-        }
+        bool windowInBounds = SamplingWindowInBounds(x, y);
+        bool canStartAction = windowInBounds && String.IsNullOrEmpty(setupError) && settle.HasValue && settle.Value.Settled;
 
         var stockStructBefore = SnapshotStockStructure();
         int stockStructInitialNonZero = CountNonZero(stockStructBefore);
+        PlayerEconomy preFunds = (settle.HasValue && settle.Value.Snapshot != null) ? settle.Value.Snapshot : Economy();
+
+        if (!windowInBounds)
+        {
+            var oob = new PlacementAttempt
+            {
+                Name = name, AttemptId = attemptId, Width = loaded.mapSize, Seat = loaded.playerID,
+                Mapper = mapper, MapperSize = null,
+                CursorX = x, CursorY = y, ViewX = viewX, ViewY = viewY, Attempts = totalAttempts,
+                Passed = null,
+                FundsSettled = settle.HasValue ? (bool?)settle.Value.Settled : null,
+                HoverCollected = false, ClickCollected = false,
+                StartingStateValid = false, ClearFootprint = false,
+                OwnedKeepAtCenter = false, AdjacentStockpile = false,
+                InitialStockpiles = FormatStockpiles(initialStockpiles),
+                AddedBuildings = "",
+                ClickSkippedReason = "Skipped sampling, hover, and click because sampling window extends outside active map bounds.",
+                FailureReason = String.IsNullOrEmpty(setupError)
+                    ? String.Format("Sampling window (radius {0}) around ({1},{2}) extends outside active map bounds (width {3}).",
+                        PlacementRadius, x, y, width)
+                    : setupError + " Sampling window also extends outside active map bounds.",
+                FundsBefore = preFunds, Before = null,
+                StockStructureInitialNonZero = stockStructInitialNonZero,
+                HasExtendedHover = extendedHover
+            };
+            WriteSummaryRow(summary, oob, "before");
+            oob.Passed = false;
+            if (emitFinalCheckpoint) WriteSummaryRow(summary, oob, "final");
+            return oob;
+        }
+
+        // Capture true pre-activation baseline BEFORE calling DLL_StartMapAction or its tick.
+        var preActivationTiles = PlacementTiles(x, y);
+        int? size = null;
+        PlacementTile[] before = preActivationTiles;
+        PlayerEconomy fundsBefore = preFunds;
+        string activationMutationStage = null;
+        int activationRelDiff = 0, activationStockDiff = 0;
+
+        if (canStartAction)
+        {
+            E.DLL_StartMapAction(mapper);
+            size = E.DLL_GetMapperSize(mapper);
+            var afterActivate = PlacementTiles(x, y);
+            activationRelDiff = CountStructureDiff(preActivationTiles, afterActivate);
+            activationStockDiff = CountStockStructureDiff(stockStructBefore);
+            if (activationRelDiff > 0 || activationStockDiff > 0)
+            {
+                activationMutationStage = "mapper-activation";
+            }
+            else
+            {
+                TickAt(x, y, viewX, viewY);
+                size = E.DLL_GetMapperSize(mapper);
+                var postTickTiles = PlacementTiles(x, y);
+                activationRelDiff = CountStructureDiff(preActivationTiles, postTickTiles);
+                activationStockDiff = CountStockStructureDiff(stockStructBefore);
+                if (activationRelDiff > 0 || activationStockDiff > 0)
+                {
+                    activationMutationStage = "mapper-activation-tick";
+                }
+                else
+                {
+                    before = postTickTiles;
+                    fundsBefore = Economy();
+                }
+            }
+        }
+        else
+        {
+            size = E.DLL_GetMapperSize(mapper);
+            fundsBefore = Economy();
+        }
 
         int center = PlacementRadius * PlacementSide + PlacementRadius;
         int radius = (size.HasValue && size.Value > 0) ? size.Value / 2 : -1;
@@ -443,7 +597,8 @@ internal sealed unsafe partial class WideMatchProbe
                             ? initialStockpiles.Any(b => b.X == viewX && b.Y == viewY + 3)
                             : initialStockpiles.Count > 0 &&
                               initialStockpiles.Any(b => Math.Abs(b.X - x) <= 9 && Math.Abs(b.Y - y) <= 9));
-        bool startingStateValid = String.IsNullOrEmpty(setupError) && inBounds && size.HasValue && size.Value > 0 &&
+        bool startingStateValid = String.IsNullOrEmpty(setupError) && String.IsNullOrEmpty(activationMutationStage) &&
+                                  windowInBounds && size.HasValue && size.Value > 0 &&
                                   radius <= PlacementRadius && adjacent && (occupied ? ownedKeep : clear);
 
         var attempt = new PlacementAttempt
@@ -463,9 +618,17 @@ internal sealed unsafe partial class WideMatchProbe
             HasExtendedHover = extendedHover
         };
 
-        if (before != null)
-            WritePlacement(report, name, attemptId, mapper, "before", x, y, viewX, viewY, 0, before);
+        if (!String.IsNullOrEmpty(activationMutationStage))
+        {
+            attempt.StockHoverStructureChanges = activationStockDiff;
+            attempt.HoverMutatedStructure = true;
+        }
+
+        WritePlacement(report, name, attemptId, mapper, "before", x, y, viewX, viewY, 0, before);
         WriteSummaryRow(summary, attempt, "before");
+
+        if (!String.IsNullOrEmpty(activationMutationStage))
+            return AbortOnHoverMutation(summary, attempt, activationMutationStage, activationRelDiff, activationStockDiff, emitFinalCheckpoint);
 
         var failures = new List<string>();
         if (!String.IsNullOrEmpty(setupError))
@@ -493,8 +656,8 @@ internal sealed unsafe partial class WideMatchProbe
             attempt.ClickSkippedReason = "Skipped hover and click because starting tile state was invalid.";
             if (requireAdjacentStockpile && initialStockpiles.Count == 0)
                 failures.Add("Initial home stockpile is missing.");
-            failures.Add(String.Format("Unexpected starting tile state (inBounds={0}, size={1}, adjacent={2}, clear={3}, ownedKeep={4}, centerStruct={5}).",
-                inBounds, FmtNullable(size), adjacent, clear, ownedKeep, centerStruct));
+            failures.Add(String.Format("Unexpected starting tile state (windowInBounds={0}, size={1}, adjacent={2}, clear={3}, ownedKeep={4}, centerStruct={5}).",
+                windowInBounds, FmtNullable(size), adjacent, clear, ownedKeep, centerStruct));
             attempt.Passed = false;
             attempt.FailureReason = String.Join(" ", failures);
             if (emitFinalCheckpoint) WriteSummaryRow(summary, attempt, "final");
@@ -502,8 +665,8 @@ internal sealed unsafe partial class WideMatchProbe
         }
 
         // Hover sampling: check BOTH relocated and stock structure buffers immediately
-        // after every hover call and every tick, flushing each completed checkpoint and
-        // stopping before any further actions if either buffer changes occupancy.
+        // after every mapper transition, every hover call, and every tick; flush every
+        // completed observation before issuing the next native call.
         var stockConstBefore = SnapshotStockConstruction();
         attempt.StockPreviewChanges = 0;
         attempt.StockHoverStructureChanges = 0;
@@ -539,14 +702,13 @@ internal sealed unsafe partial class WideMatchProbe
             mutated = CheckAndRecordHoverBuffer(attempt, before, pannedImm, stockConstBefore, stockStructBefore, out relDiff, out stockDiff);
             attempt.PanViewX = panX; attempt.PanViewY = panY;
             attempt.PanResult = panned;
+            attempt.PannedImmediate = pannedImm;
+            attempt.PreviewPanImmediate = PreviewCount(before, pannedImm);
+            WritePlacement(report, name, attemptId, mapper, "hover-after-pan-immediate", x, y, viewX, viewY, panned, pannedImm);
+            WriteSummaryRow(summary, attempt, "hover-after-pan-immediate");
             if (mutated)
-            {
-                attempt.Panned = pannedImm;
-                attempt.PreviewPan = PreviewCount(before, pannedImm);
-                WritePlacement(report, name, attemptId, mapper, "hover-after-pan", x, y, viewX, viewY, panned, pannedImm);
-                WriteSummaryRow(summary, attempt, "hover-after-pan");
                 return AbortOnHoverMutation(summary, attempt, "hover-after-pan-immediate", relDiff, stockDiff, emitFinalCheckpoint);
-            }
+
             TickAt(x, y, panX, panY);
             var pannedTiles = PlacementTiles(x, y);
             mutated = CheckAndRecordHoverBuffer(attempt, before, pannedTiles, stockConstBefore, stockStructBefore, out relDiff, out stockDiff);
@@ -559,18 +721,22 @@ internal sealed unsafe partial class WideMatchProbe
 
             int alternate = (int)(build.Name == "granary" ? Enums.eMappers.MAPPER_HOVEL : Enums.eMappers.MAPPER_GRANARY);
             E.DLL_StartMapAction(alternate);
+            var afterAltActivate = PlacementTiles(x, y);
+            mutated = CheckAndRecordHoverBuffer(attempt, before, afterAltActivate, stockConstBefore, stockStructBefore, out relDiff, out stockDiff);
+            if (mutated)
+                return AbortOnHoverMutation(summary, attempt, "alternate-mapper-activation", relDiff, stockDiff, emitFinalCheckpoint);
+
             int afterOther = E.DLL_MapAction(mapper, x, y, 0, loaded.playerID, true, true, 0);
             var otherImm = PlacementTiles(x, y);
             mutated = CheckAndRecordHoverBuffer(attempt, before, otherImm, stockConstBefore, stockStructBefore, out relDiff, out stockDiff);
             attempt.AlternateResult = afterOther;
+            attempt.AlternateImmediate = otherImm;
+            attempt.PreviewAlternateImmediate = PreviewCount(before, otherImm);
+            WritePlacement(report, name, attemptId, mapper, "hover-after-alternate-mapper-immediate", x, y, panX, panY, afterOther, otherImm);
+            WriteSummaryRow(summary, attempt, "hover-after-alternate-mapper-immediate");
             if (mutated)
-            {
-                attempt.Alternate = otherImm;
-                attempt.PreviewAlternate = PreviewCount(before, otherImm);
-                WritePlacement(report, name, attemptId, mapper, "hover-after-alternate-mapper", x, y, panX, panY, afterOther, otherImm);
-                WriteSummaryRow(summary, attempt, "hover-after-alternate-mapper");
                 return AbortOnHoverMutation(summary, attempt, "hover-after-alternate-mapper-immediate", relDiff, stockDiff, emitFinalCheckpoint);
-            }
+
             TickAt(x, y, viewX, viewY);
             var otherSelection = PlacementTiles(x, y);
             mutated = CheckAndRecordHoverBuffer(attempt, before, otherSelection, stockConstBefore, stockStructBefore, out relDiff, out stockDiff);
@@ -582,18 +748,22 @@ internal sealed unsafe partial class WideMatchProbe
                 return AbortOnHoverMutation(summary, attempt, "hover-after-alternate-mapper", relDiff, stockDiff, emitFinalCheckpoint);
 
             E.DLL_StartMapAction(mapper);
+            var afterRestoreActivate = PlacementTiles(x, y);
+            mutated = CheckAndRecordHoverBuffer(attempt, before, afterRestoreActivate, stockConstBefore, stockStructBefore, out relDiff, out stockDiff);
+            if (mutated)
+                return AbortOnHoverMutation(summary, attempt, "restoring-mapper-activation", relDiff, stockDiff, emitFinalCheckpoint);
+
             int restored = E.DLL_MapAction(mapper, x, y, 0, loaded.playerID, true, true, 0);
             var restoredImm = PlacementTiles(x, y);
             mutated = CheckAndRecordHoverBuffer(attempt, before, restoredImm, stockConstBefore, stockStructBefore, out relDiff, out stockDiff);
             attempt.RestoredResult = restored;
+            attempt.RestoredImmediate = restoredImm;
+            attempt.PreviewRestoredImmediate = PreviewCount(before, restoredImm);
+            WritePlacement(report, name, attemptId, mapper, "hover-after-restoring-mapper-immediate", x, y, viewX, viewY, restored, restoredImm);
+            WriteSummaryRow(summary, attempt, "hover-after-restoring-mapper-immediate");
             if (mutated)
-            {
-                attempt.Restored = restoredImm;
-                attempt.PreviewRestored = PreviewCount(before, restoredImm);
-                WritePlacement(report, name, attemptId, mapper, "hover-after-restoring-mapper", x, y, viewX, viewY, restored, restoredImm);
-                WriteSummaryRow(summary, attempt, "hover-after-restoring-mapper");
                 return AbortOnHoverMutation(summary, attempt, "hover-after-restoring-mapper-immediate", relDiff, stockDiff, emitFinalCheckpoint);
-            }
+
             TickAt(x, y, viewX, viewY);
             var restoredTiles = PlacementTiles(x, y);
             mutated = CheckAndRecordHoverBuffer(attempt, before, restoredTiles, stockConstBefore, stockStructBefore, out relDiff, out stockDiff);
@@ -608,7 +778,8 @@ internal sealed unsafe partial class WideMatchProbe
         attempt.FundsAtClick = Economy();
         attempt.HoverCollected = true;
 
-        // Click sampling with immediate flush before the unified 32-tick settle window.
+        // Click sampling: flush click-immediate before the first post-click tick and flush
+        // click-after-tick immediately after reading fundsAfterTick before remaining ticks.
         int click = E.DLL_MapAction(mapper, x, y, 0, loaded.playerID, true, false, 1);
         var clicked = PlacementTiles(x, y);
         attempt.ClickResult = click;
@@ -620,6 +791,8 @@ internal sealed unsafe partial class WideMatchProbe
         TickAt(x, y, viewX, viewY);
         var fundsAfterTick = Economy();
         attempt.FundsAfterTick = fundsAfterTick;
+        WriteSummaryRow(summary, attempt, "click-after-tick");
+
         for (int tick = 1; tick < SettleTicks; tick++) TickAt(x, y, viewX, viewY);
         var after = PlacementTiles(x, y);
         var fundsAfter = Economy();
@@ -672,14 +845,19 @@ internal sealed unsafe partial class WideMatchProbe
             if ((attempt.PreviewImmediate ?? 0) == 0 || (attempt.PreviewSettled ?? 0) == 0)
                 failures.Add(String.Format("No relocated preview tiles ({0}/{1}, stock buffer changed {2}).",
                     attempt.PreviewImmediate, attempt.PreviewSettled, attempt.StockPreviewChanges));
-            if (extendedHover && ((attempt.PreviewPan ?? 0) == 0 ||
+            if (extendedHover && ((attempt.PreviewPanImmediate ?? 0) == 0 ||
+                                  (attempt.PreviewPan ?? 0) == 0 ||
+                                  (attempt.PreviewAlternateImmediate ?? 0) == 0 ||
                                   (attempt.PreviewAlternate ?? 0) == 0 ||
+                                  (attempt.PreviewRestoredImmediate ?? 0) == 0 ||
                                   (attempt.PreviewRestored ?? 0) == 0))
-                failures.Add(String.Format("Extended hover preview missing ({0}/{1}/{2}).",
-                    attempt.PreviewPan, attempt.PreviewAlternate, attempt.PreviewRestored));
-            if (committed == 0 || committed != changed.Length)
-                failures.Add(String.Format("Committed {0}/{1} relocated structure tiles (added matching={2}, stock structure changes={3}).",
-                    committed, changed.Length, matchingAdded.Count, stockStructChanges));
+                failures.Add(String.Format("Extended hover preview missing ({0}/{1}, {2}/{3}, {4}/{5}).",
+                    attempt.PreviewPanImmediate, attempt.PreviewPan,
+                    attempt.PreviewAlternateImmediate, attempt.PreviewAlternate,
+                    attempt.PreviewRestoredImmediate, attempt.PreviewRestored));
+            if (committed == 0 || committed != changed.Length || matchingIds.Length != matchingAdded.Count)
+                failures.Add(String.Format("Committed {0}/{1} relocated structure tiles (placed IDs={2}, added matching={3}, stock structure changes={4}).",
+                    committed, changed.Length, matchingIds.Length, matchingAdded.Count, stockStructChanges));
         }
 
         attempt.Passed = failures.Count == 0;
@@ -713,7 +891,7 @@ internal sealed unsafe partial class WideMatchProbe
             stageLabel, relocatedChanges, stockStructChanges);
         attempt.ClickSkippedReason = "Stopped hover and skipped click because " + detail;
         attempt.Passed = false;
-        attempt.FailureReason = "A preview call (" + stageLabel + ") changed native structure occupancy (relocated=" +
+        attempt.FailureReason = "A preview or mapper call (" + stageLabel + ") changed native structure occupancy (relocated=" +
                                 relocatedChanges + ", stock=" + stockStructChanges + ").";
         if (emitFinalCheckpoint) WriteSummaryRow(summary, attempt, "final");
         return attempt;
@@ -721,7 +899,7 @@ internal sealed unsafe partial class WideMatchProbe
 
     private static void WriteSetupFailure(
         StreamWriter summary, string name, int width, int seat, int mapper,
-        int cursorX, int cursorY, int viewX, int viewY,
+        int cursorX, int cursorY, int viewX, int viewY, bool? fundsSettled,
         string failureReason, string clickSkippedReason)
     {
         var failed = new PlacementAttempt
@@ -730,7 +908,7 @@ internal sealed unsafe partial class WideMatchProbe
             Mapper = mapper, MapperSize = null,
             CursorX = cursorX, CursorY = cursorY, ViewX = viewX, ViewY = viewY, Attempts = 0,
             Passed = false, FailureReason = failureReason,
-            FundsSettled = null, HoverCollected = false, ClickCollected = false,
+            FundsSettled = fundsSettled, HoverCollected = false, ClickCollected = false,
             ClickSkippedReason = clickSkippedReason,
             StartingStateValid = null, ClearFootprint = null,
             OwnedKeepAtCenter = null, AdjacentStockpile = null,
@@ -869,6 +1047,8 @@ internal sealed unsafe partial class WideMatchProbe
 
     private PlacementTile[] PlacementTiles(int x, int y)
     {
+        if (!SamplingWindowInBounds(x, y))
+            throw new ArgumentOutOfRangeException("x", String.Format("Sampling window around ({0},{1}) extends outside map bounds (width {2}).", x, y, width));
         var result = new PlacementTile[PlacementSide * PlacementSide];
         for (int dy = -PlacementRadius; dy <= PlacementRadius; dy++)
             for (int dx = -PlacementRadius; dx <= PlacementRadius; dx++)
@@ -918,7 +1098,9 @@ internal sealed unsafe partial class WideMatchProbe
             FmtNullable(a.HoverResult), FmtNullable(a.PanResult), FmtNullable(a.AlternateResult),
             FmtNullable(a.RestoredResult), FmtNullable(a.ClickResult),
             FmtNullable(a.PreviewImmediate), FmtNullable(a.PreviewSettled),
-            FmtNullable(a.PreviewPan), FmtNullable(a.PreviewAlternate), FmtNullable(a.PreviewRestored),
+            FmtNullable(a.PreviewPanImmediate), FmtNullable(a.PreviewPan),
+            FmtNullable(a.PreviewAlternateImmediate), FmtNullable(a.PreviewAlternate),
+            FmtNullable(a.PreviewRestoredImmediate), FmtNullable(a.PreviewRestored),
             FmtNullable(a.HoverMutatedStructure),
             FmtNullable(a.ClickImmediateStructureChanges), FmtNullable(a.SettledStructureChanges), FmtNullable(a.CommittedStructureTiles),
             SanitizeField(a.AddedBuildings), FmtNullable(a.AddedMatchingCount)

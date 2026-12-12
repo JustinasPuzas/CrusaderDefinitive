@@ -53,7 +53,17 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
     {
         try
         {
-            var match=new WideMatchProbe(dir,width);
+            WideMatchProbe match;
+            try
+            {
+                match=new WideMatchProbe(dir,width);
+            }
+            catch(Exception ex)
+            {
+                if(phase=="placement" || phase=="stockpile-valid" || phase=="stockpile-occupied")
+                    WritePlacementConstructorFailure(dir,width,phase,ex.Message);
+                throw;
+            }
             if(phase=="write") match.Write();
             else if(phase=="placement") match.CheckPlacementFootprints();
             else if(phase=="stockpile-valid" || phase=="stockpile-occupied")
