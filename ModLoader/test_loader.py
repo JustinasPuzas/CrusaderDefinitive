@@ -338,6 +338,18 @@ class LoaderTest(unittest.TestCase):
             self.assertEqual(dll.read_bytes(), binary)
         self.assertTrue((self.game / "winhttp.dll").is_file())
 
+    def _copy_managed_refs(self):
+        source = find_game() / DATA
+        if not (source / "Plugins/x86_64/CrusaderDE.dll").is_file():
+            self.skipTest("Crusader DE game assemblies are unavailable")
+        native = self.game / DATA / "Plugins/x86_64/CrusaderDE.dll"
+        native.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / "Plugins/x86_64/CrusaderDE.dll", native)
+        managed_dst = self.game / DATA / "Managed"
+        managed_dst.mkdir(parents=True, exist_ok=True)
+        for dll_name in manager.VERIFIED_MANAGED_REFERENCE_HASHES:
+            shutil.copyfile(source / "Managed" / dll_name, managed_dst / dll_name)
+
     def test_prune_frontier_migrations_bounds_backups_and_preserves_user_edits(self):
         game_migrations = self.game / ".crusader-mod-loader/frontier-migrations"
         profile_migrations = self.install.profile / ".crusader-mod-loader/frontier-migrations"
@@ -352,48 +364,69 @@ class LoaderTest(unittest.TestCase):
             kestrel_avatar = release.archive.read("profile/CustomLords/The Kestrel/avatar.png")
 
         verified_ctrl_bytes = b"source-verified-captain-dll-v2"
-        stock_adviser_bytes = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
-        stock_replay_bytes = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()
+        stock_adviser_crlf = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
+        stock_replay_crlf = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()
+        stock_adviser_lf = stock_adviser_crlf.replace(b"\r\n", b"\n")
+        stock_replay_lf = stock_replay_crlf.replace(b"\r\n", b"\n")
         manager._record_controller_provenance(
             self.game, {"captainduel.dll": hashlib.sha256(verified_ctrl_bytes).hexdigest()}
         )
 
         for index, tx_id in enumerate(ids):
             stamp = 1_700_000_000 + index * 100
-            # Alternate active and parked controller backup layouts with verified stock bytes.
+            # Alternate active/parked layouts AND CRLF/LF static release assets on completed migrations.
             if index % 2 == 0:
                 g_dir = game_migrations / tx_id / "BepInEx/plugins/CaptainDuel"
+                adviser_data, replay_data = stock_adviser_crlf, stock_replay_crlf
             else:
                 g_dir = game_migrations / tx_id / ".crusader-mod-loader/disabled/captain/BepInEx/plugins/CaptainDuel"
+                adviser_data, replay_data = stock_adviser_lf, stock_replay_lf
             g_dir.mkdir(parents=True)
             (g_dir / "CaptainDuel.dll").write_bytes(verified_ctrl_bytes)
-            (g_dir / "adviser.py").write_bytes(stock_adviser_bytes)
-            (g_dir / "replay.html").write_bytes(stock_replay_bytes)
+            (g_dir / "adviser.py").write_bytes(adviser_data)
+            (g_dir / "replay.html").write_bytes(replay_data)
+            (game_migrations / tx_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
             os.utime(game_migrations / tx_id, (stamp, stamp))
 
-            # Complete unmodified Six Keeps release retired lord folder.
+            # Complete unmodified Six Keeps release retired lord folder with completion marker.
             p_dir = profile_migrations / tx_id / "CustomLords/The March Marshal"
             p_dir.mkdir(parents=True)
             (p_dir / "The March Marshal.lordjson").write_bytes(marshal_lord)
             (p_dir / "March Gate.aivjson").write_bytes(marshal_castle)
+            (profile_migrations / tx_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
             os.utime(profile_migrations / tx_id, (stamp, stamp))
 
-        # Game backups that MUST NEVER be pruned (oldest timestamps):
+        # Uncompleted (interrupted / failed-rollback) recovery copies MUST NEVER be pruned
+        # even when their files match verified stock hashes.
+        uncompleted_id = "6" * 32
+        ug_dir = game_migrations / uncompleted_id / "BepInEx/plugins/CaptainDuel"
+        ug_dir.mkdir(parents=True)
+        (ug_dir / "CaptainDuel.dll").write_bytes(verified_ctrl_bytes)
+        os.utime(game_migrations / uncompleted_id, (1_400_000_000, 1_400_000_000))
+        up_dir = profile_migrations / uncompleted_id / "CustomLords/The March Marshal"
+        up_dir.mkdir(parents=True)
+        (up_dir / "The March Marshal.lordjson").write_bytes(marshal_lord)
+        (up_dir / "March Gate.aivjson").write_bytes(marshal_castle)
+        os.utime(profile_migrations / uncompleted_id, (1_400_000_000, 1_400_000_000))
+
+        # Game backups that MUST NEVER be pruned (oldest timestamps, even if marked completed):
         # 1. Arbitrary/unknown DLL bytes (no verified provenance).
         unknown_dll_id = "f" * 32
         unknown_dll = game_migrations / unknown_dll_id / "BepInEx/plugins/CaptainDuel/CaptainDuel.dll"
         unknown_dll.parent.mkdir(parents=True)
         unknown_dll.write_bytes(b"custom-user-built-dll")
+        (game_migrations / unknown_dll_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
         os.utime(game_migrations / unknown_dll_id, (1_500_000_000, 1_500_000_000))
 
         # 2. Edited adviser/replay scripts (even if mirrored in a temp edited checkout).
         edited_script_id = "d" * 32
-        edited_adviser_bytes = stock_adviser_bytes + b"\n# player edit\n"
+        edited_adviser_bytes = stock_adviser_crlf + b"\n# player edit\n"
         es_dir = (game_migrations / edited_script_id /
                   ".crusader-mod-loader/disabled/captain/BepInEx/plugins/CaptainDuel")
         es_dir.mkdir(parents=True)
         (es_dir / "adviser.py").write_bytes(edited_adviser_bytes)
-        (es_dir / "replay.html").write_bytes(stock_replay_bytes)
+        (es_dir / "replay.html").write_bytes(stock_replay_crlf)
+        (game_migrations / edited_script_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
         os.utime(game_migrations / edited_script_id, (1_500_000_000, 1_500_000_000))
 
         # 3. Retired legacy plugin binary with no immutable release provenance.
@@ -401,9 +434,10 @@ class LoaderTest(unittest.TestCase):
         retired_bin = game_migrations / retired_bin_id / "BepInEx/plugins/CML-March Marshal/MarchMarshal.dll"
         retired_bin.parent.mkdir(parents=True)
         retired_bin.write_bytes(b"legacy-marshal-dll")
+        (game_migrations / retired_bin_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
         os.utime(game_migrations / retired_bin_id, (1_500_000_000, 1_500_000_000))
 
-        # Profile backups that MUST NEVER be pruned (oldest timestamps):
+        # Profile backups that MUST NEVER be pruned (oldest timestamps, even if marked completed):
         # 1. User-edited castle bytes (also placed in a matching edited checkout CustomLords/ copy).
         edited_id = "e" * 32
         edited_iron_castle = b'{"edited":"matching source and profile edit"}'
@@ -412,8 +446,8 @@ class LoaderTest(unittest.TestCase):
         (ed_dir / "The Iron Warden.lordjson").write_bytes(iron_lord)
         (ed_dir / "Iron Gate.aivjson").write_bytes(edited_iron_castle)
         (ed_dir / "avatar.png").write_bytes(iron_avatar)
+        (profile_migrations / edited_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
         os.utime(profile_migrations / edited_id, (1_500_000_000, 1_500_000_000))
-        # Mirror the same edit in a temp editable CustomLords/ tree to confirm source edits never authorize deletion.
         edited_source = self.root / "edited-checkout/CustomLords/Hard Lords/The Iron Warden"
         edited_source.mkdir(parents=True)
         (edited_source / "The Iron Warden.lordjson").write_bytes(iron_lord)
@@ -426,6 +460,7 @@ class LoaderTest(unittest.TestCase):
         rf_dir.mkdir(parents=True)
         (rf_dir / "The March Marshal.lordjson").write_bytes(marshal_lord)
         (rf_dir / "Renamed Castle.aivjson").write_bytes(marshal_castle)
+        (profile_migrations / renamed_file_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
         os.utime(profile_migrations / renamed_file_id, (1_500_000_000, 1_500_000_000))
 
         # 3. Extra stock file added into a stock lord folder.
@@ -435,6 +470,7 @@ class LoaderTest(unittest.TestCase):
         (as_dir / "The March Marshal.lordjson").write_bytes(marshal_lord)
         (as_dir / "March Gate.aivjson").write_bytes(marshal_castle)
         (as_dir / "Iron Gate.aivjson").write_bytes(iron_castle)
+        (profile_migrations / added_stock_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
         os.utime(profile_migrations / added_stock_id, (1_500_000_000, 1_500_000_000))
 
         # 4. Substituted stock avatar (Kestrel's avatar inside Iron Warden).
@@ -444,6 +480,7 @@ class LoaderTest(unittest.TestCase):
         (sub_dir / "The Iron Warden.lordjson").write_bytes(iron_lord)
         (sub_dir / "Iron Gate.aivjson").write_bytes(iron_castle)
         (sub_dir / "avatar.png").write_bytes(kestrel_avatar)
+        (profile_migrations / subst_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
         os.utime(profile_migrations / subst_id, (1_500_000_000, 1_500_000_000))
 
         # 5. Incomplete stock lord (missing March Gate.aivjson).
@@ -451,6 +488,7 @@ class LoaderTest(unittest.TestCase):
         part_dir = profile_migrations / partial_id / "CustomLords/The March Marshal"
         part_dir.mkdir(parents=True)
         (part_dir / "The March Marshal.lordjson").write_bytes(marshal_lord)
+        (profile_migrations / partial_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
         os.utime(profile_migrations / partial_id, (1_500_000_000, 1_500_000_000))
 
         # 6. Renamed lord folder containing unmodified stock files.
@@ -459,29 +497,30 @@ class LoaderTest(unittest.TestCase):
         rd_dir.mkdir(parents=True)
         (rd_dir / "The March Marshal.lordjson").write_bytes(marshal_lord)
         (rd_dir / "March Gate.aivjson").write_bytes(marshal_castle)
+        (profile_migrations / renamed_dir_id / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
         os.utime(profile_migrations / renamed_dir_id, (1_500_000_000, 1_500_000_000))
 
-        # Default prune (no test-injected verified_controller) bounds BOTH verified game backups
-        # (active & parked) and verified Six Keeps profile backups while preserving every edited/unknown backup.
+        # Bounds BOTH completed verified game backups (LF & CRLF, active & parked) and completed verified
+        # Six Keeps profile backups while preserving every uncompleted recovery copy and edited/unknown backup.
         preserved_id = ids[0]
         removed = self.install.prune_frontier_migrations(max_backups=3, preserve_id=preserved_id)
         self.assertEqual(removed, 10)  # 5 old verified game backups + 5 old verified profile backups
         self.assertEqual(
             {p.name for p in game_migrations.iterdir()},
-            {preserved_id, ids[-2], ids[-1], unknown_dll_id, edited_script_id, retired_bin_id},
+            {preserved_id, ids[-2], ids[-1], uncompleted_id, unknown_dll_id, edited_script_id, retired_bin_id},
         )
         self.assertEqual(
             {p.name for p in profile_migrations.iterdir()},
-            {preserved_id, ids[-2], ids[-1], edited_id, renamed_file_id, added_stock_id, subst_id, partial_id, renamed_dir_id},
+            {preserved_id, ids[-2], ids[-1], uncompleted_id, edited_id, renamed_file_id, added_stock_id, subst_id, partial_id, renamed_dir_id},
         )
+        self.assertEqual((ug_dir / "CaptainDuel.dll").read_bytes(), verified_ctrl_bytes)
+        self.assertEqual((up_dir / "March Gate.aivjson").read_bytes(), marshal_castle)
         self.assertEqual(unknown_dll.read_bytes(), b"custom-user-built-dll")
         self.assertEqual((es_dir / "adviser.py").read_bytes(), edited_adviser_bytes)
         self.assertEqual((ed_dir / "Iron Gate.aivjson").read_bytes(), edited_iron_castle)
 
     def test_frontier_shipped_workflow_prunes_verified_game_backups_and_preserves_edited_checkouts(self):
-        native = self.game / DATA / "Plugins/x86_64/CrusaderDE.dll"
-        native.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(find_game() / DATA / "Plugins/x86_64/CrusaderDE.dll", native)
+        self._copy_managed_refs()
 
         stock_adviser = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
         stock_replay = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()
@@ -499,8 +538,8 @@ class LoaderTest(unittest.TestCase):
         game_migrations = self.game / ".crusader-mod-loader/frontier-migrations"
         with mock.patch("manager.captain.build", side_effect=build), \
                 mock.patch("manager.file_version", side_effect=version_of):
-            # 1. Shipped workflow with unmodified release sources: alternating active & parked upgrades
-            # automatically record provenance and bound game-side backups WITHOUT any injected digests.
+            # 1. Shipped workflow with unmodified release sources + verified Managed refs:
+            # alternating active & parked upgrades record provenance, write .completed, and bound backups.
             self.install.change(self.captain, True)
             for step in range(1, manager.MAX_MIGRATION_BACKUPS + 4):
                 if step % 2 == 1:
@@ -510,14 +549,47 @@ class LoaderTest(unittest.TestCase):
                 self.install.change(self.captain, True)
                 self.assertEqual(self.install.status(self.captain), "Enabled")
 
-            self.assertEqual(len(list(game_migrations.iterdir())), manager.MAX_MIGRATION_BACKUPS)
+            completed_dirs = list(game_migrations.iterdir())
+            self.assertEqual(len(completed_dirs), manager.MAX_MIGRATION_BACKUPS)
+            self.assertTrue(all((d / manager.MIGRATION_COMPLETED).is_file() for d in completed_dirs))
             self.assertTrue(any(game_migrations.rglob(".crusader-mod-loader/disabled/captain/BepInEx/plugins/CaptainDuel/CaptainDuel.dll")))
             self.assertTrue(any(
                 p.parent.parts[-3:] == ("BepInEx", "plugins", "CaptainDuel") and "disabled" not in p.parts
                 for p in game_migrations.rglob("CaptainDuel.dll")
             ))
 
-            # 2. Edited checkout C# source (Host.cs modified) must NOT record provenance and MUST NOT be pruned.
+            # 2. Failed rollback inside Installation.change() leaves archived verified-stock original
+            # WITHOUT .completed; subsequent successful upgrades and max_backups=0 MUST preserve it!
+            before_fail_ids = {p.name for p in game_migrations.iterdir()}
+            prev_bin = state["bin"]
+            state["bin"] = b"stock-bin-fail-rollback"
+            real_rename = Path.rename
+
+            def fail_forward_and_rollback(src, dst):
+                if dst.name == "CaptainPeer.exe" and "frontier-migrations" in dst.parts:
+                    raise PermissionError("blocked archive")
+                if src.name == "CaptainDuel.dll" and "frontier-migrations" in src.parts:
+                    raise PermissionError("blocked reverse rename")
+                return real_rename(src, dst)
+
+            with mock.patch.object(Path, "rename", fail_forward_and_rollback), self.assertRaises(PermissionError):
+                self.install.change(self.captain, True)
+
+            aborted_ids = {p.name for p in game_migrations.iterdir()} - before_fail_ids
+            self.assertEqual(len(aborted_ids), 1)
+            aborted_dir = game_migrations / next(iter(aborted_ids))
+            self.assertFalse((aborted_dir / manager.MIGRATION_COMPLETED).exists())
+            self.assertEqual((aborted_dir / "BepInEx/plugins/CaptainDuel/CaptainDuel.dll").read_bytes(), prev_bin)
+
+            # Subsequent successful Frontier upgrade + aggressive prune MUST keep the unmarked recovery copy.
+            state["bin"] = b"stock-bin-after-aborted"
+            self.install.change(self.captain, True)
+            self.install.prune_frontier_migrations(max_backups=0)
+            self.assertEqual({p.name for p in game_migrations.iterdir()}, {aborted_dir.name})
+            self.assertEqual((aborted_dir / "BepInEx/plugins/CaptainDuel/CaptainDuel.dll").read_bytes(), prev_bin)
+            shutil.rmtree(aborted_dir)
+
+            # 3. Edited checkout C# source (Host.cs modified) must NOT record provenance and MUST NOT be pruned.
             edited_host = self.root / "edited-Host.cs"
             edited_host.write_bytes((ROOT / "Mods/CaptainDuel/Host.cs").read_bytes() + b"\n// user edit\n")
             real_sources = manager._controller_source_files
@@ -533,7 +605,6 @@ class LoaderTest(unittest.TestCase):
             with mock.patch.object(manager, "_controller_source_files", side_effect=patched_sources):
                 self.install.change(self.captain, True)
 
-            # Park edited build and upgrade back to unmodified stock -> edited build is archived from parked layout.
             self.install.change(self.captain, False)
             state["bin"] = b"stock-after-edited"
             self.install.change(self.captain, True)
@@ -543,14 +614,30 @@ class LoaderTest(unittest.TestCase):
             ]
             self.assertEqual(len(edited_archived), 1)
             self.assertIn("disabled", edited_archived[0].parts)
-
-            # Even max_backups=0 deletes all verified stock backups while preserving the edited checkout build.
             self.install.prune_frontier_migrations(max_backups=0)
-            remaining = list(game_migrations.iterdir())
-            self.assertEqual(len(remaining), 1)
+            self.assertEqual(len(list(game_migrations.iterdir())), 1)
             self.assertEqual(edited_archived[0].read_bytes(), b"edited-checkout-bin")
 
-            # 3. Edited adviser.py output must NOT record provenance and MUST be preserved.
+            # 4. Locally modified Managed compiler reference (Assembly-CSharp.dll) must fail closed.
+            asm_path = self.game / DATA / "Managed/Assembly-CSharp.dll"
+            orig_asm = asm_path.read_bytes()
+            asm_path.write_bytes(orig_asm + b"\x00")
+            try:
+                self.install.change(self.captain, False)
+                state["bin"] = b"modified-managed-ref-bin"
+                self.install.change(self.captain, True)
+            finally:
+                asm_path.write_bytes(orig_asm)
+            self.install.change(self.captain, False)
+            state["bin"] = b"stock-after-managed-edit"
+            self.install.change(self.captain, True)
+            self.install.prune_frontier_migrations(max_backups=0)
+            self.assertEqual(
+                len([p for p in game_migrations.rglob("CaptainDuel.dll") if p.read_bytes() == b"modified-managed-ref-bin"]),
+                1,
+            )
+
+            # 5. Edited adviser.py output must NOT record provenance and MUST be preserved.
             self.install.change(self.captain, False)
             state["bin"] = b"bin-with-edited-adviser"
             state["adviser"] = stock_adviser + b"\n# edited adviser\n"
@@ -565,12 +652,19 @@ class LoaderTest(unittest.TestCase):
                 1,
             )
 
-            # 4. Malformed provenance.json (JSON array, unknown key, invalid hex) fails closed without deleting or raising.
+            # 6. Malformed provenance.json (including deeply nested RecursionError & duplicate JSON keys)
+            # must fail closed in BOTH prune_frontier_migrations() AND public Installation.change()!
             prov_path = manager._provenance_path(self.game)
             stock_backup_dir = game_migrations / ("2" * 32) / "BepInEx/plugins/CaptainDuel"
             stock_backup_dir.mkdir(parents=True)
             (stock_backup_dir / "CaptainDuel.dll").write_bytes(b"stock-after-adviser-edit")
+            (game_migrations / ("2" * 32) / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
+            valid_hex = hashlib.sha256(b"stock-after-adviser-edit").hexdigest().encode()
+            deep_nested = (b"[" * 3000) + (b"]" * 3000)
+            duplicate_key = b'{"captainduel.dll": ["not-a-hash"], "captainduel.dll": ["' + valid_hex + b'"]}'
             for bad_json in (
+                deep_nested,
+                duplicate_key,
                 b'["array"]',
                 b'{"adviser.py": ["' + hashlib.sha256(stock_adviser).hexdigest().encode() + b'"]}',
                 b'{"captainduel.dll": ["not-a-sha256"]}',
@@ -579,9 +673,18 @@ class LoaderTest(unittest.TestCase):
                 prov_path.write_bytes(bad_json)
                 self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
                 self.assertTrue(stock_backup_dir.is_dir())
+
+            # Deeply nested RecursionError provenance during public Installation.change() must NOT fail commit.
+            prov_path.write_bytes(deep_nested)
+            self.install.change(self.captain, False)
+            state["bin"] = b"stock-with-deep-nested-prov"
+            self.install.change(self.captain, True)
+            self.assertEqual(self.install.status(self.captain), "Enabled")
+            self.assertEqual(prov_path.read_bytes(), deep_nested)
             prov_path.unlink()
 
-            # 5. Tampered Six Keeps bundle, non-dict JSON root, AND malformed manifest row must ALL fail closed.
+            # 7. Strict Six Keeps release metadata checks (tampered ZIP, non-dict root, RecursionError,
+            # duplicate JSON keys, missing archive member, omitted retired-lord member, and hash mismatch).
             with steam_scenarios.Release() as release:
                 marshal_lord = release.archive.read("profile/CustomLords/The March Marshal/The March Marshal.lordjson")
                 marshal_castle = release.archive.read("profile/CustomLords/The March Marshal/March Gate.aivjson")
@@ -589,15 +692,21 @@ class LoaderTest(unittest.TestCase):
             stock_profile_dir.mkdir(parents=True)
             (stock_profile_dir / "The March Marshal.lordjson").write_bytes(marshal_lord)
             (stock_profile_dir / "March Gate.aivjson").write_bytes(marshal_castle)
+            (stock_profile_dir.parents[1] / manager.MIGRATION_COMPLETED).write_bytes(b"completed\n")
+            lord_sha = hashlib.sha256(marshal_lord).hexdigest()
+            castle_sha = hashlib.sha256(marshal_castle).hexdigest()
+            lord_member = "profile/CustomLords/The March Marshal/The March Marshal.lordjson"
+            castle_member = "profile/CustomLords/The March Marshal/March Gate.aivjson"
 
             tampered_bundle = self.root / "tampered-six-keeps.zip"
             with zipfile.ZipFile(tampered_bundle, "w") as z:
-                z.writestr("manifest.json", '{"profile/CustomLords/The March Marshal/The March Marshal.lordjson": "' + ("0" * 64) + '"}')
+                z.writestr("manifest.json", f'{{"{lord_member}": "{lord_sha}"}}')
+                z.writestr(lord_member, marshal_lord)
             with mock.patch.object(steam_scenarios, "BUNDLE", tampered_bundle):
                 self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
             self.assertTrue(stock_profile_dir.is_dir())
 
-            # Non-dict JSON root (JSON array) in pinned release manifest must NOT raise AttributeError during change().
+            # Non-dict JSON array root during public Installation.change().
             array_bundle = self.root / "array-manifest.zip"
             with zipfile.ZipFile(array_bundle, "w") as z:
                 z.writestr("manifest.json", '["not", "a", "dict"]')
@@ -610,24 +719,59 @@ class LoaderTest(unittest.TestCase):
             self.assertEqual(self.install.status(self.captain), "Enabled")
             self.assertTrue(stock_profile_dir.is_dir())
 
-            # Pinned bundle with valid lord rows PLUS one malformed digest row must fail closed (no partial baseline).
-            partial_bad_bundle = self.root / "partial-bad-manifest.zip"
-            with zipfile.ZipFile(partial_bad_bundle, "w") as z:
-                z.writestr("manifest.json", (
-                    '{"profile/CustomLords/The March Marshal/The March Marshal.lordjson": "'
-                    + hashlib.sha256(marshal_lord).hexdigest()
-                    + '", "profile/CustomLords/The March Marshal/March Gate.aivjson": "'
-                    + hashlib.sha256(marshal_castle).hexdigest()
-                    + '", "profile/CustomLords/Other/broken.txt": "not-a-valid-sha256"}'
-                ))
-            partial_bad_sha = hashlib.sha256(partial_bad_bundle.read_bytes()).hexdigest()
-            with mock.patch.object(steam_scenarios, "BUNDLE", partial_bad_bundle), \
-                    mock.patch.object(steam_scenarios, "RELEASE", partial_bad_sha):
-                self.assertEqual(manager._stock_lord_manifests(), {})
-                self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
-            self.assertTrue(stock_profile_dir.is_dir())
+            # Pinned malformed ZIP cases that must ALL fail closed returning {}:
+            bad_bundles = [
+                # Duplicate JSON key in manifest.json
+                (
+                    "dup-key.zip",
+                    f'{{"{lord_member}": "bad", "{lord_member}": "{lord_sha}", "{castle_member}": "{castle_sha}"}}'.encode(),
+                    [(lord_member, marshal_lord), (castle_member, marshal_castle)],
+                ),
+                # Deeply nested JSON (RecursionError)
+                ("deep-manifest.zip", deep_nested, [(lord_member, marshal_lord)]),
+                # Archive has retired-lord member omitted from manifest.json (would make incomplete backup look stock!)
+                (
+                    "omitted-member.zip",
+                    f'{{"{lord_member}": "{lord_sha}"}}'.encode(),
+                    [(lord_member, marshal_lord), (castle_member, marshal_castle)],
+                ),
+                # Manifest declares member missing from ZIP archive
+                (
+                    "missing-member.zip",
+                    f'{{"{lord_member}": "{lord_sha}", "{castle_member}": "{castle_sha}"}}'.encode(),
+                    [(lord_member, marshal_lord)],
+                ),
+                # Archive member bytes disagree with declared manifest SHA-256
+                (
+                    "bad-member-hash.zip",
+                    f'{{"{lord_member}": "{lord_sha}", "{castle_member}": "{castle_sha}"}}'.encode(),
+                    [(lord_member, marshal_lord), (castle_member, b"corrupted castle bytes")],
+                ),
+                # Malformed digest row alongside valid rows
+                (
+                    "partial-bad-row.zip",
+                    (
+                        f'{{"{lord_member}": "{lord_sha}", "{castle_member}": "{castle_sha}", '
+                        '"profile/CustomLords/Other/broken.txt": "not-a-valid-sha256"}'
+                    ).encode(),
+                    [(lord_member, marshal_lord), (castle_member, marshal_castle), ("profile/CustomLords/Other/broken.txt", b"x")],
+                ),
+            ]
+            for filename, manifest_bytes, members in bad_bundles:
+                with self.subTest(bundle=filename):
+                    zpath = self.root / filename
+                    with zipfile.ZipFile(zpath, "w") as z:
+                        z.writestr("manifest.json", manifest_bytes)
+                        for m_name, m_data in members:
+                            z.writestr(m_name, m_data)
+                    zsha = hashlib.sha256(zpath.read_bytes()).hexdigest()
+                    with mock.patch.object(steam_scenarios, "BUNDLE", zpath), \
+                            mock.patch.object(steam_scenarios, "RELEASE", zsha):
+                        self.assertEqual(manager._stock_lord_manifests(), {})
+                        self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
+                    self.assertTrue(stock_profile_dir.is_dir())
 
-            # 6. Post-commit provenance write or migration enumeration errors must NOT fail a committed change().
+            # 8. Post-commit provenance write or migration enumeration errors must NOT fail a committed change().
             self.install.change(self.captain, False)
             state["bin"] = b"stock-with-locked-postcommit"
             real_iterdir = Path.iterdir
@@ -642,7 +786,7 @@ class LoaderTest(unittest.TestCase):
                 self.install.change(self.captain, True)
             self.assertEqual(self.install.status(self.captain), "Enabled")
 
-            # 7. An os.walk failure on a verified game or profile backup must fail closed (keep both backups).
+            # 9. An os.walk failure on a completed verified game or profile backup must fail closed (keep both).
             verified_game_backup = next(
                 p.parents[6] for p in game_migrations.rglob("CaptainDuel.dll")
                 if p.read_bytes() == b"stock-after-array-manifest"
@@ -660,6 +804,79 @@ class LoaderTest(unittest.TestCase):
                 self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 0)
             self.assertTrue(stock_profile_dir.is_dir())
             self.assertTrue(verified_game_backup.is_dir())
+
+    def test_frontier_clean_lf_checkout_and_setup_inventory_match(self):
+        # 1. Verify manager.py's source & Managed reference inventories exactly match Mods/CaptainDuel/setup.py.
+        captured = {}
+
+        def dry_run_csc(cmd, **kwargs):
+            out_arg = next(arg for arg in cmd if arg.startswith("/out:"))
+            out_path = Path(out_arg[5:])
+            out_path.write_bytes(b"MZfake")
+            refs = {Path(arg[3:]).name for arg in cmd if arg.startswith("/r:")}
+            sources = {Path(arg).resolve() for arg in cmd[1:] if not arg.startswith("/")}
+            captured[out_path.name.casefold()] = (refs, sources)
+            return mock.DEFAULT
+
+        fake_files = {
+            ("game", "BepInEx/core/BepInEx.dll"): b"bep",
+            ("game", "BepInEx/core/0Harmony.dll"): b"harm",
+        }
+        with tempfile.TemporaryDirectory(prefix="captain-inv-") as stage_dir, \
+                mock.patch.object(captain.subprocess, "run", side_effect=dry_run_csc):
+            captain.build(self.game / DATA, fake_files, Path(stage_dir))
+
+        meta_files = {(ROOT / "Mods/CaptainDuel/setup.py").resolve(), (ROOT / "Shared/game.py").resolve()}
+        for binary_name in ("captainduel.dll", "captainpeer.exe"):
+            expected_sources = {p.resolve() for p in manager._controller_source_files(binary_name)} - meta_files
+            self.assertEqual(captured[binary_name][1], expected_sources)
+        managed_refs = (captured["captainduel.dll"][0] | captured["captainpeer.exe"][0]) - {
+            "BepInEx.dll", "0Harmony.dll", "System.Web.Extensions.dll",
+        }
+        self.assertEqual(managed_refs, set(manager.VERIFIED_MANAGED_REFERENCE_HASHES))
+
+        # 2. Verify a clean LF checkout (as permitted by .gitattributes) passes provenance verification,
+        # compiles/installs/archives LF static assets + compiled binaries, and prunes cleanly.
+        self._copy_managed_refs()
+        lf_root = (self.root / "lf-checkout").resolve()
+        all_inputs = (
+            set(manager._controller_source_files("captainduel.dll"))
+            | set(manager._controller_source_files("captainpeer.exe"))
+            | {ROOT / "Mods/PlayerSkirmish/adviser.py", ROOT / "Mods/PlayerSkirmish/replay.html"}
+        )
+        for src in all_inputs:
+            rel = src.relative_to(ROOT)
+            dest = lf_root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes().replace(b"\r\n", b"\n"))
+
+        with mock.patch.object(manager, "ROOT", lf_root), \
+                mock.patch.object(manager.shared_game, "ROOT", lf_root), \
+                mock.patch.object(captain, "ROOT", lf_root), \
+                mock.patch.object(captain, "HERE", lf_root / "Mods/CaptainDuel"):
+            self.install.change(self.captain, True)
+            runtime, _ = self.install.paths(self.captain, self.captain.units[-1])
+            self.assertNotIn(b"\r\n", (runtime / "adviser.py").read_bytes())
+            self.assertNotIn(b"\r\n", (runtime / "replay.html").read_bytes())
+            first_dll_hash = hashlib.sha256((runtime / "CaptainDuel.dll").read_bytes()).hexdigest()
+            prov = manager._load_controller_provenance(self.game)
+            self.assertIn(first_dll_hash, prov.get("captainduel.dll", []))
+
+            # Park the LF install, then upgrade from the CRLF checkout so ALL 4 LF files
+            # (CaptainDuel.dll, CaptainPeer.exe, LF adviser.py, LF replay.html) are archived and pruned.
+            self.install.change(self.captain, False)
+
+        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+            self.install.change(self.captain, True)
+        migrations = list((self.game / ".crusader-mod-loader/frontier-migrations").iterdir())
+        self.assertEqual(len(migrations), 1)
+        self.assertTrue((migrations[0] / manager.MIGRATION_COMPLETED).is_file())
+        parked_backup = migrations[0] / ".crusader-mod-loader/disabled/captain/BepInEx/plugins/CaptainDuel"
+        self.assertEqual({p.name for p in parked_backup.iterdir()}, set(captain.PLUGIN_FILES))
+        self.assertNotIn(b"\r\n", (parked_backup / "adviser.py").read_bytes())
+        self.assertNotIn(b"\r\n", (parked_backup / "replay.html").read_bytes())
+        self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 1)
+        self.assertEqual(list((self.game / ".crusader-mod-loader/frontier-migrations").iterdir()), [])
 
     def test_frontier_real_compile_records_provenance_and_prunes_parked_upgrade(self):
         source = find_game() / DATA
@@ -685,6 +902,7 @@ class LoaderTest(unittest.TestCase):
             self.install.change(self.captain, True)
         migrations = list((self.game / ".crusader-mod-loader/frontier-migrations").iterdir())
         self.assertEqual(len(migrations), 1)
+        self.assertTrue((migrations[0] / manager.MIGRATION_COMPLETED).is_file())
         archived_dll = migrations[0] / ".crusader-mod-loader/disabled/captain/BepInEx/plugins/CaptainDuel/CaptainDuel.dll"
         self.assertEqual(hashlib.sha256(archived_dll.read_bytes()).hexdigest(), first_dll_hash)
 

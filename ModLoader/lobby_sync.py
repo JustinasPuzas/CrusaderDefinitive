@@ -5,14 +5,13 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 import uuid
 import zipfile
 
-from manager import DATA, GAME_EXE, NO_WINDOW, STORE, check_game, exclusive, require_closed, runtime_files
+from manager import DATA, GAME_EXE, NO_WINDOW, STORE, check_game, exclusive, is_reparse_point, require_closed, runtime_files
 from Shared.game import NATIVE_SHA256, framework_dir
 import steam_scenarios as scenarios
 from packages import LIBRARY, ROOT, LORD_EXTENSIONS, library, safe_parts
@@ -40,14 +39,6 @@ def atomic(path, data):
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
-
-
-def is_reparse_point(path):
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) or os.path.islink(path)
 
 
 def checked(path):
