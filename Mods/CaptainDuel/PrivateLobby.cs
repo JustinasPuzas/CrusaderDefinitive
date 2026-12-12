@@ -65,8 +65,10 @@ internal sealed class PrivateLobby : IDisposable
     private int activeHandshakes;
     private long globalCooldownUntilMs;
     private int globalCooldownTriggers;
+    private int admissionsDuringGlobalCooldown;
     private int failedHandshakes;
     private int rejectedByRateLimit;
+    internal Action BeforeAcceptTcpClient { get; set; }
     internal Action BeforeSendServerAck { get; set; }
 
     internal IPEndPoint BoundEndPoint { get { lock(gate) { return boundEndPoint; } } }
@@ -74,7 +76,19 @@ internal sealed class PrivateLobby : IDisposable
     internal int FailedHandshakes { get { return Thread.VolatileRead(ref failedHandshakes); } }
     internal int RejectedByRateLimit { get { return Thread.VolatileRead(ref rejectedByRateLimit); } }
     internal int GlobalCooldownTriggers { get { return Thread.VolatileRead(ref globalCooldownTriggers); } }
+    internal int AdmissionsDuringGlobalCooldown { get { return Thread.VolatileRead(ref admissionsDuringGlobalCooldown); } }
+    internal int GlobalCooldownDurationMs { get { return ComputeGlobalCooldownMs(baseBackoffMs,peerBlockMs,handshakeDeadlineMs); } }
     internal bool IsGlobalCooldownActive { get { lock(gate) { return clock.ElapsedMilliseconds < globalCooldownUntilMs; } } }
+    internal long GlobalCooldownRemainingMs
+    {
+        get
+        {
+            lock(gate) {
+                long remaining=globalCooldownUntilMs-clock.ElapsedMilliseconds;
+                return remaining>0 ? remaining : 0;
+            }
+        }
+    }
 
     internal PrivateLobby(bool host,string address,string code,byte[] map)
         : this(host,address,code,map,TeamMatch.Port,DefaultMaxFailedHandshakes,
@@ -142,6 +156,19 @@ internal sealed class PrivateLobby : IDisposable
         int shift=Math.Min(failureCount-1,16);
         long delay=(long)baseMs << shift;
         return delay>maxMs ? maxMs : (int)delay;
+    }
+
+    // Global burst cooldown must remain both <= MaxBackoffMs and strictly below
+    // handshakeDeadlineMs / 2.0 (largest integer is (handshakeDeadlineMs - 1) / 2).
+    // Deadlines <= 2 ms cannot admit a positive cooldown strictly below half, so 0
+    // skips arming a global cooldown while keeping per-IP backoff and quarantine active.
+    internal static int ComputeGlobalCooldownMs(int baseBackoffMs,int peerBlockMs,int handshakeDeadlineMs)
+    {
+        if(handshakeDeadlineMs<=2) return 0;
+        int strictlyBelowHalf=(handshakeDeadlineMs-1)/2;
+        int ceiling=Math.Min(MaxBackoffMs,strictlyBelowHalf);
+        int desired=Math.Max(Math.Max(0,baseBackoffMs),Math.Max(0,peerBlockMs));
+        return Math.Min(desired,ceiling);
     }
 
     private static byte[] RandomBytes(int length)
@@ -282,14 +309,10 @@ internal sealed class PrivateLobby : IDisposable
             if(IsPeerThrottledLocked(remoteIp,now)) return false;
 
             if(now<globalCooldownUntilMs) {
+                Interlocked.Increment(ref admissionsDuringGlobalCooldown);
                 pendingClients.Add(client);
                 try {
-                    while(!Closed && !Ready) {
-                        now=clock.ElapsedMilliseconds;
-                        long remaining=globalCooldownUntilMs-now;
-                        if(remaining<=0) break;
-                        Monitor.Wait(gate,(int)Math.Min(remaining,int.MaxValue));
-                    }
+                    WaitForGlobalCooldownLocked();
                 } finally {
                     pendingClients.Remove(client);
                 }
@@ -344,11 +367,11 @@ internal sealed class PrivateLobby : IDisposable
                     recentGlobalFailures.Enqueue(now);
                     if(recentGlobalFailures.Count>=globalBurstLimit) {
                         recentGlobalFailures.Clear();
-                        int desired=Math.Max(baseBackoffMs,Math.Min(peerBlockMs,MaxBackoffMs));
-                        int maxRecoverable=Math.Max(1,handshakeDeadlineMs/2);
-                        int cooldown=Math.Min(desired,maxRecoverable);
-                        globalCooldownUntilMs=now+cooldown;
-                        Interlocked.Increment(ref globalCooldownTriggers);
+                        int cooldown=ComputeGlobalCooldownMs(baseBackoffMs,peerBlockMs,handshakeDeadlineMs);
+                        if(cooldown>0) {
+                            globalCooldownUntilMs=now+cooldown;
+                            Interlocked.Increment(ref globalCooldownTriggers);
+                        }
                     }
                 }
             }
@@ -356,14 +379,19 @@ internal sealed class PrivateLobby : IDisposable
         }
     }
 
+    private void WaitForGlobalCooldownLocked()
+    {
+        while(!Closed && !Ready) {
+            long remaining=globalCooldownUntilMs-clock.ElapsedMilliseconds;
+            if(remaining<=0) break;
+            Monitor.Wait(gate,(int)Math.Min(remaining,int.MaxValue));
+        }
+    }
+
     private void WaitForGlobalCooldown()
     {
         lock(gate) {
-            while(!Closed && !Ready) {
-                long remaining=globalCooldownUntilMs-clock.ElapsedMilliseconds;
-                if(remaining<=0) break;
-                Monitor.Wait(gate,(int)Math.Min(remaining,int.MaxValue));
-            }
+            WaitForGlobalCooldownLocked();
         }
     }
 
@@ -402,6 +430,9 @@ internal sealed class PrivateLobby : IDisposable
                     if(Closed || Ready) return;
                     TcpClient client;
                     try {
+                        Action beforeAccept=BeforeAcceptTcpClient;
+                        if(beforeAccept!=null) beforeAccept();
+                        if(Closed || Ready) return;
                         client=service.AcceptTcpClient();
                         acceptErrors=0;
                     }

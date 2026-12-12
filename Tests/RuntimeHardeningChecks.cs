@@ -1291,6 +1291,127 @@ internal static class PrivateLobbyHardeningChecks
         }
     }
 
+    private static void TestGlobalCooldownCeilingAndBoundaries()
+    {
+        // 1. Verify ComputeGlobalCooldownMs enforces BOTH <= MaxBackoffMs AND strictly < handshakeDeadlineMs / 2.0.
+        int defaultCd = PrivateLobby.ComputeGlobalCooldownMs(
+            PrivateLobby.DefaultBaseBackoffMs,
+            PrivateLobby.DefaultPeerBlockMs,
+            PrivateLobby.DefaultHandshakeDeadlineMs);
+        Require(defaultCd == 2999,
+            "default global cooldown must be 2999ms (< 6000/2 and <= MaxBackoffMs), got " + defaultCd);
+        Require(2L * defaultCd < PrivateLobby.DefaultHandshakeDeadlineMs && defaultCd <= PrivateLobby.MaxBackoffMs,
+            "default global cooldown violated bounds: " + defaultCd);
+
+        // baseBackoffMs exceeding MaxBackoffMs must still be capped by both MaxBackoffMs and < deadline/2.
+        Require(PrivateLobby.ComputeGlobalCooldownMs(5000, 100, 20000) == PrivateLobby.MaxBackoffMs,
+            "baseBackoffMs > MaxBackoffMs must cap at MaxBackoffMs (4000)");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(5000, 0, 6000) == 2999,
+            "baseBackoffMs > MaxBackoffMs with 6000ms deadline must cap at 2999ms");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(5000, 30000, 20000) == PrivateLobby.MaxBackoffMs,
+            "both large baseBackoffMs and peerBlockMs must cap at MaxBackoffMs (4000)");
+
+        // Boundaries around 2 * MaxBackoffMs = 8000ms.
+        Require(PrivateLobby.ComputeGlobalCooldownMs(250, 30000, 8000) == 3999,
+            "deadline=8000ms must cap strictly below 4000ms at 3999ms");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(250, 30000, 8001) == 4000,
+            "deadline=8001ms must cap at MaxBackoffMs=4000ms (< 4000.5)");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(250, 30000, 8002) == 4000,
+            "deadline=8002ms must cap at MaxBackoffMs=4000ms (< 4001.0)");
+
+        // Below-ceiling desired values and zero desired.
+        Require(PrivateLobby.ComputeGlobalCooldownMs(20, 180, 2000) == 180, "desired=180 below ceiling");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(180, 20, 2000) == 180, "baseBackoff=180 below ceiling");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(0, 0, 6000) == 0, "zero desired must yield 0");
+
+        // Short-deadline boundary: deadlines <= 2ms cannot hold a positive cooldown strictly below half.
+        Require(PrivateLobby.ComputeGlobalCooldownMs(250, 30000, 5) == 2, "deadline=5ms must yield 2ms");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(250, 30000, 4) == 1, "deadline=4ms must yield 1ms");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(250, 30000, 3) == 1, "deadline=3ms must yield 1ms");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(250, 30000, 2) == 0, "deadline=2ms must yield 0 (disabled)");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(250, 30000, 1) == 0, "deadline=1ms must yield 0 (disabled)");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(250, 30000, 0) == 0, "deadline=0ms must yield 0");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(250, 30000, -10) == 0, "negative deadline must yield 0");
+
+        // Overflow / negative safety.
+        Require(PrivateLobby.ComputeGlobalCooldownMs(int.MaxValue, int.MaxValue, int.MaxValue) == PrivateLobby.MaxBackoffMs,
+            "int.MaxValue inputs must cap cleanly at MaxBackoffMs without overflow");
+        Require(PrivateLobby.ComputeGlobalCooldownMs(-5, -10, 6000) == 0, "negative desired inputs must yield 0");
+
+        byte[] map = MakeMapHash(131);
+
+        // 2. Live burst with default deadline (6000ms), default baseBackoffMs (250ms), default peerBlockMs (30000ms).
+        using (var hostDefault = new PrivateLobby(
+            true, "127.0.0.1", "", map, 0,
+            PrivateLobby.DefaultMaxFailedHandshakes,
+            PrivateLobby.DefaultBaseBackoffMs,
+            PrivateLobby.DefaultPeerBlockMs,
+            PrivateLobby.DefaultHandshakeDeadlineMs,
+            2, PrivateLobby.DefaultGlobalBurstWindowMs))
+        {
+            Require(hostDefault.GlobalCooldownDurationMs == 2999,
+                "default-settings host GlobalCooldownDurationMs must be 2999");
+            hostDefault.Begin();
+            Require(hostDefault.WaitUntilListening(3000), "default-ceiling host did not bind");
+            for (int i = 0; i < 2; i++)
+            {
+                using (var bad = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0." + (50 + i)), 0)))
+                {
+                    bad.Connect(IPAddress.Loopback, hostDefault.BoundPort);
+                    bad.Close();
+                }
+            }
+            WaitUntil(delegate { return hostDefault.GlobalCooldownTriggers >= 1; }, 2000,
+                "default-settings host did not trigger global cooldown");
+            long rem = hostDefault.GlobalCooldownRemainingMs;
+            Require(rem > 0 && rem <= 2999 && 2L * rem < PrivateLobby.DefaultHandshakeDeadlineMs && rem <= PrivateLobby.MaxBackoffMs,
+                "default-settings host active cooldown violated ceiling (remaining=" + rem + "ms)");
+        }
+
+        // 3. Live burst with baseBackoffMs=5000 (> MaxBackoffMs) and handshakeDeadlineMs=20000 -> capped at MaxBackoffMs (4000ms).
+        using (var hostMaxBackoff = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 5000, 100, 20000, 2, 10000))
+        {
+            Require(hostMaxBackoff.GlobalCooldownDurationMs == PrivateLobby.MaxBackoffMs,
+                "host with baseBackoffMs=5000 must cap GlobalCooldownDurationMs at MaxBackoffMs (4000)");
+            hostMaxBackoff.Begin();
+            Require(hostMaxBackoff.WaitUntilListening(3000), "max-backoff-ceiling host did not bind");
+            for (int i = 0; i < 2; i++)
+            {
+                using (var bad = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0." + (52 + i)), 0)))
+                {
+                    bad.Connect(IPAddress.Loopback, hostMaxBackoff.BoundPort);
+                    bad.Close();
+                }
+            }
+            WaitUntil(delegate { return hostMaxBackoff.GlobalCooldownTriggers >= 1; }, 2000,
+                "max-backoff-ceiling host did not trigger global cooldown");
+            long rem = hostMaxBackoff.GlobalCooldownRemainingMs;
+            Require(rem > 2500 && rem <= PrivateLobby.MaxBackoffMs,
+                "baseBackoffMs=5000 host cooldown must cap at MaxBackoffMs=4000 (remaining=" + rem + "ms)");
+        }
+
+        // 4. Live burst with handshakeDeadlineMs=2 -> too short for positive cooldown strictly below half, so global cooldown is skipped.
+        using (var hostShort = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 250, 30000, 2, 2, 10000))
+        {
+            Require(hostShort.GlobalCooldownDurationMs == 0,
+                "short-deadline (2ms) host GlobalCooldownDurationMs must be 0");
+            hostShort.Begin();
+            Require(hostShort.WaitUntilListening(3000), "short-deadline host did not bind");
+            for (int i = 0; i < 2; i++)
+            {
+                using (var bad = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0." + (54 + i)), 0)))
+                {
+                    bad.Connect(IPAddress.Loopback, hostShort.BoundPort);
+                    bad.Close();
+                }
+            }
+            WaitUntil(delegate { return hostShort.FailedHandshakes >= 2; }, 2000,
+                "short-deadline host did not record 2 failed handshakes");
+            Require(hostShort.GlobalCooldownTriggers == 0 && !hostShort.IsGlobalCooldownActive && hostShort.GlobalCooldownRemainingMs == 0,
+                "short-deadline (2ms) host must NOT arm global cooldown (triggers=" + hostShort.GlobalCooldownTriggers + ")");
+        }
+    }
+
     private static void TestGlobalBurstWindowSpacedVsBurstAndRecovery()
     {
         byte[] map = MakeMapHash(127);
@@ -1349,22 +1470,36 @@ internal static class PrivateLobbyHardeningChecks
             }
         }
 
-        // 2. Listener already blocked in AcceptTcpClient when global cooldown triggers:
-        //    a clean valid guest accepted during cooldown must wait out cooldown and succeed (not be closed).
-        using (var host2 = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 180, 2000, 2, 500))
+        // 2. Listener already past WaitForGlobalCooldown (synchronized at AcceptTcpClient entry) when global cooldown triggers:
+        //    deterministically prove the clean valid guest enters WaitAndAdmitHostClient WHILE cooldown is active,
+        //    waits out the bounded cooldown, and succeeds with zero rate-limit rejections.
+        using (var host2 = new PrivateLobby(true, "127.0.0.1", "", map, 0, 5, 20, 450, 2000, 2, 2000))
+        using (var acceptReadyForThird = new ManualResetEvent(false))
+        using (var releaseThirdAccept = new ManualResetEvent(false))
         {
+            Require(host2.GlobalCooldownDurationMs == 450, "expected 450ms bounded cooldown for synchronized test");
+            int acceptCalls = 0;
+            host2.BeforeAcceptTcpClient = delegate
+            {
+                if (Interlocked.Increment(ref acceptCalls) == 3)
+                {
+                    acceptReadyForThird.Set();
+                    releaseThirdAccept.WaitOne(4000);
+                }
+            };
             host2.Begin();
             Require(host2.WaitUntilListening(3000), "in-accept-cooldown host did not bind");
             int port = host2.BoundPort;
 
-            // Connect 2 clients that hold open briefly so the accept loop is already back inside AcceptTcpClient when both drop.
             var cA = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.40"), 0));
             var cB = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.41"), 0));
             try
             {
                 cA.Connect(IPAddress.Loopback, port);
                 cB.Connect(IPAddress.Loopback, port);
-                Thread.Sleep(50);
+                // Synchronously confirm the accept loop accepted both peers and already passed WaitForGlobalCooldown() for accept #3.
+                Require(acceptReadyForThird.WaitOne(3000),
+                    "host accept loop did not reach synchronized 3rd AcceptTcpClient entry");
             }
             finally
             {
@@ -1372,21 +1507,100 @@ internal static class PrivateLobbyHardeningChecks
                 cB.Close();
             }
 
-            WaitUntil(delegate { return host2.GlobalCooldownTriggers >= 1; }, 2000, "in-accept global cooldown triggered");
-            Require(host2.IsGlobalCooldownActive, "in-accept global cooldown must be active before valid guest connects");
-
-            using (var guest = new PrivateLobby(false, "127.0.0.1", host2.Code, map, port, 5, 20, 180, 2000, 2, 500))
+            try
             {
-                guest.Begin();
-                WaitUntil(delegate { return host2.Ready && guest.Ready; }, 3000, "in-accept guest recovered through cooldown");
-                Require(host2.RejectedByRateLimit == 0,
-                    "clean guest arriving while AcceptTcpClient is blocked must NOT be rejected by global cooldown");
-                using (var hw = host2.Take())
-                using (var gw = guest.Take())
+                WaitUntil(delegate { return host2.GlobalCooldownTriggers >= 1; }, 2000,
+                    "synchronized in-accept global cooldown triggered");
+                Require(host2.IsGlobalCooldownActive && host2.GlobalCooldownRemainingMs > 0,
+                    "global cooldown must be active before releasing synchronized AcceptTcpClient");
+                Require(host2.AdmissionsDuringGlobalCooldown == 0,
+                    "no peer should have entered in-cooldown admission before clean guest arrives");
+
+                using (var guest = new PrivateLobby(false, "127.0.0.1", host2.Code, map, port, 5, 20, 450, 2000, 2, 2000))
                 {
-                    Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
-                        "in-accept recovered guest must get authenticated wire");
+                    guest.Begin();
+                    releaseThirdAccept.Set();
+
+                    WaitUntil(delegate { return host2.AdmissionsDuringGlobalCooldown >= 1; }, 2000,
+                        "clean guest did not enter WaitAndAdmitHostClient while global cooldown was active");
+                    Require(host2.AdmissionsDuringGlobalCooldown == 1,
+                        "expected exactly 1 clean admission during active cooldown (got " + host2.AdmissionsDuringGlobalCooldown + ")");
+
+                    WaitUntil(delegate { return host2.Ready && guest.Ready; }, 3000,
+                        "in-accept guest did not complete handshake after cooldown recovery");
+                    Require(host2.RejectedByRateLimit == 0,
+                        "clean guest arriving during active cooldown must NOT be rejected by rate limit");
+                    using (var hw = host2.Take())
+                    using (var gw = guest.Take())
+                    {
+                        Require(hw != null && gw != null && hw.IsAuthenticated && gw.IsAuthenticated,
+                            "in-accept recovered guest must get authenticated wire");
+                        byte[] payload = Encoding.ASCII.GetBytes("in-cooldown-admitted-ok");
+                        hw.WriteBlock(payload);
+                        hw.Output.Flush();
+                        Require(BytesEqual(gw.ReadBlock(), payload), "in-cooldown recovered guest wire roundtrip failed");
+                    }
                 }
+            }
+            finally
+            {
+                releaseThirdAccept.Set();
+            }
+        }
+
+        // 3. Synchronized check that an already-throttled IP accepted during an active global cooldown
+        //    is rejected immediately without entering the clean-peer cooldown wait path.
+        using (var host3 = new PrivateLobby(true, "127.0.0.1", "", map, 0, 1, 20, 600, 2000, 2, 2000))
+        using (var acceptReadyForThird = new ManualResetEvent(false))
+        using (var releaseThirdAccept = new ManualResetEvent(false))
+        {
+            int acceptCalls = 0;
+            host3.BeforeAcceptTcpClient = delegate
+            {
+                if (Interlocked.Increment(ref acceptCalls) == 3)
+                {
+                    acceptReadyForThird.Set();
+                    releaseThirdAccept.WaitOne(4000);
+                }
+            };
+            host3.Begin();
+            Require(host3.WaitUntilListening(3000), "throttled-in-cooldown host did not bind");
+            int port = host3.BoundPort;
+
+            var cA = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.44"), 0));
+            var cB = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.45"), 0));
+            try
+            {
+                cA.Connect(IPAddress.Loopback, port);
+                cB.Connect(IPAddress.Loopback, port);
+                Require(acceptReadyForThird.WaitOne(3000),
+                    "throttled-in-cooldown host did not reach 3rd AcceptTcpClient entry");
+            }
+            finally
+            {
+                cA.Close();
+                cB.Close();
+            }
+
+            try
+            {
+                WaitUntil(delegate { return host3.GlobalCooldownTriggers >= 1; }, 2000,
+                    "throttled-in-cooldown global cooldown triggered");
+                Require(host3.IsGlobalCooldownActive, "global cooldown must be active before throttled peer connects");
+
+                using (var throttled = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.44"), 0)))
+                {
+                    throttled.Connect(IPAddress.Loopback, port);
+                    releaseThirdAccept.Set();
+                    WaitUntil(delegate { return host3.RejectedByRateLimit == 1; }, 2000,
+                        "already-throttled peer accepted during active cooldown was not rejected");
+                    Require(host3.AdmissionsDuringGlobalCooldown == 0,
+                        "throttled peer must be rejected before entering clean-peer cooldown wait");
+                }
+            }
+            finally
+            {
+                releaseThirdAccept.Set();
             }
         }
     }
@@ -1402,8 +1616,9 @@ internal static class PrivateLobbyHardeningChecks
         TestConcurrentStallingPeerDoesNotBlockInvitedPeer();
         TestPerIpQuarantinePreservesInvitedPeerAndRecovers();
         TestConcurrentValidJoinsSelectExactlyOne();
+        TestGlobalCooldownCeilingAndBoundaries();
         TestGlobalBurstWindowSpacedVsBurstAndRecovery();
-        Console.WriteLine("PASS: PrivateLobby constant-time check, CSPRNG secret, bind address, overall deadline, concurrent reservation/availability, expiring burst recovery, per-IP quarantine/recovery, mutual auth, and HMAC OrderBatch framing verified.");
+        Console.WriteLine("PASS: PrivateLobby constant-time check, CSPRNG secret, bind address, overall deadline, concurrent reservation/availability, cooldown ceiling/boundaries, expiring burst recovery, per-IP quarantine/recovery, mutual auth, and HMAC OrderBatch framing verified.");
         return 0;
     }
 }
