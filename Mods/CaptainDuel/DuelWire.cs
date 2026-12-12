@@ -9,7 +9,7 @@ using E=EngineInterface;
 // Host, helper and installer all consume this package version.
 internal static class CaptainRelease
 {
-    internal const string PackageVersion = "2.4.4";
+    internal const string PackageVersion = "2.4.5";
     internal const string FileVersion = PackageVersion + ".0";
 
     internal static void RequireMatchingHelper(string path)

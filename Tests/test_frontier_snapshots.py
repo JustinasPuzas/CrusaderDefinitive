@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Tools.FrontierSnapshots import snapshot
-from Shared.game import find_game, GAME_NAME
+from Shared.game import find_game, GAME_NAME, NO_WINDOW
 
 
 def sha(path):
@@ -197,31 +197,46 @@ class SnapshotTest(unittest.TestCase):
             report.update(schemaVersion=3, recordingSeat=1, battlefieldSeat=1, clockMap=[[101, 102]],
                           tactical={"chunks": [dict(tick=102, units=troops, samples=[])]})
             report["frames"][0]["troops"] = troops
-            report["frames"][-1]["troops"] = [troops[0]]
+            report["frames"][-1]["troops"] = [troops[0]] if lord_survives else []
+            report["scores"][0]["alive"] = lord_survives
             write(path, report)
 
         self.launch.side_effect = late_casualty
-        out = self.root / "results"
-        self.resume(out=out)
-        row = json.loads((out / "comparison.json").read_text())["iterations"][0]
-        # Exercise the generated viewer's clock conversion, tactical cache and frame selection.
+        # Run the generated Theater model and map selector with a controllable scrub clock.
         script = r"""
 const html = require('fs').readFileSync(process.argv[1], 'utf8');
-const payload = JSON.parse(html.split('<script id="data" type="application/json">')[1].split('</script>')[0]);
-const source = html.slice(html.indexOf('const byTick='), html.indexOf('function readPayload('))
-             + html.slice(html.indexOf('let unitCache='), html.indexOf('function draw('));
-const view = new Function('payload', source + [
-  'const model=prepareReplay([payload]),match=model.match,frames=match.frames;',
-  'let tick; const clockTick=()=>tick;',
-  'return t=>{tick=t;const f=displayedFrame();',
-  'return [f.unitTick,f.troops.filter(u=>u[0]===1 && u[1]!==55).length];};'
-].join('\n'))(payload);
-console.log(JSON.stringify([view(120),view(121),view(120)]));
+const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const modelCode = source.split('function mountReplay(')[0];
+const selector = source.match(/^function displayedFrame\(\)\{[\s\S]*?^\}/m)[0];
+const probe = new Function('html', modelCode + `
+  const model = prepareReplay(recordsIn(readPayload(html)));
+  const frames = model.match.frames, unitsAt = tacticalReader(model);
+  let tick;
+  const clockTick = () => tick;
+  ${selector}
+  const scrub = [120, 121, 120].map(t => {
+    tick = t;
+    const frame = displayedFrame();
+    return [frame.unitTick, frame.troops.filter(([seat,type]) => seat === 1 && type !== 55).length,
+            frame.troops.length];
+  });
+  return {scrub, army: armyHistory(model, [1]).get(1).at(-1)};
+`);
+console.log(JSON.stringify(probe(html)));
 """
-        result = run_viewer(["node", "-e", script, str(out / row["replay"])],
-                            capture_output=True, text=True, check=True, timeout=10)
-        self.assertEqual(row["seats"][0]["troops"], 0)
-        self.assertEqual(json.loads(result.stdout), [[102, 1], [row["finalClock"], 0], [102, 1]])
+        for lord_survives in (True, False):
+            with self.subTest(lord_survives=lord_survives):
+                out = self.root / ("lord" if lord_survives else "empty")
+                self.resume(out=out)
+                row = json.loads((out / "comparison.json").read_text())["iterations"][0]
+                result = run_viewer(["node", "-e", script, str(out / row["replay"])],
+                                    capture_output=True, encoding="utf-8", timeout=10, creationflags=NO_WINDOW)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                view = json.loads(result.stdout)
+                self.assertEqual(row["finalClock"], 121)
+                self.assertEqual(row["seats"][0]["troops"], 0)
+                self.assertEqual(view["scrub"], [[102, 1, 3], [121, 0, int(lord_survives)], [102, 1, 3]])
+                self.assertEqual(view["army"], {"tick": 121, "v": row["seats"][0]["troops"]})
 
     def test_rejects_bad_caps_busy_or_expired_reservations_and_nested_output(self):
         self.capture()

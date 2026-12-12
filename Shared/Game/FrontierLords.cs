@@ -15,11 +15,21 @@ namespace Crusader.Game
         public static readonly IList<string> Names=Array.AsReadOnly(roster.Keys.ToArray());
         public static Specialty Role(string name) {return roster[name];}
 
+        internal static string RulesPathOverride = null;
+
         public static string ReadRules()
         {
-            string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CrusaderCaptain","frontier-teams.ini");
-            if(!File.Exists(path)) return "";
+            string path=!String.IsNullOrEmpty(RulesPathOverride)
+                ? RulesPathOverride
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "CrusaderCaptain","frontier-teams.ini");
+            return ReadRules(path,Environment.GetEnvironmentVariable("FRONTIER_TEAM_RULES"));
+        }
+
+        internal static string ReadRules(string path,string envOverride)
+        {
+            if(!String.IsNullOrWhiteSpace(envOverride)) return envOverride;
+            if(String.IsNullOrEmpty(path) || !File.Exists(path)) return "";
             try {return File.ReadAllText(path);}
             catch(IOException) {return "";}
             catch(UnauthorizedAccessException) {return "";}
@@ -64,8 +74,8 @@ namespace Crusader.Game
 
             public string Adviser(int team,int leader)
             {
-                string mode=Value("seat."+leader,Value("team."+team,Value("default","both")));
-                return new[]{"both","luna","terra","local"}.Contains(mode) ? mode : "both";
+                string mode=Value("seat."+leader,Value("team."+team,Value("default","local")));
+                return new[]{"both","luna","terra","local"}.Contains(mode) ? mode : "local";
             }
         }
     }
