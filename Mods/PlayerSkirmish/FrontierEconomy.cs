@@ -201,7 +201,8 @@ public sealed unsafe partial class Captain
 
     private int SurplusFood(E.PlayStateReturnData* hud)
     {
-        int foodFloor=Math.Max(specialty==FrontierLords.Specialty.Food ? 120 : 80,hud->population);
+        int baseTarget=specialty==FrontierLords.Specialty.Food ? 120 : 80;
+        int foodFloor=Math.Max(FrontierBreadTarget(frontierName,baseTarget,hud->population),hud->population);
         if(frontierThreat>=5)foodFloor+=Math.Max(20,hud->population/3);
         int request=0,best=0,surplus=0;
         for(int good=10;good<=13;good++)request+=marketRequests[good];
@@ -415,12 +416,23 @@ public sealed unsafe partial class Captain
         return peaceful && lord=="The Copper Rider" ? Math.Max(foodTarget,population) : 35;
     }
 
+    private static int FrontierBreadTarget(string lord,int foodTarget,int population)
+    {
+        return lord=="The Copper Rider" ? Math.Max(foodTarget,population+5) : foodTarget;
+    }
+
     private static int FrontierBreadBudget(string lord,int food,int population)
     {
         // Keep Copper's operating bread buffer slightly above population so a long haul
-        // gap cannot pin stock at 40..44 below FrontierFoodServed's population floor.
+        // gap cannot pin stock below FrontierFoodServed's population floor at any town size.
         int buffer=lord=="The Copper Rider" ? Math.Max(40,population+5) : 40;
         return food<20 ? 40 : food<buffer ? 200 : 2200;
+    }
+
+    private static bool ShouldBuyFrontierBread(string lord,bool missingGranary,int food,int foodTarget,int population,int gold)
+    {
+        return !missingGranary && food<FrontierBreadTarget(lord,foodTarget,population) &&
+            gold>FrontierBreadBudget(lord,food,population);
     }
 
     private bool RunFrontierEconomy(int tick,E.PlayStateReturnData* hud)
@@ -462,8 +474,8 @@ public sealed unsafe partial class Captain
         }
         if(hud->resources[(int)Goods.STORED_RAW_HOPS]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
         if(hud->resources[(int)Goods.STORED_PITCH_RAW]>0) playerOrders.Sell(Goods.STORED_PITCH_RAW);
-        int breadBudget=FrontierBreadBudget(frontierName,hud->total_food,hud->population);
-        if(!missingGranary && hud->total_food<foodTarget && gold>breadBudget) playerOrders.Buy(Goods.STORED_FOOD_BREAD);
+        if(ShouldBuyFrontierBread(frontierName,missingGranary,hud->total_food,foodTarget,hud->population,gold))
+            playerOrders.Buy(Goods.STORED_FOOD_BREAD);
 
         // A working mill can turn one grain shipment into several batches
         // of bread. Fund one batch at a time before the remaining flour runs out.

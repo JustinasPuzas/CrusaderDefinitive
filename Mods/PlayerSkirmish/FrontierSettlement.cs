@@ -24,6 +24,8 @@ public sealed unsafe partial class Captain
         public bool InitialRecruit, CopperOrchard, CopperInn;
         public HashSet<uint> Existing;
 
+        public bool AcceptsRawFailure { get { return InitialRecruit || CopperOrchard || CopperInn; } }
+
         public bool Matches(Building building, int type)
         {
             return building.Type == type && !Existing.Contains(building.Serial) &&
@@ -50,12 +52,12 @@ public sealed unsafe partial class Captain
                 if (request.CopperInn)
                     innTimeouts[OrchardCell(request.X,request.Y)] = hud->game_time;
                 EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +
-                    (request.InitialRecruit || request.CopperOrchard || request.CopperInn ? " after raw status " + request.RawStatus : ""));
+                    (request.AcceptsRawFailure ? " after raw status " + request.RawStatus : ""));
             } else {
                 estateRetries.Remove(type);
                 Log(tick,"Estate seat "+seat+" observed "+request.Name+" at native "+hud->game_time+
                     " for "+request.X+","+request.Y+" as structure "+built.Id+" serial "+built.Serial+
-                    (request.InitialRecruit || request.CopperOrchard || request.CopperInn ? ", submitted raw status " + request.RawStatus : "") + ".");
+                    (request.AcceptsRawFailure ? ", submitted raw status " + request.RawStatus : "") + ".");
             }
         }
         if (hud->game_time >= nextWildlifeSurvey) {

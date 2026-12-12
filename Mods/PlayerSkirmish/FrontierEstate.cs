@@ -15,7 +15,7 @@ public sealed unsafe partial class Captain
     private readonly TimberImport timberImport = new TimberImport();
     private const int OrchardOriginOffset = 5, OrchardWidth = 3, OrchardPlotWidth = 10, OrchardMinOasisTiles = 50;
     private const int OrchardLogicOpen = 0x8000, OrchardLogicAllowed = 0xB000;
-    private const int OrchardGrassMask = 0x91, OrchardOasisMask = 0x90;
+    private const int OrchardGrassEdge = 0x01, OrchardLushGrass = 0x10, OrchardOasisGrass = 0x80;
     private const int InnFootprintRadius = 2, InnLogicAllowed = 0xA000;
     private readonly Dictionary<int,int> orchardTimeouts = new Dictionary<int,int>();
     private readonly Dictionary<int,int> innTimeouts = new Dictionary<int,int>();
@@ -52,39 +52,55 @@ public sealed unsafe partial class Captain
     {
         x=y=0;
         reason=null;
+        Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py);
+        Func<int,int,bool> allowed=(px,py)=>{
+            int lx=px, ly=py, ox=px-OrchardOriginOffset, oy=py-OrchardOriginOffset;
+            return !FrontierMineralReserved(plan.Type,px,py) && !FrontierMineralReserved(plan.Type,ox+1,oy+1) &&
+                LayerPlacement(plan,world,ref lx,ref ly) && LayerPlacement(plan,world,ref ox,ref oy);
+        };
+        int distance;
+        if(!SelectCopperOrchardSite(home,plan.Radius,own,world,closedWorkerGates.Keys,orchardTimeouts,
+            Terrain,reserved,allowed,out x,out y,out distance))return false;
+        int site=OrchardCell(x,y);
+        reason="fertile clear orchard footprint with a worker-linked granary approach of "+distance+" ground steps";
+        if(orchardTimeouts.ContainsKey(site))reason+=", oldest timeout among eligible cursors";
+        return true;
+    }
+
+    private static bool SelectCopperOrchardSite(Building keep,int radius,List<Building> own,List<Building> world,
+        IEnumerable<int> closedGates,Dictionary<int,int> timeouts,Func<int,int,E.LogicDebugInfo> terrain,
+        Func<int,int,bool> reserved,Func<int,int,bool> allowed,out int x,out int y,out int distance)
+    {
+        x=y=distance=0;
+        if(keep==null)return false;
         var granaries=own.Where(b=>b.Type==19).ToList();
         if(granaries.Count==0)return false;
-        Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py);
         var tiles=new Dictionary<int,E.LogicDebugInfo>();
         Func<int,int,E.LogicDebugInfo> read=(px,py)=>{
             int cell=OrchardCell(px,py);
             E.LogicDebugInfo tile;
-            if(!tiles.TryGetValue(cell,out tile))tiles[cell]=tile=Terrain(px,py);
+            if(!tiles.TryGetValue(cell,out tile))tiles[cell]=tile=terrain(px,py);
             return tile;
         };
+        HashSet<int> openGates, camps;
+        WorkerRoutePassages(keep,world,closedGates,out openGates,out camps);
         var exits=new Dictionary<int,int>();
-        for(int px=Math.Max(0,home.X-plan.Radius);px<=Math.Min(GameWorld.NativeWidth-1,home.X+plan.Radius);px++) {
-            for(int py=Math.Max(0,home.Y-plan.Radius);py<=Math.Min(GameWorld.NativeWidth-1,home.Y+plan.Radius);py++) {
-                int cell=OrchardCell(px,py), lx=px, ly=py;
+        for(int px=Math.Max(0,keep.X-radius);px<=Math.Min(GameWorld.NativeWidth-1,keep.X+radius);px++) {
+            for(int py=Math.Max(0,keep.Y-radius);py<=Math.Min(GameWorld.NativeWidth-1,keep.Y+radius);py++) {
+                int cell=OrchardCell(px,py);
                 var tile=read(px,py);
-                if(!OrchardPlotTile(tile) ||
-                    !OrchardFootprintClear(px,py,read,reserved) || !LayerPlacement(plan,world,ref lx,ref ly))continue;
-                int ox=px-OrchardOriginOffset, oy=py-OrchardOriginOffset;
-                string estateReason;
-                if(FrontierMineralReserved(plan.Type,px,py) || FrontierMineralReserved(plan.Type,ox+1,oy+1) ||
-                    !LayerPlacement(plan,world,ref ox,ref oy) || !EstatePlacement(plan,own,world,px,py,tile,out estateReason))continue;
-                foreach(int exit in OrchardExits(px,py,read))AddOrchardExit(exits,exit,cell,orchardTimeouts,read);
+                if(tile.town_oasis<=0 || !OrchardPlotTile(tile) ||
+                    !OrchardFootprintClear(px,py,read,reserved) || !WithinKeepEstate(keep,world,px,py) ||
+                    allowed!=null && !allowed(px,py))continue;
+                foreach(int exit in OrchardExits(px,py,read,openGates,camps))AddOrchardExit(exits,exit,cell,timeouts,read);
             }
         }
-        int distance;
-        // Search the native ground links once, from the granary. The verified
-        // Crater Lake delivery crosses a ridge via a detour outside the build estate.
-        int site=FindLinkedOrchard(home.X,home.Y,plan.Radius+90,granaries,exits,orchardTimeouts,read,out distance);
+        // Qualify granary approaches by the keep's connected worker ingress, then measure
+        // the shortest reciprocal ground route (including open gatehouses and legal detours).
+        int site=FindLinkedOrchard(keep,radius+90,granaries,world,closedGates,exits,timeouts,read,out distance);
         if(site<0)return false;
         x=site/GameWorld.NativeWidth;
         y=site%GameWorld.NativeWidth;
-        reason="fertile clear orchard footprint with a linked granary approach of "+distance+" ground steps";
-        if(orchardTimeouts.ContainsKey(site))reason+=", oldest timeout among eligible cursors";
         return true;
     }
 
@@ -100,21 +116,47 @@ public sealed unsafe partial class Captain
             (tile.logic_layer&(PlannedMoatFlag|MoatFlag))==0;
     }
 
+    private static void WorkerRoutePassages(Building keep,IList<Building> world,IEnumerable<int> closedGates,
+        out HashSet<int> openGates,out HashSet<int> camps)
+    {
+        var closed=new HashSet<int>(closedGates ?? Enumerable.Empty<int>());
+        openGates=new HashSet<int>(world.Where(b=>b.Owner==keep.Owner && TeamEnclosure.Gate(b.Type) &&
+            !closed.Contains(b.Id)).Select(b=>b.Id));
+        camps=new HashSet<int>(world.Where(b=>b.Owner==keep.Owner && b.Type==55 &&
+            SupportDistance(b.X,b.Y,keep.X+3,keep.Y+3)<=12).Select(b=>b.Id));
+    }
+
+    private static bool OrchardWalkable(E.LogicDebugInfo tile,HashSet<int> openGates,HashSet<int> camps)
+    {
+        if(tile.path_connection_layer<=0 || tile.path_linkage_layer<=0 ||
+            (tile.logic_layer&(PlannedMoatFlag|MoatFlag))!=0 || EstateTree(tile))return false;
+        if(openGates.Contains(tile.structure_layer))return true;
+        return (tile.structure_layer==0 || camps.Contains(tile.structure_layer)) &&
+            tile.height_layer==tile.default_height_layer && !TeamEnclosure.Wall(tile);
+    }
+
+    private static bool OrchardOasisTile(int ground)
+    {
+        return ground==OrchardLushGrass || ground==OrchardOasisGrass;
+    }
+
     private static bool OrchardPlotTile(E.LogicDebugInfo tile)
     {
         int ground = tile.logic2_layer & 0xFF;
-        return OrchardLevelGround(tile) && tile.town_oasis > 0 && tile.occupancy_layer == 0 &&
+        return OrchardLevelGround(tile) && tile.occupancy_layer == 0 &&
             (tile.logic_layer & OrchardLogicOpen) != 0 && (tile.logic_layer & ~OrchardLogicAllowed) == 0 &&
-            ground != 0 && (ground & ~OrchardGrassMask) == 0;
+            (ground == OrchardGrassEdge || OrchardOasisTile(ground));
     }
 
     private static bool OrchardFootprintClear(int x,int y,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved)
     {
         // Mapper 72 validates the full 10x10 plot anchored five tiles northwest of the cursor
         // (the 3x3 shed plus its eight orchard trees) without mutating native preview layers.
-        // Native placement clears trees/shrubs (0x1000/0x2000), rejects existing farm plots (0x0004),
-        // water/obstacles and height changes, requires every cell to be grass or oasis
-        // (logic2 in {0x01,0x10,0x80}) and at least 50 cells of fertile oasis (0x10/0x80).
+        // Native placement requires cursor town_oasis > 0, clears trees/shrubs (0x1000/0x2000),
+        // rejects existing farm plots (0x0004), water/obstacles and height changes, requires
+        // every cell's low byte to be exact grass/oasis (0x01, 0x10, 0x80) and >= 50 oasis cells
+        // (0x10 or 0x80). Individual edge cells with town_oasis == 0 are natively accepted.
+        if(!GameWorld.ContainsCoordinate(x,y) || read(x,y).town_oasis<=0)return false;
         int ox = x - OrchardOriginOffset, oy = y - OrchardOriginOffset;
         int baseHeight = -1, oasis = 0, remaining = OrchardPlotWidth * OrchardPlotWidth;
         for(int px=ox;px<ox+OrchardPlotWidth;px++)for(int py=oy;py<oy+OrchardPlotWidth;py++) {
@@ -124,7 +166,7 @@ public sealed unsafe partial class Captain
             if(!OrchardPlotTile(tile))return false;
             if(baseHeight<0)baseHeight=tile.height_layer;
             else if(tile.height_layer!=baseHeight)return false;
-            if((tile.logic2_layer & OrchardOasisMask)!=0)oasis++;
+            if(OrchardOasisTile(tile.logic2_layer & 0xFF))oasis++;
             if(oasis+remaining<OrchardMinOasisTiles)return false;
         }
         return oasis>=OrchardMinOasisTiles;
@@ -186,35 +228,110 @@ public sealed unsafe partial class Captain
         return true;
     }
 
-    private static IEnumerable<int> OrchardExits(int x,int y,Func<int,int,E.LogicDebugInfo> read)
+    private static IEnumerable<int> OrchardExits(int x,int y,Func<int,int,E.LogicDebugInfo> read,
+        HashSet<int> openGates=null,HashSet<int> camps=null)
     {
         int ox=x-OrchardOriginOffset, oy=y-OrchardOriginOffset;
         for(int px=ox-1;px<=ox+OrchardWidth;px++)for(int py=oy-1;py<=oy+OrchardWidth;py++) {
             bool outsideX=px<ox || px>=ox+OrchardWidth, outsideY=py<oy || py>=oy+OrchardWidth;
-            if(outsideX!=outsideY && GameWorld.ContainsCoordinate(px,py) && OrchardGround(read(px,py)))
-                yield return OrchardCell(px,py);
+            if(outsideX!=outsideY && GameWorld.ContainsCoordinate(px,py)) {
+                var tile=read(px,py);
+                if(openGates!=null && camps!=null ? OrchardWalkable(tile,openGates,camps) : OrchardGround(tile))
+                    yield return OrchardCell(px,py);
+            }
         }
     }
 
-    private static int FindLinkedOrchard(int x,int y,int radius,List<Building> granaries,Dictionary<int,int> exits,
-        Dictionary<int,int> timeouts,Func<int,int,E.LogicDebugInfo> read,out int distance)
+    private static HashSet<int> WorkerGroundComponent(Building keep,int radius,IList<Building> world,
+        HashSet<int> openGates,HashSet<int> camps,Func<int,int,E.LogicDebugInfo> read)
+    {
+        var component=new HashSet<int>();
+        if(keep==null)return component;
+        var body=new HashSet<int>();
+        for(int px=Math.Max(0,keep.X-2);px<=Math.Min(GameWorld.NativeWidth-1,keep.X+12);px++)
+            for(int py=Math.Max(0,keep.Y-2);py<=Math.Min(GameWorld.NativeWidth-1,keep.Y+12);py++)
+                if(read(px,py).structure_layer==keep.Id)body.Add(OrchardCell(px,py));
+        if(body.Count==0)return component;
+        var entries=new HashSet<int>(world.Where(b=>b.Owner==keep.Owner && b.Type>=71 && b.Type<=73 &&
+            SupportDistance(b.X,b.Y,keep.X+3,keep.Y+3)<=10).Select(b=>b.Id));
+        var attachedEntries=new HashSet<int>();
+        foreach(int cell in body) {
+            int cx=cell/GameWorld.NativeWidth, cy=cell%GameWorld.NativeWidth;
+            foreach(var step in OrchardSteps) {
+                int nx=cx+step[0], ny=cy+step[1];
+                if(GameWorld.ContainsCoordinate(nx,ny) && entries.Contains(read(nx,ny).structure_layer))
+                    attachedEntries.Add(read(nx,ny).structure_layer);
+            }
+        }
+        var queue=new Queue<int>();
+        for(int px=Math.Max(0,keep.X-3);px<=Math.Min(GameWorld.NativeWidth-1,keep.X+13);px++) {
+            for(int py=Math.Max(0,keep.Y-3);py<=Math.Min(GameWorld.NativeWidth-1,keep.Y+13);py++) {
+                var via=read(px,py);
+                bool floor=body.Contains(OrchardCell(px,py)) && via.height_layer==via.default_height_layer;
+                bool door=attachedEntries.Contains(via.structure_layer);
+                if((!floor && !door) || via.path_connection_layer<=0 ||
+                    (via.logic_layer&(PlannedMoatFlag|MoatFlag))!=0)continue;
+                foreach(var step in OrchardSteps) {
+                    int nx=px+step[0], ny=py+step[1];
+                    if(!GameWorld.ContainsCoordinate(nx,ny) || SupportDistance(keep.X,keep.Y,nx,ny)>radius)continue;
+                    var ground=read(nx,ny);
+                    if(!OrchardWalkable(ground,openGates,camps) || openGates.Contains(ground.structure_layer))continue;
+                    if((via.path_linkage_layer&step[2])==0 || (ground.path_linkage_layer&step[3])==0)continue;
+                    int next=OrchardCell(nx,ny);
+                    if(component.Add(next))queue.Enqueue(next);
+                }
+            }
+        }
+        while(queue.Count>0) {
+            int current=queue.Dequeue();
+            int px=current/GameWorld.NativeWidth, py=current%GameWorld.NativeWidth;
+            var tile=read(px,py);
+            foreach(var step in OrchardSteps) {
+                int nx=px+step[0], ny=py+step[1];
+                if(!GameWorld.ContainsCoordinate(nx,ny) || SupportDistance(keep.X,keep.Y,nx,ny)>radius)continue;
+                int next=OrchardCell(nx,ny);
+                if(component.Contains(next) || (tile.path_linkage_layer&step[2])==0)continue;
+                var neighbor=read(nx,ny);
+                if((neighbor.path_linkage_layer&step[3])==0 || !OrchardWalkable(neighbor,openGates,camps))continue;
+                component.Add(next);
+                queue.Enqueue(next);
+            }
+        }
+        return component;
+    }
+
+    private static int FindLinkedOrchard(Building keep,int radius,List<Building> granaries,IList<Building> world,
+        IEnumerable<int> closedGates,Dictionary<int,int> exits,Dictionary<int,int> timeouts,
+        Func<int,int,E.LogicDebugInfo> read,out int distance)
     {
         distance=0;
-        if(exits.Count==0)return -1;
+        if(exits.Count==0 || keep==null)return -1;
+        HashSet<int> openGates, camps;
+        WorkerRoutePassages(keep,world,closedGates,out openGates,out camps);
+        var workerGround=WorkerGroundComponent(keep,radius,world,openGates,camps,read);
+        if(workerGround.Count==0)return -1;
         var reached=new Dictionary<int,int>();
         var queue=new Queue<int>();
         Action<int,int,int> add=(px,py,steps)=>{
-            if(!GameWorld.ContainsCoordinate(px,py) || SupportDistance(x,y,px,py)>radius)return;
+            if(!GameWorld.ContainsCoordinate(px,py) || SupportDistance(keep.X,keep.Y,px,py)>radius)return;
             int cell=OrchardCell(px,py);
-            if(reached.ContainsKey(cell) || !OrchardGround(read(px,py)))return;
+            if(reached.ContainsKey(cell) || !workerGround.Contains(cell))return;
             reached.Add(cell,steps);
             queue.Enqueue(cell);
         };
         foreach(var granary in granaries) {
             for(int px=Math.Max(0,granary.X-1);px<=Math.Min(GameWorld.NativeWidth-1,granary.X+8);px++) {
                 for(int py=Math.Max(0,granary.Y-1);py<=Math.Min(GameWorld.NativeWidth-1,granary.Y+8);py++) {
-                    if(read(px,py).structure_layer!=granary.Id)continue;
-                    foreach(var step in OrchardSteps)add(px+step[0],py+step[1],0);
+                    var granaryTile=read(px,py);
+                    if(granaryTile.structure_layer!=granary.Id)continue;
+                    foreach(var step in OrchardSteps) {
+                        int nx=px+step[0], ny=py+step[1];
+                        if(!GameWorld.ContainsCoordinate(nx,ny))continue;
+                        if(granaryTile.path_linkage_layer!=0 &&
+                            ((granaryTile.path_linkage_layer&step[2])==0 || (read(nx,ny).path_linkage_layer&step[3])==0))
+                            continue;
+                        add(nx,ny,0);
+                    }
                 }
             }
         }
@@ -281,11 +398,18 @@ public sealed unsafe partial class Captain
 
     private bool FrontierFoodServed(E.PlayStateReturnData* hud)
     {
-        if (workforce.FoodStaffed)
-            return foodOutput.Delivered && (!foodOutput.Stalled(hud->game_time) || hud->total_food >= Math.Max(25,hud->population));
-        return Count(counts,26)>0 && Count(counts,19)>0 &&
-            WorkforceBudget.PaidSupply(hud->game_time,previousFoodBuy,lastFoodBuy,hud->gold,
-                hud->total_food,Math.Max(25,hud->population));
+        return FoodSupplyServed(workforce.FoodStaffed,foodOutput.Delivered,foodOutput.Stalled(hud->game_time),
+            Count(counts,26)>0 && Count(counts,19)>0,hud->game_time,previousFoodBuy,lastFoodBuy,
+            hud->gold,hud->total_food,hud->population);
+    }
+
+    private static bool FoodSupplyServed(bool foodStaffed,bool delivered,bool stalled,
+        bool hasMarketAndGranary,int clock,int previousBuy,int lastBuy,int gold,int totalFood,int population)
+    {
+        int desired=Math.Max(25,population);
+        if(foodStaffed && delivered && (!stalled || totalFood>=desired))return true;
+        return hasMarketAndGranary &&
+            WorkforceBudget.PaidSupply(clock,previousBuy,lastBuy,gold,totalFood,desired);
     }
 
     private bool FrontierCoreReady(E.PlayStateReturnData* hud)
@@ -325,13 +449,19 @@ public sealed unsafe partial class Captain
             ", "+why+", next native review "+retry.Next+".");
     }
 
+    private static bool WithinKeepEstate(Building keep,IList<Building> buildings,int x,int y)
+    {
+        int distance=SupportDistance(keep.X,keep.Y,x,y);
+        return !buildings.Any(b=>b.Owner!=keep.Owner && b.Type>=40 && b.Type<=44 &&
+            SupportDistance(b.X,b.Y,x,y)<distance);
+    }
+
     private bool EstatePlacement(Plan plan, List<Building> own, List<Building> buildings,
         int x, int y, E.LogicDebugInfo ground, out string why)
     {
         why = "outside the keep's estate";
         int distance = SupportDistance(home.X,home.Y,x,y);
-        if (buildings.Any(b=>b.Owner!=seat && b.Type>=40 && b.Type<=44 &&
-            SupportDistance(b.X,b.Y,x,y)<distance)) return false;
+        if (!WithinKeepEstate(home,buildings,x,y)) return false;
 
         why = "no matching local resource";
         if ((plan.Type == 32 || plan.Type == 33 || plan.Type == 30) && ground.town_oasis<=0) return false;
