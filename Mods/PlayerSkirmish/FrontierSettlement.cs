@@ -21,13 +21,14 @@ public sealed unsafe partial class Captain
     {
         public int X, Y, Expires, RawStatus;
         public string Name;
-        public bool InitialRecruit, CopperOrchard;
+        public bool InitialRecruit, CopperOrchard, CopperInn;
         public HashSet<uint> Existing;
 
         public bool Matches(Building building, int type)
         {
             return building.Type == type && !Existing.Contains(building.Serial) &&
                 (CopperOrchard ? building.X == X - OrchardOriginOffset && building.Y == Y - OrchardOriginOffset :
+                    CopperInn ? building.X == X - InnFootprintRadius && building.Y == Y - InnFootprintRadius :
                     Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 4);
         }
     }
@@ -46,13 +47,15 @@ public sealed unsafe partial class Captain
                     DeferInitialRecruitSite(type,request.X,request.Y,hud->game_time);
                 if (request.CopperOrchard)
                     orchardTimeouts[OrchardCell(request.X,request.Y)] = hud->game_time;
+                if (request.CopperInn)
+                    innTimeouts[OrchardCell(request.X,request.Y)] = hud->game_time;
                 EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +
-                    (request.InitialRecruit || request.CopperOrchard ? " after raw status " + request.RawStatus : ""));
+                    (request.InitialRecruit || request.CopperOrchard || request.CopperInn ? " after raw status " + request.RawStatus : ""));
             } else {
                 estateRetries.Remove(type);
                 Log(tick,"Estate seat "+seat+" observed "+request.Name+" at native "+hud->game_time+
                     " for "+request.X+","+request.Y+" as structure "+built.Id+" serial "+built.Serial+
-                    (request.InitialRecruit || request.CopperOrchard ? ", submitted raw status " + request.RawStatus : "") + ".");
+                    (request.InitialRecruit || request.CopperOrchard || request.CopperInn ? ", submitted raw status " + request.RawStatus : "") + ".");
             }
         }
         if (hud->game_time >= nextWildlifeSurvey) {
@@ -116,13 +119,14 @@ public sealed unsafe partial class Captain
             ", native mapper allowed, raw status "+status+", population "+hud->population+"/"+hud->housing_cap);
         // The synchronized call can return -1 before a paid building enters the owned table.
         bool copperOrchard = CopperOrchardPlacement(plan.Type);
-        if (status < 0 && !initialRecruit && !copperOrchard) {
+        bool copperInn = CopperInnPlacement(plan.Type);
+        if (status < 0 && !initialRecruit && !copperOrchard && !copperInn) {
             EstateBuildMiss(plan,tick,hud,"native placement response "+status);
             return true;
         }
         settlementRequests[plan.Type] = new SettlementRequest {
             X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing, Name = plan.Name,
-            InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, RawStatus = status
+            InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, RawStatus = status
         };
         ReserveWorkplace(plan, hud->game_time);
         return true;

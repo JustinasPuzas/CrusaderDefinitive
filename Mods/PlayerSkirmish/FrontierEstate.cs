@@ -13,13 +13,18 @@ public sealed unsafe partial class Captain
     private List<int> estateTimberTrees;
     private int nextEstateTimberSurvey;
     private readonly TimberImport timberImport = new TimberImport();
-    private const int OrchardOriginOffset = 5, OrchardWidth = 3;
+    private const int OrchardOriginOffset = 5, OrchardWidth = 3, OrchardPlotWidth = 10, OrchardMinOasisTiles = 50;
+    private const int OrchardLogicOpen = 0x8000, OrchardLogicAllowed = 0xB000;
+    private const int OrchardGrassMask = 0x91, OrchardOasisMask = 0x90;
+    private const int InnFootprintRadius = 2, InnLogicAllowed = 0xA000;
     private readonly Dictionary<int,int> orchardTimeouts = new Dictionary<int,int>();
+    private readonly Dictionary<int,int> innTimeouts = new Dictionary<int,int>();
     private static readonly int[][] OrchardSteps = {
         new[]{0,-1,1,16}, new[]{1,0,4,64}, new[]{0,1,16,1}, new[]{-1,0,64,4}
     };
 
     private bool CopperOrchardPlacement(int type) { return frontierName == "The Copper Rider" && type == 32; }
+    private bool CopperInnPlacement(int type) { return frontierName == "The Copper Rider" && type == 22; }
 
     private static int OrchardCell(int x,int y) { return x * GameWorld.NativeWidth + y; }
 
@@ -62,7 +67,7 @@ public sealed unsafe partial class Captain
             for(int py=Math.Max(0,home.Y-plan.Radius);py<=Math.Min(GameWorld.NativeWidth-1,home.Y+plan.Radius);py++) {
                 int cell=OrchardCell(px,py), lx=px, ly=py;
                 var tile=read(px,py);
-                if(tile.town_oasis<=0 || !OrchardGround(tile) ||
+                if(!OrchardPlotTile(tile) ||
                     !OrchardFootprintClear(px,py,read,reserved) || !LayerPlacement(plan,world,ref lx,ref ly))continue;
                 int ox=px-OrchardOriginOffset, oy=py-OrchardOriginOffset;
                 string estateReason;
@@ -95,28 +100,89 @@ public sealed unsafe partial class Captain
             (tile.logic_layer&(PlannedMoatFlag|MoatFlag))==0;
     }
 
-    private static bool OrchardFootprintClear(int x,int y,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved)
+    private static bool OrchardPlotTile(E.LogicDebugInfo tile)
     {
-        // Mapper 72's observed building origin is five tiles northwest of the
-        // cursor. Check both the occupied 3x3 and the fertile cursor area used by the paid control.
-        // A paid orchard occupied one otherwise clear tree-marked perimeter tile.
-        // Allow that pattern only in the native footprint, with placement still confirmed by ownership.
-        return OrchardSquareClear(x-OrchardOriginOffset,y-OrchardOriginOffset,OrchardWidth,read,reserved,allowEdgeTree:true) &&
-            OrchardSquareClear(x-2,y-2,5,read,reserved);
+        int ground = tile.logic2_layer & 0xFF;
+        return OrchardLevelGround(tile) && tile.town_oasis > 0 && tile.occupancy_layer == 0 &&
+            (tile.logic_layer & OrchardLogicOpen) != 0 && (tile.logic_layer & ~OrchardLogicAllowed) == 0 &&
+            ground != 0 && (ground & ~OrchardGrassMask) == 0;
     }
 
-    private static bool OrchardSquareClear(int x,int y,int size,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved,
-        bool allowEdgeTree=false)
+    private static bool OrchardFootprintClear(int x,int y,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved)
     {
-        for(int px=x;px<x+size;px++)for(int py=y;py<y+size;py++) {
+        // Mapper 72 validates the full 10x10 plot anchored five tiles northwest of the cursor
+        // (the 3x3 shed plus its eight orchard trees) without mutating native preview layers.
+        // Native placement clears trees/shrubs (0x1000/0x2000), rejects existing farm plots (0x0004),
+        // water/obstacles and height changes, requires every cell to be grass or oasis
+        // (logic2 in {0x01,0x10,0x80}) and at least 50 cells of fertile oasis (0x10/0x80).
+        int ox = x - OrchardOriginOffset, oy = y - OrchardOriginOffset;
+        int baseHeight = -1, oasis = 0, remaining = OrchardPlotWidth * OrchardPlotWidth;
+        for(int px=ox;px<ox+OrchardPlotWidth;px++)for(int py=oy;py<oy+OrchardPlotWidth;py++) {
+            remaining--;
             if(!GameWorld.ContainsCoordinate(px,py) || reserved(px,py))return false;
             var tile=read(px,py);
-            if(!OrchardLevelGround(tile) || tile.town_oasis<=0 || tile.occupancy_layer!=0)return false;
-            if(EstateTree(tile)) {
-                if(!allowEdgeTree || px>x && px<x+size-1 && py>y && py<y+size-1)return false;
-                allowEdgeTree=false;
+            if(!OrchardPlotTile(tile))return false;
+            if(baseHeight<0)baseHeight=tile.height_layer;
+            else if(tile.height_layer!=baseHeight)return false;
+            if((tile.logic2_layer & OrchardOasisMask)!=0)oasis++;
+            if(oasis+remaining<OrchardMinOasisTiles)return false;
+        }
+        return oasis>=OrchardMinOasisTiles;
+    }
+
+    private static bool InnFootprintClear(int x,int y,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved)
+    {
+        int baseHeight = -1;
+        for(int dx=-InnFootprintRadius;dx<=InnFootprintRadius;dx++)for(int dy=-InnFootprintRadius;dy<=InnFootprintRadius;dy++) {
+            int px=x+dx, py=y+dy;
+            if(!GameWorld.ContainsCoordinate(px,py) || reserved(px,py))return false;
+            var tile=read(px,py);
+            if(!OrchardGround(tile) || tile.occupancy_layer!=0 ||
+                (tile.logic_layer & OrchardLogicOpen)==0 || (tile.logic_layer & ~InnLogicAllowed)!=0)return false;
+            if(baseHeight<0)baseHeight=tile.height_layer;
+            else if(tile.height_layer!=baseHeight)return false;
+        }
+        return true;
+    }
+
+    private bool FindCopperInnSite(Plan plan,List<Building> own,List<Building> world,out int x,out int y,out string reason)
+    {
+        x=y=0;
+        reason=null;
+        Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py);
+        var tiles=new Dictionary<int,E.LogicDebugInfo>();
+        Func<int,int,E.LogicDebugInfo> read=(px,py)=>{
+            int cell=OrchardCell(px,py);
+            E.LogicDebugInfo tile;
+            if(!tiles.TryGetValue(cell,out tile))tiles[cell]=tile=Terrain(px,py);
+            return tile;
+        };
+        int bestCell=-1, bestTimeout=int.MaxValue, bestDistance=int.MaxValue;
+        string bestReason=null;
+        int radius=plan.Radius;
+        for(int px=Math.Max(InnFootprintRadius,home.X-radius);px<=Math.Min(GameWorld.NativeWidth-1-InnFootprintRadius,home.X+radius);px++) {
+            for(int py=Math.Max(InnFootprintRadius,home.Y-radius);py<=Math.Min(GameWorld.NativeWidth-1-InnFootprintRadius,home.Y+radius);py++) {
+                int distance=SupportDistance(home.X,home.Y,px,py);
+                if(distance<6)continue;
+                int cell=OrchardCell(px,py);
+                int timeout=OrchardLastTimeout(innTimeouts,cell);
+                if(timeout>bestTimeout || timeout==bestTimeout && distance>=bestDistance)continue;
+                var tile=read(px,py);
+                int lx=px, ly=py;
+                string estateReason;
+                if(!OrchardGround(tile) || FrontierMineralReserved(plan.Type,px,py) ||
+                    !InnFootprintClear(px,py,read,reserved) || !LayerPlacement(plan,world,ref lx,ref ly) ||
+                    !EstatePlacement(plan,own,world,px,py,tile,out estateReason))continue;
+                bestCell=cell;
+                bestTimeout=timeout;
+                bestDistance=distance;
+                bestReason=estateReason+", clear 5x5 inn footprint";
             }
         }
+        if(bestCell<0)return false;
+        x=bestCell/GameWorld.NativeWidth;
+        y=bestCell%GameWorld.NativeWidth;
+        reason=bestReason;
         return true;
     }
 

@@ -238,6 +238,15 @@ public sealed unsafe partial class Captain
                 if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
                 continue;
             }
+            if (CopperInnPlacement(p.Type)) {
+                string why;
+                if (!FindCopperInnSite(p,own,buildings,out x,out y,out why)) {
+                    EstateBuildMiss(p,tick,hud,"no clear 5x5 inn site with dry keep approach");
+                    continue;
+                }
+                if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
+                continue;
+            }
             if (p.Type==10) {
                 var piles=own.Where(z=>z.Type==10).ToList();
                 if(piles.Count==0) continue;
