@@ -867,8 +867,6 @@ def active_launch_reservation(game, *, ignore_token=None):
     rec, rec_err = _read_session_record(game)
     if rec_err or rec is None or rec["token"] != token:
         return None
-    if read_rejoin_ack(Path(game) / SYNC, lobby, token) is not None:
-        return None
     if time.time() >= float(expires_at) or not _pid_is_alive(helper_pid):
         return None
     return data
@@ -894,18 +892,18 @@ def require_profile_closed(
     ignore_launch_game=None,
     ignore_launch_token=None,
 ):
-    """Ensure the selected copy and every game installation sharing install.profile is closed and not awaiting launch."""
-    checker = require_closed if check_closed is None else check_closed
-    for game in profile_consumer_games(install, extra_games):
-        checker(game)
-    if _matches_default_profile(install.profile):
-        checker(None)
+    """Ensure no Steam launch reservation is active and all shared-profile copies are closed."""
     require_no_active_launch_reservation(
         install,
         extra_games=extra_games,
         ignore_game=ignore_launch_game,
         ignore_token=ignore_launch_token,
     )
+    checker = require_closed if check_closed is None else check_closed
+    for game in profile_consumer_games(install, extra_games):
+        checker(game)
+    if _matches_default_profile(install.profile):
+        checker(None)
 
 
 def require_no_pending_sessions(
@@ -1032,6 +1030,21 @@ def _refresh_restored_snapshots(targets, *, profile=None):
             _clear_deferred_offers(profile, (target.game,))
 
 
+def _finalize_restored_offers(install, base_targets=(), *, exclude_game=None):
+    """Rebuild restored and deferred offers once no pending journals remain; otherwise keep them deferred."""
+    remaining = inspect_pending_sessions(install)
+    if remaining.available or remaining.unavailable or remaining.unresolved:
+        return
+    refresh_targets, stale_deferred = _deferred_refresh_targets(
+        install, base_targets, exclude_game=exclude_game
+    )
+    for target in refresh_targets:
+        _invalidate_offers(target)
+    _refresh_restored_snapshots(refresh_targets, profile=install.profile)
+    if stale_deferred:
+        _clear_deferred_offers(install.profile, stale_deferred)
+
+
 def restore_locked(install, *, state=None, cleanup_files=(), ignore_launch_token=None):
     if _require_accessible_session_status(install) == "cleared":
         _clear_active_session(install)
@@ -1070,6 +1083,10 @@ def restore_locked(install, *, state=None, cleanup_files=(), ignore_launch_token
                 before.rename(live)
         # Keep changes made to lobby files in "after". Retrying restoration
         # must never move an already restored original.
+    # Invalidate and durably defer offer rebuild BEFORE consuming session.json so an older
+    # journal failing later (e.g., WinError 32) never leaves a stale temporary offer behind.
+    _invalidate_offers(install)
+    _record_deferred_offer(install.profile, install.game)
     path.unlink()
     _clear_active_session(install)
     # Discard unchanged downloads. Keep only session copies with player edits.
@@ -1101,12 +1118,7 @@ def restore(install, *, check_closed=None):
         ]
         for target in targets:
             restore_locked(target)
-        refresh_targets, stale_deferred = _deferred_refresh_targets(install, targets)
-        for target in refresh_targets:
-            _invalidate_offers(target)
-        _refresh_restored_snapshots(refresh_targets, profile=install.profile)
-        if stale_deferred:
-            _clear_deferred_offers(install.profile, stale_deferred)
+        _finalize_restored_offers(install, targets)
 
 
 def restore_matching_session(install, expected_session, *, cleanup_files=(), check_closed=None):
@@ -1130,17 +1142,7 @@ def restore_matching_session(install, expected_session, *, cleanup_files=(), che
             ignore_launch_token=expected_token,
         )
         restore_locked(install, state=state, cleanup_files=cleanup_files, ignore_launch_token=expected_token)
-        remaining = inspect_pending_sessions(install)
-        if remaining.available or remaining.unavailable or remaining.unresolved:
-            _invalidate_offers(install)
-            _record_deferred_offer(install.profile, install.game)
-        else:
-            refresh_targets, stale_deferred = _deferred_refresh_targets(install, [install])
-            for target in refresh_targets:
-                _invalidate_offers(target)
-            _refresh_restored_snapshots(refresh_targets, profile=install.profile)
-            if stale_deferred:
-                _clear_deferred_offers(install.profile, stale_deferred)
+        _finalize_restored_offers(install, [install])
         return True
 
 
@@ -1208,17 +1210,7 @@ def apply_pack(install, archive_path, expected, *, check_closed=None):
                     else:
                         restored_others.append(prior_install)
                 install_needs_refresh = unwound_self or _is_deferred_offer(install.profile, install.game)
-                if install_needs_refresh:
-                    _invalidate_offers(install)
-                    _record_deferred_offer(install.profile, install.game)
-                other_refresh, stale_deferred = _deferred_refresh_targets(
-                    install, restored_others, exclude_game=install.game
-                )
-                for target in other_refresh:
-                    _invalidate_offers(target)
-                _refresh_restored_snapshots(other_refresh, profile=install.profile)
-                if stale_deferred:
-                    _clear_deferred_offers(install.profile, stale_deferred)
+                _finalize_restored_offers(install, restored_others, exclude_game=install.game)
                 session_written = False
                 try:
                     local = {(a, n.casefold()): n for a, n, _, _ in describe(install)}
@@ -1258,7 +1250,7 @@ def apply_pack(install, archive_path, expected, *, check_closed=None):
                     if install_needs_refresh or session_written:
                         _invalidate_offers(install)
                         try:
-                            _refresh_restored_snapshots([install], profile=install.profile)
+                            _finalize_restored_offers(install, [install])
                         except Exception:
                             pass
                     raise

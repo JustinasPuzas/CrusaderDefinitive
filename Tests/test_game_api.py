@@ -3413,6 +3413,17 @@ class GameApiTest(unittest.TestCase):
                             rejoin_marker.unlink()
                             rejoin_session_marker.unlink()
                             rejoin_ack_marker.write_text(f"{helper_args.lobby} 402 {tok}", encoding="utf-8")
+                            # Even AFTER Unity writes the matching 3-field acknowledgement, the reservation MUST
+                            # remain active until the helper clears it under exclusive(profile), preventing
+                            # Restore or supersession from moving files while Crusader is loading!
+                            with self.assertRaisesRegex(ValueError, "Steam is still starting Crusader"):
+                                loader_lobby_sync.restore(f_lobby_install)
+                            with self.assertRaisesRegex(ValueError, "Steam is still starting Crusader"):
+                                loader_lobby_sync.apply_pack(f_lobby_install, lobby2_zip, sig2)
+                            self.assertTrue(a_session.is_file())
+                            self.assertTrue(rejoin_ack_marker.is_file())
+                            self.assertTrue(launch_res_marker.is_file())
+                            self.assertTrue((lobby_prof / "CustomLords/Host Lord/Host Lord.lordjson").is_file())
                         else:
                             raise AssertionError("Helper did not accept delayed session-bound acknowledgement!")
 
@@ -3445,6 +3456,60 @@ class GameApiTest(unittest.TestCase):
                     self.assertFalse(launch_res_marker.exists())
                     self.assertFalse(rejoin_marker.exists())
                     self.assertFalse(rejoin_session_marker.exists())
+                    self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
+
+                    # 12c-race: Acknowledgement published right between the reservation check and the fresh
+                    #           process check MUST be caught by the reservation-first ordering with zero moves!
+                    with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                            mock.patch.object(loader_manager, "require_closed"):
+                        sess_r = loader_lobby_sync.apply_pack(f_lobby_install, lobby_zip, sig)
+                    tok_r = json.loads(sess_r)["token"]
+                    orig_req_res = loader_lobby_sync.require_no_active_launch_reservation
+
+                    for op_name in ("restore", "apply_pack"):
+                        call_order = []
+                        crusader_started = [False]
+                        rejoin_ack_marker.unlink(missing_ok=True)
+                        rejoin_marker.write_text(str(helper_args.lobby), encoding="utf-8")
+                        rejoin_session_marker.write_text(tok_r, encoding="utf-8")
+
+                        def spy_res(*a, **kw):
+                            call_order.append("reservation")
+                            res = orig_req_res(*a, **kw)
+                            # Simulate Unity starting and publishing matching ack right AFTER the reservation
+                            # check succeeds and BEFORE the fresh process check runs!
+                            rejoin_marker.unlink(missing_ok=True)
+                            rejoin_session_marker.unlink(missing_ok=True)
+                            rejoin_ack_marker.write_text(f"{helper_args.lobby} 409 {tok_r}", encoding="utf-8")
+                            crusader_started[0] = True
+                            return res
+
+                        def spy_closed(game_arg=None):
+                            call_order.append("process")
+                            if crusader_started[0]:
+                                raise ValueError("Close Crusader, then try again. The game loads mods at startup.")
+
+                        with mock.patch.object(
+                            loader_lobby_sync, "require_no_active_launch_reservation", side_effect=spy_res
+                        ), mock.patch.object(loader_lobby_sync, "require_closed", side_effect=spy_closed):
+                            with self.assertRaisesRegex(ValueError, "Close Crusader"):
+                                if op_name == "restore":
+                                    loader_lobby_sync.restore(f_lobby_install)
+                                else:
+                                    loader_lobby_sync.apply_pack(f_lobby_install, lobby2_zip, sig2)
+                        self.assertEqual(call_order[:2], ["reservation", "process"], op_name)
+                        # Zero files moved: journal, ack marker, and active lobby overlay remain intact!
+                        self.assertEqual(a_session.read_bytes(), sess_r)
+                        self.assertEqual(
+                            rejoin_ack_marker.read_text(encoding="utf-8"), f"{helper_args.lobby} 409 {tok_r}"
+                        )
+                        self.assertTrue((lobby_prof / "CustomLords/Host Lord/Host Lord.lordjson").is_file())
+                        self.assertFalse(edited_lord_file.exists())
+
+                    with mock.patch.object(loader_lobby_sync, "require_closed"), \
+                            mock.patch.object(loader_manager, "require_closed"):
+                        loader_lobby_sync.restore(f_lobby_install)
+                    self.assertFalse(a_session.exists())
                     self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
 
                     # 12d: Supersession AFTER delayed Unity ack and Crusader exit (e.g., player joined Lobby 2
@@ -3847,7 +3912,17 @@ class GameApiTest(unittest.TestCase):
                     self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
                     self.assertEqual(reg_orig_plugin.read_bytes(), b"reg-original-plugin")
 
-                    # (a17) Spec #2 — Keep recovery retryable if Windows blocks removal of rejoin.txt (WinError 32).
+                    # (a17) Spec #2 — Keep recovery retryable if Windows blocks removal of rejoin.txt (WinError 32),
+                    #       covering BOTH the newest journal AND an older journal after the newer copy completes!
+                    def offer_lord_bytes(game_root):
+                        out_zip = game_root / loader_lobby_sync.SYNC / "out.zip"
+                        with zipfile.ZipFile(out_zip) as zf:
+                            mf = json.loads(zf.read("manifest.json"))
+                            unit = next(u for u in mf["units"] if u["area"] == "lords" and u["name"] == "The Copper Rider")
+                            h = unit["files"]["The Copper Rider.lordjson"]
+                            return zf.read("files/" + h)
+
+                    # 17a: Locked rejoin.txt on the newest journal B retains B, A, and all files for retry.
                     setup_stacked_b_over_a()
                     b_rejoin = clean_reg_game / loader_lobby_sync.SYNC / "rejoin.txt"
                     b_rejoin_sess = clean_reg_game / loader_lobby_sync.SYNC / "rejoin-session.txt"
@@ -3884,15 +3959,60 @@ class GameApiTest(unittest.TestCase):
                     self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider")
                     self.assertEqual(reg_orig_plugin.read_bytes(), b"reg-original-plugin")
 
+                    # 17b: Locked rejoin.txt on the OLDER journal A after newer journal B completes MUST invalidate
+                    #      and durably defer B's offer BEFORE consuming B's journal so retry rebuilds BOTH offers!
+                    for trigger_mode in ("restore", "apply_pack"):
+                        setup_stacked_b_over_a()
+                        loader_lobby_sync.snapshot(reg_lobby_install)
+                        loader_lobby_sync.snapshot(f_lobby_install)
+                        b_offer_17b = clean_reg_game / loader_lobby_sync.SYNC / "offer.txt"
+                        b_out_17b = clean_reg_game / loader_lobby_sync.SYNC / "out.zip"
+                        self.assertTrue(b_offer_17b.is_file())
+                        self.assertTrue(b_out_17b.is_file())
+                        a_rejoin = f_lobby_game / loader_lobby_sync.SYNC / "rejoin.txt"
+                        a_rejoin_sess = f_lobby_game / loader_lobby_sync.SYNC / "rejoin-session.txt"
+                        a_rejoin.write_text("666666", encoding="utf-8")
+                        a_rejoin_sess.write_text(json.loads(a_session.read_bytes())["token"], encoding="utf-8")
+                        with open(a_rejoin, "rb") as _locked_older_reader:
+                            with mock.patch.dict(os.environ, {"USERPROFILE": str(lobby_prof_home)}), \
+                                    mock.patch.object(shared_game, "_steam_registry_roots", return_value=[clean_reg_lib]), \
+                                    mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                                    mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_lobby_lib), \
+                                    mock.patch.object(loader_lobby_sync, "require_closed"), \
+                                    mock.patch.object(loader_manager, "require_closed"):
+                                with self.assertRaises(PermissionError) as cm_old_w32:
+                                    if trigger_mode == "restore":
+                                        loader_lobby_sync.restore(f_lobby_install)
+                                    else:
+                                        loader_lobby_sync.apply_pack(manual_install, lobby2_zip, sig2)
+                                if os.name == "nt":
+                                    self.assertEqual(getattr(cm_old_w32.exception, "winerror", None), 32)
+                            # B completed: its stale offer MUST already be gone and durably deferred; A stays intact!
+                            self.assertFalse(b_session.exists(), trigger_mode)
+                            self.assertFalse(b_offer_17b.exists(), trigger_mode)
+                            self.assertFalse(b_out_17b.exists(), trigger_mode)
+                            self.assertTrue(loader_lobby_sync._is_deferred_offer(lobby_prof, clean_reg_game), trigger_mode)
+                            self.assertTrue(a_session.is_file(), trigger_mode)
+                            self.assertTrue(a_rejoin.is_file(), trigger_mode)
+                        # Release older A's marker and retry restore(A): BOTH A and deferred B rebuild from final O!
+                        with mock.patch.dict(os.environ, {"USERPROFILE": str(lobby_prof_home)}), \
+                                mock.patch.object(shared_game, "_steam_registry_roots", return_value=[clean_reg_lib]), \
+                                mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
+                                mock.patch.object(shared_game, "_LEGACY_FALLBACK", f_lobby_lib), \
+                                mock.patch.object(loader_lobby_sync, "require_closed"), \
+                                mock.patch.object(loader_manager, "require_closed"):
+                            loader_lobby_sync.restore(f_lobby_install)
+                        self.assertFalse(a_rejoin.exists(), trigger_mode)
+                        self.assertFalse(a_rejoin_sess.exists(), trigger_mode)
+                        self.assertFalse(a_session.exists(), trigger_mode)
+                        self.assertFalse(ledger_file.exists(), trigger_mode)
+                        self.assertEqual(edited_lord_file.read_bytes(), b"player-edited-copper-rider", trigger_mode)
+                        self.assertEqual(reg_orig_plugin.read_bytes(), b"reg-original-plugin", trigger_mode)
+                        self.assertEqual(offer_lord_bytes(f_lobby_game), b"player-edited-copper-rider", trigger_mode)
+                        self.assertEqual(offer_lord_bytes(clean_reg_game), b"player-edited-copper-rider", trigger_mode)
+
                     # (a18) Spec #4 — Defer/invalidate offers while an older journal still owns shared files, AND
                     #       refresh/invalidate unwound install's offer when a subsequent apply_pack fails!
-                    def offer_lord_bytes(game_root):
-                        out_zip = game_root / loader_lobby_sync.SYNC / "out.zip"
-                        with zipfile.ZipFile(out_zip) as zf:
-                            mf = json.loads(zf.read("manifest.json"))
-                            unit = next(u for u in mf["units"] if u["area"] == "lords" and u["name"] == "The Copper Rider")
-                            h = unit["files"]["The Copper Rider.lordjson"]
-                            return zf.read("files/" + h)
 
                     # 18a: Exact-session automatic recovery on B while A still owns shared Copper Rider MUST
                     #      invalidate B's offer (NOT publish A's temporary Q!) and defer B's refresh until A unwinds!
