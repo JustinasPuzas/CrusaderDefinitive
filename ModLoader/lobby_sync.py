@@ -267,7 +267,7 @@ def describe(install, folder=LIBRARY):
     session = session_file(install)
     if session.is_file():
         record = json.loads(session.read_bytes())
-        if not record.get("restored") and "units" in record:
+        if not _is_session_restored(install, record) and "units" in record:
             roots = local_roots(install)
             return [(u["area"], u["name"], child(roots[u["area"]], u["name"]), [f for f in u["files"] if f])
                     for u in record["units"]]
@@ -522,6 +522,66 @@ def _completed_fallback_file(install, token):
     return child(install.game, SYNC / f"completed-{token}.json")
 
 
+def _read_bounded_file(path, max_bytes):
+    with path.open("rb") as stream:
+        data = stream.read(max_bytes + 1)
+    return None if len(data) > max_bytes else data
+
+
+def _has_completed_fallback(install, token):
+    try:
+        fallback = _completed_fallback_file(install, token)
+        if not fallback.is_file() or is_reparse_point(fallback) or fallback.resolve() != fallback:
+            return False
+        raw = _read_bounded_file(fallback, MAX_COMPLETED_MANIFEST_BYTES)
+        return _read_completed_fallback(raw, token) is not None
+    except (OSError, ValueError):
+        return False
+
+
+def _has_all_store_completed_markers(install, token):
+    saw_store = False
+    for root_base, allowed_areas in ((install.game, ("plugins",)), (install.profile, ("lords", "maps"))):
+        session_dir = root_base / SYNC / "sessions" / token
+        try:
+            if not session_dir.exists():
+                continue
+            saw_store = True
+            if not session_dir.is_dir() or is_reparse_point(session_dir) or session_dir.resolve() != session_dir:
+                return False
+            marker = session_dir / SESSION_COMPLETED
+            if not marker.is_file() or is_reparse_point(marker) or marker.resolve() != marker:
+                return False
+            raw = _read_bounded_file(marker, MAX_COMPLETED_MANIFEST_BYTES)
+            if _read_completed_manifest(raw, allowed_areas) is None:
+                return False
+        except (OSError, ValueError):
+            return False
+    return saw_store
+
+
+def _has_pending_session_dirs(install, token):
+    for root_base in (install.game, install.profile):
+        session_dir = root_base / SYNC / "sessions" / token
+        try:
+            if session_dir.exists():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _is_session_restored(install, record):
+    if not isinstance(record, dict):
+        return False
+    if record.get("restored") is True:
+        return True
+    token = record.get("token")
+    if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+        return False
+    return _has_completed_fallback(install, token) or _has_all_store_completed_markers(install, token)
+
+
 def _validate_completed_units(units, allowed_areas):
     try:
         return _validate_units(
@@ -634,7 +694,7 @@ def _finalize_restored_session_file(install, record_path, expected_token, kernel
             record = _loads_strict_json(raw)
             if (
                 not isinstance(record, dict)
-                or record.get("restored") is not True
+                or not _is_session_restored(install, record)
                 or record.get("token") != expected_token
             ):
                 return False
@@ -852,7 +912,7 @@ def prune_sessions(install, max_sessions=MAX_RETAINED_SESSIONS, preserve_tokens=
             token = record.get("token") if isinstance(record, dict) else None
             if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
                 return 0
-            if record.get("restored") is True:
+            if _is_session_restored(install, record):
                 if token not in protected_tokens:
                     if not _finalize_restored_session_file(install, record_path, token, kernel):
                         protected_tokens.add(token)
@@ -924,7 +984,8 @@ def restore_locked(install, *, prune=True):
     token = record.get("token") if isinstance(record, dict) else None
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
         raise ValueError("Invalid lobby session record.")
-    if not record.get("restored"):
+    restore_write_error = None
+    if not _is_session_restored(install, record):
         for unit in reversed(record["changes"]):
             live, before, after, pending = unit_paths(install, unit, token)
             if before.exists() or (not unit["original"] and not pending.exists()):
@@ -937,14 +998,30 @@ def restore_locked(install, *, prune=True):
             # must never move an already restored original.
         # Persist restored=True atomically BEFORE writing completion markers or unlinking
         # session.json so an interruption or retry never replays already-committed live moves.
-        record["restored"] = True
-        atomic(path, json.dumps(record, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode())
+        try:
+            atomic(
+                path,
+                json.dumps({**record, "restored": True}, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode(),
+            )
+            record["restored"] = True
+        except OSError as exc:
+            restore_write_error = exc
     units = record.get("units") if isinstance(record.get("units"), list) else []
     # Persist completion state and expected hashes recoverably BEFORE unlinking session.json.
     markers_saved = _mark_session_completed(install, token, units)
     completion_persisted = markers_saved or _persist_completed_fallback(install, token, units)
+    if restore_write_error is not None and not _has_all_store_completed_markers(install, token):
+        if _persist_completed_fallback(install, token, units):
+            completion_persisted = True
+    unlinked = False
     if completion_persisted:
-        path.unlink()
+        try:
+            path.unlink()
+            unlinked = True
+        except OSError:
+            pass
+    if restore_write_error is not None and not unlinked and not _is_session_restored(install, record):
+        raise restore_write_error
     # Discard unchanged downloads and unmoved staging copies atomically via KTM
     # transactions using the session manifest. Isolate all post-commit path resolution,
     # probing, and cleanup errors so restore() can always refresh the offer.
@@ -1066,6 +1143,29 @@ def apply_pack(install, archive_path, expected):
                 # A second lobby always builds on the player's own setup. Defer
                 # session pruning until after the newly staged token commits.
                 restore_locked(install, prune=False)
+                prev_session = session_file(install)
+                if prev_session.exists():
+                    prev_raw = (
+                        None
+                        if is_reparse_point(prev_session)
+                        else _read_bounded_file(prev_session, MAX_COMPLETED_MANIFEST_BYTES)
+                    )
+                    prev_record = _loads_strict_json(prev_raw) if prev_raw is not None else None
+                    prev_token = prev_record.get("token") if isinstance(prev_record, dict) else None
+                    if (
+                        not isinstance(prev_token, str)
+                        or not TOKEN_RE.fullmatch(prev_token)
+                        or prev_token == token
+                        or (
+                            _has_pending_session_dirs(install, prev_token)
+                            and not _has_completed_fallback(install, prev_token)
+                            and not _has_all_store_completed_markers(install, prev_token)
+                        )
+                    ):
+                        raise ValueError(
+                            "Could not finish recording the previous lobby session for cleanup. "
+                            "Retry after closing any program using the lobby folder."
+                        )
                 local = {(a, n.casefold()): n for a, n, _, _ in describe(install)}
                 if not official:
                     local.pop(("plugins", scenarios.PLUGIN.casefold()), None)
@@ -1142,9 +1242,10 @@ def prepare(install):
     with exclusive(install.profile):
         require_closed(install.game)
         record_path = session_file(install)
-        if record_path.is_file():
+        if record_path.is_file() and not is_reparse_point(record_path):
             try:
-                if _loads_strict_json(record_path.read_bytes()).get("restored") is True:
+                raw_record = _read_bounded_file(record_path, MAX_COMPLETED_MANIFEST_BYTES)
+                if raw_record is not None and _is_session_restored(install, _loads_strict_json(raw_record)):
                     restore_locked(install, prune=False)
             except (OSError, ValueError, UnicodeDecodeError, RecursionError):
                 pass

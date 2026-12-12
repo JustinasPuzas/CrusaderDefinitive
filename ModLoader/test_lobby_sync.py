@@ -1079,6 +1079,151 @@ class LobbySyncTest(unittest.TestCase):
         self.assertFalse((self.guest.game / SYNC / "sessions" / token3).exists())
         self.assertFalse((self.guest.profile / SYNC / "sessions" / token3).exists())
 
+        # Case 4: Ordinary lobby switch (apply_pack onto a second pack) MUST NOT overwrite
+        # the sole recovery session.json when both completion writes fail while a prior after/
+        # copy is transiently locked; once errors/locks clear, retrying the switch succeeds and
+        # reclaims the old session and after/ copy cleanly.
+        host2 = self.peer("host2")
+        self.put(host2.game / "BepInEx/plugins/SecondLobby.dll", b"second-lobby-dll")
+        pack2 = self.root / "lobby2.zip"
+        sig2, _ = write_pack(host2, pack2)
+
+        apply_pack(self.guest, self.file, sig)
+        token4 = json.loads(session_file(self.guest).read_bytes())["token"]
+        after_dll4 = self.guest.game / SYNC / "sessions" / token4 / "after/Remote.dll"
+
+        def lock_after_dll4(copy_path, expected_files, kernel):
+            if copy_path == after_dll4:
+                with after_dll4.open("r+b"):
+                    return real_discard(copy_path, expected_files, kernel)
+            return real_discard(copy_path, expected_files, kernel)
+
+        with mock.patch.object(lobby_sync, "atomic", side_effect=deny_all_completion_writes), \
+                mock.patch.object(lobby_sync, "_discard_unchanged_unit_copy", side_effect=lock_after_dll4), \
+                self.assertRaisesRegex(ValueError, "previous lobby session"):
+            apply_pack(self.guest, pack2, sig2)
+
+        # Prior recovery session.json MUST remain intact with token4 (not overwritten by lobby 2),
+        # live baseline is restored, SecondLobby.dll was not activated, and aborted staging was cleaned.
+        self.assertTrue(session_file(self.guest).is_file())
+        saved_rec = json.loads(session_file(self.guest).read_bytes())
+        self.assertEqual(saved_rec["token"], token4)
+        self.assertTrue(saved_rec.get("restored"))
+        self.assertEqual((self.guest.game / "BepInEx/plugins/Mine.dll").read_bytes(), b"mine")
+        self.assertFalse((self.guest.game / "BepInEx/plugins/SecondLobby.dll").exists())
+        self.assertTrue(after_dll4.is_file())
+        self.assertEqual(
+            {p.name for p in (self.guest.game / SYNC / "sessions").iterdir()},
+            {token4},
+        )
+
+        # Once transient errors & locks clear, retrying the lobby switch activates lobby 2 and
+        # prunes lobby 1's transiently locked after/Remote.dll and session folders.
+        apply_pack(self.guest, pack2, sig2)
+        token4_new = json.loads(session_file(self.guest).read_bytes())["token"]
+        self.assertNotEqual(token4_new, token4)
+        self.assertEqual((self.guest.game / "BepInEx/plugins/SecondLobby.dll").read_bytes(), b"second-lobby-dll")
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 2)
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token4).exists())
+        self.assertFalse((self.guest.profile / SYNC / "sessions" / token4).exists())
+        restore(self.guest)
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 1)
+
+        # Case 5: Failure of atomic(session.json, restored=True) after live moves commit:
+        # 5a. Real Windows FILE_SHARE_READ-only lock (e.g. AV reader) held on session.json during
+        # restore() blocks atomic(session.json), path.unlink(), AND DeleteTransaction simultaneously,
+        # while after/Remote.dll is transiently locked -> per-store .completed still persists,
+        # restore() refreshes offer.txt to baseline, retry never replays live moves over a new
+        # local plugin, and prune_sessions() retires session.json once unlocked.
+        apply_pack(self.guest, self.file, sig)
+        token5a = json.loads(session_file(self.guest).read_bytes())["token"]
+        after_dll5a = self.guest.game / SYNC / "sessions" / token5a / "after/Remote.dll"
+        real_kernel = manager._win32_file_lock_api()
+
+        def lock_after_dll5a(copy_path, expected_files, kernel):
+            if copy_path == after_dll5a:
+                with after_dll5a.open("r+b"):
+                    return real_discard(copy_path, expected_files, kernel)
+            return real_discard(copy_path, expected_files, kernel)
+
+        hf_session5a, _ = manager.open_locked_readonly_handle(session_file(self.guest), kernel=real_kernel)
+        try:
+            with mock.patch.object(lobby_sync, "_discard_unchanged_unit_copy", side_effect=lock_after_dll5a):
+                restore(self.guest)
+            self.assertTrue(session_file(self.guest).is_file())
+            self.assertNotIn("restored", json.loads(session_file(self.guest).read_bytes()))
+            self.assertEqual((self.guest.game / "BepInEx/plugins/Mine.dll").read_bytes(), b"mine")
+            self.assertFalse((self.guest.game / "BepInEx/plugins/Remote.dll").exists())
+            self.assertEqual([u[1] for u in describe(self.guest)], ["Mine.dll"])
+            self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], local_sig)
+        finally:
+            real_kernel.CloseHandle(hf_session5a)
+
+        # New local Remote.dll installed before recovery MUST NOT be touched when restore() retries.
+        new_local5a = self.put(self.guest.game / "BepInEx/plugins/Remote.dll", b"player-brand-new")
+        restore(self.guest)
+        self.assertFalse(session_file(self.guest).exists())
+        self.assertEqual(new_local5a.read_bytes(), b"player-brand-new")
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 2)
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token5a).exists())
+        self.assertFalse((self.guest.profile / SYNC / "sessions" / token5a).exists())
+        new_local5a.unlink()
+
+        # 5b. atomic(session.json, restored=True) fails transiently while unlink succeeds ->
+        # restore() completes, unlinks session.json, and refreshes offer.txt cleanly.
+        apply_pack(self.guest, self.file, sig)
+        token5b = json.loads(session_file(self.guest).read_bytes())["token"]
+
+        def deny_session_atomic(target, data):
+            if Path(target) == session_file(self.guest):
+                raise PermissionError("simulated session.json replace denial")
+            return real_atomic(target, data)
+
+        with mock.patch.object(lobby_sync, "atomic", side_effect=deny_session_atomic):
+            restore(self.guest)
+        self.assertFalse(session_file(self.guest).exists())
+        self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], local_sig)
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 2)
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token5b).exists())
+
+        # Case 6: session.json.unlink() fails transiently AFTER restored=True and .completed persist
+        # (simulated by locking session.json read-only right after atomic(session.json, restored=True)) ->
+        # restore() still refreshes offer.txt to baseline, and subsequent prune_sessions() retires
+        # session.json and reclaims the transiently locked copy once unlocked.
+        apply_pack(self.guest, self.file, sig)
+        token6 = json.loads(session_file(self.guest).read_bytes())["token"]
+        after_dll6 = self.guest.game / SYNC / "sessions" / token6 / "after/Remote.dll"
+        session6_lock = {"hf": None}
+
+        def atomic_then_lock_session(target, data):
+            res = real_atomic(target, data)
+            if Path(target) == session_file(self.guest) and session6_lock["hf"] is None:
+                session6_lock["hf"], _ = manager.open_locked_readonly_handle(Path(target), kernel=real_kernel)
+            return res
+
+        def lock_after_dll6(copy_path, expected_files, kernel):
+            if copy_path == after_dll6:
+                with after_dll6.open("r+b"):
+                    return real_discard(copy_path, expected_files, kernel)
+            return real_discard(copy_path, expected_files, kernel)
+
+        try:
+            with mock.patch.object(lobby_sync, "atomic", side_effect=atomic_then_lock_session), \
+                    mock.patch.object(lobby_sync, "_discard_unchanged_unit_copy", side_effect=lock_after_dll6):
+                restore(self.guest)
+            self.assertIsNotNone(session6_lock["hf"])
+            self.assertTrue(session_file(self.guest).is_file())
+            self.assertTrue(json.loads(session_file(self.guest).read_bytes()).get("restored"))
+            self.assertEqual((self.guest.game / SYNC / "offer.txt").read_text(encoding="utf-8").splitlines()[0], local_sig)
+            self.assertTrue(after_dll6.is_file())
+        finally:
+            if session6_lock["hf"] is not None:
+                real_kernel.CloseHandle(session6_lock["hf"])
+        self.assertEqual(prune_sessions(self.guest, max_sessions=0), 2)
+        self.assertFalse(session_file(self.guest).exists())
+        self.assertFalse((self.guest.game / SYNC / "sessions" / token6).exists())
+        self.assertFalse((self.guest.profile / SYNC / "sessions" / token6).exists())
+
     def test_near_limit_wide_six_keeps_session_retains_completion_hashes_and_prunes(self):
         from Shared.game import NATIVE_SHA256
 
