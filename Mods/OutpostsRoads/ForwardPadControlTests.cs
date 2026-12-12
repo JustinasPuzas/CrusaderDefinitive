@@ -20,6 +20,7 @@ internal static class ForwardPadControlTests
         internal bool StallHopsSell;
         internal int Gold = 10000;
         internal int Clock = 200;
+        internal int Tick = 200;
         internal readonly Dictionary<int, int> Goods = new Dictionary<int, int>();
         internal readonly List<string> Log = new List<string>();
 
@@ -75,6 +76,7 @@ internal static class ForwardPadControlTests
                 Population = 8,
                 FreePeasants = 8,
                 Clock = Clock,
+                Tick = Tick,
                 GotMarket = MarketBuilt,
                 StoneBuyCost = 70,
                 StoneBuyAmount = 5,
@@ -85,7 +87,9 @@ internal static class ForwardPadControlTests
 
         public bool WaitForQuietStock()
         {
-            Clock += 192;
+            int delta = QuietSucceeds ? 192 : 2560;
+            Clock += delta;
+            Tick += delta;
             Log.Add("wait-quiet");
             return QuietSucceeds;
         }
@@ -93,6 +97,7 @@ internal static class ForwardPadControlTests
         public bool PlaceMarket()
         {
             Clock += 24;
+            Tick += 24;
             Log.Add("place-market");
             if (!AllowMarket || Get(StockpileGoods.WoodPlanks) < 5) return false;
             Goods[StockpileGoods.WoodPlanks] -= 5;
@@ -103,6 +108,7 @@ internal static class ForwardPadControlTests
         public bool PlaceAdjacentStockpile()
         {
             Clock += 12;
+            Tick += 12;
             Log.Add("place-stockpile");
             if (!AllowAdjacentStockpile) return false;
             StockpileCount++;
@@ -112,6 +118,7 @@ internal static class ForwardPadControlTests
         public void Sell(int goodsId)
         {
             Clock += 12;
+            Tick += 12;
             Log.Add("sell:" + goodsId);
             if (!MarketBuilt) return;
             if (StallHopsSell && goodsId == StockpileGoods.RawHops) return;
@@ -125,6 +132,7 @@ internal static class ForwardPadControlTests
         public void Buy(int goodsId)
         {
             Clock += 12;
+            Tick += 12;
             Log.Add("buy:" + goodsId);
             if (!MarketBuilt) return;
             if (goodsId == StockpileGoods.StoneBlocks) {
@@ -314,13 +322,42 @@ internal static class ForwardPadControlTests
             Funded = true,
             FundedStone = true,
             QuietAfterSupply = true,
-            Before = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 530 },
-            AfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532 },
-            AfterClear = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 15, Clock = 536 },
-            After = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 542 }
+            StoneBuyOrders = 4,
+            Before = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 530, Tick = 530 },
+            AfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532, Tick = 532 },
+            AfterClear = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 15, Clock = 536, Tick = 550 },
+            After = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 542, Tick = 780 }
         };
         Require(ForwardPadControl.IsTopUpFunded(valid, 25),
-            "Funded stone top-up with positive stone gain, ordered stages, and clock advance must pass.");
+            "Funded stone top-up with positive stone gain, ordered stages, buy orders, and clock/tick advance must pass.");
+
+        var zeroFrame = new SupplyReport {
+            TargetStone = 25,
+            Funded = true,
+            FundedStone = true,
+            QuietAfterSupply = true,
+            StoneBuyOrders = 4,
+            Before = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 530, Tick = 530 },
+            AfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532, Tick = 530 },
+            AfterClear = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 15, Clock = 536, Tick = 530 },
+            After = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 542, Tick = 530 }
+        };
+        Require(!ForwardPadControl.IsTopUpFunded(zeroFrame, 25),
+            "Zero-frame top-up must fail IsTopUpFunded.");
+
+        var zeroBuys = new SupplyReport {
+            TargetStone = 25,
+            Funded = true,
+            FundedStone = true,
+            QuietAfterSupply = true,
+            StoneBuyOrders = 0,
+            Before = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 530, Tick = 530 },
+            AfterMarket = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 5, Clock = 532, Tick = 532 },
+            AfterClear = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 15, Clock = 536, Tick = 550 },
+            After = new StockSnapshot { Gold = 5000, Wood = 30, Stone = 25, Clock = 542, Tick = 780 }
+        };
+        Require(!ForwardPadControl.IsTopUpFunded(zeroBuys, 25),
+            "Top-up with zero StoneBuyOrders must fail IsTopUpFunded.");
     }
 
     private static void TestCanAttemptNearControlsRequiresFundedSupply()
@@ -456,6 +493,17 @@ internal static class ForwardPadControlTests
             currentOk, 8);
         Require(!d.Allowed && d.Code == GateCodes.PrerequisiteIncomplete && d.Reason.Contains("window"),
             "Forward tower must be withheld when forward hovel lacks a positive RequestTick.");
+        d = ForwardPadControl.CanCompareForwardTower(
+            passed, new PlacementWindow { Submitted = true, RequestTick = 542, PadBlocked = 1, IdleBefore = hovelIdle, Before = hovelBefore, After = hovelAfterOk },
+            currentOk, 8);
+        Require(!d.Allowed && d.Code == GateCodes.PrerequisiteIncomplete && d.Reason.Contains("window"),
+            "Forward tower must be withheld when forward hovel pad was blocked.");
+        var driftedHovelIdle = new StockSnapshot { Gold = 5000, Wood = 35, Stone = 20, Hops = 5, Clock = 530 };
+        d = ForwardPadControl.CanCompareForwardTower(
+            passed, new PlacementWindow { Submitted = true, RequestTick = 542, PadBlocked = 0, IdleBefore = driftedHovelIdle, Before = hovelBefore, After = hovelAfterOk },
+            currentOk, 8);
+        Require(!d.Allowed && d.Code == GateCodes.PrerequisiteIncomplete && d.Reason.Contains("window"),
+            "Forward tower must be withheld when forward hovel had idle stockpile drift.");
         d = ForwardPadControl.CanCompareForwardTower(passed, validHovel, currentEarly, 8);
         Require(!d.Allowed && d.Code == GateCodes.ClockPrecedesPrerequisite && d.Reason.Contains("precedes"),
             "Forward tower must be withheld if current clock precedes forward-hovel completion.");

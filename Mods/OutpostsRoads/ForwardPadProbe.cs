@@ -155,6 +155,7 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
                 Population = eco.Population,
                 FreePeasants = eco.FreePeasants,
                 Clock = eco.Clock,
+                Tick = Tick,
                 GotMarket = gotMarket,
                 StoneBuyCost = stoneBuyCost,
                 StoneBuyAmount = stoneBuyAmount,
@@ -351,10 +352,19 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         return new PlacementWindow {
             Submitted = placement.Submitted,
             RequestTick = placement.RequestTick,
+            PadBlocked = placement.Pad != null ? placement.Pad.Blocked : -1,
             IdleBefore = placement.IdleBefore,
             Before = placement.Before,
             After = placement.After
         };
+    }
+
+    private static void GateMeasuredRoles(Match match, int[] nearHovel, int[] nearTower, GateDecision decision)
+    {
+        match.Gated("hovel", "near-hovel", nearHovel, decision);
+        match.Gated("tower", "near-tower", nearTower, decision);
+        match.Gated("hovel", "forward-hovel", ForwardHovel, decision);
+        match.Gated("tower", "forward-tower", ForwardTower, decision);
     }
 
     private static ControlCheck VerifyControl(Placement placement, PaidResource required)
@@ -552,11 +562,8 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
         WorkerRoute route = null;
 
         if (!initialQuiet) {
-            var unstable = GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize before supply");
-            match.Gated("hovel", "near-hovel", hovels[index].Point, unstable);
-            match.Gated("tower", "near-tower", towers[index].Point, unstable);
-            match.Gated("hovel", "forward-hovel", ForwardHovel, unstable);
-            match.Gated("tower", "forward-tower", ForwardTower, unstable);
+            GateMeasuredRoles(match, hovels[index].Point, towers[index].Point,
+                GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize before supply"));
         } else {
             var reservedForStockpile = new[] {
                 hovels[index].Point, towers[index].Point, granaries[index].Point,
@@ -573,11 +580,8 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             if (!quietStock) {
                 string reason = !String.IsNullOrEmpty(supply.FailureReason)
                     ? supply.FailureReason : "stocks did not stabilize after supply";
-                var unstable = GateDecision.Deny(GateCodes.UnstableStock, reason);
-                match.Gated("hovel", "near-hovel", hovels[index].Point, unstable);
-                match.Gated("tower", "near-tower", towers[index].Point, unstable);
-                match.Gated("hovel", "forward-hovel", ForwardHovel, unstable);
-                match.Gated("tower", "forward-tower", ForwardTower, unstable);
+                GateMeasuredRoles(match, hovels[index].Point, towers[index].Point,
+                    GateDecision.Deny(GateCodes.UnstableStock, reason));
             } else {
                 var nearHovelDecision = ForwardPadControl.CanAttemptNearHovel(supply, match.ReadStock());
                 Placement nearHovel = nearHovelDecision.Allowed

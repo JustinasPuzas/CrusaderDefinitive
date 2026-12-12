@@ -42,7 +42,7 @@ internal sealed class StockSnapshot
 {
     public int Gold, Wood, Stone;
     public int WoodLogs, Hops, Iron, PitchRaw, PitchRefined, Wheat, Ale, Flour;
-    public int Population, FreePeasants, Clock;
+    public int Population, FreePeasants, Clock, Tick;
     public bool GotMarket;
     public int StoneBuyCost, StoneBuyAmount, StartingGoodsLevel, StockpileCount;
 
@@ -362,7 +362,7 @@ internal enum PaidResource
 internal sealed class PlacementWindow
 {
     public bool Submitted;
-    public int RequestTick;
+    public int RequestTick, PadBlocked;
     public StockSnapshot IdleBefore, Before, After;
 }
 
@@ -432,11 +432,15 @@ internal static class ForwardPadControl
         return window != null &&
             window.Submitted &&
             window.RequestTick > 0 &&
+            window.PadBlocked == 0 &&
             window.IdleBefore != null &&
             window.Before != null &&
             window.After != null &&
+            window.Before.SameResources(window.IdleBefore) &&
             window.Before.Clock > window.IdleBefore.Clock &&
-            window.After.Clock >= window.Before.Clock + MinControlClockAdvance;
+            window.After.Clock >= window.Before.Clock + MinControlClockAdvance &&
+            window.IdleBefore.Tick <= window.Before.Tick &&
+            window.Before.Tick <= window.After.Tick;
     }
 
     internal static bool HasOrderedSupplyStages(SupplyReport report)
@@ -448,7 +452,10 @@ internal static class ForwardPadControl
             report.After != null &&
             report.Before.Clock <= report.AfterMarket.Clock &&
             report.AfterMarket.Clock <= report.AfterClear.Clock &&
-            report.AfterClear.Clock <= report.After.Clock;
+            report.AfterClear.Clock <= report.After.Clock &&
+            report.Before.Tick <= report.AfterMarket.Tick &&
+            report.AfterMarket.Tick <= report.AfterClear.Tick &&
+            report.AfterClear.Tick <= report.After.Tick;
     }
 
     internal static bool IsTopUpFunded(SupplyReport topUp, int requiredStone)
@@ -457,10 +464,12 @@ internal static class ForwardPadControl
             topUp.Funded &&
             topUp.FundedStone &&
             topUp.QuietAfterSupply &&
+            topUp.StoneBuyOrders > 0 &&
             topUp.TargetStone >= requiredStone &&
             topUp.Before.Stone < requiredStone &&
             topUp.After.Stone > topUp.Before.Stone &&
             topUp.After.Clock > topUp.Before.Clock &&
+            topUp.After.Tick > topUp.Before.Tick &&
             topUp.After.Stone >= topUp.TargetStone &&
             topUp.After.Stone >= requiredStone;
     }
@@ -474,7 +483,8 @@ internal static class ForwardPadControl
         if (!HasOrderedSupplyStages(supply))
             return GateDecision.Deny(GateCodes.SupplyUnfunded, "supply report is missing valid chronological snapshots");
         int minWood = Math.Max(supply.MinWood, ForwardPadSupply.DefaultMinWood);
-        if (!supply.FundedWood || current == null || current.Clock < supply.After.Clock || current.Wood < minWood) {
+        if (!supply.FundedWood || current == null ||
+            current.Clock < supply.After.Clock || current.Tick < supply.After.Tick || current.Wood < minWood) {
             return GateDecision.Deny(GateCodes.SupplyUnfunded,
                 String.Format("native wood supply did not reach target ({0} < {1})",
                     current != null ? current.Wood : 0, minWood));
@@ -492,7 +502,7 @@ internal static class ForwardPadControl
             return GateDecision.Deny(GateCodes.SupplyUnfunded, "supply report is missing valid chronological snapshots");
         int targetStone = Math.Max(supply.TargetStone, ForwardPadSupply.DefaultTargetStone);
         if (!supply.Funded || !supply.FundedStone || current == null ||
-            current.Clock < supply.After.Clock || current.Stone < targetStone) {
+            current.Clock < supply.After.Clock || current.Tick < supply.After.Tick || current.Stone < targetStone) {
             return GateDecision.Deny(GateCodes.SupplyUnfunded,
                 String.Format("native stone supply did not reach target ({0} < {1})",
                     current != null ? current.Stone : 0, targetStone));
@@ -513,7 +523,7 @@ internal static class ForwardPadControl
             return GateDecision.Deny(GateCodes.PrerequisiteIncomplete, "forward-hovel was not submitted before forward-tower");
         if (!HasCompletedWindow(forwardHovelWindow))
             return GateDecision.Deny(GateCodes.PrerequisiteIncomplete, "forward-hovel did not complete a valid placement window before forward-tower");
-        if (currentStock.Clock < forwardHovelWindow.After.Clock)
+        if (currentStock.Clock < forwardHovelWindow.After.Clock || currentStock.Tick < forwardHovelWindow.After.Tick)
             return GateDecision.Deny(GateCodes.ClockPrecedesPrerequisite, "current clock precedes forward-hovel completion");
         return GateDecision.Allow();
     }

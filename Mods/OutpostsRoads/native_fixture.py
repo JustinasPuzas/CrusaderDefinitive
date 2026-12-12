@@ -18,7 +18,7 @@ from Shared.game import GAME_NAME, MANAGED, NATIVE_SHA256, api_sources, default_
 BASELINE_MAP_SHA256 = "f9245bf11325c7faafae1d5a2d5f429713f897765c2584d909bc70e5bd01ab49"
 PLACEMENT_TYPES = ("hovel", "tower")
 MEASURED_ROLES = ("near-hovel", "near-tower", "forward-hovel", "forward-tower")
-STOCK_CORE_KEYS = ("Gold", "Wood", "Stone", "Clock")
+STOCK_CORE_KEYS = ("Gold", "Wood", "Stone", "Clock", "Tick")
 STOCKPILE_EXTRA_KEYS = ("WoodLogs", "Hops", "Iron", "PitchRaw", "PitchRefined", "Wheat", "Ale", "Flour")
 STOCK_ALL_KEYS = (*STOCK_CORE_KEYS, *STOCKPILE_EXTRA_KEYS)
 HOVEL_STRUCTURE_TYPE = 1
@@ -36,6 +36,11 @@ PLACEMENT_ORIGIN_TOLERANCE = 5
 MIN_PLACEMENT_CLOCK_ADVANCE = 6
 MAX_FINAL_CLOCK_DELTA = 1
 BUILD_TICKS = 12
+QUIET_WINDOW_TICKS = 64
+QUIET_WINDOWS_REQUIRED = 3
+QUIET_MAX_WINDOWS = 40
+QUIET_MIN_TICKS = QUIET_WINDOW_TICKS * QUIET_WINDOWS_REQUIRED
+QUIET_FAIL_TICKS = QUIET_WINDOW_TICKS * QUIET_MAX_WINDOWS
 ROUTE_STEP_TICKS = 8
 ROUTE_BUDGET_TICKS = 8000
 NATIVE_TIMEOUT = 180
@@ -50,6 +55,12 @@ SUPPLY_BOOL_FIELDS = (
     "FundedStone",
     "FundedWood",
     "Funded",
+)
+SUPPLY_ORDER_FIELDS = (
+    "UnusedSellOrders",
+    "WoodSellOrders",
+    "StoneBuyOrders",
+    "WoodBuyOrders",
 )
 VALID_GATE_CODES = frozenset((
     "control_failed",
@@ -264,6 +275,7 @@ def valid_stock(snapshot):
         isinstance(snapshot, dict)
         and all(key in snapshot and is_int(snapshot[key]) for key in STOCK_ALL_KEYS)
         and snapshot["Clock"] >= 0
+        and snapshot["Tick"] >= 0
     ):
         return False
     if "GotMarket" in snapshot and snapshot["GotMarket"] is not None and not isinstance(snapshot["GotMarket"], bool):
@@ -389,10 +401,38 @@ def require_precedes(earlier_label, earlier_clock, later_label, later_clock, sea
                 raise ValueError(f"{lead} must precede {later_label} in pair {seat}.")
 
 
+def is_known_role(role):
+    if not isinstance(role, str) or not role:
+        return False
+    if role in ROLE_STRUCTURE_TYPES:
+        return True
+    if role.startswith("supply-stockpile-"):
+        suffix = role[len("supply-stockpile-"):]
+        return suffix.isdigit() and int(suffix) >= 2
+    return False
+
+
 def role_structure_type(role):
-    if isinstance(role, str) and role.startswith("supply-stockpile"):
+    if is_known_role(role) and role.startswith("supply-stockpile"):
         return STOCKPILE_STRUCTURE_TYPE
     return ROLE_STRUCTURE_TYPES.get(role)
+
+
+def require_stage_precedes(earlier, later, seat):
+    has_frames = earlier.end_tick is not None or later.start_tick is not None
+    has_req_ticks = earlier.request_tick is not None and later.request_tick is not None
+    require_precedes(
+        earlier.label,
+        earlier.end_clock,
+        later.label,
+        later.start_clock,
+        seat,
+        earlier_end_tick=earlier.end_tick if has_frames else None,
+        later_start_tick=later.start_tick if has_frames else None,
+        earlier_tick=earlier.request_tick if has_req_ticks else None,
+        later_tick=later.request_tick if has_req_ticks else None,
+        require_ticks=has_req_ticks,
+    )
 
 
 def expected_structure_type(placement, kind=None):
@@ -415,12 +455,15 @@ def required_resource_index(placement, kind=None):
     return None
 
 
-def validate_supply_record(record, label, end_clock, seat):
+def validate_supply_record(record, label, end_tick, end_clock, seat):
     if not isinstance(record, dict):
         raise ValueError(f"Invalid {label.lower()} record in pair {seat}.")
     for key in SUPPLY_BOOL_FIELDS:
         if not isinstance(record.get(key), bool):
             raise ValueError(f"{label} field {key} must be a boolean in pair {seat}.")
+    for key in SUPPLY_ORDER_FIELDS:
+        if not (is_int(record.get(key)) and record[key] >= 0):
+            raise ValueError(f"{label} field {key} must be a non-negative integer in pair {seat}.")
     before = record.get("Before")
     after = record.get("After")
     require_precedes(
@@ -439,22 +482,150 @@ def validate_supply_record(record, label, end_clock, seat):
     )
     if not (valid_stock(before) and valid_stock(after)):
         raise ValueError(f"{label} record has incomplete stock snapshots in pair {seat}.")
+    if not (isinstance(before.get("GotMarket"), bool) and isinstance(after.get("GotMarket"), bool)):
+        raise ValueError(f"{label} Before/After snapshots must carry boolean GotMarket in pair {seat}.")
+    if before["Tick"] > after["Tick"] or after["Tick"] > end_tick:
+        raise ValueError(
+            f"{label} frame interval [{before['Tick']}..{after['Tick']}] is out of order or exceeds finalTick {end_tick} in pair {seat}."
+        )
     prev_stage_clock = before["Clock"]
+    prev_stage_tick = before["Tick"]
     for stage_name in ("AfterMarket", "AfterClear"):
         stage = record.get(stage_name)
         if stage is None:
             raise ValueError(f"{label} is missing required {stage_name} snapshot in pair {seat}.")
         if not valid_stock(stage):
             raise ValueError(f"{label} {stage_name} snapshot is incomplete in pair {seat}.")
-        require_precedes(f"{label} stage", prev_stage_clock, f"{label.lower()} {stage_name}", stage["Clock"], seat)
-        require_precedes(f"{label} {stage_name}", stage["Clock"], f"{label.lower()} completion", after["Clock"], seat)
+        if not isinstance(stage.get("GotMarket"), bool):
+            raise ValueError(f"{label} {stage_name} snapshot must carry boolean GotMarket in pair {seat}.")
+        require_precedes(
+            f"{label} stage", prev_stage_clock, f"{label.lower()} {stage_name}", stage["Clock"], seat,
+            earlier_end_tick=prev_stage_tick, later_start_tick=stage["Tick"],
+        )
+        require_precedes(
+            f"{label} {stage_name}", stage["Clock"], f"{label.lower()} completion", after["Clock"], seat,
+            earlier_end_tick=stage["Tick"], later_start_tick=after["Tick"],
+        )
         prev_stage_clock = stage["Clock"]
+        prev_stage_tick = stage["Tick"]
 
 
-def supply_funded_for(supply, kind, end_clock=None):
+def validate_supply_phase_evidence(record, label, phase_items, market_order, seat_buildings, seat, *, is_top_up):
+    trade_orders = sum(record[key] for key in SUPPLY_ORDER_FIELDS)
+    stockpile_attempts = sum(1 for item in phase_items if item.key.startswith("supply-stockpile"))
+    market_items = [item for item in phase_items if item.key == "supply"]
+    has_seat_market = any(
+        b["Owner"] == seat and b["Type"] == MARKET_STRUCTURE_TYPE for b in seat_buildings
+    )
+    before = record["Before"]
+    after_market = record["AfterMarket"]
+    after = record["After"]
+
+    if market_items:
+        market_frames = 2 * BUILD_TICKS
+    elif (market_order is not None and not is_submitted(market_order)
+          and market_order.get("IdleBefore") is not None):
+        market_frames = BUILD_TICKS
+    else:
+        market_frames = 0
+    stockpile_frames = stockpile_attempts * BUILD_TICKS
+
+    if is_top_up:
+        quiet_ran = (
+            is_int(record.get("TargetStone"))
+            and before["Stone"] < record["TargetStone"]
+            and record["MarketPlaced"] is True
+        )
+    else:
+        quiet_ran = record["MarketRequired"] is True and record["MarketPlaced"] is True
+    quiet_min_frames = (QUIET_MIN_TICKS if record["QuietAfterSupply"] is True else QUIET_FAIL_TICKS) if quiet_ran else 0
+    min_frames = market_frames + trade_orders * BUILD_TICKS + stockpile_frames + quiet_min_frames
+    actual_frames = after["Tick"] - before["Tick"]
+    if actual_frames < min_frames:
+        raise ValueError(
+            f"{label} frame duration ({actual_frames} frames) is shorter than minimum required "
+            f"{min_frames} frames for recorded orders and quiet-stock wait in pair {seat}."
+        )
+    if quiet_ran:
+        post_clear_frames = after["Tick"] - record["AfterClear"]["Tick"]
+        if post_clear_frames < quiet_min_frames:
+            raise ValueError(
+                f"{label} post-clear frame duration ({post_clear_frames} frames) is shorter than minimum required "
+                f"{quiet_min_frames} frames for quiet-stock wait in pair {seat}."
+            )
+
+    if after["Stone"] > before["Stone"] and record["StoneBuyOrders"] <= 0:
+        raise ValueError(f"{label} gained stone without recording StoneBuyOrders in pair {seat}.")
+    if after["Wood"] > before["Wood"] and record["WoodBuyOrders"] <= 0:
+        raise ValueError(f"{label} gained wood without recording WoodBuyOrders in pair {seat}.")
+
+    if record["MarketRequired"] is True:
+        if record["MarketPlaced"] is True:
+            if before["GotMarket"] is True:
+                if not (after_market["GotMarket"] is True and after["GotMarket"] is True and has_seat_market):
+                    raise ValueError(
+                        f"{label} claimed pre-existing market without matching GotMarket and replicated market building in pair {seat}."
+                    )
+            else:
+                if not (len(market_items) == 1 and market_order is not None and market_order.get("Building") is not None):
+                    raise ValueError(
+                        f"{label} required and claimed a newly placed market without a successful supply market order in pair {seat}."
+                    )
+                if not (after_market["GotMarket"] is True and after["GotMarket"] is True and has_seat_market):
+                    raise ValueError(
+                        f"{label} claimed placed market without GotMarket=true and replicated market building in pair {seat}."
+                    )
+        else:
+            if before["GotMarket"] is True:
+                raise ValueError(f"{label} cannot report MarketPlaced=false when Before.GotMarket is true in pair {seat}.")
+            if trade_orders > 0 or record["Funded"] is True:
+                raise ValueError(f"{label} cannot record trades or funded=true when MarketPlaced is false in pair {seat}.")
+            if market_order is None or market_order.get("Building") is not None:
+                raise ValueError(
+                    f"{label} required a market that failed without recording a failed/withheld supply market attempt in pair {seat}."
+                )
+            if not is_submitted(market_order):
+                m_before = market_order.get("Before")
+                m_idle = market_order.get("IdleBefore")
+                m_start = m_idle if m_idle is not None else m_before
+                if not valid_stock(m_before) or not valid_stock(m_start):
+                    raise ValueError(f"{label} withheld market attempt is missing valid stock snapshots in pair {seat}.")
+                if not (before["Clock"] <= m_start["Clock"] <= m_before["Clock"] <= after_market["Clock"]
+                        and before["Tick"] <= m_start["Tick"] <= m_before["Tick"] <= after_market["Tick"]):
+                    raise ValueError(
+                        f"{label} withheld market attempt falls outside [{before['Tick']}..{after_market['Tick']}] in pair {seat}."
+                    )
+    else:
+        if not is_top_up and trade_orders > 0:
+            raise ValueError(f"{label} recorded trade orders while claiming MarketRequired=false in pair {seat}.")
+        if not is_top_up and record["MarketPlaced"] != before["GotMarket"]:
+            raise ValueError(
+                f"{label} reported MarketPlaced={record['MarketPlaced']} inconsistent with Before.GotMarket={before['GotMarket']} when MarketRequired=false in pair {seat}."
+            )
+        needs_existing_market = trade_orders > 0 or (
+            is_top_up and is_int(record.get("TargetStone")) and before["Stone"] < record["TargetStone"] and record["MarketPlaced"] is True
+        ) or (not is_top_up and record["MarketPlaced"] is True)
+        if needs_existing_market:
+            if not (record["MarketPlaced"] is True and before["GotMarket"] is True
+                    and after_market["GotMarket"] is True and after["GotMarket"] is True and has_seat_market):
+                raise ValueError(
+                    f"{label} depended on an existing native market without GotMarket=true and a replicated market building in pair {seat}."
+                )
+        elif not is_top_up and record["Funded"] is True:
+            stone_target = max(record["TargetStone"], TARGET_STONE) if is_int(record.get("TargetStone")) else TARGET_STONE
+            wood_target = max(record["MinWood"], MIN_WOOD) if is_int(record.get("MinWood")) else MIN_WOOD
+            if before["Stone"] < stone_target or before["Wood"] < wood_target:
+                raise ValueError(
+                    f"{label} skipped market placement while starting resources were below funded targets in pair {seat}."
+                )
+
+
+def supply_funded_for(supply, kind, end_tick=None, end_clock=None):
     if not isinstance(supply, dict):
         return False
     if not all(isinstance(supply.get(key), bool) for key in SUPPLY_BOOL_FIELDS):
+        return False
+    if not all(is_int(supply.get(key)) and supply[key] >= 0 for key in SUPPLY_ORDER_FIELDS):
         return False
     if supply["QuietAfterSupply"] is not True:
         return False
@@ -467,10 +638,14 @@ def supply_funded_for(supply, kind, end_clock=None):
         and valid_stock(after_market)
         and valid_stock(after_clear)
         and valid_stock(after)
+        and all(isinstance(s.get("GotMarket"), bool) for s in (before, after_market, after_clear, after))
         and before["Clock"] <= after_market["Clock"] <= after_clear["Clock"] <= after["Clock"]
+        and before["Tick"] <= after_market["Tick"] <= after_clear["Tick"] <= after["Tick"]
     ):
         return False
     if end_clock is not None and after["Clock"] > end_clock:
+        return False
+    if end_tick is not None and after["Tick"] > end_tick:
         return False
     if kind == "tower":
         target_stone = supply.get("TargetStone")
@@ -506,20 +681,29 @@ def completed_placement_window(placement, end_tick=None, end_clock=None):
         return False
     if end_tick is not None and request_tick + BUILD_TICKS > end_tick:
         return False
+    pad = placement.get("Pad")
+    if not (isinstance(pad, dict) and pad.get("Blocked") == 0 and is_int(pad.get("Elevation"))):
+        return False
     idle = placement.get("IdleBefore")
     before = placement.get("Before")
     after = placement.get("After")
     if not (valid_stock(idle) and valid_stock(before) and valid_stock(after)):
         return False
+    if not (idle["Tick"] == request_tick - BUILD_TICKS
+            and before["Tick"] == request_tick
+            and after["Tick"] == request_tick + BUILD_TICKS):
+        return False
     if end_clock is not None and after["Clock"] > end_clock:
         return False
     return (
         before["Clock"] > idle["Clock"]
+        and debit(placement, "IdleBefore", "Before") == (0, 0, 0)
+        and stockpile_unchanged(idle, before)
         and after["Clock"] >= before["Clock"] + MIN_PLACEMENT_CLOCK_ADVANCE
     )
 
 
-def validate_top_up(raw_top_up, near_tower, forward_hovel, forward_tower, control_cost, end_clock, seat):
+def validate_top_up(raw_top_up, near_tower, forward_hovel, forward_tower, control_cost, end_tick, end_clock, seat):
     fwd_hovel_submitted = is_submitted(forward_hovel)
     fwd_tower_submitted = is_submitted(forward_tower)
     if raw_top_up is None:
@@ -531,7 +715,7 @@ def validate_top_up(raw_top_up, near_tower, forward_hovel, forward_tower, contro
                     f"{after_stone} < {control_cost[2]} stone in pair {seat}."
                 )
         return
-    validate_supply_record(raw_top_up, "Stone top-up", end_clock, seat)
+    validate_supply_record(raw_top_up, "Stone top-up", end_tick, end_clock, seat)
     top_before = raw_top_up["Before"]
     top_after = raw_top_up["After"]
     near_after = near_tower.get("After") if is_submitted(near_tower) else None
@@ -541,10 +725,17 @@ def validate_top_up(raw_top_up, near_tower, forward_hovel, forward_tower, contro
         raise ValueError(
             f"Stone top-up starting stone {top_before['Stone']} disagrees with post-control stone {near_after['Stone']} in pair {seat}."
         )
-    require_precedes("Near-home tower control", near_after["Clock"], "stone top-up", top_before["Clock"], seat)
+    require_precedes(
+        "Near-home tower control", near_after["Clock"], "stone top-up", top_before["Clock"], seat,
+        earlier_end_tick=near_after["Tick"], later_start_tick=top_before["Tick"],
+    )
     if fwd_hovel_submitted:
-        require_precedes("Stone top-up", top_after["Clock"], "forward hovel",
-                         (forward_hovel.get("IdleBefore") or {}).get("Clock"), seat)
+        require_precedes(
+            "Stone top-up", top_after["Clock"], "forward hovel",
+            (forward_hovel.get("IdleBefore") or {}).get("Clock"), seat,
+            earlier_end_tick=top_after["Tick"],
+            later_start_tick=(forward_hovel.get("IdleBefore") or {}).get("Tick"),
+        )
     if fwd_tower_submitted:
         if not (raw_top_up.get("Funded") is True
                 and raw_top_up.get("FundedStone") is True
@@ -553,11 +744,16 @@ def validate_top_up(raw_top_up, near_tower, forward_hovel, forward_tower, contro
                 and top_before["Stone"] < control_cost[2]
                 and top_after["Stone"] > top_before["Stone"]
                 and top_after["Clock"] > top_before["Clock"]
+                and top_after["Tick"] > top_before["Tick"]
                 and top_after["Stone"] >= raw_top_up["TargetStone"]
                 and top_after["Stone"] >= control_cost[2]):
             raise ValueError(f"Forward tower was submitted without a valid funded stone top-up transition in pair {seat}.")
-        require_precedes("Stone top-up", top_after["Clock"], "forward tower",
-                         (forward_tower.get("IdleBefore") or {}).get("Clock"), seat)
+        require_precedes(
+            "Stone top-up", top_after["Clock"], "forward tower",
+            (forward_tower.get("IdleBefore") or {}).get("Clock"), seat,
+            earlier_end_tick=top_after["Tick"],
+            later_start_tick=(forward_tower.get("IdleBefore") or {}).get("Tick"),
+        )
 
 
 def paid(placement, seat=None, kind=None, expected_point=None, expected_elevation=None,
@@ -714,6 +910,10 @@ def summarize_supply(supply):
         "clockAfterMarket": after_market.get("Clock"),
         "clockAfterClear": after_clear.get("Clock"),
         "clockAfter": after.get("Clock"),
+        "tickBefore": before.get("Tick"),
+        "tickAfterMarket": after_market.get("Tick"),
+        "tickAfterClear": after_clear.get("Tick"),
+        "tickAfter": after.get("Tick"),
         "stoneBefore": before.get("Stone"),
         "stoneAfter": after.get("Stone"),
         "woodBefore": before.get("Wood"),
@@ -884,6 +1084,8 @@ def read_results(output):
             if not isinstance(p, dict) or not isinstance(p.get("Role"), str) or not p["Role"]:
                 raise ValueError(f"Invalid placement entry in pair {seat}.")
             role = p["Role"]
+            if not is_known_role(role):
+                raise ValueError(f"Seat {seat} placement has unrecognized role {role!r}.")
             if role in orders:
                 raise ValueError(f"Duplicate placement role {role!r} in pair {seat}.")
             orders[role] = p
@@ -920,6 +1122,10 @@ def read_results(output):
                         raise ValueError(
                             f"Seat {seat} placement {role} {snap_name} clock {snap['Clock']} exceeds pair end clock {end_clock}."
                         )
+                    if snap["Tick"] < 0 or snap["Tick"] > end_tick:
+                        raise ValueError(
+                            f"Seat {seat} placement {role} {snap_name} tick {snap['Tick']} exceeds pair finalTick {end_tick}."
+                        )
             requested = p.get("Requested")
             if submitted:
                 if p.get("GateCode") is not None:
@@ -944,7 +1150,7 @@ def read_results(output):
                 pad = p.get("Pad")
                 if not (isinstance(pad, dict) and is_int(pad.get("Blocked")) and is_int(pad.get("Elevation"))):
                     raise ValueError(f"Seat {seat} submitted placement {role} is missing valid Pad telemetry.")
-                if role not in MEASURED_ROLES and pad["Blocked"] != 0:
+                if pad["Blocked"] != 0:
                     raise ValueError(f"Seat {seat} submitted placement {role} pad is blocked.")
                 if role.startswith("supply-stockpile"):
                     if idle_snap is not None:
@@ -955,6 +1161,11 @@ def read_results(output):
                         raise ValueError(
                             f"Seat {seat} submitted placement {role} is missing a complete completion snapshot (Before/After)."
                         )
+                    if before_snap["Tick"] != frame_start or after_snap["Tick"] != frame_end:
+                        raise ValueError(
+                            f"Seat {seat} submitted fallback {role} snapshot ticks [{before_snap['Tick']}..{after_snap['Tick']}] "
+                            f"disagree with frame window [{frame_start}..{frame_end}]."
+                        )
                     if before_snap["Clock"] > after_snap["Clock"]:
                         raise ValueError(
                             f"Seat {seat} submitted placement {role} has completion clock before order clock."
@@ -964,9 +1175,25 @@ def read_results(output):
                         raise ValueError(
                             f"Seat {seat} submitted placement {role} is missing a complete completion snapshot (IdleBefore/Before/After)."
                         )
+                    if (idle_snap["Tick"] != frame_start
+                            or before_snap["Tick"] != req_tick
+                            or after_snap["Tick"] != frame_end):
+                        raise ValueError(
+                            f"Seat {seat} submitted placement {role} snapshot ticks "
+                            f"[{idle_snap['Tick']}, {before_snap['Tick']}, {after_snap['Tick']}] "
+                            f"disagree with frame window [{frame_start}, {req_tick}, {frame_end}]."
+                        )
                     if not (idle_snap["Clock"] <= before_snap["Clock"] <= after_snap["Clock"]):
                         raise ValueError(
                             f"Seat {seat} submitted placement {role} has out-of-order IdleBefore/Before/After clocks."
+                        )
+                    if before_snap["Clock"] <= idle_snap["Clock"]:
+                        raise ValueError(
+                            f"Seat {seat} submitted placement {role} pre-order idle clock did not advance."
+                        )
+                    if debit(p, "IdleBefore", "Before") != (0, 0, 0) or not stockpile_unchanged(idle_snap, before_snap):
+                        raise ValueError(
+                            f"Seat {seat} submitted placement {role} had unstable resources during pre-order idle window."
                         )
                 if role == "supply" or role.startswith("supply-stockpile"):
                     supply_placements.append((role, p))
@@ -989,10 +1216,11 @@ def read_results(output):
                     raise ValueError(
                         f"Seat {seat} unsubmitted placement {role} cannot record observed structures."
                     )
-                if idle_snap is not None and before_snap is not None and idle_snap["Clock"] > before_snap["Clock"]:
-                    raise ValueError(
-                        f"Seat {seat} unsubmitted placement {role} has out-of-order IdleBefore/Before clocks."
-                    )
+                if idle_snap is not None and before_snap is not None:
+                    if idle_snap["Clock"] > before_snap["Clock"] or idle_snap["Tick"] > before_snap["Tick"]:
+                        raise ValueError(
+                            f"Seat {seat} unsubmitted placement {role} has out-of-order IdleBefore/Before clocks."
+                        )
             if role in pads:
                 expected_pad = pads[role]
                 if requested != expected_pad["point"]:
@@ -1017,7 +1245,11 @@ def read_results(output):
                     raise ValueError(
                         f"Seat {seat} placement {role} building origin {[building['X'], building['Y']]} exceeds placement pad tolerance."
                     )
-                if not footprint_matches_pad(footprint, requested, building):
+                if not isinstance(footprint, list):
+                    raise ValueError(
+                        f"Seat {seat} placement {role} is missing its Footprint list for a placed Building."
+                    )
+                if len(footprint) > 0 and not footprint_matches_pad(footprint, requested, building):
                     raise ValueError(
                         f"Seat {seat} placement {role} Footprint does not match requested pad {requested}."
                     )
@@ -1055,7 +1287,7 @@ def read_results(output):
         raw_supply = row.get("supply")
         raw_top_up = row.get("towerTopUp")
         if raw_supply is not None:
-            validate_supply_record(raw_supply, "Supply", end_clock, seat)
+            validate_supply_record(raw_supply, "Supply", end_tick, end_clock, seat)
 
         near_tower_cost = None
         for name in PLACEMENT_TYPES:
@@ -1063,14 +1295,20 @@ def read_results(output):
             forward = orders.get(f"forward-{name}")
             control_pad = pads[f"near-{name}"]
             forward_pad = pads[f"forward-{name}"]
-            if (is_submitted(control) or is_submitted(forward)) and not supply_funded_for(raw_supply, name, end_clock=end_clock):
+            if (is_submitted(control) or is_submitted(forward)) and not supply_funded_for(
+                raw_supply, name, end_tick=end_tick, end_clock=end_clock
+            ):
                 resource_word = "stone" if name == "tower" else "wood"
                 raise ValueError(f"{name.capitalize()} placement was submitted without funded native {resource_word} supply in pair {seat}.")
             if is_submitted(control):
                 supply_after_clock = raw_supply["After"]["Clock"]
+                supply_after_tick = raw_supply["After"]["Tick"]
                 ctrl_idle = control["IdleBefore"]
                 ctrl_before = control["Before"]
-                require_precedes("Supply", supply_after_clock, f"near-home {name} control", ctrl_idle["Clock"], seat)
+                require_precedes(
+                    "Supply", supply_after_clock, f"near-home {name} control", ctrl_idle["Clock"], seat,
+                    earlier_end_tick=supply_after_tick, later_start_tick=ctrl_idle["Tick"],
+                )
                 if name == "tower":
                     stone_target = max(raw_supply["TargetStone"], TARGET_STONE)
                     if not (ctrl_idle["Stone"] >= stone_target and ctrl_before["Stone"] >= stone_target):
@@ -1123,7 +1361,7 @@ def read_results(output):
         route_orchard = orders.get("route-orchard")
 
         validate_top_up(raw_top_up, near_tower, fwd_hovel, fwd_tower,
-                        near_tower_cost, end_clock, seat)
+                        near_tower_cost, end_tick, end_clock, seat)
 
         # Reconcile overall quietStock gate against recorded supply/top-up states and submitted orders.
         if row["quietStock"] is True:
@@ -1172,6 +1410,8 @@ def read_results(output):
                 label="supply",
                 start_clock=raw_supply["Before"]["Clock"],
                 end_clock=raw_supply["After"]["Clock"],
+                start_tick=raw_supply["Before"]["Tick"],
+                end_tick=raw_supply["After"]["Tick"],
             ))
         for stage_key, stage_label, stage_order in (
             ("near-hovel", "near-home hovel control", near_hovel),
@@ -1194,6 +1434,8 @@ def read_results(output):
                 label="stone top-up",
                 start_clock=raw_top_up["Before"]["Clock"],
                 end_clock=raw_top_up["After"]["Clock"],
+                start_tick=raw_top_up["Before"]["Tick"],
+                end_tick=raw_top_up["After"]["Tick"],
             ))
         for stage_key, stage_label, stage_order in (
             ("forward-hovel", "forward hovel", fwd_hovel),
@@ -1216,35 +1458,10 @@ def read_results(output):
         last_tick_stage = None
         for curr_stage in active_stages:
             if prev_stage is not None:
-                if prev_stage.request_tick is not None and curr_stage.request_tick is not None:
-                    require_precedes(
-                        prev_stage.label, prev_stage.end_clock,
-                        curr_stage.label, curr_stage.start_clock,
-                        seat,
-                        earlier_end_tick=prev_stage.end_tick,
-                        later_start_tick=curr_stage.start_tick,
-                        earlier_tick=prev_stage.request_tick,
-                        later_tick=curr_stage.request_tick,
-                        require_ticks=True,
-                    )
-                else:
-                    require_precedes(
-                        prev_stage.label, prev_stage.end_clock,
-                        curr_stage.label, curr_stage.start_clock,
-                        seat,
-                    )
+                require_stage_precedes(prev_stage, curr_stage, seat)
             if curr_stage.request_tick is not None:
                 if last_tick_stage is not None and last_tick_stage is not prev_stage:
-                    require_precedes(
-                        last_tick_stage.label, last_tick_stage.end_clock,
-                        curr_stage.label, curr_stage.start_clock,
-                        seat,
-                        earlier_end_tick=last_tick_stage.end_tick,
-                        later_start_tick=curr_stage.start_tick,
-                        earlier_tick=last_tick_stage.request_tick,
-                        later_tick=curr_stage.request_tick,
-                        require_ticks=True,
-                    )
+                    require_stage_precedes(last_tick_stage, curr_stage, seat)
                 last_tick_stage = curr_stage
             prev_stage = curr_stage
 
@@ -1259,11 +1476,15 @@ def read_results(output):
                 isinstance(raw_supply, dict)
                 and raw_supply["Before"]["Clock"] <= start_clock
                 and end_p_clock <= raw_supply["After"]["Clock"]
+                and raw_supply["Before"]["Tick"] <= f_start
+                and f_end <= raw_supply["After"]["Tick"]
             )
             in_top_up = (
                 isinstance(raw_top_up, dict)
                 and raw_top_up["Before"]["Clock"] <= start_clock
                 and end_p_clock <= raw_top_up["After"]["Clock"]
+                and raw_top_up["Before"]["Tick"] <= f_start
+                and f_end <= raw_top_up["After"]["Tick"]
             )
             if in_supply:
                 if seen_top_up_placement:
@@ -1276,17 +1497,20 @@ def read_results(output):
                 phase_name, phase_record = "top_up", raw_top_up
             else:
                 raise ValueError(
-                    f"Seat {seat} supply placement {role} ({start_clock}..{end_p_clock}) falls outside supply/top-up windows."
+                    f"Seat {seat} supply placement {role} (clocks {start_clock}..{end_p_clock}, frames {f_start}..{f_end}) "
+                    f"falls outside supply/top-up windows."
                 )
             if role == "supply":
                 require_precedes(
                     f"supply placement {role}", end_p_clock,
                     f"{phase_name} AfterMarket", phase_record["AfterMarket"]["Clock"], seat,
+                    earlier_end_tick=f_end, later_start_tick=phase_record["AfterMarket"]["Tick"],
                 )
             if role.startswith("supply-stockpile"):
                 require_precedes(
                     f"{phase_name} AfterClear", phase_record["AfterClear"]["Clock"],
                     f"supply placement {role}", start_clock, seat,
+                    earlier_end_tick=phase_record["AfterClear"]["Tick"], later_start_tick=f_start,
                 )
             phase_orders[phase_name].append(TimelineStage(
                 key=role,
@@ -1297,6 +1521,34 @@ def read_results(output):
                 request_tick=p["RequestTick"],
                 end_tick=f_end,
             ))
+
+        market_order = orders.get("supply")
+        if raw_supply is not None:
+            supply_market_order = (
+                market_order
+                if (market_order is not None and (
+                    any(item.key == "supply" for item in phase_orders["supply"])
+                    or not is_submitted(market_order)
+                ))
+                else None
+            )
+            validate_supply_phase_evidence(
+                raw_supply, "Supply", phase_orders["supply"], supply_market_order,
+                twin_buildings, seat, is_top_up=False,
+            )
+        if raw_top_up is not None:
+            top_up_market_order = (
+                market_order
+                if (market_order is not None and (
+                    any(item.key == "supply" for item in phase_orders["top_up"])
+                    or (not is_submitted(market_order) and raw_top_up["MarketRequired"] is True)
+                ))
+                else None
+            )
+            validate_supply_phase_evidence(
+                raw_top_up, "Stone top-up", phase_orders["top_up"], top_up_market_order,
+                twin_buildings, seat, is_top_up=True,
+            )
 
         post_supply_stage = next((s for s in active_stages if s.request_tick is not None), None)
         post_top_up_stage = next(
@@ -1315,46 +1567,14 @@ def read_results(output):
                 if item.key.startswith("supply-stockpile"):
                     seen_stockpile = True
                 if prev_item is not None:
-                    require_precedes(
-                        prev_item.label, prev_item.end_clock,
-                        item.label, item.start_clock, seat,
-                        earlier_end_tick=prev_item.end_tick,
-                        later_start_tick=item.start_tick,
-                        earlier_tick=prev_item.request_tick,
-                        later_tick=item.request_tick,
-                        require_ticks=True,
-                    )
+                    require_stage_precedes(prev_item, item, seat)
                 if phase_name == "supply" and post_supply_stage is not None:
-                    require_precedes(
-                        item.label, item.end_clock,
-                        post_supply_stage.label, post_supply_stage.start_clock, seat,
-                        earlier_end_tick=item.end_tick,
-                        later_start_tick=post_supply_stage.start_tick,
-                        earlier_tick=item.request_tick,
-                        later_tick=post_supply_stage.request_tick,
-                        require_ticks=True,
-                    )
+                    require_stage_precedes(item, post_supply_stage, seat)
                 if phase_name == "top_up":
                     if near_tower_stage is not None:
-                        require_precedes(
-                            near_tower_stage.label, near_tower_stage.end_clock,
-                            item.label, item.start_clock, seat,
-                            earlier_end_tick=near_tower_stage.end_tick,
-                            later_start_tick=item.start_tick,
-                            earlier_tick=near_tower_stage.request_tick,
-                            later_tick=item.request_tick,
-                            require_ticks=True,
-                        )
+                        require_stage_precedes(near_tower_stage, item, seat)
                     if post_top_up_stage is not None:
-                        require_precedes(
-                            item.label, item.end_clock,
-                            post_top_up_stage.label, post_top_up_stage.start_clock, seat,
-                            earlier_end_tick=item.end_tick,
-                            later_start_tick=post_top_up_stage.start_tick,
-                            earlier_tick=item.request_tick,
-                            later_tick=post_top_up_stage.request_tick,
-                            require_ticks=True,
-                        )
+                        require_stage_precedes(item, post_top_up_stage, seat)
                 prev_item = item
 
         supply = summarize_supply(raw_supply)
@@ -1392,7 +1612,7 @@ def read_results(output):
             continue
         findings = {}
         for name in PLACEMENT_TYPES:
-            if not supply_funded_for(raw_supply, name, end_clock=end_clock):
+            if not supply_funded_for(raw_supply, name, end_tick=end_tick, end_clock=end_clock):
                 resource_word = "stone" if name == "tower" else "wood"
                 findings[name] = f"inconclusive: native {resource_word} supply was not funded"
             else:
