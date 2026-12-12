@@ -15,15 +15,50 @@ import zipfile
 from packages import LIBRARY, RETIRED_LORDS, frontier_lords, check_overlap, library, lord_folder, package
 
 from Mods.CaptainDuel import setup as captain
+from Mods.LargeMaps import editor_plugin
 from Mods.LargeMaps.editor_plugin import compile_plugin
 from Shared.bepinex import get_loader
-from Shared.game import GAME_NAME, NATIVE_SHA256, default_profile, find_game
+from Shared.game import GAME_NAME, NATIVE_SHA256, default_profile, find_game, find_game_matches
 
 
-STORE = ".crusader-mod-loader"
+STORE = captain.LOADER_STORE
+LOBBY_SESSION_FILE = captain.LOBBY_SESSION_FILE
 GAME_EXE = GAME_NAME + ".exe"
 DATA = GAME_NAME + "_Data"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+LOADER_EXTRA_MANAGED = tuple(dict.fromkeys((*captain.EXTRA_MANAGED, *editor_plugin.EXTRA_MANAGED)))
+FRONTIER_MARKER_FILES = captain.FRONTIER_MARKER_FILES
+
+
+def detect_loader_game(profile=None):
+    from lobby_sync import inspect_pending_sessions, session_blocking_issues
+    state = inspect_pending_sessions(None, profile=profile)
+    blocking = session_blocking_issues(state, unavailable_action="changing mods")
+    if blocking:
+        target = state.available[0] if state.available else find_game(extra_managed=LOADER_EXTRA_MANAGED)
+        return target, blocking[0]
+    if len(state.available) == 1:
+        return state.available[0], None
+    if len(state.available) > 1:
+        paths = ", ".join(str(p) for p in state.available)
+        issue = (
+            "Multiple Crusader installations have a pending lobby sync session ("
+            + paths
+            + "). Click Restore my mods to recover them in safe order, or use Game folder to choose one."
+        )
+        return state.available[0], issue
+    existing = find_game_matches(FRONTIER_MARKER_FILES)
+    if len(existing) == 1:
+        return existing[0], None
+    if len(existing) > 1:
+        paths = ", ".join(str(p) for p in existing)
+        issue = (
+            "Multiple Crusader installations contain Frontier Lords ("
+            + paths
+            + "). Use Game folder to select which installation to manage."
+        )
+        return existing[0], issue
+    return find_game(extra_managed=LOADER_EXTRA_MANAGED), None
 
 
 def file_version(path):
@@ -88,16 +123,18 @@ def check_game(game):
         raise ValueError("Select the installation folder containing " + GAME_EXE + ".")
 
 
-def require_closed(game):
-    # Filter by executable path so a separate test installation can be managed independently.
+def require_closed(game=None):
+    # Filter by executable path when an isolated installation is specified, or match any
+    # running Crusader process when game is None (shared default Windows player profile).
     shell = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     script = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
               "Get-Process -Name '" + GAME_NAME + "' -ErrorAction SilentlyContinue | "
               "ForEach-Object { if ($_.Path) { $_.Path } else { '?' } }\nexit 0")
     result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
                             capture_output=True, encoding="utf-8", check=True, creationflags=NO_WINDOW)
+    target = None if game is None else Path(game) / GAME_EXE
     for name in result.stdout.splitlines():
-        if name == "?" or Path(name) == game / GAME_EXE:
+        if name == "?" or target is None or Path(name) == target:
             raise ValueError("Close Crusader, then try again. The game loads mods at startup.")
 
 
@@ -158,7 +195,7 @@ class Installation:
         base = self.bases[unit.area]
         live_root = base / "CustomLords" if unit.area == "lords" else base
         active = live_root / unit.name
-        parked = base / STORE / "disabled" / (unit.owner or mod.key) / unit.name
+        parked = base / captain.parked_unit_path(unit.owner or mod.key, unit.name, STORE)
         if mod.key == "frontier-lords" and unit.area == "lords" and not active.exists() and not parked.exists():
             previous = list((base / STORE / "disabled").glob("*/" + unit.name))
             if len(previous) > 1:
@@ -224,28 +261,30 @@ class Installation:
         if not mod.units:
             raise ValueError("Use Run skirmish for this standalone tool.")
         with exclusive(self.profile):
-            require_closed(self.game)
-            if (self.game / STORE / "lobby/session.json").exists():
-                raise ValueError("Restore your own mods in the loader before changing this lobby setup.")
-            with ExitStack() as cleanup:
-                moves = self._stage_change(mod, enable, cleanup)
-                completed = []
-                try:
-                    for src, dest in moves:
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        src.rename(dest)
-                        completed.append((src, dest))
-                    # Steam can launch directly after a roster change. An existing
-                    # lobby bridge must offer the same profiles as the new picker.
-                    if mod.key == "frontier-lords":
-                        from lobby_sync import BRIDGE, snapshot
-                        if (self.game / "BepInEx/plugins" / BRIDGE).is_file():
-                            snapshot(self, Path(cleanup.enter_context(tempfile.TemporaryDirectory(
-                                dir=self.game / STORE))), completed)
-                except BaseException:
-                    for src, dest in reversed(completed):
-                        dest.rename(src)
-                    raise
+            self._change_locked(mod, enable)
+
+    def _change_locked(self, mod, enable):
+        from lobby_sync import require_profile_transaction_ready
+        require_profile_transaction_ready(self, check_closed=require_closed)
+        with ExitStack() as cleanup:
+            moves = self._stage_change(mod, enable, cleanup)
+            completed = []
+            try:
+                for src, dest in moves:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    src.rename(dest)
+                    completed.append((src, dest))
+                # Steam can launch directly after a roster change. An existing
+                # lobby bridge must offer the same profiles as the new picker.
+                if mod.key == "frontier-lords":
+                    from lobby_sync import BRIDGE, snapshot
+                    if (self.game / "BepInEx/plugins" / BRIDGE).is_file():
+                        snapshot(self, Path(cleanup.enter_context(tempfile.TemporaryDirectory(
+                            dir=self.game / STORE))), completed)
+            except BaseException:
+                for src, dest in reversed(completed):
+                    dest.rename(src)
+                raise
 
     def _stage_change(self, mod, enable, cleanup):
         if mod.key == "frontier-lords":
@@ -446,11 +485,14 @@ class Installation:
                     raise ValueError("A DLL with the same name is already active: " + str(dll))
 
     def launch(self):
-        from lobby_sync import prepare, session_file
-        if not session_file(self).exists():
-            frontier = next((m for m in library()[0] if m.key == "frontier-lords"), None)
-            if frontier and all(self.unit_state(frontier, u) == "Enabled" for u in frontier.units[:-1]):
-                if self.unit_state(frontier, frontier.units[-1]) == "Available" or self.status(frontier) == "Update available":
-                    self.change(frontier, True)
-        prepare(self)
-        subprocess.Popen([str(self.game / GAME_EXE)], cwd=self.game)
+        from lobby_sync import prepare_locked, require_profile_transaction_ready, session_file
+        check_game(self.game)
+        with exclusive(self.profile):
+            require_profile_transaction_ready(self, check_closed=require_closed, allow_self_pending=True)
+            if not session_file(self).exists():
+                frontier = next((m for m in library()[0] if m.key == "frontier-lords"), None)
+                if frontier and all(self.unit_state(frontier, u) == "Enabled" for u in frontier.units[:-1]):
+                    if self.unit_state(frontier, frontier.units[-1]) == "Available" or self.status(frontier) == "Update available":
+                        self._change_locked(frontier, True)
+            prepare_locked(self, check_closed=require_closed)
+            return subprocess.Popen([str(self.game / GAME_EXE)], cwd=self.game)

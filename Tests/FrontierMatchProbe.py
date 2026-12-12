@@ -12,9 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 
-from Shared.game import GAME_NAME, MANAGED, api_sources, find_game, framework_dir
+from Shared.game import (
+    GAME_NAME, MANAGED, NO_WINDOW,
+    api_sources, emit_output, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
+)
 from Shared.bepinex import get_loader
-from Mods.CaptainDuel.setup import build, PLUGIN
+from Mods.CaptainDuel.setup import EXTRA_MANAGED, PLUGIN, build
 from Mods.LargeMaps.generate import generate
 
 
@@ -25,6 +28,38 @@ def source_hashes():
     sources.extend((ROOT / "Mods/CaptainDuel/setup.py", Path(__file__), Path(__file__).with_suffix(".cs")))
     return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(set(sources))}
+
+
+def compile_probe(data, stage):
+    framework = framework_dir()
+    refs = [framework / "System.Web.Extensions.dll"] + [data / "Managed" / (n + ".dll") for n in MANAGED]
+    sources = [Path(__file__).with_suffix(".cs"), *api_sources(online=True)]
+    sources.extend(ROOT / "Mods/CaptainDuel" / (n + ".cs")
+                   for n in ("DuelWire", "DuelState", "TeamMatch", "SkirmishRoster", "LobbyFrames"))
+    probe = stage / "FrontierMatchProbe.exe"
+    shim, main_flag = write_utf8_bootstrap(stage, "FrontierMatchProbe")
+    with hidden_stdio(encoding="utf-8") as stdio:
+        subprocess.run([str(framework / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64",
+                        main_flag, "/out:" + str(probe)]
+                       + ["/r:" + str(p) for p in refs] + [str(p) for p in sources] + [str(shim)],
+                       check=True, creationflags=NO_WINDOW, **stdio)
+    return probe
+
+
+def run_probe_job(command, cwd, env, log_path, timeout=900):
+    child_encoding = "utf-8" if (env or {}).get("CRUSADER_CONSOLE_UTF8") == "1" else None
+    with log_path.open("w", encoding="utf-8") as log, \
+            hidden_stdio(stdout=log, stderr=subprocess.STDOUT, encoding=child_encoding) as stdio:
+        job = subprocess.Popen(command, cwd=cwd, env=env, creationflags=NO_WINDOW, **stdio)
+        try:
+            job.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/PID", str(job.pid), "/T", "/F"],
+                           capture_output=True, creationflags=NO_WINDOW)
+            job.wait()
+            raise
+    emit_output(log_path.read_text(encoding="utf-8"), sys.stdout, end="\n", flush=True)
+    return job.returncode
 
 
 def main():
@@ -44,8 +79,8 @@ def main():
     work = (args.work or Path(tempfile.mkdtemp(prefix="frontier-native-probe-"))).resolve()
     work.mkdir(parents=True, exist_ok=True)
     print(work, flush=True)
-    data = find_game() / (GAME_NAME + "_Data")
-    framework = framework_dir()
+    game = find_game(extra_managed=EXTRA_MANAGED)
+    data = game / (GAME_NAME + "_Data")
     before = source_hashes()
     stage = work / "build"
     stage.mkdir()
@@ -57,43 +92,31 @@ def main():
     (work / "sources.json").write_text(json.dumps(after, indent=2), encoding="utf-8")
     helper = stage / "CaptainPeer.exe"
     assert helper.read_bytes() == files["game", (PLUGIN / "CaptainPeer.exe").as_posix()]
-    refs = [framework / "System.Web.Extensions.dll"] + [data / "Managed" / (n + ".dll") for n in MANAGED]
-    sources = [Path(__file__).with_suffix(".cs"), *api_sources(online=True)]
-    sources.extend(ROOT / "Mods/CaptainDuel" / (n + ".cs")
-                   for n in ("DuelWire", "DuelState", "TeamMatch", "SkirmishRoster", "LobbyFrames"))
-    probe = stage / "FrontierMatchProbe.exe"
-    subprocess.run([str(framework / "csc.exe"), "/nologo", "/unsafe", "/platform:x64", "/out:" + str(probe)]
-                   + ["/r:" + str(p) for p in refs] + [str(p) for p in sources], check=True)
+    probe = compile_probe(data, stage)
     if args.build_only:
         return 0
     if args.map:
         map_path = args.map.resolve()
     else:
-        map_path, report = generate(find_game(), work / "maps", "2v4", 42, title="Frontier native test")
+        map_path, report = generate(game, work / "maps", "2v4", 42, title="Frontier native test")
         print(report, flush=True)
     modes = ("split", "all") if args.teams == "both" else (args.teams,)
     starts = (False, True) if args.prebuilt == "both" else (args.prebuilt == "on",)
-    env = dict(os.environ, CAPTAIN_ADVISER_DIR=str(work / "unused-adviser"))
+    env = dict(os.environ, CAPTAIN_ADVISER_DIR=str(work / "unused-adviser"), CRUSADER_CONSOLE_UTF8="1")
     results = []
     failures = []
     for mode in modes:
         for prebuilt in starts:
             run = work / (mode + ("-prebuilt" if prebuilt else "-empty"))
             run.mkdir()
-            with (run / "host.log").open("w", encoding="utf-8") as log:
-                job = subprocess.Popen([str(probe), str(data), str(map_path), str(helper),
-                                        str(run), mode, str(prebuilt), str(args.ticks),
-                                        str(ROOT / "CustomLords/Hard Lords/The Iron Warden"), str(args.peace_minutes)],
-                                       cwd=run, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                       creationflags=subprocess.CREATE_NO_WINDOW)
-                try:
-                    job.wait(timeout=900)
-                except subprocess.TimeoutExpired:
-                    subprocess.run(["taskkill", "/PID", str(job.pid), "/T", "/F"], capture_output=True)
-                    raise
-            print((run / "host.log").read_text(encoding="utf-8"), flush=True)
-            if job.returncode:
-                failures.append({"mode": mode, "prebuilt": prebuilt, "exitCode": job.returncode,
+            returncode = run_probe_job(
+                [str(probe), str(data), str(map_path), str(helper),
+                 str(run), mode, str(prebuilt), str(args.ticks),
+                 str(ROOT / "CustomLords/Hard Lords/The Iron Warden"), str(args.peace_minutes)],
+                cwd=run, env=env, log_path=run / "host.log", timeout=900,
+            )
+            if returncode:
+                failures.append({"mode": mode, "prebuilt": prebuilt, "exitCode": returncode,
                                  "log": str(run / "host.log")})
             else:
                 results.append(json.loads((run / "result.json").read_text(encoding="utf-8")))

@@ -127,13 +127,6 @@ namespace Crusader.Game
             return type >= (int)Structure.STRUCT_KEEP_ONE && type <= (int)Structure.STRUCT_KEEP_FIVE;
         }
 
-        private static bool IsRecruitableTroop(Enums.eChimps troop)
-        {
-            return troop >= Enums.eChimps.CHIMP_TYPE_ARCHER && troop <= Enums.eChimps.CHIMP_TYPE_MINER1 ||
-                troop >= Enums.eChimps.CHIMP_TYPE_ARAB_BOW && troop <= Enums.eChimps.CHIMP_TYPE_ARAB_GRENADIER ||
-                troop >= Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER && troop <= Enums.eChimps.CHIMP_TYPE_BEDOUIN_DEMOLISHER;
-        }
-
         private static bool IsSiegeBuildCommand(Enums.GameActionCommand command)
         {
             return command == Enums.GameActionCommand.EngBuild_Catapult ||
@@ -214,11 +207,23 @@ namespace Crusader.Game
             return DispatchMapAction(mapper, x, y, false, 1);
         }
 
+        // Recruitable troop families accepted by GameActionCommand.MakeTroop:
+        //   22..31: Barracks (archer..knight), Engineer's Guild (ladderman, engineer), Tunneler's Guild (miner/tunneler).
+        //   70..76: Mercenary Post (Arab bow..fire thrower).
+        //   78..85: Bedouin Stockade (camel lancer..demolisher).
+        // ID 77 (CHIMP_TYPE_ARAB_BALLISTA / fire ballista) is excluded because the engine builds it as an
+        // engineer siege piece via GameActionCommand.EngBuild_ArabBallista + MAPPER_ARAB_BALLISTA, not MakeTroop.
+        public static bool IsRecruitable(Enums.eChimps troop)
+        {
+            return troop >= Enums.eChimps.CHIMP_TYPE_ARCHER && troop <= Enums.eChimps.CHIMP_TYPE_MINER1 ||
+                troop >= Enums.eChimps.CHIMP_TYPE_ARAB_BOW && troop <= Enums.eChimps.CHIMP_TYPE_ARAB_GRENADIER ||
+                troop >= Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER && troop <= Enums.eChimps.CHIMP_TYPE_BEDOUIN_DEMOLISHER;
+        }
+
         public void Recruit(Enums.eChimps troop, int count)
         {
             if (count != 1 && count != 5 && count != 1000) throw new ArgumentOutOfRangeException("count");
-            // Recruitable families in the barracks, mercenary post and Bedouin stockade.
-            if (!IsRecruitableTroop(troop))
+            if (!IsRecruitable(troop))
                 throw new ArgumentOutOfRangeException("troop");
             DispatchGameAction(Enums.GameActionCommand.MakeTroop, count, (int)troop, 0);
         }
@@ -282,8 +287,10 @@ namespace Crusader.Game
 
         public void OpenBuilding(Structure structureType, Enums.InBuildingModes mode)
         {
-            if (structureType <= Structure.STRUCT_NULL) throw new ArgumentOutOfRangeException("structureType");
-            if (mode <= Enums.InBuildingModes.INSIDE_NULL) throw new ArgumentOutOfRangeException("mode");
+            if (structureType <= Structure.STRUCT_NULL || !Enum.IsDefined(typeof(Structure), structureType))
+                throw new ArgumentOutOfRangeException("structureType");
+            if (mode <= Enums.InBuildingModes.INSIDE_NULL || !Enum.IsDefined(typeof(Enums.InBuildingModes), mode))
+                throw new ArgumentOutOfRangeException("mode");
             DispatchGameAction(Enums.GameActionCommand.SelectBuildingType, (int)structureType, 0, 0);
             DispatchAppMode(Enums.AppModes.APP_MODE_IN_BUILDING, (int)mode);
         }

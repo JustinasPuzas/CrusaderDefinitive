@@ -220,6 +220,16 @@ internal static class PlayerOrdersChecks
         RequireThrows<ArgumentOutOfRangeException>(() => orders.Recruit(Enums.eChimps.CHIMP_TYPE_ARCHER, 2), sink, "recruit count 2");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.Recruit(Enums.eChimps.CHIMP_TYPE_PEASANT, 1), sink, "recruit peasant");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.Recruit(Enums.eChimps.CHIMP_TYPE_ARAB_BALLISTA, 1), sink, "recruit arab ballista");
+        foreach (int id in Enumerable.Range(22, 10).Concat(Enumerable.Range(70, 7)).Concat(Enumerable.Range(78, 8)))
+            Require(PlayerOrders.IsRecruitable((Enums.eChimps)id), "IsRecruitable rejected valid troop ID: " + id);
+        foreach (int id in new[] { -1, 0, 21, 32, 39, 40, 58, 59, 60, 61, 69, 77, 86 })
+            Require(!PlayerOrders.IsRecruitable((Enums.eChimps)id), "IsRecruitable accepted invalid troop ID: " + id);
+        Require(!PlayerOrders.IsRecruitable(Enums.eChimps.CHIMP_TYPE_ARAB_BALLISTA), "IsRecruitable accepted fire ballista (77).");
+        foreach (int badCount in new[] { -1, 0, 2, 4, 6, 10, 999, 1001 })
+            RequireThrows<ArgumentOutOfRangeException>(() => orders.Recruit(Enums.eChimps.CHIMP_TYPE_ARCHER, badCount), sink, "recruit count " + badCount);
+        foreach (int badTroop in new[] { 21, 32, 39, 40, 69, 77, 86 })
+            foreach (int count in new[] { 1, 5, 1000 })
+                RequireThrows<ArgumentOutOfRangeException>(() => orders.Recruit((Enums.eChimps)badTroop, count), sink, "recruit troop " + badTroop);
 
         RequireThrows<ArgumentOutOfRangeException>(() => orders.Buy(Enums.Goods.STORED_NULL), sink, "buy null good");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.Sell(Enums.Goods.Count), sink, "sell count good");
@@ -247,6 +257,8 @@ internal static class PlayerOrdersChecks
 
         RequireThrows<ArgumentOutOfRangeException>(() => orders.OpenBuilding(Enums.eStructs.STRUCT_NULL, Enums.InBuildingModes.INSIDE_KEEP), sink, "open null struct");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.OpenBuilding(Enums.eStructs.STRUCT_FLETCHERS_WORKSHOP, Enums.InBuildingModes.INSIDE_NULL), sink, "open null mode");
+        RequireThrows<ArgumentOutOfRangeException>(() => orders.OpenBuilding((Enums.eStructs)9999, Enums.InBuildingModes.INSIDE_KEEP), sink, "open undefined struct");
+        RequireThrows<ArgumentOutOfRangeException>(() => orders.OpenBuilding(Enums.eStructs.STRUCT_FLETCHERS_WORKSHOP, (Enums.InBuildingModes)9999), sink, "open undefined mode");
 
         var keep = new Building { Id = 12, Owner = 2, Type = (int)Enums.eStructs.STRUCT_KEEP_ONE };
         var foreignKeep = new Building { Id = 12, Owner = 3, Type = (int)Enums.eStructs.STRUCT_KEEP_ONE };
