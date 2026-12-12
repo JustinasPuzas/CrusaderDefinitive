@@ -110,7 +110,7 @@ internal sealed class SupplyReport
     public int FallbackWoodSellOrders, FallbackWoodStoneBuyOrders, PostStockpileStoneBuyOrders;
     public Dictionary<string, int> ClearedGoods = new Dictionary<string, int>();
     public List<string> StalledGoods = new List<string>();
-    public StockSnapshot Before, AfterMarket, AfterClear, BeforeQuietWait, After;
+    public StockSnapshot Before, AfterMarket, AfterClear, AfterFullWoodClear, BeforeQuietWait, After;
     public StockSnapshot[] QuietSamples = new StockSnapshot[0];
     public string FailureReason;
 }
@@ -121,9 +121,9 @@ internal static class ForwardPadSupply
     internal const int DefaultMinWood = 30;
     internal const int DefaultTrimWoodCap = 35;
     private const int StallLimit = 2;
-    private const int MaxUnusedSellsPerGood = 40;
-    private const int MaxWoodSells = 64;
-    private const int MaxBuysPerPass = 24;
+    internal const int MaxUnusedSellsPerGood = 40;
+    internal const int MaxWoodSells = 64;
+    internal const int MaxBuysPerPass = 24;
 
     internal static SupplyReport Fund(ISupplyPort port, int targetStone, int minWood, int trimWoodCap)
     {
@@ -166,9 +166,11 @@ internal static class ForwardPadSupply
 
         report.InitialStoneBuyOrders += BuyUntil(port, StockpileGoods.StoneBlocks, targetStone, report, true);
 
-        if (port.ReadStock().Stone < targetStone && port.ReadStock().Wood > 0) {
+        var afterInitialStone = port.ReadStock();
+        if (afterInitialStone.Stone < targetStone && afterInitialStone.Wood > 0) {
             report.UsedFullWoodClearFallback = true;
             report.FallbackWoodSellOrders += SellWoodDownTo(port, 0, report);
+            report.AfterFullWoodClear = port.ReadStock();
             report.FallbackWoodStoneBuyOrders += BuyUntil(port, StockpileGoods.StoneBlocks, targetStone, report, true);
         }
 
@@ -475,6 +477,20 @@ internal static class ForwardPadControl
     internal const int QuietWindowsRequired = 3;
     internal const int QuietMaxWindows = 40;
 
+    internal static bool IsQuietStep(StockSnapshot prior, StockSnapshot current)
+    {
+        return prior != null &&
+            current != null &&
+            current.Tick - prior.Tick == QuietWindowTicks &&
+            current.Clock > prior.Clock &&
+            current.SameResources(prior);
+    }
+
+    internal static int AdvanceQuietStreak(int streak, StockSnapshot prior, StockSnapshot current)
+    {
+        return IsQuietStep(prior, current) ? streak + 1 : 0;
+    }
+
     internal static bool HasValidQuietSamples(SupplyReport report)
     {
         if (report == null || report.BeforeQuietWait == null || report.After == null || report.QuietSamples == null)
@@ -495,26 +511,55 @@ internal static class ForwardPadControl
                 return false;
             if (curr.Tick - prev.Tick != QuietWindowTicks || curr.Clock < prev.Clock)
                 return false;
-            if (curr.Clock > prev.Clock && curr.SameResources(prev)) {
-                streak++;
-                if (streak == QuietWindowsRequired)
-                    return report.QuietAfterSupply && i == windows;
-            } else {
-                streak = 0;
-            }
+            streak = AdvanceQuietStreak(streak, prev, curr);
+            if (streak == QuietWindowsRequired)
+                return report.QuietAfterSupply && i == windows;
         }
         return !report.QuietAfterSupply && windows == QuietMaxWindows;
     }
 
     internal static bool HasOrderedSupplyStages(SupplyReport report)
     {
-        return report != null &&
-            report.Before != null &&
-            report.AfterMarket != null &&
-            report.AfterClear != null &&
-            report.BeforeQuietWait != null &&
-            report.After != null &&
-            report.Before.Clock <= report.AfterMarket.Clock &&
+        if (report == null ||
+            report.Before == null ||
+            report.AfterMarket == null ||
+            report.AfterClear == null ||
+            report.BeforeQuietWait == null ||
+            report.After == null)
+            return false;
+        if (report.MarketRequired && !report.MarketPlaced &&
+            (report.QuietAfterSupply || report.FundedStone || report.FundedWood || report.Funded))
+            return false;
+        if (report.UnusedSellOrders < 0 ||
+            report.UnusedSellOrders > ForwardPadSupply.MaxUnusedSellsPerGood * StockpileGoods.Unused.Length ||
+            report.ClearWoodSellOrders < 0 || report.ClearWoodSellOrders > ForwardPadSupply.MaxWoodSells ||
+            report.FallbackWoodSellOrders < 0 || report.FallbackWoodSellOrders > ForwardPadSupply.MaxWoodSells ||
+            report.InitialStoneBuyOrders < 0 || report.InitialStoneBuyOrders > ForwardPadSupply.MaxBuysPerPass ||
+            report.PostClearStoneBuyOrders < 0 || report.PostClearStoneBuyOrders > ForwardPadSupply.MaxBuysPerPass ||
+            report.FallbackWoodStoneBuyOrders < 0 || report.FallbackWoodStoneBuyOrders > ForwardPadSupply.MaxBuysPerPass ||
+            report.PostStockpileStoneBuyOrders < 0 || report.PostStockpileStoneBuyOrders > ForwardPadSupply.MaxBuysPerPass ||
+            report.WoodBuyOrders < 0 || report.WoodBuyOrders > ForwardPadSupply.MaxBuysPerPass ||
+            report.ClearWoodSellOrders + report.FallbackWoodSellOrders != report.WoodSellOrders ||
+            report.InitialStoneBuyOrders + report.PostClearStoneBuyOrders +
+                report.FallbackWoodStoneBuyOrders + report.PostStockpileStoneBuyOrders != report.StoneBuyOrders)
+            return false;
+        if (report.UsedFullWoodClearFallback) {
+            if (report.AfterFullWoodClear == null ||
+                report.AfterClear.Clock > report.AfterFullWoodClear.Clock ||
+                report.AfterFullWoodClear.Clock > report.BeforeQuietWait.Clock ||
+                report.AfterClear.Tick > report.AfterFullWoodClear.Tick ||
+                report.AfterFullWoodClear.Tick > report.BeforeQuietWait.Tick)
+                return false;
+            if (report.AfterClear.Tick == report.AfterFullWoodClear.Tick &&
+                !report.AfterClear.SameState(report.AfterFullWoodClear))
+                return false;
+            if (report.AfterFullWoodClear.Tick == report.BeforeQuietWait.Tick &&
+                !report.AfterFullWoodClear.SameState(report.BeforeQuietWait))
+                return false;
+        } else if (report.AfterFullWoodClear != null) {
+            return false;
+        }
+        return report.Before.Clock <= report.AfterMarket.Clock &&
             report.AfterMarket.Clock <= report.AfterClear.Clock &&
             report.AfterClear.Clock <= report.BeforeQuietWait.Clock &&
             report.BeforeQuietWait.Clock <= report.After.Clock &&
@@ -545,6 +590,8 @@ internal static class ForwardPadControl
     {
         if (supply == null)
             return GateDecision.Deny(GateCodes.SupplyUnfunded, "missing supply report before near-hovel");
+        if (supply.MarketRequired && !supply.MarketPlaced)
+            return GateDecision.Deny(GateCodes.SupplyUnfunded, "market placement failed before supply");
         if (!supply.QuietAfterSupply)
             return GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize after supply");
         if (!HasOrderedSupplyStages(supply))
@@ -563,6 +610,8 @@ internal static class ForwardPadControl
     {
         if (supply == null)
             return GateDecision.Deny(GateCodes.SupplyUnfunded, "missing supply report before near-tower");
+        if (supply.MarketRequired && !supply.MarketPlaced)
+            return GateDecision.Deny(GateCodes.SupplyUnfunded, "market placement failed before supply");
         if (!supply.QuietAfterSupply)
             return GateDecision.Deny(GateCodes.UnstableStock, "stocks did not stabilize after supply");
         if (!HasOrderedSupplyStages(supply))

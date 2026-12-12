@@ -14,7 +14,7 @@ using E = EngineInterface;
 internal sealed unsafe class ForwardPadProbe : NativeMapSession
 {
     private const int Width = 800, Seed = 615, BuildTicks = 12, RouteTicks = 8000;
-    private const int StockWindow = 64, StockWindows = 40, FrameLimit = 20000;
+    private const int FrameLimit = 20000;
     private static readonly int[] ForwardHovel = {400, 409};
     private static readonly int[] ForwardTower = {400, 389};
     private static readonly int[] OrchardPad = {400, 432};
@@ -170,17 +170,14 @@ internal sealed unsafe class ForwardPadProbe : NativeMapSession
             var recorded = new List<StockSnapshot>();
             var prior = ReadStock();
             recorded.Add(prior);
-            for (int i = 0; i < StockWindows; i++) {
-                Advance(StockWindow);
+            for (int i = 0; i < ForwardPadControl.QuietMaxWindows; i++) {
+                Advance(ForwardPadControl.QuietWindowTicks);
                 var current = ReadStock();
                 recorded.Add(current);
-                if (current.Clock > prior.Clock && current.SameResources(prior)) {
-                    if (++quiet == 3) {
-                        samples = recorded.ToArray();
-                        return true;
-                    }
-                } else {
-                    quiet = 0;
+                quiet = ForwardPadControl.AdvanceQuietStreak(quiet, prior, current);
+                if (quiet == ForwardPadControl.QuietWindowsRequired) {
+                    samples = recorded.ToArray();
+                    return true;
                 }
                 prior = current;
             }
