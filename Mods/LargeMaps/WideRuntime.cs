@@ -14,17 +14,12 @@ internal sealed unsafe class WideRuntime
 {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr VirtualAlloc(IntPtr hint, UIntPtr bytes, uint flags, uint protection);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool VirtualProtect(IntPtr address, UIntPtr bytes, uint protection, out uint original);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool FlushInstructionCache(IntPtr process, IntPtr address, UIntPtr size);
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate void Build(IntPtr owner);
 
     internal const int TextStart = 0x1000;
     internal const int TextLength = 0x20900c;
     internal const int MaxSiteRva = TextStart + TextLength - 4;
-    internal const uint PatchProtection = 0x04; // PAGE_READWRITE (W^X: never RWX 0x40)
     private const int MaxPlanFileBytes = 1024 * 1024;
     private const int MaxLayerCount = 256;
     private const int MaxEditCount = 65536;
@@ -97,9 +92,6 @@ internal sealed unsafe class WideRuntime
             Edits = Array.AsReadOnly(edits);
         }
     }
-
-    internal delegate bool ProtectMemory(IntPtr address, UIntPtr bytes, uint protection, out uint original);
-    internal delegate bool FlushCode(IntPtr process, IntPtr address, UIntPtr size);
 
     internal bool HasWallPlacement { get; private set; }
     private readonly byte* image;
@@ -324,26 +316,9 @@ internal sealed unsafe class WideRuntime
         Console.WriteLine("Bound {0} operands and {1} world layer buffers.", edits, count);
     }
 
-    internal static void WriteCodeRegion(IntPtr code, UIntPtr length, Action write, ProtectMemory protect, FlushCode flush)
-    {
-        if (write == null) throw new ArgumentNullException("write");
-        if (protect == null) throw new ArgumentNullException("protect");
-        if (flush == null) throw new ArgumentNullException("flush");
-        uint previous, ignored;
-        if (!protect(code, length, PatchProtection, out previous))
-            throw new IOException("Cannot patch private code pages.");
-        try { write(); }
-        finally
-        {
-            if (!protect(code, length, previous, out ignored) ||
-                !flush(new IntPtr(-1), code, length))
-                throw new IOException("Cannot seal private engine code.");
-        }
-    }
-
     private void WriteCode(Action write)
     {
-        WriteCodeRegion((IntPtr)(image + TextStart), (UIntPtr)(uint)TextLength, write, VirtualProtect, FlushInstructionCache);
+        WideMapSections.WriteCodeRegion((IntPtr)(image + TextStart), (UIntPtr)(uint)TextLength, write);
     }
 
     // Suitable for WideMapSections(Func<int,int,IntPtr>) when both are bound

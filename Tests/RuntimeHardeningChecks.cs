@@ -259,7 +259,7 @@ internal static class WideRuntimeHardeningChecks
         // 1. Happy path: PAGE_READWRITE (0x04) -> write -> restore previous (0x20) -> FlushInstructionCache(-1, code, len).
         var events = new List<string>();
         uint currentProt = 0x20u; // PAGE_EXECUTE_READ
-        WideRuntime.ProtectMemory protect = delegate(IntPtr addr, UIntPtr len, uint prot, out uint prev)
+        WideMapSections.ProtectMemory protect = delegate(IntPtr addr, UIntPtr len, uint prot, out uint prev)
         {
             Require(addr == codePtr && len == codeLen, "protect called with wrong region");
             Require(prot != 0x40u, "protect must never request PAGE_EXECUTE_READWRITE (0x40)");
@@ -268,14 +268,14 @@ internal static class WideRuntimeHardeningChecks
             events.Add("protect:0x" + prot.ToString("X2"));
             return true;
         };
-        WideRuntime.FlushCode flush = delegate(IntPtr proc, IntPtr addr, UIntPtr len)
+        WideMapSections.FlushCode flush = delegate(IntPtr proc, IntPtr addr, UIntPtr len)
         {
             Require(proc == new IntPtr(-1) && addr == codePtr && len == codeLen, "flush called with wrong arguments");
             Require(currentProt == 0x20u, "protection must be restored before flushing instruction cache");
             events.Add("flush");
             return true;
         };
-        WideRuntime.WriteCodeRegion(codePtr, codeLen, delegate
+        WideMapSections.WriteCodeRegion(codePtr, codeLen, delegate
         {
             Require(currentProt == 0x04u, "code must be PAGE_READWRITE (0x04) during write");
             events.Add("write");
@@ -291,7 +291,7 @@ internal static class WideRuntimeHardeningChecks
         bool caughtWriteErr = false;
         try
         {
-            WideRuntime.WriteCodeRegion(codePtr, codeLen, delegate
+            WideMapSections.WriteCodeRegion(codePtr, codeLen, delegate
             {
                 events.Add("write-throws");
                 throw new InvalidOperationException("simulated patch error");
@@ -306,7 +306,7 @@ internal static class WideRuntimeHardeningChecks
         bool wroteOnFail = false, flushedOnFail = false, caughtProtFail = false;
         try
         {
-            WideRuntime.WriteCodeRegion(codePtr, codeLen,
+            WideMapSections.WriteCodeRegion(codePtr, codeLen,
                 delegate { wroteOnFail = true; },
                 delegate(IntPtr addr, UIntPtr len, uint prot, out uint prev) { prev = 0; return false; },
                 delegate(IntPtr proc, IntPtr addr, UIntPtr len) { flushedOnFail = true; return true; });
@@ -316,20 +316,21 @@ internal static class WideRuntimeHardeningChecks
 
         // 4. Restore failure or FlushInstructionCache failure must fail closed with IOException.
         int calls = 0;
-        bool caughtRestoreFail = false;
+        bool caughtRestoreFail = false, flushedAfterRestoreFailure = false;
         try
         {
-            WideRuntime.WriteCodeRegion(codePtr, codeLen, delegate { },
+            WideMapSections.WriteCodeRegion(codePtr, codeLen, delegate { },
                 delegate(IntPtr addr, UIntPtr len, uint prot, out uint prev) { prev = 0x20u; return (++calls) == 1; },
-                delegate(IntPtr proc, IntPtr addr, UIntPtr len) { return true; });
+                delegate(IntPtr proc, IntPtr addr, UIntPtr len) { flushedAfterRestoreFailure = true; return true; });
         }
         catch (IOException) { caughtRestoreFail = true; }
+        Require(flushedAfterRestoreFailure, "restore failure must still flush");
         Require(caughtRestoreFail, "restore VirtualProtect failure must throw IOException");
 
         bool caughtFlushFail = false;
         try
         {
-            WideRuntime.WriteCodeRegion(codePtr, codeLen, delegate { }, protect,
+            WideMapSections.WriteCodeRegion(codePtr, codeLen, delegate { }, protect,
                 delegate(IntPtr proc, IntPtr addr, UIntPtr len) { return false; });
         }
         catch (IOException) { caughtFlushFail = true; }
@@ -339,8 +340,8 @@ internal static class WideRuntimeHardeningChecks
     public static int Main(string[] args)
     {
         // 1. W^X constants and full restore/flush lifecycle seam.
-        Require(WideRuntime.PatchProtection == 0x04u, "PatchProtection must be PAGE_READWRITE (0x04)");
-        Require(WideRuntime.PatchProtection != 0x40u, "PatchProtection must never be PAGE_EXECUTE_READWRITE (0x40)");
+        Require(WideMapSections.PatchProtection == 0x04u, "PatchProtection must be PAGE_READWRITE (0x04)");
+        Require(WideMapSections.PatchProtection != 0x40u, "PatchProtection must never be PAGE_EXECUTE_READWRITE (0x40)");
         Require(WideRuntime.TextStart == 0x1000, "TextStart mismatch");
         Require(WideRuntime.TextLength == 0x20900c, "TextLength mismatch");
         Require(WideRuntime.MaxSiteRva == 0x1000 + 0x20900c - 4, "MaxSiteRva mismatch");

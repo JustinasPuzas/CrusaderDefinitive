@@ -1,4 +1,5 @@
 """Memory-safety, W^X, relocation-plan integrity, and PrivateLobby TCP hardening tests."""
+import argparse
 import os
 from pathlib import Path
 import re
@@ -55,7 +56,7 @@ class RuntimeHardeningTest(unittest.TestCase):
             _run([str(exe)], timeout=30)
 
     def test_wide_runtime_bounds_wx_and_shipped_1600_plans(self):
-        source = (ROOT / "Mods/LargeMaps/WideRuntime.cs").read_text(encoding="utf-8")
+        source = (ROOT / "Mods/LargeMaps/WideMapSections.cs").read_text(encoding="utf-8")
         self.assertIn("PatchProtection = 0x04", source)
         self.assertIsNone(re.search(r"VirtualProtect\s*\([^;]*0x40\b", source))
 
@@ -84,6 +85,7 @@ class RuntimeHardeningTest(unittest.TestCase):
                 "/out:" + str(exe1600),
                 str(ROOT / "Tests/RuntimeHardeningChecks.cs"),
                 str(ROOT / "Mods/LargeMaps/WideRuntime.cs"),
+                str(ROOT / "Mods/LargeMaps/WideMapSections.cs"),
             ])
             _run([
                 str(exe1600), "require-accepted:4",
@@ -97,6 +99,7 @@ class RuntimeHardeningTest(unittest.TestCase):
                 "/out:" + str(exe3200),
                 str(ROOT / "Tests/RuntimeHardeningChecks.cs"),
                 str(ROOT / "Mods/LargeMaps/WideRuntime.cs"),
+                str(ROOT / "Mods/LargeMaps/WideMapSections.cs"),
             ])
             _run([
                 str(exe3200), "require-rejected:4",
@@ -152,6 +155,7 @@ class RuntimeHardeningTest(unittest.TestCase):
                     "/out:" + str(exe),
                     str(ROOT / "Tests/RuntimeHardeningChecks.cs"),
                     str(ROOT / "Mods/LargeMaps/WideRuntime.cs"),
+                    str(ROOT / "Mods/LargeMaps/WideMapSections.cs"),
                 ])
                 accept_plans = plans_3200 if wide3200 else plans_1600
                 reject_plans = plans_1600 if wide3200 else plans_3200
@@ -163,8 +167,49 @@ class RuntimeHardeningTest(unittest.TestCase):
                     *("reject:" + str(p) for p in reject_plans),
                 ], timeout=30)
 
+    def test_wide_invite_and_bind(self):
+        sys.path.insert(0, str(ROOT / "Mods/LargeMaps"))
+        try:
+            from play_wide import connection
+        finally:
+            sys.path.pop(0)
+        host = argparse.Namespace(host=True, join=None, port=37842, bind="127.0.0.1")
+        seat, address, port, key = connection(host)
+        self.assertEqual((seat, address, port), (1, "127.0.0.1", 37842))
+        self.assertRegex(key, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(connection(host)[3], key)
+        guest = argparse.Namespace(join=f"{address}/{port}/1600/42/twinwall/{key}")
+        self.assertEqual(connection(guest), (2, address, port, key))
+        self.assertEqual(guest.landscape, "twinwall")
+        for invalid in ("::1", "127.0.0.1\n1234", "example.invalid"):
+            guest.join = f"{invalid}/{port}/1600/42/{key}"
+            with self.assertRaises(ValueError):
+                connection(guest)
+        host.bind = "::1"
+        with self.assertRaises(ValueError):
+            connection(host)
+
+    def test_wide_coop_authenticated_exchange(self):
+        csc = _csc()
+        if not csc.is_file():
+            self.skipTest(".NET Framework compiler unavailable")
+        with tempfile.TemporaryDirectory(prefix="wide-coop-") as temp:
+            exe = Path(temp) / "WideCoopChecks.exe"
+            _run([
+                str(csc), "/nologo", "/platform:x64", "/define:TEST_PRIVATELOBBY",
+                "/main:WideCoopChecks", "/nowarn:0649", "/out:" + str(exe),
+                str(ROOT / "Tests/WideCoopChecks.cs"),
+                str(ROOT / "Tests/RuntimeHardeningChecks.cs"),
+                str(ROOT / "Mods/LargeMaps/WideCoop.cs"),
+                str(ROOT / "Mods/CaptainDuel/PrivateLobby.cs"),
+                str(ROOT / "Shared/Online/AuthenticatedLobby.cs"),
+                str(ROOT / "Mods/CaptainDuel/DuelWire.cs"),
+                str(ROOT / "Shared/Online/OrderBatch.cs"),
+            ])
+            _run([str(exe), temp], timeout=30)
+
     def test_private_lobby_hardening_and_authenticated_wire(self):
-        source = (ROOT / "Mods/CaptainDuel/PrivateLobby.cs").read_text(encoding="utf-8")
+        source = (ROOT / "Shared/Online/AuthenticatedLobby.cs").read_text(encoding="utf-8")
         self.assertNotIn("SequenceEqual", source)
         self.assertNotIn("Guid.NewGuid", source)
         self.assertIn("ConstantTimeEquals", source)
@@ -179,6 +224,7 @@ class RuntimeHardeningTest(unittest.TestCase):
                 "/out:" + str(exe),
                 str(ROOT / "Tests/RuntimeHardeningChecks.cs"),
                 str(ROOT / "Mods/CaptainDuel/PrivateLobby.cs"),
+                str(ROOT / "Shared/Online/AuthenticatedLobby.cs"),
                 str(ROOT / "Mods/CaptainDuel/DuelWire.cs"),
                 str(ROOT / "Shared/Online/OrderBatch.cs"),
             ])
