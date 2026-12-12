@@ -25,6 +25,7 @@ from .errors import (
     CaptureError,
     FocusPolicyError,
     PathPolicyError,
+    ShortcutError,
     ValidationError,
     WindowNotFoundError,
     WindowStateError,
@@ -496,8 +497,11 @@ def _validate_unicode_text(text: object) -> str:
     return text
 
 
+_SUPPORTED_EDIT_CHORDS: frozenset[str] = frozenset({"ctrl+a", "ctrl+z"})
+
+
 class CrusaderGuiService:
-    """Allowlist-scoped window inspection, screenshot capture, and safe input controller."""
+    """Allowlist-scoped window inspection, window-scoped screenshot capture, and strictly HWND-bound input."""
 
     def __init__(
         self,
@@ -506,7 +510,6 @@ class CrusaderGuiService:
         allowlist: WindowAllowlist | None = None,
         safety: SafetyGuard | None = None,
         screenshot_dir: Path | None = None,
-        allow_foreground_sendinput: bool = False,
         sleeper: Callable[[float], None] | None = None,
         clock: Callable[[], float] | None = None,
         now_utc: Callable[[], datetime] | None = None,
@@ -517,7 +520,6 @@ class CrusaderGuiService:
         self._allowlist.bind_loopback_listener_lookup(backend.get_loopback_listener_pid)
         self._safety = safety or SafetyGuard()
         self._screenshot_dir = Path(screenshot_dir or default_screenshot_dir()).absolute()
-        self._allow_foreground_sendinput = bool(allow_foreground_sendinput)
         self._sleep = sleeper or time.sleep
         self._clock = clock or time.monotonic
         self._now_utc = now_utc or (lambda: datetime.now(timezone.utc))
@@ -534,28 +536,12 @@ class CrusaderGuiService:
     def screenshot_dir(self) -> Path:
         return self._screenshot_dir
 
-    @property
-    def allow_foreground_sendinput(self) -> bool:
-        return self._allow_foreground_sendinput
+    def close(self) -> None:
+        self._backend.close()
 
     def _sleep_ms(self, ms: int) -> None:
         if ms > 0:
             self._sleep(ms / 1000.0)
-
-    def _require_policy_permitted(self, policy: FocusPolicy) -> None:
-        """Fail closed on global desktop-stream SendInput unless explicitly enabled at server startup."""
-        if policy != FocusPolicy.BACKGROUND_MESSAGE_ONLY and not self._allow_foreground_sendinput:
-            raise FocusPolicyError(
-                f"focus_policy='{policy.value}' requires global Windows SendInput, which is disabled by default "
-                "because SendInput targets the shared desktop stream rather than a kernel-bound HWND. "
-                "Use window-bound focus_policy='background_message_only', or restart the MCP server with "
-                "--allow-foreground-sendinput for interactive Direct3D/Unity testing.",
-                code="FOREGROUND_INPUT_DISABLED",
-                details={
-                    "focus_policy": policy.value,
-                    "allow_foreground_sendinput": False,
-                },
-            )
 
     def _resolve_authorized_window(
         self,
@@ -668,7 +654,8 @@ class CrusaderGuiService:
         *,
         client_point: tuple[int, int] | None = None,
         check_mouse_capture: bool = False,
-    ) -> tuple[int, int] | None:
+    ) -> tuple[int, int, int] | None:
+        """Verify live foreground ownership, fail-closed GUI state, and unobstructed hit-target HWND."""
         fg = self._backend.get_foreground_hwnd()
         if fg != live.hwnd:
             raise FocusPolicyError(
@@ -678,43 +665,42 @@ class CrusaderGuiService:
                     "foreground_hwnd_hex": f"0x{fg:08X}",
                 },
             )
-        if check_mouse_capture:
-            gui_state = self._backend.get_foreground_gui_state()
-            if gui_state is None:
-                raise FocusPolicyError(
-                    "Unable to determine foreground mouse-capture/UI state via GetGUIThreadInfo; "
-                    "failing closed before foreground SendInput.",
-                    code="CAPTURE_STATE_INDETERMINATE",
-                    details={"window_id": live.window_id},
-                )
-            cap_hwnd, menu_hwnd, movesize_hwnd = gui_state
-            if cap_hwnd != 0 and not self._backend.is_descendant_or_self(
-                live.hwnd, cap_hwnd, expected_pid=live.pid
-            ):
-                raise FocusPolicyError(
-                    f"Another window (HWND 0x{cap_hwnd:08X}) currently holds mouse capture; "
-                    "refusing to inject foreground pointer input.",
-                    code="MOUSE_CAPTURE_CONFLICT",
-                    details={"window_id": live.window_id, "capture_hwnd_hex": f"0x{cap_hwnd:08X}"},
-                )
-            if menu_hwnd != 0 and not self._backend.is_descendant_or_self(
-                live.hwnd, menu_hwnd, expected_pid=live.pid
-            ):
-                raise FocusPolicyError(
-                    f"Another window (HWND 0x{menu_hwnd:08X}) currently owns an active OS menu loop; "
-                    "refusing foreground input.",
-                    code="FOREGROUND_MENU_CONFLICT",
-                    details={"window_id": live.window_id, "menu_hwnd_hex": f"0x{menu_hwnd:08X}"},
-                )
-            if movesize_hwnd != 0 and not self._backend.is_descendant_or_self(
-                live.hwnd, movesize_hwnd, expected_pid=live.pid
-            ):
-                raise FocusPolicyError(
-                    f"Another window (HWND 0x{movesize_hwnd:08X}) is in a move/size loop; "
-                    "refusing foreground input.",
-                    code="FOREGROUND_MOVESIZE_CONFLICT",
-                    details={"window_id": live.window_id, "movesize_hwnd_hex": f"0x{movesize_hwnd:08X}"},
-                )
+        gui_state = self._backend.get_foreground_gui_state()
+        if gui_state is None:
+            raise FocusPolicyError(
+                "Unable to determine foreground UI/capture state via GetGUIThreadInfo; "
+                "failing closed before foreground-verified input.",
+                code="CAPTURE_STATE_INDETERMINATE",
+                details={"window_id": live.window_id},
+            )
+        cap_hwnd, menu_hwnd, movesize_hwnd = gui_state
+        if check_mouse_capture and cap_hwnd != 0 and not self._backend.is_descendant_or_self(
+            live.hwnd, cap_hwnd, expected_pid=live.pid
+        ):
+            raise FocusPolicyError(
+                f"Another window (HWND 0x{cap_hwnd:08X}) currently holds mouse capture; "
+                "refusing pointer input.",
+                code="MOUSE_CAPTURE_CONFLICT",
+                details={"window_id": live.window_id, "capture_hwnd_hex": f"0x{cap_hwnd:08X}"},
+            )
+        if menu_hwnd != 0 and not self._backend.is_descendant_or_self(
+            live.hwnd, menu_hwnd, expected_pid=live.pid
+        ):
+            raise FocusPolicyError(
+                f"Another window (HWND 0x{menu_hwnd:08X}) currently owns an active OS menu loop; "
+                "refusing input.",
+                code="FOREGROUND_MENU_CONFLICT",
+                details={"window_id": live.window_id, "menu_hwnd_hex": f"0x{menu_hwnd:08X}"},
+            )
+        if movesize_hwnd != 0 and not self._backend.is_descendant_or_self(
+            live.hwnd, movesize_hwnd, expected_pid=live.pid
+        ):
+            raise FocusPolicyError(
+                f"Another window (HWND 0x{movesize_hwnd:08X}) is in a move/size loop; "
+                "refusing input.",
+                code="FOREGROUND_MOVESIZE_CONFLICT",
+                details={"window_id": live.window_id, "movesize_hwnd_hex": f"0x{movesize_hwnd:08X}"},
+            )
 
         if client_point is None:
             return None
@@ -730,18 +716,23 @@ class CrusaderGuiService:
                 },
             )
         sx, sy = client_to_screen(cx, cy, live.client_rect)
-        hit_root = self._backend.get_root_hwnd_at_point(sx, sy)
-        if hit_root != live.hwnd:
+        hit_hwnd, hit_root = self._backend.get_hit_hwnd_at_point(sx, sy)
+        if (
+            hit_hwnd == 0
+            or hit_root != live.hwnd
+            or not self._backend.is_descendant_or_self(live.hwnd, hit_hwnd, expected_pid=live.pid)
+        ):
             raise FocusPolicyError(
-                f"Target point ({sx}, {sy}) is obstructed by another window (root HWND 0x{hit_root:08X}); "
-                "refusing to inject pointer input.",
+                f"Target point ({sx}, {sy}) is obstructed or outside same-PID ownership "
+                f"(hit HWND 0x{hit_hwnd:08X}, root HWND 0x{hit_root:08X}); refusing pointer input.",
                 details={
                     "window_id": live.window_id,
                     "screen_point": {"x": sx, "y": sy},
+                    "hit_hwnd_hex": f"0x{hit_hwnd:08X}",
                     "obstructing_hwnd_hex": f"0x{hit_root:08X}",
                 },
             )
-        return sx, sy
+        return sx, sy, hit_hwnd
 
     def _revalidate_live_target(
         self,
@@ -749,48 +740,52 @@ class CrusaderGuiService:
         policy: FocusPolicy,
         *,
         client_point: tuple[int, int] | None = None,
-        bg_target_hwnd: int | None = None,
+        target_hwnd: int | None = None,
         check_mouse_capture: bool = False,
-    ) -> tuple[WindowInfo, tuple[int, int] | None]:
-        """Re-verify kill-switch, live allowlist/PID/title/launcher identity, focus/capture, and child ownership."""
+    ) -> tuple[WindowInfo, tuple[int, int] | None, int | None]:
+        """Re-verify kill-switch, live allowlist/PID/title/launcher identity, focus/capture, and same-PID child ownership."""
         self._safety.check_kill_switch()
         _, live = self._resolve_authorized_window(
             window_id, require_non_minimized=True, require_visible=True
         )
-        if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-            if bg_target_hwnd is not None and not self._backend.is_descendant_or_self(
-                live.hwnd, bg_target_hwnd, expected_pid=live.pid
-            ):
-                raise FocusPolicyError(
-                    f"Pinned background control 0x{bg_target_hwnd:08X} is no longer owned by "
-                    f"allowlisted window {live.window_id} (PID {live.pid}); aborted safely.",
-                    code="CHILD_TARGET_LOST",
-                    details={
-                        "window_id": live.window_id,
-                        "target_hwnd_hex": f"0x{bg_target_hwnd:08X}",
-                    },
-                )
-            if client_point is None:
-                return live, None
-            cx, cy = client_point
-            if cx < 0 or cy < 0 or cx >= live.client_rect.width or cy >= live.client_rect.height:
-                raise FocusPolicyError(
-                    f"Client point ({cx}, {cy}) is outside live window bounds "
-                    f"{live.client_rect.width}x{live.client_rect.height}; aborted safely.",
-                    details={
-                        "window_id": live.window_id,
-                        "client_point": {"x": cx, "y": cy},
-                        "client_size": {"width": live.client_rect.width, "height": live.client_rect.height},
-                    },
-                )
-            return live, client_to_screen(cx, cy, live.client_rect)
+        if target_hwnd is not None and not self._backend.is_descendant_or_self(
+            live.hwnd, target_hwnd, expected_pid=live.pid
+        ):
+            raise FocusPolicyError(
+                f"Pinned control 0x{target_hwnd:08X} is no longer owned by "
+                f"allowlisted window {live.window_id} (PID {live.pid}); aborted safely.",
+                code="CHILD_TARGET_LOST",
+                details={
+                    "window_id": live.window_id,
+                    "target_hwnd_hex": f"0x{target_hwnd:08X}",
+                },
+            )
 
-        screen_pt = self._assert_foreground_safety(
-            live,
-            client_point=client_point,
-            check_mouse_capture=check_mouse_capture,
-        )
-        return live, screen_pt
+        if policy == FocusPolicy.VERIFY_ALLOWLISTED:
+            fg_hit = self._assert_foreground_safety(
+                live,
+                client_point=client_point,
+                check_mouse_capture=check_mouse_capture,
+            )
+            if fg_hit is None:
+                return live, None, target_hwnd
+            sx, sy, hit_hwnd = fg_hit
+            return live, (sx, sy), hit_hwnd
+
+        if client_point is None:
+            return live, None, target_hwnd
+        cx, cy = client_point
+        if cx < 0 or cy < 0 or cx >= live.client_rect.width or cy >= live.client_rect.height:
+            raise FocusPolicyError(
+                f"Client point ({cx}, {cy}) is outside live window bounds "
+                f"{live.client_rect.width}x{live.client_rect.height}; aborted safely.",
+                details={
+                    "window_id": live.window_id,
+                    "client_point": {"x": cx, "y": cy},
+                    "client_size": {"width": live.client_rect.width, "height": live.client_rect.height},
+                },
+            )
+        return live, client_to_screen(cx, cy, live.client_rect), target_hwnd
 
     def _prepare_target(
         self,
@@ -799,23 +794,10 @@ class CrusaderGuiService:
         *,
         client_point: tuple[int, int] | None = None,
         check_mouse_capture: bool = False,
-    ) -> tuple[WindowInfo, dict[str, Any], tuple[int, int] | None]:
-        """Enforce focus_policy and live unobstructed hit-testing before input delivery."""
-        focus_changed = False
-        live_info = info
-
-        if policy == FocusPolicy.ACTIVATE_ALLOWLISTED:
-            fg = self._backend.get_foreground_hwnd()
-            if fg != live_info.hwnd:
-                if not self._backend.activate_window(live_info.hwnd):
-                    raise FocusPolicyError(
-                        f"Failed to activate allowlisted window {live_info.window_id} ('{live_info.title}') into foreground.",
-                        details={"window_id": live_info.window_id, "focus_policy": policy.value},
-                    )
-                focus_changed = True
-
-        live_info, screen_point = self._revalidate_live_target(
-            live_info.window_id,
+    ) -> tuple[WindowInfo, dict[str, Any], tuple[int, int] | None, int | None]:
+        """Enforce focus_policy and live unobstructed verification before HWND-bound input delivery."""
+        live_info, screen_point, hit_hwnd = self._revalidate_live_target(
+            info.window_id,
             policy,
             client_point=client_point,
             check_mouse_capture=check_mouse_capture,
@@ -824,25 +806,43 @@ class CrusaderGuiService:
             live_info,
             {
                 "focus_policy": policy.value,
-                "focus_changed": focus_changed,
-                "delivery_method": (
-                    "background_post_message"
-                    if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY
-                    else "foreground_send_input"
-                ),
+                "focus_changed": False,
+                "delivery_method": "hwnd_post_message",
             },
             screen_point,
+            hit_hwnd,
         )
 
-    def _resolve_bg_keyboard_target(self, live: WindowInfo) -> int:
-        """Resolve an authorized same-PID focused descendant for background keyboard messages, or fail closed."""
+    def _resolve_pointer_target(
+        self, live: WindowInfo, client_x: int, client_y: int, *, hit_hwnd: int | None = None
+    ) -> int:
+        """Resolve and verify a same-PID target HWND for strictly HWND-bound pointer delivery."""
+        if (
+            hit_hwnd is not None
+            and hit_hwnd != 0
+            and self._backend.is_descendant_or_self(live.hwnd, hit_hwnd, expected_pid=live.pid)
+        ):
+            target = hit_hwnd
+        else:
+            target = self._backend.resolve_background_target(live.hwnd, client_x, client_y)
+        if not self._backend.is_descendant_or_self(live.hwnd, target, expected_pid=live.pid):
+            raise FocusPolicyError(
+                f"Resolved pointer control 0x{target:08X} is not a same-PID descendant of "
+                f"allowlisted {live.window_id}; refusing pointer delivery.",
+                code="CHILD_TARGET_LOST",
+                details={"window_id": live.window_id, "target_hwnd_hex": f"0x{target:08X}"},
+            )
+        return target
+
+    def _resolve_keyboard_target(self, live: WindowInfo) -> int:
+        """Resolve an authorized same-PID focused descendant for HWND-bound keyboard messages, or fail closed."""
         focus_hwnd, _ = self._backend.get_thread_gui_info(live.hwnd)
         if focus_hwnd != 0:
             if self._backend.is_descendant_or_self(live.hwnd, focus_hwnd, expected_pid=live.pid):
                 return focus_hwnd
             raise FocusPolicyError(
                 f"Thread keyboard focus (HWND 0x{focus_hwnd:08X}) is not a same-PID descendant of "
-                f"allowlisted {live.window_id}; refusing background keyboard delivery.",
+                f"allowlisted {live.window_id}; refusing keyboard delivery.",
                 code="BACKGROUND_FOCUS_UNAVAILABLE",
                 details={
                     "window_id": live.window_id,
@@ -853,19 +853,19 @@ class CrusaderGuiService:
             return live.hwnd
         raise FocusPolicyError(
             f"Allowlisted window {live.window_id} ('{live.title}') has child controls but no active "
-            "focused control reported by GetGUIThreadInfo; background PostMessage keyboard delivery "
+            "focused control reported by GetGUIThreadInfo; HWND-bound PostMessage keyboard delivery "
             "cannot target an unfocused child control reliably.",
             code="BACKGROUND_FOCUS_UNAVAILABLE",
             details={"window_id": live.window_id},
         )
 
-    def _assert_foreground_keyboard_safe(
+    def _assert_physical_modifiers_safe(
         self,
         specs: Sequence[KeySpec] | None = None,
         *,
         is_text: bool = False,
     ) -> None:
-        """Fail closed if live physical OS modifiers combine with input into a blocked chord."""
+        """Fail closed if live physical OS modifiers combine with foreground-verified input into a blocked chord."""
         held = self._backend.get_active_modifier_vks()
         if is_text:
             check_physical_modifiers_for_text(held)
@@ -876,38 +876,36 @@ class CrusaderGuiService:
         self,
         window_id: str,
         policy: FocusPolicy,
-        pinned_bg_target: int | None,
+        pinned_target: int,
         *,
         specs: Sequence[KeySpec] | None = None,
         is_text: bool = False,
     ) -> WindowInfo:
         """Unified per-step revalidation for press_key, hotkey, and type_text.
 
-        In background mode, re-verifies BOTH live allowlist/PID AND that the focused child control
-        has not moved to a different control since the action started.
+        Re-verifies live allowlist/PID, focus policy, same-PID child ownership, AND that the
+        focused descendant has not moved to a different control since the action started.
         """
-        live, _ = self._revalidate_live_target(
-            window_id, policy, bg_target_hwnd=pinned_bg_target, check_mouse_capture=False
+        live, _, _ = self._revalidate_live_target(
+            window_id, policy, target_hwnd=pinned_target, check_mouse_capture=False
         )
-        if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-            current_target = self._resolve_bg_keyboard_target(live)
-            if pinned_bg_target is not None and current_target != pinned_bg_target:
-                raise FocusPolicyError(
-                    f"Focused background control changed mid-action from 0x{pinned_bg_target:08X} "
-                    f"to 0x{current_target:08X}; aborted safely to avoid typing into the wrong control.",
-                    code="BACKGROUND_FOCUS_CHANGED",
-                    details={
-                        "window_id": live.window_id,
-                        "initial_target_hwnd_hex": f"0x{pinned_bg_target:08X}",
-                        "current_target_hwnd_hex": f"0x{current_target:08X}",
-                    },
-                )
-            return live
-
-        self._assert_foreground_keyboard_safe(specs, is_text=is_text)
+        current_target = self._resolve_keyboard_target(live)
+        if current_target != pinned_target:
+            raise FocusPolicyError(
+                f"Focused control changed mid-action from 0x{pinned_target:08X} "
+                f"to 0x{current_target:08X}; aborted safely to avoid typing into the wrong control.",
+                code="BACKGROUND_FOCUS_CHANGED",
+                details={
+                    "window_id": live.window_id,
+                    "initial_target_hwnd_hex": f"0x{pinned_target:08X}",
+                    "current_target_hwnd_hex": f"0x{current_target:08X}",
+                },
+            )
+        if policy == FocusPolicy.VERIFY_ALLOWLISTED:
+            self._assert_physical_modifiers_safe(specs, is_text=is_text)
         return live
 
-    def _can_safely_release_bg(self, hwnd: int, expected_pid: int, target_hwnd: int) -> bool:
+    def _can_safely_release_hwnd(self, hwnd: int, expected_pid: int, target_hwnd: int) -> bool:
         """Confirm root HWND still belongs to the same PID and still owns target_hwnd before posting release."""
         rec = self._backend.get_window_record(hwnd)
         if rec is None or rec.pid != expected_pid:
@@ -917,24 +915,18 @@ class CrusaderGuiService:
     def _release_pressed_keys(
         self,
         live_info: WindowInfo,
-        policy: FocusPolicy,
         pressed: Sequence[KeySpec],
         *,
-        bg_target: int | None = None,
+        target_hwnd: int,
         step_delay_ms: int = 0,
         aborted: bool = False,
     ) -> None:
-        """Attempt independent release of EVERY held key even if one release call fails."""
+        """Attempt independent HWND-bound release of EVERY held key even if one release call fails."""
         first_error: OSError | None = None
         for spec in reversed(pressed):
             try:
-                if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-                    if bg_target is not None and self._can_safely_release_bg(
-                        live_info.hwnd, live_info.pid, bg_target
-                    ):
-                        self._backend.post_key(live_info.hwnd, spec, down=False, target_hwnd=bg_target)
-                else:
-                    self._backend.send_key(spec, down=False)
+                if self._can_safely_release_hwnd(live_info.hwnd, live_info.pid, target_hwnd):
+                    self._backend.post_key(live_info.hwnd, spec, down=False, target_hwnd=target_hwnd)
             except OSError as exc:
                 if first_error is None:
                     first_error = exc
@@ -942,27 +934,6 @@ class CrusaderGuiService:
                 self._sleep_ms(step_delay_ms)
         if first_error is not None and not aborted:
             raise first_error
-
-    def _release_foreground_button_safely(
-        self,
-        window_id: str,
-        policy: FocusPolicy,
-        client_point: tuple[int, int],
-        button: MouseButton,
-    ) -> bool:
-        """Release a held foreground button; returns True if released on verified client, False if emergency state recovery."""
-        try:
-            _, pt = self._revalidate_live_target(
-                window_id, policy, client_point=client_point, check_mouse_capture=True
-            )
-            if pt is not None:
-                self._backend.send_mouse_move_and_button(pt[0], pt[1], button, down=False)
-                return True
-        except Exception:
-            pass
-        # Explicit state recovery: release virtual button state without moving cursor to avoid stuck button.
-        self._backend.send_mouse_button(button, down=False)
-        return False
 
     def _execute_button_tap(
         self,
@@ -974,57 +945,30 @@ class CrusaderGuiService:
         hold_ms: int,
         policy: FocusPolicy,
         double_click_msg: bool = False,
-        bg_target: int | None = None,
+        target_hwnd: int,
+        before_down_hook: Callable[[], None] | None = None,
     ) -> tuple[int, int]:
-        """Unified press/hold/release lifecycle with live revalidation and guaranteed button-up cleanup."""
-        if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-            target = (
-                bg_target
-                if bg_target is not None
-                else self._backend.resolve_background_target(info.hwnd, client_x, client_y)
-            )
-            live, screen_pt = self._revalidate_live_target(
-                info.window_id, policy, client_point=(client_x, client_y), bg_target_hwnd=target
-            )
-            assert screen_pt is not None
-            self._backend.post_mouse_move(live.hwnd, client_x, client_y, target_hwnd=target)
-            self._backend.post_mouse_button(
-                live.hwnd,
-                client_x,
-                client_y,
-                button,
-                down=True,
-                double_click=double_click_msg,
-                target_hwnd=target,
-            )
-            aborted = False
-            try:
-                self._sleep_ms(hold_ms)
-            except BaseException:
-                aborted = True
-                raise
-            finally:
-                if self._can_safely_release_bg(live.hwnd, live.pid, target):
-                    try:
-                        self._backend.post_mouse_button(
-                            live.hwnd, client_x, client_y, button, down=False, target_hwnd=target
-                        )
-                    except OSError:
-                        if not aborted:
-                            raise
-            return screen_pt
-
-        _, screen_pt = self._revalidate_live_target(
-            info.window_id, policy, client_point=(client_x, client_y), check_mouse_capture=True
+        """Unified strictly HWND-bound press/hold/release lifecycle with guaranteed HWND-bound cleanup."""
+        live, screen_pt, _ = self._revalidate_live_target(
+            info.window_id,
+            policy,
+            client_point=(client_x, client_y),
+            target_hwnd=target_hwnd,
+            check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
         )
         assert screen_pt is not None
-        sx, sy = screen_pt
-        if hold_ms == 0:
-            # Zero-hold foreground tap: single atomic SendInput(3, [MOVE, DOWN, UP]) syscall.
-            self._backend.send_mouse_click_atomic(sx, sy, button)
-            return sx, sy
-
-        self._backend.send_mouse_move_and_button(sx, sy, button, down=True)
+        if before_down_hook is not None:
+            before_down_hook()
+        self._backend.post_mouse_move(live.hwnd, client_x, client_y, target_hwnd=target_hwnd)
+        self._backend.post_mouse_button(
+            live.hwnd,
+            client_x,
+            client_y,
+            button,
+            down=True,
+            double_click=double_click_msg,
+            target_hwnd=target_hwnd,
+        )
         aborted = False
         try:
             self._sleep_ms(hold_ms)
@@ -1032,12 +976,15 @@ class CrusaderGuiService:
             aborted = True
             raise
         finally:
-            try:
-                self._release_foreground_button_safely(info.window_id, policy, (client_x, client_y), button)
-            except OSError:
-                if not aborted:
-                    raise
-        return sx, sy
+            if self._can_safely_release_hwnd(live.hwnd, live.pid, target_hwnd):
+                try:
+                    self._backend.post_mouse_button(
+                        live.hwnd, client_x, client_y, button, down=False, target_hwnd=target_hwnd
+                    )
+                except OSError:
+                    if not aborted:
+                        raise
+        return screen_pt
 
     # ------------------------------------------------------------------
     # Discovery & Status Tools
@@ -1083,8 +1030,19 @@ class CrusaderGuiService:
             "safety": self._safety.status(),
             "screenshot_dir": str(self._screenshot_dir),
             "wgc_available": self._backend.supports_wgc(),
+            "active_print_window_workers": self._backend.active_print_window_workers,
             "default_focus_policy": FocusPolicy.BACKGROUND_MESSAGE_ONLY.value,
-            "foreground_sendinput_enabled": self._allow_foreground_sendinput,
+            "supported_focus_policies": [p.value for p in FocusPolicy],
+            "global_sendinput_enabled": False,
+            "input_delivery_capabilities": {
+                "pointer": "hwnd_post_message",
+                "single_key": "hwnd_post_message",
+                "unicode_text": "hwnd_post_message_utf16",
+                "modifier_chords": {
+                    "win32_edit": ["ctrl+a (EM_SETSEL)", "ctrl+z (EM_UNDO)"],
+                    "other_targets": "unsupported_fail_closed",
+                },
+            },
             "loader_automation_notices": self._allowlist.collect_loader_automation_notices(),
             "allowlist_rules": [
                 {
@@ -1222,7 +1180,6 @@ class CrusaderGuiService:
     ) -> dict[str, Any]:
         coord_space = parse_coordinate_space(coordinate_space)
         policy = _parse_focus_policy(focus_policy)
-        self._require_policy_permitted(policy)
         _, info = self._resolve_authorized_window(
             window_id, require_non_minimized=True, require_visible=True
         )
@@ -1236,27 +1193,26 @@ class CrusaderGuiService:
         )
 
         budget = self._safety.acquire_action_slot("move_mouse")
-        live_info, delivery, screen_pt = self._prepare_target(
+        live_info, delivery, _, hit_hwnd = self._prepare_target(
             info, policy, client_point=(cx, cy), check_mouse_capture=True
+        )
+        target = self._resolve_pointer_target(live_info, cx, cy, hit_hwnd=hit_hwnd)
+        live_info, screen_pt, _ = self._revalidate_live_target(
+            live_info.window_id,
+            policy,
+            client_point=(cx, cy),
+            target_hwnd=target,
+            check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
         )
         assert screen_pt is not None
         sx, sy = screen_pt
-
-        if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-            target = self._backend.resolve_background_target(live_info.hwnd, cx, cy)
-            live_info, screen_pt = self._revalidate_live_target(
-                live_info.window_id, policy, client_point=(cx, cy), bg_target_hwnd=target
-            )
-            assert screen_pt is not None
-            sx, sy = screen_pt
-            self._backend.post_mouse_move(live_info.hwnd, cx, cy, target_hwnd=target)
-        else:
-            self._backend.send_mouse_move(sx, sy)
+        self._backend.post_mouse_move(live_info.hwnd, cx, cy, target_hwnd=target)
 
         return {
             "ok": True,
             "action": "move_mouse",
             "window_id": live_info.window_id,
+            "target_hwnd_hex": f"0x{target:08X}",
             "client_point": {"x": cx, "y": cy},
             "screen_point": {"x": sx, "y": sy},
             "dpi_scale": live_info.dpi_scale,
@@ -1279,7 +1235,6 @@ class CrusaderGuiService:
         btn = _parse_mouse_button(button)
         hold = _require_int_range(hold_ms, "hold_ms", default=25, min_val=0, max_val=5000)
         policy = _parse_focus_policy(focus_policy)
-        self._require_policy_permitted(policy)
 
         _, info = self._resolve_authorized_window(
             window_id, require_non_minimized=True, require_visible=True
@@ -1294,16 +1249,20 @@ class CrusaderGuiService:
         )
 
         budget = self._safety.acquire_action_slot("click")
-        live_info, delivery, _ = self._prepare_target(
+        live_info, delivery, _, hit_hwnd = self._prepare_target(
             info, policy, client_point=(cx, cy), check_mouse_capture=True
         )
-        sx, sy = self._execute_button_tap(live_info, cx, cy, btn, hold_ms=hold, policy=policy)
+        target = self._resolve_pointer_target(live_info, cx, cy, hit_hwnd=hit_hwnd)
+        sx, sy = self._execute_button_tap(
+            live_info, cx, cy, btn, hold_ms=hold, policy=policy, target_hwnd=target
+        )
 
         return {
             "ok": True,
             "action": "click",
             "button": btn.value,
             "window_id": live_info.window_id,
+            "target_hwnd_hex": f"0x{target:08X}",
             "client_point": {"x": cx, "y": cy},
             "screen_point": {"x": sx, "y": sy},
             "hold_ms": hold,
@@ -1351,21 +1310,18 @@ class CrusaderGuiService:
         interval = _require_int_range(interval_ms, "interval_ms", default=60, min_val=0, max_val=1000)
         hold = _require_int_range(hold_ms, "hold_ms", default=20, min_val=0, max_val=2000)
         policy = _parse_focus_policy(focus_policy)
-        self._require_policy_permitted(policy)
 
-        max_dbl_ms: int | None = None
-        if policy != FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-            max_dbl_ms = self._backend.get_double_click_time_ms()
-            if hold + interval > max_dbl_ms:
-                raise ValidationError(
-                    f"Foreground double_click timing (hold_ms={hold} + interval_ms={interval} = {hold + interval}ms) "
-                    f"exceeds Windows GetDoubleClickTime() ({max_dbl_ms}ms); reduce hold_ms/interval_ms or invoke click twice.",
-                    details={
-                        "hold_ms": hold,
-                        "interval_ms": interval,
-                        "double_click_time_ms": max_dbl_ms,
-                    },
-                )
+        max_dbl_ms = self._backend.get_double_click_time_ms()
+        if hold + interval > max_dbl_ms:
+            raise ValidationError(
+                f"double_click timing (hold_ms={hold} + interval_ms={interval} = {hold + interval}ms) "
+                f"exceeds Windows GetDoubleClickTime() ({max_dbl_ms}ms); reduce hold_ms/interval_ms or invoke click twice.",
+                details={
+                    "hold_ms": hold,
+                    "interval_ms": interval,
+                    "double_click_time_ms": max_dbl_ms,
+                },
+            )
 
         _, info = self._resolve_authorized_window(
             window_id, require_non_minimized=True, require_visible=True
@@ -1380,43 +1336,78 @@ class CrusaderGuiService:
         )
 
         budget = self._safety.acquire_action_slot("double_click")
-        live_info, delivery, _ = self._prepare_target(
+        live_info, delivery, _, hit_hwnd = self._prepare_target(
             info, policy, client_point=(cx, cy), check_mouse_capture=True
         )
+        target = self._resolve_pointer_target(live_info, cx, cy, hit_hwnd=hit_hwnd)
 
-        bg_target = (
-            self._backend.resolve_background_target(live_info.hwnd, cx, cy)
-            if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY
-            else None
-        )
-        t_start = self._clock()
+        first_down_at = [0.0]
+
+        def _mark_first_down() -> None:
+            first_down_at[0] = self._clock()
+
         sx, sy = self._execute_button_tap(
-            live_info, cx, cy, btn, hold_ms=hold, policy=policy, double_click_msg=False, bg_target=bg_target
+            live_info,
+            cx,
+            cy,
+            btn,
+            hold_ms=hold,
+            policy=policy,
+            double_click_msg=False,
+            target_hwnd=target,
+            before_down_hook=_mark_first_down,
         )
         self._sleep_ms(interval)
-        elapsed_ms = int(round((self._clock() - t_start) * 1000.0))
+
+        measured_elapsed = [0]
+
+        def _assert_double_click_deadline_at_delivery() -> None:
+            elapsed_ms = int(round((self._clock() - first_down_at[0]) * 1000.0))
+            measured_elapsed[0] = elapsed_ms
+            if elapsed_ms > max_dbl_ms:
+                raise FocusPolicyError(
+                    f"Double-click timing window expired before second tap ({elapsed_ms}ms > {max_dbl_ms}ms); "
+                    "aborted before second click so two unrelated single clicks are not reported as a double-click.",
+                    code="DOUBLE_CLICK_TIMEOUT_EXCEEDED",
+                    details={
+                        "window_id": live_info.window_id,
+                        "target_hwnd_hex": f"0x{target:08X}",
+                        "first_click_delivered": True,
+                        "second_click_delivered": False,
+                        "elapsed_between_downs_ms": elapsed_ms,
+                        "double_click_time_ms": max_dbl_ms,
+                    },
+                )
+
         sx, sy = self._execute_button_tap(
-            live_info, cx, cy, btn, hold_ms=hold, policy=policy, double_click_msg=True, bg_target=bg_target
+            live_info,
+            cx,
+            cy,
+            btn,
+            hold_ms=hold,
+            policy=policy,
+            double_click_msg=True,
+            target_hwnd=target,
+            before_down_hook=_assert_double_click_deadline_at_delivery,
         )
 
-        result: dict[str, Any] = {
+        return {
             "ok": True,
             "action": "double_click",
             "button": btn.value,
             "window_id": live_info.window_id,
+            "target_hwnd_hex": f"0x{target:08X}",
             "client_point": {"x": cx, "y": cy},
             "screen_point": {"x": sx, "y": sy},
             "interval_ms": interval,
             "hold_ms": hold,
+            "double_click_time_ms": max_dbl_ms,
+            "elapsed_between_downs_ms": measured_elapsed[0],
+            "within_double_click_time": True,
             "dpi_scale": live_info.dpi_scale,
             **delivery,
             "safety": budget,
         }
-        if max_dbl_ms is not None:
-            result["double_click_time_ms"] = max_dbl_ms
-            result["elapsed_between_downs_ms"] = elapsed_ms
-            result["within_double_click_time"] = elapsed_ms <= max_dbl_ms
-        return result
 
     def drag(
         self,
@@ -1439,7 +1430,6 @@ class CrusaderGuiService:
         duration = _require_int_range(duration_ms, "duration_ms", default=200, min_val=0, max_val=10000)
         hold = _require_int_range(hold_ms, "hold_ms", default=30, min_val=0, max_val=5000)
         policy = _parse_focus_policy(focus_policy)
-        self._require_policy_permitted(policy)
 
         _, info = self._resolve_authorized_window(
             window_id, require_non_minimized=True, require_visible=True
@@ -1462,106 +1452,82 @@ class CrusaderGuiService:
         )
 
         budget = self._safety.acquire_action_slot("drag")
-        live_info, delivery, start_screen = self._prepare_target(
+        live_info, delivery, start_screen, hit_hwnd = self._prepare_target(
             info, policy, client_point=(scx, scy), check_mouse_capture=True
         )
         assert start_screen is not None
         ssx, ssy = start_screen
-        _, end_screen = self._revalidate_live_target(
-            live_info.window_id, policy, client_point=(ecx, ecy), check_mouse_capture=True
+        gesture_target = self._resolve_pointer_target(live_info, scx, scy, hit_hwnd=hit_hwnd)
+        _, end_screen, _ = self._revalidate_live_target(
+            live_info.window_id,
+            policy,
+            client_point=(ecx, ecy),
+            target_hwnd=gesture_target,
+            check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
         )
         assert end_screen is not None
         esx, esy = end_screen
 
         step_delay = (duration / step_count) if step_count > 0 else 0.0
-        if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-            gesture_target = self._backend.resolve_background_target(live_info.hwnd, scx, scy)
-            self._revalidate_live_target(
-                live_info.window_id, policy, client_point=(scx, scy), bg_target_hwnd=gesture_target
-            )
-            self._backend.post_mouse_move(live_info.hwnd, scx, scy, target_hwnd=gesture_target)
-            self._backend.post_mouse_button(
-                live_info.hwnd, scx, scy, btn, down=True, target_hwnd=gesture_target
-            )
-            last_x, last_y = scx, scy
-            aborted = False
-            try:
-                self._sleep_ms(hold)
-                for idx in range(1, step_count + 1):
-                    t = idx / step_count
-                    next_x = int(round(scx + (ecx - scx) * t))
-                    next_y = int(round(scy + (ecy - scy) * t))
-                    self._revalidate_live_target(
-                        live_info.window_id,
-                        policy,
-                        client_point=(next_x, next_y),
-                        bg_target_hwnd=gesture_target,
-                    )
-                    last_x, last_y = next_x, next_y
-                    self._backend.post_mouse_move(
-                        live_info.hwnd,
-                        last_x,
-                        last_y,
-                        held_button=btn,
-                        target_hwnd=gesture_target,
-                    )
-                    if step_delay > 0:
-                        self._sleep(step_delay / 1000.0)
-            except BaseException:
-                aborted = True
-                raise
-            finally:
-                if self._can_safely_release_bg(live_info.hwnd, live_info.pid, gesture_target):
-                    try:
-                        self._backend.post_mouse_button(
-                            live_info.hwnd, last_x, last_y, btn, down=False, target_hwnd=gesture_target
-                        )
-                    except OSError:
-                        if not aborted:
-                            raise
-        else:
-            _, start_pt = self._revalidate_live_target(
-                live_info.window_id, policy, client_point=(scx, scy), check_mouse_capture=True
-            )
-            assert start_pt is not None
-            ssx, ssy = start_pt
-            self._backend.send_mouse_move_and_button(ssx, ssy, btn, down=True)
-            last_cx, last_cy = scx, scy
-            last_sx, last_sy = ssx, ssy
-            aborted = False
-            try:
-                self._sleep_ms(hold)
-                for idx in range(1, step_count + 1):
-                    t = idx / step_count
-                    cur_cx = int(round(scx + (ecx - scx) * t))
-                    cur_cy = int(round(scy + (ecy - scy) * t))
-                    _, step_pt = self._revalidate_live_target(
-                        live_info.window_id, policy, client_point=(cur_cx, cur_cy), check_mouse_capture=True
-                    )
-                    assert step_pt is not None
-                    last_cx, last_cy = cur_cx, cur_cy
-                    last_sx, last_sy = step_pt
-                    self._backend.send_mouse_move(last_sx, last_sy)
-                    if step_delay > 0:
-                        self._sleep(step_delay / 1000.0)
-            except BaseException:
-                aborted = True
-                raise
-            finally:
+        self._revalidate_live_target(
+            live_info.window_id,
+            policy,
+            client_point=(scx, scy),
+            target_hwnd=gesture_target,
+            check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
+        )
+        self._backend.post_mouse_move(live_info.hwnd, scx, scy, target_hwnd=gesture_target)
+        self._backend.post_mouse_button(
+            live_info.hwnd, scx, scy, btn, down=True, target_hwnd=gesture_target
+        )
+        last_x, last_y = scx, scy
+        last_sx, last_sy = ssx, ssy
+        aborted = False
+        try:
+            self._sleep_ms(hold)
+            for idx in range(1, step_count + 1):
+                t = idx / step_count
+                next_x = int(round(scx + (ecx - scx) * t))
+                next_y = int(round(scy + (ecy - scy) * t))
+                _, step_screen, _ = self._revalidate_live_target(
+                    live_info.window_id,
+                    policy,
+                    client_point=(next_x, next_y),
+                    target_hwnd=gesture_target,
+                    check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
+                )
+                assert step_screen is not None
+                last_x, last_y = next_x, next_y
+                last_sx, last_sy = step_screen
+                self._backend.post_mouse_move(
+                    live_info.hwnd,
+                    last_x,
+                    last_y,
+                    held_button=btn,
+                    target_hwnd=gesture_target,
+                )
+                if step_delay > 0:
+                    self._sleep(step_delay / 1000.0)
+        except BaseException:
+            aborted = True
+            raise
+        finally:
+            if self._can_safely_release_hwnd(live_info.hwnd, live_info.pid, gesture_target):
                 try:
-                    self._release_foreground_button_safely(
-                        live_info.window_id, policy, (last_cx, last_cy), btn
+                    self._backend.post_mouse_button(
+                        live_info.hwnd, last_x, last_y, btn, down=False, target_hwnd=gesture_target
                     )
                 except OSError:
                     if not aborted:
                         raise
-            esx, esy = last_sx, last_sy
+        esx, esy = last_sx, last_sy
 
         return {
             "ok": True,
             "action": "drag",
             "button": btn.value,
             "window_id": live_info.window_id,
+            "target_hwnd_hex": f"0x{gesture_target:08X}",
             "start_client": {"x": scx, "y": scy},
             "end_client": {"x": ecx, "y": ecy},
             "start_screen": {"x": ssx, "y": ssy},
@@ -1590,7 +1556,6 @@ class CrusaderGuiService:
         horiz = _require_bool(horizontal, "horizontal", default=False)
         coord_space = parse_coordinate_space(coordinate_space)
         policy = _parse_focus_policy(focus_policy)
-        self._require_policy_permitted(policy)
 
         _, info = self._resolve_authorized_window(
             window_id, require_non_minimized=True, require_visible=True
@@ -1611,29 +1576,28 @@ class CrusaderGuiService:
             )
 
         budget = self._safety.acquire_action_slot("scroll")
-        live_info, delivery, screen_pt = self._prepare_target(
+        live_info, delivery, _, hit_hwnd = self._prepare_target(
             info, policy, client_point=(cx, cy), check_mouse_capture=True
+        )
+        wheel_target = self._resolve_pointer_target(live_info, cx, cy, hit_hwnd=hit_hwnd)
+        live_info, screen_pt, _ = self._revalidate_live_target(
+            live_info.window_id,
+            policy,
+            client_point=(cx, cy),
+            target_hwnd=wheel_target,
+            check_mouse_capture=(policy == FocusPolicy.VERIFY_ALLOWLISTED),
         )
         assert screen_pt is not None
         sx, sy = screen_pt
-
-        if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-            wheel_target = self._backend.resolve_background_target(live_info.hwnd, cx, cy)
-            live_info, screen_pt = self._revalidate_live_target(
-                live_info.window_id, policy, client_point=(cx, cy), bg_target_hwnd=wheel_target
-            )
-            assert screen_pt is not None
-            sx, sy = screen_pt
-            self._backend.post_mouse_wheel(
-                live_info.hwnd, cx, cy, sx, sy, detents, horizontal=horiz, target_hwnd=wheel_target
-            )
-        else:
-            self._backend.send_mouse_move_and_wheel(sx, sy, detents, horizontal=horiz)
+        self._backend.post_mouse_wheel(
+            live_info.hwnd, cx, cy, sx, sy, detents, horizontal=horiz, target_hwnd=wheel_target
+        )
 
         return {
             "ok": True,
             "action": "scroll",
             "window_id": live_info.window_id,
+            "target_hwnd_hex": f"0x{wheel_target:08X}",
             "delta": detents,
             "horizontal": horiz,
             "client_point": {"x": cx, "y": cy},
@@ -1644,7 +1608,7 @@ class CrusaderGuiService:
         }
 
     # ------------------------------------------------------------------
-    # Keyboard Input Tools (Unified Target Revalidation & Cleanup)
+    # Keyboard Input Tools (Strictly HWND-Bound, Per-Step Focus Checks)
     # ------------------------------------------------------------------
 
     def press_key(
@@ -1662,21 +1626,15 @@ class CrusaderGuiService:
         count = _require_int_range(repeat, "repeat", default=1, min_val=1, max_val=20)
         interval = _require_int_range(interval_ms, "interval_ms", default=40, min_val=0, max_val=2000)
         policy = _parse_focus_policy(focus_policy)
-        self._require_policy_permitted(policy)
 
         _, info = self._resolve_authorized_window(
             window_id, require_non_minimized=True, require_visible=True
         )
-        if policy != FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-            self._assert_foreground_keyboard_safe((spec,))
+        if policy == FocusPolicy.VERIFY_ALLOWLISTED:
+            self._assert_physical_modifiers_safe((spec,))
         budget = self._safety.acquire_action_slot("press_key")
-        live_info, delivery, _ = self._prepare_target(info, policy)
-
-        kb_target = (
-            self._resolve_bg_keyboard_target(live_info)
-            if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY
-            else None
-        )
+        live_info, delivery, _, _ = self._prepare_target(info, policy)
+        kb_target = self._resolve_keyboard_target(live_info)
 
         for idx in range(count):
             if idx > 0:
@@ -1685,10 +1643,7 @@ class CrusaderGuiService:
                 live_info.window_id, policy, kb_target, specs=(spec,)
             )
             pressed = [spec]
-            if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-                self._backend.post_key(live_info.hwnd, spec, down=True, target_hwnd=kb_target)
-            else:
-                self._backend.send_key(spec, down=True)
+            self._backend.post_key(live_info.hwnd, spec, down=True, target_hwnd=kb_target)
             aborted = False
             try:
                 self._sleep_ms(hold)
@@ -1697,13 +1652,14 @@ class CrusaderGuiService:
                 raise
             finally:
                 self._release_pressed_keys(
-                    live_info, policy, pressed, bg_target=kb_target, aborted=aborted
+                    live_info, pressed, target_hwnd=kb_target, aborted=aborted
                 )
 
-        result: dict[str, Any] = {
+        return {
             "ok": True,
             "action": "press_key",
             "window_id": live_info.window_id,
+            "target_hwnd_hex": f"0x{kb_target:08X}",
             "key": spec.canonical_name,
             "vk": spec.vk,
             "repeat": count,
@@ -1711,9 +1667,6 @@ class CrusaderGuiService:
             **delivery,
             "safety": budget,
         }
-        if kb_target is not None:
-            result["target_hwnd_hex"] = f"0x{kb_target:08X}"
-        return result
 
     def hotkey(
         self,
@@ -1728,22 +1681,63 @@ class CrusaderGuiService:
         hold = _require_int_range(hold_ms, "hold_ms", default=45, min_val=0, max_val=5000)
         step_delay = _require_int_range(step_delay_ms, "step_delay_ms", default=15, min_val=0, max_val=1000)
         policy = _parse_focus_policy(focus_policy)
-        self._require_policy_permitted(policy)
 
         _, info = self._resolve_authorized_window(
             window_id, require_non_minimized=True, require_visible=True
         )
-        if policy != FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-            self._assert_foreground_keyboard_safe(specs)
+        if policy == FocusPolicy.VERIFY_ALLOWLISTED:
+            self._assert_physical_modifiers_safe(specs)
         budget = self._safety.acquire_action_slot("hotkey")
-        live_info, delivery, _ = self._prepare_target(info, policy)
+        live_info, delivery, _, _ = self._prepare_target(info, policy)
+        kb_target = self._resolve_keyboard_target(live_info)
 
-        kb_target = (
-            self._resolve_bg_keyboard_target(live_info)
-            if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY
-            else None
-        )
+        has_modifiers = any(spec.is_modifier for spec in specs)
+        if has_modifiers:
+            chord_sig = "+".join(spec.canonical_name for spec in specs)
+            target_class = self._backend.get_window_class_name(kb_target)
+            if target_class.strip().lower() == "edit" and chord_sig in _SUPPORTED_EDIT_CHORDS:
+                live_info = self._revalidate_keyboard_step(
+                    live_info.window_id, policy, kb_target, specs=specs
+                )
+                control_msg = self._backend.post_edit_control_chord(
+                    live_info.hwnd, chord_sig, target_hwnd=kb_target
+                )
+                return {
+                    "ok": True,
+                    "action": "hotkey",
+                    "window_id": live_info.window_id,
+                    "target_hwnd_hex": f"0x{kb_target:08X}",
+                    "target_class": target_class,
+                    "keys": [s.canonical_name for s in specs],
+                    "vks": [s.vk for s in specs],
+                    "hold_ms": hold,
+                    "step_delay_ms": step_delay,
+                    "focus_policy": policy.value,
+                    "focus_changed": False,
+                    "delivery_method": "hwnd_edit_control_message",
+                    "control_message": control_msg,
+                    "safety": budget,
+                }
+            raise ShortcutError(
+                f"Modifier chord '{chord_sig}' cannot be delivered reliably via strictly HWND-bound "
+                "Win32 window messages because PostMessageW does not update Windows GetKeyState modifier state, "
+                "and global desktop-stream SendInput is absent to preserve the strict HWND allowlist boundary. "
+                "Supported HWND-bound hotkey routes: single non-modifier keys (e.g. 'F8', 'Escape') and "
+                "zero-clipboard Win32 Edit control chords ('Ctrl+A' -> EM_SETSEL, 'Ctrl+Z' -> EM_UNDO).",
+                code="MODIFIER_CHORD_UNSUPPORTED",
+                details={
+                    "window_id": live_info.window_id,
+                    "target_hwnd_hex": f"0x{kb_target:08X}",
+                    "target_class": target_class,
+                    "keys": [s.canonical_name for s in specs],
+                    "supported_delivery_modes": [
+                        "single_key_hwnd_post_message",
+                        "win32_edit_control_chords:ctrl+a,ctrl+z",
+                    ],
+                },
+            )
 
+        # Single non-modifier key via strictly HWND-bound PostMessageW.
         pressed: list[KeySpec] = []
         aborted = False
         try:
@@ -1751,10 +1745,7 @@ class CrusaderGuiService:
                 live_info = self._revalidate_keyboard_step(
                     live_info.window_id, policy, kb_target, specs=specs
                 )
-                if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-                    self._backend.post_key(live_info.hwnd, spec, down=True, target_hwnd=kb_target)
-                else:
-                    self._backend.send_key(spec, down=True)
+                self._backend.post_key(live_info.hwnd, spec, down=True, target_hwnd=kb_target)
                 pressed.append(spec)
                 self._sleep_ms(step_delay)
             self._sleep_ms(hold)
@@ -1764,17 +1755,17 @@ class CrusaderGuiService:
         finally:
             self._release_pressed_keys(
                 live_info,
-                policy,
                 pressed,
-                bg_target=kb_target,
+                target_hwnd=kb_target,
                 step_delay_ms=step_delay,
                 aborted=aborted,
             )
 
-        result: dict[str, Any] = {
+        return {
             "ok": True,
             "action": "hotkey",
             "window_id": live_info.window_id,
+            "target_hwnd_hex": f"0x{kb_target:08X}",
             "keys": [s.canonical_name for s in specs],
             "vks": [s.vk for s in specs],
             "hold_ms": hold,
@@ -1782,14 +1773,6 @@ class CrusaderGuiService:
             **delivery,
             "safety": budget,
         }
-        if kb_target is not None:
-            result["target_hwnd_hex"] = f"0x{kb_target:08X}"
-        if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY and any(s.is_modifier for s in specs):
-            result["caveat"] = (
-                "Modifier chords delivered via PostMessageW may not update GetKeyState in DirectInput/Unity/Chromium apps; "
-                "use --allow-foreground-sendinput with focus_policy='verify_allowlisted' if modifiers are ignored."
-            )
-        return result
 
     def type_text(
         self,
@@ -1804,21 +1787,15 @@ class CrusaderGuiService:
         interval = _require_int_range(interval_ms, "interval_ms", default=15, min_val=0, max_val=500)
         enter_after = _require_bool(press_enter, "press_enter", default=False)
         policy = _parse_focus_policy(focus_policy)
-        self._require_policy_permitted(policy)
 
         _, info = self._resolve_authorized_window(
             window_id, require_non_minimized=True, require_visible=True
         )
-        if policy != FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-            self._assert_foreground_keyboard_safe(is_text=True)
+        if policy == FocusPolicy.VERIFY_ALLOWLISTED:
+            self._assert_physical_modifiers_safe(is_text=True)
         budget = self._safety.acquire_action_slot("type_text")
-        live_info, delivery, _ = self._prepare_target(info, policy)
-
-        kb_target = (
-            self._resolve_bg_keyboard_target(live_info)
-            if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY
-            else None
-        )
+        live_info, delivery, _, _ = self._prepare_target(info, policy)
+        kb_target = self._resolve_keyboard_target(live_info)
 
         enter_spec = parse_key("enter")
         tab_spec = parse_key("tab")
@@ -1834,24 +1811,13 @@ class CrusaderGuiService:
                 live_info.window_id, policy, kb_target, specs=specs_check, is_text=True
             )
             if ch == "\n":
-                if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-                    self._backend.post_key(live_info.hwnd, enter_spec, down=True, target_hwnd=kb_target)
-                    self._backend.post_key(live_info.hwnd, enter_spec, down=False, target_hwnd=kb_target)
-                else:
-                    self._backend.send_key(enter_spec, down=True)
-                    self._backend.send_key(enter_spec, down=False)
+                self._backend.post_key(live_info.hwnd, enter_spec, down=True, target_hwnd=kb_target)
+                self._backend.post_key(live_info.hwnd, enter_spec, down=False, target_hwnd=kb_target)
             elif ch == "\t":
-                if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-                    self._backend.post_key(live_info.hwnd, tab_spec, down=True, target_hwnd=kb_target)
-                    self._backend.post_key(live_info.hwnd, tab_spec, down=False, target_hwnd=kb_target)
-                else:
-                    self._backend.send_key(tab_spec, down=True)
-                    self._backend.send_key(tab_spec, down=False)
+                self._backend.post_key(live_info.hwnd, tab_spec, down=True, target_hwnd=kb_target)
+                self._backend.post_key(live_info.hwnd, tab_spec, down=False, target_hwnd=kb_target)
             else:
-                if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-                    self._backend.post_char(live_info.hwnd, ch, target_hwnd=kb_target)
-                else:
-                    self._backend.send_unicode_char(ch)
+                self._backend.post_char(live_info.hwnd, ch, target_hwnd=kb_target)
             typed_count += 1
 
         if enter_after:
@@ -1859,23 +1825,17 @@ class CrusaderGuiService:
             live_info = self._revalidate_keyboard_step(
                 live_info.window_id, policy, kb_target, specs=(enter_spec,), is_text=True
             )
-            if policy == FocusPolicy.BACKGROUND_MESSAGE_ONLY:
-                self._backend.post_key(live_info.hwnd, enter_spec, down=True, target_hwnd=kb_target)
-                self._backend.post_key(live_info.hwnd, enter_spec, down=False, target_hwnd=kb_target)
-            else:
-                self._backend.send_key(enter_spec, down=True)
-                self._backend.send_key(enter_spec, down=False)
+            self._backend.post_key(live_info.hwnd, enter_spec, down=True, target_hwnd=kb_target)
+            self._backend.post_key(live_info.hwnd, enter_spec, down=False, target_hwnd=kb_target)
 
-        result: dict[str, Any] = {
+        return {
             "ok": True,
             "action": "type_text",
             "window_id": live_info.window_id,
+            "target_hwnd_hex": f"0x{kb_target:08X}",
             "characters_typed": typed_count,
             "pressed_enter": enter_after,
             "interval_ms": interval,
             **delivery,
             "safety": budget,
         }
-        if kb_target is not None:
-            result["target_hwnd_hex"] = f"0x{kb_target:08X}"
-        return result

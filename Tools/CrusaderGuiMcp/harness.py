@@ -174,9 +174,13 @@ _WS_EX_NOACTIVATE = 0x08000000
 _ES_AUTOHSCROLL = 0x0080
 _SW_SHOWNOACTIVATE = 4
 _SW_HIDE = 0
+_WM_NULL = 0x0000
 _WM_DESTROY = 0x0002
 _WM_PAINT = 0x000F
 _WM_COMMAND = 0x0111
+_WM_PRINT = 0x0317
+_WM_PRINTCLIENT = 0x0318
+_EM_GETSEL = 0x00B0
 _EN_CHANGE = 0x0300
 _WM_MOUSEMOVE = 0x0200
 _WM_LBUTTONDOWN = 0x0201
@@ -239,6 +243,9 @@ class _LiveSmokeWindowFixture:
         self._ack = threading.Event()
         self._freeze_started = threading.Event()
         self._unfreeze = threading.Event()
+        self._stall_print_armed = False
+        self._print_stall_entered = threading.Event()
+        self._unblock_print_stall = threading.Event()
         self._thread: threading.Thread | None = None
         self.state: dict[str, Any] = {
             "allowlisted_hwnd": 0,
@@ -253,6 +260,7 @@ class _LiveSmokeWindowFixture:
             "child1_ups": [],
             "child1_wheels": [],
             "child2_events": [],
+            "wm_null_after_arm": 0,
             "error": None,
         }
 
@@ -300,6 +308,8 @@ class _LiveSmokeWindowFixture:
         u.PostQuitMessage.restype = None
         u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u.PostMessageW.restype = wintypes.BOOL
+        u.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u.SendMessageW.restype = _LRESULT
         u.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
         u.BeginPaint.restype = wintypes.HDC
         u.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
@@ -347,6 +357,34 @@ class _LiveSmokeWindowFixture:
     def read_edit2_text(self) -> str:
         return self._read_control_text(self.state["edit2_hwnd"])
 
+    def read_edit1_selection(self) -> tuple[int, int]:
+        hwnd = self.state["edit1_hwnd"]
+        if not hwnd:
+            return 0, 0
+        start = wintypes.DWORD(0)
+        end = wintypes.DWORD(0)
+        self._u.SendMessageW(
+            hwnd,
+            _EM_GETSEL,
+            ctypes.cast(ctypes.byref(start), ctypes.c_void_p).value or 0,
+            ctypes.cast(ctypes.byref(end), ctypes.c_void_p).value or 0,
+        )
+        return int(start.value), int(end.value)
+
+    def arm_print_window_stall(self) -> None:
+        self.state["wm_null_after_arm"] = 0
+        self._print_stall_entered.clear()
+        self._unblock_print_stall.clear()
+        self._stall_print_armed = True
+
+    def release_print_window_stall(self) -> None:
+        self._stall_print_armed = False
+        self._unblock_print_stall.set()
+
+    @property
+    def print_stall_entered(self) -> bool:
+        return self._print_stall_entered.is_set()
+
     def _send_ui_cmd(self, msg: int) -> None:
         self._ack.clear()
         self._u.PostMessageW(self.state["allowlisted_hwnd"], msg, 0, 0)
@@ -388,6 +426,8 @@ class _LiveSmokeWindowFixture:
         return self
 
     def __exit__(self, *_exc: object) -> None:
+        self._stall_print_armed = False
+        self._unblock_print_stall.set()
         self._unfreeze.set()
         if self.state["allowlisted_hwnd"]:
             self._u.PostMessageW(self.state["allowlisted_hwnd"], _WM_APP_QUIT, 0, 0)
@@ -428,6 +468,15 @@ class _LiveSmokeWindowFixture:
         overlay_cls = f"CrusaderGuiMcpOverlayWindow_{suffix}"
 
         def _main_proc(hwnd, msg, wparam, lparam):
+            if msg == _WM_NULL:
+                if self._stall_print_armed:
+                    self.state["wm_null_after_arm"] += 1
+                return 0
+            if msg in (_WM_PAINT, _WM_PRINT, _WM_PRINTCLIENT):
+                if self._stall_print_armed and self.state["wm_null_after_arm"] >= 1:
+                    self._stall_print_armed = False
+                    self._print_stall_entered.set()
+                    self._unblock_print_stall.wait(timeout=5.0)
             if msg == _WM_PAINT:
                 ps = _PAINTSTRUCT()
                 hdc = u.BeginPaint(hwnd, ctypes.byref(ps))
@@ -678,18 +727,29 @@ def _verify_discovery_and_denial(
     )
     assert err_click and denied_click["error"]["code"] == "ALLOWLIST_DENIED", denied_click
 
-    # Global SendInput MUST fail closed by default when --allow-foreground-sendinput is not set.
+    # Global SendInput is removed: verify_allowlisted fails closed when window is not foreground,
+    # and removed activate_allowlisted fails validation.
     err_fg, denied_fg = client.call_tool(
         "click",
         {"window_id": window_id, "x": 120, "y": 154, "focus_policy": "verify_allowlisted"},
     )
-    assert err_fg and denied_fg["error"]["code"] == "FOREGROUND_INPUT_DISABLED", denied_fg
+    assert err_fg and denied_fg["error"]["code"] == "FOCUS_POLICY_VIOLATION", denied_fg
+
+    err_act, denied_act = client.call_tool(
+        "click",
+        {"window_id": window_id, "x": 120, "y": 154, "focus_policy": "activate_allowlisted"},
+    )
+    assert err_act and denied_act["error"]["code"] == "INVALID_ARGUMENT", denied_act
+
+    err_status, status_payload = client.call_tool("get_safety_status", {})
+    assert not err_status and status_payload["global_sendinput_enabled"] is False, status_payload
 
     return target_win, {
         "get_window_info": denied_info["error"]["code"],
         "capture_screenshot": denied_shot["error"]["code"],
         "click": denied_click["error"]["code"],
-        "foreground_sendinput_default": denied_fg["error"]["code"],
+        "verify_allowlisted_non_foreground": denied_fg["error"]["code"],
+        "activate_allowlisted_removed": denied_act["error"]["code"],
     }
 
 
@@ -698,7 +758,7 @@ def _verify_background_pointer_and_scroll(
 ) -> dict[str, Any]:
     # Default focus_policy is strictly window-bound background_message_only.
     err_click, bg_click = client.call_tool("click", {"window_id": window_id, "x": 120, "y": 154})
-    assert not err_click and bg_click["delivery_method"] == "background_post_message", bg_click
+    assert not err_click and bg_click["delivery_method"] == "hwnd_post_message", bg_click
 
     err_drag, bg_drag = client.call_tool(
         "drag",
@@ -713,13 +773,13 @@ def _verify_background_pointer_and_scroll(
             "hold_ms": 10,
         },
     )
-    assert not err_drag and bg_drag["delivery_method"] == "background_post_message", bg_drag
+    assert not err_drag and bg_drag["delivery_method"] == "hwnd_post_message", bg_drag
 
     err_scroll, bg_scroll = client.call_tool(
         "scroll",
         {"window_id": window_id, "x": 120, "y": 154, "delta": 2},
     )
-    assert not err_scroll and bg_scroll["delivery_method"] == "background_post_message", bg_scroll
+    assert not err_scroll and bg_scroll["delivery_method"] == "hwnd_post_message", bg_scroll
 
     _wait_until(
         lambda: (
@@ -781,22 +841,67 @@ def _verify_background_unmodified_edits(
     )
     assert fixture.read_edit2_text() == ""
 
-    # 3. Live mid-typing focus switch across two unmodified EDIT controls MUST abort cleanly!
-    def _switch_focus_mid_typing() -> None:
-        time.sleep(0.05)
+    # 3. Verify honest hotkey chord semantics on unmodified EDIT #1:
+    #    - Unsupported modifier chord (Ctrl+S) fails closed with ZERO stray characters typed.
+    #    - Supported zero-clipboard Edit chord Ctrl+A selects all text (EM_GETSEL verified).
+    #    - Backspace clears selection and Ctrl+Z restores it (EM_UNDO verified).
+    err_unsup, unsup_hk = client.call_tool("hotkey", {"window_id": window_id, "keys": "Ctrl+S"})
+    assert err_unsup and unsup_hk["error"]["code"] == "MODIFIER_CHORD_UNSUPPORTED", unsup_hk
+    assert fixture.read_edit1_text() == expected_final, (
+        f"Unsupported Ctrl+S modified EDIT #1: {fixture.read_edit1_text()!r}"
+    )
+
+    expected_utf16_len = len(expected_final.encode("utf-16-le")) // 2
+    err_sel, sel_res = client.call_tool("hotkey", {"window_id": window_id, "keys": "Ctrl+A"})
+    assert not err_sel and sel_res["control_message"] == "EM_SETSEL", sel_res
+    _wait_until(
+        lambda: fixture.read_edit1_selection() == (0, expected_utf16_len),
+        description=f"unmodified Win32 EDIT #1 Ctrl+A selection == (0, {expected_utf16_len})",
+    )
+    err_clr, _ = client.call_tool("press_key", {"window_id": window_id, "key": "Backspace"})
+    assert not err_clr
+    _wait_until(lambda: fixture.read_edit1_text() == "", description="EDIT #1 cleared by Backspace after Ctrl+A")
+
+    err_undo, undo_res = client.call_tool("hotkey", {"window_id": window_id, "keys": "Ctrl+Z"})
+    assert not err_undo and undo_res["control_message"] == "EM_UNDO", undo_res
+    # Win32 EDIT coalesces consecutive Backspace deletions into one undo buffer (restoring typed_input).
+    _wait_until(
+        lambda: fixture.read_edit1_text() in (expected_final, typed_input),
+        description=f"unmodified Win32 EDIT #1 restored by Ctrl+Z to {expected_final!r} or {typed_input!r}",
+    )
+    if fixture.read_edit1_text() == typed_input:
+        err_end, _ = client.call_tool("press_key", {"window_id": window_id, "key": "End"})
+        assert not err_end
+        err_bs2, _ = client.call_tool("press_key", {"window_id": window_id, "key": "Backspace"})
+        assert not err_bs2
+        _wait_until(
+            lambda: fixture.read_edit1_text() == expected_final,
+            description=f"EDIT #1 normalized back to {expected_final!r}",
+        )
+
+    # 4. Deterministic mid-typing focus switch: wait for an observed first edit BEFORE switching to EDIT #2.
+    def _switch_focus_after_observed_edit() -> None:
+        _wait_until(
+            lambda: len(fixture.read_edit1_text()) > len(expected_final),
+            timeout=3.0,
+            interval=0.005,
+            description="at least one delayed character observed in EDIT #1 before focus switch",
+        )
         fixture.focus_edit2()
 
-    switcher = threading.Thread(target=_switch_focus_mid_typing, daemon=True)
+    switcher = threading.Thread(target=_switch_focus_after_observed_edit, daemon=True)
     switcher.start()
     err_shift, shift_res = client.call_tool(
         "type_text",
-        {"window_id": window_id, "text": "0123456789ABCDEF", "interval_ms": 30},
+        {"window_id": window_id, "text": "0123456789ABCDEF", "interval_ms": 35},
     )
-    switcher.join(timeout=2.0)
+    switcher.join(timeout=3.0)
     assert err_shift and shift_res["error"]["code"] == "BACKGROUND_FOCUS_CHANGED", shift_res
     assert fixture.read_edit2_text() == "", f"Focus-switch leaked text into EDIT #2: {fixture.read_edit2_text()!r}"
-    # Clear any partial digits from EDIT #1 for clean final screenshot by backspacing them? Keep exact record!
     edit1_after_abort = fixture.read_edit1_text()
+    assert len(edit1_after_abort) > len(expected_final), (
+        f"Expected at least one character observed in EDIT #1 before abort, got {edit1_after_abort!r}"
+    )
     assert len(edit1_after_abort) < len(expected_final) + 16, (
         f"Delayed typing did not abort mid-string after focus switch: {edit1_after_abort!r}"
     )
@@ -809,6 +914,9 @@ def _verify_background_unmodified_edits(
         "focused_edit1_hwnd_hex": f"0x{fixture.state['edit1_hwnd']:08X}",
         "focused_edit2_hwnd_hex": f"0x{fixture.state['edit2_hwnd']:08X}",
         "unmodified_edit1_before_switch": expected_final,
+        "edit1_ctrl_a_selection_verified": [0, expected_utf16_len],
+        "edit1_ctrl_z_undo_verified": True,
+        "unsupported_ctrl_s_code": unsup_hk["error"]["code"],
         "unmodified_edit1_after_focus_switch_abort": edit1_after_abort,
         "unmodified_edit2_leaked_text": fixture.read_edit2_text(),
         "focus_switch_abort_code": shift_res["error"]["code"],
@@ -838,6 +946,8 @@ def _verify_overlay_timeout_and_screenshots(
     if not err_wgc:
         _, _, wgc_rgb = decode_png_rgb(Path(wgc_res["path"]).read_bytes())
         assert bytes((236, 72, 153)) not in wgc_rgb, "Overlay pixels leaked into WGC capture!"
+        assert not is_blank_black_rgb(wgc_rgb), "WGC capture returned an all-black frame!"
+        assert bytes((15, 23, 42)) in wgc_rgb, "Expected synthetic harness target pixels missing from WGC frame!"
         wgc_outcome = {"status": "captured_isolated", "method": wgc_res["capture_method"]}
     else:
         assert wgc_res["error"]["code"] == "ISOLATED_CAPTURE_UNAVAILABLE", wgc_res
@@ -846,27 +956,35 @@ def _verify_overlay_timeout_and_screenshots(
 
     fixture.hide_overlay()
 
-    # 3. Live hung-window bounded PrintWindow timeout recovery (stdio must remain responsive!).
-    fixture.freeze_ui_thread()
+    # 3. Live post-preflight stalled PrintWindow timeout recovery:
+    #    WM_NULL preflight SUCCEEDS, then PrintWindow stalls inside WM_PAINT/WM_PRINT;
+    #    the isolated worker subprocess is killed immediately (0 active workers) and stdio stays live.
+    fixture.arm_print_window_stall()
     t0 = time.monotonic()
     try:
         err_hung, hung_res = client.call_tool(
             "capture_screenshot",
             {
                 "window_id": window_id,
-                "filename": f"smoke_hung_{secrets.token_hex(4)}.png",
+                "filename": f"smoke_stalled_pw_{secrets.token_hex(4)}.png",
                 "capture_mode": "print_window",
             },
         )
         hung_elapsed_s = round(time.monotonic() - t0, 3)
         ping_after_hung = client.request("ping")
+        err_st, status_after_hung = client.call_tool("get_safety_status", {})
     finally:
-        fixture.unfreeze_ui_thread()
+        fixture.release_print_window_stall()
     assert err_hung and hung_res["error"]["code"] == "CAPTURE_TIMEOUT", hung_res
-    assert hung_elapsed_s < 2.0, f"Bounded PrintWindow took too long on hung window: {hung_elapsed_s}s"
+    assert hung_res["error"]["details"].get("foreground_required") is True, hung_res
+    assert hung_res["error"]["details"].get("active_print_window_workers") == 0, hung_res
+    assert fixture.state["wm_null_after_arm"] >= 1, "WM_NULL preflight did not succeed before PrintWindow stall"
+    assert fixture.print_stall_entered, "PrintWindow did not enter the post-preflight stalled paint handler"
+    assert hung_elapsed_s < 2.5, f"Bounded PrintWindow took too long on stalled capture: {hung_elapsed_s}s"
     assert ping_after_hung.get("result") == {}, ping_after_hung
+    assert not err_st and status_after_hung["active_print_window_workers"] == 0, status_after_hung
 
-    # 4. Clean full PNG and cropped PNG via default window-scoped auto mode after recovery.
+    # 4. Clean full PNG and cropped PNG via default window-scoped auto mode after worker kill & recovery.
     err_full, full_shot = client.call_tool(
         "capture_screenshot",
         {"window_id": window_id, "filename": "smoke_full.png"},
@@ -897,8 +1015,12 @@ def _verify_overlay_timeout_and_screenshots(
             "print_window_under_overlay_isolated": True,
             "wgc_under_overlay": wgc_outcome,
         },
-        "hung_window_timeout_verified": {
+        "post_preflight_stalled_print_window_verified": {
+            "wm_null_preflight_succeeded": fixture.state["wm_null_after_arm"] >= 1,
+            "entered_post_preflight_stall": fixture.print_stall_entered,
             "error_code": hung_res["error"]["code"],
+            "foreground_required": hung_res["error"]["details"].get("foreground_required"),
+            "active_workers_after_timeout": status_after_hung["active_print_window_workers"],
             "elapsed_seconds": hung_elapsed_s,
             "stdio_responsive_immediately_after": True,
         },

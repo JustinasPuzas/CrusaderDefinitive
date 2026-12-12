@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,8 +15,16 @@ from typing import Any
 from urllib.parse import urlparse
 import urllib.request
 
+SESSION_HINT_VERSION = 2
+
+PICKER_TITLES: dict[str, str] = {
+    "folder": "Choose your Crusader Definitive Edition installation",
+    "import": "Import a Crusader mod",
+}
+
 _PY_LAUNCHER_VER_RE = re.compile(r"^-\d+(?:\.\d+)?(?:-(?:32|64))?$", re.IGNORECASE)
 _PY_VALUE_OPTS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_ATTESTATION_PATH_RE = re.compile(r"^/attestation/[A-Za-z0-9_-]{8,128}$")
 
 
 def process_creation_time(pid: int) -> int:
@@ -70,11 +79,44 @@ def session_file_for_pid(loader_pid: int, loader_creation_time: int, *, sessions
     return root / f"loader-{int(loader_pid)}-{int(loader_creation_time)}.json"
 
 
+def build_session_hint_payload(
+    *,
+    loader_pid: int,
+    loader_creation_time: int,
+    loader_exe: str,
+    loader_script: str,
+    port: int,
+    attestation_url: str,
+    launch_mode: str,
+    automation_supported: bool,
+    fallback: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Build strictly read-only session discovery metadata (never contains the loader action URL)."""
+    if parse_loopback_attestation_url(attestation_url) is None:
+        raise ValueError("attestation_url must be a valid loopback /attestation/<token> URL")
+    return {
+        "version": SESSION_HINT_VERSION,
+        "loader_pid": int(loader_pid),
+        "loader_creation_time": int(loader_creation_time),
+        "loader_exe": str(loader_exe),
+        "loader_script": str(loader_script),
+        "port": int(port),
+        "attestation_url": str(attestation_url),
+        "launch_mode": str(launch_mode),
+        "automation_supported": bool(automation_supported),
+        "fallback": fallback,
+        "reason": reason,
+    }
+
+
 def write_session_receipt(
     payload: dict[str, Any],
     *,
     sessions_dir: Path | None = None,
 ) -> Path:
+    if "app_url" in payload or "url" in payload or "prefix" in payload:
+        raise ValueError("Session discovery hint must never persist the Mod Loader action URL/prefix")
     loader_pid = int(payload["loader_pid"])
     loader_created = int(payload["loader_creation_time"])
     dest = session_file_for_pid(loader_pid, loader_created, sessions_dir=sessions_dir)
@@ -108,7 +150,12 @@ def iter_session_receipts(*, sessions_dir: Path | None = None) -> list[dict[str,
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(data, dict) and data.get("version") == 1:
+        if (
+            isinstance(data, dict)
+            and data.get("version") == SESSION_HINT_VERSION
+            and isinstance(data.get("attestation_url"), str)
+            and parse_loopback_attestation_url(data["attestation_url"]) is not None
+        ):
             receipts.append(data)
     return receipts
 
@@ -137,13 +184,19 @@ def split_windows_cmdline(cmdline: str) -> list[str]:
         return cmdline.split()
 
 
-def _norm_path(path_str: str) -> str:
+def normalize_path(path_str: str) -> str:
+    """Canonicalize and case-normalize a Windows/POSIX path string."""
     if not path_str:
         return ""
     try:
         return os.path.normcase(str(Path(path_str).resolve()))
     except OSError:
         return os.path.normcase(path_str)
+
+
+def url_sha256(url: str) -> str:
+    """Return a SHA-256 hex commitment for a loader URL without disclosing the capability."""
+    return hashlib.sha256(url.encode("utf-8")).hexdigest().lower()
 
 
 def default_modloader_app_path() -> Path:
@@ -196,8 +249,8 @@ def is_modloader_app_cmdline(cmdline: str, *, expected_app_path: Path | None = N
     script_tok = tokens[script_idx].strip('"')
     if not script_tok.lower().endswith(".py"):
         return False
-    expected = _norm_path(str(expected_app_path or default_modloader_app_path()))
-    return _norm_path(script_tok) == expected
+    expected = normalize_path(str(expected_app_path or default_modloader_app_path()))
+    return normalize_path(script_tok) == expected
 
 
 def is_modloader_picker_cmdline(cmdline: str, *, expected_app_path: Path | None = None) -> bool:
@@ -207,8 +260,8 @@ def is_modloader_picker_cmdline(cmdline: str, *, expected_app_path: Path | None 
     if script_idx is None:
         return False
     script_tok = tokens[script_idx].strip('"')
-    expected = _norm_path(str(expected_app_path or default_modloader_app_path()))
-    if not script_tok.lower().endswith(".py") or _norm_path(script_tok) != expected:
+    expected = normalize_path(str(expected_app_path or default_modloader_app_path()))
+    if not script_tok.lower().endswith(".py") or normalize_path(script_tok) != expected:
         return False
     script_args = [t.strip('"') for t in tokens[script_idx + 1 :]]
     for idx, tok in enumerate(script_args):
@@ -240,13 +293,37 @@ def parse_loopback_app_url(app_url: str) -> tuple[int, str] | None:
     return int(port), app_url
 
 
-def fetch_live_loader_session(app_url: str, *, timeout_s: float = 0.5) -> dict[str, Any] | None:
-    """Query the live ModLoader/app.py LocalServer automation attestation over loopback (proxy-free)."""
-    parsed = parse_loopback_app_url(app_url)
+def parse_loopback_attestation_url(attestation_url: str) -> tuple[int, str] | None:
+    """Validate a read-only Mod Loader attestation URL (http://127.0.0.1:<port>/attestation/<token>)."""
+    if not attestation_url or not isinstance(attestation_url, str):
+        return None
+    try:
+        parsed = urlparse(attestation_url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "127.0.0.1"
+        or parsed.username is not None
+        or parsed.password is not None
+        or port is None
+        or not (1 <= port <= 65535)
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+        or not _ATTESTATION_PATH_RE.match(parsed.path or "")
+    ):
+        return None
+    return int(port), f"http://127.0.0.1:{int(port)}{parsed.path}"
+
+
+def fetch_live_loader_session(attestation_url: str, *, timeout_s: float = 0.5) -> dict[str, Any] | None:
+    """Query the live read-only ModLoader/app.py attestation endpoint over loopback (proxy-free)."""
+    parsed = parse_loopback_attestation_url(attestation_url)
     if parsed is None:
         return None
-    port, clean_url = parsed
-    endpoint = clean_url.rstrip("/") + "/api/automation-session"
+    port, endpoint = parsed
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(
         endpoint,

@@ -22,9 +22,14 @@ from manager import Installation, check_game, find_game, import_mod
 from lobby_sync import restore, session_file, trusted_hosts
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
 from Shared.loader_session import (
+    PICKER_TITLES,
+    SESSION_HINT_VERSION,
+    build_session_hint_payload,
     default_sessions_dir,
+    parse_loopback_app_url,
     process_creation_time,
     remove_session_receipt,
+    url_sha256,
     write_session_receipt,
 )
 from Mods.LargeMaps.generate import PRESETS, LANDSCAPES, generate
@@ -46,12 +51,6 @@ def mod_action(mod, status):
     if mod.key == "six-keeps" and status == "Ready":
         return "play-wide"
     return ACTIONS[status]
-
-
-PICKER_TITLES = {
-    "folder": "Choose your Crusader Definitive Edition installation",
-    "import": "Import a Crusader mod",
-}
 
 
 def native_picker(kind):
@@ -129,10 +128,18 @@ class LibraryWindow:
                                 use=mod.use, status=status, action=mod_action(mod, status)))
         self.pages = pages
         automation = self._automation_session_getter() if self._automation_session_getter is not None else None
-        if isinstance(automation, dict) and automation.get("automation_supported") is False:
-            reason = automation.get("reason")
-            if reason and reason not in issues:
-                issues.append(reason)
+        if isinstance(automation, dict):
+            if automation.get("automation_supported") is False:
+                reason = automation.get("reason")
+                if reason and reason not in issues:
+                    issues.append(reason)
+            if automation.get("hint_published") is False and automation.get("hint_error"):
+                hint_notice = (
+                    f"Automation session discovery hint could not be published ({automation['hint_error']}); "
+                    "GUI MCP may not discover this Mod Loader session or its pickers."
+                )
+                if hint_notice not in issues:
+                    issues.append(hint_notice)
         payload = dict(presets=PRESETS, landscapes=LANDSCAPES, game=str(self.install.game), valid=valid, mods=entries, issues=issues,
                        wideLandscapes={key:WIDE_LANDSCAPES[key] for key in ("classic", *STEAM_SCENARIOS)},
                        canRestore=valid and session_file(self.install).is_file(),
@@ -140,8 +147,11 @@ class LibraryWindow:
         if isinstance(automation, dict):
             payload["automation"] = {
                 "supported": bool(automation.get("automation_supported", False)),
+                "launch_mode": automation.get("launch_mode"),
                 "fallback": automation.get("fallback"),
                 "reason": automation.get("reason"),
+                "hint_published": bool(automation.get("hint_published", False)),
+                "hint_error": automation.get("hint_error"),
             }
         return payload
 
@@ -238,6 +248,11 @@ class LocalServer(ThreadingHTTPServer):
         self.origin = "http://" + self.host_port
         self.prefix = "/" + secrets.token_urlsafe(24) + "/"
         self.url = self.origin + self.prefix
+        self.app_url_sha256 = url_sha256(self.url)
+        # Separate read-only attestation capability (never shares or discloses self.prefix).
+        self.attestation_token = secrets.token_urlsafe(24)
+        self.attestation_path = "/attestation/" + self.attestation_token
+        self.attestation_url = self.origin + self.attestation_path
         self.lock = threading.Lock()
         self.connections = 0
         self.last_seen = time.monotonic()
@@ -284,17 +299,20 @@ class LocalServer(ThreadingHTTPServer):
                 "creation_time": int(session.get("browser_creation_time") or 0),
                 "exe": str(session.get("browser_exe") or ""),
                 "user_data_dir": str(session.get("user_data_dir") or ""),
-                "app_url": str(session.get("app_url") or self.url),
             }
         return {
-            "version": 1,
+            "version": SESSION_HINT_VERSION,
             "loader_pid": self.loader_pid,
             "loader_creation_time": self.loader_creation_time,
             "loader_script": str(Path(__file__).resolve()),
-            "app_url": self.url,
-            "automation_supported": bool(session.get("automation_supported", False)) if session else False,
+            "port": int(self.server_port),
+            "app_url_sha256": self.app_url_sha256,
+            "launch_mode": session.get("launch_mode") if session else "no_browser",
+            "automation_supported": bool(session.get("automation_supported", True)) if session else True,
             "fallback": session.get("fallback") if session else None,
             "reason": session.get("reason") if session else None,
+            "hint_published": bool(session.get("hint_published", False)) if session else False,
+            "hint_error": session.get("hint_error") if session else None,
             "browser": browser,
             "active_pickers": pickers,
         }
@@ -310,12 +328,12 @@ class LocalServer(ThreadingHTTPServer):
                 self.connections -= 1
                 self.last_seen = time.monotonic()
 
-    def serve_window(self):
-        self.timeout = 1
+    def serve_window(self, *, idle_timeout_s=60):
+        self.timeout = min(1.0, max(0.05, float(idle_timeout_s) / 4.0))
         while True:
             self.handle_request()
             with self.lock:
-                if self.connections == 0 and time.monotonic() - self.last_seen > 60:
+                if self.connections == 0 and time.monotonic() - self.last_seen > idle_timeout_s:
                     return
 
 
@@ -377,6 +395,13 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, mime, data, policy, page_asset=True)
 
     def do_GET(self):
+        # Strictly read-only attestation uses its own token and MUST NOT refresh browser idle state.
+        raw_path = urlsplit(self.path).path
+        if (
+            self.headers.get("Host") == self.server.host_port
+            and raw_path == self.server.attestation_path
+        ):
+            return self.json(self.server.automation_session_payload())
         route = self.relative_path()
         if route is None:
             return self.json({"error": "Unknown window."}, 404)
@@ -396,8 +421,6 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 return
-            if route == "api/automation-session":
-                return self.json(self.server.automation_session_payload())
             if route == "api/state":
                 try:
                     with self.server.window.lock:
@@ -437,14 +460,63 @@ class Handler(BaseHTTPRequestHandler):
                 window.lock.release()
 
 
-def open_window(url, *, profile_dir=None, sessions_dir=None):
+def _publish_session_hint(
+    session,
+    *,
+    port,
+    attestation_url,
+    sessions_dir=None,
+):
+    """Write strictly read-only session discovery metadata (no action URL) without breaking loader startup."""
+    if not attestation_url:
+        session["hint_published"] = False
+        session["hint_error"] = "No read-only attestation URL available for this session."
+        return session
+    try:
+        hint = build_session_hint_payload(
+            loader_pid=session["loader_pid"],
+            loader_creation_time=session["loader_creation_time"],
+            loader_exe=session["loader_exe"],
+            loader_script=session["loader_script"],
+            port=port,
+            attestation_url=attestation_url,
+            launch_mode=session.get("launch_mode") or "no_browser",
+            automation_supported=bool(session.get("automation_supported", False)),
+            fallback=session.get("fallback"),
+            reason=session.get("reason"),
+        )
+        written = write_session_receipt(hint, sessions_dir=sessions_dir)
+        session["hint_published"] = True
+        session["hint_path"] = str(written)
+        session["hint_error"] = None
+    except (OSError, ValueError) as exc:
+        session["hint_published"] = False
+        session["hint_error"] = str(exc)
+    return session
+
+
+def open_window(
+    url,
+    *,
+    profile_dir=None,
+    sessions_dir=None,
+    attestation_url=None,
+    loader_pid=None,
+    loader_creation_time=None,
+):
     candidates = [("ProgramFiles(x86)", "Microsoft/Edge/Application/msedge.exe"),
                   ("ProgramFiles", "Microsoft/Edge/Application/msedge.exe"),
                   ("ProgramFiles", "Google/Chrome/Application/chrome.exe"),
                   ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe")]
-    loader_pid = os.getpid()
-    loader_created = process_creation_time(loader_pid)
+    loader_pid = int(loader_pid) if loader_pid is not None else os.getpid()
+    loader_created = (
+        int(loader_creation_time)
+        if loader_creation_time is not None
+        else process_creation_time(loader_pid)
+    )
     loader_exe = str(Path(sys.executable).resolve())
+    parsed_url = parse_loopback_app_url(url)
+    port = parsed_url[0] if parsed_url is not None else 0
     for variable, relative in candidates:
         base = os.environ.get(variable)
         exe = (Path(base) / relative) if base else None
@@ -465,35 +537,41 @@ def open_window(url, *, profile_dir=None, sessions_dir=None):
                     shutil.rmtree(user_data_dir, ignore_errors=True)
                 continue
 
-            # Browser launch succeeded: never fall through to launch a duplicate browser if receipt I/O fails.
-            receipt = {
-                "version": 1,
+            # Browser launch succeeded: never fall through to launch a duplicate browser if hint I/O fails.
+            session = {
+                "version": SESSION_HINT_VERSION,
+                "launch_mode": "isolated_browser",
                 "automation_supported": True,
+                "fallback": None,
+                "reason": None,
                 "loader_pid": loader_pid,
                 "loader_creation_time": loader_created,
                 "loader_exe": loader_exe,
                 "loader_script": str(Path(__file__).resolve()),
+                "port": port,
+                "app_url_sha256": url_sha256(url),
                 "browser_pid": proc.pid,
                 "browser_creation_time": process_creation_time(proc.pid),
                 "browser_exe": str(exe.resolve()),
                 "user_data_dir": str(user_data_dir.resolve()),
-                "app_url": url,
                 "window_title": "Crusader Mod Loader",
-                "receipt_written": False,
+                "hint_published": False,
+                "hint_error": None,
             }
-            try:
-                written = write_session_receipt(receipt, sessions_dir=sessions_dir)
-                receipt["receipt_written"] = True
-                receipt["receipt_path"] = str(written)
-            except OSError as exc:
-                receipt["receipt_written"] = False
-                receipt["receipt_error"] = str(exc)
-            return receipt
+            if attestation_url:
+                _publish_session_hint(
+                    session,
+                    port=port,
+                    attestation_url=attestation_url,
+                    sessions_dir=sessions_dir,
+                )
+            return session
 
     if not webbrowser.open(url):
         raise OSError("Windows could not open a browser. Set a default browser, then reopen the loader.")
-    fallback_receipt = {
-        "version": 1,
+    fallback_session = {
+        "version": SESSION_HINT_VERSION,
+        "launch_mode": "default_browser",
         "automation_supported": False,
         "fallback": "default_browser",
         "reason": "No supported isolated Chromium app browser (Edge/Chrome) was found; default browser tabs are excluded from GUI MCP automation.",
@@ -501,46 +579,89 @@ def open_window(url, *, profile_dir=None, sessions_dir=None):
         "loader_creation_time": loader_created,
         "loader_exe": loader_exe,
         "loader_script": str(Path(__file__).resolve()),
-        "app_url": url,
+        "port": port,
+        "app_url_sha256": url_sha256(url),
         "window_title": "Crusader Mod Loader",
-        "receipt_written": False,
+        "hint_published": False,
+        "hint_error": None,
     }
-    try:
-        written = write_session_receipt(fallback_receipt, sessions_dir=sessions_dir)
-        fallback_receipt["receipt_written"] = True
-        fallback_receipt["receipt_path"] = str(written)
-    except OSError as exc:
-        fallback_receipt["receipt_written"] = False
-        fallback_receipt["receipt_error"] = str(exc)
-    return fallback_receipt
+    if attestation_url:
+        _publish_session_hint(
+            fallback_session,
+            port=port,
+            attestation_url=attestation_url,
+            sessions_dir=sessions_dir,
+        )
+    return fallback_session
 
 
 @contextmanager
 def window_session(url, *, open_browser=True, sessions_dir=None, server=None):
     target_sessions_dir = sessions_dir or default_sessions_dir()
     profile_dir = None
-    loader_pid = os.getpid()
-    loader_created = process_creation_time(loader_pid)
-    receipt = None
+    loader_pid = server.loader_pid if server is not None else os.getpid()
+    loader_created = server.loader_creation_time if server is not None else process_creation_time(loader_pid)
+    loader_exe = str(Path(sys.executable).resolve())
+    parsed_url = parse_loopback_app_url(url)
+    port = server.server_port if server is not None else (parsed_url[0] if parsed_url is not None else 0)
+    attestation_url = server.attestation_url if server is not None else None
+    session = None
     try:
         if open_browser:
             profile_dir = Path(tempfile.mkdtemp(prefix="crusader-loader-app-"))
-            receipt = open_window(url, profile_dir=profile_dir, sessions_dir=target_sessions_dir)
-            if server is not None:
-                server.set_automation_session(receipt)
-            if isinstance(receipt, dict) and receipt.get("automation_supported") is False:
-                if sys.stderr is not None:
-                    print(
-                        f"Crusader Mod Loader notice: {receipt.get('reason')}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-        yield receipt
+            session = open_window(
+                url,
+                profile_dir=profile_dir,
+                sessions_dir=target_sessions_dir,
+                attestation_url=attestation_url,
+                loader_pid=loader_pid,
+                loader_creation_time=loader_created,
+            )
+        else:
+            # Publish a lifecycle-bound read-only discovery hint in --no-browser mode so
+            # registered native pickers remain discoverable independently of browser launch.
+            session = {
+                "version": SESSION_HINT_VERSION,
+                "launch_mode": "no_browser",
+                "automation_supported": True,
+                "fallback": None,
+                "reason": None,
+                "loader_pid": loader_pid,
+                "loader_creation_time": loader_created,
+                "loader_exe": loader_exe,
+                "loader_script": str(Path(__file__).resolve()),
+                "port": port,
+                "app_url_sha256": url_sha256(url),
+                "hint_published": False,
+                "hint_error": None,
+            }
+            if attestation_url:
+                _publish_session_hint(
+                    session,
+                    port=port,
+                    attestation_url=attestation_url,
+                    sessions_dir=target_sessions_dir,
+                )
+        if server is not None:
+            server.set_automation_session(session)
+        if isinstance(session, dict) and sys.stderr is not None:
+            if session.get("automation_supported") is False and session.get("reason"):
+                print(
+                    f"Crusader Mod Loader notice: {session.get('reason')}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if attestation_url and session.get("hint_published") is False and session.get("hint_error"):
+                print(
+                    f"Crusader Mod Loader notice: Failed to publish automation discovery hint ({session.get('hint_error')}).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        yield session
     finally:
         if server is not None:
             server.set_automation_session(None)
-        if open_browser:
-            remove_session_receipt(loader_pid, loader_created, sessions_dir=target_sessions_dir)
+        remove_session_receipt(loader_pid, loader_created, sessions_dir=target_sessions_dir)
         if profile_dir is not None:
             shutil.rmtree(profile_dir, ignore_errors=True)
 

@@ -5,15 +5,16 @@ from contextlib import ExitStack, redirect_stderr
 import ctypes
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import io
 import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -22,10 +23,16 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "ModLoader"))
 
 from Shared.loader_session import (
+    PICKER_TITLES,
+    SESSION_HINT_VERSION,
+    build_session_hint_payload,
     fetch_live_loader_session,
     is_modloader_app_cmdline,
     is_modloader_picker_cmdline,
+    normalize_path,
     parse_isolated_browser_cmdline,
+    parse_loopback_attestation_url,
+    url_sha256,
     write_session_receipt,
 )
 from Tools.CrusaderGuiMcp.allowlist import (
@@ -70,6 +77,7 @@ from Tools.CrusaderGuiMcp.models import (
     CaptureMode,
     CoordinateSpace,
     CropRegion,
+    FocusPolicy,
     MonitorInfo,
     MouseButton,
     ProcessIdentity,
@@ -98,7 +106,10 @@ from Tools.CrusaderGuiMcp import wgc_capture as wgc_mod
 from Tools.CrusaderGuiMcp.wgc_capture import validate_wgc_crop_rect
 from Tools.CrusaderGuiMcp.win32_backend import (
     BITMAPINFOHEADER,
-    INPUT,
+    EM_SETSEL,
+    EM_UNDO,
+    GUITHREADINFO,
+    MIB_TCPROW_OWNER_PID,
     MONITORINFOEXW,
     WM_CHAR,
     Win32WindowBackend,
@@ -139,7 +150,9 @@ EDGE_EXE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 LOADER_APP_PATH = (ROOT / "ModLoader" / "app.py").resolve()
 LOADER_CMDLINE = f'"{LOADER_PY_EXE}" -B "{LOADER_APP_PATH}"'
 LOADER_PICKER_CMDLINE = f'"{LOADER_PY_EXE}" -B "{LOADER_APP_PATH}" --pick folder'
-LOADER_APP_URL = "http://127.0.0.1:51234/secret-token-abc/"
+LOADER_PORT = 51234
+LOADER_APP_URL = f"http://127.0.0.1:{LOADER_PORT}/action-secret-xyz/"
+LOADER_ATTESTATION_URL = f"http://127.0.0.1:{LOADER_PORT}/attestation/readonly-token-abc123"
 LOADER_USER_DATA_DIR = r"C:\Temp\crusader-modloader-edge-abc"
 LOADER_BROWSER_CMDLINE = (
     f'"{EDGE_EXE}" --app={LOADER_APP_URL} '
@@ -149,34 +162,37 @@ LOADER_BROWSER_CMDLINE = (
 
 def _default_live_loader_session() -> dict:
     return {
-        "version": 1,
+        "version": SESSION_HINT_VERSION,
         "loader_pid": 4199,
         "loader_creation_time": 900001,
         "loader_script": str(LOADER_APP_PATH),
-        "app_url": LOADER_APP_URL,
+        "port": LOADER_PORT,
+        "app_url_sha256": url_sha256(LOADER_APP_URL),
+        "launch_mode": "isolated_browser",
         "automation_supported": True,
         "fallback": None,
         "reason": None,
+        "hint_published": True,
+        "hint_error": None,
         "browser": {
             "pid": 4200,
             "creation_time": 900002,
             "exe": EDGE_EXE,
             "user_data_dir": LOADER_USER_DATA_DIR,
-            "app_url": LOADER_APP_URL,
         },
         "active_pickers": [
             {
                 "pid": 4201,
                 "creation_time": 900003,
                 "kind": "folder",
-                "title": "Choose your Crusader Definitive Edition installation",
+                "title": PICKER_TITLES["folder"],
             }
         ],
     }
 
 
 class FakeWindowBackend:
-    """In-memory WindowBackend mock recording every Win32 call for deterministic CI tests."""
+    """In-memory strictly HWND-bound WindowBackend mock for deterministic CI tests."""
 
     def __init__(self, windows: list[RawWindowRecord], *, foreground_hwnd: int = 0) -> None:
         self.windows: dict[int, RawWindowRecord] = {w.hwnd: w for w in windows}
@@ -226,31 +242,42 @@ class FakeWindowBackend:
                 command_line=r"C:\Windows\explorer.exe",
             ),
         }
-        self.loopback_listeners: dict[int, int] = {51234: 4199}
-        self.live_sessions: dict[str, dict] = {LOADER_APP_URL: _default_live_loader_session()}
+        self.loopback_listeners: dict[int, int] = {LOADER_PORT: 4199}
+        self.live_sessions: dict[str, dict] = {LOADER_ATTESTATION_URL: _default_live_loader_session()}
         self.foreground_hwnd = foreground_hwnd
         self.foreground_gui_state: tuple[int, int, int] | None = (0, 0, 0)
         self.double_click_time_ms = 500
-        self.activate_result = True
-        self.obstructing_hwnd_by_point: dict[tuple[int, int], int] = {}
+        self.hit_override_by_point: dict[tuple[int, int], tuple[int, int]] = {}
         self.virtual_screen = Rect(-1920, 0, 1920, 1080)
         self.events: list[tuple] = []
         self.capture_override = None
         self.wgc_supported = True
+        self._active_pw_workers = 0
         self.active_modifier_vks: frozenset[int] = frozenset()
         self.thread_focus_by_hwnd: dict[int, int] = {0x00100200: 0x001002E1}
         self.has_children_by_hwnd: dict[int, bool] = {0x00100200: True}
         self.descendants_by_root: dict[int, set[int]] = {
             0x00100200: {0x00100200, 0x001002E1, 0x001002E2, 0xC1, 0xC2},
         }
+        self.window_classes_by_hwnd: dict[int, str] = {
+            0x00100100: "UnityWndClass",
+            0x00100200: "Chrome_WidgetWin_1",
+            0x001002E1: "Edit",
+            0x001002E2: "Edit",
+        }
         self.child_pid_override: dict[int, int] = {}
         self.child_resolver = lambda hwnd, cx, cy: hwnd
-        self.obstruct_after_taps: tuple[int, int] | None = None
         self.on_char_callback = None
         self.on_key_callback = None
         self.on_move_callback = None
         self.fail_key_up_vks: set[int] = set()
-        self._tap_count = 0
+
+    @property
+    def active_print_window_workers(self) -> int:
+        return self._active_pw_workers
+
+    def close(self) -> None:
+        pass
 
     def enumerate_windows(self) -> list[RawWindowRecord]:
         return list(self.windows.values())
@@ -286,23 +313,22 @@ class FakeWindowBackend:
     def get_loopback_listener_pid(self, port: int) -> int | None:
         return self.loopback_listeners.get(port)
 
-    def fetch_session(self, app_url: str) -> dict | None:
-        return self.live_sessions.get(app_url)
+    def fetch_session(self, attestation_url: str) -> dict | None:
+        return self.live_sessions.get(attestation_url)
 
     def get_foreground_hwnd(self) -> int:
         return self.foreground_hwnd
 
-    def activate_window(self, hwnd: int, timeout_ms: int = 500) -> bool:
-        self.events.append(("activate_window", hwnd))
-        if self.activate_result and hwnd in self.windows:
-            self.foreground_hwnd = hwnd
-            return True
-        return False
+    def get_hit_hwnd_at_point(self, screen_x: int, screen_y: int) -> tuple[int, int]:
+        if (screen_x, screen_y) in self.hit_override_by_point:
+            return self.hit_override_by_point[(screen_x, screen_y)]
+        return self.foreground_hwnd, self.foreground_hwnd
 
-    def get_root_hwnd_at_point(self, screen_x: int, screen_y: int) -> int:
-        if (screen_x, screen_y) in self.obstructing_hwnd_by_point:
-            return self.obstructing_hwnd_by_point[(screen_x, screen_y)]
-        return self.foreground_hwnd
+    def get_window_class_name(self, hwnd: int) -> str:
+        if hwnd in self.window_classes_by_hwnd:
+            return self.window_classes_by_hwnd[hwnd]
+        rec = self.windows.get(hwnd)
+        return rec.class_name if rec is not None else ""
 
     def get_thread_gui_info(self, hwnd: int) -> tuple[int, int]:
         return self.thread_focus_by_hwnd.get(hwnd, 0), 0
@@ -353,53 +379,6 @@ class FakeWindowBackend:
             foreground_required=False,
             focus_changed=False,
         )
-
-    def send_mouse_move(self, screen_x: int, screen_y: int) -> None:
-        self.events.append(("send_mouse_move", screen_x, screen_y))
-        if self.on_move_callback is not None:
-            self.on_move_callback(screen_x, screen_y)
-
-    def send_mouse_button(self, button: MouseButton, *, down: bool) -> None:
-        self.events.append(("send_mouse_button", button.value, down))
-        if not down:
-            self._tap_count += 1
-            if self.obstruct_after_taps is not None and self._tap_count >= self.obstruct_after_taps[0]:
-                self.obstructing_hwnd_by_point[(210, 242)] = self.obstruct_after_taps[1]
-
-    def send_mouse_move_and_button(
-        self, screen_x: int, screen_y: int, button: MouseButton, *, down: bool
-    ) -> None:
-        self.events.append(("send_mouse_move_and_button", screen_x, screen_y, button.value, down))
-        if not down:
-            self._tap_count += 1
-            if self.obstruct_after_taps is not None and self._tap_count >= self.obstruct_after_taps[0]:
-                self.obstructing_hwnd_by_point[(210, 242)] = self.obstruct_after_taps[1]
-
-    def send_mouse_click_atomic(self, screen_x: int, screen_y: int, button: MouseButton) -> None:
-        self.events.append(("send_mouse_click_atomic", screen_x, screen_y, button.value))
-        self._tap_count += 1
-        if self.obstruct_after_taps is not None and self._tap_count >= self.obstruct_after_taps[0]:
-            self.obstructing_hwnd_by_point[(210, 242)] = self.obstruct_after_taps[1]
-
-    def send_mouse_wheel(self, delta_detents: int, *, horizontal: bool = False) -> None:
-        self.events.append(("send_mouse_wheel", delta_detents, horizontal))
-
-    def send_mouse_move_and_wheel(
-        self, screen_x: int, screen_y: int, delta_detents: int, *, horizontal: bool = False
-    ) -> None:
-        self.events.append(("send_mouse_move_and_wheel", screen_x, screen_y, delta_detents, horizontal))
-
-    def send_key(self, key: KeySpec, *, down: bool) -> None:
-        self.events.append(("send_key", key.canonical_name, key.vk, down))
-        if not down and key.vk in self.fail_key_up_vks:
-            raise OSError(f"Simulated SendInput failure releasing {key.canonical_name}")
-        if self.on_key_callback is not None:
-            self.on_key_callback(key, down)
-
-    def send_unicode_char(self, ch: str) -> None:
-        self.events.append(("send_unicode_char", ch))
-        if self.on_char_callback is not None:
-            self.on_char_callback(ch)
 
     def resolve_background_target(self, hwnd: int, client_x: int, client_y: int) -> int:
         return int(self.child_resolver(hwnd, client_x, client_y))
@@ -467,6 +446,12 @@ class FakeWindowBackend:
         if self.on_char_callback is not None:
             self.on_char_callback(ch)
 
+    def post_edit_control_chord(self, hwnd: int, chord_name: str, *, target_hwnd: int) -> str:
+        key = chord_name.strip().lower()
+        msg_name = "EM_SETSEL" if key == "ctrl+a" else "EM_UNDO"
+        self.events.append(("post_edit_control_chord", hwnd, target_hwnd, key, msg_name))
+        return msg_name
+
 
 def _sample_windows() -> list[RawWindowRecord]:
     mon = MonitorInfo(
@@ -523,7 +508,7 @@ def _sample_windows() -> list[RawWindowRecord]:
             process_creation_time=900003,
             parent_pid=4199,
             command_line=LOADER_PICKER_CMDLINE,
-            title="Choose your Crusader Definitive Edition installation",
+            title=PICKER_TITLES["folder"],
             class_name="#32770",
             window_rect=Rect(300, 200, 900, 650),
             client_rect=Rect(308, 230, 892, 642),
@@ -591,7 +576,6 @@ def _sample_windows() -> list[RawWindowRecord]:
             is_foreground=False,
             monitor=mon,
         ),
-        # Spoofed PPID (parent_pid=4199 matching ModLoader!) + copied cmdline, NOT registered in LocalServer!
         RawWindowRecord(
             hwnd=0x00200210,
             pid=5201,
@@ -618,8 +602,8 @@ def _sample_windows() -> list[RawWindowRecord]:
             process_path=LOADER_PY_EXE,
             process_creation_time=900004,
             parent_pid=4199,
-            command_line=LOADER_PICKER_CMDLINE,  # Spoofed picker NOT registered in active_pickers!
-            title="Choose your Crusader Definitive Edition installation",
+            command_line=LOADER_PICKER_CMDLINE,
+            title=PICKER_TITLES["folder"],
             class_name="#32770",
             window_rect=Rect(0, 0, 500, 400),
             client_rect=Rect(8, 30, 492, 392),
@@ -686,17 +670,19 @@ def _sample_windows() -> list[RawWindowRecord]:
 
 
 def _make_test_allowlist(backend: FakeWindowBackend, *, sessions_dir: Path) -> WindowAllowlist:
-    write_session_receipt(
-        {
-            "version": 1,
-            "loader_pid": 4199,
-            "loader_creation_time": 900001,
-            "app_url": LOADER_APP_URL,
-        },
-        sessions_dir=sessions_dir,
+    hint = build_session_hint_payload(
+        loader_pid=4199,
+        loader_creation_time=900001,
+        loader_exe=LOADER_PY_EXE,
+        loader_script=str(LOADER_APP_PATH),
+        port=LOADER_PORT,
+        attestation_url=LOADER_ATTESTATION_URL,
+        launch_mode="isolated_browser",
+        automation_supported=True,
     )
+    write_session_receipt(hint, sessions_dir=sessions_dir)
     return WindowAllowlist(
-        game_exe_verifier=lambda exe: os.path.normcase(exe) == os.path.normcase(GAME_EXE_PATH),
+        game_exe_verifier=lambda exe: normalize_path(exe) == normalize_path(GAME_EXE_PATH),
         expected_loader_app=LOADER_APP_PATH,
         sessions_dir=sessions_dir,
         process_lookup=backend.get_process_identity,
@@ -706,19 +692,36 @@ def _make_test_allowlist(backend: FakeWindowBackend, *, sessions_dir: Path) -> W
 
 
 class AllowlistTests(unittest.TestCase):
-    def test_live_tcp_attested_sessions_allow_registered_and_reject_spoofed_ppid_or_forged_receipt(self):
+    def test_live_tcp_attested_sessions_allow_registered_and_reject_spoofed_ppid_or_forged_hint(self):
         with tempfile.TemporaryDirectory() as tmp:
             sessions_dir = Path(tmp) / "sessions"
             backend = FakeWindowBackend(_sample_windows())
-            # Forge a receipt pointing at an unrelated listener owned by explorer.exe (5300)
+
+            # Persisting action URL into a session hint MUST be rejected!
+            with self.assertRaises(ValueError):
+                write_session_receipt(
+                    {
+                        "version": SESSION_HINT_VERSION,
+                        "loader_pid": 4199,
+                        "loader_creation_time": 900001,
+                        "app_url": LOADER_APP_URL,
+                    },
+                    sessions_dir=sessions_dir,
+                )
+
+            # Forge a read-only hint pointing at an unrelated listener owned by explorer.exe (5300)
             backend.loopback_listeners[59999] = 5300
             write_session_receipt(
-                {
-                    "version": 1,
-                    "loader_pid": 5300,
-                    "loader_creation_time": 800000,
-                    "app_url": "http://127.0.0.1:59999/fake/",
-                },
+                build_session_hint_payload(
+                    loader_pid=5300,
+                    loader_creation_time=800000,
+                    loader_exe=r"C:\Windows\explorer.exe",
+                    loader_script=str(LOADER_APP_PATH),
+                    port=59999,
+                    attestation_url="http://127.0.0.1:59999/attestation/forged-token-123",
+                    launch_mode="isolated_browser",
+                    automation_supported=True,
+                ),
                 sessions_dir=sessions_dir,
             )
             allowlist = _make_test_allowlist(backend, sessions_dir=sessions_dir)
@@ -729,7 +732,6 @@ class AllowlistTests(unittest.TestCase):
             self.assertEqual(allowlist.authorize(windows[0x00100250]).matched_rule, "crusader_mod_loader_picker")
             self.assertEqual(allowlist.authorize(windows[0x00100300]).matched_rule, "test_harness")
 
-            # Every spoof — including spoofed-PPID browser (0x00200210) & unregistered picker (0x00200220) — fails!
             for denied_hwnd in (
                 0x00200100,
                 0x00200200,
@@ -742,6 +744,12 @@ class AllowlistTests(unittest.TestCase):
                 with self.assertRaises(AllowlistDeniedError, msg=f"HWND 0x{denied_hwnd:08X} must be rejected"):
                     allowlist.authorize(windows[denied_hwnd])
 
+            # Mismatched app_url_sha256 commitment rejects the browser without ever disclosing action URL!
+            backend.live_sessions[LOADER_ATTESTATION_URL]["app_url_sha256"] = "0" * 64
+            with self.assertRaises(AllowlistDeniedError):
+                allowlist.authorize(windows[0x00100200])
+            backend.live_sessions[LOADER_ATTESTATION_URL]["app_url_sha256"] = url_sha256(LOADER_APP_URL)
+
             # Unbound process_lookup or loopback_listener_lookup MUST fail closed!
             unbound = WindowAllowlist(expected_loader_app=LOADER_APP_PATH, sessions_dir=sessions_dir)
             with self.assertRaises(AllowlistDeniedError):
@@ -750,13 +758,13 @@ class AllowlistTests(unittest.TestCase):
                 unbound.authorize(windows[0x00100250])
 
             # If TCP listener port is no longer owned by live ModLoader/app.py, both browser and picker fail!
-            backend.loopback_listeners[51234] = 5300
+            backend.loopback_listeners[LOADER_PORT] = 5300
             with self.assertRaises(AllowlistDeniedError):
                 allowlist.authorize(windows[0x00100200])
             with self.assertRaises(AllowlistDeniedError):
                 allowlist.authorize(windows[0x00100250])
 
-    def test_live_modloader_localserver_loopback_attestation_and_fallback_surfacing(self):
+    def test_live_modloader_readonly_attestation_idle_shutdown_and_no_browser_pickers(self):
         import app as modloader_app
         from manager import DATA, GAME_EXE, Installation
 
@@ -769,39 +777,87 @@ class AllowlistTests(unittest.TestCase):
             (managed / "Assembly-CSharp.dll").touch()
             sessions_dir = tmp / "sessions"
 
-            server = stack.enter_context(modloader_app.LocalServer(modloader_app.LibraryWindow(Installation(game, tmp / "profile"))))
+            server = stack.enter_context(
+                modloader_app.LocalServer(modloader_app.LibraryWindow(Installation(game, tmp / "profile")))
+            )
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             stack.callback(thread.join)
             stack.callback(server.shutdown)
 
-            # 1. Verify kernel GetExtendedTcpTable returns OUR exact PID for server.server_port on Windows!
             if os.name == "nt":
                 wb = Win32WindowBackend(init_dpi_awareness=False)
+                stack.callback(wb.close)
                 self.assertEqual(wb.get_loopback_listener_pid(server.server_port), os.getpid())
 
-            # 2. Register an active picker + isolated browser and verify real HTTP /api/automation-session attestation!
-            server.set_automation_session({
-                "version": 1,
-                "automation_supported": True,
-                "browser_pid": 8800,
-                "browser_creation_time": 999999,
-                "browser_exe": EDGE_EXE,
-                "user_data_dir": LOADER_USER_DATA_DIR,
-                "app_url": server.url,
-            })
-            unreg = server.register_picker(8801, 999998, "folder", "Choose your Crusader Definitive Edition installation")
-            live = fetch_live_loader_session(server.url)
-            self.assertIsNotNone(live)
-            self.assertTrue(live["automation_supported"])
-            self.assertEqual(live["browser"]["pid"], 8800)
-            self.assertEqual(len(live["active_pickers"]), 1)
-            self.assertEqual(live["active_pickers"][0]["pid"], 8801)
-            unreg()
-            live_after = fetch_live_loader_session(server.url)
-            self.assertEqual(live_after["active_pickers"], [])
+            # 1. Separate read-only attestation capability: NEVER exposes action URL/prefix, rejects POST/state!
+            self.assertNotIn(server.prefix.strip("/"), server.attestation_url)
+            self.assertIsNotNone(parse_loopback_attestation_url(server.attestation_url))
+            conn = http.client.HTTPConnection(server.host_port, timeout=3)
+            try:
+                conn.request("POST", server.attestation_path, body="{}", headers={"Origin": server.origin, "Content-Type": "application/json"})
+                self.assertEqual(conn.getresponse().status, 403)
+                conn.request("GET", f"/{server.attestation_token}/api/state", headers={"Host": server.host_port})
+                self.assertEqual(conn.getresponse().status, 404)
+            finally:
+                conn.close()
 
-            # 3. Default-browser fallback surfaces in /api/state, /api/automation-session, stderr, AND MCP notices!
+            # 2. --no-browser publishes lifecycle-bound read-only hint (NO action URL) enabling picker discovery!
+            with modloader_app.window_session(server.url, open_browser=False, sessions_dir=sessions_dir, server=server) as nb:
+                self.assertEqual(nb["launch_mode"], "no_browser")
+                self.assertTrue(nb["hint_published"])
+                hint_path = Path(nb["hint_path"])
+                hint_text = hint_path.read_text(encoding="utf-8")
+                self.assertNotIn(server.prefix.strip("/"), hint_text)
+                self.assertNotIn("app_url", hint_text)
+                self.assertIn(server.attestation_url, hint_text)
+
+                picker_created = server.loader_creation_time + 100
+                unreg = server.register_picker(8801, picker_created, "folder", PICKER_TITLES["folder"])
+                try:
+                    live = fetch_live_loader_session(server.attestation_url)
+                    self.assertIsNotNone(live)
+                    self.assertNotIn("app_url", live)
+                    self.assertEqual(live["app_url_sha256"], url_sha256(server.url))
+                    self.assertEqual(len(live["active_pickers"]), 1)
+
+                    picker_rec = RawWindowRecord(
+                        hwnd=0x00100255,
+                        pid=8801,
+                        process_name="python.exe",
+                        process_path=LOADER_PY_EXE,
+                        process_creation_time=picker_created,
+                        command_line=LOADER_PICKER_CMDLINE,
+                        title=PICKER_TITLES["folder"],
+                        class_name="#32770",
+                        window_rect=Rect(0, 0, 500, 400),
+                        client_rect=Rect(0, 0, 500, 400),
+                        dpi=96,
+                        is_visible=True,
+                        is_minimized=False,
+                        is_maximized=False,
+                        is_foreground=False,
+                    )
+                    al = WindowAllowlist(
+                        expected_loader_app=LOADER_APP_PATH,
+                        sessions_dir=sessions_dir,
+                        process_lookup=lambda pid: ProcessIdentity(
+                            pid=os.getpid(),
+                            process_path=LOADER_PY_EXE,
+                            creation_time=server.loader_creation_time,
+                            command_line=LOADER_CMDLINE,
+                        ) if pid == os.getpid() else None,
+                        loopback_listener_lookup=lambda port: os.getpid() if port == server.server_port else None,
+                    )
+                    # Registered picker IS authorized in --no-browser mode!
+                    self.assertEqual(al.authorize(picker_rec).matched_rule, "crusader_mod_loader_picker")
+                finally:
+                    unreg()
+                self.assertEqual(fetch_live_loader_session(server.attestation_url)["active_pickers"], [])
+            # Hint file is removed cleanly when --no-browser window_session exits!
+            self.assertFalse(hint_path.exists())
+
+            # 3. Default-browser fallback & hint publish failure surface cleanly across state, attestation, stderr & MCP!
             empty_dir = tmp / "no_browsers"
             empty_dir.mkdir()
             stderr_buf = io.StringIO()
@@ -817,18 +873,12 @@ class AllowlistTests(unittest.TestCase):
                         with modloader_app.window_session(server.url, open_browser=True, sessions_dir=sessions_dir, server=server) as fb:
                             self.assertFalse(fb["automation_supported"])
                             self.assertEqual(fb["fallback"], "default_browser")
-                            # Surfaced on stderr!
+                            self.assertTrue(fb["hint_published"])
                             self.assertIn("excluded from GUI MCP automation", stderr_buf.getvalue())
-                            # Surfaced in /api/state (UI issues banner + automation field)!
                             state = server.window.state()
                             self.assertFalse(state["automation"]["supported"])
-                            self.assertEqual(state["automation"]["fallback"], "default_browser")
+                            self.assertTrue(state["automation"]["hint_published"])
                             self.assertTrue(any("excluded from GUI MCP automation" in msg for msg in state["issues"]))
-                            # Surfaced in live /api/automation-session!
-                            live_fb = fetch_live_loader_session(server.url)
-                            self.assertFalse(live_fb["automation_supported"])
-                            self.assertEqual(live_fb["fallback"], "default_browser")
-                            # Surfaced in WindowAllowlist.collect_loader_automation_notices()!
                             al = WindowAllowlist(
                                 expected_loader_app=LOADER_APP_PATH,
                                 sessions_dir=sessions_dir,
@@ -843,6 +893,50 @@ class AllowlistTests(unittest.TestCase):
                             notices = al.collect_loader_automation_notices()
                             self.assertEqual(len(notices), 1)
                             self.assertEqual(notices[0]["fallback"], "default_browser")
+
+            # Simulate hint-publishing OSError and verify clear runtime status exposure!
+            err_stderr = io.StringIO()
+            with patch.object(modloader_app, "write_session_receipt", side_effect=OSError("read-only dir")):
+                with redirect_stderr(err_stderr):
+                    with modloader_app.window_session(server.url, open_browser=False, sessions_dir=sessions_dir, server=server) as failed_hint:
+                        self.assertFalse(failed_hint["hint_published"])
+                        self.assertIn("read-only dir", failed_hint["hint_error"])
+                        self.assertIn("Failed to publish automation discovery hint", err_stderr.getvalue())
+                        st_err = server.window.state()
+                        self.assertFalse(st_err["automation"]["hint_published"])
+                        self.assertIn("read-only dir", st_err["automation"]["hint_error"])
+                        self.assertTrue(any("discovery hint" in msg for msg in st_err["issues"]))
+
+        # 4. Continuous read-only attestation polling MUST NOT keep serve_window() alive after browser closes!
+        with ExitStack() as stack:
+            tmp2 = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            game2 = tmp2 / "game"
+            (game2 / DATA / "Managed").mkdir(parents=True)
+            (game2 / GAME_EXE).touch()
+            (game2 / DATA / "Managed" / "Assembly-CSharp.dll").touch()
+            idle_server = stack.enter_context(
+                modloader_app.LocalServer(modloader_app.LibraryWindow(Installation(game2, tmp2 / "profile")))
+            )
+            exited = threading.Event()
+
+            def _run_idle_server() -> None:
+                try:
+                    idle_server.serve_window(idle_timeout_s=0.3)
+                finally:
+                    exited.set()
+
+            srv_thread = threading.Thread(target=_run_idle_server, daemon=True)
+            srv_thread.start()
+            polls = 0
+            deadline = time.monotonic() + 2.0
+            while not exited.is_set() and time.monotonic() < deadline:
+                res = fetch_live_loader_session(idle_server.attestation_url, timeout_s=0.2)
+                if res is not None:
+                    polls += 1
+                time.sleep(0.025)
+            srv_thread.join(timeout=2.0)
+            self.assertTrue(exited.is_set(), "Attestation polling prevented ModLoader idle shutdown!")
+            self.assertGreaterEqual(polls, 2, "Expected at least 2 live attestation polls before idle shutdown")
 
     def test_verify_game_install_exe_requires_running_exe_hash_and_registered_install_or_pin(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -863,7 +957,6 @@ class AllowlistTests(unittest.TestCase):
             steam_exe.write_bytes(b"rogue-exe-in-steam-dir")
             untrusted_exe.write_bytes(real_exe_bytes)
 
-            # 1. Untrusted directory with BOTH matching DLL and matching EXE hash MUST fail default check!
             self.assertFalse(
                 verify_game_install_exe(
                     str(untrusted_exe),
@@ -872,7 +965,6 @@ class AllowlistTests(unittest.TestCase):
                     registered_game_dir=steam_dir,
                 )
             )
-            # 2. Rogue EXE inside Steam-registered directory with valid adjacent DLL MUST fail!
             self.assertFalse(
                 verify_game_install_exe(
                     str(steam_exe),
@@ -881,7 +973,6 @@ class AllowlistTests(unittest.TestCase):
                     registered_game_dir=steam_dir,
                 )
             )
-            # 3. Genuine EXE hash + Steam-registered directory + matching DLL hash passes!
             steam_exe.write_bytes(real_exe_bytes)
             self.assertTrue(
                 verify_game_install_exe(
@@ -891,7 +982,6 @@ class AllowlistTests(unittest.TestCase):
                     registered_game_dir=steam_dir,
                 )
             )
-            # 4. Operator --game-exe pin with optional --game-exe-sha256 enforces exact digest
             self.assertTrue(
                 verify_game_install_exe(str(untrusted_exe), expected_game_exe=untrusted_exe, expected_exe_sha256=real_exe_hash)
             )
@@ -900,7 +990,7 @@ class AllowlistTests(unittest.TestCase):
             )
             self.assertEqual(len(GAME_EXE_SHA256), 64)
 
-    def test_modloader_sessions_concurrent_error_isolation_headless_and_profile_cleanup(self):
+    def test_modloader_sessions_concurrent_error_isolation_and_profile_cleanup(self):
         import app as modloader_app
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -910,42 +1000,42 @@ class AllowlistTests(unittest.TestCase):
             fake_edge.touch()
             sessions_dir = root / "sessions"
 
-            # 1. Concurrent sessions create distinct receipt files in sessions_dir and never clobber each other
             proc1 = MagicMock(pid=7771)
             proc2 = MagicMock(pid=7772)
-            current_pid = [9001]
+            srv1 = MagicMock(
+                loader_pid=9001,
+                loader_creation_time=10001,
+                server_port=12345,
+                attestation_url="http://127.0.0.1:12345/attestation/tok-session-1",
+            )
+            srv2 = MagicMock(
+                loader_pid=9002,
+                loader_creation_time=10002,
+                server_port=12346,
+                attestation_url="http://127.0.0.1:12346/attestation/tok-session-2",
+            )
             with ExitStack() as stack:
                 stack.enter_context(
                     patch.dict(os.environ, {"ProgramFiles(x86)": str(root), "CRUSADER_MOD_LOADER_SESSIONS_DIR": str(sessions_dir)})
                 )
                 popen_mock = stack.enter_context(patch.object(modloader_app.subprocess, "Popen", side_effect=[proc1, proc2]))
-                stack.enter_context(patch.object(modloader_app.os, "getpid", side_effect=lambda: current_pid[0]))
                 stack.enter_context(patch.object(modloader_app, "process_creation_time", side_effect=lambda pid: 1000 + int(pid)))
 
-                with modloader_app.window_session("http://127.0.0.1:12345/a/", open_browser=True) as s1:
+                with modloader_app.window_session("http://127.0.0.1:12345/a/", open_browser=True, server=srv1) as s1:
                     self.assertTrue(s1["automation_supported"])
-                    r1 = Path(s1["receipt_path"])
-                    self.assertEqual(r1.parent, sessions_dir.resolve())
+                    self.assertTrue(s1["hint_published"])
+                    r1 = Path(s1["hint_path"])
                     self.assertTrue(r1.is_file())
-                    current_pid[0] = 9002
-                    with modloader_app.window_session("http://127.0.0.1:12346/b/", open_browser=True) as s2:
-                        r2 = Path(s2["receipt_path"])
-                        self.assertEqual(r2.parent, sessions_dir.resolve())
+                    with modloader_app.window_session("http://127.0.0.1:12346/b/", open_browser=True, server=srv2) as s2:
+                        r2 = Path(s2["hint_path"])
                         self.assertTrue(r2.is_file())
                         self.assertNotEqual(r1, r2)
                     self.assertFalse(r2.exists())
                     self.assertTrue(r1.is_file())
-                    current_pid[0] = 9001
                 self.assertFalse(r1.exists())
                 self.assertEqual(popen_mock.call_count, 2)
 
-            # 2. --no-browser writes ZERO receipts
-            with patch.dict(os.environ, {"CRUSADER_MOD_LOADER_SESSIONS_DIR": str(sessions_dir)}):
-                with modloader_app.window_session("http://127.0.0.1:12345/headless/", open_browser=False) as sh:
-                    self.assertIsNone(sh)
-                    self.assertEqual(list(sessions_dir.glob("*.json")) if sessions_dir.exists() else [], [])
-
-            # 3. Receipt write OSError after Popen MUST NOT launch duplicate browsers
+            # Hint write OSError after Popen MUST NOT launch duplicate browsers!
             proc3 = MagicMock(pid=7773)
             with ExitStack() as stack:
                 stack.enter_context(
@@ -955,13 +1045,16 @@ class AllowlistTests(unittest.TestCase):
                 stack.enter_context(patch.object(modloader_app, "write_session_receipt", side_effect=OSError("disk full")))
                 web_open_mock = stack.enter_context(patch.object(modloader_app.webbrowser, "open"))
                 stack.enter_context(patch.object(modloader_app, "process_creation_time", return_value=5000))
-                info = modloader_app.open_window("http://127.0.0.1:12347/tok/")
+                info = modloader_app.open_window(
+                    "http://127.0.0.1:12347/tok/",
+                    attestation_url="http://127.0.0.1:12347/attestation/tok-session-3",
+                )
                 self.assertEqual(popen_mock.call_count, 1)
                 web_open_mock.assert_not_called()
                 self.assertEqual(info["browser_pid"], 7773)
-                self.assertFalse(info["receipt_written"])
+                self.assertFalse(info["hint_published"])
 
-            # 4. Launch exception in open_window MUST clean up temporary profile_dir!
+            # Launch exception in open_window MUST clean up temporary profile_dir!
             created_profiles: list[Path] = []
             real_mkdtemp = tempfile.mkdtemp
 
@@ -1005,6 +1098,15 @@ class AllowlistTests(unittest.TestCase):
         ):
             self.assertIsNone(parse_isolated_browser_cmdline(spoof_browser), spoof_browser)
 
+        for bad_att in (
+            "http://127.0.0.1:51234/action-secret/",
+            "http://127.0.0.1:51234/attestation/tok?x=1",
+            "http://127.0.0.1:51234/attestation/a/b",
+            "http://127.0.0.1:@evil.com/attestation/abcdef1234",
+            "https://127.0.0.1:51234/attestation/abcdef1234",
+        ):
+            self.assertIsNone(parse_loopback_attestation_url(bad_att), bad_att)
+
     def test_recycled_hwnd_and_rule_and_cli_constraints(self):
         with tempfile.TemporaryDirectory() as tmp:
             backend = FakeWindowBackend(_sample_windows())
@@ -1042,6 +1144,8 @@ class AllowlistTests(unittest.TestCase):
         rules = build_extra_test_rules(good_args, parser)
         self.assertEqual(len(rules), 1)
         self.assertEqual(rules[0].trusted_pids, (4321,))
+        # Pinning --allow-test-pid tightens the rule and MUST keep require_harness_marker=True!
+        self.assertTrue(rules[0].require_harness_marker)
 
     def test_parse_window_ref_formats(self):
         wid = make_window_id(0x00100100, 4100)
@@ -1074,8 +1178,8 @@ class CoordinateAndWgcTests(unittest.TestCase):
             (1.1, 0.5, CoordinateSpace.NORMALIZED),
             (float("nan"), 10, CoordinateSpace.CLIENT_PX),
             (True, 10, CoordinateSpace.CLIENT_PX),
-            (10 ** 400, 10, CoordinateSpace.CLIENT_PX),  # int -> float OverflowError guarded!
-            (1e308, 10, CoordinateSpace.LOGICAL_PX),     # scaling overflow guarded!
+            (10 ** 400, 10, CoordinateSpace.CLIENT_PX),
+            (1e308, 10, CoordinateSpace.LOGICAL_PX),
         ]:
             with self.assertRaises(CoordinateError):
                 resolve_client_point(
@@ -1095,10 +1199,9 @@ class CoordinateAndWgcTests(unittest.TestCase):
         self.assertEqual(screen_to_virtual_desktop_abs(1919, 1079, virt), (65535, 65535))
 
     def test_wgc_content_size_validation_sdk_iid_and_balanced_rouninitialize(self):
-        frame_rect = Rect(100, 100, 600, 460)   # 500x360 visual frame
-        client_rect = Rect(108, 130, 588, 450)  # 480x320 client inside frame
+        frame_rect = Rect(100, 100, 600, 460)
+        client_rect = Rect(108, 130, 588, 450)
 
-        # 1. Exact framed ContentSize succeeds
         self.assertEqual(
             validate_wgc_crop_rect(
                 tex_width=500,
@@ -1111,7 +1214,6 @@ class CoordinateAndWgcTests(unittest.TestCase):
             ),
             (8, 30, 480, 320),
         )
-        # 2. Window shrunk during capture: texture stays 500x360 while ContentSize shrunk to 400x300 -> MUST reject!
         self.assertIsNone(
             validate_wgc_crop_rect(
                 tex_width=500,
@@ -1123,7 +1225,6 @@ class CoordinateAndWgcTests(unittest.TestCase):
                 client_rect=client_rect,
             )
         )
-        # 3. ContentSize larger than texture allocation or invalid row_pitch -> MUST reject!
         self.assertIsNone(
             validate_wgc_crop_rect(
                 tex_width=400,
@@ -1146,15 +1247,13 @@ class CoordinateAndWgcTests(unittest.TestCase):
                 client_rect=client_rect,
             )
         )
-        # 4. SDK-verified IGraphicsCaptureSession3 GUID (windows.graphics.capture.h)
         expected_igcs3 = wgc_mod._GUID.from_str("f2cdd966-22ae-5ea1-9596-3a289344c3be")
         self.assertEqual(bytes(wgc_mod._IID_IGCS3), bytes(expected_igcs3))
 
-        # 5. RoUninitialize balanced on S_OK (0) & S_FALSE (1), NOT called on RPC_E_CHANGED_MODE
         for hr_val, expect_uninit in ((0, True), (1, True), (wgc_mod._RPC_E_CHANGED_MODE, False)):
             fake_combase = MagicMock()
             fake_combase.RoInitialize.return_value = hr_val
-            fake_combase.WindowsCreateString.return_value = 1  # Force early return after init
+            fake_combase.WindowsCreateString.return_value = 1
             with patch.object(wgc_mod, "_init_winrt", return_value=(fake_combase, MagicMock(), hr_val in (0, 1))):
                 self.assertFalse(wgc_mod.is_wgc_supported())
                 if expect_uninit:
@@ -1226,23 +1325,11 @@ class ServiceAndMcpServerTests(unittest.TestCase):
             env={},
         )
         self.fixed_time = datetime(2026, 12, 11, 22, 30, 0, tzinfo=timezone.utc)
-        # Default service has global SendInput DISABLED (window-bound background_message_only default).
         self.service = CrusaderGuiService(
             self.backend,
             allowlist=self.allowlist,
             safety=self.safety,
             screenshot_dir=self.shot_dir,
-            sleeper=lambda s: self.clock.advance(s),
-            clock=self.clock,
-            now_utc=lambda: self.fixed_time,
-        )
-        # Opt-in foreground service for testing --allow-foreground-sendinput guards.
-        self.fg_service = CrusaderGuiService(
-            self.backend,
-            allowlist=self.allowlist,
-            safety=self.safety,
-            screenshot_dir=self.shot_dir,
-            allow_foreground_sendinput=True,
             sleeper=lambda s: self.clock.advance(s),
             clock=self.clock,
             now_utc=lambda: self.fixed_time,
@@ -1255,21 +1342,25 @@ class ServiceAndMcpServerTests(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
-    def test_discovery_allowlist_and_default_foreground_sendinput_disabled(self):
+    def test_discovery_allowlist_and_strict_hwnd_bound_policies(self):
         listed = self.service.list_game_windows(include_minimized=True)
         self.assertEqual(listed["count"], 4)
         self.assertEqual({w["hwnd"] for w in listed["windows"]}, {0x00100100, 0x00100200, 0x00100250, 0x00100300})
 
         status = self.service.get_safety_status()
-        self.assertFalse(status["foreground_sendinput_enabled"])
+        self.assertFalse(status["global_sendinput_enabled"])
         self.assertEqual(status["default_focus_policy"], "background_message_only")
+        self.assertEqual(status["supported_focus_policies"], ["background_message_only", "verify_allowlisted"])
+        self.assertEqual(status["input_delivery_capabilities"]["pointer"], "hwnd_post_message")
 
-        # Global SendInput MUST fail closed by default when allow_foreground_sendinput=False!
-        for policy in ("verify_allowlisted", "activate_allowlisted"):
-            with self.assertRaises(FocusPolicyError) as ctx:
-                self.service.click(window_id=self.game_wid, x=10, y=10, focus_policy=policy)
-            self.assertEqual(ctx.exception.code, "FOREGROUND_INPUT_DISABLED")
+        # Removed activate_allowlisted policy fails validation with zero backend calls!
+        with self.assertRaises(ValidationError):
+            self.service.click(window_id=self.game_wid, x=10, y=10, focus_policy="activate_allowlisted")
         self.assertEqual(self.backend.events, [])
+
+        # Global SendInput methods MUST NOT exist on Win32WindowBackend!
+        for forbidden_attr in ("send_mouse_move", "send_mouse_button", "send_key", "send_unicode_char", "activate_window"):
+            self.assertFalse(hasattr(Win32WindowBackend, forbidden_attr), forbidden_attr)
 
         for denied_hwnd in (0x00200100, 0x00200200, 0x00200210, 0x00200220, 0x00200250, 0x00200280, 0x00200300):
             with self.assertRaises(AllowlistDeniedError):
@@ -1320,7 +1411,7 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.assertEqual((full["width"], full["height"]), (944, 532))
         self.assertEqual(inspect_png(Path(full["path"]).read_bytes())["width"], 944)
 
-    def test_window_scoped_capture_invariance_wgc_and_bounded_printwindow_timeout(self):
+    def test_window_scoped_capture_invariance_wgc_and_bounded_printwindow_workers(self):
         def _resize_during_capture(rec, mode):
             self.backend.windows[rec.hwnd] = RawWindowRecord(**{**rec.__dict__, "client_rect": Rect(108, 130, 900, 600)})
             return CapturedFrame(
@@ -1338,25 +1429,27 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "WINDOW_STATE_CHANGED")
 
         if os.name == "nt":
-            wb = Win32WindowBackend(init_dpi_awareness=False, print_window_timeout_s=0.2)
+            wb = Win32WindowBackend(init_dpi_awareness=False, print_window_timeout_s=0.15)
+            self.addCleanup(wb.close)
             game = _sample_windows()[0]
             black = bytes(game.client_rect.width * game.client_rect.height * 4)
             non_black = _make_bgra_pattern(game.client_rect.width, game.client_rect.height)
 
-            # Hung PrintWindow under PRINT_WINDOW mode -> CAPTURE_TIMEOUT!
+            # 1. Explicit PRINT_WINDOW timeout MUST include foreground_required=True metadata!
             with patch.object(wb, "_try_print_window_client", return_value=(None, True)):
                 with self.assertRaises(CaptureError) as ctx_to:
                     wb.capture_window(game, mode=CaptureMode.PRINT_WINDOW)
                 self.assertEqual(ctx_to.exception.code, "CAPTURE_TIMEOUT")
+                self.assertTrue(ctx_to.exception.details.get("foreground_required"))
 
-            # Hung PrintWindow under AUTO mode -> immediately falls back to WGC!
+            # 2. Hung PrintWindow under AUTO mode -> immediately falls back to WGC!
             with ExitStack() as stack:
                 stack.enter_context(patch.object(wb, "_try_print_window_client", return_value=(None, True)))
                 stack.enter_context(patch.object(wb, "_try_wgc_capture", return_value=non_black))
                 frame = wb.capture_window(game, mode=CaptureMode.AUTO)
                 self.assertEqual(frame.method, "wgc")
 
-            # Blank PrintWindow + unavailable WGC -> ISOLATED_CAPTURE_UNAVAILABLE!
+            # 3. Blank PrintWindow + unavailable WGC -> ISOLATED_CAPTURE_UNAVAILABLE!
             with ExitStack() as stack:
                 stack.enter_context(patch.object(wb, "_try_print_window_client", return_value=(black, False)))
                 stack.enter_context(patch.object(wb, "_try_print_window_full", return_value=(black, False)))
@@ -1365,8 +1458,39 @@ class ServiceAndMcpServerTests(unittest.TestCase):
                     wb.capture_window(game, mode=CaptureMode.AUTO)
                 self.assertEqual(ctx_unavail.exception.code, "ISOLATED_CAPTURE_UNAVAILABLE")
 
+            # 4. Post-preflight stalled PrintWindow worker MUST NEVER accumulate across repeated timeouts!
+            release_stall = threading.Event()
+            spawn_count = [0]
+
+            def _stalled_dib(_w, _h, _fn):
+                spawn_count[0] += 1
+                release_stall.wait(timeout=3.0)
+                return None
+
+            wb_bound = Win32WindowBackend(
+                init_dpi_awareness=False,
+                print_window_timeout_s=0.1,
+                use_subprocess_print_window=False,
+            )
+            self.addCleanup(wb_bound.close)
+            wb_bound._capture_with_dib = _stalled_dib
+            try:
+                with patch.object(wb_bound, "_is_window_responsive", return_value=True):
+                    for _ in range(3):
+                        data, timed_out = wb_bound._run_print_window_bounded(0x1234, 64, 64, 3)
+                        self.assertIsNone(data)
+                        self.assertTrue(timed_out)
+                    # Hard bounded to AT MOST 1 outstanding worker across 3 consecutive timeouts!
+                    self.assertEqual(spawn_count[0], 1)
+                    self.assertEqual(wb_bound.active_print_window_workers, 1)
+            finally:
+                release_stall.set()
+            deadline = time.monotonic() + 2.0
+            while wb_bound.active_print_window_workers != 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(wb_bound.active_print_window_workers, 0)
+
     def test_background_keyboard_aborts_on_mid_action_focus_shift_and_cross_pid_child(self):
-        # 1. Mid-type_text focus moves from child 0x001002E1 to sibling 0x001002E2 -> ABORT immediately!
         typed: list[str] = []
 
         def _shift_focus_after_two(ch: str) -> None:
@@ -1381,7 +1505,6 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.assertEqual(typed, ["A", "B"])
         self.backend.on_char_callback = None
 
-        # 2. Mid-press_key repeat focus shift -> ABORT immediately!
         self.backend.thread_focus_by_hwnd[0x00100200] = 0x001002E1
         downs = 0
 
@@ -1397,18 +1520,9 @@ class ServiceAndMcpServerTests(unittest.TestCase):
             self.service.press_key(window_id=self.loader_wid, key="F8", repeat=4)
         self.assertEqual(ctx2.exception.code, "BACKGROUND_FOCUS_CHANGED")
         self.assertEqual(downs, 1)
-
-        # 3. Mid-hotkey focus shift -> ABORT & release already-pressed Ctrl on ORIGINAL verified recipient (0xE1)!
-        self.backend.thread_focus_by_hwnd[0x00100200] = 0x001002E1
-        self.backend.events.clear()
-        downs = 0
-        with self.assertRaises(FocusPolicyError) as ctx3:
-            self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+S")
-        self.assertEqual(ctx3.exception.code, "BACKGROUND_FOCUS_CHANGED")
-        self.assertIn(("post_key", 0x00100200, 0x001002E1, "ctrl", VK_LCONTROL, False), self.backend.events)
         self.backend.on_key_callback = None
 
-        # 4. Cross-process child HWND (different PID) MUST be rejected!
+        # Cross-process child HWND (different PID) MUST be rejected!
         self.backend.thread_focus_by_hwnd[0x00100200] = 0x001002E1
         self.backend.child_pid_override[0x001002E1] = 99999
         with self.assertRaises(FocusPolicyError) as ctx4:
@@ -1416,54 +1530,114 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         self.assertEqual(ctx4.exception.code, "BACKGROUND_FOCUS_UNAVAILABLE")
         self.backend.child_pid_override.clear()
 
-    def test_foreground_indeterminate_capture_double_click_time_atomic_click_and_hotkey_cleanup(self):
-        # 1. Indeterminate GetGUIThreadInfo(0) -> fails closed with CAPTURE_STATE_INDETERMINATE!
+    def test_verify_allowlisted_guards_double_click_deadline_and_honest_hotkey_chords(self):
+        # 1. verify_allowlisted fails closed on indeterminate GetGUIThreadInfo(0) & foreign menu/capture/hit-target!
         self.backend.foreground_hwnd = 0x00100100
         self.backend.foreground_gui_state = None
         with self.assertRaises(FocusPolicyError) as ctx:
-            self.fg_service.click(window_id=self.game_wid, x=10, y=10, focus_policy="verify_allowlisted")
+            self.service.click(window_id=self.game_wid, x=10, y=10, focus_policy="verify_allowlisted")
         self.assertEqual(ctx.exception.code, "CAPTURE_STATE_INDETERMINATE")
 
-        # 2. Active OS menu / move-size loop -> fails closed!
         self.backend.foreground_gui_state = (0, 0x7777, 0)
         with self.assertRaises(FocusPolicyError) as ctx_menu:
-            self.fg_service.click(window_id=self.game_wid, x=10, y=10, focus_policy="verify_allowlisted")
+            self.service.click(window_id=self.game_wid, x=10, y=10, focus_policy="verify_allowlisted")
         self.assertEqual(ctx_menu.exception.code, "FOREGROUND_MENU_CONFLICT")
         self.backend.foreground_gui_state = (0, 0, 0)
 
-        # 3. Zero-hold foreground click uses single atomic SendInput(3, [MOVE, DOWN, UP])!
-        self.backend.events.clear()
-        self.fg_service.click(window_id=self.game_wid, x=10, y=10, hold_ms=0, focus_policy="verify_allowlisted")
-        self.assertEqual(self.backend.events, [("send_mouse_click_atomic", 118, 140, "left")])
+        # Obstructed/foreign actual pointer-hit HWND fails closed even if root matches!
+        self.backend.hit_override_by_point[(118, 140)] = (0x00999999, 0x00100100)
+        with self.assertRaises(FocusPolicyError):
+            self.service.click(window_id=self.game_wid, x=10, y=10, focus_policy="verify_allowlisted")
+        self.backend.hit_override_by_point.clear()
 
-        # 4. Foreground double_click rejects hold_ms + interval_ms > GetDoubleClickTime() BEFORE touching input!
+        # Valid verify_allowlisted click delivers strictly via HWND-bound PostMessageW (never SendInput)!
+        self.backend.events.clear()
+        clicked = self.service.click(window_id=self.game_wid, x=10, y=10, hold_ms=0, focus_policy="verify_allowlisted")
+        self.assertEqual(clicked["delivery_method"], "hwnd_post_message")
+        self.assertFalse(clicked["focus_changed"])
+        self.assertEqual(
+            [ev[0] for ev in self.backend.events],
+            ["post_mouse_move", "post_mouse_button", "post_mouse_button"],
+        )
+
+        # 2. double_click checks Windows GetDoubleClickTime() up front AND right at second-tap delivery!
         self.backend.double_click_time_ms = 500
         self.backend.events.clear()
         with self.assertRaises(ValidationError):
-            self.fg_service.double_click(
-                window_id=self.game_wid, x=10, y=10, hold_ms=300, interval_ms=250, focus_policy="verify_allowlisted"
-            )
+            self.service.double_click(window_id=self.game_wid, x=10, y=10, hold_ms=300, interval_ms=250)
         self.assertEqual(self.backend.events, [])
 
-        dbl_ok = self.fg_service.double_click(
-            window_id=self.game_wid, x=10, y=10, hold_ms=20, interval_ms=60, focus_policy="verify_allowlisted"
+        # If elapsed time expires BEFORE second tap delivery, abort BEFORE sending the second click!
+        def _slow_sleep(seconds: float) -> None:
+            self.clock.advance(seconds + 0.60)  # Exceeds 500ms budget before second click
+
+        slow_service = CrusaderGuiService(
+            self.backend,
+            allowlist=self.allowlist,
+            safety=self.safety,
+            screenshot_dir=self.shot_dir,
+            sleeper=_slow_sleep,
+            clock=self.clock,
+            now_utc=lambda: self.fixed_time,
         )
+        self.backend.events.clear()
+        with self.assertRaises(FocusPolicyError) as ctx_dbl_exp:
+            slow_service.double_click(window_id=self.game_wid, x=10, y=10, hold_ms=20, interval_ms=50)
+        self.assertEqual(ctx_dbl_exp.exception.code, "DOUBLE_CLICK_TIMEOUT_EXCEEDED")
+        self.assertTrue(ctx_dbl_exp.exception.details["first_click_delivered"])
+        self.assertFalse(ctx_dbl_exp.exception.details["second_click_delivered"])
+        button_events = [ev for ev in self.backend.events if ev[0] == "post_mouse_button"]
+        # Strictly 1 click (down + up), NEVER a second click!
+        self.assertEqual(len(button_events), 2)
+
+        dbl_ok = self.service.double_click(window_id=self.game_wid, x=10, y=10, hold_ms=20, interval_ms=60)
         self.assertEqual(dbl_ok["double_click_time_ms"], 500)
         self.assertTrue(dbl_ok["within_double_click_time"])
 
-        # 5. Hotkey cleanup releases ALL remaining pressed keys even if releasing the first key fails!
+        # 3. Honest hotkey semantics:
+        #    - Single key (F8) succeeds via HWND-bound post_key
+        #    - Win32 Edit control chords Ctrl+A / Ctrl+Z succeed via EM_SETSEL / EM_UNDO
+        #    - Unsupported chords (Ctrl+S on Edit, Ctrl+A on UnityWndClass) fail closed with ZERO posted messages!
+        self.backend.events.clear()
+        hk_single = self.service.hotkey(window_id=self.loader_wid, keys="F8")
+        self.assertEqual(hk_single["delivery_method"], "hwnd_post_message")
+
+        hk_edit_a = self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+A")
+        self.assertEqual(hk_edit_a["delivery_method"], "hwnd_edit_control_message")
+        self.assertEqual(hk_edit_a["control_message"], "EM_SETSEL")
+
+        hk_edit_z = self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+Z")
+        self.assertEqual(hk_edit_z["control_message"], "EM_UNDO")
+
+        self.backend.events.clear()
+        with self.assertRaises(ShortcutError) as ctx_unsup1:
+            self.service.hotkey(window_id=self.loader_wid, keys="Ctrl+S")
+        self.assertEqual(ctx_unsup1.exception.code, "MODIFIER_CHORD_UNSUPPORTED")
+        with self.assertRaises(ShortcutError) as ctx_unsup2:
+            self.service.hotkey(window_id=self.game_wid, keys="Ctrl+A")
+        self.assertEqual(ctx_unsup2.exception.code, "MODIFIER_CHORD_UNSUPPORTED")
+        self.assertEqual(self.backend.events, [])
+
+        # 4. Independent per-key release cleanup continues releasing remaining keys even if one fails!
+        live_info = self.allowlist.authorize(self.backend.get_window_record(0x00100200))
         self.backend.events.clear()
         self.backend.fail_key_up_vks = {ord("S")}
         with self.assertRaises(OSError):
-            self.fg_service.hotkey(window_id=self.game_wid, keys="Ctrl+Shift+S", focus_policy="verify_allowlisted")
+            self.service._release_pressed_keys(
+                live_info,
+                parse_hotkey("Ctrl+Shift+S"),
+                target_hwnd=0x001002E1,
+            )
         self.backend.fail_key_up_vks.clear()
-        # Even though releasing 'S' raised OSError, BOTH 'shift' AND 'ctrl' MUST still have been released!
-        key_ups = [ev[1] for ev in self.backend.events if ev[0] == "send_key" and ev[3] is False]
-        self.assertEqual(key_ups, ["s", "shift", "ctrl"])
+        released = [ev[3] for ev in self.backend.events if ev[0] == "post_key" and ev[5] is False]
+        self.assertEqual(released, ["s", "shift", "ctrl"])
 
-    def test_mcp_stdio_survives_overflow_bad_paths_surrogates_and_null_args(self):
-        # Craft raw JSONL requests covering numeric overflow, invalid path syntax, null region, delta=0, lone surrogate,
-        # followed by a valid ping proving stdio stays alive and responsive!
+    def test_mcp_stdio_survives_parser_limits_framing_bounds_and_invalid_tool_args(self):
+        # 1. JSONL parser-limit errors (int digit limit ValueError, deep nesting RecursionError, oversized line)
+        #    plus invalid tool args MUST all return structured errors while keeping subsequent requests working!
+        int_limit_line = '{"jsonrpc":"2.0","id":10,"method":"ping","params":{"x":' + ("9" * 5000) + '}}\n'
+        deep_nest_line = ("[" * 3500) + ("]" * 3500) + "\n"
+        oversized_jsonl = '{"jsonrpc":"2.0","id":11,"method":"ping","pad":"' + ("a" * 9000) + '"}\n'
         huge_int_req = (
             '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
             f'{{"name":"click","arguments":{{"window_id":"{self.game_wid}","x":' + ("9" * 400) + ',"y":10}}}\n'
@@ -1495,33 +1669,70 @@ class ServiceAndMcpServerTests(unittest.TestCase):
         ping_req = '{"jsonrpc":"2.0","id":7,"method":"ping"}\n'
 
         raw_in = (
-            huge_int_req + huge_float_req + bad_path_req + ads_path_req + null_region_req + zero_scroll_req + surrogate_req + ping_req
+            int_limit_line
+            + deep_nest_line
+            + oversized_jsonl
+            + huge_int_req
+            + huge_float_req
+            + bad_path_req
+            + ads_path_req
+            + null_region_req
+            + zero_scroll_req
+            + surrogate_req
+            + ping_req
         ).encode("utf-8")
         out = io.BytesIO()
-        run_stdio_server(self.server, stdin=io.BytesIO(raw_in), stdout=out)
+        run_stdio_server(self.server, stdin=io.BytesIO(raw_in), stdout=out, max_message_bytes=8192)
         responses = [json.loads(line) for line in out.getvalue().decode("utf-8").splitlines()]
-        self.assertEqual([r["id"] for r in responses], [1, 8, 2, 3, 4, 5, 6, 7])
-        for err_resp in responses[:7]:
+        self.assertEqual(len(responses), 11)
+        # First 3 are protocol/parse errors (-32700 / -32600), next 7 are tool isError=True, final is ping ok!
+        self.assertEqual(responses[0]["error"]["code"], -32700)
+        self.assertEqual(responses[1]["error"]["code"], -32700)
+        self.assertEqual(responses[2]["error"]["code"], -32600)
+        self.assertEqual([r["id"] for r in responses[3:]], [1, 8, 2, 3, 4, 5, 6, 7])
+        for err_resp in responses[3:10]:
             self.assertTrue(err_resp["result"]["isError"], err_resp)
-        self.assertEqual(responses[7]["result"], {})  # Final ping succeeded cleanly!
+        self.assertEqual(responses[10]["result"], {})
         self.assertEqual(self.safety.status()["total_session_actions"], 0)
         self.assertEqual(self.backend.events, [])
 
-        # Verify schema defaults: focus_policy defaults to window-bound background_message_only
-        click_schema = next(t for t in TOOL_DEFINITIONS if t["name"] == "click")
-        self.assertEqual(click_schema["inputSchema"]["properties"]["focus_policy"]["default"], "background_message_only")
+        # 2. Content-Length framing bounds: oversized frame drains cleanly and next valid framed ping succeeds!
+        big_body = (b'{"jsonrpc":"2.0","id":20,"pad":"' + (b"x" * 9000) + b'"}')
+        ok_body = b'{"jsonrpc":"2.0","id":21,"method":"ping"}'
+        cl_stream = (
+            f"Content-Length: {len(big_body)}\r\n\r\n".encode("ascii")
+            + big_body
+            + f"Content-Length: {len(ok_body)}\r\n\r\n".encode("ascii")
+            + ok_body
+        )
+        cl_out = io.BytesIO()
+        run_stdio_server(self.server, stdin=io.BytesIO(cl_stream), stdout=cl_out, max_message_bytes=8192)
+        cl_text = cl_out.getvalue().decode("utf-8")
+        self.assertIn("-32600", cl_text)
+        self.assertIn('"id":21', cl_text)
 
-    def test_win32_ctypes_structure_sizes(self):
-        expected_input = 40 if struct.calcsize("P") == 8 else 28
-        self.assertEqual(ctypes.sizeof(INPUT), expected_input)
+        # Schema defaults & enums: only strictly HWND-bound policies exposed!
+        click_schema = next(t for t in TOOL_DEFINITIONS if t["name"] == "click")
+        fp_schema = click_schema["inputSchema"]["properties"]["focus_policy"]
+        self.assertEqual(fp_schema["default"], "background_message_only")
+        self.assertEqual(fp_schema["enum"], ["background_message_only", "verify_allowlisted"])
+
+    def test_win32_ctypes_structure_sizes_and_hwnd_messages(self):
         self.assertEqual(ctypes.sizeof(BITMAPINFOHEADER), 40)
+        self.assertEqual(ctypes.sizeof(MIB_TCPROW_OWNER_PID), 24)
+        self.assertGreaterEqual(ctypes.sizeof(GUITHREADINFO), 48)
         if os.name == "nt":
             self.assertEqual(ctypes.sizeof(MONITORINFOEXW), 104)
             wb = Win32WindowBackend(init_dpi_awareness=False)
+            self.addCleanup(wb.close)
             posted: list[tuple] = []
             wb._user32.PostMessageW = lambda hwnd, msg, wp, lp: posted.append((hwnd, msg, wp, lp)) or True
             wb.post_char(0x1234, "\U0001F3F0", target_hwnd=0x5678)
             self.assertEqual([(h, m, wp) for h, m, wp, _ in posted], [(0x5678, WM_CHAR, 0xD83C), (0x5678, WM_CHAR, 0xDFF0)])
+            posted.clear()
+            self.assertEqual(wb.post_edit_control_chord(0x1234, "ctrl+a", target_hwnd=0x5678), "EM_SETSEL")
+            self.assertEqual(wb.post_edit_control_chord(0x1234, "ctrl+z", target_hwnd=0x5678), "EM_UNDO")
+            self.assertEqual([(h, m) for h, m, _, _ in posted], [(0x5678, EM_SETSEL), (0x5678, EM_UNDO)])
 
 
 if __name__ == "__main__":

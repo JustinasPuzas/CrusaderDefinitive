@@ -1,30 +1,34 @@
 # Crusader Game UI & Screenshot Testing MCP Server (`Tools/CrusaderGuiMcp`)
 
-An allowlist-scoped, zero-dependency Python 3 Windows MCP server that lets AI agents (`qa:ui`, `qa:code`, `dev:mods`, `dev:native-trials`) inspect running **Stronghold Crusader Definitive Edition** and **Crusader Mod Loader** windows (including native import/folder pickers), capture lossless PNG visual evidence, click/drag/scroll in DPI-aware window-client coordinates, and send keyboard shortcuts safely.
+An allowlist-scoped, zero-dependency Python 3.10+ Windows MCP server that lets AI agents (`qa:ui`, `qa:code`, `dev:mods`, `dev:native-trials`) inspect running **Stronghold Crusader Definitive Edition** and **Crusader Mod Loader** windows (including native import/folder pickers), capture lossless PNG visual evidence, click/drag/scroll in DPI-aware window-client coordinates, and send strictly HWND-bound keyboard shortcuts safely.
 
 ## Key Properties
 
-- **Zero third-party dependencies**: Pure Python 3.8+ compatible standard library on Windows (`ctypes` Win32/WinRT/D3D11/IPHLPAPI APIs, pure-Python lossless PNG encoder, JSON-RPC 2.0 MCP stdio server). Runs directly via `py -3 -B` (or `pyw -3 -B` / `pythonw.exe` when launched by clients that do not pass `CREATE_NO_WINDOW`).
-- **Strict executable-hash & live launcher-attested HWND allowlist**: Never allows arbitrary desktop control. Every window lookup, capture, and input re-verifies the live HWND, PID, process creation time, executable path, live OS command line, window class, and title before acting:
+- **Zero third-party dependencies**: Pure **Python 3.10+** standard library on Windows (`ctypes` Win32/WinRT/D3D11/IPHLPAPI APIs, pure-Python lossless PNG encoder, JSON-RPC 2.0 MCP stdio server; verified on Python 3.13 while keeping `Tests/test_crusader_gui_mcp.py` syntactically Python 3.8-discoverable). Runs directly via `py -3 -B` (or `pyw -3 -B` / `pythonw.exe` when launched by clients that do not pass `CREATE_NO_WINDOW`).
+- **Strict executable-hash & read-only live launcher-attested HWND allowlist**: Never allows arbitrary desktop control. Every window lookup, capture, and input re-verifies the live HWND, PID, process creation time, executable path, live OS command line, window class, and title before acting:
   - `crusader_de`: `Stronghold Crusader Definitive Edition.exe` (`UnityWndClass`, title `Stronghold Crusader Definitive Edition` / `Stronghold Crusader: Definitive Edition`). In default mode, verifies **all three**: (1) canonical path matches the Steam-registered install directory from `Shared/game.py:find_game()`, (2) the running `.exe` itself matches the verified SHA-256 digest (`GAME_EXE_SHA256`), and (3) companion `CrusaderDE.dll` matches `Shared/game.py:NATIVE_SHA256`. Operators can explicitly pin custom builds with `--game-exe` (and optional `--game-exe-sha256`).
-  - `crusader_mod_loader`: Exact title `Crusader Mod Loader` (`Chrome_WidgetWin_1`, `msedge.exe`/`chrome.exe`) carrying `--app=http://127.0.0.1:<port>/<secret>/` and `--user-data-dir=...`. Verified via **kernel TCP socket ownership** (`iphlpapi.GetExtendedTcpTable`) confirming a live Python process running this repository's `ModLoader/app.py` owns `127.0.0.1:<port>`, followed by a live loopback query to that loader's in-memory `GET /<secret>/api/automation-session` attestation confirming exact `browser.pid`, `browser.creation_time`, `browser.exe`, `browser.user_data_dir`, and `browser.app_url` (immune to forged receipt files and `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` spoofing).
-  - `crusader_mod_loader_picker`: Native Mod Loader folder/file picker dialogs (`Choose your Crusader Definitive Edition installation`, `Import a Crusader mod`, and in-process `Crusader Mod Loader` dialogs on `#32770` / `TkTopLevel`) verified directly against the live TCP-verified `ModLoader/app.py` server's in-memory `active_pickers` registrations.
+  - `crusader_mod_loader`: Exact title `Crusader Mod Loader` (`Chrome_WidgetWin_1`, `msedge.exe`/`chrome.exe`) carrying `--app=http://127.0.0.1:<port>/<secret>/` and `--user-data-dir=...`. Verified via **kernel TCP socket ownership** (`iphlpapi.GetExtendedTcpTable`) confirming a live Python process running this repository's `ModLoader/app.py` owns `127.0.0.1:<port>`, followed by a live proxy-free query to that loader's separate **read-only attestation endpoint** (`GET /attestation/<attestation_token>`, which never shares the loader's action capability and never refreshes the browser idle shutdown timer). Action URL binding is verified via `app_url_sha256` alongside exact `browser.pid`, `browser.creation_time`, `browser.exe`, and `browser.user_data_dir` (immune to forged receipt files and `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` spoofing).
+  - `crusader_mod_loader_picker`: Native Mod Loader folder/file picker dialogs (shared `PICKER_TITLES` in `Shared/loader_session.py` plus in-process `Crusader Mod Loader` dialogs on `#32770` / `TkTopLevel`) verified directly against the live TCP-verified `ModLoader/app.py` server's in-memory `active_pickers` registrations — working in both normal browser mode and `--no-browser` mode via lifecycle-bound read-only session hints.
   - `test_harness`: Dedicated test harness windows (`CrusaderGuiMcpTestWindow` or `TkTopLevel` owned by Python, with harness title prefix **and** explicit Win32 window property `CrusaderGuiMcp.TestHarness`).
-  - Operator test rules require **all three** flags (`--allow-test-title-prefix`, `--allow-test-class`, and `--allow-test-process`), plus optional `--allow-test-pid` (and require the harness marker unless pinned by PID).
+  - Operator test rules require **all three** flags (`--allow-test-title-prefix`, `--allow-test-class`, and `--allow-test-process`), optional `--allow-test-pid`, and **always** enforce the dedicated harness marker (`require_harness_marker=True`).
   - Hard-denies shell/desktop classes (`Progman`, `WorkerW`, `Shell_TrayWnd`, etc.), rejects recycled HWNDs when PID changes, and fails closed if process or TCP listener lookups are unbound.
-- **Strictly window-scoped, bounded screenshot capture & kernel-pinned atomic writes**:
+- **Strictly window-scoped, terminable-worker screenshot capture & kernel-pinned atomic writes**:
   - Uses **zero desktop-DC `BitBlt` reads**, so overlapping always-on-top desktop windows can never leak unrelated pixels into screenshots.
-  - Tries bounded `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` / `PrintWindow(PW_RENDERFULLCONTENT)` first (preflighted with `SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG)` and executed under a hard `--print-window-timeout` deadline so hung target UI threads never stall stdio or block WGC fallback).
+  - Tries `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` / `PrintWindow(PW_RENDERFULLCONTENT)` first: preflighted with `SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG)` and executed inside a **single-slot, terminable isolated helper subprocess** (`_print_window_helper.py`, `CREATE_NO_WINDOW`) under `--print-window-timeout`. If a target stalls inside `PrintWindow`, the helper process is immediately killed and reaped so its thread and GDI objects (HDC, HBITMAP, DIB buffer) never accumulate.
   - Falls back to window-scoped **Windows Graphics Capture (`WGC`)** (`IGraphicsCaptureItemInterop::CreateForWindow` + D3D11 hardware/WARP staging copy), reading `IDirect3D11CaptureFrame::get_ContentSize` to prevent cropping undefined padding pixels during resize, balancing `RoInitialize`/`RoUninitialize` on `S_OK`/`S_FALSE`, and using SDK-verified interface IDs (`IGraphicsCaptureSession3`).
   - Fails closed (`ISOLATED_CAPTURE_UNAVAILABLE` / `CAPTURE_TIMEOUT`, `foreground_required: true`) without changing focus when neither window-scoped path can produce a valid frame.
   - Re-authorizes the live window immediately after capture and verifies `client_rect` and `dpi` invariance (`WINDOW_STATE_CHANGED`) before cropping or writing.
   - All screenshot paths (`filename`, `output_path`, and auto-generated) validate path syntax before resolution and write inside `--screenshot-dir` with NTFS kernel-pinned directory handles (`CreateFileW` omitting `FILE_SHARE_DELETE` + `FILE_FLAG_OPEN_REPARSE_POINT` + `GetFileInformationByHandle` + fail-closed `GetFinalPathNameByHandleW`), exclusive `O_CREAT | O_EXCL` temp files, and atomic replacement while directories remain pinned.
-- **Window-bound input by default & explicit foreground opt-in**:
-  - `focus_policy` defaults to strictly window-bound **`background_message_only`** (`PostMessageW` to verified same-PID HWND / focused descendant). Global desktop-stream `SendInput` policies (`verify_allowlisted`, `activate_allowlisted`) are **disabled by default** (`FOREGROUND_INPUT_DISABLED`) and require explicit operator startup opt-in (`--allow-foreground-sendinput`) for interactive Direct3D/Unity sessions.
-  - Every step of multi-step input (`type_text`, `press_key` repeats, `hotkey` chords, `double_click`, `drag`) revalidates live allowlist/PID/title/launcher identity, kill-switch, same-PID child ownership (`IsChild` + `GA_ROOT` + PID match), and — for background keyboard input — re-checks live `GetGUIThreadInfo(tid).hwndFocus` on every step, aborting immediately (`BACKGROUND_FOCUS_CHANGED`) if focus moves to another control.
-  - When `--allow-foreground-sendinput` is enabled: indeterminate `GetGUIThreadInfo(0)` queries fail closed (`CAPTURE_STATE_INDETERMINATE`); active capture/menu/move-size conflicts fail closed; `hold_ms=0` clicks batch `MOVE + DOWN + UP` into one atomic `SendInput(3, ...)` syscall; `double_click` validates `hold_ms + interval_ms <= GetDoubleClickTime()`; live `GetAsyncKeyState` blocks effective physical+injected OS-escape chords; and `hotkey` cleanup attempts independent release of every pressed key even if one call fails.
+- **Strictly HWND-bound input & honest chord capabilities (zero global `SendInput`)**:
+  - **Global `SendInput` and focus-stealing (`SetForegroundWindow`) are completely absent** from this MCP server so neither input nor cleanup can ever cross the verified HWND boundary onto unrelated desktop windows.
+  - Both `focus_policy` modes deliver strictly HWND-bound Win32 window messages (`PostMessageW`) to verified same-PID HWNDs / descendants:
+    - `background_message_only` (default): delivers directly without requiring the target window to be foreground.
+    - `verify_allowlisted`: additionally requires the allowlisted window to currently be foreground, verifies fail-closed `GetGUIThreadInfo(0)` state (blocking indeterminate state or foreign capture/menu/move-size loops), verifies unobstructed pointer hit-target HWND + PID via `WindowFromPoint`, verifies focused keyboard descendant, and blocks physically held OS-escape modifiers (`GetAsyncKeyState`).
+  - `double_click` enforces Windows `GetDoubleClickTime()` up front **and** right at second-tap delivery after live revalidation, aborting before the second tap (`DOUBLE_CLICK_TIMEOUT_EXCEEDED`, `first_click_delivered: true`, `second_click_delivered: false`) if the timing window expired.
+  - Every step of multi-step input (`type_text`, `press_key` repeats, `hotkey`, `double_click`, `drag`) revalidates live allowlist/PID/title/launcher identity, kill-switch, same-PID child ownership (`IsChild` + `GA_ROOT` + PID match), and — for keyboard input — re-checks live `GetGUIThreadInfo(tid).hwndFocus` on every step, aborting immediately (`BACKGROUND_FOCUS_CHANGED`) if focus moves to another control.
+  - `hotkey` blocks OS-escape chords (`Alt+Tab`, `Ctrl+Alt+Delete`, `Win+*`, etc.) with `SHORTCUT_BLOCKED`, supports HWND-bound single keys (`F8`, `Escape`, etc.) and zero-clipboard Win32 `Edit` control chords (`Ctrl+A` -> `EM_SETSEL`, `Ctrl+Z` -> `EM_UNDO`), and **fails closed with `MODIFIER_CHORD_UNSUPPORTED`** (posting zero stray keys) for modifier chords without window-scoped delivery support.
   - Sliding-window rate limit (default `30` input actions / `10s`) and fail-closed kill-switch (`CRUSADER_GUI_MCP_KILL_SWITCH=1` or sentinel file `%TEMP%\crusader_gui_mcp.kill`).
-  - Strict JSON-RPC 2.0 MCP envelope, bounded numeric coordinate conversion (guarding `OverflowError`), explicit `null` argument rejection (`region: null`), `scroll.delta != 0`, lone UTF-16 surrogate rejection, and ASCII-safe stdio serialization (`ensure_ascii=True`).
+  - Bounded stdio framing (`MAX_MESSAGE_BYTES`, `MAX_HEADER_LINE_BYTES`, `MAX_HEADER_COUNT`) and parser-limit recovery (catching `UnicodeDecodeError`, `JSONDecodeError`, integer-digit-limit `ValueError`, and deep-nesting `RecursionError` without killing stdio), explicit `null` argument rejection (`region: null`), `scroll.delta != 0`, numeric overflow guards, lone UTF-16 surrogate rejection, and ASCII-safe stdio serialization (`ensure_ascii=True`).
 
 ## MCP Client Configuration
 
@@ -51,7 +55,7 @@ Configure your MCP client (Antigravity, Codex, Claude Desktop, Cursor, etc.) to 
 }
 ```
 
-Add `"--allow-foreground-sendinput"` to `args` only when you explicitly want global foreground `SendInput` enabled for interactive Direct3D/Unity game testing. If your MCP host does not pass `CREATE_NO_WINDOW` when spawning stdio servers on Windows, substitute `"command": "pyw"` (or full path to `pythonw.exe`). All subprocesses launched by `Tools/CrusaderGuiMcp/harness.py` set `CREATE_NO_WINDOW`.
+If your MCP host does not pass `CREATE_NO_WINDOW` when spawning stdio servers on Windows, substitute `"command": "pyw"` (or full path to `pythonw.exe`). All subprocesses launched by `Tools/CrusaderGuiMcp/` (`_print_window_helper.py` and `harness.py`) set `CREATE_NO_WINDOW`.
 
 You can also invoke it as a module from the repository root:
 
@@ -66,18 +70,17 @@ py -3 -B -m Tools.CrusaderGuiMcp --screenshot-dir dist/gui-mcp-screenshots
 | `--screenshot-dir` | `%TEMP%\crusader-gui-mcp-screenshots` | Confined output directory for PNG captures (also supports `CRUSADER_GUI_MCP_SCREENSHOT_DIR`). |
 | `--game-exe` | Steam-registered install | Optional explicit `Stronghold Crusader Definitive Edition.exe` path to pin for `crusader_de`. |
 | `--game-exe-sha256` | Verified Crusader DE EXE SHA-256 | Optional explicit SHA-256 hex digest required for the running game executable. |
-| `--allow-foreground-sendinput` | `false` | Opt-in flag enabling foreground desktop-stream `SendInput` (`verify_allowlisted` / `activate_allowlisted`). |
-| `--print-window-timeout` | `1.5` | Maximum seconds for synchronous `PrintWindow` before falling back or failing with `CAPTURE_TIMEOUT`. |
-| `--loader-sessions-dir` | `%LOCALAPPDATA%\CrusaderModLoader\sessions` | Optional override directory for per-session `ModLoader/app.py` hints. |
+| `--print-window-timeout` | `1.5` | Maximum seconds for the isolated `PrintWindow` worker before terminating it and falling back or failing with `CAPTURE_TIMEOUT`. |
+| `--loader-sessions-dir` | `%LOCALAPPDATA%\CrusaderModLoader\sessions` | Optional override directory for per-session read-only `ModLoader/app.py` discovery hints. |
 | `--loader-app-script` | `ModLoader/app.py` | Optional explicit path to `ModLoader/app.py` for live listener verification. |
 | `--max-actions-per-window` | `30` | Maximum mutating input calls allowed per sliding window. |
 | `--rate-window-seconds` | `10.0` | Sliding rate-limit window duration in seconds. |
 | `--max-session-actions` | unlimited | Optional hard cap on total input actions per server process. |
 | `--kill-switch-file` | `%TEMP%\crusader_gui_mcp.kill` | Creating this file immediately halts all input actions. |
-| `--allow-test-title-prefix` | none | Operator-only startup flag adding a test harness title prefix (must be paired with `--allow-test-class` and `--allow-test-process`). |
+| `--allow-test-title-prefix` | none | Operator-only startup flag adding a test harness title prefix (must be paired with `--allow-test-class` and `--allow-test-process`; always requires harness property marker). |
 | `--allow-test-class` | none | Operator-only startup flag adding a test harness window class (must be paired with `--allow-test-title-prefix` and `--allow-test-process`). |
 | `--allow-test-process` | none | Operator-only startup flag adding a test harness process executable basename (must be paired with `--allow-test-title-prefix` and `--allow-test-class`). |
-| `--allow-test-pid` | none | Optional PID pin for the operator test harness rule. |
+| `--allow-test-pid` | none | Optional PID pin tightening the operator test harness rule (preserves harness property marker requirement). |
 
 ## Exposed MCP Tools
 
@@ -85,22 +88,25 @@ py -3 -B -m Tools.CrusaderGuiMcp --screenshot-dir dist/gui-mcp-screenshots
 | --- | --- |
 | `list_game_windows` | Enumerate only allowlisted windows with `window_id` (`hwnd:0x...:pid:...`), PID, process, title, client/window rects, DPI scale, foreground/minimized state, monitor metadata, and any live `loader_automation_notices`. |
 | `get_window_info` | Return live metadata for a single allowlisted window; hard-rejects non-allowlisted HWNDs (`ALLOWLIST_DENIED`). |
-| `capture_screenshot` | Capture full client area or cropped `region` (`client_px`, `logical_px`, or `normalized`) via bounded window-scoped `PrintWindow` / `WGC` to a kernel-pinned PNG file with width/height, DPI scale, `capture_method`, `foreground_required`, SHA-256, and UTC timestamp. |
-| `click` | Click (`left`/`right`/`middle`) at window-client coordinates (defaults to window-bound `background_message_only`). |
-| `double_click` | Double-click at window-client coordinates; validates foreground timing against Windows `GetDoubleClickTime()` and revalidates live target on both clicks. |
+| `capture_screenshot` | Capture full client area or cropped `region` (`client_px`, `logical_px`, or `normalized`) via bounded isolated `PrintWindow` / `WGC` to a kernel-pinned PNG file with width/height, DPI scale, `capture_method`, `foreground_required`, SHA-256, and UTC timestamp. |
+| `click` | Strictly HWND-bound click (`left`/`right`/`middle`) at window-client coordinates (`background_message_only` or `verify_allowlisted`). |
+| `double_click` | Strictly HWND-bound double-click at window-client coordinates; validates `GetDoubleClickTime()` up front and right before the second tap, failing cleanly (`DOUBLE_CLICK_TIMEOUT_EXCEEDED`) if expired. |
 | `right_click` | Convenience right-click at window-client coordinates. |
-| `move_mouse` | Move pointer to window-client coordinates inside an allowlisted window. |
-| `drag` | Multi-step drag between two client points preserving the initial same-PID child recipient and `MK_*` held-button flags in background mode, or revalidating live target on every step in opt-in foreground mode. |
-| `scroll` | Mouse wheel scroll (non-zero vertical or horizontal detents, `-50..-1` or `1..50`) at optional client coordinates or window center, targeting the child control under the point in background mode. |
-| `press_key` | Press/release a key (`F8`, `Escape`, `Enter`, `Up`, `1`, `a`, etc.) with `hold_ms`, `repeat`, and `interval_ms`, rechecking live authorization and focused child on every repeat. |
-| `hotkey` | Send a modifier chord (`"Ctrl+S"`, `"Alt+Enter"`, `["Ctrl", "Shift", "F8"]`) with `hold_ms` and `step_delay_ms`; attempts independent release of every held key in `finally`. |
+| `move_mouse` | Strictly HWND-bound pointer move to window-client coordinates inside an allowlisted window. |
+| `drag` | Multi-step drag between two client points preserving the initial same-PID child recipient and `MK_*` held-button flags while revalidating live target on every step. |
+| `scroll` | Strictly HWND-bound mouse wheel scroll (non-zero vertical or horizontal detents, `-50..-1` or `1..50`) at optional client coordinates or window center. |
+| `press_key` | Strictly HWND-bound key press/release (`F8`, `Escape`, `Enter`, `Up`, `1`, `a`, etc.) with `hold_ms`, `repeat`, and `interval_ms`, rechecking live authorization and focused child on every repeat. |
+| `hotkey` | Strictly HWND-bound single shortcut keys (`"F8"`, `"Escape"`) or zero-clipboard Win32 `Edit` chords (`"Ctrl+A"`, `"Ctrl+Z"`); blocks OS-escape chords (`SHORTCUT_BLOCKED`) and fails closed (`MODIFIER_CHORD_UNSUPPORTED`) for unsupported modifier chords. |
 | `type_text` | Type valid Unicode text (including supplementary UTF-16 characters, up to 1000 characters, rejecting lone surrogates), rechecking live authorization and focused child on every character. |
-| `get_safety_status` | Inspect kill-switch state, remaining rate-limit budget, `wgc_available`, `default_focus_policy`, `foreground_sendinput_enabled`, `loader_automation_notices`, active allowlist rules, and screenshot directory. |
+| `get_safety_status` | Inspect kill-switch state, remaining rate-limit budget, `wgc_available`, `active_print_window_workers`, `global_sendinput_enabled` (`false`), `input_delivery_capabilities`, `loader_automation_notices`, active allowlist rules, and screenshot directory. |
 
 ## Direct3D / Unity & Mod Loader Notes
 
-- **Window-scoped capture**: `capture_screenshot` tries bounded `PrintWindow` first, then falls back to window-scoped **Windows Graphics Capture (`WGC`)** under `capture_mode="auto"` or `"wgc"`. Neither mode steals focus or reads the desktop DC. On locked/headless desktops or exclusive-fullscreen swapchains where neither window-scoped path can produce a non-blank frame, `capture_screenshot` fails closed with `ISOLATED_CAPTURE_UNAVAILABLE` (`foreground_required: true`).
-- **Mod Loader default-browser fallback**: When neither Edge nor Chrome is installed and `ModLoader/app.py` falls back to `webbrowser.open(...)`, the unsupported fallback status is surfaced at runtime in four places: (1) the Mod Loader UI issues banner and `/api/state["automation"]`, (2) `/api/automation-session`, (3) a startup notice on `stderr`, and (4) `loader_automation_notices` returned by MCP `list_game_windows` and `get_safety_status`.
+- **Window-scoped capture**: `capture_screenshot` tries isolated bounded `PrintWindow` first, then falls back to window-scoped **Windows Graphics Capture (`WGC`)** under `capture_mode="auto"` or `"wgc"`. Neither mode steals focus or reads the desktop DC. On locked/headless desktops or exclusive-fullscreen swapchains where neither window-scoped path can produce a non-blank frame, `capture_screenshot` fails closed with `ISOLATED_CAPTURE_UNAVAILABLE` (`foreground_required: true`).
+- **Mod Loader read-only attestation, `--no-browser` pickers, & fallback surfacing**:
+  - `ModLoader/app.py` exposes a separate read-only `GET /attestation/<attestation_token>` endpoint that never shares the loader action capability (`/<prefix>/`) and never refreshes the browser idle shutdown timer.
+  - Lifecycle-bound read-only session hints (containing `attestation_url`, never the action URL) are published in both browser mode and `--no-browser` mode so registered native pickers are discoverable independently of automatic browser launch.
+  - Default-browser fallback (`automation_supported: false`) and hint-publishing failures (`hint_published: false`, `hint_error`) are surfaced in the Mod Loader UI issues banner and `/api/state["automation"]`, `GET /attestation/<token>`, `stderr`, and MCP `loader_automation_notices`.
 
 ## Emergency Kill-Switch
 
@@ -125,11 +131,11 @@ py -3 -B -m unittest discover -s Tests -v
 
 Run the live local smoke verification against real native Win32 Unicode multi-child windows (`CrusaderGuiMcpTestWindow`), verifying:
 - Allowlisted discovery + hard `ALLOWLIST_DENIED` rejection on a spoofed `"Crusader Mod Loader"` window
-- Default fail-closed rejection of global `SendInput` (`FOREGROUND_INPUT_DISABLED`) when `--allow-foreground-sendinput` is not set
-- Real native Win32 background `click`, cross-child `drag` (`MK_LBUTTON` preserved), and `scroll` on Child 1 with zero leaks to Child 2
-- Real native Win32 background keyboard routing on **two** unmodified standard Win32 `EDIT` controls (`edit1`, `edit2`) with zero parent forwarding: unfocused fail-closed (`BACKGROUND_FOCUS_UNAVAILABLE`), direct UTF-16 `type_text("OK\U0001F3F0X")` + `press_key("Backspace")` -> `"OK\U0001F3F0"`, and mid-typing focus switch from `edit1` to `edit2` aborting cleanly with `BACKGROUND_FOCUS_CHANGED` and zero leaked characters in `edit2`
-- Always-on-top (`WS_EX_TOPMOST`) magenta (`#EC4899`) overlay isolation under `PrintWindow` + unique per-run `WGC` probe
-- Bounded `PrintWindow` timeout recovery (`CAPTURE_TIMEOUT`) against a deliberately stalled synthetic UI thread, confirming the very next MCP request succeeds immediately
+- Fail-closed rejection of non-foreground `verify_allowlisted` (`FOCUS_POLICY_VIOLATION`) and removed `activate_allowlisted` (`INVALID_ARGUMENT`), plus `global_sendinput_enabled: false`
+- Real native Win32 HWND-bound `click`, cross-child `drag` (`MK_LBUTTON` preserved), and `scroll` on Child 1 with zero leaks to Child 2
+- Real native Win32 HWND-bound keyboard routing on **two** unmodified standard Win32 `EDIT` controls (`edit1`, `edit2`) with zero parent forwarding: unfocused fail-closed (`BACKGROUND_FOCUS_UNAVAILABLE`), direct UTF-16 `type_text("OK\U0001F3F0X")` + `press_key("Backspace")` -> `"OK\U0001F3F0"`, unsupported `Ctrl+S` fail-closed (`MODIFIER_CHORD_UNSUPPORTED`, zero stray characters), real `Ctrl+A` (`EM_GETSEL` verified) + `Backspace` + `Ctrl+Z` (`EM_UNDO` verified), and deterministic observed-edit mid-typing focus switch from `edit1` to `edit2` aborting cleanly with `BACKGROUND_FOCUS_CHANGED` and zero leaked characters in `edit2`
+- Always-on-top (`WS_EX_TOPMOST`) magenta (`#EC4899`) overlay isolation under `PrintWindow` + unique per-run `WGC` probe verifying expected target pixels if WGC succeeds
+- Real post-preflight stalled `PrintWindow` timeout (`WM_NULL` preflight succeeds, `PrintWindow` stalls inside `WM_PAINT`/`WM_PRINT`, helper subprocess is immediately terminated with `active_print_window_workers: 0` and `foreground_required: true`, and immediate stdio `ping` + subsequent screenshot capture recover cleanly)
 
 ```powershell
 py -3 -B Tools/CrusaderGuiMcp/harness.py smoke --screenshot-dir dist/gui-mcp-smoke

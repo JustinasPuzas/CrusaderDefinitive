@@ -13,9 +13,8 @@ class CoordinateSpace(str, Enum):
 
 
 class FocusPolicy(str, Enum):
-    VERIFY_ALLOWLISTED = "verify_allowlisted"
-    ACTIVATE_ALLOWLISTED = "activate_allowlisted"
     BACKGROUND_MESSAGE_ONLY = "background_message_only"
+    VERIFY_ALLOWLISTED = "verify_allowlisted"
 
 
 class MouseButton(str, Enum):

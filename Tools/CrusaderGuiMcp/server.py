@@ -24,9 +24,13 @@ else:
     from .win32_backend import Win32WindowBackend
 
 SERVER_NAME = "crusader-gui-mcp"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+
+MAX_MESSAGE_BYTES = 10 * 1024 * 1024
+MAX_HEADER_LINE_BYTES = 8192
+MAX_HEADER_COUNT = 64
 
 _WINDOW_ID_SCHEMA = {
     "oneOf": [
@@ -45,9 +49,9 @@ _COORDINATE_SPACE_SCHEMA = {
 
 _FOCUS_POLICY_SCHEMA = {
     "type": "string",
-    "enum": ["background_message_only", "verify_allowlisted", "activate_allowlisted"],
+    "enum": ["background_message_only", "verify_allowlisted"],
     "default": "background_message_only",
-    "description": "Focus handling policy. Defaults to strictly window-bound 'background_message_only' (PostMessageW to verified HWND/focused child). Foreground SendInput policies ('verify_allowlisted', 'activate_allowlisted') are disabled by default and require --allow-foreground-sendinput.",
+    "description": "Focus verification policy. Both modes deliver strictly HWND-bound Win32 window messages (never global SendInput and never focus-stealing): 'background_message_only' delivers directly to verified HWND/focused child without requiring foreground; 'verify_allowlisted' additionally verifies the allowlisted window is foreground, unobstructed, and free of capture/menu/modifier conflicts before posting.",
 }
 
 _MOUSE_BUTTON_SCHEMA = {
@@ -266,7 +270,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "hotkey",
-        "description": "Send a modifier/key chord (e.g. 'Ctrl+S', 'Alt+Enter', ['Ctrl', 'Shift', 'F8']) to an allowlisted window. OS-escape chords like Alt+Tab, Ctrl+Alt+Delete, and Win+* are blocked.",
+        "description": "Send a single shortcut key (e.g. 'F8', 'Escape') via HWND-bound PostMessageW, or a supported zero-clipboard Win32 Edit control chord ('Ctrl+A' -> EM_SETSEL, 'Ctrl+Z' -> EM_UNDO) to a verified focused Edit control. OS-escape chords (Alt+Tab, Ctrl+Alt+Delete, Win+*) are blocked with SHORTCUT_BLOCKED; modifier chords without window-scoped delivery fail closed with MODIFIER_CHORD_UNSUPPORTED.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -480,8 +484,8 @@ class McpServer:
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                     "instructions": (
                         "CrusaderGuiMcp enforces a strict executable-hash and live TCP-attested HWND allowlist (Stronghold Crusader Definitive Edition, "
-                        "active Crusader Mod Loader browser & picker sessions attested by ModLoader/app.py, and explicitly marked test harness windows). "
-                        "Call list_game_windows first; input defaults to strictly window-bound background_message_only unless started with --allow-foreground-sendinput."
+                        "active Crusader Mod Loader browser & picker sessions attested via read-only loopback endpoints, and explicitly marked test harness windows). "
+                        "All input delivery and cleanup are strictly HWND-bound (never global SendInput); unsupported modifier chords fail closed with MODIFIER_CHORD_UNSUPPORTED."
                     ),
                 },
             }
@@ -522,30 +526,124 @@ class McpServer:
         }
 
 
-def _read_framed_message(stream: BinaryIO) -> tuple[bytes | None, str]:
-    """Read either a Content-Length framed JSON-RPC message or a newline-delimited JSON line."""
+class _FramingError(Exception):
+    def __init__(self, message: str, *, code: int = -32700, framing: str = "jsonl", fatal: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.framing = framing
+        self.fatal = fatal
+
+
+def _drain_line_remainder(stream: BinaryIO, *, max_drain: int, framing: str) -> None:
+    drained = 0
+    while drained < max_drain:
+        chunk = stream.readline(min(65536, max_drain - drained))
+        if not chunk:
+            return
+        drained += len(chunk)
+        if chunk.endswith(b"\n"):
+            return
+    raise _FramingError(
+        "Oversized unterminated message line exceeded maximum drain bound.",
+        code=-32600,
+        framing=framing,
+        fatal=True,
+    )
+
+
+def _readline_bounded(stream: BinaryIO, max_bytes: int, *, framing: str) -> bytes | None:
+    line = stream.readline(max_bytes + 1)
+    if not line:
+        return None
+    if len(line) > max_bytes:
+        if not line.endswith(b"\n"):
+            _drain_line_remainder(stream, max_drain=max(65536, max_bytes * 4), framing=framing)
+        raise _FramingError(
+            f"Incoming stdio line exceeded maximum allowed size ({max_bytes} bytes).",
+            code=-32600,
+            framing=framing,
+            fatal=False,
+        )
+    return line
+
+
+def _drain_exact(stream: BinaryIO, count: int) -> bool:
+    remaining = count
+    while remaining > 0:
+        part = stream.read(min(65536, remaining))
+        if not part:
+            return False
+        remaining -= len(part)
+    return True
+
+
+def _read_framed_message(
+    stream: BinaryIO,
+    *,
+    max_message_bytes: int = MAX_MESSAGE_BYTES,
+    max_header_line_bytes: int = MAX_HEADER_LINE_BYTES,
+    max_header_count: int = MAX_HEADER_COUNT,
+) -> tuple[bytes | None, str]:
+    """Read a bounded Content-Length framed JSON-RPC message or newline-delimited JSON line."""
     while True:
-        first_line = stream.readline()
-        if not first_line:
+        first_line = _readline_bounded(stream, max_message_bytes, framing="jsonl")
+        if first_line is None:
             return None, "jsonl"
         stripped = first_line.strip()
         if not stripped:
             continue
         if stripped.lower().startswith(b"content-length:"):
+            if len(first_line) > max_header_line_bytes:
+                raise _FramingError(
+                    f"Content-Length header line exceeded {max_header_line_bytes} bytes.",
+                    code=-32600,
+                    framing="content-length",
+                    fatal=True,
+                )
             headers: dict[str, str] = {}
-            line = first_line
-            while line and line.strip():
+            header_count = 0
+            line: bytes | None = first_line
+            while line is not None and line.strip():
+                header_count += 1
+                if header_count > max_header_count:
+                    raise _FramingError(
+                        f"Too many Content-Length headers (>{max_header_count}).",
+                        code=-32600,
+                        framing="content-length",
+                        fatal=True,
+                    )
                 decoded = line.decode("ascii", errors="replace")
                 if ":" in decoded:
                     k, v = decoded.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
-                line = stream.readline()
-            try:
-                length = int(headers.get("content-length", ""))
-            except ValueError:
-                return b"{", "content-length"
-            if length < 0 or length > 10 * 1024 * 1024:
-                return b"{", "content-length"
+                try:
+                    line = _readline_bounded(stream, max_header_line_bytes, framing="content-length")
+                except _FramingError as exc:
+                    raise _FramingError(str(exc), code=exc.code, framing="content-length", fatal=True) from exc
+            raw_len = headers.get("content-length", "")
+            if not raw_len or len(raw_len) > 16 or not raw_len.isdigit():
+                raise _FramingError(
+                    "Invalid Content-Length header value.",
+                    code=-32600,
+                    framing="content-length",
+                    fatal=True,
+                )
+            length = int(raw_len)
+            if length > max_message_bytes:
+                # Drain moderately oversized bodies to keep stream alignment for subsequent valid requests.
+                if length <= max_message_bytes * 2 and _drain_exact(stream, length):
+                    raise _FramingError(
+                        f"Content-Length {length} exceeds maximum allowed size ({max_message_bytes} bytes).",
+                        code=-32600,
+                        framing="content-length",
+                        fatal=False,
+                    )
+                raise _FramingError(
+                    f"Content-Length {length} exceeds maximum allowed size ({max_message_bytes} bytes).",
+                    code=-32600,
+                    framing="content-length",
+                    fatal=True,
+                )
             body = stream.read(length)
             if len(body) < length:
                 return None, "content-length"
@@ -568,18 +666,41 @@ def run_stdio_server(
     *,
     stdin: BinaryIO | None = None,
     stdout: BinaryIO | None = None,
+    max_message_bytes: int = MAX_MESSAGE_BYTES,
+    max_header_line_bytes: int = MAX_HEADER_LINE_BYTES,
+    max_header_count: int = MAX_HEADER_COUNT,
 ) -> None:
-    """Run the MCP server loop over binary stdio streams."""
+    """Run the MCP server loop over binary stdio streams with bounded framing and parser-limit recovery."""
     in_stream = stdin if stdin is not None else sys.stdin.buffer
     out_stream = stdout if stdout is not None else sys.stdout.buffer
 
     while True:
-        raw, framing = _read_framed_message(in_stream)
+        try:
+            raw, framing = _read_framed_message(
+                in_stream,
+                max_message_bytes=max_message_bytes,
+                max_header_line_bytes=max_header_line_bytes,
+                max_header_count=max_header_count,
+            )
+        except _FramingError as exc:
+            _write_framed_message(
+                out_stream,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": exc.code, "message": str(exc)},
+                },
+                exc.framing,
+            )
+            if exc.fatal:
+                break
+            continue
+
         if raw is None:
             break
         try:
             message = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             _write_framed_message(
                 out_stream,
                 {
@@ -620,16 +741,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional SHA-256 hex digest required for the running game executable (defaults to verified Crusader DE EXE digest).",
     )
     parser.add_argument(
-        "--allow-foreground-sendinput",
-        action="store_true",
-        default=False,
-        help="Explicitly allow global desktop-stream SendInput policies ('verify_allowlisted' / 'activate_allowlisted') for interactive Direct3D/Unity testing (disabled by default).",
-    )
-    parser.add_argument(
         "--print-window-timeout",
         type=float,
         default=1.5,
-        help="Maximum seconds to wait for synchronous PrintWindow before falling back or failing with CAPTURE_TIMEOUT (default: 1.5).",
+        help="Maximum seconds to wait for isolated PrintWindow worker before killing it and falling back or failing with CAPTURE_TIMEOUT (default: 1.5).",
     )
     parser.add_argument(
         "--loader-sessions-dir",
@@ -714,12 +829,12 @@ def build_extra_test_rules(args: argparse.Namespace, parser: argparse.ArgumentPa
     return [
         AllowlistRule(
             name="operator_test_harness",
-            description="Operator-configured test harness rule bound by title prefix, class, process, and harness identity",
+            description="Operator-configured test harness rule bound by title prefix, class, process, optional PID, and harness identity",
             title_prefixes=tuple(args.allow_test_title_prefix),
             class_names=tuple(args.allow_test_class),
             process_names=tuple(args.allow_test_process),
             trusted_pids=tuple(args.allow_test_pid),
-            require_harness_marker=not bool(args.allow_test_pid),
+            require_harness_marker=True,
         )
     ]
 
@@ -745,15 +860,17 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     backend = Win32WindowBackend(print_window_timeout_s=args.print_window_timeout)
-    service = CrusaderGuiService(
-        backend,
-        allowlist=allowlist,
-        safety=safety,
-        screenshot_dir=args.screenshot_dir or default_screenshot_dir(),
-        allow_foreground_sendinput=args.allow_foreground_sendinput,
-    )
-    server = McpServer(service)
-    run_stdio_server(server)
+    try:
+        service = CrusaderGuiService(
+            backend,
+            allowlist=allowlist,
+            safety=safety,
+            screenshot_dir=args.screenshot_dir or default_screenshot_dir(),
+        )
+        server = McpServer(service)
+        run_stdio_server(server)
+    finally:
+        backend.close()
     return 0
 
 

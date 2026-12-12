@@ -9,13 +9,18 @@ from typing import Any, Callable, Iterable
 
 from Shared.game import GAME_NAME, NATIVE_SHA256, find_game
 from Shared.loader_session import (
+    PICKER_TITLES,
+    SESSION_HINT_VERSION,
     default_modloader_app_path,
     fetch_live_loader_session,
     is_modloader_app_cmdline,
     is_modloader_picker_cmdline,
     iter_session_receipts,
+    normalize_path,
     parse_isolated_browser_cmdline,
     parse_loopback_app_url,
+    parse_loopback_attestation_url,
+    url_sha256,
 )
 
 from .errors import AllowlistDeniedError, ValidationError
@@ -76,11 +81,7 @@ DEFAULT_ALLOWLIST_RULES: tuple[AllowlistRule, ...] = (
     AllowlistRule(
         name="crusader_mod_loader_picker",
         description="Crusader Mod Loader native picker or dialog attested live by kernel-verified ModLoader/app.py LocalServer",
-        exact_titles=(
-            "choose your crusader definitive edition installation",
-            "import a crusader mod",
-            "crusader mod loader",
-        ),
+        exact_titles=tuple(t.lower() for t in PICKER_TITLES.values()) + ("crusader mod loader",),
         class_names=("#32770", "tktoplevel"),
         process_names=("python.exe", "pythonw.exe", "py.exe", "pyw.exe"),
         require_loader_picker=True,
@@ -108,18 +109,9 @@ _DEC_HWND_RE = re.compile(r"^([0-9]+)$")
 _FILE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
 
 
-def _norm_path(path_str: str) -> str:
-    if not path_str:
-        return ""
-    try:
-        return os.path.normcase(str(Path(path_str).resolve()))
-    except OSError:
-        return os.path.normcase(path_str)
-
-
 def _sha256_file_cached(path: Path) -> str:
     st = path.stat()
-    key = (_norm_path(str(path)), st.st_mtime_ns, st.st_size)
+    key = (normalize_path(str(path)), st.st_mtime_ns, st.st_size)
     cached = _FILE_HASH_CACHE.get(key)
     if cached is not None:
         return cached
@@ -154,7 +146,7 @@ def verify_game_install_exe(
         return False
 
     if expected_game_exe is not None:
-        if _norm_path(str(exe)) != _norm_path(str(expected_game_exe)):
+        if normalize_path(str(exe)) != normalize_path(str(expected_game_exe)):
             return False
         if expected_exe_sha256:
             try:
@@ -170,7 +162,7 @@ def verify_game_install_exe(
     except OSError:
         return False
     expected_exe = steam_dir / f"{GAME_NAME}.exe"
-    if _norm_path(str(exe)) != _norm_path(str(expected_exe)):
+    if normalize_path(str(exe)) != normalize_path(str(expected_exe)):
         return False
 
     exe_digest_expected = (expected_exe_sha256 or GAME_EXE_SHA256).strip().lower()
@@ -337,12 +329,12 @@ class WindowAllowlist:
         return proc
 
     def _fetch_verified_loader_session(
-        self, app_url: str
+        self, attestation_url: str
     ) -> tuple[ProcessIdentity, dict[str, Any]] | None:
-        """Bind a ModLoader/app.py loopback URL via kernel TCP socket ownership and live attestation."""
+        """Bind a ModLoader/app.py read-only attestation URL via kernel TCP socket ownership."""
         if self._process_lookup is None or self._loopback_listener_lookup is None:
             return None
-        parsed = parse_loopback_app_url(app_url)
+        parsed = parse_loopback_attestation_url(attestation_url)
         if parsed is None:
             return None
         port, clean_url = parsed
@@ -353,44 +345,48 @@ class WindowAllowlist:
         if loader is None:
             return None
         live_session = self._session_fetcher(clean_url)
-        if not isinstance(live_session, dict) or live_session.get("version") != 1:
+        if not isinstance(live_session, dict) or live_session.get("version") != SESSION_HINT_VERSION:
             return None
         if live_session.get("loader_pid") != loader.pid:
             return None
         if live_session.get("loader_creation_time") != loader.creation_time:
             return None
-        if _norm_path(str(live_session.get("loader_script", ""))) != _norm_path(
+        if live_session.get("port") != port:
+            return None
+        if normalize_path(str(live_session.get("loader_script", ""))) != normalize_path(
             str(self._expected_loader_app)
         ):
             return None
-        if live_session.get("app_url") != clean_url:
+        url_hash = live_session.get("app_url_sha256")
+        if not isinstance(url_hash, str) or len(url_hash) != 64:
             return None
         return loader, live_session
 
     def _iter_verified_live_sessions(self) -> list[tuple[ProcessIdentity, dict[str, Any]]]:
-        """Return live, kernel-TCP-verified ModLoader/app.py sessions discovered from session hints."""
+        """Return live, kernel-TCP-verified ModLoader/app.py sessions discovered from read-only session hints."""
         if self._process_lookup is None or self._loopback_listener_lookup is None:
             return []
         verified: list[tuple[ProcessIdentity, dict[str, Any]]] = []
         seen_urls: set[str] = set()
         for receipt in iter_session_receipts(sessions_dir=self._sessions_dir):
-            app_url = receipt.get("app_url")
-            if not isinstance(app_url, str) or not app_url or app_url in seen_urls:
+            att_url = receipt.get("attestation_url")
+            if not isinstance(att_url, str) or not att_url or att_url in seen_urls:
                 continue
-            seen_urls.add(app_url)
-            res = self._fetch_verified_loader_session(app_url)
+            seen_urls.add(att_url)
+            res = self._fetch_verified_loader_session(att_url)
             if res is not None:
                 verified.append(res)
         return verified
 
     def collect_loader_automation_notices(self) -> list[dict[str, Any]]:
-        """Surface live ModLoader/app.py sessions running in unsupported default-browser fallback mode."""
+        """Surface live ModLoader/app.py sessions with unsupported fallback or unpublished hints."""
         notices: list[dict[str, Any]] = []
         for loader, live_session in self._iter_verified_live_sessions():
             if live_session.get("automation_supported") is False and live_session.get("fallback"):
                 notices.append({
                     "loader_pid": loader.pid,
                     "automation_supported": False,
+                    "launch_mode": live_session.get("launch_mode"),
                     "fallback": live_session.get("fallback"),
                     "reason": live_session.get("reason")
                     or "Mod Loader is running in an unsupported browser fallback and excluded from automation.",
@@ -398,35 +394,49 @@ class WindowAllowlist:
         return notices
 
     def _verify_loader_browser(self, record: RawWindowRecord) -> bool:
-        """Verify an isolated Chromium --app window via live ModLoader/app.py TCP-bound attestation."""
+        """Verify an isolated Chromium --app window via live ModLoader/app.py read-only attestation."""
         if self._process_lookup is None or self._loopback_listener_lookup is None:
             return False
         parsed = parse_isolated_browser_cmdline(record.command_line)
         if parsed is None:
             return False
         app_url, user_data_dir = parsed
-        verified = self._fetch_verified_loader_session(app_url)
-        if verified is None:
+        parsed_url = parse_loopback_app_url(app_url)
+        if parsed_url is None:
             return False
-        loader, live_session = verified
-        if live_session.get("automation_supported") is not True:
+        port, clean_app_url = parsed_url
+        owner_pid = self._loopback_listener_lookup(port)
+        if owner_pid is None or owner_pid <= 0:
             return False
-        browser = live_session.get("browser")
-        if not isinstance(browser, dict):
+        loader = self._verify_live_loader_process(owner_pid)
+        if loader is None:
             return False
-        if record.process_creation_time <= 0 or record.process_creation_time < loader.creation_time:
-            return False
-        if browser.get("pid") != record.pid:
-            return False
-        if browser.get("creation_time") != record.process_creation_time:
-            return False
-        if _norm_path(str(browser.get("exe", ""))) != _norm_path(record.process_path):
-            return False
-        if _norm_path(str(browser.get("user_data_dir", ""))) != _norm_path(user_data_dir):
-            return False
-        if browser.get("app_url") != app_url:
-            return False
-        return True
+        expected_url_hash = url_sha256(clean_app_url)
+
+        for sess_loader, live_session in self._iter_verified_live_sessions():
+            if sess_loader.pid != loader.pid or sess_loader.creation_time != loader.creation_time:
+                continue
+            if live_session.get("port") != port:
+                continue
+            if live_session.get("app_url_sha256") != expected_url_hash:
+                continue
+            if live_session.get("automation_supported") is not True:
+                return False
+            browser = live_session.get("browser")
+            if not isinstance(browser, dict):
+                return False
+            if record.process_creation_time <= 0 or record.process_creation_time < loader.creation_time:
+                return False
+            if browser.get("pid") != record.pid:
+                return False
+            if browser.get("creation_time") != record.process_creation_time:
+                return False
+            if normalize_path(str(browser.get("exe", ""))) != normalize_path(record.process_path):
+                return False
+            if normalize_path(str(browser.get("user_data_dir", ""))) != normalize_path(user_data_dir):
+                return False
+            return True
+        return False
 
     def _verify_loader_picker(self, record: RawWindowRecord) -> bool:
         """Verify native Mod Loader pickers via live ModLoader/app.py active_pickers registration."""
