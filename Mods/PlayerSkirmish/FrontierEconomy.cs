@@ -201,7 +201,8 @@ public sealed unsafe partial class Captain
 
     private int SurplusFood(E.PlayStateReturnData* hud)
     {
-        int foodFloor=Math.Max(specialty==FrontierLords.Specialty.Food ? 120 : 80,hud->population);
+        int baseTarget=specialty==FrontierLords.Specialty.Food ? 120 : 80;
+        int foodFloor=Math.Max(FrontierBreadTarget(frontierName,baseTarget,hud->population),hud->population);
         if(frontierThreat>=5)foodFloor+=Math.Max(20,hud->population/3);
         int request=0,best=0,surplus=0;
         for(int good=10;good<=13;good++)request+=marketRequests[good];
@@ -249,8 +250,8 @@ public sealed unsafe partial class Captain
             reserve=Math.Max(reserve,1500+hud->population*8);
         if(resourcePerimeter!=null && FrontierResourceStoneDemand>0 && frontierThreat==0)
             reserve=Math.Max(reserve,ResourceArmyCashReserve(hud));
-        if(hud->gold>reserve+Math.Max(100,(int)hud->trade_buy_costs[(int)Goods.STORED_STONE_BLOCKS])) {
-            playerOrders.Buy(Goods.STORED_STONE_BLOCKS);
+        if(hud->gold>reserve+Math.Max(100,(int)hud->trade_buy_costs[(int)Goods.STORED_STONE_BLOCKS]) &&
+            TryBuyFrontierGoods(hud,Goods.STORED_STONE_BLOCKS,reserve)) {
             nextStoneTrade=tick+300;
             if(tick-lastStoneTradeLog>=2400) {
                 Log(tick,"Buying stone for unfinished defenses while preserving "+reserve+" gold.");
@@ -335,14 +336,84 @@ public sealed unsafe partial class Captain
         return frontierProduction;
     }
 
+    private const int CopperTimberFloor = 40;
+    private bool lastCopperProvisionBread;
+
+    private static int MapperWoodCost(Enums.eMappers mapper)
+    {
+        int wood=0,stone=0,iron=0,pitch=0,gold=0;
+        GameData.getStructureMapperCosts((int)mapper,ref wood,ref stone,ref iron,ref pitch,ref gold);
+        return Math.Max(0,wood);
+    }
+
+    private static int MapperGoldCost(Enums.eMappers mapper)
+    {
+        int wood=0,stone=0,iron=0,pitch=0,gold=0;
+        GameData.getStructureMapperCosts((int)mapper,ref wood,ref stone,ref iron,ref pitch,ref gold);
+        return Math.Max(0,gold);
+    }
+
+    private static int CopperMissingRecruitWoodCost(bool needsFirstPost)
+    {
+        return needsFirstPost ? MapperWoodCost(Enums.eMappers.MAPPER_BARRACKS_WOOD) : 0;
+    }
+
+    private static int CopperTimberWoodTarget(bool needsFirstPost)
+    {
+        return Math.Max(CopperTimberFloor+6,CopperTimberFloor+CopperMissingRecruitWoodCost(needsFirstPost));
+    }
+
+    private static bool InnResourcesReady(bool first,int population,int gold,int wood)
+    {
+        return population>=(first?22:55) && gold>=(first?250:600) && wood>=20;
+    }
+
+    private static bool CopperTimberProtectionWindow(int peaceEndClock,int clock,bool firstRegularHireObserved)
+    {
+        // Keep Copper's opening timber protection active from 6,000 ticks before the peace bell
+        // straight across the bell until the first paid ordinary hire completes.
+        return peaceEndClock>0 && !firstRegularHireObserved && clock>=peaceEndClock-6000;
+    }
+
+    private bool CopperTimberProtected(int clock)
+    {
+        return CopperTimberProtectionWindow(peaceEndClock,clock,firstRegularHireObserved);
+    }
+
+    private static bool CopperTimberBuildAllowed(string lord,int type,int woodCost,int existingCount,
+        bool timberDelivered,bool timberStalled,bool protectedWindow,int wood,bool needsFirstPost=false)
+    {
+        if(lord!="The Copper Rider" || !timberDelivered || (!timberStalled && !protectedWindow))return true;
+        if(woodCost<=0)return true;
+        // Rebuilding a missing sole woodcutter, granary, or market stays unblocked for recovery;
+        // every other timber-consuming build (ordinary or castle-service) must leave >= 40 wood,
+        // and while Copper still lacks its first mercenary post before first hire, non-recruiting
+        // builds also preserve the post's native wood cost so recovery reaches a legal build.
+        if(existingCount==0 && (type==3 || type==19 || type==26))return true;
+        int floor=CopperTimberFloor;
+        if(needsFirstPost && !(existingCount==0 && (type==8 || type==108)))
+            floor+=CopperMissingRecruitWoodCost(true);
+        return wood-woodCost>=floor;
+    }
+
+    private bool CopperTimberBuildAllowed(Plan plan,E.PlayStateReturnData* hud)
+    {
+        if(frontierName!="The Copper Rider")return true;
+        bool protectedWindow=CopperTimberProtected(hud->game_time);
+        bool needsFirstPost=!firstRegularHireObserved && Count(counts,8)==0;
+        return CopperTimberBuildAllowed(frontierName,plan.Type,MapperWoodCost(plan.Building.Mapper),
+            Count(counts,plan.Type),timberOutput.Delivered,timberOutput.Stalled(hud->game_time),
+            protectedWindow,hud->resources[2],needsFirstPost);
+    }
+
     private bool FrontierBuildAllowed(Plan plan,E.PlayStateReturnData* hud)
     {
         if(!FrontierEconomyActive) return true;
         if(plan.Goal==0) return false;
         if(closeWorkforceThreat>=7 && (plan.Type==8 || plan.Type==108) && Count(counts,plan.Type)==0)return true;
+        if(!CopperTimberBuildAllowed(plan,hud))return false;
         if(plan.Type==22) {
-            bool first=Count(counts,22)==0;
-            if(hud->population<(first?22:55) || hud->gold<(first?250:600))return false;
+            if(!InnResourcesReady(Count(counts,22)==0,hud->population,hud->gold,hud->resources[2]))return false;
         }
         if(!peaceActive && hud->total_food<20 && plan.Type!=19 && plan.Type!=26 &&
             plan.Type!=32 && plan.Type!=30 && plan.Type!=34 && plan.Type!=17 && plan.Type!=10 &&
@@ -406,20 +477,146 @@ public sealed unsafe partial class Captain
     }
 
 
+    private static int FrontierEquipmentFoodFloor(string lord,bool peaceful,int foodTarget,int population)
+    {
+        return peaceful && lord=="The Copper Rider" ? Math.Max(foodTarget,population) : 35;
+    }
+
+    private static int FrontierBreadTarget(string lord,int foodTarget,int population)
+    {
+        return lord=="The Copper Rider" ? Math.Max(foodTarget,population+5) : foodTarget;
+    }
+
+    private static int FrontierBreadBudget(string lord,int food,int population)
+    {
+        // Keep Copper's operating bread buffer slightly above population so a long haul
+        // gap cannot pin stock below FrontierFoodServed's population floor at any town size.
+        int buffer=lord=="The Copper Rider" ? Math.Max(40,population+5) : 40;
+        return food<20 ? 40 : food<buffer ? 200 : 2200;
+    }
+
+    private static int GoodBuyQuote(E.PlayStateReturnData* hud,Goods good)
+    {
+        int quote=hud==null ? 0 : (int)hud->trade_buy_costs[(int)good];
+        if(quote>0)return quote;
+        switch(good) {
+            case Goods.STORED_WOOD_PLANKS: return 20;
+            case Goods.STORED_FOOD_BREAD: return 40;
+            case Goods.STORED_STONE_BLOCKS: return 70;
+            case Goods.STORED_FOOD_ALE: return 100;
+            case Goods.STORED_RAW_WHEAT: return 115;
+            case Goods.STORED_CROSSBOWS: return 100;
+            case Goods.STORED_LEATHER_ARMOUR: return 125;
+            case Goods.STORED_SPEARS: return 100;
+            default: return 0;
+        }
+    }
+
+    private bool TryBuyFrontierGoods(E.PlayStateReturnData* hud,Goods good,int operatingFloor=0,bool allowEmergency=false)
+    {
+        if(frontierName=="The Copper Rider" &&
+            !CopperCanSpend(hud,GoodBuyQuote(hud,good),operatingFloor,allowEmergency))
+            return false;
+        playerOrders.Buy(good);
+        return true;
+    }
+
+    private static bool ShouldBuyFrontierBread(string lord,bool missingGranary,int food,int foodTarget,
+        int population,int gold,int breadQuote=40,int pendingGoldDebits=0)
+    {
+        if(missingGranary || food>=FrontierBreadTarget(lord,foodTarget,population))return false;
+        int budget=FrontierBreadBudget(lord,food,population);
+        if(lord!="The Copper Rider")return gold>budget;
+        int quote=Math.Max(0,breadQuote);
+        if(food<20) {
+            // Deliberate famine emergency policy: allow bread below the 200-gold operating
+            // reserve while still respecting pending debits and the native purchase quote.
+            return gold-pendingGoldDebits>=Math.Max(budget,quote) &&
+                gold-pendingGoldDebits-quote>=0;
+        }
+        return gold-pendingGoldDebits-quote>=budget;
+    }
+
+    private static bool ShouldBuyFrontierWood(string lord,bool missingGranary,bool hasStockpile,
+        bool timberStaffed,bool timberDelivered,bool timberStalled,bool protectedWindow,
+        int wood,int gold,int food,int population,bool needsFirstPost=false,
+        int woodQuote=20,int pendingGoldDebits=0)
+    {
+        int quote=Math.Max(0,woodQuote);
+        if(wood<5 && missingGranary) {
+            if(lord!="The Copper Rider")return gold>=30;
+            return gold-pendingGoldDebits>=Math.Max(30,quote) && gold-pendingGoldDebits-quote>=0;
+        }
+        // Recover Copper's stockpile above FrontierTimberServed's 40-wood stall floor (with margin for
+        // hovels/orchards, or for Copper's missing first mercenary post) once staffed woodcutters have
+        // delivered and either stall or enter the pre-bell/pre-first-hire window, keeping food service
+        // and the 200-gold post-debit operating cash reserve ahead of wood.
+        bool foodSafe=food>=Math.Max(25,population);
+        if(lord=="The Copper Rider" && hasStockpile && timberStaffed && timberDelivered &&
+            (timberStalled || protectedWindow) && foodSafe) {
+            int target=CopperTimberWoodTarget(needsFirstPost);
+            int operatingFloor=wood<CopperTimberFloor || needsFirstPost ? WorkforceBudget.OperatingCashReserve : 230;
+            return wood<target && gold-pendingGoldDebits-quote>=operatingFloor;
+        }
+        if(lord=="The Copper Rider")
+            return wood<15 && gold-pendingGoldDebits-quote>=280;
+        return wood<15 && gold>300;
+    }
+
+    private static void SelectFrontierProvisionOrders(string lord,bool wantWood,bool wantBread,
+        int food,int population,ref bool lastProvisionBread,out bool buyWood,out bool buyBread)
+    {
+        if(lord!="The Copper Rider") {
+            buyWood=wantWood;
+            buyBread=wantBread;
+            return;
+        }
+        if(wantWood && wantBread) {
+            // Stagger Copper's wood and bread buys across separate 50-tick economy turns so
+            // receipts stay isolated and cash cannot double-spend below the operating reserve.
+            bool pickBread=food<Math.Max(25,population) || !lastProvisionBread;
+            buyBread=pickBread;
+            buyWood=!pickBread;
+            lastProvisionBread=pickBread;
+            return;
+        }
+        buyWood=wantWood;
+        buyBread=wantBread;
+        if(buyBread || buyWood)lastProvisionBread=buyBread;
+    }
+
     private bool RunFrontierEconomy(int tick,E.PlayStateReturnData* hud)
     {
         if(!FrontierEconomyActive) return false;
         if(Count(counts,26)==0) return true;
         int wood=hud->resources[2],gold=hud->gold;
-        if(Count(counts,22)>0 && hud->resources[(int)Goods.STORED_FOOD_ALE]<3 && gold>150+hud->trade_buy_costs[(int)Goods.STORED_FOOD_ALE] && tick%300==0)
-            playerOrders.Buy(Goods.STORED_FOOD_ALE);
+        if(Count(counts,22)>0 && hud->resources[(int)Goods.STORED_FOOD_ALE]<3 &&
+            gold>150+hud->trade_buy_costs[(int)Goods.STORED_FOOD_ALE] && tick%300==0)
+            TryBuyFrontierGoods(hud,Goods.STORED_FOOD_ALE,150);
         bool famine=hud->total_food<15;
         ExportFrontierSurplus(hud);
         // After the granary is destroyed there is nowhere to store purchased bread.
         // The replacement costs five wood. The market and stockpile can still work.
         bool missingGranary=hadGranary && Count(counts,19)==0;
-        if(wood<5 && missingGranary && gold>=30)playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
-        else if(wood<15 && gold>300)playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
+        int foodTarget=specialty==FrontierLords.Specialty.Food ? 120 : 80;
+        bool needsFirstPost=frontierName=="The Copper Rider" && !firstRegularHireObserved && Count(counts,8)==0;
+        int pendingDebits=frontierName=="The Copper Rider" ? PendingGoldDebits(hud->game_time) : 0;
+        int woodQuote=GoodBuyQuote(hud,Goods.STORED_WOOD_PLANKS);
+        int breadQuote=GoodBuyQuote(hud,Goods.STORED_FOOD_BREAD);
+        bool wantWood=ShouldBuyFrontierWood(frontierName,missingGranary,Count(counts,10)>0,
+            workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),
+            CopperTimberProtected(hud->game_time),wood,gold,hud->total_food,hud->population,
+            needsFirstPost,woodQuote,pendingDebits);
+        bool wantBread=ShouldBuyFrontierBread(frontierName,missingGranary,hud->total_food,foodTarget,
+            hud->population,gold,breadQuote,pendingDebits);
+        bool buyWood, buyBread;
+        SelectFrontierProvisionOrders(frontierName,wantWood,wantBread,hud->total_food,hud->population,
+            ref lastCopperProvisionBread,out buyWood,out buyBread);
+        if(buyWood) {
+            bool woodEmergency=missingGranary && wood<5;
+            int woodFloor=wood<CopperTimberFloor || needsFirstPost ? WorkforceBudget.OperatingCashReserve : 230;
+            TryBuyFrontierGoods(hud,Goods.STORED_WOOD_PLANKS,woodEmergency ? 0 : woodFloor,woodEmergency);
+        }
         bool armed=specialty==FrontierLords.Specialty.Armour || specialty==FrontierLords.Specialty.Siege || forgingForTeam;
         for(int good=17;good<=24;good++) {
             bool crossbowSupply=good==18 || good==23;
@@ -427,7 +624,9 @@ public sealed unsafe partial class Captain
             int reserve=famine ? crossbowSupply ? 5 : 0 : crossbowSupply ? bowReserve : armed && Count(counts,11)>0 ? 15 : 0;
             if(CanExport(hud,good,reserve+marketRequests[good])) playerOrders.Sell((Goods)good);
         }
-        if(Count(counts,11)>0 && Count(counts,9)>0 && hud->total_food>=35) {
+        // Leave Copper's opening cash available for food until the granary has a buffer.
+        int equipmentFood=FrontierEquipmentFoodFloor(frontierName,peaceActive,foodTarget,hud->population);
+        if(Count(counts,11)>0 && Count(counts,9)>0 && hud->total_food>=equipmentFood) {
             int bows=(int)Goods.STORED_CROSSBOWS,armour=(int)Goods.STORED_LEATHER_ARMOUR;
             int crossbows=hud->resources[bows],leather=hud->resources[armour];
             int goal=peaceActive ? Math.Max(15,hud->population/4) : 10;
@@ -435,26 +634,26 @@ public sealed unsafe partial class Captain
             // Small paired purchases keep paid crossbowmen available after
             // the first siege. Pay the native quote and leave recruitment cash.
             if(leather<goal && leather<=crossbows && gold>reserve+hud->trade_buy_costs[armour])
-                playerOrders.Buy(Goods.STORED_LEATHER_ARMOUR);
+                TryBuyFrontierGoods(hud,Goods.STORED_LEATHER_ARMOUR,reserve);
             else if(crossbows<goal && crossbows<=leather && gold>reserve+hud->trade_buy_costs[bows] &&
                 (Count(counts,12)==0 || crossbows<5 || peaceActive && gold>1600))
-                playerOrders.Buy(Goods.STORED_CROSSBOWS);
+                TryBuyFrontierGoods(hud,Goods.STORED_CROSSBOWS,reserve);
         }
         if(hud->resources[(int)Goods.STORED_RAW_HOPS]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
         if(hud->resources[(int)Goods.STORED_PITCH_RAW]>0) playerOrders.Sell(Goods.STORED_PITCH_RAW);
-        int foodTarget=specialty==FrontierLords.Specialty.Food ? 120 : 80;
-        int breadBudget=hud->total_food<20 ? 40 : hud->total_food<40 ? 200 : 2200;
-        if(!missingGranary && hud->total_food<foodTarget && gold>breadBudget) playerOrders.Buy(Goods.STORED_FOOD_BREAD);
+        if(buyBread)
+            TryBuyFrontierGoods(hud,Goods.STORED_FOOD_BREAD,
+                FrontierBreadBudget(frontierName,hud->total_food,hud->population),hud->total_food<20);
 
         // A working mill can turn one grain shipment into several batches
         // of bread. Fund one batch at a time before the remaining flour runs out.
         int wheat=(int)Goods.STORED_RAW_WHEAT,flour=(int)Goods.STORED_FLOUR;
+        int wheatFloor=hud->total_food<25 ? 35 : 150;
         if(!missingGranary && Count(counts,34)>0 && Count(counts,17)>=3 && tick>=nextWheatPurchase &&
             hud->resources[wheat]<3 && hud->resources[flour]<8 && hud->total_food<foodTarget+60 &&
-            gold>(hud->total_food<25?35:150)+hud->trade_buy_costs[wheat]) {
-            playerOrders.Buy(Goods.STORED_RAW_WHEAT);
+            gold>wheatFloor+hud->trade_buy_costs[wheat] &&
+            TryBuyFrontierGoods(hud,Goods.STORED_RAW_WHEAT,wheatFloor))
             nextWheatPurchase=tick+600;
-        }
         int rations=hud->total_food<40 || gold<1200 ? 2 : hud->total_food<110 ? 3 : 4;
         if(hud->rationing!=rations) {
             var granary=new Battlefield().Buildings().FirstOrDefault(b=>b.Owner==seat && b.Type==19);
