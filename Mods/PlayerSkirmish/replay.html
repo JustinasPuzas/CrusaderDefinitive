@@ -506,8 +506,17 @@ for(const [y,list] of terrainRows){
   }
   terrainStarts.set(list,versions);
 }
-const terrainTicks=Array.from(new Set((model.terrain?.runs || []).map(row=>row[0]))).sort((a,b)=>a-b);
+const terrainTicks=Array.from(new Set([...(model.terrain?.runs || []),...(model.terrain?.coverage || [])].map(row=>row[0]))).sort((a,b)=>a-b);
 let footprintRunCache=null;
+function coverageTickForSpan(y,x0,x1,tick){
+  const rows=coverageRows.get(y);
+  if(!rows)return -1;
+  for(let i=atOrBefore(rows,tick,r=>r[0]);i>=0;i--){
+    const r=rows[i];
+    if(r[2]<=x0 && r[3]>x1)return r[0];
+  }
+  return -1;
+}
 function activeFootprintRunsAt(tick){
   if(!terrainTicks.length)return null;
   const idx=atOrBefore(terrainTicks,tick,n=>n);
@@ -523,7 +532,7 @@ function activeFootprintRunsAt(tick){
         const r=rows[i];
         if(r[4]>=0 && r[6]>0 && r[3]>r[2]){
           let list=byId.get(r[6]);if(!list){list=[];byId.set(r[6],list);}
-          list.push([y,r[2],r[3]-1]);
+          list.push([y,r[2],r[3]-1,Math.max(r[0],coverageTickForSpan(y,r[2],r[3]-1,versionTick))]);
         }
       }
       continue;
@@ -540,14 +549,14 @@ function activeFootprintRunsAt(tick){
           if(cl>=h)break;
           if(cur<cl){
             if(!list){list=byId.get(r[6]);if(!list){list=[];byId.set(r[6],list);}}
-            list.push([y,cur,cl-1]);
+            list.push([y,cur,cl-1,Math.max(r[0],coverageTickForSpan(y,cur,cl-1,versionTick))]);
           }
           cur=Math.max(cur,ch);
           if(cur>=h)break;
         }
         if(cur<h){
           if(!list){list=byId.get(r[6]);if(!list){list=[];byId.set(r[6],list);}}
-          list.push([y,cur,h-1]);
+          list.push([y,cur,h-1,Math.max(r[0],coverageTickForSpan(y,cur,h-1,versionTick))]);
         }
       }
       let pos=0;
@@ -562,12 +571,13 @@ function activeFootprintRunsAt(tick){
   footprintRunCache={tick:versionTick,byId};
   return byId;
 }
-function observedBoundsForId(byId,id,anchorX,anchorY){
+function observedBoundsForId(byId,id,anchorX,anchorY,sinceTick=-Infinity){
   const runs=byId?.get(id);
   if(!runs || !runs.length)return null;
   const seen=new Uint8Array(runs.length),queue=[];
   for(let i=0;i<runs.length;i++){
-    const [y,x0,x1]=runs[i];
+    const [y,x0,x1,surveyTick]=runs[i];
+    if(surveyTick<sinceTick){seen[i]=1;continue;}
     if(Math.abs(y-anchorY)<=1 && anchorX>=x0-1 && anchorX<=x1+1){seen[i]=1;queue.push(i);}
   }
   if(!queue.length)return null;
@@ -622,7 +632,28 @@ function footprintAt(x,y,tick){
   const site=row?sites.get(siteKey({owner:row[0],kind:row[1],x:row[2],y:row[3],sx:row[2],sy:row[3]})):null;
   // Loss/replacement at the same origin breaks the link even if the native slot is reused.
   const changed=site?.changes.some(c=>c.tick>prior.tick && c.tick<=survey && (c.what==='lost' || c.what==='built'));
-  return {id,survey,site:changed?null:site,exact:!!(exact||consistent),identityTick:prior?.tick};
+  const linked=changed?null:site;
+  let current=false;
+  if(linked){
+    const st=constructionAt(linked,tick);
+    const lifetimeChanged=linked.changes.some(c=>c.tick>survey && c.tick<=tick && (c.what==='lost' || c.what==='built'));
+    let sameInstance=true;
+    if(linked.buildingSamples?.length){
+      const si=atOrBefore(linked.buildingSamples,tick);
+      if(si>=0){
+        const latest=linked.buildingSamples[si];
+        if(latest.tick>survey){
+          const lr=latest.row;
+          if(workplaceId(lr?.[4]) && lr[4]!==id)sameInstance=false;
+          if(workplaceId(row?.[10]) && workplaceId(lr?.[10]) && lr[10]!==row[10])sameInstance=false;
+        }
+      }
+    }
+    const fi=atOrBefore(frames,tick),latestSlot=fi>=0 && frames[fi].tick>survey?buildingAt(frames[fi],id):null;
+    if(latestSlot && (latestSlot[0]!==linked.owner || latestSlot[1]!==linked.kind || latestSlot[2]!==linked.x || latestSlot[3]!==linked.y || (workplaceId(row?.[10]) && workplaceId(latestSlot[10]) && latestSlot[10]!==row[10])))sameInstance=false;
+    current=st.built && !lifetimeChanged && sameInstance;
+  }
+  return {id,survey,site:linked,current,exact:!!(exact||consistent),identityTick:prior?.tick};
 }
 const unitsAt=tacticalReader(model);
 function displayedFrame(){
@@ -1006,17 +1037,38 @@ function siteKindAt(site,tick){return masonryAt(site,tick)?.kind ?? lastMasonryA
 function siteNameAt(site,tick){const data=masonryAt(site,tick) || lastMasonryAt(site,tick),kind=siteKindAt(site,tick);return kind===-25 && (!data?.typed || data.height===null) ? 'Stone wall · subtype unrecorded' : masonryNames.get(kind) || kindName(kind);}
 function constructionAt(site,tick){
   const history=site.changes.filter(entry=>entry.tick<=tick);
-  let planned=false,built=false,last=null;
+  let planned=false,built=false,last=null,builtTick=null;
   for(const entry of history){
     if(entry.what==='plan')planned=true;
     if(entry.what==='cancel')planned=false;
-    if(entry.what==='built')built=true;
-    if(entry.what==='lost')built=false;
+    if(entry.what==='built'){built=true;builtTick=entry.tick;}
+    if(entry.what==='lost'){built=false;builtTick=null;}
     last=entry;
   }
-  return {planned,built,last,history};
+  return {planned,built,last,history,builtTick};
 }
-function siteBuildingIdAt(site,tick,state){
+function siteInstanceTick(site,tick,state){
+  let since=state.builtTick ?? -Infinity;
+  const samples=site.buildingSamples;
+  if(samples?.length){
+    const idx=atOrBefore(samples,tick);
+    if(idx>=0){
+      const cur=samples[idx].row,curId=cur?.[4],curSerial=cur?.[10];
+      for(let i=idx-1;i>=0;i--){
+        const prev=samples[i];
+        if(prev.tick<since)break;
+        const pr=prev.row;
+        if((workplaceId(curId) && workplaceId(pr?.[4]) && pr[4]!==curId) ||
+           (workplaceId(curSerial) && workplaceId(pr?.[10]) && pr[10]!==curSerial)){
+          since=Math.max(since,prev.tick+1);
+          break;
+        }
+      }
+    }
+  }
+  return since;
+}
+function siteBuildingIdAt(site,tick,state,sinceTick=state.builtTick ?? -Infinity){
   if(!state.built || site.kind<0)return 0;
   const samples=site.buildingSamples;
   if(samples?.length){
@@ -1027,26 +1079,53 @@ function siteBuildingIdAt(site,tick,state){
     }
   }
   const run=terrainAt(terrainRows,site.x,site.y,tick);
-  if(run && run[4]>=0 && run[6]>0 && !site.changes.some(c=>c.tick>run[0] && c.tick<=tick && c.what==='lost')){
-    const fi=atOrBefore(frames,tick),ownerRow=fi>=0?buildingAt(frames[fi],run[6]):null;
-    if(!ownerRow || (ownerRow[0]===site.owner && ownerRow[1]===site.kind && ownerRow[2]===site.x && ownerRow[3]===site.y))return run[6];
+  if(run && run[4]>=0 && run[6]>0){
+    const survey=Math.max(run[0],terrainAt(coverageRows,site.x,site.y,tick)?.[0]??-1);
+    if(survey>=sinceTick && !site.changes.some(c=>c.tick>survey && c.tick<=tick && (c.what==='lost' || c.what==='built'))){
+      const fi=atOrBefore(frames,tick),ownerRow=fi>=0?buildingAt(frames[fi],run[6]):null;
+      if(!ownerRow || (ownerRow[0]===site.owner && ownerRow[1]===site.kind && ownerRow[2]===site.x && ownerRow[3]===site.y))return run[6];
+    }
   }
   return 0;
+}
+function tileSurveyedClear(x,y,tick,sinceTick,id){
+  const run=terrainAt(terrainRows,x,y,tick);
+  if(!run || run[4]<0)return false;
+  const survey=Math.max(run[0],terrainAt(coverageRows,x,y,tick)?.[0]??-1);
+  return survey>=sinceTick && run[6]!==id;
 }
 function siteBounds(site,tick,state=null){
   const kind=site.changes?siteKindAt(site,tick):site.kind;
   if(kind<0 || (site.sx!=null && site.sy!=null && (site.x!==site.sx || site.y!==site.sy))){
     return {minX:site.x,maxX:site.x,minY:site.y,maxY:site.y,source:'masonry'};
   }
-  const st=state || (site.changes?constructionAt(site,tick):{built:false,planned:false,history:[]});
+  const st=state || (site.changes?constructionAt(site,tick):{built:false,planned:false,history:[],builtTick:null});
+  const dims=structureFootprints.get(kind);
   if(st.built && terrainTicks.length){
-    const id=siteBuildingIdAt(site,tick,st);
+    const sinceTick=siteInstanceTick(site,tick,st);
+    const id=siteBuildingIdAt(site,tick,st,sinceTick);
     if(id>0){
-      const observed=observedBoundsForId(activeFootprintRunsAt(tick),id,site.x,site.y);
-      if(observed)return observed;
+      const observed=observedBoundsForId(activeFootprintRunsAt(tick),id,site.x,site.y,sinceTick);
+      if(observed){
+        if(dims){
+          let {minX,maxX,minY,maxY}=observed;
+          const expMaxX=site.x+dims[0]-1,expMaxY=site.y+dims[1]-1;
+          if(minX>site.x || maxX<expMaxX || minY>site.y || maxY<expMaxY){
+            for(let ty=site.y;ty<=expMaxY;ty++){
+              for(let tx=site.x;tx<=expMaxX;tx++){
+                if(tx>=minX && tx<=maxX && ty>=minY && ty<=maxY)continue;
+                if(!tileSurveyedClear(tx,ty,tick,sinceTick,id)){
+                  if(tx<minX)minX=tx;if(tx>maxX)maxX=tx;if(ty<minY)minY=ty;if(ty>maxY)maxY=ty;
+                }
+              }
+            }
+          }
+          return {minX,maxX,minY,maxY,source:'observed'};
+        }
+        return observed;
+      }
     }
   }
-  const dims=structureFootprints.get(kind);
   if(dims)return {minX:site.x,maxX:site.x+dims[0]-1,minY:site.y,maxY:site.y+dims[1]-1,source:'known'};
   return {minX:site.x,maxX:site.x,minY:site.y,maxY:site.y,source:'default'};
 }
@@ -1090,7 +1169,7 @@ function drawConstruction(frame,X,Y,scale){
     }
     if(selectedSite===site.key){ctx.strokeStyle='#ffdc87';ctx.strokeRect(px-size/2-3,py-size/2-3,size+6,size+6);}
     if(lost){ctx.beginPath();ctx.moveTo(px-3,py-3);ctx.lineTo(px+3,py+3);ctx.moveTo(px+3,py-3);ctx.lineTo(px-3,py+3);ctx.stroke();}
-    hitSites.push({key:site.key,x:px,y:py,size:Math.max(7,size),minX:bounds.minX,maxX:bounds.maxX,minY:bounds.minY,maxY:bounds.maxY,left:X(bounds.minX-.5),right:X(bounds.maxX+.5),top:Y(bounds.minY-.5),bottom:Y(bounds.maxY+.5)});
+    hitSites.push({key:site.key,x:px,y:py,size:Math.max(7,size),rank:state.built?2:planned?1:0,minX:bounds.minX,maxX:bounds.maxX,minY:bounds.minY,maxY:bounds.maxY,left:X(bounds.minX-.5),right:X(bounds.maxX+.5),top:Y(bounds.minY-.5),bottom:Y(bounds.maxY+.5)});
   }
   ctx.setLineDash([]);ctx.globalAlpha=1;
 }
@@ -1304,9 +1383,9 @@ function mapTarget(x,y,f){
   const tx=Math.round(cameraX+(x-view.w/2)/view.scale),ty=Math.round(cameraY+(y-view.h/2)/view.scale);
   const inBox=s=>x>=s.left && x<s.right && y>=s.top && y<s.bottom;
   const hits=hitSites.filter(s=>inBox(s) || Math.hypot(s.x-x,s.y-y)<=s.size*.55);
-  const nearest=hits.sort((a,b)=>(inBox(b)-inBox(a)) || Math.hypot(a.x-x,a.y-y)-Math.hypot(b.x-x,b.y-y))[0];
-  const occupiedRaw=layer('built')?footprintAt(tx,ty,f.tick)?.site:null;
-  const occupied=occupiedRaw && ownerAllowed(occupiedRaw.owner)?occupiedRaw:null;
+  const nearest=hits.sort((a,b)=>(inBox(b)-inBox(a)) || (b.rank-a.rank) || Math.hypot(a.x-x,a.y-y)-Math.hypot(b.x-x,b.y-y))[0];
+  const fp=layer('built')?footprintAt(tx,ty,f.tick):null;
+  const occupied=fp?.current && fp.site && ownerAllowed(fp.site.owner)?fp.site:null;
   const site=occupied || sites.get(nearest?.key);
   let unit=null,best=Infinity;
   for(const row of f.troops || []){
@@ -1364,23 +1443,34 @@ function inspectTile(f){
   else if(coverage || wall?.kind===0)state='Observed wall-free at '+formatTick(Math.max(coverage?.[0]??0,wall?.tick??0))+' · passage unverified';
   $('tile-state').textContent=state+(land && land[4]>=0?' · '+(model.terrain.legend?.[land[4]] || 'terrain '+land[4])+(Number.isFinite(land[5])?' · height '+land[5]:'')+' at '+formatTick(land[0]):'');
   entityChoices=[];
-  if(occupied && (!occupied.site || ownerAllowed(occupied.site.owner))){
+  if(occupied?.current && ownerAllowed(occupied.site.owner)){
     const s=occupied.site;
-    entityChoices.push({key:s?.key || 'footprint/'+occupied.id,label:s?siteNameAt(s,f.tick)+' · '+lordName(s.owner):'Building footprint #'+occupied.id,
-      site:s,text:'Native structure #'+occupied.id+' observed on this tile at '+formatTick(occupied.survey)+(s?' · '+kindName(s.kind)+' type '+s.kind+' at '+s.x+', '+s.y+(occupied.exact?' · identity verified':' · identity last sampled at '+formatTick(occupied.identityTick)):' · building identity at this survey unavailable')});
+    entityChoices.push({key:s.key,label:siteNameAt(s,f.tick)+' · '+lordName(s.owner),
+      site:s,text:'Native structure #'+occupied.id+' observed on this tile at '+formatTick(occupied.survey)+' · '+kindName(s.kind)+' type '+s.kind+' at '+s.x+', '+s.y+(occupied.exact?' · identity verified':' · identity last sampled at '+formatTick(occupied.identityTick))});
   }
   for(const row of f.troops || [])if(row[2]===x && row[3]===y && ownerAllowed(row[0])){
     const ord=formationOrders.filter(o=>o.seat===row[0] && o.tick<=f.tick && row[4]!=null && o.units.some(u=>u[0]===row[4])).at(-1);
     entityChoices.push({key:'unit/'+row[0]+'/'+(row[4]??entityChoices.length),unit:row,label:unitName(row[1])+' · '+lordName(row[0]),text:'Native type '+row[1]+(row[4]!=null?' · serial #'+row[4]:' · serial unavailable')+' · '+formatTick(f.unitTick)+(Number.isFinite(row[5])?' · health '+row[5]+(Number.isFinite(row[6])?' / '+row[6]:''):'')+(Number.isFinite(row[7])?' · elevation '+row[7]:'')+(ord?' · '+ord.name+' ordered to '+ord.x+', '+ord.y+' at '+formatTick(ord.tick):'')});
   }
   for(const row of f.workerStates || [])if(row[2]===x && row[3]===y && ownerAllowed(row[0]))entityChoices.push({key:'worker/'+row[4],label:workerRole(row[1])+' · '+lordName(row[0]),text:describeWorker(row)+' · '+formatTick(f.sampledTick)});
+  const siteMatches=[];
   for(const s of sites.values()){
     if(!ownerAllowed(s.owner))continue;
     const st=constructionAt(s,f.tick);if(!st.built && !st.planned && !layer('losses'))continue;
     const bounds=siteBounds(s,f.tick,st);
     if(x<bounds.minX || x>bounds.maxX || y<bounds.minY || y>bounds.maxY)continue;
-    if(occupied?.site?.key===s.key)continue;
-    entityChoices.push({key:s.key,label:siteNameAt(s,f.tick)+' · '+lordName(s.owner),text:'Native type '+s.kind+' · '+(st.built?'observed built':st.planned?'planned':'historical site')+' · origin '+s.x+', '+s.y+(s.kind>0 && bounds.source==='default' && !occupied?' · footprint extent unrecorded':''),site:s});
+    if(occupied?.current && occupied.site?.key===s.key)continue;
+    siteMatches.push({s,st,bounds,rank:st.built?2:st.planned?1:0});
+  }
+  siteMatches.sort((a,b)=>b.rank-a.rank);
+  for(const {s,st,bounds} of siteMatches){
+    entityChoices.push({key:s.key,label:siteNameAt(s,f.tick)+' · '+lordName(s.owner),text:'Native type '+s.kind+' · '+(st.built?'observed built':st.planned?'planned':'historical site')+' · origin '+s.x+', '+s.y+(s.kind>0 && bounds.source==='default' && !occupied?.current?' · footprint extent unrecorded':''),site:s});
+  }
+  if(occupied && !occupied.current && (!occupied.site || ownerAllowed(occupied.site.owner))){
+    const s=occupied.site,standing=s?constructionAt(s,f.tick).built:false;
+    const status=s?(standing?'prior instance superseded before '+formatTick(f.tick):'no longer standing at '+formatTick(f.tick)):'building identity at this survey unavailable';
+    entityChoices.push({key:'footprint/'+occupied.id+'/'+occupied.survey,label:s?siteNameAt(s,occupied.survey)+' · '+lordName(s.owner)+' (prior survey)':'Building footprint #'+occupied.id,
+      site:s && layer('losses')?s:null,text:'Native structure #'+occupied.id+' observed on this tile at '+formatTick(occupied.survey)+(s?' · '+kindName(s.kind)+' type '+s.kind+' at '+s.x+', '+s.y+' · '+status:' · '+status)});
   }
   for(const order of ordersAt(f.tick)){
     if(order.x!==x || order.y!==y)continue;

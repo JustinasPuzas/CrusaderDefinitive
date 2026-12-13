@@ -800,11 +800,17 @@ class ReplayTheaterTests(unittest.TestCase):
                     runs: [
                         // 4x4 Hovel (kind 1) at (20,20) -> 20..23, 20..23 (center 21.5, 21.5)
                         ...rectRuns(100, 101, 20, 20, 4, 4),
-                        // Non-square 5x3 Granary (kind 19) at (50,20) -> 50..54, 20..22 (center 52, 21)
+                        // Non-square 5x3 Granary (kind 19) at (50,20) -> 50..54, 20..22 (center 52, 21),
+                        // with row 23 east of the Hovel explicitly surveyed clear as open ground at tick 100.
                         ...rectRuns(100, 102, 50, 20, 5, 3),
-                        // Unlinked 4x4 Barracks (kind 9) at (20,50) -> 20..23, 50..53 (center 21.5, 51.5),
-                        // deliberately omitted from buildingStates so footprintAt().site is null.
+                        [100, 23, 24, 100, 0, 8, 0],
+                        // Unlinked 4x4 Barracks (kind 9, static 5x5) at (20,50) -> 20..23, 50..53 (center 21.5, 51.5),
+                        // deliberately omitted from buildingStates so footprintAt().site is null, with surrounding
+                        // column 24 and row 54 explicitly surveyed clear as open ground at tick 100.
                         ...rectRuns(100, 103, 20, 50, 4, 4),
+                        [100, 50, 24, 100, 0, 8, 0], [100, 51, 24, 100, 0, 8, 0],
+                        [100, 52, 24, 100, 0, 8, 0], [100, 53, 24, 100, 0, 8, 0],
+                        [100, 54, 0, 100, 0, 8, 0],
                         // Slot reuse test: id=200 starts at (70,70) 4x4 at tick 100; at tick 200 it is lost
                         // (without clearing rows 70..73!) and slot 200 is reused at (70,80) 4x4.
                         ...rectRuns(100, 200, 70, 70, 4, 4),
@@ -1058,4 +1064,356 @@ class ReplayTheaterTests(unittest.TestCase):
             clickTile(80, 60);
             assert.match(ensure('entity-detail').textContent, /footprint extent unrecorded/);
             dispose();
+        """)
+
+    def test_partial_survey_adjacent_slot_reuse_and_same_origin_replacement(self):
+        self.run_viewer_js(r"""
+            const near = (a, b, tol = 0.05) => Math.abs(a - b) <= tol;
+            const fullRowRuns = (tick, y, id, x0, w) => [
+                ...(x0 > 0 ? [[tick, y, 0, x0, 0, 8, 0]] : []),
+                [tick, y, x0, x0 + w, 6, 8, id],
+                ...(x0 + w < 100 ? [[tick, y, x0 + w, 100, 0, 8, 0]] : []),
+            ];
+            const rectRuns = (tick, id, x0, y0, w, h) =>
+                Array.from({ length: h }, (_, dy) => [tick, y0 + dy, x0, x0 + w, 6, 8, id]);
+            const playableRows = Array.from({ length: 100 }, (_, y) => [y, 0, 100]);
+
+            // 1A. Full-width 16-row survey band straddling: 4x4 Copper Hovel at (20,31) (rows 31..34).
+            // Tick 100 surveys open ground on rows 31..34; tick 200 builds Hovel (unsurveyed yet);
+            // tick 300 band 16..31 refreshes ONLY row 31; tick 400 band 32..47 refreshes rows 32..34.
+            // Also tests deduplicated coverage-only explicit clear for a 5x3 Granary at (50,20):
+            // row 23 stays open ground from tick 100, and at tick 400 coverage re-confirms row 23 clear.
+            const bandRec = {
+                schemaVersion: 3, matchId: 'band-straddle', map: 'Plains', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 301, nativeTick: 400,
+                mapInfo: { width: 100, height: 100, loadedSize: 100, playableRows },
+                scores: [{ seat: 1, name: 'Copper' }],
+                terrain: {
+                    legend: { '0': 'Open ground', '6': 'Building footprint' },
+                    runs: [
+                        [100, 20, 0, 100, 0, 8, 0], [100, 21, 0, 100, 0, 8, 0],
+                        [100, 22, 0, 100, 0, 8, 0], [100, 23, 0, 100, 0, 8, 0],
+                        [100, 31, 0, 100, 0, 8, 0], [100, 32, 0, 100, 0, 8, 0],
+                        [100, 33, 0, 100, 0, 8, 0], [100, 34, 0, 100, 0, 8, 0],
+                        ...fullRowRuns(300, 31, 101, 20, 4),
+                        ...fullRowRuns(300, 20, 102, 50, 5),
+                        ...fullRowRuns(300, 21, 102, 50, 5),
+                        ...fullRowRuns(300, 22, 102, 50, 5),
+                        ...fullRowRuns(400, 32, 101, 20, 4),
+                        ...fullRowRuns(400, 33, 101, 20, 4),
+                        ...fullRowRuns(400, 34, 101, 20, 4),
+                    ],
+                    coverage: [
+                        [100, 20, 0, 100], [100, 21, 0, 100], [100, 22, 0, 100], [100, 23, 0, 100],
+                        [100, 31, 0, 100], [100, 32, 0, 100], [100, 33, 0, 100], [100, 34, 0, 100],
+                        [300, 20, 0, 100], [300, 21, 0, 100], [300, 22, 0, 100], [300, 31, 0, 100],
+                        // Row 23 signature is unchanged open ground at tick 400 -> coverage-only confirmation.
+                        [400, 23, 0, 100],
+                        [400, 32, 0, 100], [400, 33, 0, 100], [400, 34, 0, 100],
+                    ],
+                },
+                constructionChanges: [
+                    [101, 1, 'built', 1, 20, 31],
+                    [101, 1, 'built', 19, 50, 20],
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], buildingStates: [], troops: [] },
+                    {
+                        tick: 101, nativeTick: 200, worldRecorded: true,
+                        buildings: [[1, 1, 20, 31], [1, 19, 50, 20]],
+                        buildingStates: [
+                            [1, 1, 20, 31, 101, 100, 0, 0, 0, 100, 9001, -1],
+                            [1, 19, 50, 20, 102, 100, 0, 0, 0, 100, 9002, -1],
+                        ],
+                        troops: [],
+                    },
+                    {
+                        tick: 201, nativeTick: 300, worldRecorded: true,
+                        buildings: [[1, 1, 20, 31], [1, 19, 50, 20]],
+                        buildingStates: [
+                            [1, 1, 20, 31, 101, 100, 0, 0, 0, 100, 9001, -1],
+                            [1, 19, 50, 20, 102, 100, 0, 0, 0, 100, 9002, -1],
+                        ],
+                        troops: [],
+                    },
+                    {
+                        tick: 301, nativeTick: 400, worldRecorded: true,
+                        buildings: [[1, 1, 20, 31], [1, 19, 50, 20]],
+                        buildingStates: [
+                            [1, 1, 20, 31, 101, 100, 0, 0, 0, 100, 9001, -1],
+                            [1, 19, 50, 20, 102, 100, 0, 0, 0, 100, 9002, -1],
+                        ],
+                        troops: [],
+                    },
+                ],
+            };
+            const envBand = createViewerEnv([bandRec]);
+            const stepBand = tick => { const s = envBand.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+            const hoverBand = (tx, ty) => {
+                const pt = envBand.tilePoint(tx, ty);
+                envBand.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            };
+            const clickBand = (tx, ty) => {
+                const pt = envBand.tilePoint(tx, ty);
+                envBand.canvas.dispatchEvent({ type: 'click', clientX: pt.clientX, clientY: pt.clientY });
+            };
+            const hovelBandCenter = envBand.tilePoint(21.5, 32.5);
+            const hovelRow31Center = envBand.tilePoint(21.5, 31);
+            for (const tick of [200, 300, 400]) {
+                stepBand(tick);
+                const draws = envBand.ctx.ops.filter(o => o.op === 'fillPath');
+                assert.ok(draws.some(o => near(o.x, hovelBandCenter.px) && near(o.y, hovelBandCenter.py)),
+                    'Hovel straddling 16-row survey band must stay centered on (21.5, 32.5) at tick ' + tick);
+                assert.ok(!draws.some(o => near(o.x, hovelRow31Center.px) && near(o.y, hovelRow31Center.py)),
+                    'Hovel must NOT collapse to row 31 center (21.5, 31) at tick ' + tick);
+                hoverBand(23, 34);
+                assert.match(envBand.tip.textContent, /Copper · Hovel · Built/,
+                    'bottom-right tile (23, 34) must hover-match Copper Hovel at tick ' + tick);
+                clickBand(23, 34);
+                assert.match(envBand.ensure('site-name').textContent, /^Hovel/,
+                    'clicking (23, 34) must select Copper Hovel at tick ' + tick);
+                assert.ok([...envBand.ensure('entity-picker').options].some(o => /Hovel · Copper/.test(o.textContent)),
+                    'inspectTile at (23, 34) must list Copper Hovel at tick ' + tick);
+            }
+            // Granary at (50,20): at tick 300 row 23 is still unsurveyed since builtTick 200 -> preserved (52, 21.5);
+            // at tick 400 coverage confirms row 23 clear -> shrinks cleanly to observed 5x3 (52, 21).
+            stepBand(300);
+            const granPartial = envBand.tilePoint(52, 21.5);
+            assert.ok(envBand.ctx.ops.filter(o => o.op === 'fillPath').some(o => near(o.x, granPartial.px) && near(o.y, granPartial.py)),
+                'Granary with unsurveyed row 23 must preserve expected y=23 until surveyed');
+            hoverBand(52, 23);
+            assert.match(envBand.tip.textContent, /Copper · Granary · Built/);
+            stepBand(400);
+            const granCleared = envBand.tilePoint(52, 21);
+            assert.ok(envBand.ctx.ops.filter(o => o.op === 'fillPath').some(o => near(o.x, granCleared.px) && near(o.y, granCleared.py)),
+                'Granary must honor deduplicated coverage-only clear on row 23 -> observed 5x3 center (52, 21)');
+            hoverBand(52, 23);
+            assert.doesNotMatch(envBand.tip.textContent, /Granary/,
+                'explicitly cleared row 23 must no longer hit Granary');
+            envBand.dispose();
+
+            // 1B. Partial survey without prior rows: 4x4 Copper Hovel at (20,31) has only row 31 surveyed at tick 100,
+            // and rows 32..34 arrive in the next band at tick 200.
+            const partialBandRec = {
+                schemaVersion: 3, matchId: 'partial-band-only', map: 'Plains', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 101, nativeTick: 200,
+                mapInfo: { width: 100, height: 100, loadedSize: 100, playableRows },
+                scores: [{ seat: 1, name: 'Copper' }],
+                terrain: {
+                    legend: { '0': 'Open ground', '6': 'Building footprint' },
+                    runs: [
+                        [100, 31, 20, 24, 6, 8, 101],
+                        ...rectRuns(200, 101, 20, 32, 4, 3),
+                    ],
+                },
+                constructionChanges: [[1, 1, 'built', 1, 20, 31]],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 1, 20, 31]], buildingStates: [[1, 1, 20, 31, 101, 100, 0, 0, 0, 100, 9011, -1]], troops: [] },
+                    { tick: 101, nativeTick: 200, worldRecorded: true, buildings: [[1, 1, 20, 31]], buildingStates: [[1, 1, 20, 31, 101, 100, 0, 0, 0, 100, 9011, -1]], troops: [] },
+                ],
+            };
+            const envPB = createViewerEnv([partialBandRec]);
+            const pbCenter = envPB.tilePoint(21.5, 32.5);
+            for (const tick of [100, 200]) {
+                const s = envPB.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' });
+                assert.ok(envPB.ctx.ops.filter(o => o.op === 'fillPath').some(o => near(o.x, pbCenter.px) && near(o.y, pbCenter.py)),
+                    '4x4 Hovel with only row 31 surveyed must remain centered at (21.5, 32.5) at tick ' + tick);
+                const pt = envPB.tilePoint(23, 34);
+                envPB.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+                assert.match(envPB.tip.textContent, /Copper · Hovel · Built/);
+                envPB.canvas.dispatchEvent({ type: 'click', clientX: pt.clientX, clientY: pt.clientY });
+                assert.match(envPB.ensure('site-name').textContent, /^Hovel/);
+            }
+            envPB.dispose();
+
+            // 2. Adjacent native-slot reuse across adjoining survey bands AND directly touching reuse:
+            //    - Slot 301 at (30,28) (y=28..31) surveyed at tick 100, lost at tick 200; replacement
+            //      with different serial built at (30,32) (y=32..35) at tick 200; band 32..47 refreshes
+            //      y=32..35 at tick 300 while y=28..31 stays stale tick-100 slot 301.
+            //    - Slot 200 at (70,70) (y=70..73) surveyed at tick 100, lost at tick 200; replacement
+            //      built directly adjacent at (70,74) (y=74..77) and surveyed at tick 200.
+            const adjRec = {
+                schemaVersion: 3, matchId: 'adjacent-slot-reuse', map: 'Plains', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 201, nativeTick: 300,
+                mapInfo: { width: 100, height: 100, loadedSize: 100, playableRows },
+                scores: [{ seat: 1, name: 'Copper' }],
+                terrain: {
+                    legend: { '0': 'Open ground', '6': 'Building footprint' },
+                    runs: [
+                        ...rectRuns(100, 301, 30, 28, 4, 4),
+                        ...rectRuns(300, 301, 30, 32, 4, 4),
+                        ...rectRuns(100, 200, 70, 70, 4, 4),
+                        ...rectRuns(200, 200, 70, 74, 4, 4),
+                    ],
+                },
+                constructionChanges: [
+                    [1, 1, 'built', 1, 30, 28],
+                    [101, 1, 'lost', 1, 30, 28],
+                    [101, 1, 'built', 1, 30, 32],
+                    [1, 1, 'built', 1, 70, 70],
+                    [101, 1, 'lost', 1, 70, 70],
+                    [101, 1, 'built', 1, 70, 74],
+                ],
+                frames: [
+                    {
+                        tick: 1, nativeTick: 100, worldRecorded: true,
+                        buildings: [[1, 1, 30, 28], [1, 1, 70, 70]],
+                        buildingStates: [
+                            [1, 1, 30, 28, 301, 100, 0, 0, 0, 100, 9101, -1],
+                            [1, 1, 70, 70, 200, 100, 0, 0, 0, 100, 9201, -1],
+                        ],
+                        troops: [],
+                    },
+                    {
+                        tick: 101, nativeTick: 200, worldRecorded: true,
+                        buildings: [[1, 1, 30, 32], [1, 1, 70, 74]],
+                        buildingStates: [
+                            [1, 1, 30, 32, 301, 100, 0, 0, 0, 100, 9102, -1],
+                            [1, 1, 70, 74, 200, 100, 0, 0, 0, 100, 9202, -1],
+                        ],
+                        troops: [],
+                    },
+                    {
+                        tick: 201, nativeTick: 300, worldRecorded: true,
+                        buildings: [[1, 1, 30, 32], [1, 1, 70, 74]],
+                        buildingStates: [
+                            [1, 1, 30, 32, 301, 100, 0, 0, 0, 100, 9102, -1],
+                            [1, 1, 70, 74, 200, 100, 0, 0, 0, 100, 9202, -1],
+                        ],
+                        troops: [],
+                    },
+                ],
+            };
+            const envAdj = createViewerEnv([adjRec]);
+            const stepAdj = tick => { const s = envAdj.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+            const hoverAdj = (tx, ty) => {
+                const pt = envAdj.tilePoint(tx, ty);
+                envAdj.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            };
+            const repl301Center = envAdj.tilePoint(31.5, 33.5);
+            const merged301Bad = envAdj.tilePoint(31.5, 31.5);
+            const old301Center = envAdj.tilePoint(31.5, 29.5);
+            const repl200Center = envAdj.tilePoint(71.5, 75.5);
+            const merged200Bad = envAdj.tilePoint(71.5, 73.5);
+            for (const tick of [200, 300]) {
+                stepAdj(tick);
+                const draws = envAdj.ctx.ops.filter(o => o.op === 'fillPath');
+                assert.ok(draws.some(o => near(o.x, repl301Center.px) && near(o.y, repl301Center.py)),
+                    'adjacent slot-301 replacement must center at (31.5, 33.5) at tick ' + tick);
+                assert.ok(!draws.some(o => near(o.x, merged301Bad.px) && near(o.y, merged301Bad.py)),
+                    'adjacent slot-301 replacement must NOT merge with stale y=28..31 into 4x8 center (31.5, 31.5) at tick ' + tick);
+                assert.ok(!draws.some(o => near(o.x, old301Center.px) && near(o.y, old301Center.py)),
+                    'adjacent slot-301 replacement must NOT attach to old y=28..31 center (31.5, 29.5) at tick ' + tick);
+                assert.ok(draws.some(o => near(o.x, repl200Center.px) && near(o.y, repl200Center.py)),
+                    'adjacent slot-200 replacement at (70,74) must center at (71.5, 75.5) at tick ' + tick);
+                assert.ok(!draws.some(o => near(o.x, merged200Bad.px) && near(o.y, merged200Bad.py)),
+                    'adjacent slot-200 replacement must NOT merge with stale y=70..73 at tick ' + tick);
+                hoverAdj(33, 35);
+                assert.match(envAdj.tip.textContent, /Copper · Hovel · Built/,
+                    'replacement tile (33, 35) must identify Copper Hovel at tick ' + tick);
+                hoverAdj(33, 28);
+                assert.doesNotMatch(envAdj.tip.textContent, /Hovel/,
+                    'stale old tile (33, 28) must NOT identify replacement or lost Hovel with losses off at tick ' + tick);
+            }
+            envAdj.dispose();
+
+            // 3. Same-origin replacement with deferred terrain refresh:
+            //    - (20,20): Copper 4x4 Hovel (id=101, serial=9001) at tick 100 -> lost at tick 200,
+            //      replaced by Terra 4x4 Granary (id=102, serial=9002) at (20,20) with no terrain refresh.
+            //    - (50,50): Copper 4x4 Hovel (id=105, serial=9051) at tick 100 -> lost & rebuilt at (50,50)
+            //      as Copper 4x4 Hovel (id=106, serial=9052) at tick 200 with no terrain refresh.
+            const replRec = {
+                schemaVersion: 3, matchId: 'same-origin-replace', map: 'Plains', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 101, nativeTick: 200,
+                mapInfo: { width: 100, height: 100, loadedSize: 100, playableRows },
+                scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Terra' }],
+                terrain: {
+                    legend: { '0': 'Open ground', '6': 'Building footprint' },
+                    runs: [
+                        ...rectRuns(100, 101, 20, 20, 4, 4),
+                        ...rectRuns(100, 105, 50, 50, 4, 4),
+                    ],
+                },
+                constructionChanges: [
+                    [1, 1, 'built', 1, 20, 20],
+                    [101, 1, 'lost', 1, 20, 20],
+                    [101, 2, 'built', 19, 20, 20],
+                    [1, 1, 'built', 1, 50, 50],
+                    [101, 1, 'lost', 1, 50, 50],
+                    [101, 1, 'built', 1, 50, 50],
+                ],
+                frames: [
+                    {
+                        tick: 1, nativeTick: 100, worldRecorded: true,
+                        buildings: [[1, 1, 20, 20], [1, 1, 50, 50]],
+                        buildingStates: [
+                            [1, 1, 20, 20, 101, 100, 0, 0, 0, 100, 9001, -1],
+                            [1, 1, 50, 50, 105, 100, 0, 0, 0, 100, 9051, -1],
+                        ],
+                        troops: [],
+                    },
+                    {
+                        tick: 101, nativeTick: 200, worldRecorded: true,
+                        buildings: [[2, 19, 20, 20], [1, 1, 50, 50]],
+                        buildingStates: [
+                            [2, 19, 20, 20, 102, 100, 0, 0, 0, 100, 9002, -1],
+                            [1, 1, 50, 50, 106, 100, 0, 0, 0, 100, 9052, -1],
+                        ],
+                        troops: [],
+                    },
+                ],
+            };
+            const envRepl = createViewerEnv([replRec]);
+            const hoverRepl = (tx, ty) => {
+                const pt = envRepl.tilePoint(tx, ty);
+                envRepl.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            };
+            const clickRepl = (tx, ty) => {
+                const pt = envRepl.tilePoint(tx, ty);
+                envRepl.canvas.dispatchEvent({ type: 'click', clientX: pt.clientX, clientY: pt.clientY });
+            };
+            envRepl.ensure('show-losses').checked = false;
+            const rScrub = envRepl.ensure('scrub');
+            rScrub.value = '200';
+            rScrub.dispatchEvent({ type: 'input' });
+
+            // With losses disabled: hovering and clicking (23, 23) must resolve to Terra's Granary, NOT Copper's lost Hovel.
+            hoverRepl(23, 23);
+            assert.match(envRepl.tip.textContent, /^Tile 23, 23 · Building footprint\nTerra · Granary · Built/);
+            assert.doesNotMatch(envRepl.tip.textContent, /Copper · Hovel/);
+            clickRepl(23, 23);
+            assert.match(envRepl.ensure('site-name').textContent, /^Granary/,
+                'clicking (23, 23) must select Terra Granary, not stale Copper Hovel');
+            const picker = envRepl.ensure('entity-picker');
+            assert.match(picker.options.find(o => o.value === picker.value)?.textContent || '', /Granary · Terra/,
+                'entity-picker must default to current occupant Granary · Terra');
+            const priorOpt = picker.options.find(o => /Hovel · Copper.*prior survey/.test(o.textContent));
+            assert.ok(priorOpt, 'historical terrain survey evidence for Copper Hovel must remain available in entity-picker');
+            picker.value = priorOpt.value;
+            picker.dispatchEvent({ type: 'change' });
+            assert.match(envRepl.ensure('entity-detail').textContent, /Native structure #101.*no longer standing/);
+
+            // With losses enabled: Terra's built Granary still beats Copper's lost Hovel on hover & click.
+            envRepl.ensure('show-losses').checked = true;
+            envRepl.ensure('show-losses').dispatchEvent({ type: 'change' });
+            hoverRepl(23, 23);
+            assert.match(envRepl.tip.textContent, /^Tile 23, 23 · Building footprint\nTerra · Granary · Built/);
+            clickRepl(23, 23);
+            assert.match(envRepl.ensure('site-name').textContent, /^Granary/);
+
+            // Same-owner same-kind rebuild at (50, 50) with deferred terrain: selects current rebuilt Hovel
+            // and retains prior survey evidence for superseded instance #105.
+            envRepl.ensure('show-losses').checked = false;
+            envRepl.ensure('show-losses').dispatchEvent({ type: 'change' });
+            hoverRepl(53, 53);
+            assert.match(envRepl.tip.textContent, /^Tile 53, 53 · Building footprint\nCopper · Hovel · Built/);
+            clickRepl(53, 53);
+            assert.match(envRepl.ensure('site-name').textContent, /^Hovel/);
+            assert.equal(picker.value, '1/1/50/50/50/50');
+            const supersededOpt = picker.options.find(o => /Hovel · Copper.*prior survey/.test(o.textContent));
+            assert.ok(supersededOpt, 'prior survey evidence must remain available when same-origin site was rebuilt');
+            picker.value = supersededOpt.value;
+            picker.dispatchEvent({ type: 'change' });
+            assert.match(envRepl.ensure('entity-detail').textContent, /Native structure #105.*superseded/);
+            envRepl.dispose();
         """)
