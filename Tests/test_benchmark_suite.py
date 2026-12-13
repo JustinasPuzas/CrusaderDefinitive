@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -13,11 +14,12 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -2154,6 +2156,899 @@ internal static class BenchmarkEventTrackerSelfTest
             slot.compile(command)
             completed = slot.run([str(exe)], cwd=slot.work, timeout=30)
             self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+
+
+class PosixWineAndRemoteOffloadTests(BenchmarkSuiteTestBase):
+    def _make_linux_direct_data_environment(self) -> tuple[Path, Path, Path]:
+        """Create a direct Linux Data directory layout (~/.local/share/crushader-verification/Data)."""
+        data = self.root / "Data"
+        maps_dir = data / "StreamingAssets/Maps"
+        managed_dir = data / "Managed"
+        native_dll = data / "Plugins/x86_64/CrusaderDE.dll"
+        maps_dir.mkdir(parents=True, exist_ok=True)
+        managed_dir.mkdir(parents=True, exist_ok=True)
+        native_dll.parent.mkdir(parents=True, exist_ok=True)
+        native_dll.write_bytes(b"native-de-282")
+        for dll in MANAGED:
+            (managed_dir / f"{dll}.dll").write_bytes(b"MZ-fake")
+
+        canonical_maps = {
+            "Crater Lake": 8,
+            "Wide_Open_Plain": 7,
+            "Bow Ridge": 2,
+            "The Ford Across the River": 2,
+            "Border Patrol": 4,
+            "MP-Two Falls": 4,
+        }
+        for stem, max_p in canonical_maps.items():
+            (maps_dir / f"{stem}.map").write_bytes(make_map_bytes(f"{stem}.map", map_type=1, max_players=max_p))
+
+        profile = self.root / "profile"
+        (profile / "Maps").mkdir(parents=True, exist_ok=True)
+
+        _win_game, _win_profile, lords = make_fake_environment(self.root / "lords-src")
+        return data, profile, lords
+
+    def _clean_auditor(self, game: Path, profile: Path) -> bs.HostAuditor:
+        return bs.HostAuditor(
+            install_root=game,
+            local_low_root=profile.parent.parent if profile.parent.parent.exists() else profile,
+            captain_root=self.root / "empty-captain",
+            hkcu_snapshot_fn=lambda _sub: {},
+            process_snapshot_fn=lambda: (),
+        )
+
+    def test_prebuilt_runner_sha256_verification_pass_tamper_reject_and_build_only(self):
+        game, profile, lords = make_fake_environment(self.root)
+        prebuilt = self.root / "prebuilt/BenchmarkMatch.exe"
+        prebuilt.parent.mkdir(parents=True)
+        payload_bytes = b"MZ-prebuilt-benchmark-runner-v1"
+        prebuilt.write_bytes(payload_bytes)
+        good_sha = hashlib.sha256(payload_bytes).hexdigest()
+        wrong_sha = hashlib.sha256(b"MZ-tampered-runner").hexdigest()
+
+        # Direct verification passes (including uppercase + surrounding whitespace) and rejects tamper/malformed/missing.
+        resolved, actual = bs.verify_prebuilt_runner(prebuilt, good_sha)
+        self.assertEqual(resolved, prebuilt.resolve())
+        self.assertEqual(actual, good_sha)
+        self.assertEqual(bs.verify_prebuilt_runner(prebuilt, "  " + good_sha.upper() + " ")[1], good_sha)
+
+        with self.assertRaisesRegex(bs.PrebuiltRunnerError, "SHA-256 mismatch"):
+            bs.verify_prebuilt_runner(prebuilt, wrong_sha)
+        for bad_hash in ("", "   ", "abc123", "z" * 64, good_sha + "f"):
+            with self.subTest(bad_hash=bad_hash), self.assertRaises(bs.PrebuiltRunnerError):
+                bs.verify_prebuilt_runner(prebuilt, bad_hash)
+        with self.assertRaises(FileNotFoundError):
+            bs.verify_prebuilt_runner(self.root / "does-not-exist.exe", good_sha)
+
+        # --runner-sha256 without --prebuilt-runner fails closed.
+        with self.assertRaises(bs.PrebuiltRunnerError):
+            bs.run_suite(
+                scenario_filters=["crater_lake_1v1"],
+                work_dir=self.root / "no-runner",
+                game=game,
+                profile=profile,
+                lords_root=lords,
+                runner_sha256=good_sha,
+            )
+
+        # Tampered --prebuilt-runner fails closed BEFORE HostAuditor.capture(), compiler, or worker runs.
+        audit_calls = 0
+
+        class CountingAuditor(bs.HostAuditor):
+            def capture(self):
+                nonlocal audit_calls
+                audit_calls += 1
+                return super().capture()
+
+        auditor = CountingAuditor(
+            install_root=game,
+            local_low_root=profile.parent.parent,
+            captain_root=self.root / "empty-captain",
+            hkcu_snapshot_fn=lambda _sub: {},
+            process_snapshot_fn=lambda: (),
+        )
+        with self.assertRaisesRegex(bs.PrebuiltRunnerError, "SHA-256 mismatch"):
+            bs.run_suite(
+                scenario_filters=["crater_lake_1v1"],
+                work_dir=self.root / "tampered-run",
+                game=game,
+                profile=profile,
+                lords_root=lords,
+                prebuilt_runner=prebuilt,
+                runner_sha256=wrong_sha,
+                auditor=auditor,
+            )
+        self.assertEqual(audit_calls, 0)
+
+        # Valid --prebuilt-runner + --runner-sha256 stages verified bytes and skips compiler_fn completely.
+        seen_runner = {}
+
+        def fake_worker(resolved_sc, *, work_root, data_dir, runner_exe, lockstep, record_replay, timeout):
+            seen_runner["path"] = runner_exe
+            seen_runner["bytes"] = Path(runner_exe).read_bytes()
+            sc_dir = work_root / "scenarios" / resolved_sc.spec.id
+            sc_dir.mkdir(parents=True, exist_ok=True)
+            log_path = sc_dir / "runner.log"
+            log_path.write_text("ok\n", encoding="utf-8")
+            report_path = sc_dir / "report.json"
+            report_path.write_text(
+                json.dumps(make_benchmark_report(resolved_sc.spec.id, map_name=resolved_sc.map_path.stem)),
+                encoding="utf-8",
+            )
+            return 0, report_path, log_path, 0.1
+
+        summary = bs.run_suite(
+            scenario_filters=["crater_lake_1v1"],
+            work_dir=self.root / "prebuilt-ok",
+            game=game,
+            profile=profile,
+            lords_root=lords,
+            prebuilt_runner=prebuilt,
+            runner_sha256=good_sha,
+            available_ram_fn=lambda: 10 * 1024 ** 3,
+            verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("compiler must not run")),
+            worker_runner_fn=fake_worker,
+            auditor=self._clean_auditor(game, profile),
+        )
+        self.assertTrue(summary["passed"], summary)
+        self.assertEqual(summary["prebuiltRunnerSha256"], good_sha)
+        self.assertEqual(seen_runner["bytes"], payload_bytes)
+        self.assertEqual(Path(seen_runner["path"]).name, "BenchmarkMatch.exe")
+
+        # --build-only compiles once, records runnerPath + runnerSha256, and runs zero scenarios.
+        build_work = self.root / "build-only-work"
+
+        def fake_compile(_data, stage, *, slot, lockstep=False):
+            exe = stage / "BenchmarkMatch.exe"
+            exe.write_bytes(payload_bytes)
+            return exe
+
+        build_res = bs.run_suite(
+            work_dir=build_work,
+            game=game,
+            profile=profile,
+            lords_root=lords,
+            lockstep=True,
+            build_only=True,
+            verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=fake_compile,
+            worker_runner_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("worker must not run")),
+        )
+        self.assertTrue(build_res["passed"])
+        self.assertTrue(build_res["buildOnly"])
+        self.assertEqual(build_res["runnerSha256"], good_sha)
+        self.assertTrue((build_work / "build-manifest.json").is_file())
+
+        # POSIX live run without --prebuilt-runner fails closed.
+        with patch.object(bs.os, "name", "posix"):
+            with self.assertRaisesRegex(bs.PrebuiltRunnerError, "--prebuilt-runner"):
+                bs.run_suite(
+                    scenario_filters=["crater_lake_1v1"],
+                    work_dir=self.root / "posix-missing-prebuilt",
+                    game=game,
+                    profile=profile,
+                    lords_root=lords,
+                )
+
+    def test_posix_request_json_z_drive_translation_and_lc_all_utf8(self):
+        data_dir, profile, lords = self._make_linux_direct_data_environment()
+        headless_root = self.root / "posix-headless"
+        headless_root.mkdir()
+        prefix_template = self.root / "wine-template"
+        (prefix_template / "dosdevices").mkdir(parents=True)
+        (prefix_template / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+
+        resolved = bs.validate_manifest(
+            bs.filter_scenarios(bs.CANONICAL_SCENARIOS, ["crater_lake_1v1"]),
+            game=data_dir,
+            profile=profile,
+            lords_root=lords,
+        )[0]
+
+        # Direct build_scenario_request_payload check for wine_paths=True vs False.
+        report_file = headless_root / "scenarios/crater_lake_1v1/report.json"
+        wine_req = bs.build_scenario_request_payload(
+            resolved, report_path=report_file, lockstep=True, record_replay=True, wine_paths=True,
+        )
+        self.assertTrue(wine_req["mapPath"].startswith("Z:\\") and "/" not in wine_req["mapPath"])
+        self.assertTrue(wine_req["reportPath"].startswith("Z:\\") and "/" not in wine_req["reportPath"])
+        for seat in wine_req["seats"]:
+            if "profilePath" in seat:
+                self.assertTrue(seat["profilePath"].startswith("Z:\\") and "/" not in seat["profilePath"])
+            if "castlePath" in seat:
+                self.assertTrue(seat["castlePath"].startswith("Z:\\") and "/" not in seat["castlePath"])
+
+        win_req = bs.build_scenario_request_payload(
+            resolved, report_path=report_file, lockstep=True, record_replay=True, wine_paths=False,
+        )
+        self.assertEqual(win_req["mapPath"], str(resolved.map_path))
+        self.assertEqual(win_req["reportPath"], str(report_file))
+
+        # Full run_scenario_worker under mocked POSIX: translates CLI args + request.json and sets LC_ALL=C.UTF-8.
+        captured = {}
+        real_realpath = os.path.realpath
+
+        def fake_realpath(path, **kwargs):
+            text = os.fspath(path)
+            if text.replace("\\", "/").endswith("/dosdevices/z:"):
+                return "/"
+            return real_realpath(path, **kwargs)
+
+        def fake_slot_run(slot, command, *, timeout, cwd=None, stdout=None, stderr=None):
+            captured["command"] = list(command)
+            captured["env"] = dict(slot.env)
+            captured["isolate"] = slot._isolate_wineprefix
+            captured["request_on_disk"] = json.loads((slot.work / "request.json").read_text(encoding="utf-8"))
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {
+                    "CRUSADER_HEADLESS_ROOT": str(headless_root),
+                    "CRUSADER_WINEPREFIX_TEMPLATE": str(prefix_template),
+                }, clear=True), \
+                patch.object(headless.os.path, "realpath", side_effect=fake_realpath), \
+                patch.object(headless.Slot, "run", fake_slot_run):
+            rc, report_path, log_path, _elapsed = bs.run_scenario_worker(
+                resolved,
+                work_root=headless_root / "run-1",
+                data_dir=data_dir,
+                runner_exe=headless_root / "BenchmarkMatch.exe",
+                lockstep=True,
+                record_replay=False,
+                timeout=120,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(captured["isolate"])
+        self.assertEqual(captured["env"]["LC_ALL"], "C.UTF-8")
+        self.assertTrue(captured["command"][1].startswith("Z:\\") and "/" not in captured["command"][1])
+        self.assertTrue(captured["command"][2].startswith("Z:\\") and captured["command"][2].endswith(r"\request.json"))
+        req_disk = captured["request_on_disk"]
+        self.assertTrue(req_disk["mapPath"].startswith("Z:\\") and "/" not in req_disk["mapPath"])
+        self.assertTrue(req_disk["reportPath"].startswith("Z:\\") and "/" not in req_disk["reportPath"])
+        custom_seat = next(s for s in req_disk["seats"] if s["kind"] == "custom")
+        self.assertTrue(custom_seat["profilePath"].startswith("Z:\\") and "/" not in custom_seat["profilePath"])
+        self.assertTrue(custom_seat["castlePath"].startswith("Z:\\") and "/" not in custom_seat["castlePath"])
+        self.assertTrue(log_path.is_file())
+        self.assertEqual(report_path.name, "report.json")
+
+    def test_posix_proc_audit_temp_dir_and_linux_wine_metadata(self):
+        fake_proc = self.root / "proc"
+        fake_tmp = self.root / "tmp"
+        fake_data = self.root / "data"
+        for d in (fake_proc, fake_tmp, fake_data):
+            d.mkdir(parents=True)
+        (fake_data / "CrusaderDE.dll").write_bytes(b"v1")
+
+        def add_proc(pid: int, comm: str, cmdline: bytes) -> Path:
+            pdir = fake_proc / str(pid)
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "comm").write_text(comm + "\n", encoding="utf-8")
+            (pdir / "cmdline").write_bytes(cmdline)
+            return pdir
+
+        # Benign host processes that mention BenchmarkMatch.exe or wine64 only as CLI args must NOT trigger false positives.
+        add_proc(1001, "python3", b"python3\x00Tools/benchmark_suite.py\x00--prebuilt-runner\x00/opt/BenchmarkMatch.exe\x00")
+        add_proc(1002, "bash", b"bash\x00-c\x00wine64 /opt/Captain.exe\x00")
+        add_proc(1003, "sshd", b"/usr/sbin/sshd\x00-D\x00")
+
+        self.assertEqual(bs.snapshot_posix_watched_processes(proc_root=fake_proc), ())
+
+        # Clean linux-wine audit skips Windows HKCU/Toolhelp32 probes and records explicit platform metadata.
+        auditor = bs.HostAuditor(
+            install_root=fake_data,
+            temp_root=fake_tmp,
+            platform="linux-wine",
+            proc_root=fake_proc,
+        )
+        with patch.object(bs, "snapshot_hkcu_tree", side_effect=AssertionError("HKCU must be skipped on linux-wine")):
+            before = auditor.capture()
+            after_clean = auditor.capture()
+        clean = auditor.compare(before, after_clean)
+        self.assertTrue(clean["passed"])
+        self.assertEqual(clean["platform"], "linux-wine")
+        self.assertTrue(clean["hkcu"]["skipped"])
+        self.assertTrue(clean["hkcu"]["clean"])
+        self.assertIsNone(clean["targets"]["hkcu"])
+        self.assertEqual(clean["processes"]["probe"], "procfs")
+        self.assertEqual(clean["processes"]["strayCount"], 0)
+        self.assertTrue(clean["tempDir"]["clean"])
+
+        # Stray wine64/wineserver/BenchmarkMatch.exe processes + dirty temp file fail the linux-wine audit.
+        add_proc(4201, "wineserver", b"/usr/lib/x86_64-linux-gnu/wine/wineserver\x00")
+        add_proc(4202, "wine64", b"/usr/bin/wine64\x00/home/ubuntu/Captain.exe\x00")
+        add_proc(4203, "BenchmarkMatch.", b"Z:\\home\\ubuntu\\BenchmarkMatch.exe\x00Z:\\data\x00")
+        (fake_tmp / "wine-stray.tmp").write_text("leftover", encoding="utf-8")
+
+        detected = bs.snapshot_posix_watched_processes(proc_root=fake_proc)
+        self.assertEqual(detected, ((4201, "wineserver"), (4202, "Captain.exe"), (4203, "BenchmarkMatch.exe")))
+
+        after_dirty = auditor.capture()
+        dirty = auditor.compare(before, after_dirty)
+        self.assertFalse(dirty["passed"])
+        self.assertEqual(dirty["platform"], "linux-wine")
+        self.assertFalse(dirty["tempDir"]["clean"])
+        self.assertIn("wine-stray.tmp", dirty["tempDir"]["added"])
+        self.assertFalse(dirty["processes"]["clean"])
+        self.assertEqual(dirty["processes"]["strayCount"], 3)
+        self.assertEqual(dirty["processes"]["residualCount"], 3)
+
+        # Even if a stray wineserver was already present before capture, linux-wine audit still fails zero-stray check.
+        after_still_stray = auditor.capture()
+        still_dirty = auditor.compare(after_dirty, after_still_stray)
+        self.assertFalse(still_dirty["passed"])
+        self.assertFalse(still_dirty["processes"]["clean"])
+        self.assertEqual(still_dirty["processes"]["strayCount"], 3)
+
+        # Markdown renders linux-wine platform metadata, Temp Dir row, and skipped HKCU cleanly.
+        slot_plan = bs.compute_slot_plan(None, 8 * 1024 ** 3, 2, cpu_cores=4, posix_mode=True)
+        md = bs.render_suite_report_markdown(bs.aggregate_suite_summary(
+            scenario_results=[],
+            slot_plan=slot_plan,
+            work_dir=self.root / "w",
+            game=fake_data,
+            lockstep=True,
+            dry_run=True,
+            publish_replays=False,
+            suite_wall_clock_seconds=0.1,
+            host_audit=dirty,
+        ))
+        self.assertIn("platform: linux-wine", md)
+        self.assertIn("skipped (linux-wine)", md)
+        self.assertIn("Temp Dir", md)
+        self.assertIn("wineserver", md)
+
+    def test_posix_slot_caps_for_1v1_2v2_and_per_slot_isolated_wineprefix(self):
+        gib = 1024 ** 3
+
+        # /proc/cpuinfo parser accurately counts physical cores on hyperthreaded MSI GE72 (4C/8T) and 2C/4T hosts.
+        cpuinfo_ge72 = self.root / "cpuinfo-ge72"
+        stanzas_4c8t = []
+        for idx in range(8):
+            stanzas_4c8t.append(f"processor\t: {idx}\nphysical id\t: 0\ncore id\t\t: {idx % 4}\n")
+        cpuinfo_ge72.write_text("\n".join(stanzas_4c8t), encoding="ascii")
+        self.assertEqual(bs.detect_posix_cpu_cores(cpuinfo_ge72), 4)
+
+        cpuinfo_2c4t = self.root / "cpuinfo-2c4t"
+        stanzas_2c4t = []
+        for idx in range(4):
+            stanzas_2c4t.append(f"processor\t: {idx}\nphysical id\t: 0\ncore id\t\t: {idx % 2}\n")
+        cpuinfo_2c4t.write_text("\n".join(stanzas_2c4t), encoding="ascii")
+        self.assertEqual(bs.detect_posix_cpu_cores(cpuinfo_2c4t), 2)
+
+        # POSIX slot caps: 4C (MSI GE72) -> 3 for 1v1, 2 for 2v2; 2C -> 2 for 1v1, 1 for 2v2.
+        p_4c_1v1 = bs.compute_slot_plan(4, 11 * gib, 6, cpu_cores=4, has_multi_frontier=False, posix_mode=True)
+        self.assertEqual(p_4c_1v1.cpu_cores, 4)
+        self.assertEqual(p_4c_1v1.cpu_cap, 3)
+        self.assertEqual(p_4c_1v1.effective, 3)
+        self.assertEqual(p_4c_1v1.to_dict()["cpuCapSlots"], 3)
+
+        p_4c_2v2 = bs.compute_slot_plan(4, 11 * gib, 6, cpu_cores=4, has_multi_frontier=True, posix_mode=True)
+        self.assertEqual(p_4c_2v2.cpu_cap, 2)
+        self.assertEqual(p_4c_2v2.effective, 2)
+
+        p_2c_1v1 = bs.compute_slot_plan(4, 10 * gib, 6, cpu_cores=2, has_multi_frontier=False, posix_mode=True)
+        self.assertEqual(p_2c_1v1.cpu_cap, 2)
+        self.assertEqual(p_2c_1v1.effective, 2)
+
+        p_2c_2v2 = bs.compute_slot_plan(4, 10 * gib, 6, cpu_cores=2, has_multi_frontier=True, posix_mode=True)
+        self.assertEqual(p_2c_2v2.cpu_cap, 1)
+        self.assertEqual(p_2c_2v2.effective, 1)
+
+        # Below 2.5 GiB floor still raises InsufficientMemoryError on POSIX.
+        with self.assertRaises(bs.InsufficientMemoryError):
+            bs.compute_slot_plan(None, headless.RAM_FLOOR - 1, 2, cpu_cores=4, posix_mode=True)
+
+        # Windows mode preserves exact 4-slot cap and omits POSIX-only keys from to_dict().
+        p_win = bs.compute_slot_plan(None, 16 * gib, 6, posix_mode=False)
+        self.assertEqual(p_win.effective, 4)
+        self.assertNotIn("cpuCapSlots", p_win.to_dict())
+        self.assertNotIn("cpuCores", p_win.to_dict())
+
+        # Concurrent run_suite under POSIX gives each slot its own isolated WINEPREFIX (never sharing one wineserver).
+        data_dir, profile, lords = self._make_linux_direct_data_environment()
+        headless_root = self.root / "concurrent-posix-headless"
+        headless_root.mkdir()
+        template_prefix = self.root / "shared-prefix-template"
+        (template_prefix / "dosdevices").mkdir(parents=True)
+        (template_prefix / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+
+        prebuilt = self.root / "BenchmarkMatch.exe"
+        prebuilt.write_bytes(b"MZ-linux-runner")
+        prebuilt_sha = hashlib.sha256(b"MZ-linux-runner").hexdigest()
+
+        real_realpath = os.path.realpath
+
+        def fake_realpath(path, **kwargs):
+            text = os.fspath(path)
+            if text.replace("\\", "/").endswith("/dosdevices/z:"):
+                return "/"
+            return real_realpath(path, **kwargs)
+
+        observed_prefixes: dict[str, str] = {}
+        observed_lock = threading.Lock()
+        ws_prefixes: list[str] = []
+
+        host_path = type(self.root)
+
+        def fake_popen(cmd, **kwargs):
+            env = kwargs["env"]
+            cwd = host_path(kwargs["cwd"])
+            req = json.loads((cwd / "request.json").read_text(encoding="utf-8"))
+            with observed_lock:
+                observed_prefixes[req["scenarioId"]] = env["WINEPREFIX"]
+            (cwd / "report.json").write_text(
+                json.dumps(make_benchmark_report(req["scenarioId"], map_name=req["mapName"], seed=req["seed"])),
+                encoding="utf-8",
+            )
+            proc = MagicMock()
+            proc.pid = 7000 + len(observed_prefixes)
+            proc.stdin = None
+            proc.stdout = None
+            proc.stderr = None
+            proc.communicate.return_value = ("", "")
+            proc.poll.return_value = 0
+            proc.returncode = 0
+            proc.wait.return_value = 0
+            return proc
+
+        def fake_ws_run(cmd, **kwargs):
+            with observed_lock:
+                ws_prefixes.append(kwargs["env"]["WINEPREFIX"])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        fake_proc_dir = self.root / "empty-proc"
+        fake_proc_dir.mkdir()
+        fake_tmp_dir = self.root / "clean-tmp"
+        fake_tmp_dir.mkdir()
+        fake_meminfo = self.root / "meminfo-ge72"
+        fake_meminfo.write_text(
+            "MemTotal:       11468800 kB\nMemAvailable:    8388608 kB\n",
+            encoding="ascii",
+        )
+        exec_paths = {"/usr/lib/x86_64-linux-gnu/wine/wineserver"}
+
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless, "PROC_MEMINFO", fake_meminfo), \
+                patch.dict(os.environ, {
+                    "CRUSADER_HEADLESS_ROOT": str(headless_root),
+                    "WINEPREFIX": str(template_prefix),
+                    "PATH": "/usr/bin",
+                }, clear=True), \
+                patch.object(headless.os.path, "realpath", side_effect=fake_realpath), \
+                patch.object(headless.os.path, "isfile", side_effect=lambda p: p in exec_paths), \
+                patch.object(headless.os, "access", side_effect=lambda p, m: p in exec_paths), \
+                patch.object(headless.shutil, "which", side_effect=lambda n: "/usr/bin/wine64" if n == "wine64" else None), \
+                patch.object(headless.subprocess, "Popen", side_effect=fake_popen), \
+                patch.object(headless.subprocess, "run", side_effect=fake_ws_run):
+            summary = bs.run_suite(
+                scenario_filters=["crater_lake_1v1", "open_desert_rush_1v1"],
+                requested_slots=2,
+                work_dir=headless_root / "suite-out",
+                game=data_dir,
+                profile=profile,
+                lords_root=lords,
+                lockstep=True,
+                prebuilt_runner=prebuilt,
+                runner_sha256=prebuilt_sha,
+                available_ram_fn=headless.available_bytes,
+                verify_engine_fn=lambda g: bs._resolve_data_dir(g),
+                auditor=bs.HostAuditor(
+                    install_root=data_dir,
+                    temp_root=fake_tmp_dir,
+                    platform="linux-wine",
+                    proc_root=fake_proc_dir,
+                ),
+                cpu_cores=4,
+            )
+
+        self.assertTrue(summary["passed"], summary)
+        self.assertEqual(summary["hostAudit"]["platform"], "linux-wine")
+        self.assertEqual(set(observed_prefixes.keys()), {"crater_lake_1v1", "open_desert_rush_1v1"})
+        p_a = observed_prefixes["crater_lake_1v1"]
+        p_b = observed_prefixes["open_desert_rush_1v1"]
+        self.assertNotEqual(p_a, p_b)
+        self.assertNotEqual(p_a, str(template_prefix))
+        self.assertNotEqual(p_b, str(template_prefix))
+        self.assertTrue((Path(p_a) / "system.reg").is_file())
+        self.assertTrue((Path(p_b) / "system.reg").is_file())
+        # Each private prefix had its own scoped wineserver -w exit wait.
+        self.assertEqual(set(ws_prefixes), {p_a, p_b})
+
+    def test_remote_ssh_offload_command_construction_dry_run_and_mocked_flow(self):
+        game, profile, lords = make_fake_environment(self.root)
+
+        # Input validation rejects unsafe SSH host / option injection / traversal remote paths.
+        for bad_host in ("", "-oProxyCommand=id", "msip;rm -rf /", "msip host", "user@host\n"):
+            with self.subTest(bad_host=bad_host), self.assertRaises(ValueError):
+                bs.validate_remote_host(bad_host)
+        for bad_path in ("", "relative/path", "~/../etc/passwd", "/tmp/../etc", r"C:\Windows", "/bad\x00path"):
+            with self.subTest(bad_path=bad_path), self.assertRaises(ValueError):
+                bs.validate_remote_posix_path(bad_path, label="--remote-data")
+        for bad_py in ("", "-c", "python3;id", "python 3"):
+            with self.subTest(bad_py=bad_py), self.assertRaises(ValueError):
+                bs.validate_remote_python(bad_py)
+
+        # Command construction enforces BatchMode=yes, StrictHostKeyChecking=yes, --prebuilt-runner, --runner-sha256, LC_ALL.
+        sample_sha = "a" * 64
+        cmds = bs.build_remote_offload_commands(
+            remote_host="msip",
+            remote_data="~/.local/share/crushader-verification/Data",
+            remote_work_root="~/.local/share/crushader-verification/headless",
+            remote_run_dir="~/.local/share/crushader-verification/headless/offload-test",
+            local_runner=self.root / "BenchmarkMatch.exe",
+            local_bundle=self.root / "offload-bundle.tar.gz",
+            local_work_dir=self.root / "local-out",
+            runner_sha256=sample_sha,
+            requested_slots=3,
+            lockstep=True,
+            publish_replays=True,
+            timeout=900,
+            remote_wineprefix="~/.local/share/crushader-verification/prefix",
+        )
+        for step_name in ("mkdir", "upload", "execute", "downloadSummary", "downloadReport", "downloadReplays"):
+            argv = cmds[step_name]
+            self.assertIn("BatchMode=yes", argv, step_name)
+            self.assertIn("StrictHostKeyChecking=yes", argv, step_name)
+            self.assertIn("--", argv, step_name)
+        self.assertIn("msip:.local/share/crushader-verification/headless/offload-test/", cmds["upload"])
+        exec_shell = cmds["execute"][-1]
+        self.assertIn("--prebuilt-runner", exec_shell)
+        self.assertIn(f"--runner-sha256 {sample_sha}", exec_shell)
+        self.assertIn("LC_ALL=C.UTF-8", exec_shell)
+        self.assertIn("CRUSADER_HEADLESS_ROOT=", exec_shell)
+        self.assertIn("CRUSADER_WINEPREFIX_TEMPLATE=", exec_shell)
+        self.assertIn("--lockstep", exec_shell)
+        self.assertIn("--publish-replays", exec_shell)
+        self.assertIn("--slots 3", exec_shell)
+        self.assertIn('"$HOME"/.local/share/crushader-verification/Data', exec_shell)
+        spaced_cmds = bs.build_remote_offload_commands(
+            remote_host="msip",
+            remote_data="~/My Verification Data",
+            remote_work_root="~/.local/share/crushader-verification/headless",
+            remote_run_dir="~/.local/share/crushader-verification/headless/offload-spaced",
+            local_runner=self.root / "BenchmarkMatch.exe",
+            local_bundle=self.root / "offload-bundle.tar.gz",
+            local_work_dir=self.root / "local-out",
+            runner_sha256=sample_sha,
+        )
+        self.assertIn('"$HOME"/\'My Verification Data\'', spaced_cmds["execute"][-1])
+
+        # Dry-run flow executes ZERO subprocesses and writes offload-plan.json on D:.
+        dry_work = self.root / "offload-dry"
+        plan = bs.run_remote_offload(
+            remote_host="msip",
+            remote_data="~/.local/share/crushader-verification/Data",
+            scenario_filters=["crater_lake_1v1", "allied_2v2_skirmish"],
+            requested_slots=2,
+            work_dir=dry_work,
+            lords_root=lords,
+            lockstep=True,
+            dry_run=True,
+            publish_replays=True,
+            command_runner_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no ssh/scp in dry-run")),
+        )
+        self.assertTrue(plan["passed"])
+        self.assertTrue(plan["dryRun"])
+        self.assertEqual(plan["remoteHost"], "msip")
+        self.assertEqual(plan["scenarioIds"], ["crater_lake_1v1", "allied_2v2_skirmish"])
+        self.assertIn("Tools/benchmark_suite.py", plan["bundleFiles"])
+        self.assertIn("Shared/headless.py", plan["bundleFiles"])
+        self.assertIn("manifest.json", plan["bundleFiles"])
+        self.assertTrue((dry_work / "offload-plan.json").is_file())
+
+        # CLI --remote-host --dry-run exits 0 and renders plan Markdown.
+        with contextlib.redirect_stdout(io.StringIO()) as cli_out:
+            rc = bs.main([
+                "--remote-host", "msip",
+                "--remote-data", "~/.local/share/crushader-verification/Data",
+                "--scenarios", "crater_lake_1v1",
+                "--work-dir", str(self.root / "cli-offload-dry"),
+                "--dry-run",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertIn("Remote SSH Offload Plan", cli_out.getvalue())
+        self.assertIn("BatchMode=yes", cli_out.getvalue())
+
+        # End-to-end mocked offload: builds runner locally, computes SHA-256, bundles archive,
+        # executes ssh/scp steps, pulls summary + replays, verifies seedVerified=True, and applies local --compare.
+        runner_bytes = b"MZ-compiled-on-msi-pc"
+        expected_sha = hashlib.sha256(runner_bytes).hexdigest()
+
+        def fake_compile(_data, stage, *, slot, lockstep=False):
+            exe = stage / "BenchmarkMatch.exe"
+            exe.write_bytes(runner_bytes)
+            return exe
+
+        baseline_file = self.root / "msi-pc-baseline.json"
+        baseline_file.write_text(json.dumps({
+            "schemaVersion": 2,
+            "generatedAt": "2026-12-13T10:00:00+00:00",
+            "lockstep": True,
+            "aggregate": {"victories": 0, "defeats": 1, "unresolved": 0, "winRate": 0.0,
+                          "avgSurvivalTick": 90000.0, "avgPeakArmy": 60.0, "totalRecruits": 140,
+                          "totalStoneMined": 300, "totalIronMined": 200, "totalBuildingsLost": 15,
+                          "suiteWallClockSeconds": 40.0},
+            "scenarios": [{
+                "id": "crater_lake_1v1", "mode": "1v1", "topology": "baseline-lake",
+                "map": "Crater Lake", "peaceMinutes": 30, "ticksLimit": 160000,
+                "seed": 1234, "seedVerified": True, "prebuilt": True, "warChest": False,
+                "lockstep": True, "teamRules": "default=local",
+                "seats": [
+                    {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider", "lordType": -1},
+                    {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden", "lordType": 30, "castle": "Iron Gate"},
+                ],
+                "status": "completed",
+                "metrics": bs.extract_scenario_metrics(
+                    make_benchmark_report("crater_lake_1v1", outcome="defeat", survival_tick=90000),
+                    wall_clock_seconds=40.0,
+                ),
+            }],
+        }), encoding="utf-8")
+
+        remote_summary_payload = {
+            "schemaVersion": 2,
+            "generatedAt": "2026-12-13T19:00:00+00:00",
+            "passed": True,
+            "dryRun": False,
+            "lockstep": True,
+            "publishReplays": True,
+            "workDir": "/home/ubuntu/.local/share/crushader-verification/headless/offload/work",
+            "gameDir": "/home/ubuntu/.local/share/crushader-verification/Data",
+            "slots": {"requestedSlots": 2, "ramCapSlots": 3, "effectiveSlots": 1, "maxSlots": 4,
+                      "scenarioCount": 1, "availableRamBytes": 8 * 1024 ** 3, "availableRamGiB": 8.0,
+                      "ramFloorBytes": headless.RAM_FLOOR, "sufficientRam": True, "cpuCores": 4, "cpuCapSlots": 3},
+            "aggregate": {"totalScenarios": 1, "completedScenarios": 1, "failedScenarios": 0, "dryRunScenarios": 0,
+                          "victories": 1, "defeats": 0, "unresolved": 0, "winRate": 1.0,
+                          "avgSurvivalTick": 85000.0, "avgPeakArmy": 92.0, "totalRecruits": 210,
+                          "totalStoneMined": 440, "totalIronMined": 310, "totalBuildingsLost": 4,
+                          "wallSealedScenarios": 1, "avgWallSealTick": 34200.0,
+                          "suiteWallClockSeconds": 35.0, "sumScenarioWallClockSeconds": 35.0},
+            "hostAudit": {
+                "platform": "linux-wine",
+                "passed": True,
+                "gameInstall": {"clean": True, "changeCount": 0},
+                "localLow": {"clean": True, "changeCount": 0},
+                "crusaderCaptain": {"clean": True, "changeCount": 0},
+                "tempDir": {"clean": True, "changeCount": 0},
+                "hkcu": {"clean": True, "skipped": True, "changeCount": 0},
+                "processes": {"clean": True, "probe": "procfs", "residualCount": 0, "strayCount": 0, "residual": [], "stray": []},
+            },
+            "scenarios": [{
+                "id": "crater_lake_1v1", "mode": "1v1", "topology": "baseline-lake",
+                "map": "Crater Lake", "peaceMinutes": 30, "ticksLimit": 160000,
+                "seed": 1234, "seedVerified": True, "prebuilt": True, "warChest": False,
+                "lockstep": True, "teamRules": "default=local",
+                "seats": [
+                    {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider", "lordType": -1},
+                    {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden", "lordType": 30, "castle": "Iron Gate"},
+                ],
+                "status": "completed",
+                "metrics": bs.extract_scenario_metrics(
+                    make_benchmark_report("crater_lake_1v1", outcome="victory", survival_tick=85000),
+                    wall_clock_seconds=35.0,
+                ),
+            }],
+        }
+
+        seen_cmds: list[list[str]] = []
+
+        def fake_offload_runner(argv, *, timeout):
+            seen_cmds.append(list(argv))
+            if argv[0] == "scp" and argv[-2].endswith("suite-summary.json"):
+                Path(argv[-1]).write_text(json.dumps(remote_summary_payload), encoding="utf-8")
+            elif argv[0] == "scp" and argv[-2].endswith("SuiteReport.md"):
+                Path(argv[-1]).write_text("# Remote Report\n", encoding="utf-8")
+            elif argv[0] == "scp" and "-r" in argv:
+                replays_dest = Path(argv[-1]) / "replays"
+                replays_dest.mkdir(parents=True, exist_ok=True)
+                (replays_dest / "2026-12-13_benchmark_crater_lake_1v1_seed-1234.html").write_text("<html></html>", encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+        live_work = self.root / "offload-live"
+        offload_summary = bs.run_remote_offload(
+            remote_host="msip",
+            remote_data="~/.local/share/crushader-verification/Data",
+            scenario_filters=["crater_lake_1v1"],
+            requested_slots=2,
+            work_dir=live_work,
+            game=game,
+            lords_root=lords,
+            lockstep=True,
+            publish_replays=True,
+            compare_path=baseline_file,
+            verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=fake_compile,
+            command_runner_fn=fake_offload_runner,
+        )
+        self.assertTrue(offload_summary["passed"])
+        self.assertEqual(offload_summary["remoteOffload"]["host"], "msip")
+        self.assertEqual(offload_summary["remoteOffload"]["runnerSha256"], expected_sha)
+        self.assertEqual(offload_summary["comparison"]["improved"], 1)
+        self.assertEqual(len(seen_cmds), 6)
+        self.assertIn(expected_sha, seen_cmds[2][-1])
+        self.assertTrue((live_work / "suite-summary.json").is_file())
+        self.assertTrue((live_work / "SuiteReport.md").is_file())
+        self.assertTrue((live_work / "replays/2026-12-13_benchmark_crater_lake_1v1_seed-1234.html").is_file())
+        # Verify staged offload bundle archive contains suite + CustomLords + manifest.json.
+        with tarfile.open(live_work / "stage/offload-bundle.tar.gz", "r:gz") as tar:
+            names = set(tar.getnames())
+        self.assertIn("manifest.json", names)
+        self.assertIn("Tools/benchmark_suite.py", names)
+        self.assertIn("Shared/headless.py", names)
+        self.assertIn("Mods/PlayerSkirmish/replay.html", names)
+        self.assertTrue(any(n.endswith("Iron Gate.aivjson") for n in names))
+
+        # Fail closed when remote summary reports seedVerified: false.
+        unverified_payload = json.loads(json.dumps(remote_summary_payload))
+        unverified_payload["scenarios"][0]["seedVerified"] = False
+
+        def unverified_runner(argv, *, timeout):
+            if argv[0] == "scp" and argv[-2].endswith("suite-summary.json"):
+                Path(argv[-1]).write_text(json.dumps(unverified_payload), encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with self.assertRaisesRegex(bs.RemoteOffloadError, "seedVerified"):
+            bs.run_remote_offload(
+                remote_host="msip",
+                scenario_filters=["crater_lake_1v1"],
+                work_dir=self.root / "offload-unverified",
+                game=game,
+                lords_root=lords,
+                verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+                compiler_fn=fake_compile,
+                command_runner_fn=unverified_runner,
+            )
+
+        # Fail closed when remote ssh execute exits non-zero.
+        def failing_exec_runner(argv, *, timeout):
+            if argv[0] == "ssh" and "--prebuilt-runner" in argv[-1]:
+                return subprocess.CompletedProcess(argv, 2, "", "SHA-256 mismatch")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with self.assertRaisesRegex(bs.RemoteOffloadError, "exited with code 2"):
+            bs.run_remote_offload(
+                remote_host="msip",
+                scenario_filters=["crater_lake_1v1"],
+                work_dir=self.root / "offload-fail-rc",
+                game=game,
+                lords_root=lords,
+                verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+                compiler_fn=fake_compile,
+                command_runner_fn=failing_exec_runner,
+            )
+
+    def test_cross_platform_compare_suite_summaries_windows_msi_pc_vs_linux_ge72(self):
+        shared_seats = [
+            {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider", "lordType": -1},
+            {
+                "seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden", "lordType": 30,
+                "profile": "The Iron Warden", "profileSha256": "1111222233334444",
+                "castle": "Iron Gate", "castleSha256": "aaaabbbbccccdddd",
+            },
+        ]
+        win_audit = {
+            "passed": True,
+            "gameInstall": {"clean": True, "changeCount": 0},
+            "localLow": {"clean": True, "changeCount": 0},
+            "crusaderCaptain": {"clean": True, "changeCount": 0},
+            "hkcu": {"clean": True, "changeCount": 0},
+            "processes": {"clean": True, "residualCount": 0, "residual": []},
+        }
+        linux_audit = {
+            "platform": "linux-wine",
+            "passed": True,
+            "gameInstall": {"clean": True, "changeCount": 0},
+            "localLow": {"clean": True, "changeCount": 0},
+            "crusaderCaptain": {"clean": True, "changeCount": 0},
+            "tempDir": {"clean": True, "changeCount": 0},
+            "hkcu": {"clean": True, "skipped": True, "changeCount": 0},
+            "processes": {"clean": True, "probe": "procfs", "residualCount": 0, "strayCount": 0, "residual": [], "stray": []},
+        }
+
+        win_slots = bs.compute_slot_plan(4, 16 * 1024 ** 3, 2, posix_mode=False)
+        linux_slots = bs.compute_slot_plan(4, 11 * 1024 ** 3, 2, cpu_cores=4, posix_mode=True)
+
+        win_summary = bs.aggregate_suite_summary(
+            scenario_results=[
+                {
+                    "id": "crater_lake_1v1", "mode": "1v1", "topology": "baseline-lake",
+                    "map": "Crater Lake", "mapSha256": "9999888877776666",
+                    "mapPath": r"F:\SteamLibrary\steamapps\common\Stronghold Crusader Definitive Edition\Stronghold Crusader Definitive Edition_Data\StreamingAssets\Maps\Crater Lake.map",
+                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 1234, "seedVerified": True,
+                    "prebuilt": True, "warChest": False, "lockstep": True, "teamRules": "default=local\r\n",
+                    "seats": shared_seats, "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("crater_lake_1v1", outcome="defeat", survival_tick=110000,
+                                              peak_army=60, total_recruits=140, stone_mined=300,
+                                              iron_mined=200, wall_seal_tick=42000, buildings_lost=14),
+                        wall_clock_seconds=45.0,
+                    ),
+                },
+                {
+                    "id": "open_desert_rush_1v1", "mode": "1v1", "topology": "open-desert",
+                    "map": "Wide_Open_Plain", "mapSha256": "5555444433332222",
+                    "mapPath": r"F:\SteamLibrary\...\Wide_Open_Plain.map",
+                    "peaceMinutes": 0, "ticksLimit": 100000, "seed": 1234, "seedVerified": True,
+                    "prebuilt": True, "warChest": False, "lockstep": True, "teamRules": "default=local",
+                    "seats": shared_seats, "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("open_desert_rush_1v1", outcome="victory", survival_tick=70000,
+                                              peak_army=85, total_recruits=190, stone_mined=410,
+                                              iron_mined=280, wall_seal_tick=25000, buildings_lost=3),
+                        wall_clock_seconds=30.0,
+                    ),
+                },
+            ],
+            slot_plan=win_slots,
+            work_dir=Path(r"D:\CrusaderHeadless\msi-pc-base"),
+            game=Path(r"F:\SteamLibrary\steamapps\common\Stronghold Crusader Definitive Edition"),
+            lockstep=True,
+            dry_run=False,
+            publish_replays=False,
+            suite_wall_clock_seconds=50.0,
+            host_audit=win_audit,
+        )
+
+        linux_summary = bs.aggregate_suite_summary(
+            scenario_results=[
+                {
+                    "id": "crater_lake_1v1", "mode": "1v1", "topology": "baseline-lake",
+                    "map": "Crater Lake", "mapSha256": "9999888877776666",
+                    "mapPath": "/home/ubuntu/.local/share/crushader-verification/Data/StreamingAssets/Maps/Crater Lake.map",
+                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 1234, "seedVerified": True,
+                    "prebuilt": True, "warChest": False, "lockstep": True, "teamRules": "default=local\n",
+                    "seats": shared_seats, "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("crater_lake_1v1", outcome="victory", survival_tick=120000,
+                                              peak_army=95, total_recruits=220, stone_mined=460,
+                                              iron_mined=320, wall_seal_tick=35000, buildings_lost=4),
+                        wall_clock_seconds=52.0,
+                    ),
+                },
+                {
+                    "id": "open_desert_rush_1v1", "mode": "1v1", "topology": "open-desert",
+                    "map": "Wide_Open_Plain", "mapSha256": "5555444433332222",
+                    "mapPath": "/home/ubuntu/.local/share/crushader-verification/Data/StreamingAssets/Maps/Wide_Open_Plain.map",
+                    "peaceMinutes": 0, "ticksLimit": 100000, "seed": 1234, "seedVerified": True,
+                    "prebuilt": True, "warChest": False, "lockstep": True, "teamRules": "default=local",
+                    "seats": shared_seats, "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("open_desert_rush_1v1", outcome="victory", survival_tick=70000,
+                                              peak_army=85, total_recruits=190, stone_mined=410,
+                                              iron_mined=280, wall_seal_tick=25000, buildings_lost=3),
+                        wall_clock_seconds=34.0,
+                    ),
+                },
+            ],
+            slot_plan=linux_slots,
+            work_dir=Path("/home/ubuntu/.local/share/crushader-verification/headless/ge72-run"),
+            game=Path("/home/ubuntu/.local/share/crushader-verification/Data"),
+            lockstep=True,
+            dry_run=False,
+            publish_replays=False,
+            suite_wall_clock_seconds=58.0,
+            host_audit=linux_audit,
+            prebuilt_runner_sha256="b" * 64,
+        )
+
+        diff = bs.compare_suite_summaries(linux_summary, win_summary, baseline_label="msi-pc.json")
+        self.assertEqual(diff["matchedScenarios"], 2)
+        self.assertEqual(diff["comparableScenarios"], 2)
+        self.assertEqual(diff["nonComparable"], 0)
+        self.assertEqual(diff["improved"], 1)
+        self.assertEqual(diff["unchanged"], 1)
+        by_id = {d["id"]: d for d in diff["scenarios"]}
+        self.assertEqual(by_id["crater_lake_1v1"]["verdict"], "improved")
+        self.assertEqual(by_id["crater_lake_1v1"]["deltas"]["wallSealTick"], -7000)
+        self.assertEqual(by_id["open_desert_rush_1v1"]["verdict"], "unchanged")
+
+        md = bs.render_suite_report_markdown(dict(linux_summary, comparison=diff))
+        self.assertIn("platform: linux-wine", md)
+        self.assertIn("## Baseline Comparison (`msi-pc.json`)", md)
+        self.assertIn("defeat -> victory", md)
 
 
 if __name__ == "__main__":
