@@ -1237,10 +1237,16 @@ function serviceBuildingInfo(name,kindHint=null){
 function collectHotspotSources(){
   if(hotspotSources)return hotspotSources;
   const staticRecords=[],dedup=new Set(),towerRefusalDedup=new Set(),plannedStructureSites=[],cancelPool=[];
-  const serviceRequests=new Map(),orderTicksByKey=new Map(),serviceRefusals=[],estateDeferrals=[];
-  const recordOrderTick=(key,t)=>{
-    let list=orderTicksByKey.get(key);if(!list){list=[];orderTicksByKey.set(key,list);}
+  const serviceRequests=new Map(),orderTicksByKey=new Map(),observedTicksByKey=new Map(),serviceRefusals=[],estateDeferrals=[];
+  const NATIVE_PLACEMENT_OUTCOME=/^native placement (?:unconfirmed|response\s+-?\d+)/i;
+  const recordKeyTick=(map,key,t)=>{
+    let list=map.get(key);if(!list){list=[];map.set(key,list);}
     list.push(t);
+  };
+  const closeRequestsAt=(key,t)=>{
+    const reqs=serviceRequests.get(key);
+    if(!reqs)return;
+    for(const rq of reqs)if(rq.tick<=t && t<rq.closedAt)rq.closedAt=t;
   };
   const keepAnchorFor=(owner,tick)=>{
     const keep=keeps.get(owner);
@@ -1252,11 +1258,17 @@ function collectHotspotSources(){
     const owner=s.seat ?? recordingSeat;
     const info=serviceBuildingInfo(s.name,s.kind);
     const key=owner+'/'+info.key;
+    const rawState=String(s.state || '').trim().toLowerCase();
     const hasCoords=Number.isFinite(s.x) && Number.isFinite(s.y) && (s.x>0 || s.y>0);
-    if(String(s.state || '').trim().toLowerCase()==='requested'){
+    if(rawState==='requested'){
       let list=serviceRequests.get(key);if(!list){list=[];serviceRequests.set(key,list);}
-      list.push({tick:s.tick,x:hasCoords?s.x:null,y:hasCoords?s.y:null});
-      recordOrderTick(key,s.tick);
+      list.push({tick:s.tick,x:hasCoords?s.x:null,y:hasCoords?s.y:null,closedAt:Infinity,consumed:false});
+      recordKeyTick(orderTicksByKey,key,s.tick);
+      continue;
+    }
+    if(rawState==='observed'){
+      closeRequestsAt(key,s.tick);
+      recordKeyTick(observedTicksByKey,key,s.tick);
       continue;
     }
     const st=classifyHotspotState(s.state,s.reason);
@@ -1271,7 +1283,7 @@ function collectHotspotSources(){
       const reqs=serviceRequests.get(key) || [];
       for(let i=reqs.length-1;i>=0;i--){
         const rq=reqs[i];
-        if(rq.tick>s.tick)continue;
+        if(rq.tick>s.tick || rq.closedAt<=s.tick)continue;
         if(s.tick-rq.tick>120)break;
         if(!hasCoords || rq.x===null || Math.max(Math.abs(rq.x-s.x),Math.abs(rq.y-s.y))<=1){requestTick=rq.tick;break;}
       }
@@ -1356,13 +1368,15 @@ function collectHotspotSources(){
     if(m){
       const owner=e.seat ?? +m[1],info=serviceBuildingInfo(m[3]),orderKey=owner+'/'+info.key;
       pendingEstateOrders.set(orderKey,{tick:e.tick,nativeTime:+m[2],x:+m[4],y:+m[5]});
-      recordOrderTick(orderKey,e.tick);
+      recordKeyTick(orderTicksByKey,orderKey,e.tick);
       continue;
     }
     m=/^Estate seat (\d+)\s+observed\s+([a-z][a-z0-9 _-]*?)\s+at\s+native\s+\d+/i.exec(msg);
     if(m){
-      const owner=e.seat ?? +m[1],info=serviceBuildingInfo(m[2]);
-      pendingEstateOrders.delete(owner+'/'+info.key);
+      const owner=e.seat ?? +m[1],info=serviceBuildingInfo(m[2]),orderKey=owner+'/'+info.key;
+      pendingEstateOrders.delete(orderKey);
+      closeRequestsAt(orderKey,e.tick);
+      recordKeyTick(observedTicksByKey,orderKey,e.tick);
       continue;
     }
     m=/^Estate seat (\d+)\s+deferred\s+([a-z][a-z0-9 _-]*?)\s+at\s+native\s+(\d+)\s*,\s*(.+)$/i.exec(msg);
@@ -1370,28 +1384,37 @@ function collectHotspotSources(){
       const owner=e.seat ?? +m[1],nativeTime=+m[3],info=serviceBuildingInfo(m[2]);
       const reason=m[4].replace(/,\s*next native review\s+\d+\.?\s*$/i,'').replace(/\.\s*$/,'').trim() || 'deferred';
       const st=/block|obstruct|no\s+(?:walkable|clear|dry)|overlap|reserved/i.test(reason)?'blocked':/unconfirmed|refus|reject|response\s+-|unavailable/i.test(reason)?'failed':'deferred';
-      const orderKey=owner+'/'+info.key,ord=pendingEstateOrders.get(orderKey);
+      const orderKey=owner+'/'+info.key,placementOutcome=NATIVE_PLACEMENT_OUTCOME.test(reason);
+      const ord=placementOutcome?pendingEstateOrders.get(orderKey):null;
       let rx,ry,anchored=false,locNote='',requestTick=null;
       if(ord && nativeTime>=ord.nativeTime && nativeTime-ord.nativeTime<=160){
         rx=ord.x;ry=ord.y;requestTick=ord.tick;pendingEstateOrders.delete(orderKey);
-      }else{
+        const reqs=serviceRequests.get(orderKey) || [];
+        for(let i=reqs.length-1;i>=0;i--){
+          const rq=reqs[i];
+          if(!rq.consumed && rq.closedAt>e.tick && Math.abs(rq.tick-ord.tick)<=10){rq.consumed=true;break;}
+        }
+      }else if(placementOutcome){
         const reqs=serviceRequests.get(orderKey) || [];
         let matchedReq=null;
         for(let i=reqs.length-1;i>=0;i--){
           const rq=reqs[i];
-          if(rq.tick>e.tick)continue;
+          if(rq.tick>e.tick || rq.consumed || rq.closedAt<=e.tick)continue;
           if(e.tick-rq.tick>160)break;
           if(rq.x!==null){matchedReq=rq;break;}
         }
         if(matchedReq){
-          rx=matchedReq.x;ry=matchedReq.y;requestTick=matchedReq.tick;
+          rx=matchedReq.x;ry=matchedReq.y;requestTick=matchedReq.tick;matchedReq.consumed=true;
         }else{
           const anchor=keepAnchorFor(owner,e.tick);
           rx=anchor.x;ry=anchor.y;anchored=true;locNote=anchor.note;
         }
+      }else{
+        const anchor=keepAnchorFor(owner,e.tick);
+        rx=anchor.x;ry=anchor.y;anchored=true;locNote=anchor.note;
       }
       const rec=addRefusalEvent(e.tick,owner,info.kind,m[2],rx,ry,st,reason,1,anchored,locNote,'estate-defer',requestTick);
-      if(rec)estateDeferrals.push(rec);
+      if(rec && placementOutcome)estateDeferrals.push(rec);
       continue;
     }
     m=/^Native moat plan refused at (\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
@@ -1453,13 +1476,14 @@ function collectHotspotSources(){
     }
   }
   // Correlate paired castle-service refusals (FrontierCastleLayers.cs:103-109,154-155) and settlement
-  // deferrals (FrontierSettlement.cs:38-57,123-143) emitted for the SAME build submission: count the
-  // submission once while keeping the second diagnostic as a supplemental record so both reasons survive.
+  // placement outcomes (FrontierSettlement.cs:38-57,123-143) emitted for the SAME build submission:
+  // count the submission once while keeping the second diagnostic as a supplemental record so both reasons survive.
   if(serviceRefusals.length && estateDeferrals.length){
     for(const list of orderTicksByKey.values())list.sort((a,b)=>a-b);
-    const hasOrderBetween=(key,t1,t2)=>{
+    for(const list of observedTicksByKey.values())list.sort((a,b)=>a-b);
+    const hasTickBetween=(map,key,t1,t2)=>{
       const lo=Math.min(t1,t2),hi=Math.max(t1,t2);
-      const list=orderTicksByKey.get(key);
+      const list=map.get(key);
       if(!list)return false;
       for(const ot of list){if(ot>lo && ot<hi)return true;}
       return false;
@@ -1472,8 +1496,9 @@ function collectHotspotSources(){
       for(const e of estateDeferrals){
         if(e.paired || e.owner!==s.owner || e.buildingKey!==s.buildingKey)continue;
         const coordMatch=!s.anchoredToKeep && !e.anchoredToKeep && Math.max(Math.abs(s.tileX-e.tileX),Math.abs(s.tileY-e.tileY))<=1;
-        const placementDefer=/native placement (?:unconfirmed|response\s+-)/i.test(e.reason);
-        if(!coordMatch && !(e.anchoredToKeep && !s.anchoredToKeep && placementDefer))continue;
+        // Only inherit cursor coordinates for a timeout outcome after an already-recorded refusal (zero future lookahead).
+        const timeoutAnchorFallback=e.anchoredToKeep && !s.anchoredToKeep && e.tick>=s.tick;
+        if(!coordMatch && !timeoutAnchorFallback)continue;
         if(s.requestTick!=null && e.requestTick!=null){
           if(Math.abs(s.requestTick-e.requestTick)>10)continue;
         }else{
@@ -1483,7 +1508,8 @@ function collectHotspotSources(){
         const okAfter=e.tick>=s.tick && e.tick-s.tick<=140;
         const okBefore=s.tick>e.tick && s.tick-e.tick<=60;
         if(!okAfter && !okBefore)continue;
-        if(hasOrderBetween(key,s.tick,e.tick))continue;
+        if(hasTickBetween(orderTicksByKey,key,s.tick,e.tick))continue;
+        if(hasTickBetween(observedTicksByKey,key,s.tick,e.tick))continue;
         const delta=Math.abs(e.tick-s.tick);
         if(delta<bestDelta){best=e;bestDelta=delta;}
       }

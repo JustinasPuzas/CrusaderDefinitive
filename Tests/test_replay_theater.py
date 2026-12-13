@@ -1989,7 +1989,7 @@ class ReplayTheaterTests(unittest.TestCase):
                 });
                 events.push({
                     tick: deferTick, seat: 1,
-                    message: 'Estate seat 1 deferred stockpile at native ' + (deferTick + 99) + ', stockpile expansion blocked, next native review ' + (deferTick + 399) + '.',
+                    message: 'Estate seat 1 deferred stockpile at native ' + (deferTick + 99) + ', native placement unconfirmed after raw status -1, next native review ' + (deferTick + 399) + '.',
                 });
             }
             events.sort((a, b) => a.tick - b.tick);
@@ -2061,9 +2061,9 @@ class ReplayTheaterTests(unittest.TestCase):
             });
             assert.equal(env.ensure('site').hidden, false);
             assert.equal(env.ensure('tile-inspector').hidden, false);
-            assert.ok(env.ensure('entity-detail').textContent.includes('Copper · 89× Stockpile blocked · Tick ' + (300).toLocaleString() + '–' + (4700).toLocaleString()),
+            assert.ok(env.ensure('entity-detail').textContent.includes('Copper · 89× Stockpile failed · Tick ' + (300).toLocaleString() + '–' + (4700).toLocaleString()),
                 'inspector must show exact Stockpile hotspot span, got: ' + env.ensure('entity-detail').textContent);
-            assert.match(env.ensure('entity-detail').textContent, /stockpile expansion blocked \(89×\)/);
+            assert.match(env.ensure('entity-detail').textContent, /native placement unconfirmed after raw status -1 \(89×\)/);
 
             // Owner filter isolates seat 2 hotspots (Quarry only, hiding Copper's 39× Iron mine & 89× Stockpile).
             const ownerSel = env.ensure('owner');
@@ -2915,5 +2915,100 @@ class ReplayTheaterTests(unittest.TestCase):
             assert.match(granary3280, /2× Granary refused/);
             assert.match(granary3280, /no native building after build-tool request.*\(2×\)/);
             assert.match(granary3280, /native placement unconfirmed \(2×\)/);
+            env.dispose();
+        """)
+
+    def test_pre_submission_estate_deferrals_keep_unrecorded_anchor_after_observed_or_failed_submission(self):
+        self.run_viewer_js(r"""
+            // Pre-submission estate misses (Captain.cs:340-438: "no suitable resource or castle service site",
+            // "site outside buildable bounds or reserved", etc.) have NO submitted cursor and must NEVER
+            // inherit a previously submitted/observed service cursor or merge into a prior placement refusal.
+            const rec = {
+                schemaVersion: 3, matchId: 'pre-submission-separation', map: 'Keepyard', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 201, nativeTick: 300,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                constructionChanges: [[1, 1, 'built', 41, 14, 14]], // Keep 7x7 -> center (17, 17)
+                castleServiceChanges: [
+                    // Case 1 (Bakery): requested at (40,40) at native 100, service observed at 120.
+                    { tick: 1, seat: 1, name: 'bakery', state: 'requested', reason: 'native build tool requested', x: 40, y: 40 },
+                    { tick: 21, seat: 1, name: 'bakery', state: 'observed', reason: 'native building observed', x: 40, y: 40 },
+                    // Case 2 (Granary): requested at (60,40) at 100, service refused at 120, estate observed at 130, blocked search at 150.
+                    { tick: 1, seat: 1, name: 'granary', state: 'requested', reason: 'native build tool requested', x: 60, y: 40 },
+                    { tick: 21, seat: 1, name: 'granary', state: 'refused', reason: 'no native building after build-tool request; cool down cursor and try another', x: 60, y: 40 },
+                    // Case 3 (Market): requested at (40,65) at 100, immediate -1 at 100, service refused at 120, blocked search at 180.
+                    { tick: 1, seat: 1, name: 'market', state: 'requested', reason: 'native build tool requested', x: 40, y: 65 },
+                    { tick: 21, seat: 1, name: 'market', state: 'refused', reason: 'no native building after build-tool request; cool down cursor and try another', x: 40, y: 65 },
+                    // Case 4 (Armoury partial log): no LogEstateOrder or requested, only immediate -1 at 100 and service refused at 120 at (75,75).
+                    { tick: 21, seat: 1, name: 'armoury', state: 'refused', reason: 'no native building after build-tool request; cool down cursor and try another', x: 75, y: 75 },
+                ],
+                events: [
+                    // Case 1 (Bakery): order at 100, estate observed at 110, independent site-search misses at 110 & 150!
+                    { tick: 1, seat: 1, message: 'Estate seat 1, keep owner 1, native 100, bakery mapper 17 at 40,40, keep core, native mapper allowed, raw status 0, population 8/8.' },
+                    { tick: 11, seat: 1, message: 'Estate seat 1 observed bakery at native 110 for 40,40 as structure 41 serial 41.' },
+                    { tick: 11, seat: 1, message: 'Estate seat 1 deferred bakery at native 110, no suitable resource or castle service site, next native review 185.' },
+                    { tick: 51, seat: 1, message: 'Estate seat 1 deferred bakery at native 150, site outside buildable bounds or reserved, next native review 300.' },
+                    // Case 2 (Granary): order at 100, estate observed at 130 (after service refused at 120), independent blocked search at 150!
+                    { tick: 1, seat: 1, message: 'Estate seat 1, keep owner 1, native 100, granary mapper 19 at 60,40, keep core, native mapper allowed, raw status 0, population 8/8.' },
+                    { tick: 31, seat: 1, message: 'Estate seat 1 observed granary at native 130 for 60,40 as structure 42 serial 42.' },
+                    { tick: 51, seat: 1, message: 'Estate seat 1 deferred granary at native 150, site outside buildable bounds or reserved, next native review 300.' },
+                    // Case 3 (Market): order at 100 + immediate -1 at 100, then independent blocked search at 180 (after 75t retry delay)!
+                    { tick: 1, seat: 1, message: 'Estate seat 1, keep owner 1, native 100, market mapper 26 at 40,65, keep core, native mapper allowed, raw status -1, population 8/8.' },
+                    { tick: 1, seat: 1, message: 'Estate seat 1 deferred market at native 100, native placement response -1, next native review 175.' },
+                    { tick: 81, seat: 1, message: 'Estate seat 1 deferred market at native 180, site outside buildable bounds or reserved, next native review 330.' },
+                    // Case 4 (Armoury partial log): immediate -1 at 100 with NO LogEstateOrder/requested.
+                    { tick: 1, seat: 1, message: 'Estate seat 1 deferred armoury at native 100, native placement response -1, next native review 175.' },
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                    { tick: 21, nativeTick: 120, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                    { tick: 101, nativeTick: 200, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                ],
+            };
+            const env = createViewerEnv([rec]);
+            const scrubTo = tick => { const s = env.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+            const pills = () => env.ctx.ops.filter(o => o.op === 'fillText' && /^\d+× /.test(o.text));
+            const pillFor = re => pills().filter(o => re.test(o.text));
+            const inspectPill = op => {
+                env.canvas.dispatchEvent({ type: 'click', clientX: env.canvas._left + op.x, clientY: env.canvas._top + op.y });
+                return env.ensure('entity-detail').textContent;
+            };
+
+            // Case 4 at tick 100: without any request record, tick 100 must NOT leak tick 120's (75,75) cursor backwards in time!
+            scrubTo(100);
+            const arm100 = pillFor(/Armoury/);
+            assert.equal(arm100.length, 1);
+            const armDetail100 = inspectPill(arm100[0]);
+            assert.match(armDetail100, /keep anchor · exact location unrecorded/, 'partial log at tick 100 must not leak future tick 120 cursor: ' + armDetail100);
+
+            // Scrub to tick 200 and verify Cases 1, 2, and 3!
+            scrubTo(200);
+
+            // Case 1 (Bakery): BOTH pre-submission misses stay at keep anchor (2× Bakery blocked, exact location unrecorded) — NEVER at (40,40)!
+            const bakeryPills = pillFor(/Bakery/);
+            assert.deepEqual(bakeryPills.map(o => o.text), ['2× Bakery'], 'expected single keep-anchored 2× Bakery hotspot, got: ' + JSON.stringify(bakeryPills.map(o => o.text)));
+            const bakeryDetail = inspectPill(bakeryPills[0]);
+            assert.match(bakeryDetail, /keep anchor · exact location unrecorded/, 'Bakery pre-submission misses must NOT inherit observed (40,40) cursor: ' + bakeryDetail);
+            assert.ok(!/tile 40, 40/.test(bakeryDetail));
+            assert.match(bakeryDetail, /no suitable resource or castle service site/);
+            assert.match(bakeryDetail, /site outside buildable bounds or reserved/);
+
+            // Case 2 (Granary): TWO separate hotspots — 1× refused at (60,40) AND 1× keep-anchored blocked (never merged into 1×)!
+            const granaryPills = pillFor(/Granary/);
+            assert.deepEqual(granaryPills.map(o => o.text), ['1× Granary', '1× Granary'],
+                'Granary service refusal at (60,40) and post-observed blocked search must remain TWO separate 1× hotspots, got: ' + JSON.stringify(granaryPills.map(o => o.text)));
+            const granaryDetails = granaryPills.map(inspectPill);
+            assert.ok(granaryDetails.some(d => /1× Granary refused/.test(d) && /tile 60, 40/.test(d)), 'missing (60,40) Granary service refusal: ' + JSON.stringify(granaryDetails));
+            assert.ok(granaryDetails.some(d => /1× Granary blocked/.test(d) && /keep anchor · exact location unrecorded/.test(d)), 'missing keep-anchored Granary blocked search: ' + JSON.stringify(granaryDetails));
+
+            // Case 3 (Market): TWO separate hotspots — 1× correlated failure at (40,65) AND 1× keep-anchored blocked retry at tick 180 (never 2× at (40,65))!
+            const marketPills = pillFor(/Market/);
+            assert.deepEqual(marketPills.map(o => o.text), ['1× Market', '1× Market'],
+                'Market correlated failure at (40,65) and later blocked search at tick 180 must remain TWO separate 1× hotspots, got: ' + JSON.stringify(marketPills.map(o => o.text)));
+            const marketDetails = marketPills.map(inspectPill);
+            assert.ok(marketDetails.some(d => /tile 40, 65/.test(d) && /native placement response -1/.test(d) && /no native building after build-tool request/.test(d)),
+                'Market (40,65) hotspot must keep correlated 1× with both placement reasons: ' + JSON.stringify(marketDetails));
+            assert.ok(marketDetails.some(d => /1× Market blocked/.test(d) && /keep anchor · exact location unrecorded/.test(d) && /site outside buildable bounds or reserved/.test(d)),
+                'Market tick-180 blocked search must stay separate at keep anchor: ' + JSON.stringify(marketDetails));
             env.dispose();
         """)
