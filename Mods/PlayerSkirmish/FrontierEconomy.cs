@@ -7,9 +7,16 @@ using Goods = Enums.Goods;
 
 public sealed unsafe partial class Captain
 {
+    private const int PreQuarryFirstRingStoneCap=25;
+    private const int QuarryOpeningStallClock=24000;
+    private const int QuarryHaulStallTicks=6000;
+    private const int QuarryStartupStallTicks=8000;
     private Plan[] frontierProduction;
     private int frontierStoneTarget=20,stoneShortSince,nextStoneReview,nextStoneTrade,lastStoneTradeLog;
     private int frontierQuarryGoal,frontierOxGoal,nextStoneSiteRefresh,lastStoneSurvey;
+    private int preQuarryFirstRingStoneBought,quarrySurveyMisses;
+    private bool hasFirstQuarry,quarryStoneDelivered;
+    private int firstQuarryClock,lastQuarryStoneClock,observedStoneProduced;
     private readonly Dictionary<int,int> stoneSiteTries=new Dictionary<int,int>();
     private readonly Dictionary<int,int> mineralRetryAfter=new Dictionary<int,int>();
     private Func<int,int,E.LogicDebugInfo> mineralTerrain=Terrain;
@@ -168,9 +175,11 @@ public sealed unsafe partial class Captain
             var survey=SurveyStoneHaul(buildings);
             int qx,qy;
             if(SelectQuarrySite(home,cells,survey,(px,py)=>StoneHaulCandidate(plan,buildings,px,py),out qx,out qy)) {
+                quarrySurveyMisses=0;
                 x=qx;y=qy;
                 return true;
             }
+            if(Count(counts,Quarry)==0)quarrySurveyMisses++;
             mineralRetryAfter[plan.Type]=tick+1200;
             return false;
         }
@@ -306,6 +315,9 @@ public sealed unsafe partial class Captain
     private int MarketBatch(E.PlayStateReturnData* hud,int good)
     {return hud->trade_sell_amounts[good]>0 ? hud->trade_sell_amounts[good] : 5;}
 
+    private int MarketBuyBatch(E.PlayStateReturnData* hud,int good)
+    {return hud->trade_buy_amounts[good]>0 ? hud->trade_buy_amounts[good] : MarketBatch(hud,good);}
+
     private bool CanExport(E.PlayStateReturnData* hud,int good,int reserve)
     {return hud->resources[good]>=reserve+MarketBatch(hud,good);}
 
@@ -333,6 +345,47 @@ public sealed unsafe partial class Captain
         if(food!=0)playerOrders.Sell((Goods)food);
     }
 
+    private void ObserveQuarryStoneOutput(int clock,int stoneProduced,int quarries)
+    {
+        if(quarries>0) {
+            quarrySurveyMisses=0;
+            if(!hasFirstQuarry) {
+                hasFirstQuarry=true;
+                firstQuarryClock=clock;
+            }
+        } else {
+            hasFirstQuarry=false;
+        }
+        if(stoneProduced>observedStoneProduced) {
+            observedStoneProduced=stoneProduced;
+            quarryStoneDelivered=true;
+            lastQuarryStoneClock=clock;
+        } else if(stoneProduced<observedStoneProduced) {
+            observedStoneProduced=stoneProduced;
+            quarryStoneDelivered=false;
+        }
+    }
+
+    private static bool QuarrySupplyViable(bool hasStoneDeposit,bool quarryDepositScanned,int quarryDepositCount,
+        int quarries,bool quarryBuildPending,int quarrySurveyMisses,bool hasFirstQuarry,int firstQuarryClock,
+        bool quarryStoneDelivered,int lastQuarryStoneClock,int clock)
+    {
+        bool hasQuarrySite=quarries>0 || quarryBuildPending ||
+            (quarryDepositScanned ? quarryDepositCount>0 : hasStoneDeposit);
+        if(!hasQuarrySite)return false;
+        if(quarries==0) {
+            if(quarryBuildPending)return true;
+            if(quarrySurveyMisses>=2)return false;
+            return clock<QuarryOpeningStallClock;
+        }
+        if(clock<QuarryOpeningStallClock)return true;
+        if(quarryStoneDelivered) {
+            int referenceClock=hasFirstQuarry ? Math.Max(firstQuarryClock,lastQuarryStoneClock) : lastQuarryStoneClock;
+            return clock-referenceClock<QuarryHaulStallTicks;
+        }
+        return !hasFirstQuarry || clock-firstQuarryClock<QuarryStartupStallTicks;
+    }
+
     private static bool StoneFoodEconomyReady(int bakeries,int orchards,int food,int population)
     {
         if(bakeries>=2)return true;
@@ -347,16 +400,18 @@ public sealed unsafe partial class Captain
     private static int FrontierStoneImportReserve(bool peaceful,int population,int food,int pressure,
         int inns,int bakeries,int orchards,bool hasShared,int ringStage,bool enclosed,
         int previousPerimeterCount,bool postPaid,int peaceEndClock,int clock,
-        bool resourceStoneDemand,int resourceArmyReserve)
+        bool resourceStoneDemand,int resourceArmyReserve,bool quarrySupplyViable=false)
     {
         int reserve=StoneCashReserve(peaceful,population,food,pressure);
         bool firstRingNeedsSeal=FirstRingNeedsStoneSeal(hasShared,ringStage,enclosed,previousPerimeterCount);
+        bool firstRingRescue=firstRingNeedsSeal && !quarrySupplyViable;
         bool foodReady=StoneFoodEconomyReady(bakeries,orchards,food,population);
-        if(peaceful && (!foodReady || (inns==0 && !firstRingNeedsSeal)))
+        if(peaceful && (!foodReady || (inns==0 && !firstRingRescue)))
             reserve=Math.Max(reserve,900);
-        if(peaceful && hasShared && ringStage>0 && !firstRingNeedsSeal) {
-            // Once the first perimeter is sealed or expanding to outer rings, finance
-            // long curtains from quarries until there is also money for the army.
+        if(peaceful && hasShared && ringStage>0 && !firstRingRescue) {
+            // Once the first perimeter is sealed, expanding to outer rings, or backed by
+            // viable quarry supply, finance long curtains from quarries until there is also
+            // money for opening infrastructure and the army.
             reserve=Math.Max(reserve,1500+population*6);
         }
         if(peaceful && peaceEndClock>clock && peaceEndClock-clock<=9000 && postPaid)
@@ -375,19 +430,44 @@ public sealed unsafe partial class Captain
         if(CanExport(hud,GoodStone,liquidReserve+(foodEmergency ? 0 : 10))) {
             playerOrders.Sell(Goods.STORED_STONE_BLOCKS);nextStoneTrade=tick+300;return true;
         }
+        int quarries=Count(counts,Quarry);
+        if(quarries>0) {
+            quarrySurveyMisses=0;
+            if(!hasFirstQuarry) {
+                hasFirstQuarry=true;
+                firstQuarryClock=hud->game_time;
+            }
+        } else {
+            hasFirstQuarry=false;
+        }
+        List<int> quarryDeposits=null;
+        bool quarryDepositScanned=deposits!=null && deposits.TryGetValue(Quarry,out quarryDeposits);
+        bool quarryBuildPending=settlementRequests!=null && settlementRequests.ContainsKey(Quarry);
+        bool quarrySupplyViable=QuarrySupplyViable(frontierStone,quarryDepositScanned,
+            quarryDeposits==null ? 0 : quarryDeposits.Count,quarries,quarryBuildPending,
+            quarrySurveyMisses,hasFirstQuarry,firstQuarryClock,quarryStoneDelivered,
+            lastQuarryStoneClock,hud->game_time);
         bool postPaid=peaceActive && frontierEarlyPost!=null && frontierEarlyPost.All(site=>site.Confirmed);
         bool firstRingNeedsSeal=FirstRingNeedsStoneSeal(shared!=null,ringStage,enclosed,previousPerimeters.Count);
-        // Use quarried stone for the next curtain once the first firing post
-        // is paid and the initial perimeter is sealed. Stock already reserved for masonry stays in the castle.
+        bool firstRingRescue=firstRingNeedsSeal && !quarrySupplyViable;
+        // Use quarried stone for the next curtain once the first firing post is paid and
+        // the initial perimeter is sealed or backed by viable quarry supply.
         if(stone>=target-5 || hud->total_food<30 || hud->popularity<50 ||
-            postPaid && !firstRingNeedsSeal && stone>=15 && hud->gold<1500)return false;
+            postPaid && !firstRingRescue && stone>=15 && hud->gold<1500)return false;
+        int buyBatch=MarketBuyBatch(hud,GoodStone);
+        bool preQuarryCapActive=peaceActive && firstRingNeedsSeal && quarrySupplyViable && !quarryStoneDelivered;
+        if(preQuarryCapActive && preQuarryFirstRingStoneBought+buyBatch>PreQuarryFirstRingStoneCap)return false;
         bool resourceDemand=resourcePerimeter!=null && FrontierResourceStoneDemand>0;
         int resourceReserve=resourceDemand ? ResourceArmyCashReserve(hud) : 0;
         int reserve=FrontierStoneImportReserve(peaceActive,hud->population,hud->total_food,frontierThreat,
             Count(counts,Inn),Count(counts,Bakery),Count(counts,Orchard),shared!=null,ringStage,enclosed,
-            previousPerimeters.Count,postPaid,peaceEndClock,hud->game_time,resourceDemand,resourceReserve);
-        if(hud->gold>reserve+Math.Max(100,(int)hud->trade_buy_costs[GoodStone]) &&
+            previousPerimeters.Count,postPaid,peaceEndClock,hud->game_time,resourceDemand,resourceReserve,
+            quarrySupplyViable);
+        int stoneQuote=GoodBuyQuote(hud,Goods.STORED_STONE_BLOCKS);
+        int availableGold=hud->gold-PendingGoldDebits(hud->game_time);
+        if(availableGold>reserve+Math.Max(100,stoneQuote) &&
             TryBuyFrontierGoods(hud,Goods.STORED_STONE_BLOCKS,reserve)) {
+            if(preQuarryCapActive)preQuarryFirstRingStoneBought+=buyBatch;
             nextStoneTrade=tick+300;
             if(tick-lastStoneTradeLog>=2400) {
                 Log(tick,"Buying stone for unfinished defenses while preserving "+reserve+" gold.");
