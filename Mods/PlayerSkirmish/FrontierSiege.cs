@@ -10,6 +10,8 @@ public sealed unsafe partial class Captain
     private static readonly Plan frontierGuild=new Plan("engineers",1,26);
     private readonly HashSet<uint> frontierHomeGuard=new HashSet<uint>(), frontierColumn=new HashSet<uint>();
     private readonly Dictionary<int,int> frontierRoster=new Dictionary<int,int>();
+    private Dictionary<int,int> frontierHireFloor=new Dictionary<int,int>();
+    private Dictionary<int,int> frontierHireTick=new Dictionary<int,int>();
     private int musterStart, nextGuardPost, nextMarch, nextBattery, nextBombard, lastCompany, frontierFoes, frontierAllies, frontierThreat;
     private bool frontierMarching;
     private int columnDepartureSize,nextSiteReview;
@@ -115,6 +117,7 @@ public sealed unsafe partial class Captain
         var ours=troops.Where(u=>u.Owner==seat).ToList();
         frontierRoster.Clear();
         foreach(var group in ours.GroupBy(u=>u.Type)) frontierRoster[group.Key]=group.Count();
+        ReconcileFrontierHireFloor(tick);
         frontierThreat=troops.Count(u=>Opposes(u.Owner) && (FieldSoldier(u) || Siege(u.Type)) && u.Distance(home.X,home.Y)<45);
         var mounts=new HashSet<uint>(ours.Where(u=>u.Type==MountedBallista).Select(u=>u.Serial));
         freeFieldEngineers=ours.Count(u=>u.Type==Engineer && EngineerAvailable(u,tick) &&
@@ -177,47 +180,175 @@ public sealed unsafe partial class Captain
         assassinOpening=exposed && tick-exposedSince>=1200;
     }
 
+    private int EffectiveFrontierCount(int type,int tick)
+    {
+        int observed=Count(frontierRoster,type);
+        int floor,hiredTick;
+        if(frontierHireFloor!=null && frontierHireTick!=null &&
+            frontierHireFloor.TryGetValue(type,out floor) &&
+            frontierHireTick.TryGetValue(type,out hiredTick) &&
+            tick>=hiredTick && tick-hiredTick<60)
+            return Math.Max(observed,floor);
+        return observed;
+    }
+
+    private void RecordFrontierHireInCensus(int type,int tick)
+    {
+        if(frontierHireFloor==null)frontierHireFloor=new Dictionary<int,int>();
+        if(frontierHireTick==null)frontierHireTick=new Dictionary<int,int>();
+        frontierHireFloor[type]=EffectiveFrontierCount(type,tick)+1;
+        frontierHireTick[type]=tick;
+    }
+
+    private void ReconcileFrontierHireFloor(int tick)
+    {
+        if(frontierHireFloor==null || frontierHireTick==null)return;
+        foreach(var key in frontierHireFloor.Keys.ToList()) {
+            int hiredTick;
+            if(!frontierHireTick.TryGetValue(key,out hiredTick) ||
+                Count(frontierRoster,key)>=frontierHireFloor[key] ||
+                tick<hiredTick || tick-hiredTick>HireSettlementTicks) {
+                frontierHireFloor.Remove(key);
+                frontierHireTick.Remove(key);
+            }
+        }
+    }
+
+    private bool NeedHeavyMeleeScreen(int guard,int shooters,int melee,bool allowCloseThreat)
+    {
+        int wantedLine=Math.Max(4,Math.Min((guard+2)/3,Math.Max(4,(heavyEnemies+2)/3)));
+        return melee<wantedLine &&
+            ((melee<2 && (shooters>=(melee==0 ? 3 : 4) || allowCloseThreat && closeWorkforceThreat>=2)) ||
+             ((melee+1)*3<=shooters) || (heavyEnemies>=5 && melee*2<shooters));
+    }
+
+    private bool WantCavalryHorseArcher(E.PlayStateReturnData* hud,int fighters,int shooters,int melee,int horses,int availableFunds)
+    {
+        int horseCost=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN,hud);
+        int wantedHorses=Math.Max(6,Math.Min(32,Math.Max(6,fighters/3)));
+        return specialty==FrontierLords.Specialty.Cavalry && Count(counts,MercenaryPost)>0 &&
+            hud->total_food>=25 && closeWorkforceThreat<5 && availableFunds>=horseCost &&
+            shooters>=3 && melee>=2 && horses<wantedHorses && (horses+1)*2<=shooters;
+    }
+
+    private bool TryRecruitDefensiveFallback(int tick,E.PlayStateReturnData* hud,int fighters,int guard,int shooters,int melee,int horses)
+    {
+        if(peaceActive)return false;
+        int clock=hud->game_time;
+        int available=hud->peasants_available_for_troops, pending=PendingWorkplace(clock);
+        int peasantFloor=workforce.Reserve+(closeWorkforceThreat>=3 ? 0 : workforce.CoreVacancies);
+        if(available-pending<=peasantFloor)return false;
+        bool activeThreat=closeWorkforceThreat>=2 || frontierThreat>=3 || castleDefenseStarted>0;
+        bool hasCrossbows=Count(counts,StoneBarracks)>0 && hud->resources[GoodCrossbows]>0 && hud->resources[GoodLeatherArmour]>0;
+        bool hasPikes=Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0;
+        bool hasBows=Count(counts,StoneBarracks)>0 && hud->resources[GoodBows]>0;
+        bool hasStockedWeapons=hasCrossbows || hasPikes || hasBows;
+        bool postOpening=firstRegularHireObserved || fighters>0;
+        // Preserve opening pre-first-hire paid-supply recovery when there is no active threat.
+        if(!activeThreat && (!postOpening || !hasStockedWeapons))return false;
+        int pendingDebits=PendingGoldDebits(clock);
+        int famineFloor=EmergencyBreadCashFloor(hud,closeWorkforceThreat>=3);
+        int defensiveFunds=hud->gold-pendingDebits-famineFloor;
+        if(defensiveFunds<12)return false;
+        if(NeedHeavyMeleeScreen(guard,shooters,melee,true) &&
+            TryRecruitHeavyMeleeScreen(tick,hud,defensiveFunds,true,hud->total_food>=20 || closeWorkforceThreat>=2))
+            return true;
+        if(WantCavalryHorseArcher(hud,fighters,shooters,melee,horses,defensiveFunds))
+            return RecruitFrontierUnit(tick,hud,(Enums.eChimps)Horse,true);
+        int stockedCap=Math.Max(guard+12,28);
+        if(hasCrossbows && (activeThreat || EffectiveFrontierCount(Crossbowman,tick)<stockedCap) &&
+            defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))
+            return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_XBOWMAN,true);
+        if(hasPikes && (activeThreat || fighters<stockedCap) &&
+            defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_PIKEMAN,hud))
+            return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_PIKEMAN,true);
+        if(hasBows && (activeThreat || fighters<stockedCap) &&
+            defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud))
+            return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER,true);
+        if(!activeThreat || hasCrossbows || hasPikes)return false;
+        if(melee<2 && (shooters>=4 || heavyEnemies>=3) && hud->total_food>=20 &&
+            TryRecruitHeavyMeleeScreen(tick,hud,defensiveFunds,true,true))
+            return true;
+        if(fighters>=Math.Max(guard,12+frontierThreat))return false;
+        if(Count(counts,MercenaryPost)>0 && hud->total_food>=20 && defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW,hud))
+            return RecruitFrontierUnit(tick,hud,(Enums.eChimps)Bow,true);
+        if(Count(counts,BedouinStockade)>0 && defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_SKIRMISHER,hud))
+            return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_SKIRMISHER,true);
+        if(Count(counts,MercenaryPost)>0 && defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SLINGER,hud))
+            return RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sling,true);
+        return false;
+    }
+
+    private bool TryRecruitHeavyMeleeScreen(int tick,E.PlayStateReturnData* hud,int funds,bool emergency=false,bool allowMercenary=true)
+    {
+        if(Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 &&
+            funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_PIKEMAN,hud))
+            return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_PIKEMAN,emergency);
+        if(!allowMercenary)return false;
+        if(Count(counts,MercenaryPost)>0 && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SWORDSMAN,hud))
+            return RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sword,emergency);
+        if(Count(counts,BedouinStockade)>0 && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH,hud))
+            return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH,emergency);
+        return false;
+    }
+
     private void RecruitFrontier(int tick,E.PlayStateReturnData* hud)
     {
         int nativeClock=hud->game_time;
         if(nativeClock<nextFrontierHire || hud->gold<14)return;
         if(closeWorkforceThreat>=7)lastWorkforceAssault=nativeClock;
         else if(nativeClock-lastWorkforceAssault>=1200)emergencyWorkforceHires=0;
+        var activeTypes=new HashSet<int>(frontierRoster.Keys);
+        if(frontierHireFloor!=null && frontierHireTick!=null)
+            foreach(var pair in frontierHireFloor) {
+                int hiredTick;
+                if(frontierHireTick.TryGetValue(pair.Key,out hiredTick) && tick>=hiredTick && tick-hiredTick<60)
+                    activeTypes.Add(pair.Key);
+            }
+        int total=0, fighters=0;
+        foreach(int unitType in activeTypes) {
+            int count=EffectiveFrontierCount(unitType,tick);
+            if(!IsNonCombatSupportUnit(unitType))total+=count;
+            if((unitType>=Archer && unitType<=Knight || unitType>=Bow && unitType<=BedouinDemolisher) &&
+                unitType!=SupportSlave && unitType!=BedouinHealer)
+                fighters+=count;
+        }
+        int guard=HomeDefenders(total);
+        int melee=EffectiveFrontierCount(Pikeman,tick)+EffectiveFrontierCount(Swordsman,tick)+
+            EffectiveFrontierCount(Sword,tick)+EffectiveFrontierCount(BedouinEunuch,tick);
+        int shooters=EffectiveFrontierCount(Crossbowman,tick)+EffectiveFrontierCount(Archer,tick)+
+            Math.Max(ownMix[0],EffectiveFrontierCount(Sling,tick))+Math.Max(ownMix[1],EffectiveFrontierCount(Bow,tick));
+        int horses=Math.Max(ownMix[2],EffectiveFrontierCount(Horse,tick));
         if(!workforce.MayHireRegular(hud->peasants_available_for_troops,PendingWorkplace(nativeClock),
             FrontierTimberServed(hud),FrontierFoodServed(hud))) {
-            RecruitWorkforceEmergency(tick,hud);
+            if(!TryRecruitDefensiveFallback(tick,hud,fighters,guard,shooters,melee,horses))
+                RecruitWorkforceEmergency(tick,hud);
             return;
         }
-        int total=frontierRoster.Where(k=>!IsNonCombatSupportUnit(k.Key)).Sum(k=>k.Value);
         int reserve=hud->total_food<20 ? 300 : hud->total_food<40 ? 225 : 160;
-        int fighters=frontierRoster.Where(pair=>pair.Key>=Archer && pair.Key<=Knight || pair.Key>=Bow && pair.Key<=BedouinDemolisher &&
-            pair.Key!=SupportSlave && pair.Key!=BedouinHealer).Sum(pair=>pair.Value);
         // Maintain a small paid garrison when a short truce leaves little cash.
         if(fighters<8 && hud->total_food>=25) reserve=Math.Min(reserve,35);
         if(frontierThreat>=7 && hud->total_food>=25)reserve=Math.Min(reserve,75);
         // Pay for a field piece before spending the entire treasury on infantry.
-        if(frontierThreat<5 && hud->total_food>=25 && Count(counts,EngineersGuild)>0 && freeFieldEngineers>=2 &&
+        if(frontierThreat==0 && fighters>=guard && melee>=2 && hud->total_food>=25 && Count(counts,EngineersGuild)>0 && freeFieldEngineers>=2 &&
             Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet)<2) reserve+=240;
         int paidSupplyReserve=CopperPaidSupplyReserve(hud);
         if(paidSupplyReserve>reserve) reserve=paidSupplyReserve;
         int funds=hud->gold-reserve;
-        if(funds<10) return;
-        int guard=HomeDefenders(total);
-        bool crossbows=Count(counts,StoneBarracks)>0 && hud->resources[GoodCrossbows]>0 && hud->resources[GoodLeatherArmour]>0;
-        int melee=Count(frontierRoster,Pikeman)+Count(frontierRoster,Swordsman)+Count(frontierRoster,Sword)+Count(frontierRoster,BedouinEunuch);
-        // Against visible armour, staff the blocking line while the crossbows are
-        // recruiting. Otherwise a productive fletcher can consume every new peasant.
-        int wantedLine=Math.Max(3,Math.Min((guard+2)/3,(heavyEnemies+2)/3));
-        if(heavyEnemies>=5 && melee<wantedLine && tick%30==0) {
-            if(Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 && funds>=20) {
-                RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_PIKEMAN);return;
-            }
-            if(Count(counts,BedouinStockade)>0 && funds>=100) {
-                RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH);return;
-            }
-            if(Count(counts,MercenaryPost)>0 && funds>=80) {RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sword);return;}
+        if(funds<10) {
+            TryRecruitDefensiveFallback(tick,hud,fighters,guard,shooters,melee,horses);
+            return;
         }
-        if(crossbows && Count(frontierRoster,Crossbowman)<guard &&
+        bool crossbows=Count(counts,StoneBarracks)>0 && hud->resources[GoodCrossbows]>0 && hud->resources[GoodLeatherArmour]>0;
+        // Staff a minimum heavy-melee keep screen (for Castle screen lord) interleaved
+        // with shooters so a productive fletcher cannot starve melee protection.
+        if(NeedHeavyMeleeScreen(guard,shooters,melee,false) && TryRecruitHeavyMeleeScreen(tick,hud,funds))return;
+        // Train Copper's signature horse archers alongside crossbows once an initial
+        // shooter and keep-screen core is standing and funds/food permit.
+        if(WantCavalryHorseArcher(hud,fighters,shooters,melee,horses,funds) &&
+            RecruitFrontierUnit(tick,hud,(Enums.eChimps)Horse))
+            return;
+        if(crossbows && EffectiveFrontierCount(Crossbowman,tick)<guard &&
             (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_XBOWMAN);return;
         }
@@ -248,9 +379,9 @@ public sealed unsafe partial class Captain
                 RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER);
             else if(Count(counts,BedouinStockade)>0 && funds>=25)
                 RecruitFrontierUnit(tick,hud,(Enums.eChimps)(funds>=40 && tick%20==0 ? CamelLancer : BedouinSkirmisher));
+            else TryRecruitDefensiveFallback(tick,hud,fighters,guard,shooters,melee,horses);
             return;
         }
-        int shooters=Count(frontierRoster,Crossbowman)+Count(frontierRoster,Archer)+ownMix[0]+ownMix[1];
         int type=0;
         // Skirmishers throw replenishing spears but do little in close combat
         // against a column of pikemen and swordsmen. Keep a paid melee reserve.
@@ -275,30 +406,373 @@ public sealed unsafe partial class Captain
         if(type==0) {
             if(funds<65) {
                 // A stockade skirmisher carries a shield, the camel lancer can engage armoured troops.
-                if(Count(counts,BedouinStockade)>0 && funds>=40 && Count(frontierRoster,CamelLancer)<Math.Max(8,frontierFoes/3)) type=CamelLancer;
+                if(crossbows && (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) type=Crossbowman;
+                else if(Count(counts,BedouinStockade)>0 && funds>=40 && Count(frontierRoster,CamelLancer)<Math.Max(8,frontierFoes/3)) type=CamelLancer;
                 else if(Count(counts,BedouinStockade)>0 && funds>=25) type=BedouinSkirmisher;
                 else if(shooters<guard || frontierThreat>=5) type=Sling;
-                else return;
+                else {
+                    TryRecruitDefensiveFallback(tick,hud,fighters,guard,shooters,melee,horses);
+                    return;
+                }
             }
             else if(frontierThreat>=8 && funds>=85 && shooters<guard+16) type=Bow;
-            else if(funds>140 && tick%50==0 && ownMix[2]<(specialty==FrontierLords.Specialty.Cavalry?32:12)) type=Horse;
+            else if(specialty==FrontierLords.Specialty.Cavalry && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN,hud) && horses<Math.Max(8,fighters/3)) type=Horse;
+            else if(funds>140 && tick%50==0 && horses<(specialty==FrontierLords.Specialty.Cavalry?32:12)) type=Horse;
             else if(Count(counts,BedouinStockade)>0 && Count(frontierRoster,Sapper)<Math.Min(38,8+frontierFoes/4) && tick%30==0) type=Sapper;
             else if(Count(counts,BedouinStockade)>0 && tick%70==0 && Count(frontierRoster,BedouinDemolisher)<10) type=BedouinDemolisher;
             else if(tick%40==0 && ownMix[1]<guard+25) type=paidSupplyReserve>0 && funds<75 ? Sling : Bow;
             else if(assassinOpening && Count(frontierRoster,Assassin)<12 && funds>=80) type=Assassin;
             else if(Count(counts,BedouinStockade)>0 && Count(frontierRoster,CamelLancer)<Math.Max(8,fighters/4)) type=CamelLancer;
-            else if(specialty==FrontierLords.Specialty.Cavalry && funds>=85 && ownMix[2]<Math.Max(8,fighters/4)) type=Horse;
             else type=funds>=100 && Count(frontierRoster,Sword)<fighters/3 ? Sword : (paidSupplyReserve>0 && funds<75 ? Sling : Bow);
         }
-        RecruitFrontierUnit(tick,hud,(Enums.eChimps)type);
+        if(!RecruitFrontierUnit(tick,hud,(Enums.eChimps)type))
+            TryRecruitDefensiveFallback(tick,hud,fighters,guard,shooters,melee,horses);
+    }
+
+    private bool IsLordRetreatTileOpen(int x,int y,List<Building> buildings)
+    {
+        if(!GameWorld.ContainsCoordinate(x,y))return false;
+        var tile=(siegeTerrain ?? Terrain)(x,y);
+        if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || TeamEnclosure.Wall(tile) ||
+            (tile.logic_layer&MoatFlag)!=0)return false;
+        if(buildings!=null) {
+            foreach(var b in buildings) {
+                int span=IsKeep(b.Type) || TeamEnclosure.Gate(b.Type) ? 6 : TeamEnclosure.Tower(b.Type) ? 4 : 2;
+                if(x>=b.X && x<=b.X+span && y>=b.Y && y<=b.Y+span)return false;
+            }
+        }
+        return true;
+    }
+
+    private Building LordCurrentKeep(Soldier lord,List<Building> buildings)
+    {
+        if(lord==null)return null;
+        var tile=(siegeTerrain ?? Terrain)(lord.X,lord.Y);
+        if(home!=null && (tile.structure_layer==home.Id ||
+            lord.X>=home.X && lord.X<=home.X+6 && lord.Y>=home.Y && lord.Y<=home.Y+6 &&
+            (lord.Elevation>0 || tile.height_layer>tile.default_height_layer || tile.structure_layer!=0)))
+            return home;
+        if(buildings==null)return null;
+        return buildings.FirstOrDefault(b=>(b.Owner==seat || frontierBuilders!=null && frontierBuilders.Contains(b.Owner)) &&
+            IsKeep(b.Type) && (tile.structure_layer==b.Id ||
+            lord.X>=b.X && lord.X<=b.X+6 && lord.Y>=b.Y && lord.Y<=b.Y+6 &&
+            (lord.Elevation>0 || tile.height_layer>tile.default_height_layer || tile.structure_layer!=0)));
+    }
+
+    private struct KeepExit
+    {
+        public int DoorX, DoorY, GroundX, GroundY, ApproachSteps, ApproachClearance, ExitClearance;
+    }
+
+    private static bool LordLink(int x,int y,int nx,int ny,Func<int,int,E.LogicDebugInfo> read)
+    {
+        int dx=Math.Sign(nx-x),dy=Math.Sign(ny-y);
+        if(dx==0 && dy==0)return false;
+        // Native directions run clockwise from north (1), east (4), south (16), west (64).
+        int link=dx>0 ? dy<0?2:dy>0?8:4 : dx<0 ? dy<0?128:dy>0?32:64 : dy<0?1:16;
+        int reverse=((link<<4)|(link>>4))&255;
+        return (read(x,y).path_linkage_layer&link)!=0 &&
+            (read(nx,ny).path_linkage_layer&reverse)!=0;
+    }
+
+    private bool LordStepWalkable(int x,int y,List<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+    {
+        if(!GameWorld.ContainsCoordinate(x,y))return false;
+        var tile=read(x,y);
+        if(tile.path_connection_layer<=0 || (tile.logic_layer&(0x4000|MoatFlag))!=0)return false;
+        if(tile.structure_layer==0 && !TeamEnclosure.Wall(tile))return true;
+        if(buildings==null)return false;
+        return buildings.Any(b=>b.Id==tile.structure_layer &&
+            (b.Owner==seat || alliedLords!=null && alliedLords.Contains(b.Owner)) &&
+            (IsKeepDoor(b.Type) || b.Type==Campground && tile.height_layer==tile.default_height_layer ||
+                TeamEnclosure.Gate(b.Type) && (closedWorkerGates==null || !closedWorkerGates.ContainsKey(b.Id))));
+    }
+
+    private static bool LordSegmentMeleeSafe(int fromX,int fromY,int toX,int toY,List<Soldier> meleeFoes,out int minClearance)
+    {
+        minClearance=999;
+        int steps=SupportDistance(fromX,fromY,toX,toY);
+        if(steps<=0) {
+            minClearance=meleeFoes.Select(u=>u.Distance(fromX,fromY)).DefaultIfEmpty(999).Min();
+            return true;
+        }
+        for(int step=1;step<=steps;step++) {
+            int nx=fromX+(toX-fromX)*step/steps, ny=fromY+(toY-fromY)*step/steps;
+            foreach(var foe in meleeFoes) {
+                int startDist=SupportDistance(fromX,fromY,foe.X,foe.Y);
+                int dist=SupportDistance(nx,ny,foe.X,foe.Y);
+                if(dist<minClearance)minClearance=dist;
+                if(startDist<10) {
+                    int sdx=fromX-foe.X, sdy=fromY-foe.Y;
+                    int ndx=nx-foe.X, ndy=ny-foe.Y;
+                    if(dist<startDist || ndx*ndx+ndy*ndy<sdx*sdx+sdy*sdy)return false;
+                } else if(dist<10) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private bool LordWithdrawalLegSafe(int fromX,int fromY,int toX,int toY,List<Soldier> meleeFoes,
+        List<Building> buildings,Func<int,int,E.LogicDebugInfo> read,out int minClearance)
+    {
+        minClearance=999;
+        int steps=SupportDistance(fromX,fromY,toX,toY);
+        if(steps<=0)return false;
+        int px=fromX,py=fromY;
+        for(int step=1;step<=steps;step++) {
+            int nx=fromX+(toX-fromX)*step/steps, ny=fromY+(toY-fromY)*step/steps;
+            if(!LordStepWalkable(nx,ny,buildings,read) || !LordLink(px,py,nx,ny,read))return false;
+            if(nx!=px && ny!=py && (!LordStepWalkable(nx,py,buildings,read) || !LordStepWalkable(px,ny,buildings,read)))return false;
+            foreach(var foe in meleeFoes) {
+                int startDist=SupportDistance(fromX,fromY,foe.X,foe.Y);
+                int dist=SupportDistance(nx,ny,foe.X,foe.Y);
+                if(dist<minClearance)minClearance=dist;
+                int required=startDist<10 ? Math.Min(10,startDist+step/2) : 10;
+                if(dist<required)return false;
+            }
+            px=nx;py=ny;
+        }
+        return true;
+    }
+
+    private static bool KeepCellPassable(int x,int y,HashSet<int> keepCells,Func<int,int,E.LogicDebugInfo> read)
+    {
+        if(!GameWorld.ContainsCoordinate(x,y) || !keepCells.Contains(x*GameWorld.NativeWidth+y))return false;
+        var tile=read(x,y);
+        return tile.path_connection_layer>0 && (tile.logic_layer&(0x4000|MoatFlag))==0;
+    }
+
+    private void CollectReachableKeepExits(Soldier lord,Building keep,List<Building> buildings,List<Soldier> meleeFoes,
+        Func<int,int,E.LogicDebugInfo> read,List<KeepExit> safeExits,List<KeepExit> threatenedExits)
+    {
+        var body=new HashSet<int>();
+        for(int x=keep.X-2;x<=keep.X+12;x++)for(int y=keep.Y-2;y<=keep.Y+12;y++)
+            if(GameWorld.ContainsCoordinate(x,y) && read(x,y).structure_layer==keep.Id)
+                body.Add(x*GameWorld.NativeWidth+y);
+        if(body.Count==0)return;
+        var entries=buildings==null ? new Dictionary<int,Building>() :
+            buildings.Where(b=>b.Owner==keep.Owner && IsKeepDoor(b.Type) &&
+                SupportDistance(b.X,b.Y,keep.X+3,keep.Y+3)<=10).ToDictionary(b=>b.Id);
+        var camps=buildings==null ? new HashSet<int>() :
+            new HashSet<int>(buildings.Where(b=>b.Type==Campground && b.Owner==keep.Owner &&
+                SupportDistance(b.X,b.Y,keep.X+3,keep.Y+3)<=12).Select(b=>b.Id));
+        int[][] orth={new[]{0,-1},new[]{1,0},new[]{0,1},new[]{-1,0}};
+        var attachedEntries=new HashSet<int>();
+        foreach(int cell in body) {
+            int cx=cell/GameWorld.NativeWidth, cy=cell%GameWorld.NativeWidth;
+            foreach(var dir in orth) {
+                int nx=cx+dir[0], ny=cy+dir[1];
+                if(!GameWorld.ContainsCoordinate(nx,ny))continue;
+                int id=read(nx,ny).structure_layer;
+                if(entries.ContainsKey(id))attachedEntries.Add(id);
+            }
+        }
+        var keepCells=new HashSet<int>(body);
+        for(int x=keep.X-3;x<=keep.X+13;x++)for(int y=keep.Y-3;y<=keep.Y+13;y++)
+            if(GameWorld.ContainsCoordinate(x,y) && attachedEntries.Contains(read(x,y).structure_layer))
+                keepCells.Add(x*GameWorld.NativeWidth+y);
+        int startKey=lord.X*GameWorld.NativeWidth+lord.Y;
+        keepCells.Add(startKey);
+        if(!KeepCellPassable(lord.X,lord.Y,keepCells,read))return;
+
+        // Pass 1: all keep/door cells physically reachable from the lord via observed reciprocal links.
+        var reachDist=new Dictionary<int,int>{{startKey,0}};
+        var reachQueue=new Queue<int>();
+        reachQueue.Enqueue(startKey);
+        while(reachQueue.Count>0) {
+            int cur=reachQueue.Dequeue();
+            int cx=cur/GameWorld.NativeWidth, cy=cur%GameWorld.NativeWidth;
+            int nextStep=reachDist[cur]+1;
+            for(int dx=-1;dx<=1;dx++)for(int dy=-1;dy<=1;dy++) {
+                if(dx==0 && dy==0)continue;
+                int nx=cx+dx, ny=cy+dy;
+                if(!KeepCellPassable(nx,ny,keepCells,read))continue;
+                if(dx!=0 && dy!=0 && !KeepCellPassable(nx,cy,keepCells,read) && !KeepCellPassable(cx,ny,keepCells,read))continue;
+                if(!LordLink(cx,cy,nx,ny,read))continue;
+                int nKey=nx*GameWorld.NativeWidth+ny;
+                if(reachDist.ContainsKey(nKey))continue;
+                reachDist[nKey]=nextStep;
+                reachQueue.Enqueue(nKey);
+            }
+        }
+
+        // Pass 2: clear keep/door approach from the lord without ever stepping closer to nearby melee.
+        var safeDist=new Dictionary<int,int>{{startKey,0}};
+        var safeClearance=new Dictionary<int,int>{{startKey,
+            meleeFoes.Select(u=>u.Distance(lord.X,lord.Y)).DefaultIfEmpty(999).Min()}};
+        var safeQueue=new Queue<int>();
+        safeQueue.Enqueue(startKey);
+        while(safeQueue.Count>0) {
+            int cur=safeQueue.Dequeue();
+            int cx=cur/GameWorld.NativeWidth, cy=cur%GameWorld.NativeWidth;
+            int nextStep=safeDist[cur]+1;
+            int curClear=safeClearance[cur];
+            for(int dx=-1;dx<=1;dx++)for(int dy=-1;dy<=1;dy++) {
+                if(dx==0 && dy==0)continue;
+                int nx=cx+dx, ny=cy+dy;
+                if(!KeepCellPassable(nx,ny,keepCells,read))continue;
+                if(dx!=0 && dy!=0 && !KeepCellPassable(nx,cy,keepCells,read) && !KeepCellPassable(cx,ny,keepCells,read))continue;
+                if(!LordLink(cx,cy,nx,ny,read))continue;
+                int nKey=nx*GameWorld.NativeWidth+ny;
+                if(safeDist.ContainsKey(nKey))continue;
+                int tileClear=999;
+                bool tileSafe=true;
+                foreach(var foe in meleeFoes) {
+                    int startDist=SupportDistance(lord.X,lord.Y,foe.X,foe.Y);
+                    int dist=SupportDistance(nx,ny,foe.X,foe.Y);
+                    if(dist<tileClear)tileClear=dist;
+                    if(startDist<10) {
+                        int sdx=lord.X-foe.X, sdy=lord.Y-foe.Y;
+                        int ndx=nx-foe.X, ndy=ny-foe.Y;
+                        if(dist<startDist || ndx*ndx+ndy*ndy<sdx*sdx+sdy*sdy) {
+                            tileSafe=false;
+                            break;
+                        }
+                    } else if(dist<10) {
+                        tileSafe=false;
+                        break;
+                    }
+                }
+                if(!tileSafe)continue;
+                safeDist[nKey]=nextStep;
+                safeClearance[nKey]=Math.Min(curClear,tileClear);
+                safeQueue.Enqueue(nKey);
+            }
+        }
+
+        var seen=new HashSet<int>();
+        for(int x=keep.X-3;x<=keep.X+13;x++)for(int y=keep.Y-3;y<=keep.Y+13;y++) {
+            if(!GameWorld.ContainsCoordinate(x,y))continue;
+            int doorKey=x*GameWorld.NativeWidth+y;
+            int reachSteps;
+            if(!reachDist.TryGetValue(doorKey,out reachSteps))continue;
+            var via=read(x,y);
+            bool floor=body.Contains(doorKey) && via.height_layer==via.default_height_layer;
+            bool door=entries.ContainsKey(via.structure_layer) && attachedEntries.Contains(via.structure_layer);
+            if((!floor && !door) || via.path_connection_layer<=0 || (via.logic_layer&(0x4000|MoatFlag))!=0)continue;
+            foreach(var dir in orth) {
+                int gx=x+dir[0], gy=y+dir[1];
+                if(!GameWorld.ContainsCoordinate(gx,gy))continue;
+                var ground=read(gx,gy);
+                if(ground.path_connection_layer<=0 || TeamEnclosure.Wall(ground) ||
+                    (ground.logic_layer&(0x4000|MoatFlag))!=0 ||
+                    ground.structure_layer!=0 && !camps.Contains(ground.structure_layer) ||
+                    ground.height_layer!=ground.default_height_layer)continue;
+                if(!LordLink(x,y,gx,gy,read))continue;
+                if(!seen.Add(gx*GameWorld.NativeWidth+gy))continue;
+                int safeSteps, segClearance;
+                bool doorClear=meleeFoes.All(u=>u.Distance(x,y)>=10 &&
+                    u.Distance(gx,gy)>=10 &&
+                    u.Distance(x,y)>=lord.Distance(u.X,u.Y) &&
+                    u.Distance(gx,gy)>=lord.Distance(u.X,u.Y));
+                if(doorClear && safeDist.TryGetValue(doorKey,out safeSteps) && safeSteps<=reachSteps &&
+                    LordSegmentMeleeSafe(lord.X,lord.Y,x,y,meleeFoes,out segClearance)) {
+                    safeExits.Add(new KeepExit {
+                        DoorX=x, DoorY=y, GroundX=gx, GroundY=gy,
+                        ApproachSteps=safeSteps,
+                        ApproachClearance=Math.Min(safeClearance[doorKey],segClearance),
+                        ExitClearance=meleeFoes.Select(u=>Math.Min(u.Distance(x,y),u.Distance(gx,gy))).DefaultIfEmpty(999).Min()
+                    });
+                } else {
+                    threatenedExits.Add(new KeepExit {
+                        DoorX=x, DoorY=y, GroundX=gx, GroundY=gy,
+                        ApproachSteps=reachSteps
+                    });
+                }
+            }
+        }
+    }
+
+    private int[] SelectLordWithdrawalTarget(Soldier lord,List<Soldier> ours,List<Soldier> enemies,
+        List<Soldier> meleeFoes,List<Building> buildings)
+    {
+        var read=siegeTerrain ?? Terrain;
+        var currentKeep=LordCurrentKeep(lord,buildings);
+        var safeExits=new List<KeepExit>();
+        var threatenedExits=new List<KeepExit>();
+        if(currentKeep!=null) {
+            CollectReachableKeepExits(lord,currentKeep,buildings,meleeFoes,read,safeExits,threatenedExits);
+            if(safeExits.Count==0)return null;
+        }
+        var candidates=new List<int[]>();
+        var seen=new HashSet<int>();
+        Action<int,int> addCandidate=(cx,cy)=>{
+            if(!GameWorld.ContainsCoordinate(cx,cy))return;
+            int key=cx*GameWorld.NativeWidth+cy;
+            if(!seen.Add(key))return;
+            if(IsLordRetreatTileOpen(cx,cy,buildings))candidates.Add(new[]{cx,cy});
+        };
+        int[][] nearOffsets={new[]{-3,0},new[]{3,0},new[]{0,-3},new[]{0,3},new[]{-4,0},new[]{4,0},new[]{0,-4},new[]{0,4}};
+        foreach(var unit in ours.Where(u=>FieldSoldier(u) && lord.Distance(u.X,u.Y)<=90)) {
+            if(IsLordRetreatTileOpen(unit.X,unit.Y,buildings))addCandidate(unit.X,unit.Y);
+            else foreach(var off in nearOffsets)addCandidate(unit.X+off[0],unit.Y+off[1]);
+        }
+        if(buildings!=null) {
+            int[][] keepOffsets={new[]{-8,0},new[]{8,0},new[]{0,-8},new[]{0,8}};
+            foreach(var keep in buildings.Where(b=>(b.Owner==seat || frontierBuilders!=null && frontierBuilders.Contains(b.Owner)) &&
+                IsKeep(b.Type) && (currentKeep==null || b.Id!=currentKeep.Id))) {
+                foreach(var off in keepOffsets)addCandidate(keep.X+3+off[0],keep.Y+3+off[1]);
+            }
+        }
+        int bestScore=int.MinValue;
+        int[] best=null;
+        foreach(var pos in candidates) {
+            int cx=pos[0], cy=pos[1];
+            int dist=lord.Distance(cx,cy);
+            if(dist<8 || dist>90)continue;
+            if(enemies.Any(u=>u.Distance(cx,cy)<12) || meleeFoes.Any(u=>u.Distance(cx,cy)<14))continue;
+            int minClearance;
+            if(currentKeep!=null) {
+                int bestTotalDist=int.MaxValue, bestGroundDist=int.MaxValue;
+                KeepExit chosenExit=default(KeepExit);
+                bool foundExit=false;
+                foreach(var exit in safeExits) {
+                    int groundDist=SupportDistance(exit.GroundX,exit.GroundY,cx,cy);
+                    int totalDist=exit.ApproachSteps+groundDist;
+                    if(totalDist<bestTotalDist) {
+                        bestTotalDist=totalDist;
+                        bestGroundDist=groundDist;
+                        chosenExit=exit;
+                        foundExit=true;
+                    }
+                }
+                if(!foundExit)continue;
+                // Native move orders receive only the destination tile; reject destinations
+                // where a reachable threatened exit is closer or near-tied with the clear exit.
+                if(threatenedExits.Any(t=>
+                    t.ApproachSteps+SupportDistance(t.GroundX,t.GroundY,cx,cy)<=bestTotalDist+2 ||
+                    SupportDistance(t.GroundX,t.GroundY,cx,cy)<=bestGroundDist+2))continue;
+                int pathClearance;
+                if(!LordWithdrawalLegSafe(chosenExit.GroundX,chosenExit.GroundY,cx,cy,meleeFoes,buildings,read,out pathClearance))continue;
+                minClearance=Math.Min(chosenExit.ExitClearance,Math.Min(chosenExit.ApproachClearance,pathClearance));
+            } else {
+                int pathClearance;
+                if(!LordWithdrawalLegSafe(lord.X,lord.Y,cx,cy,meleeFoes,buildings,read,out pathClearance))continue;
+                minClearance=pathClearance;
+            }
+            int defenders=ours.Count(u=>FieldSoldier(u) && u.Distance(cx,cy)<=10);
+            int heavyDefenders=ours.Count(u=>FormationHeavy(u) && u.Distance(cx,cy)<=10);
+            bool insideCastle=shared!=null && shared.ContainsInterior(cx,cy,2);
+            if(defenders<2 && !insideCastle)continue;
+            int nearestEnemy=enemies.Select(u=>u.Distance(cx,cy)).DefaultIfEmpty(30).Min();
+            int score=defenders*20+heavyDefenders*15+Math.Min(24,minClearance)*8+
+                Math.Min(30,nearestEnemy)*4+(insideCastle ? 40 : 0)-dist;
+            if(best==null || score>bestScore || score==bestScore && (cx<best[0] || cx==best[0] && cy<best[1])) {
+                bestScore=score;
+                best=pos;
+            }
+        }
+        return best;
     }
 
     private bool ProtectFrontierLord(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings)
     {
         if(frontierLord==null)return false;
         var enemies=foes.Where(u=>FieldSoldier(u) || Siege(u.Type)).ToList();
-        var threats=enemies.Where(u=>!CastleShooter(u) && !Ranged(u.Type) && !Siege(u.Type) &&
-            u.Distance(frontierLord.X,frontierLord.Y)<=14)
+        var meleeFoes=enemies.Where(u=>!CastleShooter(u) && !Ranged(u.Type) && !Siege(u.Type)).ToList();
+        var threats=meleeFoes.Where(u=>u.Distance(frontierLord.X,frontierLord.Y)<=14)
             .OrderBy(u=>u.Distance(frontierLord.X,frontierLord.Y)).ThenByDescending(CastleUnitStrength).ThenBy(u=>u.Serial).ToList();
         var danger=threats.FirstOrDefault();
         if(danger==null)return false;
@@ -328,17 +802,11 @@ public sealed unsafe partial class Captain
         }
         if(tick<nextLordMove || frontierLord.Health>frontierLord.MaxHealth*3/4 || danger.Distance(frontierLord.X,frontierLord.Y)>6)
             return false;
-        // A wounded lord can withdraw behind surviving defenders. Prefer a safe
-        // home or allied keep and avoid sending him toward the opposing siege.
-        var havens=buildings.Where(b=>(b.Owner==seat || frontierBuilders.Contains(b.Owner)) &&
-                (IsKeep(b.Type) || TeamEnclosure.Gate(b.Type)))
-            .Select(b=>new[]{b.X+3,b.Y+3}).Concat(guards.Select(u=>new[]{u.X,u.Y}))
-            .Where(pos=>frontierLord.Distance(pos[0],pos[1])>=8 && frontierLord.Distance(pos[0],pos[1])<=90)
-            .Where(pos=>enemies.All(u=>u.Distance(pos[0],pos[1])>=12))
-            .OrderByDescending(pos=>ours.Count(u=>FieldSoldier(u) && u.Distance(pos[0],pos[1])<=10))
-            .ThenBy(pos=>frontierLord.Distance(pos[0],pos[1])).FirstOrDefault();
-        if(havens==null)return false;
-        Order(tick,"Withdraw wounded lord",new[]{frontierLord},havens[0],havens[1],new int[0]);
+        // Never target an occupied building/gate tile or route the lord down keep stairs
+        // into oncoming melee. Hold the keep top unless a demonstrably safer retreat exists.
+        var haven=SelectLordWithdrawalTarget(frontierLord,ours,enemies,meleeFoes,buildings);
+        if(haven==null)return false;
+        Order(tick,"Withdraw wounded lord",new[]{frontierLord},haven[0],haven[1],new int[0]);
         nextLordMove=tick+1100;return true;
     }
 

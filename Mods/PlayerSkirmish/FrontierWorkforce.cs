@@ -11,6 +11,7 @@ public sealed unsafe partial class Captain
     private readonly Dictionary<int,int> observedWorkplaceSlots=new Dictionary<int,int>();
     private int nextStaffSurvey, nextWorkforceLog, nextWorkplaceIssue, workforceCommitted,
         nextFrontierHire, nextEmergencyHire;
+    private Func<E.multiplayer_stats_export> readScore = GameWorld.ReadScore;
     private int defendersAtKeep;
     private bool regularHireRequested, firstRegularHireObserved;
     private int regularHireBaseTroops = -1, regularHireWindowEnd = -1;
@@ -199,18 +200,28 @@ public sealed unsafe partial class Captain
             hud->gold, PendingGoldDebits(hud->game_time), unitCost))
             return false;
         if (frontierName == "The Copper Rider" && ((!emergency && !firstRegularHireObserved) || (paidSupplyActive && unitCost > 0))) {
-            var score = GameWorld.ReadScore();
+            var score = (readScore ?? GameWorld.ReadScore)();
             if (!emergency)
                 ObserveRegularHireRequest(hud->game_time, score.troops_produced[seat], unitCost);
             else
                 ObserveHireGoldDebit(hud->game_time, score.troops_produced[seat], unitCost);
         }
         playerOrders.Recruit(type,1);
+        RecordFrontierHireInCensus((int)type,tick);
         nextFrontierHire=hud->game_time+HireSettlementTicks;
         Log(tick,"Estate seat "+seat+", keep owner "+home.Owner+", native "+hud->game_time+
             ", "+(emergency ? "emergency" : "regular")+" recruit request "+type+
             ", available "+hud->peasants_available_for_troops+", reserve "+workforce.Reserve+".");
         return true;
+    }
+
+    private static int EmergencyBreadCashFloor(E.PlayStateReturnData* hud, bool closeAssault)
+    {
+        // Match FrontierEconomy.ShouldBuyFrontierBread: always preserve at least one emergency
+        // bread purchase at Math.Max(40, live bread quote) under close assault (including as food
+        // approaches 20 from above), and two bread purchases outside close assault.
+        int breadQuote = Math.Max(40, GoodBuyQuote(hud, Enums.Goods.STORED_FOOD_BREAD));
+        return closeAssault ? breadQuote : breadQuote * 2;
     }
 
     private void RecruitWorkforceEmergency(int tick,E.PlayStateReturnData* hud)
@@ -219,11 +230,14 @@ public sealed unsafe partial class Captain
         if(peaceActive || !WorkforceBudget.EmergencyAllowance(emergencyWorkforceHires,clock,nextEmergencyHire) ||
             !workforce.MayHireDefender(hud->peasants_available_for_troops,
                 PendingWorkplace(clock),closeWorkforceThreat,defendersAtKeep))return;
-        int cash=hud->gold-(hud->total_food<20 ? 300 : hud->total_food<40 ? 225 : 75);
+        int pendingDebits=PendingGoldDebits(clock);
+        int stockedFloor=EmergencyBreadCashFloor(hud,true);
+        int stockedCash=hud->gold-pendingDebits-stockedFloor;
+        int cash=hud->gold-pendingDebits-(hud->total_food<20 ? 300 : hud->total_food<40 ? 225 : 75);
         int type=0;
-        if(Count(counts,StoneBarracks)>0 && hud->resources[GoodCrossbows]>0 && hud->resources[GoodLeatherArmour]>0 && cash>=20)
+        if(Count(counts,StoneBarracks)>0 && hud->resources[GoodCrossbows]>0 && hud->resources[GoodLeatherArmour]>0 && stockedCash>=20)
             type=Crossbowman;
-        else if(Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 && cash>=20)
+        else if(Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 && stockedCash>=20)
             type=Pikeman;
         else if(Count(counts,MercenaryPost)>0 && cash>=85)type=Bow;
         else if(Count(counts,BedouinStockade)>0 && cash>=40)type=BedouinSkirmisher;

@@ -333,6 +333,39 @@ public sealed unsafe partial class Captain
         if(food!=0)playerOrders.Sell((Goods)food);
     }
 
+    private static bool StoneFoodEconomyReady(int bakeries,int orchards,int food,int population)
+    {
+        if(bakeries>=2)return true;
+        return orchards>=3 && food>=Math.Max(35,population);
+    }
+
+    private static bool FirstRingNeedsStoneSeal(bool hasShared,int ringStage,bool enclosed,int previousPerimeterCount)
+    {
+        return hasShared && ringStage<=1 && !enclosed && previousPerimeterCount==0;
+    }
+
+    private static int FrontierStoneImportReserve(bool peaceful,int population,int food,int pressure,
+        int inns,int bakeries,int orchards,bool hasShared,int ringStage,bool enclosed,
+        int previousPerimeterCount,bool postPaid,int peaceEndClock,int clock,
+        bool resourceStoneDemand,int resourceArmyReserve)
+    {
+        int reserve=StoneCashReserve(peaceful,population,food,pressure);
+        bool firstRingNeedsSeal=FirstRingNeedsStoneSeal(hasShared,ringStage,enclosed,previousPerimeterCount);
+        bool foodReady=StoneFoodEconomyReady(bakeries,orchards,food,population);
+        if(peaceful && (!foodReady || (inns==0 && !firstRingNeedsSeal)))
+            reserve=Math.Max(reserve,900);
+        if(peaceful && hasShared && ringStage>0 && !firstRingNeedsSeal) {
+            // Once the first perimeter is sealed or expanding to outer rings, finance
+            // long curtains from quarries until there is also money for the army.
+            reserve=Math.Max(reserve,1500+population*6);
+        }
+        if(peaceful && peaceEndClock>clock && peaceEndClock-clock<=9000 && postPaid)
+            reserve=Math.Max(reserve,1500+population*8);
+        if(resourceStoneDemand && pressure==0)
+            reserve=Math.Max(reserve,resourceArmyReserve);
+        return reserve;
+    }
+
     private bool TradeFrontierStone(int tick,E.PlayStateReturnData* hud)
     {
         if(frontierName==null || Count(counts,Market)==0 || tick<nextStoneTrade)return false;
@@ -343,22 +376,16 @@ public sealed unsafe partial class Captain
             playerOrders.Sell(Goods.STORED_STONE_BLOCKS);nextStoneTrade=tick+300;return true;
         }
         bool postPaid=peaceActive && frontierEarlyPost!=null && frontierEarlyPost.All(site=>site.Confirmed);
+        bool firstRingNeedsSeal=FirstRingNeedsStoneSeal(shared!=null,ringStage,enclosed,previousPerimeters.Count);
         // Use quarried stone for the next curtain once the first firing post
-        // is paid. Stock already reserved for masonry stays in the castle.
+        // is paid and the initial perimeter is sealed. Stock already reserved for masonry stays in the castle.
         if(stone>=target-5 || hud->total_food<30 || hud->popularity<50 ||
-            postPaid && stone>=15 && hud->gold<1500)return false;
-        int reserve=StoneCashReserve(peaceActive,hud->population,hud->total_food,frontierThreat);
-        if(peaceActive && (Count(counts,Inn)==0 || Count(counts,Bakery)<2))reserve=Math.Max(reserve,900);
-        if(peaceActive && shared!=null && ringStage>0) {
-            // The first firing post has already been paid for. Finance the long
-            // curtain from domestic deliveries until there is also money for the army.
-            reserve=Math.Max(reserve,1500+hud->population*6);
-        }
-        if(peaceActive && peaceEndClock>hud->game_time && peaceEndClock-hud->game_time<=9000 &&
-            frontierEarlyPost!=null && frontierEarlyPost.All(site=>site.Confirmed))
-            reserve=Math.Max(reserve,1500+hud->population*8);
-        if(resourcePerimeter!=null && FrontierResourceStoneDemand>0 && frontierThreat==0)
-            reserve=Math.Max(reserve,ResourceArmyCashReserve(hud));
+            postPaid && !firstRingNeedsSeal && stone>=15 && hud->gold<1500)return false;
+        bool resourceDemand=resourcePerimeter!=null && FrontierResourceStoneDemand>0;
+        int resourceReserve=resourceDemand ? ResourceArmyCashReserve(hud) : 0;
+        int reserve=FrontierStoneImportReserve(peaceActive,hud->population,hud->total_food,frontierThreat,
+            Count(counts,Inn),Count(counts,Bakery),Count(counts,Orchard),shared!=null,ringStage,enclosed,
+            previousPerimeters.Count,postPaid,peaceEndClock,hud->game_time,resourceDemand,resourceReserve);
         if(hud->gold>reserve+Math.Max(100,(int)hud->trade_buy_costs[GoodStone]) &&
             TryBuyFrontierGoods(hud,Goods.STORED_STONE_BLOCKS,reserve)) {
             nextStoneTrade=tick+300;
