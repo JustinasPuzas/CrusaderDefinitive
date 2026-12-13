@@ -613,11 +613,25 @@ public sealed unsafe partial class Captain
         if(frontierProduction!=null) return frontierProduction;
         // Read the actual deposits before choosing a supply chain. Sampling at four
         // tiles keeps this initial survey small enough for each independent helper.
+        var read=layerTerrain ?? Terrain;
         for(int dx=-96;dx<=96;dx+=4) for(int dy=-96;dy<=96;dy+=4) {
-            var tile=Terrain(home.X+dx,home.Y+dy);
+            int px=home.X+dx, py=home.Y+dy;
+            if(!GameWorld.ContainsCoordinate(px,py))continue;
+            var tile=read(px,py);
             frontierIron|=tile.town_iron>0;
             frontierStone|=tile.town_stone_value>0;
             if(tile.town_oasis>0 && tile.path_connection_layer>0) frontierFarmland++;
+        }
+        // On arid/river maps where fertile oasis clusters sit past 96 tiles, widen the farmland
+        // survey outward so food farms remain planned instead of collapsing to zero.
+        if(frontierFarmland<8) {
+            for(int dx=-180;dx<=180;dx+=4) for(int dy=-180;dy<=180;dy+=4) {
+                if(Math.Abs(dx)<=96 && Math.Abs(dy)<=96)continue;
+                int px=home.X+dx, py=home.Y+dy;
+                if(!GameWorld.ContainsCoordinate(px,py))continue;
+                var tile=read(px,py);
+                if(tile.town_oasis>0 && tile.path_connection_layer>0) frontierFarmland++;
+            }
         }
         bool orchard=specialty==FrontierLords.Specialty.Food;
         int iron=frontierIron ? (specialty==FrontierLords.Specialty.Armour ? 10 : 8) : 0;
@@ -700,6 +714,10 @@ public sealed unsafe partial class Captain
         // and while Copper still lacks its first mercenary post before first hire, non-recruiting
         // builds also preserve the post's native wood cost so recovery reaches a legal build.
         if(existingCount==0 && (type==Woodcutter || type==Granary || type==Market))return true;
+        // Outside the pre-bell/pre-first-hire protection window, if local timber has stalled and
+        // wood is already below the 40-wood reserve floor (e.g., 0m-peace open-desert grove depletion),
+        // allow spending 3 wood on another woodcutter hut to restore timber production.
+        if(!protectedWindow && timberStalled && type==Woodcutter && wood<CopperTimberFloor && wood>=woodCost)return true;
         int floor=CopperTimberFloor;
         if(needsFirstPost && !(existingCount==0 && (type==MercenaryPost || type==BedouinStockade)))
             floor+=CopperMissingRecruitWoodCost(true);
