@@ -10,6 +10,8 @@ public sealed unsafe partial class Captain
     private const int HuntingRadius = 75;
     private const int SettlementOrderWindow = 80;
     private int nextWildlifeSurvey, nextSettlementLog, localDeer;
+    private List<Building> lastSurveyBuildings;
+    private List<Soldier> observedEnemyTroops;
     private bool hovelAvailable, hunterAvailable, surveyedSettlement;
     private Func<int, bool> mapperAvailable = E.IsMapperAvailable;
     private readonly Dictionary<int, SettlementRequest> settlementRequests =
@@ -39,9 +41,32 @@ public sealed unsafe partial class Captain
         }
     }
 
-    private void SurveyFrontierSettlement(int tick, E.PlayStateReturnData* hud, Battlefield board, List<Building> own)
+    private bool IsSafeDeerLocation(int deerX, int deerY, List<Building> buildings)
+    {
+        if (home == null) return false;
+        if (buildings != null && !WithinKeepEstate(home, buildings, deerX, deerY)) return false;
+        if (observedEnemyTroops != null) {
+            for (int i = 0; i < observedEnemyTroops.Count; i++) {
+                var foe = observedEnemyTroops[i];
+                if (Math.Max(Math.Abs(deerX - foe.X), Math.Abs(deerY - foe.Y)) <= EconomyPolicy.DeerEnemySafeRadius)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private int CountSafeEstateDeer(Battlefield board, List<Building> buildings)
+    {
+        if (board == null || home == null) return 0;
+        var world = buildings ?? lastSurveyBuildings;
+        return board.CountLivingDeerNear(home.X, home.Y, HuntingRadius,
+            (dx, dy) => IsSafeDeerLocation(dx, dy, world));
+    }
+
+    private void SurveyFrontierSettlement(int tick, E.PlayStateReturnData* hud, Battlefield board, List<Building> own, List<Building> buildings = null)
     {
         if (frontierName == null) return;
+        if (buildings != null) lastSurveyBuildings = buildings;
         if (tick > layerPlacementTick) layerPlacementTick = tick;
         foreach (int type in settlementRequests.Keys.ToArray()) {
             SettlementRequest request;
@@ -86,7 +111,7 @@ public sealed unsafe partial class Captain
         }
         if (hud->game_time >= nextWildlifeSurvey) {
             nextWildlifeSurvey = hud->game_time + 300;
-            localDeer = board.CountLivingDeerNear(home.X, home.Y, HuntingRadius);
+            localDeer = CountSafeEstateDeer(board, buildings);
             var checkMapper = mapperAvailable ?? E.IsMapperAvailable;
             hunterAvailable = checkMapper((int)Mapper.MAPPER_HUNTER);
             hovelAvailable = checkMapper((int)Mapper.MAPPER_HOVEL);
@@ -130,9 +155,8 @@ public sealed unsafe partial class Captain
             hovelAvailable = permitted;
         } else if (plan.Type == Hunter) {
             hunterAvailable = permitted;
-            if (permitted) localDeer = board.CountLivingDeerNear(home.X, home.Y, HuntingRadius);
-            if (permitted && SettlementBuildPolicy.HuntingGoal(plan.Goal + ExtraCapacity(plan), localDeer, permitted) <=
-                Count(counts, Hunter)) {
+            if (permitted && board != null) localDeer = CountSafeEstateDeer(board, lastSurveyBuildings);
+            if (permitted && FrontierSupplyGoal(plan, plan.Goal + ExtraCapacity(plan)) <= Count(counts, Hunter)) {
                 EstateBuildMiss(plan,tick,hud,"local deer can no longer support another hut");
                 return false;
             }
