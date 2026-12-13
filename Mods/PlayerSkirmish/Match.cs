@@ -15,14 +15,18 @@ public static class Program
 
     public static int Main(string[] args)
     {
-        string data = args[0];
+        Bind(args[0]);
+        return Start(args);
+    }
+
+    internal static void Bind(string data)
+    {
         AppDomain.CurrentDomain.AssemblyResolve += delegate(object sender, ResolveEventArgs request) {
             string path = Path.Combine(data, "Managed", new AssemblyName(request.Name).Name + ".dll");
             return File.Exists(path) ? Assembly.LoadFrom(path) : null;
         };
         if (!SetDllDirectory(Path.Combine(data, "Plugins", "x86_64")))
             throw new IOException("Could not load the simulation library.");
-        return Start(args);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -38,13 +42,9 @@ public static class Program
 public static unsafe class Match
 {
     public static readonly string[] Lords={"The Captain","The Iron Warden","The Kestrel","The Sapper"};
-    public static int Run(string data, string work, int limit, int seed, string report, bool capture, bool interactive,int rivals,bool terra,bool warChest,int peaceMinutes,string mapName,bool prebuilt,string frontier=null,bool lockstep=false)
+    internal static string[] Register(E.MultiplayerSetupData setup, string work, int rivals,
+                                      bool warChest, int peaceMinutes, bool prebuilt, string frontier)
     {
-        if(lockstep && (interactive || terra)) throw new ArgumentException("Lockstep requires autonomous controllers.");
-        string assets = Path.Combine(data, "StreamingAssets");
-        string map = Path.Combine(assets, "Maps", mapName+".map");
-        if (!File.Exists(map)) throw new FileNotFoundException(map);
-        var setup = OfflineSimulation.BeginSetup(assets, work);
         setup.advanced_skirmish_options = 1;
         setup.advopt_pre_build = prebuilt ? 1 : 0;
         setup.advopt_enemy_hps = 1;
@@ -66,11 +66,30 @@ public static unsafe class Match
         for (int i = 0; i < rivals; i++)
             CustomLord.Register(i+2, 30+i, 2, Path.Combine(work, Lords[i+1]+".lordjson"),
                                 Path.Combine(work, castles[i]+".aivjson"));
+        return names;
+    }
+
+    internal static E.LoadMapReturnData LoadFresh(string map, int seed, int rivals)
+    {
         var loaded = OfflineSimulation.LoadMap(map, seed);
         if (loaded.mapSize <= 0 || loaded.computer_register0 != 0 || loaded.computer_register1 != 31 ||
             (rivals>=2 && loaded.computer_register2!=32) || (rivals==3 && loaded.computer_register3!=33))
             throw new InvalidDataException("Map did not register the expected player and custom AI seats.");
-        var simulation = OfflineSimulation.Start(seed,lockstep);
+        return loaded;
+    }
+
+    public static int Run(string data, string work, int limit, int seed, string report, bool capture, bool interactive,
+                          int rivals, bool terra, bool warChest, int peaceMinutes, string mapName, bool prebuilt,
+                          string frontier = null, bool lockstep = false)
+    {
+        if (lockstep && (interactive || terra)) throw new ArgumentException("Lockstep requires autonomous controllers.");
+        string assets = Path.Combine(data, "StreamingAssets");
+        string map = Path.Combine(assets, "Maps", mapName+".map");
+        if (!File.Exists(map)) throw new FileNotFoundException(map);
+        var setup = OfflineSimulation.BeginSetup(assets, work);
+        var names = Register(setup, work, rivals, warChest, peaceMinutes, prebuilt, frontier);
+        var loaded = LoadFresh(map, seed, rivals);
+        var simulation = OfflineSimulation.Start(seed, lockstep);
         var captain = new Captain(1,names[1],false,Enumerable.Range(2,rivals).ToArray());
         if(!String.IsNullOrEmpty(frontier)) {
             captain.SetFrontier(frontier,new[]{1},1);

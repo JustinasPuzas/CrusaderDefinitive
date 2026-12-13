@@ -28,10 +28,20 @@ namespace Crusader.Offline
         // before LoadSkirmishMap. Keep each simulation's autosave in its own directory.
         public static E.MultiplayerSetupData BeginSetup(string assets, string work)
         {
+            return BeginSetup(assets, work, false);
+        }
+
+        internal static E.MultiplayerSetupData BeginSetup(string assets, string work, bool restoring)
+        {
             if (!Directory.Exists(assets)) throw new DirectoryNotFoundException(assets);
             Directory.CreateDirectory(work);
             E.sendPath(assets, Path.Combine(work, "auto.sav"), work);
             GameBuild.RequireSupportedModule();
+            if (restoring)
+            {
+                var info = new E.LoadMapReturnData();
+                E.DLL_PreInitMap_Editor(160, 0, false, true, (byte*)&info);
+            }
             return E.initMultiplayerGame(true, new byte[0]);
         }
 
@@ -55,6 +65,18 @@ namespace Crusader.Offline
             if (!lockstep) E.StartMultiplayerGame(false);
             E.DLL_SetMPRandSeed(seed);
             if (lockstep) E.DLL_StartMultiplayerGameSynced();
+            return new OfflineSimulation();
+        }
+
+        // After registering the saved seats, restore the native clock and RNG in place.
+        internal static OfflineSimulation Restore(string save, int size)
+        {
+            GameBuild.EnsureSupported();
+            byte[] path = System.Text.Encoding.Unicode.GetBytes(Path.GetFullPath(save));
+            var info = new E.LoadMapReturnData();
+            fixed (byte* p = path)
+                if (E.DLL_LoadSaveGame(p, path.Length, (byte*)&info, false) <= 0 || info.mapSize != size)
+                    throw new InvalidDataException("Native snapshot load failed or map size changed.");
             return new OfflineSimulation();
         }
 
