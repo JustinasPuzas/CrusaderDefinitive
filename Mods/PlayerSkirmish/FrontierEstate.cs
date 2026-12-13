@@ -1222,8 +1222,8 @@ public sealed unsafe partial class Captain
             return existingCount < 6 && wood >= Math.Max(3, woodCost) && idlePeasants >= 1;
         }
         if (!IsOpeningInfrastructureDuringTimberStartup(type, existingCount, quarries)) return false;
-        // Align Quarry #1 with the 20-wood opening priority threshold; retain the +5 margin for other builds.
-        int minWood = type == Quarry && existingCount == 0
+        // Align Quarry #1 and IronMine #1 with the 20-wood opening threshold; retain the +5 margin for other builds.
+        int minWood = (type == Quarry || type == IronMine) && existingCount == 0
             ? Math.Max(20, woodCost)
             : Math.Max(20, woodCost + 5);
         if (wood < minWood) return false;

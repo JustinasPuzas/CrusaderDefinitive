@@ -51,6 +51,7 @@ public sealed unsafe partial class Captain {
         if(plan==null) {LayerStatus(tick,"no safe keep-capacity enclosure fits; retaining early firing front");return;}
         firstCurtain=curtain;shared=plan;reservedOuter=null;ringStage=1;enclosed=false;
         curtain=CurtainWork().Select(LocalSite).ToList();LayerSlots(plan,buildings,1);
+        nextStoneReview=0;
         LayerStatus(tick,"keep blueprint: "+plan.Sites.Count(p=>p.Mapper==LookoutTowerMapper)+" lookouts, "+plan.Sites.Count(p=>p.Mapper==SquareTowerMapper)+" large towers; physical completion pending");
     }
     private IEnumerable<Site> LayerRepairWork() {

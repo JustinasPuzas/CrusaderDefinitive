@@ -24,7 +24,9 @@ namespace Crusader.Game
         internal const int IronMineMaxHeightDelta = 12;
 
         private const int StockpileSize = 5;
-        private const int RouteMargin = 16;
+        internal const int RouteMargin = 16;
+        internal const int WideRouteMargin = 64;
+        private const int WideRouteMaxVisited = 80000;
         private const int GateRouteRadius = 64;
         private const int GateRouteMargin = 8;
         private const int ArrivalMaxHeightDelta = 16;
@@ -204,21 +206,36 @@ namespace Crusader.Game
         private bool Route(int left, int top, int size, Building quarry, bool existingStructure,
             int blockLeft, int blockTop, int blockSize)
         {
+            bool clipped;
+            if (RouteWithMargin(left, top, size, quarry, existingStructure, blockLeft, blockTop, blockSize,
+                RouteMargin, 0, out clipped))
+                return true;
+            if (!clipped)
+                return false;
+            bool wideClipped;
+            return RouteWithMargin(left, top, size, quarry, existingStructure, blockLeft, blockTop, blockSize,
+                WideRouteMargin, WideRouteMaxVisited, out wideClipped);
+        }
+
+        private bool RouteWithMargin(int left, int top, int size, Building quarry, bool existingStructure,
+            int blockLeft, int blockTop, int blockSize, int margin, int maxVisited, out bool clipped)
+        {
+            clipped = false;
             int right = left + size - 1, bottom = top + size - 1;
             if (!GameWorld.ContainsCoordinate(left, top) || !GameWorld.ContainsCoordinate(right, bottom))
                 return false;
             int blockRight = blockLeft + blockSize - 1, blockBottom = blockTop + blockSize - 1;
             // Scan a belt around the estate, including room to detour through nearby open gates.
             var targets = quarry == null ? stockpiles : stockpiles.Concat(new[] { quarry }).ToArray();
-            int minX = Math.Min(left, targets.Min(b => b.X)) - RouteMargin;
-            int minY = Math.Min(top, targets.Min(b => b.Y)) - RouteMargin;
-            int maxX = Math.Max(right, targets.Max(b => b.X)) + RouteMargin + 6;
-            int maxY = Math.Max(bottom, targets.Max(b => b.Y)) + RouteMargin + 6;
+            int minX = Math.Min(left, targets.Min(b => b.X)) - margin;
+            int minY = Math.Min(top, targets.Min(b => b.Y)) - margin;
+            int maxX = Math.Max(right, targets.Max(b => b.X)) + margin + 6;
+            int maxY = Math.Max(bottom, targets.Max(b => b.Y)) + margin + 6;
             if (blockSize > 0) {
-                minX = Math.Min(minX, blockLeft - RouteMargin);
-                minY = Math.Min(minY, blockTop - RouteMargin);
-                maxX = Math.Max(maxX, blockRight + RouteMargin);
-                maxY = Math.Max(maxY, blockBottom + RouteMargin);
+                minX = Math.Min(minX, blockLeft - margin);
+                minY = Math.Min(minY, blockTop - margin);
+                maxX = Math.Max(maxX, blockRight + margin);
+                maxY = Math.Max(maxY, blockBottom + margin);
             }
             foreach (var gate in openGates) {
                 if (!stockpiles.Any(s => Math.Max(Math.Abs(gate.X - s.X), Math.Abs(gate.Y - s.Y)) <= GateRouteRadius) &&
@@ -239,6 +256,7 @@ namespace Crusader.Game
 
             for (int x = left - 1; x <= right + 1; x++)
                 for (int y = top - 1; y <= bottom + 1; y++) {
+                    if (maxVisited > 0 && visited.Count >= maxVisited) return false;
                     if ((x < left || x > right) == (y < top || y > bottom) ||
                         !GameWorld.ContainsCoordinate(x, y)) continue;
                     if (blockSize > 0 && x >= blockLeft && x <= blockRight && y >= blockTop && y <= blockBottom)
@@ -267,8 +285,12 @@ namespace Crusader.Game
                         int links = current.path_linkage_layer;
                         for (int step = 0; step < Link.Length; step++) {
                             int nx = cx + StepX[step], ny = cy + StepY[step];
-                            if (nx < minX || nx > maxX || ny < minY || ny > maxY ||
-                                nx >= left && nx <= right && ny >= top && ny <= bottom ||
+                            if (nx < minX || nx > maxX || ny < minY || ny > maxY) {
+                                if (GameWorld.ContainsCoordinate(nx, ny) && (links & Link[step]) != 0)
+                                    clipped = true;
+                                continue;
+                            }
+                            if (nx >= left && nx <= right && ny >= top && ny <= bottom ||
                                 blockSize > 0 && nx >= blockLeft && nx <= blockRight && ny >= blockTop && ny <= blockBottom)
                                 continue;
                             var next = Tile(nx, ny);
@@ -279,7 +301,8 @@ namespace Crusader.Game
                                 reachesQuarry |= quarry != null && next.structure_layer == quarry.Id;
                                 if (reachesStock && reachesQuarry) return true;
                             }
-                            if ((links & Link[step]) != 0 && (next.path_linkage_layer & Link[step ^ 1]) != 0 &&
+                            if ((maxVisited <= 0 || visited.Count < maxVisited) &&
+                                (links & Link[step]) != 0 && (next.path_linkage_layer & Link[step ^ 1]) != 0 &&
                                 Walkable(next) && visited.Add(Key(nx, ny))) queue.Enqueue(Key(nx, ny));
                         }
                     }

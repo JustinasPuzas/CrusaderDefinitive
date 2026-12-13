@@ -265,6 +265,7 @@ public sealed unsafe partial class Captain
             score=100*score/(sites.Count+12)-Math.Abs(offset);
             if(score>best) {best=score;curtain=sites;}
         }
+        nextStoneReview=0;
         Log(tick,"Castle front planned around gate at "+curtain[0].X+","+curtain[0].Y+" with two flanking towers.");
     }
     private bool Reserved(int x,int y)
@@ -634,8 +635,10 @@ public sealed unsafe partial class Captain
                     continue;
                 }
                 if(CurtainSiteBlockedByResourceRoad(site))continue;
+                bool onStandingFarm = wall && ((tile.logic_layer & TeamEnclosure.FarmPlotFlag) != 0 ||
+                    TeamEnclosure.OnStandingFarmFootprint(buildings, site.X, site.Y));
                 if(shared!=null && wall && !site.TowerAccess && tick>=nextBypass &&
-                    (tile.structure_layer!=0 || tile.path_connection_layer<=0 || site.Tries>=4 && site.Tries%2==0)) {
+                    (tile.structure_layer!=0 || tile.path_connection_layer<=0 || onStandingFarm || site.Tries>=4 && site.Tries%2==0)) {
                     if(BypassCurtain(site.X,site.Y,buildings)) {
                         Log(tick,"Linking the wall around blocked tile "+site.X+","+site.Y+".");
                         RefreshCurtain();
@@ -645,9 +648,9 @@ public sealed unsafe partial class Captain
                     nextBypass=tick+180;
                     if(site.Tries>=4)site.Tries++;
                     site.Next=tick+(site.Tries>=6 ? 3600 : 1200);
-                    if(site.Tries>=4)continue;
+                    if(site.Tries>=4 || onStandingFarm)continue;
                 }
-                if (tile.path_connection_layer<=0 || tile.structure_layer!=0 || StandingWall(tile) || (shared==null && site.Tries>=6)) continue;
+                if (tile.path_connection_layer<=0 || tile.structure_layer!=0 || onStandingFarm || StandingWall(tile) || (shared==null && site.Tries>=6)) continue;
                 int cost=wall?1:mapper==StairMapper?6:mapper==SquareTowerMapper?35:mapper==RoundTowerMapper?40:10;
                 // Preserve the first barracks allocation from all new masonry.
                 // Previously observed curtain/gate repairs retain emergency priority.

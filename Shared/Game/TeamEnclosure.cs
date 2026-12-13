@@ -26,6 +26,7 @@ namespace Crusader.Game
         private Bounds boundary;
         private const int Width = GameWorld.NativeWidth;
         private const int River = 0x100000, Ford = 0x200000, Sea = 1, Cliff = 0x80;
+        public const int FarmPlotFlag = 0x0004;
         private static readonly int[] Neighbours = {-Width, Width, -1, 1};
         private static int Key(int x,int y) {return x*Width+y;}
         private static int Distance(int x,int y,int a,int b) {return Math.Max(Math.Abs(x-a),Math.Abs(y-b));}
@@ -134,6 +135,25 @@ namespace Crusader.Game
         }
         public static bool Gate(int type) {return type>=45 && type<=48 || type>=127 && type<=134;}
         public static bool Tower(int type) {return type>=74 && type<=78;}
+        public static int FarmPlotWidth(int type)
+        {
+            if (type == 32 || type == 33) return 10; // Orchard (Apple Farm), Dairy Farm
+            if (type == 30 || type == 31) return 9;  // Wheat Farm, Hops Farm
+            return 0;
+        }
+        public static bool OnStandingFarmFootprint(IList<Building> buildings, int x, int y)
+        {
+            if (buildings == null) return false;
+            for (int i = 0; i < buildings.Count; i++) {
+                var b = buildings[i];
+                if (b.Id <= 0) continue;
+                int width = FarmPlotWidth(b.Type);
+                if (width <= 0) continue;
+                if (x >= b.X && x < b.X + width && y >= b.Y && y < b.Y + width)
+                    return true;
+            }
+            return false;
+        }
         public static bool Stair(E.LogicDebugInfo tile)
         {return tile.height_layer>tile.default_height_layer && tile.wall_gfx_layer!=0;}
         public static bool NaturalBarrier(E.LogicDebugInfo t)
@@ -148,10 +168,26 @@ namespace Crusader.Game
             private readonly Dictionary<int,E.LogicDebugInfo> tiles=new Dictionary<int,E.LogicDebugInfo>();
             internal readonly Dictionary<int,Building> Forts;
             internal readonly HashSet<int> Owners;
+            private readonly List<Bounds> farmFootprints;
             internal Survey(Func<int,int,E.LogicDebugInfo> read,IList<Building> buildings,List<Building> keeps)
             {
                 this.read=read; Owners=new HashSet<int>(keeps.Select(b=>b.Owner));
                 Forts=buildings.Where(b=>Owners.Contains(b.Owner) && (Gate(b.Type)||Tower(b.Type))).ToDictionary(b=>b.Id);
+                farmFootprints=new List<Bounds>();
+                foreach(var b in buildings) {
+                    if(b.Id<=0) continue;
+                    int width=FarmPlotWidth(b.Type);
+                    if(width<=0) continue;
+                    farmFootprints.Add(new Bounds{L=b.X,R=b.X+width-1,T=b.Y,B=b.Y+width-1});
+                }
+            }
+            internal bool FarmFootprint(int x,int y)
+            {
+                for(int i=0;i<farmFootprints.Count;i++) {
+                    var f=farmFootprints[i];
+                    if(x>=f.L && x<=f.R && y>=f.T && y<=f.B) return true;
+                }
+                return false;
             }
             internal E.LogicDebugInfo Tile(int x,int y)
             {
@@ -168,7 +204,8 @@ namespace Crusader.Game
             {
                 var t=Tile(x,y);
                 return t.path_connection_layer>0 && t.structure_layer==0 && !Wall(t) &&
-                    (t.logic_layer&(River|Ford|Sea|Cliff|0x1000))==0 && t.town_stone_value==0 && t.town_iron==0;
+                    (t.logic_layer&(River|Ford|Sea|Cliff|0x1000|FarmPlotFlag))==0 &&
+                    t.town_stone_value==0 && t.town_iron==0 && !FarmFootprint(x,y);
             }
             internal bool Edge(int x,int y) {var t=Tile(x,y);return NaturalBarrier(t)||Friendly(t)||Open(x,y);}
             internal bool Footprint(int x,int y,int radius)
@@ -842,9 +879,9 @@ namespace Crusader.Game
             if(Distance(x,y,cx,cy)<=12 && CornerBypass(x,y,cx,cy,survey,original,innerGates,rings,buildings,read,bypassBaseline))return true;
             if(Math.Abs(dx)+Math.Abs(dy)!=1)return false;
             int before=1,after=1;
-            while(before<=16 && !EdgeClear(survey,x-before*dy,y-before*dx,innerGates))before++;
-            while(after<=16 && !EdgeClear(survey,x+after*dy,y+after*dx,innerGates))after++;
-            if(before>16 || after>16)return false;
+            while(before<=22 && !EdgeClear(survey,x-before*dy,y-before*dx,innerGates))before++;
+            while(after<=22 && !EdgeClear(survey,x+after*dy,y+after*dx,innerGates))after++;
+            if(before>22 || after>22)return false;
             for(int extra=0;extra<=5;extra++) {
                 int left=before+extra,right=after+extra;
                 var replaced=new HashSet<int>();
@@ -900,9 +937,9 @@ namespace Crusader.Game
         {
             int ix=cx==boundary.L?1:-1,iy=cy==boundary.T?1:-1;
             int a=Math.Abs(x-cx)+1,b=Math.Abs(y-cy)+1;
-            while(a<=18 && !EdgeClear(s,cx+a*ix,cy,innerGates))a++;
-            while(b<=18 && !EdgeClear(s,cx,cy+b*iy,innerGates))b++;
-            if(a>18 || b>18)return false;
+            while(a<=22 && !EdgeClear(s,cx+a*ix,cy,innerGates))a++;
+            while(b<=22 && !EdgeClear(s,cx,cy+b*iy,innerGates))b++;
+            if(a>22 || b>22)return false;
             var replaced=new HashSet<int>();
             for(int i=0;i<a;i++) replaced.Add(Key(cx+i*ix,cy));
             for(int i=0;i<b;i++) replaced.Add(Key(cx,cy+i*iy));
