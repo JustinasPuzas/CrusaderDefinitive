@@ -129,13 +129,20 @@ public sealed unsafe class Battlefield
     // unit positions before issuing a player order that can close on a worker.
     internal int CountLivingDeerNear(int x, int y, int radius)
     {
+        return CountLivingDeerNear(x, y, radius, null);
+    }
+
+    internal int CountLivingDeerNear(int x, int y, int radius, Func<int, int, bool> safePoint)
+    {
         int count = 0;
         for (int id = 1; id < 10000; id++) {
             byte* unit = units + id * 0x490;
             if (*(short*)(unit + 0x88) != 2 || *(ushort*)(unit + 0x29c) == 1 ||
                 *(ushort*)(unit + 0x8a) != (int)Enums.eChimps.CHIMP_TYPE_DEER) continue;
             int deerX = *(ushort*)(unit + 0xc0), deerY = *(ushort*)(unit + 0xc2);
-            if (Math.Max(Math.Abs(deerX - x), Math.Abs(deerY - y)) <= radius) count++;
+            if (Math.Max(Math.Abs(deerX - x), Math.Abs(deerY - y)) > radius) continue;
+            if (safePoint != null && !safePoint(deerX, deerY)) continue;
+            count++;
         }
         return count;
     }

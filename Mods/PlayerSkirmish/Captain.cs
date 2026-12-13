@@ -286,6 +286,7 @@ public sealed unsafe partial class Captain
             counts[p.Type] = total;
         }
         if(Count(counts,Granary)>0)hadGranary=true;
+        if(FrontierEconomyActive)RefreshFrontierFoodMix(hud);
         ObserveCopperRecruitSites(own);
         bool estateReady=frontierName==null || FrontierCoreReady(hud);
         EnsureCastleLayers(tick,buildings);
@@ -328,7 +329,7 @@ public sealed unsafe partial class Captain
             .Where(p=>p.Type!=Garden || peaceMinutes>0 && tick>9000 && hud->gold>550)
             .Where(p=>p.Type!=OxTether || Count(counts,Quarry)>0)
             .Where(p=>p.Type!=Bakery || Count(counts,Mill)>0 || hud->resources[GoodFlour]>3)
-            .Where(p=>p.Type!=Mill || Count(counts,WheatFarm)>0)
+            .Where(p=>p.Type!=Mill || Count(counts,WheatFarm)>0 || (FrontierEconomyActive && frontierFoodMix.ImportWheat && Count(counts,Market)>0) || hud->resources[GoodWheat]>0)
             .Where(p => p.Type != Hovel || (frontierName!=null ? housingReady : hud->housing_cap-hud->population<12))
             .OrderBy(p => needsGranary && p.Type==Granary ? -3 : crowded && p.Type==Hovel ? -2 : crowded && p.Type==Stockpile && hud->resources[GoodWood]<6 ? -1 : Count(counts,p.Type) == 0 && (p.Type==Granary || p.Type==Market || p.Type==MercenaryPost) ? 0 : 1)
             .ThenBy(p => frontierName!=null && workforce.FirstFoodOrTimber(p.Type) ? 0 : 1)
@@ -338,6 +339,7 @@ public sealed unsafe partial class Captain
                 hud->peasants_available_for_troops, tick, Count(lastTrial,p.Type)))
             .ThenBy(p => FrontierEconomyActive && peaceActive && p.Type==Inn && Count(counts,Inn)==0 &&
                 tick-Count(lastTrial,p.Type)>=150 && hud->resources[GoodWood]>=20 ? 0 : 1)
+            .ThenBy(p => FrontierFoodBuildPriority(p.Type, hud))
             .ThenBy(p => Count(lastTrial,p.Type) + Count(counts,p.Type) * 32);
         foreach (var p in priorities)
         {
@@ -610,7 +612,8 @@ public sealed unsafe partial class Captain
                 " owned by seat "+home.Owner+" at native "+hud->game_time+".");
             loggedEstateOwner=true;
         }
-        SurveyFrontierSettlement(tick,hud,board,own);
+        ownGranary = own.FirstOrDefault(b => b.Type == Granary);
+        SurveyFrontierSettlement(tick,hud,board,own,buildings);
         SurveyWorkforce(tick,hud,board,own);
         if(CheckFletcher(tick,own,hud))return;
         if (orderPhase == 0) Build(tick, hud, own, buildings, board);
@@ -626,6 +629,7 @@ public sealed unsafe partial class Captain
             // Steam releases the starting army at the end of peace. Some local
             // replicas expose starting pieces earlier than the online player can use them.
             var troops=OnlineBuildUp ? new List<Soldier>() : figures.Where(u=>u.Type!=LordChimp).ToList();
+            observedEnemyTroops=troops.Where(u=>Opposes(u.Owner) && !IsNonCombatSupportUnit(u.Type)).ToList();
             ManageFrontierGates(tick,figures,buildings,board);
             if(tick>=nextReview) {
                 Review(tick,hud,own,troops,peaceActive ? "Build-up" : "At war");

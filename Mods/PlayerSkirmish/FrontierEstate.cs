@@ -1193,6 +1193,10 @@ public sealed unsafe partial class Captain
             case Quarry: return existingCount < 2;
             case OxTether: return existingCount < Math.Max(3, quarries * 2);
             case EngineersGuild: return existingCount == 0;
+            case WheatFarm: return existingCount < 3;
+            case Mill: return existingCount == 0;
+            case Bakery: return existingCount < 4;
+            case Hunter: return existingCount < 2;
             case Orchard: return existingCount < 4;
             case StoneBarracks:
             case MercenaryPost:
