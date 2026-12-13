@@ -211,6 +211,24 @@ internal static class PlayerOrdersChecks
         RequireThrows<ArgumentNullException>(() => orders.Build(null, 100, 100), sink, "null build option");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.BeginMapTool(Enums.eMappers.MAPPER_NULL), sink, "null mapper");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.BeginMapTool(Enums.eMappers.END_OF_MAPPERS), sink, "end mapper");
+        foreach (var option in BuildOption.Catalog)
+            Require(PlayerOrders.IsValidMapper(option.Mapper), "IsValidMapper rejected catalog mapper " + option.Mapper);
+        foreach (var validMapper in new[] {
+            Enums.eMappers.MAPPER_WALL, Enums.eMappers.MAPPER_STAIR, Enums.eMappers.MAPPER_MOAT,
+            Enums.eMappers.MAPPER_TOWER1, Enums.eMappers.MAPPER_TOWER4, Enums.eMappers.MAPPER_TOWER5,
+            Enums.eMappers.MAPPER_GATE_STONE1A, Enums.eMappers.MAPPER_GATE_STONE1B,
+            Enums.eMappers.MAPPER_CATAPULT, Enums.eMappers.MAPPER_TREBUCHET, Enums.eMappers.MAPPER_SIEGE_TOWER,
+            Enums.eMappers.MAPPER_BATTERING_RAM, Enums.eMappers.MAPPER_PORTABLE_SHIELD,
+            Enums.eMappers.MAPPER_BALLISTA, Enums.eMappers.MAPPER_ARAB_BALLISTA
+        })
+            Require(PlayerOrders.IsValidMapper(validMapper), "IsValidMapper rejected valid mapper " + validMapper);
+        foreach (int badMapper in new[] { -1, 0, 30, 67, 233, 248, 459, (int)Enums.eMappers.END_OF_MAPPERS, 999 }) {
+            var hole = (Enums.eMappers)badMapper;
+            Require(!PlayerOrders.IsValidMapper(hole), "IsValidMapper accepted invalid mapper " + badMapper);
+            RequireThrows<ArgumentOutOfRangeException>(() => orders.BeginMapTool(hole), sink, "begin undefined mapper " + badMapper);
+            RequireThrows<ArgumentOutOfRangeException>(() => orders.StepMapTool(hole, 100, 100, 1), sink, "step undefined mapper " + badMapper);
+            RequireThrows<ArgumentOutOfRangeException>(() => orders.PlaceMapTool(hole, 100, 100), sink, "place undefined mapper " + badMapper);
+        }
         RequireThrows<ArgumentOutOfRangeException>(() => orders.StepMapTool(Enums.eMappers.MAPPER_WALL, -1, 100, 0), sink, "negative x");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.StepMapTool(Enums.eMappers.MAPPER_WALL, 100, GameWorld.NativeWidth, 0), sink, "out of bounds y");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.StepMapTool(Enums.eMappers.MAPPER_WALL, 100, 100, -1), sink, "mouseState -1");
@@ -506,7 +524,31 @@ public sealed unsafe partial class Captain
         })) throw new Exception("Siege attack-here routing mismatch: " + String.Join("; ", sink.Calls));
         sink.Calls.Clear();
 
+        // Rejected/undefined native siege build mappers must clear pending placement for retry with zero map calls.
+        foreach (int rejectedMapper in new[] { 0, 67, 248, (int)Enums.eMappers.END_OF_MAPPERS }) {
+            sink.NextGameActionResult = rejectedMapper;
+            bot.siegeCrew = new[] { 101, 102 };
+            bot.siegeBuild = Enums.GameActionCommand.EngBuild_Catapult;
+            bot.siegeRecharge = true;
+            bot.placementTick = 750;
+            bot.MouseX = 360;
+            bot.MouseY = 365;
+            if (!bot.AdvanceSiegePlacement(754, &hud))
+                throw new Exception("Rejected siege mapper phase 4 did not consume tick for mapper " + rejectedMapper);
+            if (bot.siegeCrew != null || bot.siegeMapper != 0 || bot.siegeRecharge || bot.MouseX != -1 || bot.MouseY != -1)
+                throw new Exception("Rejected siege mapper did not clear pending placement state for mapper " + rejectedMapper);
+            if (bot.AdvanceSiegePlacement(756, &hud) || bot.AdvanceSiegePlacement(758, &hud) ||
+                bot.AdvanceSiegePlacement(759, &hud) || bot.AdvanceSiegePlacement(760, &hud))
+                throw new Exception("Cleared siege placement still executed later phases for mapper " + rejectedMapper);
+            if (!sink.Calls.SequenceEqual(new[] {
+                "GameAction(" + (int)Enums.GameActionCommand.EngBuild_Catapult + ",0,0,0)"
+            })) throw new Exception("Rejected siege mapper emitted unexpected calls: " + String.Join("; ", sink.Calls));
+            sink.Calls.Clear();
+        }
+
+        // Valid siege retry still emits the unchanged placement sequence.
         sink.NextGameActionResult = (int)Enums.eMappers.MAPPER_CATAPULT;
+        bot.siegeCrew = new[] { 101, 102 };
         bot.siegeBuild = Enums.GameActionCommand.EngBuild_Catapult;
         bot.placementTick = 800;
         bot.AdvanceSiegePlacement(804, &hud);
@@ -514,6 +556,9 @@ public sealed unsafe partial class Captain
         bot.AdvanceSiegePlacement(808, &hud);
         bot.AdvanceSiegePlacement(809, &hud);
         bot.AdvanceSiegePlacement(810, &hud);
+        bot.AdvanceSiegePlacement(813, &hud);
+        if (bot.siegeCrew != null || bot.siegeMapper != 0 || bot.MouseX != -1 || bot.MouseY != -1)
+            throw new Exception("Completed siege build did not reset placement state.");
         if (!sink.Calls.SequenceEqual(new[] {
             "GameAction(" + (int)Enums.GameActionCommand.EngBuild_Catapult + ",0,0,0)",
             "StartMapAction(190)",
