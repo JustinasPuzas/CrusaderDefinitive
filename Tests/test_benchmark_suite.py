@@ -2433,6 +2433,7 @@ class PosixWineAndRemoteOffloadTests(BenchmarkSuiteTestBase):
         add_proc(1001, "python3", b"python3\x00Tools/benchmark_suite.py\x00--prebuilt-runner\x00/opt/BenchmarkMatch.exe\x00")
         add_proc(1002, "bash", b"bash\x00-c\x00wine64 /opt/Captain.exe\x00")
         add_proc(1003, "sshd", b"/usr/sbin/sshd\x00-D\x00")
+        add_proc(1004, "sh", b"sh -c 'Z:\\home\\ubuntu\\BenchmarkMatch.exe'\x00")
 
         self.assertEqual(bs.snapshot_posix_watched_processes(proc_root=fake_proc), ())
 
@@ -2499,6 +2500,130 @@ class PosixWineAndRemoteOffloadTests(BenchmarkSuiteTestBase):
         self.assertIn("skipped (linux-wine)", md)
         self.assertIn("Temp Dir", md)
         self.assertIn("wineserver", md)
+
+    def test_posix_wine_tmp_container_lifecycle_and_single_string_proc_cmdline_regressions(self):
+        # Regression #1: /tmp/.wine-<uid> container creation and mtime bump after clean server-* teardown MUST pass,
+        # while leaked .wine-<uid>/server-* entries or non-directory .wine-* files MUST still fail.
+        wine_tmp = self.root / "wine-tmp-regression"
+        wine_tmp.mkdir()
+        empty_proc = self.root / "empty-proc-regression"
+        empty_proc.mkdir()
+        fake_data = self.root / "data-regression"
+        fake_data.mkdir()
+
+        auditor = bs.HostAuditor(
+            install_root=fake_data,
+            temp_root=wine_tmp,
+            platform="linux-wine",
+            proc_root=empty_proc,
+        )
+
+        # Case A: .wine-1000 did not exist before; wineserver creates server-1-2 and removes it cleanly on shutdown.
+        before_a = auditor.capture()
+        wine_uid_dir = wine_tmp / ".wine-1000"
+        server_a = wine_uid_dir / "server-1-2"
+        server_a.mkdir(parents=True)
+        (server_a / "socket").write_bytes(b"")
+        (server_a / "socket").unlink()
+        server_a.rmdir()
+        after_a = auditor.capture()
+        report_a = auditor.compare(before_a, after_a)
+        self.assertTrue(report_a["passed"], report_a)
+        self.assertTrue(report_a["tempDir"]["clean"], report_a["tempDir"])
+
+        # Case B: pre-existing .wine-1000 gets its mtime bumped by a clean server-1-3 create + remove.
+        before_b = auditor.capture()
+        server_b = wine_uid_dir / "server-1-3"
+        server_b.mkdir()
+        server_b.rmdir()
+        bumped_ns = wine_uid_dir.stat().st_mtime_ns + 5_000_000_000
+        os.utime(wine_uid_dir, ns=(bumped_ns, bumped_ns))
+        after_b = auditor.capture()
+        report_b = auditor.compare(before_b, after_b)
+        self.assertTrue(report_b["passed"], report_b)
+        self.assertTrue(report_b["tempDir"]["clean"], report_b["tempDir"])
+
+        # Case C: leaked .wine-1000/server-1-4 (and child socket) MUST fail tempDir audit.
+        server_leaked = wine_uid_dir / "server-1-4"
+        server_leaked.mkdir()
+        (server_leaked / "socket").write_bytes(b"leaked")
+        after_leaked = auditor.capture()
+        report_leaked = auditor.compare(before_b, after_leaked)
+        self.assertFalse(report_leaked["passed"])
+        self.assertFalse(report_leaked["tempDir"]["clean"])
+        self.assertIn(".wine-1000/server-1-4", report_leaked["tempDir"]["added"])
+        self.assertIn(".wine-1000/server-1-4/socket", report_leaked["tempDir"]["added"])
+
+        # Case D: stray regular file named .wine-file (not a container directory) MUST still fail.
+        (server_leaked / "socket").unlink()
+        server_leaked.rmdir()
+        (wine_tmp / ".wine-stray-file").write_text("stray", encoding="utf-8")
+        after_stray_file = auditor.capture()
+        report_stray_file = auditor.compare(before_b, after_stray_file)
+        self.assertFalse(report_stray_file["passed"])
+        self.assertIn(".wine-stray-file", report_stray_file["tempDir"]["added"])
+
+        # Regression #2: Wine overwrites /proc/<pid>/cmdline with a single NUL-terminated space-separated Windows line.
+        wine_proc = self.root / "wine-proc-regression"
+        wine_proc.mkdir()
+
+        def add_proc(pid: int, comm: str, cmdline: bytes) -> None:
+            pdir = wine_proc / str(pid)
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "comm").write_text(comm + "\n", encoding="utf-8")
+            (pdir / "cmdline").write_bytes(cmdline)
+
+        add_proc(5555, "BenchmarkMatch.", b"Z:\\home\\ubuntu\\build\\BenchmarkMatch.exe Z:\\home\\ubuntu\\Data Z:\\home\\ubuntu\\request.json\x00")
+        add_proc(5556, "Captain.exe", b"Z:\\home\\ubuntu\\Captain.exe Z:\\home\\ubuntu\\Data Z:\\home\\ubuntu\\work\x00")
+        add_proc(5557, "Stronghold Crus", b'"Z:\\home\\ubuntu\\My Games\\Stronghold Crusader Definitive Edition.exe" --headless\x00')
+        add_proc(5558, "BenchmarkMatch.", b"opaque-cmdline-without-exe\x00")
+        add_proc(5559, "winedevice.exe", b"C:\\windows\\system32\\winedevice.exe --service\x00")
+        # Benign shells/interpreters still ignored even with single-string cmdlines.
+        add_proc(5560, "sh", b"sh -c 'Z:\\home\\ubuntu\\BenchmarkMatch.exe Z:\\data'\x00")
+        add_proc(5561, "python3", b"python3\x00Tools/benchmark_suite.py\x00--prebuilt-runner\x00/opt/BenchmarkMatch.exe\x00")
+        add_proc(5562, "sh", b"sh -c /tmp/BenchmarkMatch.exe\x00")
+
+        detected = bs.snapshot_posix_watched_processes(proc_root=wine_proc)
+        self.assertEqual(
+            detected,
+            (
+                (5555, "BenchmarkMatch.exe"),
+                (5556, "Captain.exe"),
+                (5557, "Stronghold Crusader Definitive Edition.exe"),
+                (5558, "BenchmarkMatch."),
+                (5559, "winedevice.exe"),
+            ),
+        )
+
+        # Non-blocking note checks: --remote-python ~/venv/bin/python3 expands $HOME and POSIX --build-only exits 2 cleanly.
+        tilde_py_cmds = bs.build_remote_offload_commands(
+            remote_host="msip",
+            remote_data="~/.local/share/crushader-verification/Data",
+            remote_work_root="~/.local/share/crushader-verification/headless",
+            remote_run_dir="~/.local/share/crushader-verification/headless/offload-py",
+            local_runner=self.root / "BenchmarkMatch.exe",
+            local_bundle=self.root / "offload-bundle.tar.gz",
+            local_work_dir=self.root / "local-out",
+            runner_sha256="a" * 64,
+            remote_python="~/venv/bin/python3",
+        )
+        self.assertIn('"$HOME"/venv/bin/python3 -B ', tilde_py_cmds["execute"][-1])
+
+        data_dir, profile, _lords = self._make_linux_direct_data_environment()
+        fake_dll_sha = hashlib.sha256((data_dir / bs.NATIVE_DLL_REL).read_bytes()).hexdigest()
+        headless_root = self.root / "posix-build-only-root"
+        headless_root.mkdir()
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {"CRUSADER_HEADLESS_ROOT": str(headless_root)}, clear=True), \
+                patch.object(bs, "NATIVE_SHA256", fake_dll_sha), \
+                contextlib.redirect_stderr(io.StringIO()) as err_buf:
+            rc = bs.main([
+                "--build-only",
+                "--game", str(data_dir),
+                "--work-dir", str(headless_root / "build-only-posix"),
+            ])
+        self.assertEqual(rc, 2)
+        self.assertIn("csc.exe", err_buf.getvalue())
 
     def test_posix_slot_caps_for_1v1_2v2_and_per_slot_isolated_wineprefix(self):
         gib = 1024 ** 3

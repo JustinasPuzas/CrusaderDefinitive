@@ -1438,11 +1438,29 @@ def snapshot_hkcu_tree(subkey: str = HKCU_FIREFLY_SUBKEY) -> dict[str, dict[str,
     return tree
 
 
+_WIN_DRIVE_EXE_RE = re.compile(r"^[A-Za-z]:[\\/][^\x00]*?\.exe(?=$|\s)", re.IGNORECASE)
+
+
 def _proc_basename(token: str) -> str:
     cleaned = token.replace("\\", "/").rstrip("/")
     if not cleaned:
         return ""
     return cleaned.rsplit("/", 1)[-1]
+
+
+def _first_cmdline_executable(raw_cmdline: str) -> str:
+    """Extract the executable basename from a Wine single-string space-separated /proc cmdline."""
+    text = raw_cmdline.lstrip()
+    if not text:
+        return ""
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        token = text[1:end] if end > 1 else text[1:]
+        return _proc_basename(token)
+    drive_match = _WIN_DRIVE_EXE_RE.match(text)
+    if drive_match is not None:
+        return _proc_basename(drive_match.group(0))
+    return _proc_basename(text.split(None, 1)[0])
 
 
 def snapshot_posix_watched_processes(
@@ -1487,7 +1505,12 @@ def snapshot_posix_watched_processes(
             continue
 
         comm_cf = comm.casefold()
-        argv0_base = _proc_basename(argv[0]) if argv else ""
+        if len(argv) == 1:
+            argv0_base = _first_cmdline_executable(argv[0])
+        elif argv:
+            argv0_base = _proc_basename(argv[0])
+        else:
+            argv0_base = ""
         argv0_cf = argv0_base.casefold()
         is_wine = argv0_cf.startswith("wine") or comm_cf.startswith("wine")
 
@@ -1502,7 +1525,7 @@ def snapshot_posix_watched_processes(
             matches.append((pid, label))
         elif argv0_cf in watched_names:
             matches.append((pid, argv0_base))
-        elif not argv and (comm_cf in watched_names or comm_cf in truncated_watched):
+        elif comm_cf in watched_names or comm_cf in truncated_watched:
             matches.append((pid, comm))
 
     return tuple(sorted(matches))
@@ -1526,15 +1549,17 @@ def snapshot_posix_temp_dir(root: Optional[Path]) -> dict[str, tuple[int, int]]:
 
     entries: dict[str, tuple[int, int]] = {}
 
-    def _record_tree(base_entry: os.DirEntry[str]) -> None:
+    def _record_tree(base_entry: os.DirEntry[str], *, skip_root_dir: bool = False) -> None:
         entry_path = _HOST_PATH(base_entry.path)
         try:
             info = entry_path.lstat()
+            is_dir = base_entry.is_dir(follow_symlinks=False)
         except OSError:
             return
-        rel = entry_path.relative_to(root_path).as_posix()
-        entries[rel] = (info.st_size, info.st_mtime_ns)
-        if not base_entry.is_dir(follow_symlinks=False):
+        if not (skip_root_dir and is_dir):
+            rel = entry_path.relative_to(root_path).as_posix()
+            entries[rel] = (info.st_size, info.st_mtime_ns)
+        if not is_dir:
             return
         for directory, folders, files in os.walk(entry_path, followlinks=False):
             dir_path = _HOST_PATH(directory)
@@ -1548,11 +1573,15 @@ def snapshot_posix_temp_dir(root: Optional[Path]) -> dict[str, tuple[int, int]]:
                 entries[crel] = (cinfo.st_size, cinfo.st_mtime_ns)
 
     for entry in top_entries:
+        lowered = entry.name.casefold()
         if is_shared_tmp:
-            lowered = entry.name.casefold()
             if not any(lowered.startswith(prefix) for prefix in _POSIX_TEMP_WATCH_PREFIXES):
                 continue
-        _record_tree(entry)
+        try:
+            is_wine_container = lowered.startswith(".wine-") and entry.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        _record_tree(entry, skip_root_dir=is_wine_container)
     return entries
 
 
@@ -3941,7 +3970,7 @@ def build_remote_offload_commands(
         env_prefix.append(f"CRUSADER_WINEPREFIX_TEMPLATE={_remote_shell_path_expr(wineprefix_path)}")
 
     remote_py_args = [
-        shlex.quote(py_cmd),
+        _remote_shell_path_expr(py_cmd),
         "-B",
         _remote_shell_path_expr(remote_script),
         "--prebuilt-runner",
@@ -4533,7 +4562,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.build_only:
                 emit_output(json.dumps(summary, indent=2) + "\n", sys.stdout, flush=True)
                 return 0
-    except (BenchmarkSuiteError, ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (BenchmarkSuiteError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         emit_output(f"Benchmark suite error: {exc}", sys.stderr, end="\n", flush=True)
         return 2
 
