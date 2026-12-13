@@ -73,6 +73,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "affb6850e7c909e154df019a8625b37bf9bdaee6f30a747d085a074a04eb3bd6",  # authenticated-lobby release
         "4f728a3d6999fbccdcfd446049bb5e37ae9966f8be87272af534e16659e31700",  # combined copper/adviser release
         "086647efcb4122f32fe3d074b27fa8d3f589e44c7dbf5d9a3ab17414821caa0b",  # replay-theater/snapshots/player-skirmish release
+        "64ddd17ff639de0c3379079f0034b68c50d9395257ea89a8499d82b6828e163a",  # copper post-peace recruit/stone/lord-withdrawal release
     }),
 }
 
