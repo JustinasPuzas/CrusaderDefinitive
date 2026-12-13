@@ -17,7 +17,7 @@ internal static class StoneHaulPlacementChecks
             return File.Exists(path) ? Assembly.LoadFrom(path) : null;
         };
         Run();
-        Console.WriteLine("PASS: Crater Lake quarry/tether selection, stone-rock ranking, production north-gate detours, estate/reservation pre-submit checks, 20w/5w affordability, timber/stone reserves, and exact native readback.");
+        Console.WriteLine("PASS: Crater Lake quarry/tether selection, two-quarry built-origin service agreement, stone-rock ranking, production north-gate detours, estate/reservation pre-submit checks, 20w/5w affordability, timber/stone reserves, and exact native readback.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -30,6 +30,7 @@ public sealed unsafe partial class Captain
     {
         CheckCraterLakeQuarrySelection();
         CheckCraterLakeTetherSelection();
+        CheckTwoQuarryTetherOriginServiceAgreement();
         CheckProductionDetourAndEstateBoundaries();
         CheckStoneHaulAffordabilityAndReserves();
         CheckStoneHaulSettlementReadback();
@@ -277,6 +278,134 @@ public sealed unsafe partial class Captain
             (px, py) => reserved.Contains(px * GameWorld.NativeWidth + py),
             null, q => 3, out tx, out ty),
             "ox tether selector should reject all sites when no open route reaches the stockpile");
+    }
+
+    private static void CheckTwoQuarryTetherOriginServiceAgreement()
+    {
+        var plain = PlateauPlain();
+        var wall = plain;
+        wall.height_layer = 170;
+        wall.wall_gfx_layer = 1;
+
+        var keep = new Building { Id = 3, Owner = 1, Type = 41, X = 30, Y = 12 };
+        var stockpile = new Building { Id = 9, Owner = 1, Type = 10, X = 36, Y = 12 };
+        var quarry201 = new Building { Id = 201, Owner = 1, Type = 20, X = 38, Y = 20 };
+        var quarry202 = new Building { Id = 202, Owner = 1, Type = 20, X = 20, Y = 20 };
+
+        Func<bool, bool, Dictionary<int, E.LogicDebugInfo>> buildGrid = (block201, block202) => {
+            var map = new Dictionary<int, E.LogicDebugInfo>();
+            var stockTile = plain;
+            stockTile.structure_layer = stockpile.Id;
+            for (int dx = 0; dx < 3; dx++)
+                for (int dy = 0; dy < 3; dy++)
+                    map[(stockpile.X + dx) * GameWorld.NativeWidth + (stockpile.Y + dy)] = stockTile;
+
+            foreach (var q in new[] { quarry201, quarry202 }) {
+                var qTile = plain;
+                qTile.structure_layer = q.Id;
+                qTile.path_connection_layer = 0;
+                qTile.path_linkage_layer = 0;
+                for (int px = q.X; px < q.X + 6; px++)
+                    for (int py = q.Y; py < q.Y + 6; py++)
+                        map[px * GameWorld.NativeWidth + py] = qTile;
+            }
+
+            Action<Building> enclose = q => {
+                for (int px = q.X - 1; px <= q.X + 6; px++) {
+                    map[px * GameWorld.NativeWidth + (q.Y - 1)] = wall;
+                    map[px * GameWorld.NativeWidth + (q.Y + 6)] = wall;
+                }
+                for (int py = q.Y - 1; py <= q.Y + 6; py++) {
+                    map[(q.X - 1) * GameWorld.NativeWidth + py] = wall;
+                    map[(q.X + 6) * GameWorld.NativeWidth + py] = wall;
+                }
+            };
+            if (block201) enclose(quarry201);
+            if (block202) enclose(quarry202);
+            return map;
+        };
+
+        // Scenario A: quarry 201 at (38,20) has an open haul route; quarry 202 at (20,20) is walled off.
+        // Cursor (29,27) ties at Chebyshev distance 9 to both quarries (favoring ID 201 on cursor),
+        // but its built origin (28,26) is distance 8 to blocked quarry 202 vs 10 to quarry 201.
+        var tilesA = buildGrid(false, true);
+        Func<int, int, E.LogicDebugInfo> readA = (px, py) => {
+            E.LogicDebugInfo v;
+            return tilesA.TryGetValue(px * GameWorld.NativeWidth + py, out v) ? v : plain;
+        };
+        var cap = CreateStoneTestCaptain("The Copper Rider");
+        cap.home = keep;
+        cap.mineralTerrain = readA;
+        var own = new List<Building> { keep, stockpile, quarry201, quarry202 };
+        var surveyA = new StoneHaulSurvey(readA, (px, py) => false, new[] { stockpile }, new Building[0]);
+
+        RequireStone(surveyA.Tether(29, 27, quarry201) && !surveyA.Tether(29, 27, quarry202),
+            "fixture mismatch: cursor (29,27) must route to open quarry 201 and fail blocked quarry 202");
+
+        int tx, ty;
+        RequireStone(!cap.SelectOxTetherSite(own, surveyA, (px, py) => false, (px, py) => false,
+            (px, py) => px == 29 && py == 27, q => 3, out tx, out ty),
+            "selector accepted cursor (29,27) whose built origin (28,26) credits blocked quarry 202");
+
+        // Built-origin tie-break: cursor (30,27) builds at origin (29,26), equidistant (9) to 201 and 202;
+        // lowest ID tie-break credits open quarry 201 and must pass selection, readback, and service accounting.
+        RequireStone(cap.SelectOxTetherSite(own, surveyA, (px, py) => false, (px, py) => false,
+            (px, py) => px == 30 && py == 27, q => 3, out tx, out ty) && tx == 30 && ty == 27,
+            "selector rejected tie-broken cursor (30,27) whose built origin (29,26) credits open quarry 201");
+        var reqA = new SettlementRequest {
+            StoneHaul = true, RawStatus = -1, X = tx, Y = ty, Expires = 900, GoldCost = 0,
+            Name = "ox", Existing = new HashSet<uint>()
+        };
+        var builtA = new Building {
+            Id = 301, Owner = 1, Type = 4, Serial = 9001,
+            X = tx - StoneHaulSurvey.TetherOriginOffset, Y = ty - StoneHaulSurvey.TetherOriginOffset
+        };
+        RequireStone(reqA.Matches(builtA, 4), "exact-origin readback must confirm built tether at (29,26)");
+        var serviceA = cap.QuarryOxService(new List<Building>(own) { builtA });
+        RequireStone(Count(serviceA, quarry201.Id) == 1 && Count(serviceA, quarry202.Id) == 0,
+            "service accounting must credit open quarry 201 (got 201=" + Count(serviceA, quarry201.Id) +
+            ", 202=" + Count(serviceA, quarry202.Id) + ")");
+
+        // Unrestricted production FrontierOxSite must pick a cursor whose confirmed built origin credits open quarry 201.
+        int fx = 0, fy = 0;
+        var oxPlan = new Plan("ox", 6, 40);
+        RequireStone(cap.FrontierOxSite(oxPlan, own, own, ref fx, ref fy),
+            "production FrontierOxSite should find a valid tether site for open quarry 201");
+        var builtProd = new Building {
+            Id = 302, Owner = 1, Type = 4, Serial = 9002,
+            X = fx - StoneHaulSurvey.TetherOriginOffset, Y = fy - StoneHaulSurvey.TetherOriginOffset
+        };
+        var serviceProd = cap.QuarryOxService(new List<Building>(own) { builtProd });
+        RequireStone(Count(serviceProd, quarry201.Id) == 1 && Count(serviceProd, quarry202.Id) == 0 &&
+            surveyA.Tether(fx, fy, quarry201),
+            "production FrontierOxSite selection (" + fx + "," + fy + ") disagreed with QuarryOxService credit");
+
+        // Scenario B: reverse — quarry 201 is walled off, quarry 202 is open.
+        // Cursor (30,27) -> origin (29,26) ties and credits blocked quarry 201 -> MUST be rejected.
+        // Cursor (29,27) -> origin (28,26) is closer to open quarry 202 (8 vs 10) -> MUST be accepted and credited to 202.
+        var tilesB = buildGrid(true, false);
+        Func<int, int, E.LogicDebugInfo> readB = (px, py) => {
+            E.LogicDebugInfo v;
+            return tilesB.TryGetValue(px * GameWorld.NativeWidth + py, out v) ? v : plain;
+        };
+        cap.mineralTerrain = readB;
+        var surveyB = new StoneHaulSurvey(readB, (px, py) => false, new[] { stockpile }, new Building[0]);
+        RequireStone(!surveyB.Tether(29, 27, quarry201) && surveyB.Tether(29, 27, quarry202),
+            "reverse fixture mismatch: cursor (29,27) must route to open quarry 202 and fail blocked quarry 201");
+        RequireStone(!cap.SelectOxTetherSite(own, surveyB, (px, py) => false, (px, py) => false,
+            (px, py) => px == 30 && py == 27, q => 3, out tx, out ty),
+            "selector accepted cursor (30,27) whose tie-broken built origin (29,26) credits blocked quarry 201");
+        RequireStone(cap.SelectOxTetherSite(own, surveyB, (px, py) => false, (px, py) => false,
+            (px, py) => px == 29 && py == 27, q => 3, out tx, out ty) && tx == 29 && ty == 27,
+            "selector rejected cursor (29,27) whose built origin (28,26) credits open quarry 202");
+        var builtB = new Building {
+            Id = 303, Owner = 1, Type = 4, Serial = 9003,
+            X = tx - StoneHaulSurvey.TetherOriginOffset, Y = ty - StoneHaulSurvey.TetherOriginOffset
+        };
+        var serviceB = cap.QuarryOxService(new List<Building>(own) { builtB });
+        RequireStone(Count(serviceB, quarry202.Id) == 1 && Count(serviceB, quarry201.Id) == 0,
+            "reverse service accounting must credit open quarry 202 (got 201=" + Count(serviceB, quarry201.Id) +
+            ", 202=" + Count(serviceB, quarry202.Id) + ")");
     }
 
     private static void CheckProductionDetourAndEstateBoundaries()

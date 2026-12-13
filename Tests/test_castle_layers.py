@@ -50,7 +50,9 @@ class CastleLayerRules(unittest.TestCase):
         self.assertIn("plan.Type==OxTether && hud->resources[GoodWood]<5", stone)
         self.assertIn("survey.QuarryFootprint(px,py,out stoneTiles)", stone)
         self.assertIn("survey.QuarryRoute(candidate.X,candidate.Y)", stone)
-        self.assertIn("survey.Tether(px,py,quarry.site)", stone)
+        self.assertIn("NearestServedQuarry(quarries,tether.X,tether.Y)", stone)
+        self.assertIn("NearestServedQuarry(allQuarries,originX,originY)", stone)
+        self.assertIn("survey.Tether(px,py,nearest)", stone)
         stone_candidate = stone.split("private bool StoneHaulCandidate", 1)[1].split("private bool StoneHaulPreSubmitValid", 1)[0]
         self.assertIn("WithinKeepEstate(home,buildings,x,y)", stone_candidate)
         self.assertIn("LayerPlacement(plan,buildings,ref x,ref y)", stone_candidate)

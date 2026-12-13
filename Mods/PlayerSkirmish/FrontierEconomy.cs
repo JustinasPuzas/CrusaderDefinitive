@@ -213,13 +213,18 @@ public sealed unsafe partial class Captain
         return delayed?4:3;
     }
 
+    private static Building NearestServedQuarry(List<Building> quarries,int originX,int originY)
+    {
+        return quarries.Where(b=>SupportDistance(originX,originY,b.X,b.Y)<=16)
+            .OrderBy(b=>SupportDistance(originX,originY,b.X,b.Y)).ThenBy(b=>b.Id).FirstOrDefault();
+    }
+
     private Dictionary<int,int> QuarryOxService(List<Building> own)
     {
         var result=new Dictionary<int,int>();
         var quarries=own.Where(b=>b.Type==Quarry).ToList();
         foreach(var tether in own.Where(b=>b.Type==OxTether)) {
-            var nearest=quarries.Where(b=>SupportDistance(tether.X,tether.Y,b.X,b.Y)<=16)
-                .OrderBy(b=>SupportDistance(tether.X,tether.Y,b.X,b.Y)).ThenBy(b=>b.Id).FirstOrDefault();
+            var nearest=NearestServedQuarry(quarries,tether.X,tether.Y);
             if(nearest!=null)result[nearest.Id]=Count(result,nearest.Id)+1;
         }
         return result;
@@ -242,18 +247,21 @@ public sealed unsafe partial class Captain
         Func<int,int,bool> candidateAllowed,Func<Building,int> oxNeed,out int x,out int y)
     {
         x=y=0;
+        var allQuarries=own.Where(b=>b.Type==Quarry).ToList();
         var service=QuarryOxService(own);
-        var quarries=own.Where(b=>b.Type==Quarry)
+        var quarries=allQuarries
             .Select(b=>new {site=b,served=Count(service,b.Id),need=oxNeed(b)})
             .Where(b=>b.served<b.need).OrderBy(b=>(double)b.served/b.need).ThenBy(b=>b.site.Id).ToList();
         foreach(var quarry in quarries)
         for(int radius=4;radius<=13;radius++)for(int dx=-radius;dx<=radius;dx++)for(int dy=-radius;dy<=radius;dy++) {
             if(Math.Abs(dx)!=radius && Math.Abs(dy)!=radius)continue;
             int px=quarry.site.X+dx,py=quarry.site.Y+dy;
-            if(!GameWorld.ContainsCoordinate(px,py) || mineralReserved(px,py) || reserved(px,py))continue;
-            var nearest=own.Where(b=>b.Type==Quarry).OrderBy(b=>SupportDistance(px,py,b.X,b.Y)).ThenBy(b=>b.Id).First();
-            if(nearest.Id!=quarry.site.Id)continue;
-            if(candidateAllowed!=null && !candidateAllowed(px,py) || !survey.Tether(px,py,quarry.site))continue;
+            int originX=px-StoneHaulSurvey.TetherOriginOffset,originY=py-StoneHaulSurvey.TetherOriginOffset;
+            if(!GameWorld.ContainsCoordinate(px,py) || !GameWorld.ContainsCoordinate(originX,originY) ||
+                mineralReserved(px,py) || reserved(px,py))continue;
+            var nearest=NearestServedQuarry(allQuarries,originX,originY);
+            if(nearest==null || nearest.Id!=quarry.site.Id)continue;
+            if(candidateAllowed!=null && !candidateAllowed(px,py) || !survey.Tether(px,py,nearest))continue;
             x=px;y=py;return true;
         }
         return false;
