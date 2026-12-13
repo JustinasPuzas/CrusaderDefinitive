@@ -29,6 +29,14 @@ from lobby_sync import (
     trusted_hosts,
 )
 from packages import FRONTIER_LORDS, ROOT, folder_page, library, safe_parts
+from replays import (
+    ReplayFormatError,
+    ReplayLibrary,
+    ReplayNotFoundError,
+    ReplayPathError,
+    ReplayTooLargeError,
+    open_replays_folder,
+)
 from Shared.loader_session import (
     PICKER_TITLES,
     SESSION_HINT_VERSION,
@@ -45,6 +53,9 @@ from Mods.LargeMaps.landscapes import STEAM_SCENARIOS, WIDE_LANDSCAPES
 
 LOADER_POLICY = ("default-src 'self'; object-src 'none'; base-uri 'none'; "
                  "frame-ancestors 'none'; form-action 'none'")
+REPLAY_THEATER_POLICY = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                         "img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; "
+                         "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 MAX_MODPAGE_ASSET_BYTES = 32 * 1024 * 1024
 MAX_MODPAGE_ZIP_CD_BYTES = 2 * 1024 * 1024
 MAX_MODPAGE_ZIP_ENTRIES = 16384
@@ -129,14 +140,18 @@ def pick(kind, *, on_spawn=None):
 
 
 class LibraryWindow:
-    def __init__(self, install, selection_issue=None):
+    def __init__(self, install, selection_issue=None, replay_library=None):
         self.install = install
         self.selection_issue = selection_issue
         self.lock = threading.Lock()
         self.pages = {}
+        self.replays = replay_library if replay_library is not None else ReplayLibrary()
         self._on_picker_spawn = None
         self._automation_session_getter = None
         remember_pending_session(self.install)
+
+    def replays_state(self):
+        return self.replays.scan()
 
     def state(self):
         mods, issues = library()
@@ -241,6 +256,9 @@ class LibraryWindow:
                     self.install = Installation(game, self.install.profile)
                 self.selection_issue = issue
             return {"message": "Your original mods are restored."}
+        if name == "open-replays-folder":
+            folder = open_replays_folder(self.replays.live_dir)
+            return {"folder": str(folder), "message": "Opened replays folder."}
         if self.selection_issue:
             raise ValueError(self.selection_issue)
         if name == "launch":
@@ -476,6 +494,23 @@ class Handler(BaseHTTPRequestHandler):
         mime = mimetypes.guess_type(asset)[0] or "application/octet-stream"
         self.reply(200, mime, data, policy, page_asset=True)
 
+    def replay_view(self, route):
+        encoded = route[len("replays/"):]
+        if not encoded or "/" in encoded or "\\" in encoded:
+            return self.json({"error": "Replay not found."}, 404)
+        try:
+            replay_id = unquote(encoded, errors="strict")
+            if "/" in replay_id or "\\" in replay_id:
+                raise ReplayPathError("Invalid replay identifier.")
+            html_bytes = self.server.window.replays.render_replay(replay_id)
+        except ReplayTooLargeError as exc:
+            return self.json({"error": str(exc)}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        except (ReplayNotFoundError, ReplayPathError, UnicodeError):
+            return self.json({"error": "Replay not found."}, 404)
+        except ReplayFormatError as exc:
+            return self.json({"error": str(exc)}, HTTPStatus.UNPROCESSABLE_ENTITY)
+        self.reply(200, "text/html; charset=utf-8", html_bytes, policy=REPLAY_THEATER_POLICY)
+
     def do_GET(self):
         # Strictly read-only attestation uses its own token and MUST NOT refresh browser idle state.
         raw_path = urlsplit(self.path).path
@@ -490,6 +525,13 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.connected():
             if route.startswith("pages/"):
                 return self.mod_page(route)
+            if route.startswith("replays/"):
+                return self.replay_view(route)
+            if route == "api/replays":
+                try:
+                    return self.json(self.server.window.replays_state())
+                except Exception as exc:
+                    return self.json({"error": str(exc)}, 500)
             if route == "api/live":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
