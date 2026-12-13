@@ -731,6 +731,43 @@ public sealed unsafe partial class Captain
         return workforce.CoreReady(FrontierTimberServed(hud),FrontierFoodServed(hud));
     }
 
+    private static bool IsOpeningInfrastructureDuringTimberStartup(int type, int existingCount, int quarries)
+    {
+        switch (type) {
+            case Stockpile: return existingCount < 8;
+            case Quarry: return existingCount < 2;
+            case OxTether: return existingCount < Math.Max(3, quarries * 2);
+            case EngineersGuild: return existingCount == 0;
+            case Orchard: return existingCount < 4;
+            case StoneBarracks:
+            case MercenaryPost:
+            case Armoury:
+            case IronMine:
+                return existingCount == 0;
+            default:
+                return false;
+        }
+    }
+
+    private static bool OpeningTimberStartupBuildAllowed(int type, int existingCount, int stockpiles, int quarries,
+        int woodCost, int workplaceSlots, bool timberDelivered, bool foodServed,
+        int wood, int totalFood, int idlePeasants)
+    {
+        if (timberDelivered || stockpiles <= 0) return false;
+        if (type == Woodcutter) {
+            // Never let an undelivered Woodcutter #1 block Woodcutter #2/#3 recovery while
+            // on-hand wood can pay for another hut and an idle peasant is available.
+            return existingCount < 3 && wood >= Math.Max(3, woodCost) && idlePeasants >= 1;
+        }
+        if (!IsOpeningInfrastructureDuringTimberStartup(type, existingCount, quarries)) return false;
+        int minWood = Math.Max(20, woodCost + 5);
+        if (wood < minWood) return false;
+        bool foodSafe = foodServed || totalFood >= 20 || type == Orchard;
+        if (!foodSafe) return false;
+        int minPeasants = Math.Max(type == Stockpile ? 0 : WorkforceBudget.BaseReserve, workplaceSlots);
+        return idlePeasants >= minPeasants;
+    }
+
     private bool EstateBuildReady(Plan plan, E.PlayStateReturnData* hud)
     {
         if (frontierName == null) return true;
@@ -738,12 +775,16 @@ public sealed unsafe partial class Captain
         if (settlementRequests.ContainsKey(plan.Type) ||
             estateRetries.TryGetValue(plan.Type,out retry) && !retry.Ready(hud->game_time)) return false;
         if (plan.Type == Hovel || plan.Type == Granary || plan.Type == Market) return true;
-        if (plan.Type == Stockpile) return Count(counts,Stockpile)==0 || FrontierCoreReady(hud);
         if (workforce.FirstFoodOrTimber(plan.Type))
             return Count(counts,plan.Type)==0 && (plan.Type == Woodcutter ? Count(counts,Stockpile)>0 : Count(counts,Granary)>0);
         if (closeWorkforceThreat >= 7 && (plan.Type == MercenaryPost || plan.Type == StoneBarracks || plan.Type == BedouinStockade) &&
             Count(counts,plan.Type) == 0) return true;
-        return FrontierCoreReady(hud);
+        if (plan.Type == Stockpile && Count(counts,Stockpile)==0) return true;
+        if (FrontierCoreReady(hud)) return true;
+        return OpeningTimberStartupBuildAllowed(plan.Type, Count(counts,plan.Type), Count(counts,Stockpile),
+            Count(counts,Quarry), MapperWoodCost(plan.Building.Mapper), WorkplaceSlots(plan.Type),
+            timberOutput.Delivered, FrontierFoodServed(hud), hud->resources[GoodWood],
+            hud->total_food, hud->peasants_available_for_troops);
     }
 
     private void EstateBuildMiss(Plan plan, int tick, E.PlayStateReturnData* hud, string why)

@@ -1,0 +1,871 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.Serialization;
+using Crusader.Game;
+using E = EngineInterface;
+
+internal static class InnerLayerAndOpeningFreezeChecks
+{
+    internal static void Main(string[] args)
+    {
+        AppDomain.CurrentDomain.AssemblyResolve += (sender, request) => {
+            string path = Path.Combine(args[0], new AssemblyName(request.Name).Name + ".dll");
+            return File.Exists(path) ? Assembly.LoadFrom(path) : null;
+        };
+        Run();
+        Console.WriteLine("PASS: InnerLayer refusal blacklist & Tier-2/exterior fallback (StoneBarracks/granary/market/armoury/fletcher), decoupled lookout funding, Woodcutter #1 opening-freeze unblock, early Quarry priority, pre-wall stone exports, and towers-first initial stone.");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Run()
+    {
+        Captain.CheckInnerLayerAndOpeningFreeze();
+    }
+}
+
+public sealed unsafe partial class Captain
+{
+    private sealed class OpeningOrderSink : INativeOrderSink
+    {
+        internal readonly List<Enums.Goods> Bought = new List<Enums.Goods>();
+        internal readonly List<Enums.Goods> Sold = new List<Enums.Goods>();
+        internal readonly List<Tuple<Enums.eMappers, int, int>> PlacedMapTools = new List<Tuple<Enums.eMappers, int, int>>();
+        internal readonly List<Enums.eMappers> BegunMapTools = new List<Enums.eMappers>();
+
+        public int GameAction(int action, int structureId, int value, int value2)
+        {
+            if (action == (int)Enums.GameActionCommand.BuyGoods) Bought.Add((Enums.Goods)value);
+            else if (action == (int)Enums.GameActionCommand.SellGoods) Sold.Add((Enums.Goods)value);
+            return 1;
+        }
+        public int StartMapAction(int mapper)
+        {
+            BegunMapTools.Add((Enums.eMappers)mapper);
+            return 1;
+        }
+        public int MapAction(int mapper, int x, int y, int brushSize, int playerId, bool inGameNotMapEditor, bool constructingOnly, int mouseState)
+        {
+            PlacedMapTools.Add(Tuple.Create((Enums.eMappers)mapper, x, y));
+            return 1;
+        }
+        public void SetAppMode(int appMode, int appSubMode) { }
+    }
+
+    internal static void CheckInnerLayerAndOpeningFreeze()
+    {
+        CheckSoleInnerBarracksRefusalBlacklistAndTier2ExteriorFallback();
+        CheckCompactRadius13InnerLayerGranaryMarketAndCoreFallback();
+        CheckWoodcutter1StallDoesNotFreezeOpeningEconomy();
+        CheckEarlyQuarryPriorityPreWallStoneSellAndTowersFirstOpening();
+    }
+
+    private static void RequireIL(bool ok, string reason)
+    {
+        if (!ok) throw new InvalidOperationException(reason);
+    }
+
+    private static int ILKey(int x, int y) { return x * GameWorld.NativeWidth + y; }
+
+    private static E.LogicDebugInfo ILGround(int height)
+    {
+        return new E.LogicDebugInfo {
+            path_connection_layer = 1,
+            path_linkage_layer = 255,
+            height_layer = height,
+            default_height_layer = height,
+            logic_layer = 0x8000
+        };
+    }
+
+    private static E.LogicDebugInfo ILWall(int height, int owner = 1)
+    {
+        return new E.LogicDebugInfo {
+            path_connection_layer = 1,
+            path_linkage_layer = 0,
+            height_layer = height + 90,
+            default_height_layer = height,
+            wall_gfx_layer = 1,
+            wall_owner_layer = owner - 1,
+            logic_layer = 0x0100
+        };
+    }
+
+    private static void PaintILBlock(Dictionary<int, E.LogicDebugInfo> tiles, int id, int minX, int maxX, int minY, int maxY, int height)
+    {
+        for (int px = minX; px <= maxX; px++)
+            for (int py = minY; py <= maxY; py++)
+                tiles[ILKey(px, py)] = new E.LogicDebugInfo {
+                    structure_layer = id, path_connection_layer = 1, path_linkage_layer = 0,
+                    height_layer = height, default_height_layer = height, logic_layer = 0x8000
+                };
+    }
+
+    private static void PaintILKeepAndDoors(Dictionary<int, E.LogicDebugInfo> tiles, List<Building> buildings, Building keep, int height)
+    {
+        buildings.Add(keep);
+        for (int dx = 0; dx <= 6; dx++) {
+            for (int dy = 0; dy <= 6; dy++) {
+                int links = 255;
+                if (dx == 0) links &= ~64;
+                if (dx == 6) links &= ~4;
+                if (dy == 0) links &= ~1;
+                if (dy == 6) links &= ~16;
+                tiles[ILKey(keep.X + dx, keep.Y + dy)] = new E.LogicDebugInfo {
+                    structure_layer = keep.Id,
+                    path_connection_layer = 1,
+                    path_linkage_layer = links,
+                    height_layer = height + 90,
+                    default_height_layer = height,
+                    logic_layer = 0x8000
+                };
+            }
+        }
+        for (int d = 0; d < 3; d++) {
+            var door = new Building { Id = keep.Id + 100 + d, Owner = keep.Owner, Type = d == 0 ? 71 : d == 1 ? 73 : 72, X = keep.X + 2 + d, Y = keep.Y + 7 };
+            buildings.Add(door);
+            tiles[ILKey(door.X, door.Y)] = new E.LogicDebugInfo {
+                structure_layer = door.Id,
+                path_connection_layer = 1,
+                path_linkage_layer = 255,
+                height_layer = height,
+                default_height_layer = height,
+                logic_layer = 0x8000
+            };
+        }
+    }
+
+    private static void MaterializeILEnclosure(TeamEnclosure plan, Dictionary<int, E.LogicDebugInfo> tiles,
+        List<Building> buildings, Func<int, int, E.LogicDebugInfo> baseRead, ref int nextId)
+    {
+        foreach (var s in plan.Sites.Where(p => p.Mapper == 25 && !p.TowerAccess)) {
+            var cur = baseRead(s.X, s.Y);
+            if (cur.structure_layer != 0 || TeamEnclosure.NaturalBarrier(cur)) continue;
+            tiles[ILKey(s.X, s.Y)] = ILWall(cur.default_height_layer);
+        }
+        foreach (var s in plan.Sites.Where(p => p.Mapper == 144 || p.Mapper == 145)) {
+            if (buildings.Any(b => TeamEnclosure.Gate(b.Type) && Math.Max(Math.Abs(b.X + 2 - s.X), Math.Abs(b.Y + 2 - s.Y)) <= 3))
+                continue;
+            var gate = new Building { Id = nextId++, Owner = 1, Type = 46, X = s.X - 2, Y = s.Y - 2 };
+            buildings.Add(gate);
+            int h = baseRead(s.X, s.Y).default_height_layer;
+            bool ew = s.Mapper == 145;
+            for (int dx = -2; dx <= 2; dx++) {
+                for (int dy = -2; dy <= 2; dy++) {
+                    bool passage = ew ? dy == 0 : dx == 0;
+                    tiles[ILKey(s.X + dx, s.Y + dy)] = new E.LogicDebugInfo {
+                        structure_layer = gate.Id,
+                        path_connection_layer = 1,
+                        path_linkage_layer = passage ? (ew ? (4 | 64) : (1 | 16)) : 0,
+                        height_layer = h + 90,
+                        default_height_layer = h,
+                        wall_gfx_layer = 1,
+                        logic_layer = 0x8000
+                    };
+                }
+            }
+        }
+    }
+
+    private static Captain CreateILCaptain(Building keep, Building enemyKeep, Func<int, int, E.LogicDebugInfo> read,
+        TeamEnclosure tier1, out OpeningOrderSink sink)
+    {
+        sink = new OpeningOrderSink();
+        var cap = (Captain)FormatterServices.GetUninitializedObject(typeof(Captain));
+        Action<string, object> set = (name, val) =>
+            typeof(Captain).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).SetValue(cap, val);
+        set("seat", 1);
+        set("opponents", new HashSet<int> { 2 });
+        set("frontierName", "The Copper Rider");
+        set("specialty", FrontierLords.Specialty.Cavalry);
+        set("home", keep);
+        set("enemy", enemyKeep);
+        set("playerOrders", new PlayerOrders(1, sink));
+        set("readScore", (Func<E.multiplayer_stats_export>)(() => default(E.multiplayer_stats_export)));
+        set("layerTerrain", read);
+        set("mineralTerrain", read);
+        set("castleTerrain", read);
+        set("shared", tier1);
+        set("ringStage", tier1 == null ? 0 : 1);
+        set("counts", new Dictionary<int, int>());
+        set("trials", new Dictionary<int, int>());
+        set("lastTrial", new Dictionary<int, int>());
+        set("events", new List<object>());
+        set("stoneSiteTries", new Dictionary<int, int>());
+        set("mineralRetryAfter", new Dictionary<int, int>());
+        set("settlementRequests", new Dictionary<int, SettlementRequest>());
+        set("estateRetries", new Dictionary<int, EstateRetry>());
+        set("orchardTimeouts", new Dictionary<int, int>());
+        set("innTimeouts", new Dictionary<int, int>());
+        set("pendingTrades", new List<ReplayTrade>());
+        set("closedWorkerGates", new Dictionary<int, ClosedWorkerGate>());
+        set("alliedLords", new HashSet<int>());
+        set("allyDefenses", new Dictionary<int, AllyDefenses>());
+        set("curtain", new List<Site>());
+        set("previousPerimeters", new List<TeamEnclosure>());
+        set("frontierMoat", new List<MoatCell>());
+        set("resourceRoads", new HashSet<int>());
+        set("deposits", new Dictionary<int, List<int>>());
+        set("marketRequests", new int[(int)Enums.Goods.Count]);
+        set("workforce", new WorkforceBudget());
+        set("timberOutput", new WorkforceOutput());
+        set("foodOutput", new WorkforceOutput());
+        set("observedWorkplaceSlots", new Dictionary<int, int>());
+        set("layerObservedSites", new HashSet<string>());
+        set("layerRepairSites", new Dictionary<TeamEnclosure, List<Site>>());
+        set("layerCapacity", new Dictionary<TeamEnclosure, List<TeamEnclosure.CapacitySite>>());
+        set("castleLayerChanges", new List<object>());
+        set("castleServiceChanges", new List<object>());
+        set("layerServiceDiagnostics", new Dictionary<string, int>());
+        set("layerServiceAttempts", new List<LayerServiceAttempt>());
+        set("layerPlacementRetryAfter", new Dictionary<string, int>());
+        set("layerRejectedSites", new Dictionary<string, int>());
+        set("recruitSiteRetryAfter", new Dictionary<int, int>());
+        set("stockpileSiteRetryAfter", new Dictionary<int, int>());
+        return cap;
+    }
+
+    private static TeamEnclosure BuildCompactRadius13Enclosure(Building keep, Building enemyKeep,
+        IList<Building> buildings, Func<int, int, E.LogicDebugInfo> read)
+    {
+        // Construct an explicit radius-13 InnerLayer matching Bow Ridge / Border Patrol compact rings:
+        // [keep.X - 13 .. keep.X + 13, keep.Y - 13 .. keep.Y + 13] with 2 open gates and wall reservations.
+        int l = keep.X - 13, r = keep.X + 13, t = keep.Y - 13, b = keep.Y + 13;
+        var sites = new List<TeamEnclosure.Site>();
+        int northGateX = keep.X + 3, westGateY = keep.Y + 3;
+        sites.Add(new TeamEnclosure.Site { X = northGateX, Y = t, Mapper = 144 });
+        sites.Add(new TeamEnclosure.Site { X = l, Y = westGateY, Mapper = 145 });
+        for (int x = l; x <= r; x++) {
+            if (Math.Abs(x - northGateX) > 2) sites.Add(new TeamEnclosure.Site { X = x, Y = t, Mapper = 25 });
+            sites.Add(new TeamEnclosure.Site { X = x, Y = b, Mapper = 25 });
+        }
+        for (int y = t + 1; y < b; y++) {
+            if (Math.Abs(y - westGateY) > 2) sites.Add(new TeamEnclosure.Site { X = l, Y = y, Mapper = 25 });
+            sites.Add(new TeamEnclosure.Site { X = r, Y = y, Mapper = 25 });
+        }
+        var reserved = new HashSet<int>();
+        Action<int, int, int> res = (cx, cy, rad) => {
+            for (int dx = -rad; dx <= rad; dx++)
+                for (int dy = -rad; dy <= rad; dy++)
+                    if (GameWorld.ContainsCoordinate(cx + dx, cy + dy))
+                        reserved.Add(ILKey(cx + dx, cy + dy));
+        };
+        foreach (var s in sites) res(s.X, s.Y, 3);
+        for (int n = -12; n <= 12; n++) {
+            res(northGateX, t + n * (-1), Math.Abs(n) > 7 ? 1 : 3);
+            res(l + n * (-1), westGateY, Math.Abs(n) > 7 ? 1 : 3);
+        }
+        using (var ms = new MemoryStream()) {
+            using (var bw = new BinaryWriter(ms)) {
+                bw.Write(1);
+                bw.Write(l); bw.Write(r); bw.Write(t); bw.Write(b);
+                bw.Write(0); bw.Write(0);
+                bw.Write(1);
+                bw.Write(keep.Owner); bw.Write(keep.X); bw.Write(keep.Y);
+                bw.Write(sites.Count);
+                foreach (var s in sites) {
+                    bw.Write(s.X); bw.Write(s.Y); bw.Write(s.Mapper);
+                    bw.Write(0); bw.Write(0);
+                    bw.Write(false); bw.Write(false);
+                    bw.Write(-1);
+                }
+                bw.Write(reserved.Count);
+                foreach (int cell in reserved.OrderBy(c => c)) bw.Write(cell);
+                bw.Flush();
+            }
+            return TeamEnclosure.Import(Convert.ToBase64String(ms.ToArray()), new List<Building> { keep });
+        }
+    }
+
+    private static void CheckSoleInnerBarracksRefusalBlacklistAndTier2ExteriorFallback()
+    {
+        // Reproduce benchmark 718700cc on Crater Lake:
+        // Radius-24 InnerLayer around Keep (654,448) + Stockpile #1 [661..665, 450..454] + Stockpile #2
+        // East reserve [666..670, 450..454], leaving ONLY (645,439) clear inside InnerLayer for StoneBarracks.
+        // Native engine refuses (645,439) repeatedly -> must permanently blacklist (645,439) and fall back
+        // to a validated Tier 2 / exterior StoneBarracks site (keeping Stockpile #2 clear!), unblocking
+        // OptionalDefenseFunded once standing, while basic lookouts stay decoupled even before barracks stand.
+        const int H = 130;
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        var buildings = new List<Building>();
+        var home = new Building { Id = 1, Owner = 1, Type = 41, X = 654, Y = 448 };
+        var enemy = new Building { Id = 2, Owner = 2, Type = 41, X = 320, Y = 320 };
+        PaintILKeepAndDoors(tiles, buildings, home, H);
+        buildings.Add(enemy);
+
+        var campground = new Building { Id = 55, Owner = 1, Type = 55, X = 654, Y = 456 };
+        buildings.Add(campground);
+        for (int px = 654; px <= 660; px++)
+            for (int py = 456; py <= 461; py++)
+                tiles[ILKey(px, py)] = new E.LogicDebugInfo {
+                    structure_layer = campground.Id, path_connection_layer = 1, path_linkage_layer = 255,
+                    height_layer = H, default_height_layer = H, logic_layer = 0x8000
+                };
+
+        int[][] quads = { new[] { 661, 450 }, new[] { 664, 450 }, new[] { 661, 453 }, new[] { 664, 453 } };
+        for (int q = 0; q < quads.Length; q++) {
+            var sp = new Building { Id = 100 + q, Owner = 1, Type = Stockpile, X = quads[q][0], Y = quads[q][1] };
+            buildings.Add(sp);
+            PaintILBlock(tiles, sp.Id, sp.X, sp.X + 1, sp.Y, sp.Y + 1, H);
+        }
+        // Block North and South of Stockpile #1 so East [666..670, 450..454] is the sole Stockpile #2 pad.
+        var gran = new Building { Id = 19, Owner = 1, Type = Granary, X = 661, Y = 446 };
+        var mkt = new Building { Id = 26, Owner = 1, Type = Market, X = 661, Y = 455 };
+        var arm = new Building { Id = 11, Owner = 1, Type = Armoury, X = 640, Y = 456 };
+        buildings.Add(gran); buildings.Add(mkt); buildings.Add(arm);
+        PaintILBlock(tiles, gran.Id, 661, 664, 446, 449, H);
+        PaintILBlock(tiles, mkt.Id, 661, 664, 455, 458, H);
+        PaintILBlock(tiles, arm.Id, 640, 644, 456, 460, H);
+
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(H);
+        };
+
+        var tier1 = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings, read, null, 1);
+        RequireIL(tier1 != null, "Tier 1 plan failed in sole-barracks refusal fixture");
+        int nextId = 300;
+        MaterializeILEnclosure(tier1, tiles, buildings, read, ref nextId);
+
+        // Fill all OTHER interior tiles of Tier 1 with structures EXCEPT the 9x9 envelope around (645, 439),
+        // the keep/doors/campground, Stockpile #1, and Stockpile #2's East reserve [665..671, 449..455],
+        // so (645, 439) is literally the SOLE clear inner StoneBarracks cursor!
+        for (int px = 630; px <= 682; px++) {
+            for (int py = 424; py <= 476; py++) {
+                if (!tier1.ContainsInterior(px, py, 3)) continue;
+                if (tiles.ContainsKey(ILKey(px, py))) continue;
+                if (Math.Abs(px - 645) <= 4 && Math.Abs(py - 439) <= 4) continue; // sole clear inner pad (645,439)
+                if (px >= 665 && px <= 671 && py >= 449 && py <= 455) continue; // Stockpile #2 East pad
+                if (px >= 653 && px <= 661 && py >= 454 && py <= 462) continue; // keep door ingress
+                if (tier1.BlocksGateOutlet(px, py, true)) continue; // keep gate passages open
+                if ((px - 630) % 4 == 0 && (py - 424) % 4 == 0) {
+                    tiles[ILKey(px, py)] = new E.LogicDebugInfo {
+                        structure_layer = 777, path_connection_layer = 1, path_linkage_layer = 0,
+                        height_layer = H, default_height_layer = H, logic_layer = 0x8000
+                    };
+                }
+            }
+        }
+
+        // Also ensure (645,439) is recorded as the sole promised barracks pad inside InnerLayer.
+        OpeningOrderSink sink;
+        var cap = CreateILCaptain(home, enemy, read, tier1, out sink);
+        cap.layerCapacity[tier1] = new List<TeamEnclosure.CapacitySite> {
+            new TeamEnclosure.CapacitySite { Purpose = "stockpile", X = 661, Y = 450, Size = 6 },
+            new TeamEnclosure.CapacitySite { Purpose = "barracks", X = 645, Y = 439, Size = 6 }
+        };
+        var barracksPlan = new Plan("barracks", 1, 22);
+        var hud = new E.PlayStateReturnData { gold = 1600, total_food = 80, population = 48 };
+        hud.resources[GoodWood] = 60;
+        hud.resources[GoodStone] = 45;
+
+        // Before barracks stands: full OptionalDefenseFunded is false, basic lookout funding is true!
+        RequireIL(!cap.LayerOptionalDefenseFunded(&hud, buildings),
+            "full OptionalDefenseFunded should remain false while StoneBarracks == 0");
+        RequireIL(cap.LayerDefenseSiteFunded(new Site { Mapper = LookoutTowerMapper, X = 654, Y = 424 }, &hud, buildings),
+            "basic lookout tower must be decoupled from StoneBarracks in OptionalDefenseFunded");
+        RequireIL(!cap.LayerDefenseSiteFunded(new Site { Mapper = SquareTowerMapper, X = 636, Y = 430 }, &hud, buildings),
+            "heavy artillery SquareTower must stay gated until StoneBarracks stands");
+
+        // Attempt #1 at tick 1000 picks the sole inner candidate (645,439).
+        cap.layerPlacementTick = 1000;
+        int bx = home.X, by = home.Y;
+        RequireIL(cap.LayerPlacement(barracksPlan, buildings, ref bx, ref by) && bx == 645 && by == 439,
+            "Attempt #1 should pick sole inner candidate (645,439), got (" + bx + "," + by + ")");
+        cap.TrackLayerServiceRequest(1000, barracksPlan, buildings, &hud, bx, by);
+        // Native refuses (645,439) -> observed at tick 1020.
+        cap.ObserveLayerServiceAttempts(1020, buildings, &hud);
+        RequireIL(!cap.IsLayerSiteBlacklisted("barracks", 645, 439),
+            "single transient refusal should cool down before permanent blacklist");
+
+        // During 600-tick cooldown (tick 1200): does not prematurely bypass or retry (645,439).
+        cap.layerPlacementTick = 1200;
+        bx = home.X; by = home.Y;
+        RequireIL(!cap.LayerPlacement(barracksPlan, buildings, ref bx, ref by),
+            "sole inner candidate should wait through its transient cooldown before retry #2");
+
+        // Attempt #2 at tick 1620 retries (645,439) once more.
+        cap.layerPlacementTick = 1620;
+        bx = home.X; by = home.Y;
+        RequireIL(cap.LayerPlacement(barracksPlan, buildings, ref bx, ref by) && bx == 645 && by == 439,
+            "Attempt #2 after cooldown should retry (645,439), got (" + bx + "," + by + ")");
+        cap.TrackLayerServiceRequest(1620, barracksPlan, buildings, &hud, bx, by);
+        // Native refuses (645,439) a SECOND time at tick 1640 -> PERMANENTLY BLACKLISTED!
+        cap.ObserveLayerServiceAttempts(1640, buildings, &hud);
+        RequireIL(cap.IsLayerSiteBlacklisted("barracks", 645, 439),
+            "(645,439) must be permanently blacklisted after 2 consecutive native refusals");
+
+        // Next placement at tick 1840 (and even 20,000 ticks later!) MUST NEVER retry (645,439) and MUST
+        // fall back cleanly to a validated exterior site outside InnerLayer while keeping Stockpile #2 clear!
+        cap.layerPlacementTick = 1840;
+        bx = home.X; by = home.Y;
+        RequireIL(cap.LayerPlacement(barracksPlan, buildings, ref bx, ref by),
+            "StoneBarracks must fall back to exterior site once sole inner candidate (645,439) is blacklisted");
+        RequireIL(!(bx == 645 && by == 439) && !tier1.ContainsInterior(bx, by, 4),
+            "expected exterior StoneBarracks fallback outside InnerLayer, got (" + bx + "," + by + ")");
+        RequireIL(!cap.StockpileExpansionBlocked(StoneBarracks, bx, by, buildings),
+            "exterior StoneBarracks fallback (" + bx + "," + by + ") encroached on Stockpile #2 expansion pad");
+        RequireIL(!tier1.BlocksGateOutlet(bx, by, true),
+            "exterior StoneBarracks fallback (" + bx + "," + by + ") blocked an InnerLayer gate outlet");
+        string why;
+        var own = buildings.Where(b => b.Owner == 1).ToList();
+        RequireIL(cap.EstatePlacement(barracksPlan, own, buildings, bx, by, read(bx, by), out why),
+            "exterior StoneBarracks fallback (" + bx + "," + by + ") failed EstatePlacement: " + why);
+
+        // Verify (645,439) stays permanently blacklisted even 20,000 ticks later!
+        cap.layerPlacementTick = 25000;
+        RequireIL(cap.IsLayerSiteRejected("barracks", 645, 439),
+            "blacklisted (645,439) must never expire back into a 3,600-tick retry loop");
+
+        // Place the fallback StoneBarracks onto the map and verify:
+        // (1) Stockpile #2 still expands onto East pad (668,452),
+        // (2) LayerGoal returns 1 (no duplicate barracks spam),
+        // (3) OptionalDefenseFunded unblocks for heavy defenses too!
+        var builtBarracks = new Building { Id = nextId++, Owner = 1, Type = StoneBarracks, X = bx - 3, Y = by - 3 };
+        buildings.Add(builtBarracks);
+        own.Add(builtBarracks);
+        PaintILBlock(tiles, builtBarracks.Id, bx - 3, bx + 2, by - 3, by + 2, H);
+        int spx, spy;
+        RequireIL(cap.SelectStockpileExpansionSite(own, buildings, 2000, out spx, out spy) && spx == 668 && spy == 452,
+            "Stockpile #2 East pad (668,452) must remain clear after exterior StoneBarracks placement");
+        RequireIL(cap.LayerGoal(barracksPlan, 1, own) == 1,
+            "LayerGoal must not spawn duplicate StoneBarracks once exterior fallback stands");
+        RequireIL(cap.LayerOptionalDefenseFunded(&hud, buildings),
+            "OptionalDefenseFunded must unblock once fallback StoneBarracks is standing");
+        RequireIL(cap.LayerDefenseSiteFunded(new Site { Mapper = SquareTowerMapper, X = 636, Y = 430 }, &hud, buildings),
+            "SquareTower artillery defense must unblock once fallback StoneBarracks stands");
+
+        // Verify FindInitialRecruitSite + SurveyFrontierSettlement refusal path also blacklists (645,439)
+        // and falls back cleanly without breaking ResolveProtectedRecruitSite!
+        OpeningOrderSink initSink;
+        var initCap = CreateILCaptain(home, enemy, read, tier1, out initSink);
+        initCap.layerCapacity[tier1] = new List<TeamEnclosure.CapacitySite> {
+            new TeamEnclosure.CapacitySite { Purpose = "stockpile", X = 661, Y = 450, Size = 6 },
+            new TeamEnclosure.CapacitySite { Purpose = "barracks", X = 645, Y = 439, Size = 6 }
+        };
+        initCap.nextWildlifeSurvey = int.MaxValue;
+        initCap.nextSettlementLog = int.MaxValue;
+        initCap.layerPlacementTick = 2000;
+        var initSite1 = initCap.FindInitialRecruitSite(barracksPlan, 2000, 22, own, buildings);
+        RequireIL(initSite1 != null && initSite1.X == 645 && initSite1.Y == 439,
+            "initial FindInitialRecruitSite should try sole inner pad (645,439) first");
+        // Simulate 2 unconfirmed InitialRecruit settlement expirations via SurveyFrontierSettlement.
+        initCap.settlementRequests[StoneBarracks] = new SettlementRequest {
+            X = 645, Y = 439, Expires = 2080, InitialRecruit = true, Name = barracksPlan.Name,
+            ServiceName = barracksPlan.Building.Name, Existing = new HashSet<uint>()
+        };
+        var initHud = new E.PlayStateReturnData { game_time = 2080, gold = 1600, total_food = 80, population = 48 };
+        initCap.SurveyFrontierSettlement(2080, &initHud, null, own);
+        initCap.settlementRequests[StoneBarracks] = new SettlementRequest {
+            X = 645, Y = 439, Expires = 3380, InitialRecruit = true, Name = barracksPlan.Name,
+            ServiceName = barracksPlan.Building.Name, Existing = new HashSet<uint>()
+        };
+        initHud.game_time = 3380;
+        initCap.SurveyFrontierSettlement(3380, &initHud, null, own);
+        RequireIL(initCap.IsLayerSiteBlacklisted("barracks", 645, 439),
+            "SurveyFrontierSettlement InitialRecruit timeouts must permanently blacklist (645,439)");
+        initCap.layerPlacementTick = 3400;
+        var initFallback = initCap.FindInitialRecruitSite(barracksPlan, 3400, 22, own, buildings);
+        RequireIL(initFallback != null && !(initFallback.X == 645 && initFallback.Y == 439) &&
+            !tier1.ContainsInterior(initFallback.X, initFallback.Y, 4),
+            "FindInitialRecruitSite must fall back outside InnerLayer once (645,439) is blacklisted");
+
+        // Also verify Tier 2 preference: when Tier 2 (ringStage == 2) exists and (645,439) is blacklisted,
+        // StoneBarracks falls back INSIDE Tier 2 (shared) first!
+        buildings.Remove(builtBarracks);
+        own.Remove(builtBarracks);
+        for (int px = bx - 3; px <= bx + 2; px++)
+            for (int py = by - 3; py <= by + 2; py++)
+                tiles.Remove(ILKey(px, py));
+        var tier2 = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings, read, tier1, 2);
+        RequireIL(tier2 != null, "Tier 2 plan should succeed for Tier-2 barracks fallback check");
+        cap.previousPerimeters.Add(tier1);
+        cap.shared = tier2;
+        cap.ringStage = 2;
+        cap.layerPlacementTick = 3000;
+        int t2x = home.X, t2y = home.Y;
+        RequireIL(cap.LayerPlacement(barracksPlan, buildings, ref t2x, ref t2y),
+            "StoneBarracks must fall back cleanly into Tier 2 when InnerLayer is blacklisted");
+        RequireIL(tier2.ContainsInterior(t2x, t2y, 4) && !tier1.ContainsInterior(t2x, t2y, 0),
+            "Tier-2 StoneBarracks fallback (" + t2x + "," + t2y + ") should land inside Tier 2 outside InnerLayer; " +
+            "t1Bounds=" + tier1.Sites.Min(s=>s.X) + ".." + tier1.Sites.Max(s=>s.X) + "," + tier1.Sites.Min(s=>s.Y) + ".." + tier1.Sites.Max(s=>s.Y) +
+            " t2Bounds=" + tier2.Sites.Min(s=>s.X) + ".." + tier2.Sites.Max(s=>s.X) + "," + tier2.Sites.Min(s=>s.Y) + ".." + tier2.Sites.Max(s=>s.Y) +
+            " t2Slots=" + string.Join(" ", cap.LayerSlots(tier2, buildings, 2).Select(p => p.X + "," + p.Y).ToArray()));
+        RequireIL(!cap.StockpileExpansionBlocked(StoneBarracks, t2x, t2y, buildings) &&
+            !tier1.BlocksGateOutlet(t2x, t2y, true) && !tier2.BlocksGateOutlet(t2x, t2y, true),
+            "Tier-2 StoneBarracks fallback must honor Stockpile #2 and all Tier 1/Tier 2 gate outlets");
+    }
+
+    private static void CheckCompactRadius13InnerLayerGranaryMarketAndCoreFallback()
+    {
+        // Reproduce f1ac6a08 (Bow Ridge / Border Patrol): compact radius-13 InnerLayer leaves ZERO 9x9
+        // ClearCursor pads inside ContainsInterior(sx, sy, 4), and LayerSlots holds only stockpile.
+        // Verify granary, market, armoury, barracks, and fletcher ALL cleanly fall back to validated
+        // exterior/keep-approach pads instead of failing 51x-55x and bricking the economy!
+        const int H = 8;
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        var buildings = new List<Building>();
+        var home = new Building { Id = 1, Owner = 1, Type = 41, X = 300, Y = 300 };
+        var enemy = new Building { Id = 2, Owner = 2, Type = 41, X = 560, Y = 300 };
+        PaintILKeepAndDoors(tiles, buildings, home, H);
+        buildings.Add(enemy);
+
+        // Place initial campground + stockpile inside the compact radius-13 InnerLayer beside the keep,
+        // and reserve the NW corner (matching a real corner tower/terrain obstruction on Bow Ridge / Border Patrol)
+        // so literally 0 inner 9x9 ClearCursor pads fit inside ContainsInterior(sx, sy, 4).
+        var campground = new Building { Id = 55, Owner = 1, Type = 55, X = 300, Y = 308 };
+        buildings.Add(campground);
+        PaintILBlock(tiles, campground.Id, 300, 306, 308, 312, H);
+        tiles[ILKey(295, 295)] = new E.LogicDebugInfo {
+            structure_layer = 0, path_connection_layer = 1, path_linkage_layer = 255,
+            height_layer = H, default_height_layer = H, logic_layer = 0x1000, organism_layer = 1
+        };
+        int[][] quads = { new[] { 307, 301 }, new[] { 310, 301 }, new[] { 307, 304 }, new[] { 310, 304 } };
+        for (int q = 0; q < quads.Length; q++) {
+            var sp = new Building { Id = 100 + q, Owner = 1, Type = Stockpile, X = quads[q][0], Y = quads[q][1] };
+            buildings.Add(sp);
+            PaintILBlock(tiles, sp.Id, sp.X, sp.X + 1, sp.Y, sp.Y + 1, H);
+        }
+
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(H);
+        };
+
+        var compactInner = BuildCompactRadius13Enclosure(home, enemy, buildings, read);
+        OpeningOrderSink sink;
+        var cap = CreateILCaptain(home, enemy, read, compactInner, out sink);
+        var slots = cap.LayerSlots(compactInner, buildings, 1);
+        RequireIL(slots.Count == 1 && slots[0].Purpose == "stockpile",
+            "compact radius-13 fixture must mirror Bow Ridge / Border Patrol with only stockpile in LayerSlots (got " + slots.Count + ")");
+
+        // Confirm literally ZERO 9x9 ClearCursor pads exist inside compactInner.ContainsInterior(sx, sy, 4)!
+        int innerClearCount = 0;
+        for (int sx = 287; sx <= 313; sx++) {
+            for (int sy = 287; sy <= 313; sy++) {
+                string r;
+                if (compactInner.ContainsInterior(sx, sy, 4) &&
+                    CastleServicePolicy.ClearCursor(sx, sy, read, (px, py) => compactInner.Reserved(px, py), out r))
+                    innerClearCount++;
+            }
+        }
+        RequireIL(innerClearCount == 0,
+            "compact radius-13 fixture must have 0 inner 9x9 ClearCursor pads (got " + innerClearCount + ")");
+
+        // Sequentially place granary, market, armoury, barracks, and fletcher -> ALL must succeed via
+        // exterior/keep-approach fallback, pass EstatePlacement, stay clear of walls/gates/Stockpile #2,
+        // and not trigger duplicate spam from LayerGoal!
+        var own = buildings.Where(b => b.Owner == 1).ToList();
+        int nextId = 500;
+        var placedCoords = new List<Tuple<string, int, int>>();
+        foreach (string name in new[] { "granary", "market", "armoury", "barracks", "fletcher" }) {
+            var plan = new Plan(name, 1, 24);
+            cap.layerPlacementTick = 300 + nextId;
+            int sx = home.X, sy = home.Y;
+            RequireIL(cap.LayerPlacement(plan, buildings, ref sx, ref sy),
+                "compact radius-13 InnerLayer bricked core service '" + name + "' instead of falling back to exterior");
+            RequireIL(!compactInner.ContainsInterior(sx, sy, 4),
+                "service '" + name + "' should place on exterior/keep-approach pad, got (" + sx + "," + sy + ")");
+            RequireIL(!compactInner.BlocksGateOutlet(sx, sy, true),
+                "exterior fallback for '" + name + "' at (" + sx + "," + sy + ") blocked a gate outlet");
+            RequireIL(!cap.StockpileExpansionBlocked(plan.Type, sx, sy, buildings),
+                "exterior fallback for '" + name + "' at (" + sx + "," + sy + ") encroached on Stockpile #2 reserve");
+            string why;
+            RequireIL(cap.EstatePlacement(plan, own, buildings, sx, sy, read(sx, sy), out why),
+                "exterior fallback for '" + name + "' at (" + sx + "," + sy + ") failed EstatePlacement: " + why);
+
+            var built = new Building { Id = nextId++, Owner = 1, Type = plan.Type, X = sx - 2, Y = sy - 2 };
+            buildings.Add(built);
+            own.Add(built);
+            PaintILBlock(tiles, built.Id, sx - 2, sx + 2, sy - 2, sy + 2, H);
+            placedCoords.Add(Tuple.Create(name, sx, sy));
+            if (name != "fletcher") {
+                RequireIL(cap.LayerGoal(plan, 1, own) == 1,
+                    "LayerGoal must stay at ordinary=1 after exterior fallback '" + name + "' is built");
+            }
+        }
+        RequireIL(placedCoords.Select(c => ILKey(c.Item2, c.Item3)).Distinct().Count() == 5,
+            "all five core/service fallback placements must occupy distinct clear exterior pads");
+    }
+
+    private static void CheckWoodcutter1StallDoesNotFreezeOpeningEconomy()
+    {
+        // Reproduce benchmark 718700cc opening freeze:
+        // Woodcutter #1 exists and stalls (!timberOutput.Delivered), including losing its worker
+        // (CoreVacancies == 1, EssentialVacancies == 1), while Copper holds 63 wood, 1,600g, 50 food,
+        // and 24 idle peasants. Woodcutter #2/#3, Stockpile #2, Quarry #1, Ox Tether, EngineersGuild,
+        // Orchard, and StoneBarracks MUST NOT freeze; genuinely wood-starved (0 wood) or empty-stockpile
+        // states MUST remain gated cleanly!
+        var home = new Building { Id = 1, Owner = 1, Type = 41, X = 654, Y = 448 };
+        var enemy = new Building { Id = 2, Owner = 2, Type = 41, X = 320, Y = 320 };
+        OpeningOrderSink sink;
+        var cap = CreateILCaptain(home, enemy, (x, y) => ILGround(130), null, out sink);
+        cap.SetPeaceMinutes(30);
+        cap.counts[Stockpile] = 4;
+        cap.counts[Granary] = 1;
+        cap.counts[Market] = 1;
+        cap.counts[Woodcutter] = 1;
+        cap.counts[Orchard] = 1;
+
+        // Case A: Woodcutter #1 lost its worker (assigned=0/1 -> CoreVacancies=1, TimberStaffed=false, !Delivered).
+        cap.workforce = new WorkforceBudget();
+        cap.workforce.Observe(Woodcutter, 0, 0, 1);
+        cap.workforce.Observe(Orchard, 0, 1, 1);
+        cap.timberOutput.Observe(4800, 0, false); // !Delivered
+        cap.foodOutput.Observe(4800, 20, true);
+        cap.foodOutput.Observe(5400, 30, true);
+
+        var hud = new E.PlayStateReturnData {
+            game_time = 6000, gold = 1600, total_food = 50, population = 32, housing_cap = 40,
+            peasants_available_for_troops = 24
+        };
+        hud.resources[GoodWood] = 63;
+        hud.resources[GoodStone] = 30;
+
+        var woodPlan = new Plan("woodcutter", 11, 60);
+        var stockPlan = new Plan("stockpile", 12, 24);
+        var quarryPlan = new Plan("quarry", 4, 95);
+        var oxPlan = new Plan("ox", 8, 40);
+        var engPlan = new Plan("engineers", 1, 24);
+        var orchardPlan = new Plan("orchard", 9, 85);
+        var barracksPlan = new Plan("barracks", 1, 22);
+
+        RequireIL(!cap.FrontierCoreReady(&hud),
+            "precondition: FrontierCoreReady should be false while Woodcutter #1 is unstaffed/undelivered");
+        foreach (var p in new[] { woodPlan, stockPlan, quarryPlan, oxPlan, engPlan, orchardPlan, barracksPlan }) {
+            RequireIL(cap.EstateBuildReady(p, &hud),
+                "Woodcutter #1 stall with 63 wood, 1600g, 24 idle peasants froze EstateBuildReady for " + p.Name);
+            RequireIL(cap.WorkforceMayBuild(p, &hud),
+                "Woodcutter #1 stall with 24 idle peasants froze WorkforceMayBuild for " + p.Name);
+        }
+
+        // Case B: Woodcutter #1 IS staffed (assigned=1/1) but still has 0 native deliveries (!Delivered).
+        cap.workforce = new WorkforceBudget();
+        cap.workforce.Observe(Woodcutter, 0, 1, 1);
+        cap.workforce.Observe(Orchard, 0, 1, 1);
+        cap.timberOutput.Observe(6600, 0, true); // staffed, still !Delivered
+        RequireIL(!cap.FrontierCoreReady(&hud),
+            "precondition: FrontierCoreReady should be false while timberOutput.Delivered == false");
+        foreach (var p in new[] { woodPlan, stockPlan, quarryPlan, oxPlan, engPlan, orchardPlan, barracksPlan }) {
+            RequireIL(cap.EstateBuildReady(p, &hud) && cap.WorkforceMayBuild(p, &hud),
+                "staffed-but-undelivered Woodcutter #1 with 63 wood froze " + p.Name);
+        }
+
+        // Negative 1: Genuinely wood-starved (0 wood, !Delivered) MUST remain gated cleanly!
+        hud.resources[GoodWood] = 0;
+        foreach (var p in new[] { woodPlan, stockPlan, quarryPlan, oxPlan, engPlan, orchardPlan, barracksPlan }) {
+            RequireIL(!cap.EstateBuildReady(p, &hud),
+                "genuinely wood-starved (0 wood) estate must keep " + p.Name + " gated");
+        }
+
+        // Negative 2: Low wood (15 wood, < 20 safety margin) allows Woodcutter #2 recovery ONLY, keeping
+        // Stockpile #2 / Quarry #1 / EngineersGuild / Barracks gated!
+        hud.resources[GoodWood] = 15;
+        RequireIL(cap.EstateBuildReady(woodPlan, &hud),
+            "15 wood should still allow Woodcutter #2 to recover timber output");
+        foreach (var p in new[] { stockPlan, quarryPlan, engPlan, barracksPlan }) {
+            RequireIL(!cap.EstateBuildReady(p, &hud),
+                "low wood (15 < 20) must keep non-woodcutter opening build " + p.Name + " gated");
+        }
+
+        // Negative 3: Empty stockpile (counts[Stockpile] == 0) allows Stockpile #1 ONLY and gates all else!
+        hud.resources[GoodWood] = 63;
+        cap.counts[Stockpile] = 0;
+        RequireIL(cap.EstateBuildReady(stockPlan, &hud),
+            "empty stockpile must still allow building Stockpile #1");
+        foreach (var p in new[] { woodPlan, quarryPlan, engPlan, barracksPlan }) {
+            RequireIL(!cap.EstateBuildReady(p, &hud),
+                "empty stockpile protection must gate " + p.Name);
+        }
+        cap.counts[Stockpile] = 4;
+
+        // Negative 4: Zero idle peasants blocks worker-needing builds cleanly!
+        hud.peasants_available_for_troops = 0;
+        foreach (var p in new[] { woodPlan, quarryPlan, engPlan, barracksPlan }) {
+            RequireIL(!cap.EstateBuildReady(p, &hud),
+                "zero idle peasants must gate " + p.Name + " during timber startup");
+        }
+    }
+
+    private static void CheckEarlyQuarryPriorityPreWallStoneSellAndTowersFirstOpening()
+    {
+        // 1. Early Quarry #1 + Ox Tether (+ Quarry #2) prioritization & immediate OxTether supply goal.
+        RequireIL(EarlyQuarryBuildPriority(true, true, Quarry, 0, 1, 4, 1, 1, 0, 0, 20, 5, 500, 0) == 2,
+            "Quarry #1 must wait until Granary/Market/Stockpile/Woodcutter/food basics exist");
+        RequireIL(EarlyQuarryBuildPriority(true, true, Quarry, 1, 1, 4, 1, 1, 0, 0, 20, 5, 500, 0) == 0,
+            "Quarry #1 should receive top early priority once basics, 20 wood, and 5 idle peasants are ready");
+        RequireIL(EarlyQuarryBuildPriority(true, true, OxTether, 1, 1, 4, 1, 1, 1, 0, 5, 3, 600, 0) == 0,
+            "Ox Tether #1/#2 for standing Quarry #1 should receive top early priority immediately");
+        RequireIL(EarlyQuarryBuildPriority(true, true, Quarry, 1, 1, 4, 2, 2, 1, 1, 25, 5, 900, 0) == 1,
+            "Quarry #2 should receive elevated early priority once Quarry #1 + Ox Tether + 2 wood/food exist");
+        RequireIL(EarlyQuarryBuildPriority(true, false, Quarry, 1, 1, 4, 1, 1, 0, 0, 40, 10, 500, 0) == 2,
+            "maps without stone deposits must not boost Quarry priority");
+
+        var home = new Building { Id = 1, Owner = 1, Type = 41, X = 654, Y = 448 };
+        var enemy = new Building { Id = 2, Owner = 2, Type = 41, X = 320, Y = 320 };
+        OpeningOrderSink sink;
+        var cap = CreateILCaptain(home, enemy, (x, y) => ILGround(130), null, out sink);
+        cap.frontierStone = true;
+        cap.frontierQuarryGoal = 0;
+        cap.frontierOxGoal = 0;
+        cap.counts[Quarry] = 1;
+        RequireIL(cap.FrontierSupplyGoal(new Plan("quarry", 4, 95), 4) >= 1,
+            "FrontierSupplyGoal should enable Quarry #1 immediately on stone maps");
+        RequireIL(cap.FrontierSupplyGoal(new Plan("ox", 8, 40), 8) >= 3,
+            "FrontierSupplyGoal should immediately supply Ox Tethers once Quarry #1 stands without 1,200-tick lag");
+
+        // 2. Pre-wall surplus stone selling during early peace once quarries actively deliver!
+        cap.SetPeaceMinutes(30); // peaceEndClock = 72001
+        cap.shared = (TeamEnclosure)FormatterServices.GetUninitializedObject(typeof(TeamEnclosure));
+        cap.ringStage = 1;
+        cap.enclosed = false;
+        cap.counts[Market] = 1;
+        cap.counts[Granary] = 1;
+        cap.counts[StoneBarracks] = 1;
+        cap.frontierStoneTarget = 100;
+        cap.ObserveQuarryStoneOutput(8000, 24, 1);
+        var tradeHud = new E.PlayStateReturnData {
+            game_time = 10000, gold = 600, total_food = 60, population = 32, popularity = 80
+        };
+        tradeHud.resources[GoodStone] = 45;
+        tradeHud.trade_sell_amounts[GoodStone] = 5;
+        tradeHud.trade_buy_costs[GoodStone] = 70;
+        tradeHud.trade_buy_amounts[GoodStone] = 5;
+        RequireIL(cap.TradeFrontierStone(10000, &tradeHud) && sink.Sold.Contains(Enums.Goods.STORED_STONE_BLOCKS),
+            "early peace with active quarry stone (45s) and 600g must export pre-wall surplus stone above 35s");
+
+        // Keep barracks + tower reserve intact: 35s (with barracks) or 50s (without barracks) must NOT sell.
+        sink.Sold.Clear();
+        cap.nextStoneTrade = 0;
+        tradeHud.resources[GoodStone] = 35;
+        RequireIL(!cap.TradeFrontierStone(10400, &tradeHud) && sink.Sold.Count == 0,
+            "must retain 35-stone tower reserve before exporting pre-wall stone");
+        cap.counts[StoneBarracks] = 0;
+        tradeHud.resources[GoodStone] = 50;
+        RequireIL(!cap.TradeFrontierStone(10800, &tradeHud) && sink.Sold.Count == 0,
+            "must retain extra 15-stone barracks reserve (50s total) before exporting pre-wall stone");
+        cap.counts[StoneBarracks] = 1;
+
+        // Once gold >= 1000g (or late peace <= 24000 ticks remaining, or curtain wall started), stop pre-wall
+        // export so stone banks smoothly to seal the curtain!
+        tradeHud.resources[GoodStone] = 55;
+        tradeHud.gold = 1050;
+        RequireIL(!cap.TradeFrontierStone(11200, &tradeHud) && sink.Sold.Count == 0,
+            "must stop pre-wall stone exports once gold >= 1000 so stone banks to seal the curtain");
+        tradeHud.gold = 600;
+        tradeHud.game_time = 50000; // 72001 - 50000 = 22001 <= 24000
+        RequireIL(!cap.TradeFrontierStone(50000, &tradeHud) && sink.Sold.Count == 0,
+            "must stop pre-wall stone exports in the last 24,000 ticks of peace");
+        tradeHud.game_time = 10000;
+        cap.curtain.Add(new Site { Mapper = WallMapper, X = 630, Y = 448, Confirmed = true });
+        RequireIL(!cap.TradeFrontierStone(11600, &tradeHud) && sink.Sold.Count == 0,
+            "must stop pre-wall stone exports once curtain wall sealing has started");
+
+        // 3. Initial stone -> priority defensive tower (with climbable access) FIRST instead of half-built
+        //    unsealed curtain wall fragment!
+        const int H = 130;
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        var buildings = new List<Building>();
+        PaintILKeepAndDoors(tiles, buildings, home, H);
+        buildings.Add(enemy);
+        var mktB = new Building { Id = 26, Owner = 1, Type = Market, X = 661, Y = 455 };
+        buildings.Add(mktB);
+        PaintILBlock(tiles, mktB.Id, 661, 664, 455, 458, H);
+        int[][] spQuads = { new[] { 661, 450 }, new[] { 664, 450 }, new[] { 661, 453 }, new[] { 664, 453 } };
+        for (int q = 0; q < spQuads.Length; q++) {
+            var sp = new Building { Id = 100 + q, Owner = 1, Type = Stockpile, X = spQuads[q][0], Y = spQuads[q][1] };
+            buildings.Add(sp);
+            PaintILBlock(tiles, sp.Id, sp.X, sp.X + 1, sp.Y, sp.Y + 1, H);
+        }
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(H);
+        };
+        var tier1 = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings, read, null, 1);
+        RequireIL(tier1 != null, "Tier 1 plan failed in initial-stone towers-first fixture");
+        OpeningOrderSink fortSink;
+        var fortCap = CreateILCaptain(home, enemy, read, tier1, out fortSink);
+        fortCap.SetPeaceMinutes(30);
+        fortCap.counts[Market] = 1;
+        fortCap.curtain = tier1.Sites.Select(LocalSite).ToList();
+        var own = buildings.Where(b => b.Owner == 1).ToList();
+
+        var fortHud = new E.PlayStateReturnData {
+            game_time = 2400, gold = 500, total_food = 40, population = 24
+        };
+        // Initial 35 stone with 0 StoneBarracks (15 stone reserved -> 20 available), 0 Armoury:
+        // Step 1 MUST place a LookoutTower (NOT curtain wall or gate!), decoupled from StoneBarracks!
+        fortHud.resources[GoodStone] = 35;
+        RequireIL(fortCap.BuildCurtain(2400, &fortHud, own, buildings, false),
+            "BuildCurtain should build a priority LookoutTower from initial 35 stone even without StoneBarracks");
+        RequireIL(fortSink.PlacedMapTools.Count == 1 &&
+            fortSink.PlacedMapTools[0].Item1 == Enums.eMappers.MAPPER_TOWER1 &&
+            fortSink.BegunMapTools.All(m => m == Enums.eMappers.MAPPER_TOWER1),
+            "initial stone must place priority LookoutTower first, not curtain wall/gate");
+
+        // Materialize that 3x3 LookoutTower -> Step 2 MUST place its TowerAccess wall (1 stone)!
+        int tx = fortSink.PlacedMapTools[0].Item2, ty = fortSink.PlacedMapTools[0].Item3;
+        var builtTower = new Building { Id = 800, Owner = 1, Type = LookoutTower, X = tx - 1, Y = ty - 1 };
+        buildings.Add(builtTower); own.Add(builtTower);
+        PaintILBlock(tiles, builtTower.Id, tx - 1, tx + 1, ty - 1, ty + 1, H);
+        fortSink.PlacedMapTools.Clear(); fortSink.BegunMapTools.Clear();
+        fortHud.resources[GoodStone] = 25;
+        fortHud.game_time = 2460;
+        RequireIL(fortCap.BuildCurtain(2460, &fortHud, own, buildings, false),
+            "BuildCurtain should immediately follow priority LookoutTower with its TowerAccess wall");
+        RequireIL(fortCap.drawing != null && fortCap.drawing.Mapper == WallMapper && fortCap.drawing.TowerAccess,
+            "expected TowerAccess wall for standing LookoutTower, got " + (fortCap.drawing == null ? "null" : fortCap.drawing.Mapper.ToString()));
+        var accessWallSite = fortCap.drawing;
+        tiles[ILKey(accessWallSite.X, accessWallSite.Y)] = ILWall(H);
+        fortCap.drawing = null;
+
+        // Step 3 MUST place its StairMapper (6 stone) to make the tower climbable!
+        fortHud.resources[GoodStone] = 24;
+        fortHud.game_time = 2520;
+        RequireIL(fortCap.BuildCurtain(2520, &fortHud, own, buildings, false),
+            "BuildCurtain should complete climbable StairMapper for the priority LookoutTower");
+        RequireIL(fortCap.drawing != null && fortCap.drawing.Mapper == StairMapper,
+            "expected StairMapper for standing LookoutTower, got " + (fortCap.drawing == null ? "null" : fortCap.drawing.Mapper.ToString()));
+        var stairSite = fortCap.drawing;
+        tiles[ILKey(stairSite.X, stairSite.Y)] = new E.LogicDebugInfo {
+            path_connection_layer = 1, height_layer = H + 74, default_height_layer = H, wall_gfx_layer = 1
+        };
+        stairSite.Confirmed = true;
+        fortCap.drawing = null;
+
+        // Step 4: Now 1 climbable LookoutTower stands. With only 25 stone (even with barracks standing ->
+        // availableStone = 25 < sealThreshold = 36), BuildCurtain MUST hold back rather than laying a
+        // useless half-built curtain wall fragment or draining stone on extra towers!
+        var builtBarracks = new Building { Id = 801, Owner = 1, Type = StoneBarracks, X = 645, Y = 439 };
+        buildings.Add(builtBarracks); own.Add(builtBarracks);
+        fortSink.PlacedMapTools.Clear(); fortSink.BegunMapTools.Clear();
+        fortHud.resources[GoodStone] = 25;
+        fortHud.game_time = 2580;
+        RequireIL(!fortCap.BuildCurtain(2580, &fortHud, own, buildings, false) &&
+            fortSink.PlacedMapTools.Count == 0 && fortSink.BegunMapTools.Count == 0,
+            "with 25 stone (< seal threshold) after Tower #1 is climbable, must not lay half-built curtain fragment");
+
+        // Step 5: Once quarry stone lifts stock to 45 (>= 36 single-stockpile seal threshold), BuildCurtain
+        // immediately begins sealing the curtain starting with its Gatehouses!
+        fortHud.resources[GoodStone] = 45;
+        fortHud.game_time = 2640;
+        RequireIL(fortCap.BuildCurtain(2640, &fortHud, own, buildings, false) &&
+            fortSink.PlacedMapTools.Count == 1 &&
+            (fortSink.PlacedMapTools[0].Item1 == Enums.eMappers.MAPPER_GATE_STONE1A ||
+             fortSink.PlacedMapTools[0].Item1 == Enums.eMappers.MAPPER_GATE_STONE1B),
+            "once stone reaches seal threshold (45 >= 36), BuildCurtain must start sealing with Gatehouses");
+
+        // Step 6: Observed breach repair bypasses the pre-seal deferral immediately even with 10 stone!
+        var breachWall = fortCap.curtain.First(s => s.Mapper == WallMapper && !s.TowerAccess &&
+            fortCap.curtain.Where(g => IsStoneGateMapper(g.Mapper)).All(g => SupportDistance(s.X, s.Y, g.X, g.Y) > 5));
+        fortCap.ObserveLayerSite(breachWall);
+        fortHud.resources[GoodStone] = 10;
+        fortHud.game_time = 2700;
+        RequireIL(fortCap.BuildCurtain(2700, &fortHud, own, buildings, false) &&
+            fortCap.drawing != null && fortCap.drawing.X == breachWall.X && fortCap.drawing.Y == breachWall.Y,
+            "observed breach repair must never be deferred by pre-seal stone threshold");
+    }
+}

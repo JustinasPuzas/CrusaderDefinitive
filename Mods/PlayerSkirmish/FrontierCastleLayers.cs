@@ -84,15 +84,67 @@ public sealed unsafe partial class Captain {
     }
     private int LayerGoal(Plan plan,int ordinary,List<Building> own) {
         if(frontierName==null || InnerLayer==null || !LayerCore.Contains(plan.Building.Name))return ordinary;
-        return own.Any(b=>b.Type==plan.Type && InnerLayer.ContainsInterior(b.X,b.Y,2))?ordinary:Math.Max(ordinary,own.Count(b=>b.Type==plan.Type)+1);
+        if(own.Any(b=>b.Type==plan.Type && (InnerLayer.ContainsInterior(b.X,b.Y,2) ||
+            shared!=null && shared.ContainsInterior(b.X,b.Y,2))))return ordinary;
+        if(own.Any(b=>b.Type==plan.Type) &&
+            (layerExteriorFallbackServices!=null && layerExteriorFallbackServices.Contains(plan.Building.Name) ||
+             LayerServiceRefusalCount(plan.Building.Name)>=LayerSiteBlacklistThreshold))return ordinary;
+        return Math.Max(ordinary,own.Count(b=>b.Type==plan.Type)+1);
     }
+    private const int LayerSiteTransientCooldown=600,LayerSiteBlacklistThreshold=2;
     private int layerPlacementTick,nextLayerService,nextLayerServiceStone;
     private readonly Dictionary<string,int> layerRejectedSites=new Dictionary<string,int>(),layerServiceDiagnostics=new Dictionary<string,int>();
+    private Dictionary<string,int> layerSiteRefusalCounts=new Dictionary<string,int>();
+    private Dictionary<string,int> layerServiceRefusalCounts=new Dictionary<string,int>();
+    private HashSet<string> layerBlacklistedSites=new HashSet<string>();
+    private HashSet<string> layerExteriorFallbackServices=new HashSet<string>();
     private sealed class LayerServiceAttempt {public string Name;public int Type,X,Y,Tick;public HashSet<int> PriorIds;}
     private readonly Dictionary<string,int> layerPlacementRetryAfter=new Dictionary<string,int>();
     private readonly List<LayerServiceAttempt> layerServiceAttempts=new List<LayerServiceAttempt>();
     private readonly List<object> castleServiceChanges=new List<object>();
     private static string ServiceSite(string name,int x,int y) {return name+":"+x+":"+y;}
+    private Dictionary<string,int> SiteRefusalCounts {get {return layerSiteRefusalCounts ?? (layerSiteRefusalCounts=new Dictionary<string,int>());}}
+    private Dictionary<string,int> ServiceRefusalCounts {get {return layerServiceRefusalCounts ?? (layerServiceRefusalCounts=new Dictionary<string,int>());}}
+    private HashSet<string> BlacklistedLayerSites {get {return layerBlacklistedSites ?? (layerBlacklistedSites=new HashSet<string>());}}
+    private HashSet<string> ExteriorFallbackServices {get {return layerExteriorFallbackServices ?? (layerExteriorFallbackServices=new HashSet<string>());}}
+    private bool IsLayerSiteBlacklisted(string name,int x,int y) {
+        return layerBlacklistedSites!=null && layerBlacklistedSites.Contains(ServiceSite(name,x,y));
+    }
+    private bool IsLayerSiteRejected(string name,int x,int y) {
+        string siteKey=ServiceSite(name,x,y);
+        if(layerBlacklistedSites!=null && layerBlacklistedSites.Contains(siteKey))return true;
+        int until;
+        return layerRejectedSites!=null && layerRejectedSites.TryGetValue(siteKey,out until) && layerPlacementTick<until;
+    }
+    private int LayerServiceRefusalCount(string name) {
+        int count;
+        return layerServiceRefusalCounts!=null && layerServiceRefusalCounts.TryGetValue(name,out count)?count:0;
+    }
+    private void RecordLayerServiceRefusal(string name,int x,int y,int tick) {
+        if(string.IsNullOrEmpty(name))return;
+        string siteKey=ServiceSite(name,x,y);
+        var siteCounts=SiteRefusalCounts;
+        int siteCount;
+        siteCounts.TryGetValue(siteKey,out siteCount);
+        siteCount++;
+        siteCounts[siteKey]=siteCount;
+        var serviceCounts=ServiceRefusalCounts;
+        int serviceCount;
+        serviceCounts.TryGetValue(name,out serviceCount);
+        serviceCounts[name]=serviceCount+1;
+        if(siteCount>=LayerSiteBlacklistThreshold) {
+            BlacklistedLayerSites.Add(siteKey);
+            if(layerRejectedSites!=null)layerRejectedSites[siteKey]=int.MaxValue;
+        } else if(layerRejectedSites!=null) {
+            layerRejectedSites[siteKey]=tick+LayerSiteTransientCooldown;
+        }
+        if(layerPlacementRetryAfter!=null)layerPlacementRetryAfter.Remove(name);
+    }
+    private void ClearLayerServiceRefusals(string name) {
+        if(string.IsNullOrEmpty(name))return;
+        if(layerServiceRefusalCounts!=null)layerServiceRefusalCounts.Remove(name);
+        if(layerPlacementRetryAfter!=null)layerPlacementRetryAfter.Remove(name);
+    }
     private void ServiceDiagnostic(int tick,string name,string state,string reason,E.PlayStateReturnData* hud,int x=0,int y=0) {
         string key=name+":"+state+":"+reason;int last;
         if(state=="waiting" && layerServiceDiagnostics.TryGetValue(key,out last) && tick-last<3000)return;
@@ -104,8 +156,12 @@ public sealed unsafe partial class Captain {
         layerPlacementTick=tick;
         foreach(var attempt in layerServiceAttempts.Where(a=>tick-a.Tick>=20).ToArray()) {
             bool seen=buildings.Any(b=>!attempt.PriorIds.Contains(b.Id) && b.Owner==seat && b.Type==attempt.Type && SupportDistance(b.X,b.Y,attempt.X,attempt.Y)<=4);
-            if(!seen)layerRejectedSites[ServiceSite(attempt.Name,attempt.X,attempt.Y)]=tick+3000;
-            ServiceDiagnostic(tick,attempt.Name,seen?"observed":"refused",seen?"native building observed":"no native building after build-tool request; cool down cursor and try another",hud,attempt.X,attempt.Y);
+            if(!seen)RecordLayerServiceRefusal(attempt.Name,attempt.X,attempt.Y,tick);
+            else ClearLayerServiceRefusals(attempt.Name);
+            ServiceDiagnostic(tick,attempt.Name,seen?"observed":"refused",seen?"native building observed":
+                IsLayerSiteBlacklisted(attempt.Name,attempt.X,attempt.Y)
+                    ?"native building refused repeatedly; site permanently blacklisted for exterior/Tier-2 fallback"
+                    :"no native building after build-tool request; cool down cursor and try another",hud,attempt.X,attempt.Y);
             layerServiceAttempts.Remove(attempt);
         }
     }
@@ -118,14 +174,24 @@ public sealed unsafe partial class Captain {
         layerServiceAttempts.Add(new LayerServiceAttempt{Name=name,Type=plan.Type,X=x,Y=y,Tick=tick,PriorIds=new HashSet<int>(buildings.Select(b=>b.Id))});
         ServiceDiagnostic(tick,name,"requested","native build tool requested; awaiting a new matching structure identity",hud,x,y);
     }
+    private bool layerBreachObserved;
     private bool HasObservedLayerBreach(List<Building> buildings) {
-        if(frontierName==null)return false;
-        return previousPerimeters.Concat(shared==null?Enumerable.Empty<TeamEnclosure>():new[]{shared}).SelectMany(p=>p.Sites).Select(LocalSite)
+        if(frontierName==null) {layerBreachObserved=false;return false;}
+        var read=layerTerrain ?? Terrain;
+        layerBreachObserved=previousPerimeters.Concat(shared==null?Enumerable.Empty<TeamEnclosure>():new[]{shared}).SelectMany(p=>p.Sites).Select(LocalSite)
             .Any(p=>(p.Mapper==WallMapper && !p.TowerAccess || IsStoneGateMapper(p.Mapper)) && layerObservedSites.Contains(LayerSiteKey(p)) &&
-                !(p.Mapper==WallMapper?StandingWall(Terrain(p.X,p.Y)) || buildings.Any(b=>b.Id==Terrain(p.X,p.Y).structure_layer && (b.Owner==seat || alliedLords.Contains(b.Owner)) && (TeamEnclosure.Gate(b.Type)||TeamEnclosure.Tower(b.Type))):LayerGatePresent(p,buildings)));
+                !(p.Mapper==WallMapper?StandingWall(read(p.X,p.Y)) || buildings.Any(b=>b.Id==read(p.X,p.Y).structure_layer && (b.Owner==seat || alliedLords.Contains(b.Owner)) && (TeamEnclosure.Gate(b.Type)||TeamEnclosure.Tower(b.Type))):LayerGatePresent(p,buildings)));
+        return layerBreachObserved;
     }
     private bool LayerOptionalDefenseFunded(E.PlayStateReturnData* hud,List<Building> buildings) {
         return frontierName==null || CastleServicePolicy.OptionalDefenseFunded(buildings.Any(b=>b.Owner==seat && b.Type==StoneBarracks),buildings.Any(b=>b.Owner==seat && b.Type==Armoury),hud->gold,hud->total_food);
+    }
+    private bool LayerDefenseSiteFunded(Site site,E.PlayStateReturnData* hud,List<Building> buildings) {
+        if(frontierName==null)return true;
+        return CastleServicePolicy.OptionalDefenseFunded(
+            buildings.Any(b=>b.Owner==seat && b.Type==StoneBarracks),
+            buildings.Any(b=>b.Owner==seat && b.Type==Armoury),
+            hud->gold,hud->total_food,IsBasicLookoutDefenseSite(site,buildings));
     }
     private bool FundLayerServices(int tick,E.PlayStateReturnData* hud) {
         if(frontierName==null || InnerLayer==null || Count(counts,Market)==0 || Count(counts,StoneBarracks)>0 || tick<nextLayerServiceStone || hud->resources[GoodStone]>=15 || hud->total_food<20)return false;
@@ -150,7 +216,7 @@ public sealed unsafe partial class Captain {
             if(!EstateBuildReady(plan,hud) || !WorkforceMayBuild(plan,hud))continue;
             if(!LayerPlacement(plan,buildings,ref x,ref y)) {ServiceDiagnostic(tick,name,"waiting","no clear named or alternate service cursor",hud);continue;}
             string why;
-            if(!EstatePlacement(plan,own,buildings,x,y,Terrain(x,y),out why)) {ServiceDiagnostic(tick,name,"waiting",why,hud,x,y);continue;}
+            if(!EstatePlacement(plan,own,buildings,x,y,layerTerrain(x,y),out why)) {ServiceDiagnostic(tick,name,"waiting",why,hud,x,y);continue;}
             if(!TryFrontierSettlementBuild(plan,tick,hud,own,board,x,y,why))continue;
             TrackLayerServiceRequest(tick,plan,buildings,hud,x,y);
             nextLayerService=tick+200;return true;
@@ -227,25 +293,147 @@ public sealed unsafe partial class Captain {
                 });
             return inRegion.Count==0;
         }
+        string name=plan.Building.Name;
         var promises=LayerSlots(InnerLayer,buildings,1);
         var candidates=new List<TeamEnclosure.CapacitySite>();
-        if(core)candidates.AddRange(promises.Where(p=>p.Purpose==plan.Building.Name || p.Purpose=="core reserve").OrderBy(p=>p.Purpose==plan.Building.Name?0:1));
-        candidates.AddRange(LayerSlots(region,buildings,region==InnerLayer?1:2));
+        var seenInner=new HashSet<int>();
+        Action<TeamEnclosure.CapacitySite> addInner=slot=>{
+            if(GameWorld.ContainsCoordinate(slot.X,slot.Y) && seenInner.Add(slot.X*GameWorld.NativeWidth+slot.Y))
+                candidates.Add(slot);
+        };
+        if(core)foreach(var p in promises.Where(p=>p.Purpose==name || p.Purpose=="core reserve").OrderBy(p=>p.Purpose==name?0:1))addInner(p);
+        foreach(var p in LayerSlots(region,buildings,region==InnerLayer?1:2))addInner(p);
         // A speculative pad is a preference, not the only permitted native site.
         for(int d=8;d<=44;d+=4)for(int dx=-d;dx<=d;dx+=4)for(int dy=-d;dy<=d;dy+=4)
-            if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)candidates.Add(new TeamEnclosure.CapacitySite{X=home.X+dx,Y=home.Y+dy,Purpose="service fallback",Size=6});
+            if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addInner(new TeamEnclosure.CapacitySite{X=home.X+dx,Y=home.Y+dy,Purpose="service fallback",Size=6});
+        Func<int,int,bool> baseReserved=(px,py)=>
+            region.Reserved(px,py) ||
+            InnerLayer.Reserved(px,py) ||
+            shared!=null && shared.Reserved(px,py) ||
+            reservedOuter!=null && reservedOuter.Reserved(px,py) ||
+            previousPerimeters!=null && previousPerimeters.Any(p=>p.Reserved(px,py)) ||
+            FrontierMineralReserved(plan.Type,px,py) ||
+            FrontierResourceReserved(px,py) ||
+            FrontierMoatGroundReserved(px,py) ||
+            stockpileReserve.Contains(px*GameWorld.NativeWidth+py);
+        int reserveRadius=region!=InnerLayer ? 3 : 4;
+        int innerGeometric=0,innerBlacklisted=0,earliestRetry=int.MaxValue;
         foreach(var slot in candidates) {
             int sx=slot.X,sy=slot.Y,until;
-            if(!region.ContainsInterior(sx,sy,4) || layerRejectedSites.TryGetValue(ServiceSite(plan.Building.Name,sx,sy),out until) && layerPlacementTick<until)continue;
-            if(promises.Any(p=>p.Purpose!=plan.Building.Name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
+            if(!region.ContainsInterior(sx,sy,4))continue;
+            if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
+            if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
+            if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
             string reason;
-            if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,(px,py)=>region.Reserved(px,py) || FrontierMineralReserved(plan.Type,px,py) || FrontierResourceReserved(px,py) || FrontierMoatGroundReserved(px,py) || stockpileReserve.Contains(px*GameWorld.NativeWidth+py),out reason))continue;
+            if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,reserveRadius,out reason))continue;
             if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
+            innerGeometric++;
+            if(IsLayerSiteBlacklisted(name,sx,sy)) {innerBlacklisted++;continue;}
+            if(layerRejectedSites!=null && layerRejectedSites.TryGetValue(ServiceSite(name,sx,sy),out until) && layerPlacementTick<until) {
+                if(until<earliestRetry)earliestRetry=until;
+                continue;
+            }
             x=sx;y=sy;return true;
+        }
+        bool allowFallback=
+            innerGeometric==0 ||
+            innerBlacklisted>=innerGeometric ||
+            LayerServiceRefusalCount(name)>=LayerSiteBlacklistThreshold ||
+            (layerPlacementTick>=300 && earliestRetry==int.MaxValue);
+        if(allowFallback && TryLayerServiceExteriorFallback(plan,region,buildings,promises,stockpileReserve,baseReserved,candidateAllowed,ref x,ref y)) {
+            ExteriorFallbackServices.Add(name);
+            return true;
         }
         // Failed geometric searches must not re-read the whole native courtyard
         // every ten ticks while other economy jobs could make useful progress.
-        layerPlacementRetryAfter[plan.Building.Name]=layerPlacementTick+600;
+        layerPlacementRetryAfter[name]=earliestRetry<int.MaxValue
+            ? Math.Min(layerPlacementTick+600,earliestRetry)
+            : layerPlacementTick+600;
+        return false;
+    }
+    private bool TryLayerServiceExteriorFallback(Plan plan,TeamEnclosure region,List<Building> buildings,
+        List<TeamEnclosure.CapacitySite> promises,HashSet<int> stockpileReserve,Func<int,int,bool> baseReserved,
+        Func<int,int,bool> candidateAllowed,ref int x,ref int y) {
+        string name=plan.Building.Name;
+        Func<int,int,bool> exteriorReserved=(px,py)=>
+            baseReserved(px,py) ||
+            InnerLayer.BlocksGateOutlet(px,py,true) ||
+            shared!=null && shared.BlocksGateOutlet(px,py,true) ||
+            previousPerimeters!=null && previousPerimeters.Any(p=>p.BlocksGateOutlet(px,py,true));
+        Building approachDest=home;
+        if(WorkforceBudget.Food(plan.Type) && buildings!=null && home!=null) {
+            var gran=buildings.Where(b=>b.Owner==seat && b.Type==Granary)
+                .OrderBy(b=>SupportDistance(home.X,home.Y,b.X,b.Y)).FirstOrDefault();
+            if(gran!=null)approachDest=gran;
+        }
+        int keepHeight=home!=null ? layerTerrain(home.X,home.Y).default_height_layer : 0;
+        var routePlan=shared!=null && ringStage>=2 ? shared : InnerLayer;
+        var routeSurvey=routePlan.SurveyGroundRoutes(buildings,layerTerrain,closedWorkerGates!=null?(IEnumerable<int>)closedWorkerGates.Keys:null);
+        var connectedRoutes=routeSurvey.AllKeepsConnected && routeSurvey.Cells.Count>0 ? routeSurvey.Cells : null;
+        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,bool,int,int[],bool> pick=(pool,routesFilter,checkElevation,resRadius,chosen)=>{
+            foreach(var slot in pool) {
+                int sx=slot.X,sy=slot.Y;
+                if(!GameWorld.ContainsCoordinate(sx,sy) || IsLayerSiteRejected(name,sx,sy))continue;
+                if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
+                if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
+                if(home!=null && !WithinKeepEstate(home,buildings,sx,sy))continue;
+                if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
+                if(routesFilter!=null && !routesFilter.Contains(sx*GameWorld.NativeWidth+sy))continue;
+                if(checkElevation && home!=null && Math.Abs(layerTerrain(sx,sy).default_height_layer-keepHeight)>16)continue;
+                string reason;
+                if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,exteriorReserved,resRadius,out reason))continue;
+                if(!CastleServicePolicy.FlatServiceFootprint(sx,sy,layerTerrain))continue;
+                if(approachDest!=null && !EstateApproach(sx,sy,approachDest.X,approachDest.Y))continue;
+                if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
+                chosen[0]=sx;chosen[1]=sy;
+                return true;
+            }
+            return false;
+        };
+        int[] chosenOut=new int[2];
+        // Priority 1: protected Tier 2 interior (outside the exhausted InnerLayer).
+        // Tier 2 Capacity packs 7x7 pads between the inner and outer +/-3 wall reservations,
+        // so match Capacity's 3-tile reservation clearance while keeping full 9x9 structure clearance.
+        if(shared!=null && shared!=region && ringStage>=2) {
+            var tier2Pool=new List<TeamEnclosure.CapacitySite>();
+            var seenT2=new HashSet<int>();
+            Action<TeamEnclosure.CapacitySite> addT2=slot=>{
+                if(GameWorld.ContainsCoordinate(slot.X,slot.Y) &&
+                    shared.ContainsInterior(slot.X,slot.Y,4) && !region.ContainsInterior(slot.X,slot.Y,0) &&
+                    seenT2.Add(slot.X*GameWorld.NativeWidth+slot.Y))
+                    tier2Pool.Add(slot);
+            };
+            foreach(var p in LayerSlots(shared,buildings,2)) {
+                addT2(p);
+                addT2(new TeamEnclosure.CapacitySite{X=p.X+1,Y=p.Y+1,Purpose=p.Purpose,Size=p.Size});
+                addT2(new TeamEnclosure.CapacitySite{X=p.X-1,Y=p.Y-1,Purpose=p.Purpose,Size=p.Size});
+            }
+            for(int d=12;d<=64;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
+                if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)
+                    addT2(new TeamEnclosure.CapacitySite{X=home.X+dx,Y=home.Y+dy,Purpose="tier2 service fallback",Size=6});
+            if(connectedRoutes!=null && pick(tier2Pool,connectedRoutes,true,3,chosenOut) ||
+                pick(tier2Pool,null,true,3,chosenOut)) {
+                x=chosenOut[0];y=chosenOut[1];
+                return true;
+            }
+        }
+        // Priority 2: validated keep-approach exterior site honoring wall/gate/stockpile/road clearances.
+        var exteriorPool=new List<TeamEnclosure.CapacitySite>();
+        var seenExt=new HashSet<int>();
+        Action<int,int> addExt=(px,py)=>{
+            if(GameWorld.ContainsCoordinate(px,py) && !region.ContainsInterior(px,py,4) &&
+                seenExt.Add(px*GameWorld.NativeWidth+py))
+                exteriorPool.Add(new TeamEnclosure.CapacitySite{X=px,Y=py,Purpose="exterior service fallback",Size=6});
+        };
+        for(int d=8;d<=68;d+=4)for(int dx=-d;dx<=d;dx+=4)for(int dy=-d;dy<=d;dy+=4)
+            if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addExt(home.X+dx,home.Y+dy);
+        for(int d=10;d<=34;d+=4)for(int dx=-d;dx<=d;dx+=4)for(int dy=-d;dy<=d;dy+=4)
+            if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addExt(home.X+dx,home.Y+dy);
+        if(connectedRoutes!=null && pick(exteriorPool,connectedRoutes,true,4,chosenOut) ||
+            pick(exteriorPool,null,true,4,chosenOut)) {
+            x=chosenOut[0];y=chosenOut[1];
+            return true;
+        }
         return false;
     }
     private bool FindLayerHousingSite(TeamEnclosure.CapacitySite[] protectedPads,HashSet<int> stockpileReserve,ref int x,ref int y) {

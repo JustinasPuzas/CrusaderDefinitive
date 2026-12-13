@@ -65,6 +65,7 @@ public sealed unsafe partial class Captain
             stockpileReserve.Contains(RecruitSiteKey(x,y));
         Func<int,int,E.LogicDebugInfo,string> allowed = (x,y,tile) => {
             if (InitialRecruitSiteCoolingDown(recruitSiteRetryAfter,plan.Type,x,y,clock) ||
+                IsLayerSiteRejected(plan.Building.Name,x,y) ||
                 FrontierMineralReserved(plan.Type,x,y) ||
                 StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve))
                 return null;
@@ -74,17 +75,23 @@ public sealed unsafe partial class Captain
 
         if (region == null) return SelectInitialRecruitSite(home,radius,layerTerrain,reserved,allowed);
 
-        var routes = region.GroundRoutes(buildings,layerTerrain,closedWorkerGates.Keys);
+        var routePlan = shared != null && ringStage >= 2 ? shared : region;
+        var routes = routePlan.GroundRoutes(buildings,layerTerrain,closedWorkerGates.Keys);
         if (routes.Count == 0) return null;
         InitialRecruitSite protectedSite = null;
         int targetX = home.X, targetY = home.Y;
         LayerPlacement(plan,buildings,ref targetX,ref targetY,(x,y) => {
             string why = allowed(x,y,layerTerrain(x,y));
-            if (why == null || !InitialRecruitTouchesRoute(x,y,routes)) return false;
+            if (why == null) return false;
+            bool reaches = InitialRecruitTouchesRoute(x,y,routes) ||
+                (!routePlan.ContainsInterior(x,y,-10) &&
+                    InitialRecruitReachesKeep(new InitialRecruitSite { X = x, Y = y }, home, 52, layerTerrain));
+            if (!reaches) return false;
             int rim = InitialRecruitRim(x,y,layerTerrain,reserved);
             if (rim < 0) return false;
             protectedSite = new InitialRecruitSite {
-                X = x, Y = y, RimObstructions = rim, Reason = why + ", protected recruiting site"
+                X = x, Y = y, RimObstructions = rim,
+                Reason = why + (region.ContainsInterior(x,y,4) ? ", protected recruiting site" : ", exterior/Tier-2 recruiting fallback")
             };
             return true;
         });

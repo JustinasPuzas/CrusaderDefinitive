@@ -115,8 +115,12 @@ public sealed unsafe partial class Captain
     {
         bool stalled=workforce.FoodStaffed && hud->total_food<20 && foodOutput.Stalled(hud->game_time) ||
             workforce.TimberStaffed && hud->resources[GoodWood]<10 && timberOutput.Stalled(hud->game_time);
-        return frontierName==null || workforce.MayOpen(plan.Type,WorkplaceSlots(plan.Type),
-            hud->peasants_available_for_troops,PendingWorkplace(hud->game_time),stalled);
+        if(frontierName==null)return true;
+        int slots=WorkplaceSlots(plan.Type), pending=PendingWorkplace(hud->game_time);
+        if(plan.Type==StoneBarracks && Count(counts,StoneBarracks)==0 && !stalled && pending==0 &&
+            hud->peasants_available_for_troops>=workforce.Reserve+workforce.Vacancies+slots)
+            return true;
+        return workforce.MayOpen(plan.Type,slots,hud->peasants_available_for_troops,pending,stalled);
     }
 
     private void ReserveWorkplace(Plan plan,int clock)
