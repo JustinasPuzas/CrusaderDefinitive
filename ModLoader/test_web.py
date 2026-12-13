@@ -1,17 +1,25 @@
 """Exercise the web controls against an isolated game and player profile."""
+import bz2
 from contextlib import ExitStack
 import http.client
+import io
 import json
+import lzma
 import re
 import shutil
+import struct
 from pathlib import Path
 import tempfile
 import threading
+import tracemalloc
 import unittest
 import zipfile
+import zlib
 from unittest.mock import patch
 
-from app import LibraryWindow, LocalServer
+import app
+from app import LibraryWindow, LocalServer, MAX_MODPAGE_ASSET_BYTES, MAX_MODPAGE_ZIP_CD_BYTES, MAX_MODPAGE_ZIP_ENTRIES
+import lobby_sync
 from manager import captain, DATA, GAME_EXE, Installation, find_game, import_mod
 from packages import library, lord_folder, package
 
@@ -20,7 +28,7 @@ class WebLibraryTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         game = self.root / "game"
         managed = game / DATA / "Managed"
         managed.mkdir(parents=True)
@@ -88,13 +96,16 @@ class WebLibraryTests(unittest.TestCase):
     def test_forget_steam_hosts_removes_only_local_trust_records(self):
         folder = self.install.game / ".crusader-mod-loader/lobby"
         folder.mkdir(parents=True)
-        token = folder / "trusted-76561198000000001-76561198000000002.txt"
-        token.touch()
+        legacy = folder / "trusted-76561198000000001-76561198000000002.txt"
+        legacy.touch()
+        v2 = folder / "trusted-v2-76561198000000001-76561198000000003.txt"
+        v2.write_text("version=2\n", encoding="utf-8")
         offer = folder / "offer.txt"
         offer.write_text("keep")
         self.assertTrue(self.request("GET", self.server.prefix + "api/state")[1]["hasTrustedHosts"])
         self.assertEqual(self.action("forget-hosts")[0], 200)
-        self.assertFalse(token.exists())
+        self.assertFalse(legacy.exists())
+        self.assertFalse(v2.exists())
         self.assertFalse(self.request("GET", self.server.prefix + "api/state")[1]["hasTrustedHosts"])
         self.assertEqual(offer.read_text(), "keep")
 
@@ -184,3 +195,299 @@ class WebLibraryTests(unittest.TestCase):
             self.assertEqual(self.action("folder"), (200, {}))
         self.assertEqual(self.action("folder", path=str(self.root / "missing"))[0], 400)
         self.assertEqual(self.action("folder", path=str(self.install.game))[0], 200)
+
+    @staticmethod
+    def _write_spoofed_zip(path, compression, real_size, spoof_size):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=compression) as z:
+            z.writestr("modpage/index.html", b"ok")
+            z.writestr("modpage/bomb.bin", b"\x00" * real_size)
+        raw = bytearray(buf.getvalue())
+        marker = b"modpage/bomb.bin"
+        lfh = raw.rfind(b"PK\x03\x04", 0, raw.index(marker))
+        cdh = raw.rfind(b"PK\x01\x02", 0, raw.rindex(marker))
+        struct.pack_into("<I", raw, lfh + 22, spoof_size)
+        struct.pack_into("<I", raw, cdh + 24, spoof_size)
+        path.write_bytes(bytes(raw))
+
+    def test_mod_page_asset_cap_rejects_oversized_zip_stream_and_folder_assets(self):
+        self.assertLessEqual(MAX_MODPAGE_ASSET_BYTES, 32 * 1024 * 1024)
+
+        # 1. Supported ZIP_STORED and ZIP_DEFLATED assets within cap serve cleanly via real ZipFile.
+        normal_zip = self.root / "NormalGuide.zip"
+        with zipfile.ZipFile(normal_zip, "w") as z:
+            z.writestr("modpage/index.html", b"<h1>Stored</h1>", compress_type=zipfile.ZIP_STORED)
+            z.writestr("modpage/data.txt", b"deflated-payload" * 100, compress_type=zipfile.ZIP_DEFLATED)
+        self.server.window.pages["normal-zip"] = normal_zip
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/normal-zip/index.html"), (200, b"<h1>Stored</h1>"))
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/normal-zip/data.txt"), (200, b"deflated-payload" * 100))
+
+        # 2. Real ZIP_DEFLATED asset exceeding the 32 MiB cap is rejected before decompression with HTTP 413.
+        oversized_zip = self.root / "HugeGuide.zip"
+        with zipfile.ZipFile(oversized_zip, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("BepInEx/plugins/HugeGuide.dll", b"plugin")
+            z.writestr("modpage/index.html", b"<h1>Guide</h1>")
+            z.writestr("modpage/huge.bin", b"\x00" * (MAX_MODPAGE_ASSET_BYTES + 1))
+        self.server.window.pages["huge-zip"] = oversized_zip
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/huge-zip/index.html"), (200, b"<h1>Guide</h1>"))
+        status, payload = self.request("GET", self.server.prefix + "pages/huge-zip/huge.bin")
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+
+        # 3. Real 20 MiB ZIP_DEFLATED bomb with spoofed small file_size header runs through real ZipFile.open
+        # and stays tightly bounded in RAM (zlib per-chunk output cap) while failing cleanly.
+        deflate_bomb = self.root / "DeflateBomb.zip"
+        self._write_spoofed_zip(deflate_bomb, zipfile.ZIP_DEFLATED, 20 * 1024 * 1024, 64)
+        self.server.window.pages["deflate-bomb"] = deflate_bomb
+        tracemalloc.start()
+        try:
+            status, _ = self.request("GET", self.server.prefix + "pages/deflate-bomb/bomb.bin")
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(status, 404)
+        self.assertLess(peak_bytes, 4 * 1024 * 1024)
+
+        # 4. Real ZIP_STORED asset with spoofed small file_size but compress_size > cap returns HTTP 413.
+        stored_spoof = self.root / "StoredSpoof.zip"
+        self._write_spoofed_zip(stored_spoof, zipfile.ZIP_STORED, 4096, 64)
+        self.server.window.pages["stored-spoof"] = stored_spoof
+        with patch.object(app, "MAX_MODPAGE_ASSET_BYTES", 1024):
+            status, payload = self.request("GET", self.server.prefix + "pages/stored-spoof/bomb.bin")
+            self.assertEqual(status, 413)
+            self.assertIn("too large", payload["error"].lower())
+
+        # 5. Unbounded-decoder ZIP methods (BZIP2, LZMA) are rejected BEFORE decompression with HTTP 415,
+        # even when a 20 MiB payload is compressed to < 4 KiB with a spoofed 64-byte file_size header.
+        for comp, label, decomp_target in (
+            (zipfile.ZIP_BZIP2, "bzip2", "bz2.BZ2Decompressor"),
+            (zipfile.ZIP_LZMA, "lzma", "lzma.LZMADecompressor"),
+        ):
+            with self.subTest(compression=label):
+                bomb = self.root / f"{label}-bomb.zip"
+                self._write_spoofed_zip(bomb, comp, 20 * 1024 * 1024, 64)
+                self.server.window.pages[label + "-bomb"] = bomb
+                with patch(decomp_target, side_effect=AssertionError(label + " decoder must not run")):
+                    status, payload = self.request("GET", self.server.prefix + f"pages/{label}-bomb/bomb.bin")
+                self.assertEqual(status, 415)
+                self.assertIn("compression", payload["error"].lower())
+
+        # 6. Folder-based modpage asset exceeding the cap is also rejected with HTTP 413.
+        folder_page_dir = self.root / "folder-page"
+        folder_page_dir.mkdir()
+        (folder_page_dir / "index.html").write_bytes(b"ok")
+        (folder_page_dir / "big.bin").write_bytes(b"B" * 2048)
+        self.server.window.pages["folder-cap"] = folder_page_dir
+        with patch.object(app, "MAX_MODPAGE_ASSET_BYTES", 1024):
+            self.assertEqual(self.request("GET", self.server.prefix + "pages/folder-cap/index.html"), (200, b"ok"))
+            status, payload = self.request("GET", self.server.prefix + "pages/folder-cap/big.bin")
+            self.assertEqual(status, 413)
+            self.assertIn("too large", payload["error"].lower())
+
+    @staticmethod
+    def _write_custom_cd_zip(
+        path,
+        *,
+        extra_size=0,
+        dir_entries=1,
+        spoof_entries=None,
+        zip64_cd_size=None,
+        zip64_entries=None,
+        comment=b"",
+        disk_num=0,
+        disk_cd=0,
+        legacy_disk_num=None,
+        legacy_disk_cd=None,
+        zip64_disk_num=0,
+        zip64_disk_cd=0,
+        zip64_loc_disk=0,
+        zip64_loc_disks=1,
+        force_zip64=False,
+    ):
+        out = bytearray()
+        cd = bytearray()
+        index_name = b"modpage/index.html"
+        index_body = b"<h1>OK</h1>"
+        index_crc = zlib.crc32(index_body) & 0xFFFFFFFF
+        out += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0, 0, 0, 0, index_crc, len(index_body), len(index_body), len(index_name), 0) + index_name + index_body
+        cd += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, index_crc, len(index_body), len(index_body), len(index_name), 0, 0, 0, 0, 0, 0) + index_name
+        extra = b"\xfe\xca" + struct.pack("<H", max(0, extra_size - 4)) + (b"X" * max(0, extra_size - 4)) if extra_size >= 4 else b""
+        for i in range(dir_entries):
+            name = f"d{i:06d}/".encode()
+            offset = len(out)
+            out += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 0, 0, len(name), 0) + name
+            cd += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, len(name), len(extra), 0, 0, 0, 0, offset) + name + extra
+        cd_offset = len(out)
+        cd_size = len(cd)
+        total_entries = 1 + dir_entries
+        out += cd
+        if force_zip64 or zip64_cd_size is not None or zip64_entries is not None or zip64_disk_num or zip64_disk_cd or zip64_loc_disk or zip64_loc_disks > 1:
+            eocd64_offset = len(out)
+            z64_entries = total_entries if zip64_entries is None else zip64_entries
+            z64_cd_size = cd_size if zip64_cd_size is None else zip64_cd_size
+            out += struct.pack("<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, zip64_disk_num, zip64_disk_cd, z64_entries, z64_entries, z64_cd_size, cd_offset)
+            out += struct.pack("<4sIQI", b"PK\x06\x07", zip64_loc_disk, eocd64_offset, zip64_loc_disks)
+            eocd_disk = 0xFFFF if legacy_disk_num is None else legacy_disk_num
+            eocd_cd_disk = 0xFFFF if legacy_disk_cd is None else legacy_disk_cd
+            out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", eocd_disk, eocd_cd_disk, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, len(comment)) + comment
+        else:
+            eocd_entries = total_entries if spoof_entries is None else spoof_entries
+            out += struct.pack("<4sHHHHIIH", b"PK\x05\x06", disk_num, disk_cd, min(eocd_entries, 0xFFFF), min(eocd_entries, 0xFFFF), cd_size, cd_offset, len(comment)) + comment
+        path.write_bytes(bytes(out))
+
+    def test_mod_page_rejects_oversized_zip_central_directory_before_parsing(self):
+        # 1. Real multi-MiB central directory (> MAX_MODPAGE_ZIP_CD_BYTES) via large extra fields
+        # is rejected with HTTP 413 BEFORE ZipFile._RealGetContents allocates or parses it.
+        huge_cd_zip = self.root / "HugeCD.zip"
+        self._write_custom_cd_zip(huge_cd_zip, extra_size=60 * 1024, dir_entries=50)
+        self.assertGreater(huge_cd_zip.stat().st_size, MAX_MODPAGE_ZIP_CD_BYTES)
+        self.server.window.pages["huge-cd"] = huge_cd_zip
+        tracemalloc.start()
+        try:
+            with patch.object(zipfile.ZipFile, "_RealGetContents", side_effect=AssertionError("ZipFile must not parse oversized CD")):
+                status, payload = self.request("GET", self.server.prefix + "pages/huge-cd/index.html")
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+        self.assertLess(peak_bytes, 1 * 1024 * 1024)
+
+        # 2. Standard EOCD exceeding MAX_MODPAGE_ZIP_ENTRIES (0-byte directory entries ignored by packages.py)
+        # is rejected with HTTP 413 BEFORE ZipFile._RealGetContents runs.
+        many_dirs_zip = self.root / "ManyDirs.zip"
+        self._write_custom_cd_zip(many_dirs_zip, dir_entries=MAX_MODPAGE_ZIP_ENTRIES + 5)
+        self.server.window.pages["many-dirs"] = many_dirs_zip
+        with patch.object(zipfile.ZipFile, "_RealGetContents", side_effect=AssertionError("ZipFile must not parse > max entries")):
+            status, payload = self.request("GET", self.server.prefix + "pages/many-dirs/index.html")
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+
+        # 3. Zip64 EOCD claiming oversized central directory or entry count is rejected BEFORE ZipFile parses it.
+        zip64_bomb = self.root / "Zip64Bomb.zip"
+        self._write_custom_cd_zip(zip64_bomb, dir_entries=1, zip64_cd_size=300 * 1024 * 1024, zip64_entries=100_000)
+        self.server.window.pages["zip64-bomb"] = zip64_bomb
+        with patch.object(zipfile.ZipFile, "_RealGetContents", side_effect=AssertionError("ZipFile must not parse oversized Zip64 CD")):
+            status, payload = self.request("GET", self.server.prefix + "pages/zip64-bomb/index.html")
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+
+        # 4. Spoofed-low EOCD entry count still fails closed after ZipFile parses the bounded CD.
+        spoofed_count_zip = self.root / "SpoofedCount.zip"
+        self._write_custom_cd_zip(spoofed_count_zip, dir_entries=15, spoof_entries=1)
+        self.server.window.pages["spoofed-count"] = spoofed_count_zip
+        with patch.object(app, "MAX_MODPAGE_ZIP_ENTRIES", 10):
+            status, payload = self.request("GET", self.server.prefix + "pages/spoofed-count/index.html")
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+
+        # 5. Legitimate mod ZIP whose plugin payload exceeds 32 MiB on disk (plus archive comment)
+        # still serves its modpage cleanly because its central directory is small.
+        big_plugin_zip = self.root / "BigPlugin.zip"
+        with zipfile.ZipFile(big_plugin_zip, "w", compression=zipfile.ZIP_STORED) as z:
+            z.comment = b"C" * 8192
+            z.writestr("BepInEx/plugins/BigPlugin.dll", b"\x00" * (MAX_MODPAGE_ASSET_BYTES + 1024))
+            z.writestr("modpage/index.html", b"<h1>Big Mod Guide</h1>")
+        self.assertGreater(big_plugin_zip.stat().st_size, MAX_MODPAGE_ASSET_BYTES)
+        self.server.window.pages["big-plugin"] = big_plugin_zip
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/big-plugin/index.html"), (200, b"<h1>Big Mod Guide</h1>"))
+
+        # 6. On Windows, open_bounded_zip holds the archive write-locked (blocks concurrent writes/deletes)
+        # while still permitting concurrent read-only guide requests.
+        with lobby_sync.open_bounded_zip(big_plugin_zip, max_cd_bytes=MAX_MODPAGE_ZIP_CD_BYTES, max_entries=MAX_MODPAGE_ZIP_ENTRIES):
+            with self.assertRaises(PermissionError):
+                big_plugin_zip.open("r+b").close()
+            with self.assertRaises(PermissionError):
+                big_plugin_zip.unlink()
+            self.assertEqual(self.request("GET", self.server.prefix + "pages/big-plugin/index.html"), (200, b"<h1>Big Mod Guide</h1>"))
+
+        # 7. Even if archive metadata mutates between preflight and ZipFile._RealGetContents(),
+        # _BoundedZipStream rejects the oversized directory read at the allocation site with HTTP 413.
+        small_zip = self.root / "SmallGuide.zip"
+        self._write_custom_cd_zip(small_zip, dir_entries=1)
+        small_bytes = small_zip.read_bytes()
+        huge_bytes = huge_cd_zip.read_bytes()
+        max_underlying_read = 0
+
+        class MutatingStream:
+            def __init__(self):
+                self._buf = io.BytesIO(small_bytes)
+                self._swapped = False
+
+            def seek(self, offset, whence=0):
+                if not self._swapped and offset == 0 and whence == 0 and self._buf.tell() > 0:
+                    self._buf = io.BytesIO(huge_bytes)
+                    self._swapped = True
+                return self._buf.seek(offset, whence)
+
+            def tell(self):
+                return self._buf.tell()
+
+            def read(self, size=-1):
+                nonlocal max_underlying_read
+                if size is not None and size > max_underlying_read:
+                    max_underlying_read = size
+                return self._buf.read(size)
+
+            def seekable(self):
+                return True
+
+            def readable(self):
+                return True
+
+            @property
+            def closed(self):
+                return self._buf.closed
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self._buf.close()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        self.server.window.pages["mutating-zip"] = small_zip
+        tracemalloc.start()
+        try:
+            with patch.object(lobby_sync, "open_locked_readonly_stream", side_effect=lambda _p: MutatingStream()):
+                status, payload = self.request("GET", self.server.prefix + "pages/mutating-zip/index.html")
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(status, 413)
+        self.assertIn("too large", payload["error"].lower())
+        self.assertLessEqual(max_underlying_read, MAX_MODPAGE_ZIP_CD_BYTES)
+        self.assertLess(peak_bytes, 1 * 1024 * 1024)
+
+        # 8. Multi-disk ZIPs (legacy EOCD, Zip64 EOCD, Zip64 locator, and combined legacy+Zip64) are rejected
+        # while valid single-disk Zip64 (both 0xFFFF sentinel and explicit 0 legacy disk fields) works.
+        valid_zip64 = self.root / "ValidZip64.zip"
+        self._write_custom_cd_zip(valid_zip64, dir_entries=1, force_zip64=True)
+        self.server.window.pages["valid-zip64"] = valid_zip64
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/valid-zip64/index.html"), (200, b"<h1>OK</h1>"))
+
+        valid_zip64_zero = self.root / "ValidZip64Zero.zip"
+        self._write_custom_cd_zip(valid_zip64_zero, dir_entries=1, force_zip64=True, legacy_disk_num=0, legacy_disk_cd=0)
+        self.server.window.pages["valid-zip64-zero"] = valid_zip64_zero
+        self.assertEqual(self.request("GET", self.server.prefix + "pages/valid-zip64-zero/index.html"), (200, b"<h1>OK</h1>"))
+
+        for label, kwargs in (
+            ("eocd-disk", dict(disk_num=1)),
+            ("eocd-cd-disk", dict(disk_cd=1)),
+            ("zip64-eocd-disk", dict(zip64_disk_num=1)),
+            ("zip64-eocd-cd-disk", dict(zip64_disk_cd=1)),
+            ("zip64-loc-disks", dict(zip64_loc_disks=2)),
+            ("zip64-with-legacy-disk", dict(force_zip64=True, legacy_disk_num=1)),
+            ("zip64-with-legacy-cd-disk", dict(force_zip64=True, legacy_disk_cd=1)),
+        ):
+            with self.subTest(multidisk=label):
+                bad_md = self.root / f"{label}.zip"
+                self._write_custom_cd_zip(bad_md, dir_entries=1, **kwargs)
+                self.server.window.pages[label] = bad_md
+                status, _ = self.request("GET", self.server.prefix + f"pages/{label}/index.html")
+                self.assertEqual(status, 404)

@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using BepInEx;
@@ -11,25 +13,497 @@ using Steamworks;
 using UnityEngine;
 using CrusaderDE;
 
+public enum TrustDecision
+{
+    Untrusted = 0,
+    LegacyOrInvalid = 1,
+    Changed = 2,
+    Approved = 3
+}
+
+public static class LobbySyncGuard
+{
+    public const int TrustVersion = 2;
+    const long MaxTrustFileBytes = 1024 * 1024;
+    const int MaxWirePluginLength = 4096;
+    static readonly Regex HashRegex = new Regex(@"\A[0-9a-f]{64}\z");
+    static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
+    public static bool IsValidHash(string value)
+    {
+        return value != null && value.Length == 64 && HashRegex.IsMatch(value);
+    }
+
+    static bool IsValidPluginToken(string value)
+    {
+        if (IsValidHash(value)) return true;
+        if (value != null && value.StartsWith("digest:", StringComparison.Ordinal))
+            return IsValidHash(value.Substring(7));
+        return false;
+    }
+
+    static bool IsReparsePoint(string path)
+    {
+        if (String.IsNullOrEmpty(path)) return false;
+        try {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        } catch (IOException) {
+            return false;
+        } catch (UnauthorizedAccessException) {
+            return false;
+        }
+    }
+
+    public static string TrustFileName(ulong guestId, ulong hostId)
+    {
+        return "trusted-v2-" + guestId.ToString(CultureInfo.InvariantCulture) + "-" + hostId.ToString(CultureInfo.InvariantCulture) + ".txt";
+    }
+
+    public static string LegacyTrustFileName(ulong guestId, ulong hostId)
+    {
+        return "trusted-" + guestId.ToString(CultureInfo.InvariantCulture) + "-" + hostId.ToString(CultureInfo.InvariantCulture) + ".txt";
+    }
+
+    static string Sha256Hex(string text)
+    {
+        using (var sha = SHA256.Create()) {
+            byte[] bytes = sha.ComputeHash(Utf8NoBom.GetBytes(text));
+            var sb = new StringBuilder(bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++) sb.Append(bytes[i].ToString("x2", CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
+    }
+
+    static string[] NormalizePluginTokens(IEnumerable<string> tokens)
+    {
+        var unique = new HashSet<string>(StringComparer.Ordinal);
+        if (tokens != null) {
+            foreach (string raw in tokens) {
+                if (raw == null) throw new ArgumentException("Null plugin hash.");
+                string token = raw.Trim();
+                if (!IsValidPluginToken(token)) throw new ArgumentException("Invalid plugin hash: " + raw);
+                unique.Add(token);
+            }
+        }
+        var sorted = new string[unique.Count];
+        unique.CopyTo(sorted);
+        Array.Sort(sorted, StringComparer.Ordinal);
+        return sorted;
+    }
+
+    public static bool TryReadOffer(string offerPath, out string localHash, out string summary, out string error)
+    {
+        localHash = "";
+        summary = "";
+        error = null;
+        if (String.IsNullOrEmpty(offerPath) || !File.Exists(offerPath)) {
+            error = "Missing lobby offer file: " + (offerPath ?? "<null>");
+            return false;
+        }
+        try {
+            if (IsReparsePoint(offerPath)) {
+                error = "Lobby offer file cannot be a reparse point: " + offerPath;
+                return false;
+            }
+            if (new FileInfo(offerPath).Length > MaxTrustFileBytes) {
+                error = "Lobby offer file exceeds size limit: " + offerPath;
+                return false;
+            }
+            string[] offer = File.ReadAllLines(offerPath, Encoding.UTF8);
+            if (offer.Length < 2) {
+                error = "Lobby offer file is incomplete (expected at least 2 lines): " + offerPath;
+                return false;
+            }
+            string hash = (offer[0] ?? "").Trim();
+            if (!IsValidHash(hash)) {
+                error = "Lobby offer file contains an invalid manifest hash: " + offerPath;
+                return false;
+            }
+            localHash = hash;
+            summary = offer[1] ?? "";
+            return true;
+        } catch (Exception e) {
+            error = "Could not read lobby offer file: " + e.Message;
+            return false;
+        }
+    }
+
+    public static bool TryReadPluginHashes(string path, out string[] hashes, out string error)
+    {
+        hashes = new string[0];
+        error = null;
+        if (String.IsNullOrEmpty(path) || !File.Exists(path)) return true;
+        try {
+            if (IsReparsePoint(path)) {
+                error = "Plugin hash file cannot be a reparse point: " + path;
+                return false;
+            }
+            if (new FileInfo(path).Length > MaxTrustFileBytes) {
+                error = "Plugin hash file exceeds size limit: " + path;
+                return false;
+            }
+            var parsed = new List<string>();
+            foreach (string raw in File.ReadAllLines(path, Encoding.UTF8)) {
+                string line = raw.Trim();
+                if (line.Length == 0) continue;
+                if (!IsValidHash(line)) {
+                    error = "Invalid plugin hash entry in " + path;
+                    return false;
+                }
+                parsed.Add(line);
+            }
+            hashes = NormalizePluginTokens(parsed);
+            return true;
+        } catch (Exception e) {
+            error = "Could not read plugin hashes: " + e.Message;
+            return false;
+        }
+    }
+
+    public static string FormatWirePluginHashes(IEnumerable<string> pluginHashes)
+    {
+        string[] normalized = NormalizePluginTokens(pluginHashes);
+        if (normalized.Length == 0) return "";
+        string joined = String.Join(",", normalized);
+        if (joined.Length <= MaxWirePluginLength) return joined;
+        return "digest:" + Sha256Hex(joined);
+    }
+
+    public static bool TryParseWirePluginHashes(string wire, out string[] normalized)
+    {
+        normalized = new string[0];
+        if (String.IsNullOrEmpty(wire)) return true;
+        if (wire.StartsWith("digest:", StringComparison.Ordinal)) {
+            if (!IsValidPluginToken(wire)) return false;
+            normalized = new[] { wire };
+            return true;
+        }
+        string[] parts = wire.Split(',');
+        var unique = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < parts.Length; i++) {
+            if (!IsValidHash(parts[i])) return false;
+            unique.Add(parts[i]);
+        }
+        normalized = new string[unique.Count];
+        unique.CopyTo(normalized);
+        Array.Sort(normalized, StringComparer.Ordinal);
+        return true;
+    }
+
+    public static string FormatTrustRecord(ulong guestId, ulong hostId, string manifestHash, IEnumerable<string> pluginHashes)
+    {
+        if (guestId == 0) throw new ArgumentException("Invalid guest SteamID.", "guestId");
+        if (hostId == 0) throw new ArgumentException("Invalid host SteamID.", "hostId");
+        if (!IsValidHash(manifestHash)) throw new ArgumentException("Invalid manifest hash.", "manifestHash");
+        string[] normalizedPlugins = NormalizePluginTokens(pluginHashes);
+        var sb = new StringBuilder();
+        sb.Append("version=").Append(TrustVersion.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        sb.Append("guest=").Append(guestId.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        sb.Append("host=").Append(hostId.ToString(CultureInfo.InvariantCulture)).Append('\n');
+        sb.Append("manifest=").Append(manifestHash).Append('\n');
+        for (int i = 0; i < normalizedPlugins.Length; i++)
+            sb.Append("plugin=").Append(normalizedPlugins[i]).Append('\n');
+        return sb.ToString();
+    }
+
+    public static TrustDecision EvaluateTrustContent(
+        string content,
+        ulong expectedGuestId,
+        ulong expectedHostId,
+        string offeredManifestHash,
+        IEnumerable<string> offeredPluginHashes,
+        bool offeredPluginsValid)
+    {
+        if (String.IsNullOrEmpty(content) || content.Trim().Length == 0)
+            return TrustDecision.LegacyOrInvalid;
+
+        ulong guestId = 0, hostId = 0;
+        string pinnedManifest = null;
+        bool hasVersion = false, hasGuest = false, hasHost = false, hasManifest = false;
+        var pinnedPlugins = new HashSet<string>(StringComparer.Ordinal);
+
+        string[] lines = content.Replace("\r\n", "\n").Split('\n');
+        for (int i = 0; i < lines.Length; i++) {
+            string line = lines[i];
+            if (line.Length == 0) {
+                if (i == lines.Length - 1) continue;
+                return TrustDecision.LegacyOrInvalid;
+            }
+            int eq = line.IndexOf('=');
+            if (eq <= 0) return TrustDecision.LegacyOrInvalid;
+            string key = line.Substring(0, eq);
+            string value = line.Substring(eq + 1);
+            if (key == "version") {
+                if (hasVersion || !String.Equals(value, TrustVersion.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
+                    return TrustDecision.LegacyOrInvalid;
+                hasVersion = true;
+            } else if (key == "guest") {
+                if (hasGuest || value.Length == 0 || value[0] == '0'
+                    || !UInt64.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out guestId) || guestId == 0)
+                    return TrustDecision.LegacyOrInvalid;
+                hasGuest = true;
+            } else if (key == "host") {
+                if (hasHost || value.Length == 0 || value[0] == '0'
+                    || !UInt64.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out hostId) || hostId == 0)
+                    return TrustDecision.LegacyOrInvalid;
+                hasHost = true;
+            } else if (key == "manifest") {
+                if (hasManifest || !IsValidHash(value))
+                    return TrustDecision.LegacyOrInvalid;
+                pinnedManifest = value;
+                hasManifest = true;
+            } else if (key == "plugin") {
+                if (!IsValidPluginToken(value))
+                    return TrustDecision.LegacyOrInvalid;
+                pinnedPlugins.Add(value);
+            } else {
+                return TrustDecision.LegacyOrInvalid;
+            }
+        }
+
+        if (!hasVersion || !hasGuest || !hasHost || !hasManifest)
+            return TrustDecision.LegacyOrInvalid;
+        if (guestId != expectedGuestId || hostId != expectedHostId)
+            return TrustDecision.LegacyOrInvalid;
+
+        if (!IsValidHash(offeredManifestHash) || !offeredPluginsValid)
+            return TrustDecision.Changed;
+        if (!String.Equals(pinnedManifest, offeredManifestHash, StringComparison.Ordinal))
+            return TrustDecision.Changed;
+
+        string[] normalizedOffered;
+        try {
+            normalizedOffered = NormalizePluginTokens(offeredPluginHashes);
+        } catch (ArgumentException) {
+            return TrustDecision.Changed;
+        }
+        var offeredSet = new HashSet<string>(normalizedOffered, StringComparer.Ordinal);
+        if (offeredSet.Count != pinnedPlugins.Count || !pinnedPlugins.SetEquals(offeredSet))
+            return TrustDecision.Changed;
+
+        return TrustDecision.Approved;
+    }
+
+    public static TrustDecision EvaluateTrustFile(
+        string path,
+        ulong expectedGuestId,
+        ulong expectedHostId,
+        string offeredManifestHash,
+        IEnumerable<string> offeredPluginHashes,
+        bool offeredPluginsValid)
+    {
+        if (String.IsNullOrEmpty(path))
+            return TrustDecision.Untrusted;
+        if (IsReparsePoint(path))
+            return TrustDecision.LegacyOrInvalid;
+        if (!File.Exists(path))
+            return TrustDecision.Untrusted;
+        try {
+            var info = new FileInfo(path);
+            if (info.Length == 0 || info.Length > MaxTrustFileBytes)
+                return TrustDecision.LegacyOrInvalid;
+            string content = File.ReadAllText(path, Encoding.UTF8);
+            return EvaluateTrustContent(content, expectedGuestId, expectedHostId, offeredManifestHash, offeredPluginHashes, offeredPluginsValid);
+        } catch (Exception) {
+            return TrustDecision.LegacyOrInvalid;
+        }
+    }
+
+    public static TrustDecision EvaluateTrustFiles(
+        string v2Path,
+        string legacyPath,
+        ulong expectedGuestId,
+        ulong expectedHostId,
+        string offeredManifestHash,
+        IEnumerable<string> offeredPluginHashes,
+        bool offeredPluginsValid)
+    {
+        if (!String.IsNullOrEmpty(v2Path) && (File.Exists(v2Path) || IsReparsePoint(v2Path)))
+            return EvaluateTrustFile(v2Path, expectedGuestId, expectedHostId, offeredManifestHash, offeredPluginHashes, offeredPluginsValid);
+        if (!String.IsNullOrEmpty(legacyPath) && (File.Exists(legacyPath) || IsReparsePoint(legacyPath)))
+            return TrustDecision.LegacyOrInvalid;
+        return TrustDecision.Untrusted;
+    }
+
+    public static void WriteTrustFile(string path, ulong guestId, ulong hostId, string manifestHash, IEnumerable<string> pluginHashes)
+    {
+        if (String.IsNullOrEmpty(path)) throw new ArgumentException("Invalid trust path.", "path");
+        if (IsReparsePoint(path)) throw new IOException("Refusing to write trust record through a reparse point.");
+        string content = FormatTrustRecord(guestId, hostId, manifestHash, pluginHashes);
+        string dir = Path.GetDirectoryName(path);
+        if (!String.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try {
+            File.WriteAllText(tmp, content, Utf8NoBom);
+            if (File.Exists(path)) {
+                try {
+                    File.Replace(tmp, path, null);
+                } catch (IOException) {
+                    File.Delete(path);
+                    File.Move(tmp, path);
+                }
+            } else {
+                File.Move(tmp, path);
+            }
+        } finally {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (IOException) { }
+        }
+    }
+
+    public static void SaveTrustApproval(
+        string v2Path,
+        string legacyPath,
+        ulong guestId,
+        ulong hostId,
+        string manifestHash,
+        IEnumerable<string> pluginHashes)
+    {
+        WriteTrustFile(v2Path, guestId, hostId, manifestHash, pluginHashes);
+        if (!String.IsNullOrEmpty(legacyPath)
+            && !String.Equals(legacyPath, v2Path, StringComparison.OrdinalIgnoreCase)
+            && File.Exists(legacyPath)
+            && !IsReparsePoint(legacyPath)) {
+            try { File.Delete(legacyPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    public static string PromptMessageForTrust(TrustDecision decision)
+    {
+        if (decision == TrustDecision.Changed)
+            return "This host's mod pack or plugins changed since you last approved them. Auto-sync was halted. Confirm only if you trust the updated files.";
+        if (decision == TrustDecision.LegacyOrInvalid)
+            return "Saved approval for this host uses an older unpinned format. Auto-sync was halted. Confirm to approve this exact mod pack.";
+        return "";
+    }
+
+    public static string QuoteProcessArgument(string arg)
+    {
+        if (arg == null) throw new ArgumentNullException("arg");
+        if (arg.IndexOf('\0') >= 0) throw new ArgumentException("Process argument cannot contain NUL.", "arg");
+
+        bool needsQuotes = arg.Length == 0 || arg[arg.Length - 1] == '\\';
+        if (!needsQuotes) {
+            for (int i = 0; i < arg.Length; i++) {
+                char c = arg[i];
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '"') {
+                    needsQuotes = true;
+                    break;
+                }
+            }
+        }
+        if (!needsQuotes) return arg;
+
+        var sb = new StringBuilder(arg.Length + 4);
+        sb.Append('"');
+        int idx = 0;
+        while (idx < arg.Length) {
+            int backslashes = 0;
+            while (idx < arg.Length && arg[idx] == '\\') {
+                backslashes++;
+                idx++;
+            }
+            if (idx == arg.Length) {
+                sb.Append('\\', backslashes * 2);
+                break;
+            }
+            if (arg[idx] == '"') {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+            } else {
+                sb.Append('\\', backslashes);
+                sb.Append(arg[idx]);
+            }
+            idx++;
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    public static string JoinProcessArguments(params string[] args)
+    {
+        if (args == null || args.Length == 0) return "";
+        var sb = new StringBuilder();
+        for (int i = 0; i < args.Length; i++) {
+            if (i > 0) sb.Append(' ');
+            sb.Append(QuoteProcessArgument(args[i]));
+        }
+        return sb.ToString();
+    }
+
+    public static string BuildHelperArguments(string helperScript, string gameRootPath,
+        string archiveFileName, string offerHash, ulong lobbyId, int pid)
+    {
+        return JoinProcessArguments(
+            "-B", helperScript,
+            "--game", gameRootPath,
+            "--file", archiveFileName,
+            "--hash", offerHash,
+            "--lobby", lobbyId.ToString(CultureInfo.InvariantCulture),
+            "--pid", pid.ToString(CultureInfo.InvariantCulture));
+    }
+}
+
 [BepInPlugin("local.crusader.lobbysync", "Crusader Lobby Sync", "1.2.0")]
 public sealed class CrusaderLobbySync : BaseUnityPlugin
 {
     internal static string Folder;
-    internal static string LocalHash, Summary;
-    internal static string WideHash;
+    internal static string LocalHash = "", Summary = "";
+    internal static string WideHash = "";
+    internal static string[] LocalPlugins = new string[0];
+    internal static string[] WidePlugins = new string[0];
     internal static readonly HashSet<string> Maps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     static Harmony hooks;
 
     void Awake()
     {
         Folder = Path.Combine(Paths.GameRootPath, ".crusader-mod-loader", "lobby");
-        string[] offer = File.ReadAllLines(Path.Combine(Folder, "offer.txt"));
-        LocalHash = offer[0];
-        Summary = offer[1];
+        LocalHash = "";
+        Summary = "";
+        WideHash = "";
+        LocalPlugins = new string[0];
+        WidePlugins = new string[0];
+
+        string error;
+        if (!LobbySyncGuard.TryReadOffer(Path.Combine(Folder, "offer.txt"), out LocalHash, out Summary, out error)) {
+            Logger.LogError("Lobby sync disabled: " + error);
+            return;
+        }
+        if (!LobbySyncGuard.TryReadPluginHashes(Path.Combine(Folder, "offer-plugins.txt"), out LocalPlugins, out error)) {
+            LocalHash = "";
+            Summary = "";
+            Logger.LogError("Lobby sync disabled: " + error);
+            return;
+        }
+
         string wide = Path.Combine(Folder, "wide-offer.txt");
-        WideHash = File.Exists(wide) ? File.ReadAllText(wide).Trim() : "";
+        if (File.Exists(wide)) {
+            try {
+                string candidate = File.ReadAllText(wide, Encoding.UTF8).Trim();
+                if (LobbySyncGuard.IsValidHash(candidate)) {
+                    string wideErr;
+                    if (LobbySyncGuard.TryReadPluginHashes(Path.Combine(Folder, "wide-plugins.txt"), out WidePlugins, out wideErr)) {
+                        WideHash = candidate;
+                    } else {
+                        WidePlugins = new string[0];
+                        Logger.LogWarning("Wide scenario offer ignored: " + wideErr);
+                    }
+                } else if (candidate.Length > 0) {
+                    Logger.LogWarning("Wide scenario offer ignored: invalid hash in wide-offer.txt.");
+                }
+            } catch (Exception e) {
+                Logger.LogWarning("Wide scenario offer ignored: " + e.Message);
+            }
+        }
+
         string maps = Path.Combine(Folder, "wide-maps.txt");
-        if (File.Exists(maps)) foreach (string name in File.ReadAllLines(maps)) Maps.Add(name);
+        if (File.Exists(maps)) {
+            try {
+                foreach (string name in File.ReadAllLines(maps, Encoding.UTF8)) Maps.Add(name);
+            } catch (Exception e) {
+                Logger.LogWarning("Could not read wide-maps.txt: " + e.Message);
+            }
+        }
+
         hooks = new Harmony("local.crusader.lobbysync");
         hooks.PatchAll(typeof(CrusaderLobbySync).Assembly);
         Logger.LogInfo("Lobby sync ready for " + Summary);
@@ -153,8 +627,7 @@ internal static class SyncLobbyButtons
 public sealed class LobbyTransfer : MonoBehaviour
 {
     const int Channel = 13827, Block = 64 * 1024, Limit = 256 * 1024 * 1024;
-    const string OfferKey = "cml_pack_v1", SummaryKey = "cml_mods_v1";
-    static readonly Regex Hash = new Regex("^[0-9a-f]{64}$");
+    const string OfferKey = "cml_pack_v1", SummaryKey = "cml_mods_v1", PluginsKey = "cml_plugins_v1";
     internal static LobbyTransfer Instance;
     readonly IntPtr[] messages = new IntPtr[12];
     Callback<SteamNetworkingMessagesSessionRequest_t> sessions;
@@ -166,8 +639,11 @@ public sealed class LobbyTransfer : MonoBehaviour
     int total;
     float warningUntil;
     const string MemberKey = "cml_loaded_v1";
-    string scenario = "", published = "", wireOffer = "", memberHash = null;
+    string scenario = "", published = "", publishedPlugins = "", wireOffer = "", offeredPluginsWire = "", memberHash = null;
+    string[] offeredPlugins = new string[0];
+    bool offeredPluginsValid = true;
     string Local { get { return scenario.Length == 0 ? CrusaderLobbySync.LocalHash : CrusaderLobbySync.WideHash; } }
+    string[] LocalPlugins { get { return scenario.Length == 0 ? CrusaderLobbySync.LocalPlugins : CrusaderLobbySync.WidePlugins; } }
     static string Folder { get { return CrusaderLobbySync.Folder; } }
 
     void Awake() { Instance = this; }
@@ -224,28 +700,38 @@ public sealed class LobbyTransfer : MonoBehaviour
         if (id != lobby || leader != owner || hosting != host) {
             StopTransfer();
             lobby = id; owner = leader; offered = ""; note = ""; cancelled = false; autoPending = false;
-            scenario = ""; published = ""; wireOffer = ""; memberHash = null;
+            scenario = ""; published = ""; publishedPlugins = ""; wireOffer = ""; offeredPluginsWire = ""; memberHash = null;
+            offeredPlugins = new string[0]; offeredPluginsValid = true;
             host = hosting;
         }
         if (active == null) return;
         if (host) {
             scenario = LobbyMapSelection.Selected(active);
             string offer = scenario.Length == 0 ? Local : "w2:" + Local + ":" + scenario;
-            if (offer != published) {
+            string plugins = LobbySyncGuard.FormatWirePluginHashes(LocalPlugins);
+            if (offer != published || plugins != publishedPlugins) {
                 StopTransfer();
                 SteamMatchmaking.SetLobbyData(id, SummaryKey, CrusaderLobbySync.Summary);
-                if (SteamMatchmaking.SetLobbyData(id, OfferKey, offer)) published = offer;
+                bool okPlugins = SteamMatchmaking.SetLobbyData(id, PluginsKey, plugins);
+                bool okOffer = SteamMatchmaking.SetLobbyData(id, OfferKey, offer);
+                if (okPlugins && okOffer) {
+                    published = offer;
+                    publishedPlugins = plugins;
+                }
             }
         }
-        string value = host ? published : SteamMatchmaking.GetLobbyData(id, OfferKey);
-        if (!host && value != wireOffer) {
+        string value = host ? published : (SteamMatchmaking.GetLobbyData(id, OfferKey) ?? "");
+        string wirePlugins = host ? publishedPlugins : (SteamMatchmaking.GetLobbyData(id, PluginsKey) ?? "");
+        if (!host && (value != wireOffer || wirePlugins != offeredPluginsWire)) {
             StopTransfer();
             wireOffer = value;
+            offeredPluginsWire = wirePlugins;
             string[] fields = value.Split(':');
             scenario = fields.Length == 3 && fields[0] == "w2" ? fields[2] : "";
             string signature = scenario.Length > 0 ? fields[1] : value;
-            offered = Hash.IsMatch(signature) ? signature : "";
-            description = SteamMatchmaking.GetLobbyData(id, SummaryKey);
+            offered = LobbySyncGuard.IsValidHash(signature) ? signature : "";
+            offeredPluginsValid = LobbySyncGuard.TryParseWirePluginHashes(wirePlugins, out offeredPlugins);
+            description = SteamMatchmaking.GetLobbyData(id, SummaryKey) ?? "";
             cancelled = false;
             note = "";
             autoPending = Mismatch();
@@ -257,14 +743,28 @@ public sealed class LobbyTransfer : MonoBehaviour
         }
         if (autoPending && CurrentOffer()) {
             autoPending = false;
-            if (!cancelled && File.Exists(TrustFile())) Begin();
+            if (!cancelled) {
+                TrustDecision decision = LobbySyncGuard.EvaluateTrustFiles(
+                    TrustFile(), LegacyTrustFile(), SteamUser.GetSteamID().m_SteamID, owner.m_SteamID,
+                    offered, offeredPlugins, offeredPluginsValid);
+                if (decision == TrustDecision.Approved) {
+                    Begin();
+                } else {
+                    note = LobbySyncGuard.PromptMessageForTrust(decision);
+                }
+            }
         }
     }
 
     bool Mismatch() { return !host && (scenario.Length > 0 && offered.Length == 0 || offered.Length == 64 && offered != Local); }
     string TrustFile()
     {
-        return Path.Combine(Folder, "trusted-" + SteamUser.GetSteamID().m_SteamID + "-" + owner.m_SteamID + ".txt");
+        return Path.Combine(Folder, LobbySyncGuard.TrustFileName(SteamUser.GetSteamID().m_SteamID, owner.m_SteamID));
+    }
+
+    string LegacyTrustFile()
+    {
+        return Path.Combine(Folder, LobbySyncGuard.LegacyTrustFileName(SteamUser.GetSteamID().m_SteamID, owner.m_SteamID));
     }
 
     bool CurrentOffer()
@@ -273,7 +773,8 @@ public sealed class LobbyTransfer : MonoBehaviour
         var active = ActiveLobby(mp);
         return !restarting && offered.Length == 64 && Mismatch() && FatControler.currentScene == Enums.SceneIDS.FrontEnd
             && active != null && active.id == lobby && SteamMatchmaking.GetLobbyOwner(lobby) == owner
-            && SteamMatchmaking.GetLobbyData(lobby, OfferKey) == wireOffer;
+            && (SteamMatchmaking.GetLobbyData(lobby, OfferKey) ?? "") == wireOffer
+            && (SteamMatchmaking.GetLobbyData(lobby, PluginsKey) ?? "") == offeredPluginsWire;
     }
     internal bool CanReady()
     {
@@ -403,9 +904,11 @@ public sealed class LobbyTransfer : MonoBehaviour
         if (download.Length < total) { Ask(); return; }
         download.Dispose(); download = null;
         string[] local = File.ReadAllLines(Path.Combine(Folder, "helper.txt"));
-        string args = "-B \"" + local[1] + "\" --game \"" + Paths.GameRootPath +
-            "\" --file " + Path.GetFileName(incoming) + " --hash " + offered +
-            " --lobby " + lobby.m_SteamID + " --pid " + Process.GetCurrentProcess().Id;
+        if (local.Length < 2 || String.IsNullOrEmpty(local[0]) || String.IsNullOrEmpty(local[1]))
+            throw new IOException("Invalid lobby helper configuration.");
+        string args = LobbySyncGuard.BuildHelperArguments(
+            local[1], Paths.GameRootPath, Path.GetFileName(incoming), offered,
+            lobby.m_SteamID, Process.GetCurrentProcess().Id);
         Process.Start(new ProcessStartInfo(local[0], args) { UseShellExecute = false, CreateNoWindow = true });
         restarting = true;
         Application.Quit();
@@ -420,7 +923,7 @@ public sealed class LobbyTransfer : MonoBehaviour
         if (host && Time.realtimeSinceStartup < warningUntil)
             GUI.Box(new Rect(12, 45, 395, 40), "Waiting for your friend to sync mods and rejoin.");
         if (!Mismatch() || cancelled || restarting || FatControler.currentScene != Enums.SceneIDS.FrontEnd) return;
-        GUILayout.BeginArea(new Rect(Math.Max(8, (Screen.width - 440) / 2), 35, 440, 235), GUI.skin.box);
+        GUILayout.BeginArea(new Rect(Math.Max(8, (Screen.width - 440) / 2), 35, 440, 265), GUI.skin.box);
         GUILayout.Label((scenario.Length == 0 ? "Lobby mods" : scenario) + " · " + SteamFriends.GetFriendPersonaName(owner));
         GUILayout.Label(description);
         if (scenario.Length > 0 && offered.Length == 0) {
@@ -428,9 +931,15 @@ public sealed class LobbyTransfer : MonoBehaviour
         } else if (download == null) {
             GUILayout.Label(note.Length == 0 ? "Syncing runs this host's plugins on your PC. Crusader will restart and rejoin." : note);
             if (GUILayout.Button(scenario.Length == 0 ? "Sync once" : "Install scenario and rejoin")) { try { Begin(); } catch (Exception e) { Fail(e); } }
-            if (GUILayout.Button("Always sync with this host")) {
+            if (GUILayout.Button("Always sync with this host (this pack)")) {
                 try {
-                    if (CurrentOffer()) { File.WriteAllText(TrustFile(), ""); Begin(); }
+                    if (CurrentOffer()) {
+                        if (!offeredPluginsValid) throw new IOException("Host advertised invalid plugin hashes.");
+                        LobbySyncGuard.SaveTrustApproval(
+                            TrustFile(), LegacyTrustFile(),
+                            SteamUser.GetSteamID().m_SteamID, owner.m_SteamID, offered, offeredPlugins);
+                        Begin();
+                    }
                 } catch (Exception e) { Fail(e); }
             }
         } else GUILayout.Label("Downloading " + (total == 0 ? "…" : (100L * download.Length / total) + "%"));
