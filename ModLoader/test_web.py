@@ -822,3 +822,175 @@ class WebLibraryTests(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertIn("linked", payload["error"].lower())
                 startfile.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows File.Replace sharing test requires Windows")
+    def test_replay_read_handle_allows_windows_atomic_checkpoint_replace(self):
+        import ctypes
+        from ctypes import wintypes
+
+        self.live_replays_dir.mkdir(parents=True)
+        dest = self.live_replays_dir / "seat2.html"
+        pending = self.live_replays_dir / "seat2.html.pending"
+        old_payload = self._wrap_replay_html(self._sample_v3_record(match_id="1234" * 8, seat=2, lord="The Copper Rider", tick=4000))
+        new_payload = self._wrap_replay_html(self._sample_v3_record(match_id="1234" * 8, seat=2, lord="The Copper Rider", tick=9999))
+        dest.write_text(old_payload, encoding="utf-8")
+        pending.write_text(new_payload, encoding="utf-8")
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.ReplaceFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+            wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        kernel.ReplaceFileW.restype = wintypes.BOOL
+
+        # Hold the replay read stream open and perform an atomic ReplaceFileW (exact API used by .NET File.Replace).
+        with replays.open_confined_replay_stream(self.live_replays_dir, "seat2.html") as stream:
+            replaced = kernel.ReplaceFileW(str(dest), str(pending), None, 0, None, None)
+            err = ctypes.get_last_error() if not replaced else 0
+            self.assertTrue(replaced, f"ReplaceFileW failed while replay reader handle was open (WinError {err})")
+            # Open reader still receives the intact original snapshot without tearing.
+            self.assertEqual(stream.read().decode("utf-8"), old_payload)
+
+        # Final published checkpoint is preserved on disk.
+        self.assertEqual(dest.read_text(encoding="utf-8"), new_payload)
+        self.assertFalse(pending.exists())
+
+    def test_replay_watch_seat_preserves_identity_after_archive_reorder_or_removal(self):
+        whole_dir = self.live_replays_dir / "Whole matches"
+        whole_dir.mkdir(parents=True)
+        match_id = "deadbeefcafebabe0123456789abcdef"
+        s1 = self._sample_v3_record(match_id=match_id, seat=1, lord="The Salt Widow", tick=7000)
+        s2 = self._sample_v3_record(match_id=match_id, seat=2, lord="The Copper Rider", tick=7100)
+        s3 = self._sample_v3_record(match_id=match_id, seat=3, lord="The Bellfounder", tick=7200)
+        archive = whole_dir / f"Crater Lake - {match_id}.html"
+
+        # Initial 2-seat archive: [seat 2 (index 0), seat 3 (index 1)].
+        archive.write_text(self._wrap_replay_html({"schemaVersion": 3, "recordings": [s2, s3]}), encoding="utf-8")
+        status, listing = self.request("GET", self.server.prefix + "api/replays")
+        self.assertEqual(status, 200)
+        match_entry = listing["replays"][0]
+        seat3_url = next(s["watchUrl"] for s in match_entry["seats"] if s["seat"] == 3)
+        combined_url = match_entry["watchUrl"]
+
+        # Confirm initial Watch seat 3 returns seat 3.
+        st0, body0 = self.request("GET", self.server.prefix + seat3_url)
+        self.assertEqual(st0, 200)
+        self.assertEqual(replays.extract_replay_payload(body0.decode("utf-8"))["recordingSeat"], 3)
+
+        # Archive is republished with seat 1 prepended: [seat 1 (idx 0), seat 2 (idx 1), seat 3 (idx 2)].
+        archive.write_text(self._wrap_replay_html({"schemaVersion": 3, "recordings": [s1, s2, s3]}), encoding="utf-8")
+        st1, body1 = self.request("GET", self.server.prefix + seat3_url)
+        self.assertEqual(st1, 200)
+        self.assertEqual(replays.extract_replay_payload(body1.decode("utf-8"))["recordingSeat"], 3)
+
+        st_comb, body_comb = self.request("GET", self.server.prefix + combined_url)
+        self.assertEqual(st_comb, 200)
+        self.assertEqual(
+            [r["recordingSeat"] for r in replays.extract_replay_payload(body_comb.decode("utf-8"))["recordings"]],
+            [2, 3],
+        )
+
+        # If seat 3 is no longer in the archive, the old seat 3 link fails closed with 404 instead of playing another seat.
+        archive.write_text(self._wrap_replay_html({"schemaVersion": 3, "recordings": [s1, s2]}), encoding="utf-8")
+        self.assertEqual(self.request("GET", self.server.prefix + seat3_url)[0], 404)
+
+    @unittest.skipUnless(os.name == "nt", "NTFS junction confinement tests require Windows")
+    def test_replay_root_ancestor_junction_and_handle_final_path_confinement(self):
+        outside_parent = self.root / "outside-parent"
+        outside_replays = outside_parent / "Replays"
+        outside_replays.mkdir(parents=True)
+        secret_rec = self._sample_v3_record(match_id="7777" * 8, seat=2, lord="Secret")
+        (outside_replays / "secret.html").write_text(self._wrap_replay_html(secret_rec), encoding="utf-8")
+
+        # 1. Linked ancestor (linked_parent -> outside_parent) with ordinary child directory Replays.
+        linked_parent = self.root / "linked-parent"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(linked_parent), str(outside_parent)], check=True, capture_output=True)
+        self.addCleanup(lambda: subprocess.run(["cmd", "/c", "rmdir", str(linked_parent)], capture_output=True))
+        redirected_root = linked_parent / "Replays"
+
+        with self.assertRaises(ReplayPathError):
+            resolve_confined_replay_path(redirected_root, "secret.html")
+        with self.assertRaises(ReplayPathError):
+            with replays.open_confined_replay_stream(redirected_root, "secret.html"):
+                pass
+
+        self.server.window.replays = ReplayLibrary(live_dir=redirected_root, battles_dir=self.battles_dir)
+        status, listing = self.request("GET", self.server.prefix + "api/replays")
+        self.assertEqual(status, 200)
+        self.assertEqual(listing["replays"], [])
+        self.assertFalse(listing["liveFolderExists"])
+        self.assertTrue(any("linked" in msg.lower() for msg in listing["issues"]))
+        with patch("replays.os.startfile") as startfile:
+            act_status, act_payload = self.action("open-replays-folder")
+            self.assertEqual(act_status, 400)
+            self.assertIn("linked", act_payload["error"].lower())
+            startfile.assert_not_called()
+
+        # 2. Handle-level GetFinalPathNameByHandleW check rejects an intermediate junction even if pre-open
+        # is_reparse_point checks are bypassed (simulating a TOCTOU directory-junction swap).
+        self.live_replays_dir.mkdir(parents=True)
+        inter_junction = self.live_replays_dir / "Whole matches"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(inter_junction), str(outside_replays)], check=True, capture_output=True)
+        self.addCleanup(lambda: subprocess.run(["cmd", "/c", "rmdir", str(inter_junction)], capture_output=True))
+        with patch.object(replays, "is_reparse_point", return_value=False):
+            with self.assertRaises(ReplayPathError):
+                with replays.open_confined_replay_stream(self.live_replays_dir, "Whole matches/secret.html"):
+                    pass
+
+    def test_replay_malformed_json_constants_recursion_and_overflow_stay_isolated(self):
+        self.live_replays_dir.mkdir(parents=True)
+        healthy = self._sample_v3_record(match_id="5555" * 8, seat=2, lord="The Copper Rider", map_name="Healthy Map", tick=3200)
+        healthy_path = self.live_replays_dir / "healthy.json"
+        healthy_path.write_text(json.dumps(healthy), encoding="utf-8")
+
+        # Four hostile/malformed files that trigger RecursionError, int-str digit ValueError, NaN/Infinity, and 1e400 float overflow.
+        (self.live_replays_dir / "deep_nest.json").write_text('{"frames":' + "[" * 10000 + "]" * 10000 + "}", encoding="utf-8")
+        (self.live_replays_dir / "huge_int.json").write_text('{"frames":[{"tick":' + ("9" * 5000) + "}]}", encoding="utf-8")
+        (self.live_replays_dir / "nan_const.json").write_text('{"frames":[],"tick":Infinity}', encoding="utf-8")
+        (self.live_replays_dir / "inf_float.json").write_text('{"frames":[],"tick":1e400}', encoding="utf-8")
+        # Plus a valid-JSON extreme clockMap that would overflow naive float addition (native + tick -> inf).
+        (self.live_replays_dir / "extreme_clock.json").write_text(
+            '{"schemaVersion":3,"map":"Extreme Clock","clockMap":[[0,1e308]],"tick":1e308,"frames":[]}', encoding="utf-8"
+        )
+
+        # Catalog MUST stay HTTP 200, keep healthy + valid-JSON extreme_clock, and skip all 4 malformed files.
+        status, listing = self.request("GET", self.server.prefix + "api/replays")
+        self.assertEqual(status, 200)
+        by_title = {m["title"]: m for m in listing["replays"]}
+        self.assertEqual(set(by_title), {"Healthy Map", "Extreme Clock"})
+        self.assertEqual(by_title["Extreme Clock"]["ticks"], 0)
+        self.assertEqual(listing["skippedCount"], 4)
+
+        # Direct Watch on a file mutated into malformed JSON returns controlled HTTP 422 (never HTTP 500).
+        watch_url = by_title["Healthy Map"]["watchUrl"]
+        for bad_body in (
+            '{"frames":[],"tick":Infinity}',
+            '{"frames":[],"tick":1e400}',
+            '{"frames":' + "[" * 10000 + "]" * 10000 + "}",
+            '{"frames":[{"tick":' + ("9" * 5000) + "}]}",
+        ):
+            with self.subTest(bad_body_prefix=bad_body[:30]):
+                healthy_path.write_text(bad_body, encoding="utf-8")
+                watch_status, watch_err = self.request("GET", self.server.prefix + watch_url)
+                self.assertEqual(watch_status, 422)
+                self.assertIn("error", watch_err)
+
+    def test_replay_grouping_matches_raw_map_and_match_id_equality(self):
+        self.live_replays_dir.mkdir(parents=True)
+        # Different case in matchId and different whitespace in map must NOT be falsely grouped together
+        # (matches replay.html's exact === equality checks in prepareReplay).
+        files = [
+            ("case_upper.json", self._sample_v3_record(match_id="AaBbCcDd" * 4, seat=2, lord="The Copper Rider", map_name="Crater Lake")),
+            ("case_lower.json", self._sample_v3_record(match_id="aabbccdd" * 4, seat=3, lord="The Bellfounder", map_name="Crater Lake")),
+            ("space_plain.json", self._sample_v3_record(match_id="98765432" * 4, seat=2, lord="The Copper Rider", map_name="Border Patrol")),
+            ("space_padded.json", self._sample_v3_record(match_id="98765432" * 4, seat=3, lord="The Bellfounder", map_name=" Border Patrol ")),
+        ]
+        for name, rec in files:
+            (self.live_replays_dir / name).write_text(json.dumps(rec), encoding="utf-8")
+
+        status, listing = self.request("GET", self.server.prefix + "api/replays")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(listing["replays"]), 4)
+        for entry in listing["replays"]:
+            self.assertFalse(entry["isCombined"])
+            self.assertEqual(self.request("GET", self.server.prefix + entry["watchUrl"])[0], 200)

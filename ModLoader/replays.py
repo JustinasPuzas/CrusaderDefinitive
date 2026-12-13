@@ -1,5 +1,8 @@
 """Discover, group, and safely render recorded Crusader matches in Replay Theater."""
 from bisect import bisect_right
+from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -10,7 +13,7 @@ from pathlib import Path
 import re
 import threading
 
-from manager import is_reparse_point, open_locked_readonly_stream
+from manager import is_reparse_point
 from packages import ROOT, safe_parts
 
 
@@ -23,6 +26,7 @@ MAX_FILES_PER_ROOT = 500
 MAX_SCAN_DEPTH = 2
 CHUNK_BYTES = 64 * 1024
 TICKS_PER_SECOND = 40
+MAX_SAFE_NUMERIC_MAGNITUDE = 1e15
 
 REPLAY_ID_RE = re.compile(r"^(?:match|rec)-(?:live|battles)-[0-9a-f]{16}$")
 _SCRIPT_OPEN_RE = re.compile(r"<script\b([^>]{0,512})>", re.IGNORECASE)
@@ -30,6 +34,69 @@ _ID_DATA_RE = re.compile(r"""\bid\s*=\s*(?:"data"|'data')""", re.IGNORECASE)
 _TYPE_JSON_RE = re.compile(r"""\btype\s*=\s*(?:"application/json"|'application/json')""", re.IGNORECASE)
 _SCRIPT_CLOSE_RE = re.compile(r"</script\s*>", re.IGNORECASE)
 _FILENAME_SEAT_RE = re.compile(r"_seat-(\d+)_([^_]+?)(?:_[0-9a-f]{32})?$", re.IGNORECASE)
+
+# Win32 constants for publication-compatible, handle-confined replay reads.
+_GENERIC_READ = 0x80000000
+_FILE_READ_ATTRIBUTES = 0x00000080
+_FILE_SHARE_READ = 0x00000001
+_FILE_SHARE_WRITE = 0x00000002
+_FILE_SHARE_DELETE = 0x00000004
+_FILE_SHARE_ALL = _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE
+_OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_FILE_NAME_NORMALIZED = 0x0
+_VOLUME_NAME_DOS = 0x0
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", _FILETIME),
+        ("ftLastAccessTime", _FILETIME),
+        ("ftLastWriteTime", _FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
+
+
+_WIN32_KERNEL = None
+
+
+def _win32_kernel():
+    global _WIN32_KERNEL
+    if _WIN32_KERNEL is None:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.GetFileInformationByHandle.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+        ]
+        kernel.GetFileInformationByHandle.restype = wintypes.BOOL
+        kernel.GetFinalPathNameByHandleW.argtypes = [
+            wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+        ]
+        kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+        kernel.GetLongPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        kernel.GetLongPathNameW.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        _WIN32_KERNEL = kernel
+    return _WIN32_KERNEL
 
 
 class ReplayError(ValueError):
@@ -74,6 +141,106 @@ def _is_within(child, parent):
         return False
 
 
+def _strip_win_extended_prefix(path_str):
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _norm_path_key(path_str):
+    return os.path.normcase(os.path.normpath(str(path_str)))
+
+
+def _win32_final_path(kernel, hf):
+    size = kernel.GetFinalPathNameByHandleW(hf, None, 0, _FILE_NAME_NORMALIZED | _VOLUME_NAME_DOS)
+    if size == 0:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buf = ctypes.create_unicode_buffer(size + 1)
+    written = kernel.GetFinalPathNameByHandleW(hf, buf, size + 1, _FILE_NAME_NORMALIZED | _VOLUME_NAME_DOS)
+    if written == 0 or written > size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return _strip_win_extended_prefix(buf.value[:written])
+
+
+def _win32_long_path(kernel, abs_path_str):
+    size = kernel.GetLongPathNameW(abs_path_str, None, 0)
+    if size == 0:
+        return abs_path_str
+    buf = ctypes.create_unicode_buffer(size + 1)
+    written = kernel.GetLongPathNameW(abs_path_str, buf, size + 1)
+    if written == 0 or written > size:
+        return abs_path_str
+    return buf.value[:written]
+
+
+def _check_ancestors_not_reparse(abs_path, *, require_all_dirs=False):
+    """Verify no existing ancestor component from the volume root down to abs_path is a reparse point."""
+    chain = []
+    cur = Path(abs_path)
+    while True:
+        chain.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for node in reversed(chain):
+        if node.parent == node:
+            continue
+        if not node.exists():
+            if require_all_dirs:
+                raise ReplayPathError("Replay root is unavailable.")
+            continue
+        if is_reparse_point(node):
+            raise ReplayPathError("Linked replay root or ancestor is not allowed.")
+        if not node.is_dir():
+            raise ReplayPathError("Replay root ancestor is not a directory.")
+
+
+def validate_trusted_root(root_dir):
+    """Validate root_dir and its full ancestry are real non-reparse directories and return its verified Path."""
+    abs_path = Path(os.path.abspath(str(root_dir)))
+    _check_ancestors_not_reparse(abs_path, require_all_dirs=True)
+
+    if os.name == "nt":
+        kernel = _win32_kernel()
+        hf = kernel.CreateFileW(
+            str(abs_path),
+            _FILE_READ_ATTRIBUTES,
+            _FILE_SHARE_ALL,
+            None,
+            _OPEN_EXISTING,
+            _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        if not hf or hf == _INVALID_HANDLE_VALUE:
+            raise ReplayPathError("Replay root is unavailable.")
+        try:
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not kernel.GetFileInformationByHandle(hf, ctypes.byref(info)):
+                raise ReplayPathError("Could not inspect replay root.")
+            if (info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT) or not (
+                info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY
+            ):
+                raise ReplayPathError("Replay root is linked or not a directory.")
+            final_path = _win32_final_path(kernel, hf)
+        except ReplayError:
+            raise
+        except OSError as exc:
+            raise ReplayPathError("Could not validate replay root: " + str(exc)) from exc
+        finally:
+            kernel.CloseHandle(hf)
+        expected_long = _win32_long_path(kernel, str(abs_path))
+        if _norm_path_key(final_path) != _norm_path_key(expected_long):
+            raise ReplayPathError("Linked replay root or ancestor is not allowed.")
+        return Path(final_path)
+
+    resolved = abs_path.resolve()
+    if resolved != abs_path or not resolved.is_dir():
+        raise ReplayPathError("Linked replay root or ancestor is not allowed.")
+    return resolved
+
+
 def _is_ignored_filename(name):
     lower = name.lower()
     if any(lower.endswith(suffix) for suffix in IGNORED_SUFFIXES):
@@ -81,8 +248,7 @@ def _is_ignored_filename(name):
     return Path(name).suffix.lower() not in REPLAY_EXTENSIONS
 
 
-def resolve_confined_replay_path(root_dir, relative_path, *, max_depth=MAX_SCAN_DEPTH):
-    """Validate and resolve a replay file strictly inside root_dir without following links."""
+def _validate_relative_parts(relative_path, *, max_depth=MAX_SCAN_DEPTH, require_replay_ext=True):
     if not isinstance(relative_path, str) or not relative_path:
         raise ReplayPathError("Replay path is empty.")
     if "\\" in relative_path or relative_path.startswith("/") or "\x00" in relative_path:
@@ -93,17 +259,18 @@ def resolve_confined_replay_path(root_dir, relative_path, *, max_depth=MAX_SCAN_
         raise ReplayPathError(str(exc)) from exc
     if not 1 <= len(parts) <= max_depth:
         raise ReplayPathError("Replay path depth is outside allowed limits.")
-    if _is_ignored_filename(parts[-1]):
+    if require_replay_ext and _is_ignored_filename(parts[-1]):
         raise ReplayPathError("Unsupported or pending replay file: " + parts[-1])
+    return parts
 
-    root_path = Path(root_dir)
-    if not root_path.exists() or not root_path.is_dir() or is_reparse_point(root_path):
-        raise ReplayPathError("Replay root is unavailable or linked.")
-    root_real = root_path.resolve()
-    if is_reparse_point(root_real):
-        raise ReplayPathError("Replay root is linked.")
 
-    current = root_real
+def resolve_confined_replay_path(root_dir, relative_path, *, max_depth=MAX_SCAN_DEPTH, require_replay_ext=True):
+    """Validate trusted root ancestry and resolve a replay file strictly inside root_dir without following links."""
+    parts = _validate_relative_parts(relative_path, max_depth=max_depth, require_replay_ext=require_replay_ext)
+    trusted_root = validate_trusted_root(root_dir)
+    root_norm = Path(_norm_path_key(trusted_root))
+
+    current = trusted_root
     for part in parts:
         current = current / part
         if is_reparse_point(current):
@@ -112,22 +279,110 @@ def resolve_confined_replay_path(root_dir, relative_path, *, max_depth=MAX_SCAN_
             resolved = current.resolve()
         except OSError as exc:
             raise ReplayPathError("Could not resolve replay path.") from exc
-        if resolved != current or not _is_within(resolved, root_real):
+        if _norm_path_key(resolved) != _norm_path_key(current) or not _is_within(Path(_norm_path_key(resolved)), root_norm):
             raise ReplayPathError("Replay path escapes its allowed folder.")
     if not current.is_file():
         raise ReplayNotFoundError("Replay file not found.")
     return current
 
 
-def _read_bounded_bytes(path, max_bytes):
+@contextmanager
+def open_confined_replay_stream(root_dir, relative_path, *, max_bytes=MAX_REPLAY_FILE_BYTES, max_depth=MAX_SCAN_DEPTH, require_replay_ext=True):
+    """Open a replay file read-only with publication-safe sharing and handle-verified confinement.
+
+    Uses FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE on Windows so concurrent
+    atomic checkpoint publication (File.Replace / ReplaceFileW) is never blocked, while
+    validating non-reparse attributes and GetFinalPathNameByHandleW on the opened handle.
+    """
+    parts = _validate_relative_parts(relative_path, max_depth=max_depth, require_replay_ext=require_replay_ext)
+    trusted_root = validate_trusted_root(root_dir)
+    current = trusted_root
+    for part in parts:
+        current = current / part
+        if is_reparse_point(current):
+            raise ReplayPathError("Linked replay paths are not allowed.")
+    expected_final_key = _norm_path_key(trusted_root.joinpath(*parts))
+    root_norm = Path(_norm_path_key(trusted_root))
+
+    if os.name == "nt":
+        import msvcrt
+
+        kernel = _win32_kernel()
+        hf = kernel.CreateFileW(
+            str(current),
+            _GENERIC_READ,
+            _FILE_SHARE_ALL,
+            None,
+            _OPEN_EXISTING,
+            _FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        if not hf or hf == _INVALID_HANDLE_VALUE:
+            err = ctypes.get_last_error()
+            if err in (2, 3):  # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+                raise ReplayNotFoundError("Replay file not found.")
+            raise ReplayPathError(f"Could not safely open replay file (WinError {err}).")
+        try:
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not kernel.GetFileInformationByHandle(hf, ctypes.byref(info)):
+                raise ReplayPathError("Could not inspect opened replay handle.")
+            if info.dwFileAttributes & (_FILE_ATTRIBUTE_DIRECTORY | _FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ReplayPathError("Replay path is linked or not a regular file.")
+            file_size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+            if file_size > max_bytes:
+                raise ReplayTooLargeError("Replay file exceeds the maximum allowed size.")
+            handle_final = _win32_final_path(kernel, hf)
+            handle_key = _norm_path_key(handle_final)
+            if handle_key != expected_final_key or not _is_within(Path(handle_key), root_norm):
+                raise ReplayPathError("Opened replay handle escapes its allowed folder.")
+            fd = msvcrt.open_osfhandle(hf, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            kernel.CloseHandle(hf)
+            raise
+        try:
+            stream = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            yield stream
+        return
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with open_locked_readonly_stream(path) as stream:
-            try:
-                st = os.fstat(stream.fileno())
-                if st.st_size > max_bytes:
-                    raise ReplayTooLargeError("Replay file exceeds the maximum allowed size.")
-            except (OSError, AttributeError, ValueError):
-                pass
+        fd = os.open(str(current), flags)
+    except FileNotFoundError as exc:
+        raise ReplayNotFoundError("Replay file not found.") from exc
+    except OSError as exc:
+        raise ReplayPathError("Could not safely open replay file: " + str(exc)) from exc
+    try:
+        st = os.fstat(fd)
+        if not os.path.isfile(current) or st.st_size > max_bytes:
+            if st.st_size > max_bytes:
+                raise ReplayTooLargeError("Replay file exceeds the maximum allowed size.")
+            raise ReplayPathError("Replay path is not a regular file.")
+        if _norm_path_key(current.resolve()) != expected_final_key:
+            raise ReplayPathError("Replay path escapes its allowed folder.")
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        yield stream
+
+
+def _read_confined_bytes_and_stat(root_dir, relative_path, *, max_bytes, max_depth=MAX_SCAN_DEPTH, require_replay_ext=True):
+    try:
+        with open_confined_replay_stream(
+            root_dir,
+            relative_path,
+            max_bytes=max_bytes,
+            max_depth=max_depth,
+            require_replay_ext=require_replay_ext,
+        ) as stream:
+            st = os.fstat(stream.fileno())
+            if st.st_size > max_bytes:
+                raise ReplayTooLargeError("Replay file exceeds the maximum allowed size.")
             chunks = []
             total = 0
             while True:
@@ -138,21 +393,24 @@ def _read_bounded_bytes(path, max_bytes):
                 if total > max_bytes:
                     raise ReplayTooLargeError("Replay file exceeds the maximum allowed size.")
                 chunks.append(chunk)
-            return b"".join(chunks)
+            return b"".join(chunks), total, st.st_mtime, st.st_mtime_ns
     except ReplayError:
         raise
     except FileNotFoundError as exc:
         raise ReplayNotFoundError("Replay file not found.") from exc
     except OSError as exc:
-        raise ReplayPathError("Could not safely open replay file: " + str(exc)) from exc
+        raise ReplayPathError("Could not safely read replay file: " + str(exc)) from exc
 
 
-def _read_bounded_text(path, max_bytes):
-    raw = _read_bounded_bytes(path, max_bytes)
-    try:
-        return raw.decode("utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise ReplayFormatError("Replay file is not valid UTF-8.") from exc
+def _reject_nonstandard_json_constant(token):
+    raise ReplayFormatError("Replay JSON contains unsupported numeric constant: " + str(token))
+
+
+def _parse_finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ReplayFormatError("Replay JSON contains non-finite float: " + str(token))
+    return value
 
 
 def extract_replay_payload(source_text, *, is_json_file=False):
@@ -180,8 +438,14 @@ def extract_replay_payload(source_text, *, is_json_file=False):
         if not raw_json or raw_json == "__MATCH_DATA__" or not raw_json.startswith("{"):
             raise ReplayFormatError("Replay data element is empty or unpopulated.")
     try:
-        payload = json.loads(raw_json)
-    except json.JSONDecodeError as exc:
+        payload = json.loads(
+            raw_json,
+            parse_constant=_reject_nonstandard_json_constant,
+            parse_float=_parse_finite_float,
+        )
+    except ReplayError:
+        raise
+    except (json.JSONDecodeError, ValueError, TypeError, RecursionError, OverflowError) as exc:
         raise ReplayFormatError("Replay payload is not valid JSON.") from exc
     return payload
 
@@ -206,30 +470,65 @@ def extract_records(payload):
 
 
 def _is_finite_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value) and abs(value) <= MAX_SAFE_NUMERIC_MAGNITUDE
+    except OverflowError:
+        return False
+
+
+def _safe_int(value, default=0):
+    if not _is_finite_number(value):
+        return default
+    try:
+        return int(value)
+    except (ValueError, OverflowError):
+        return default
+
+
+def _is_native_record(record):
+    sv = record.get("schemaVersion")
+    return _is_finite_number(sv) and sv >= 3
+
+
+def _raw_map_name(record):
+    raw_map = record.get("map")
+    return raw_map if isinstance(raw_map, str) and raw_map.strip() else None
+
+
+def _raw_match_id(record):
+    raw_id = record.get("matchId")
+    return raw_id if isinstance(raw_id, str) and raw_id.strip() else None
 
 
 def _as_native(record, tick):
+    if not _is_finite_number(tick):
+        return None
     anchors = record.get("clockMap")
     if not isinstance(anchors, list) or not anchors:
         return tick
-    valid = [row for row in anchors if isinstance(row, list) and len(row) >= 2 and _is_finite_number(row[0]) and _is_finite_number(row[1])]
+    valid = [
+        row for row in anchors
+        if isinstance(row, list) and len(row) >= 2 and _is_finite_number(row[0]) and _is_finite_number(row[1])
+    ]
     if not valid:
         return tick
     steps = [row[0] for row in valid]
     idx = bisect_right(steps, tick) - 1
     step, native = valid[max(0, idx)]
-    return native + tick - step
+    result = native + tick - step
+    return result if _is_finite_number(result) else None
 
 
 def _source_seat(record):
     seat = record.get("recordingSeat")
-    if isinstance(seat, int) and not isinstance(seat, bool) and seat > 0:
+    if isinstance(seat, int) and not isinstance(seat, bool) and 0 < seat <= 1024:
         return seat
     scores = record.get("scores")
     if isinstance(scores, list) and scores and isinstance(scores[0], dict):
         first_seat = scores[0].get("seat")
-        if isinstance(first_seat, int) and not isinstance(first_seat, bool) and first_seat > 0:
+        if isinstance(first_seat, int) and not isinstance(first_seat, bool) and 0 < first_seat <= 1024:
             return first_seat
     return 1
 
@@ -267,6 +566,8 @@ def _record_has_world(record):
 
 def _record_ticks(record, is_native):
     def clock(t):
+        if not _is_finite_number(t):
+            return None
         return _as_native(record, t) if is_native else t
 
     def frame_tick(frame):
@@ -295,7 +596,9 @@ def _record_ticks(record, is_native):
     if is_native and _is_finite_number(record.get("nativeTick")):
         end_candidates.append(record["nativeTick"])
     elif _is_finite_number(record.get("tick")):
-        end_candidates.append(clock(record["tick"]))
+        t_rec = clock(record["tick"])
+        if _is_finite_number(t_rec):
+            end_candidates.append(t_rec)
     if eco_samples and isinstance(eco_samples[-1], dict) and _is_finite_number(eco_samples[-1].get("tick")):
         end_candidates.append(eco_samples[-1]["tick"])
     if frames and isinstance(frames[-1], dict):
@@ -310,8 +613,8 @@ def _record_ticks(record, is_native):
         elif _is_finite_number(last_chunk.get("tick")):
             end_candidates.append(last_chunk["tick"])
 
-    first_tick = int(min(start_candidates)) if start_candidates else 0
-    last_tick = int(max(end_candidates)) if end_candidates else 0
+    first_tick = _safe_int(min(start_candidates), 0) if start_candidates else 0
+    last_tick = _safe_int(max(end_candidates), 0) if end_candidates else 0
     if last_tick < first_tick:
         last_tick = first_tick
     return first_tick, last_tick
@@ -347,10 +650,10 @@ def _merged_outcome(lords, outcomes):
 
 @dataclass(frozen=True)
 class _RecordSummary:
-    record_index: int
     schema_version: object
     is_native: bool
-    map_name: str
+    raw_map: object
+    map_display: str
     match_id: object
     seat: int
     lord_name: str
@@ -384,8 +687,17 @@ class _SeatSelection:
     mtime: float
     mtime_ns: int
     is_container: bool
-    record_index: int
     summary: _RecordSummary
+
+
+@dataclass(frozen=True)
+class _RecordSelector:
+    root_key: str
+    relative_path: str
+    seat: int
+    match_id: object
+    raw_map: object
+    is_native: bool
 
 
 @dataclass(frozen=True)
@@ -393,61 +705,74 @@ class _RenderTarget:
     replay_id: str
     is_combined: bool
     is_native: bool
-    selections: tuple  # tuple of (root_key, relative_path, record_index)
+    selectors: tuple  # tuple of _RecordSelector
 
 
-def _summarize_record(rec, record_index, filename):
-    sv = rec.get("schemaVersion")
-    is_native = _is_finite_number(sv) and sv >= 3
-    raw_map = rec.get("map")
-    map_name = raw_map.strip() if isinstance(raw_map, str) and raw_map.strip() else "Unknown map"
-    raw_match_id = rec.get("matchId")
-    match_id = raw_match_id.strip() if isinstance(raw_match_id, str) and raw_match_id.strip() else None
-    seat = _source_seat(rec)
-    raw_outcome = rec.get("outcome")
-    outcome = raw_outcome.strip() if isinstance(raw_outcome, str) and raw_outcome.strip() else None
-    peace = rec.get("peaceMinutes")
-    peace_minutes = int(peace) if _is_finite_number(peace) else None
-    first_tick, last_tick = _record_ticks(rec, is_native)
-    has_world = _record_has_world(rec)
+def _summarize_record(rec, filename):
+    try:
+        sv = rec.get("schemaVersion")
+        is_native = _is_native_record(rec)
+        raw_map = _raw_map_name(rec)
+        map_display = raw_map.strip() if raw_map else "Unknown map"
+        match_id = _raw_match_id(rec)
+        seat = _source_seat(rec)
+        raw_outcome = rec.get("outcome")
+        outcome = raw_outcome.strip() if isinstance(raw_outcome, str) and raw_outcome.strip() else None
+        peace = rec.get("peaceMinutes")
+        peace_minutes = _safe_int(peace, None) if _is_finite_number(peace) else None
+        first_tick, last_tick = _record_ticks(rec, is_native)
+        has_world = _record_has_world(rec)
 
-    parsed_scores = []
-    lord_name = None
-    if isinstance(rec.get("scores"), list):
-        for entry in rec["scores"]:
-            if not isinstance(entry, dict):
-                continue
-            p_seat = entry.get("seat")
-            if not (isinstance(p_seat, int) and not isinstance(p_seat, bool) and p_seat > 0):
-                continue
-            raw_name = entry.get("name")
-            p_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f"Seat {p_seat}"
-            p_winner = entry.get("winner") in (1, True)
-            p_elim = bool(_is_finite_number(entry.get("eliminationTick")) and entry.get("eliminationTick") > 0)
-            p_out = entry.get("outcome") if isinstance(entry.get("outcome"), str) and entry.get("outcome").strip() else None
-            parsed_scores.append((p_seat, p_name, p_winner, p_elim, p_out))
-            if p_seat == seat:
-                lord_name = p_name
-    if not lord_name:
-        hint_seat, hint_lord = _filename_seat_hint(filename)
-        if hint_lord and (hint_seat is None or hint_seat == seat):
-            lord_name = hint_lord
-        else:
-            lord_name = f"Seat {seat}"
-    return _RecordSummary(
-        record_index=record_index,
-        schema_version=int(sv) if _is_finite_number(sv) else None,
-        is_native=is_native,
-        map_name=map_name,
-        match_id=match_id,
-        seat=seat,
-        lord_name=lord_name,
-        outcome=outcome,
-        first_tick=first_tick,
-        last_tick=last_tick,
-        peace_minutes=peace_minutes,
-        has_world=has_world,
-        scores=tuple(parsed_scores),
+        parsed_scores = []
+        lord_name = None
+        if isinstance(rec.get("scores"), list):
+            for entry in rec["scores"]:
+                if not isinstance(entry, dict):
+                    continue
+                p_seat = entry.get("seat")
+                if not (isinstance(p_seat, int) and not isinstance(p_seat, bool) and 0 < p_seat <= 1024):
+                    continue
+                raw_name = entry.get("name")
+                p_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f"Seat {p_seat}"
+                p_winner = entry.get("winner") in (1, True)
+                p_elim = bool(_is_finite_number(entry.get("eliminationTick")) and entry.get("eliminationTick") > 0)
+                p_out = entry.get("outcome") if isinstance(entry.get("outcome"), str) and entry.get("outcome").strip() else None
+                parsed_scores.append((p_seat, p_name, p_winner, p_elim, p_out))
+                if p_seat == seat:
+                    lord_name = p_name
+        if not lord_name:
+            hint_seat, hint_lord = _filename_seat_hint(filename)
+            if hint_lord and (hint_seat is None or hint_seat == seat):
+                lord_name = hint_lord
+            else:
+                lord_name = f"Seat {seat}"
+        return _RecordSummary(
+            schema_version=_safe_int(sv, None) if _is_finite_number(sv) else None,
+            is_native=is_native,
+            raw_map=raw_map,
+            map_display=map_display,
+            match_id=match_id,
+            seat=seat,
+            lord_name=lord_name,
+            outcome=outcome,
+            first_tick=first_tick,
+            last_tick=last_tick,
+            peace_minutes=peace_minutes,
+            has_world=has_world,
+            scores=tuple(parsed_scores),
+        )
+    except ReplayError:
+        raise
+    except (ValueError, TypeError, OverflowError, KeyError, IndexError, ArithmeticError, RecursionError) as exc:
+        raise ReplayFormatError("Malformed replay metadata.") from exc
+
+
+def _record_matches_selector(rec, selector):
+    return (
+        _source_seat(rec) == selector.seat
+        and _raw_match_id(rec) == selector.match_id
+        and _raw_map_name(rec) == selector.raw_map
+        and _is_native_record(rec) == selector.is_native
     )
 
 
@@ -473,7 +798,7 @@ def _format_seat_coverage(recorded_seats, total_seats, *, is_legacy, source_key)
 
 
 def _duration_seconds(first_tick, last_tick):
-    return int(round(max(0, last_tick - first_tick) / float(TICKS_PER_SECOND)))
+    return _safe_int(round(max(0, last_tick - first_tick) / float(TICKS_PER_SECOND)), 0)
 
 
 def _display_ticks(first_tick, last_tick):
@@ -481,40 +806,48 @@ def _display_ticks(first_tick, last_tick):
 
 
 def _iso_utc(timestamp):
-    return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OSError, OverflowError):
+        return ""
 
 
 def _safe_json_for_script(payload):
-    return (
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        .replace("<", "\\u003c")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
+    try:
+        return (
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            .replace("<", "\\u003c")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise ReplayFormatError("Replay payload could not be serialized safely.") from exc
 
 
 def open_replays_folder(folder):
-    """Ensure the live replays directory exists without crossing links and open it in Explorer."""
-    target = Path(folder)
-    # Verify no existing parent inside the CrusaderCaptain subtree is a reparse point.
-    ancestors = []
-    cur = target
-    for _ in range(3):
-        ancestors.append(cur)
+    """Validate ancestry, create the live replays directory step-by-step without crossing links, and open it."""
+    abs_target = Path(os.path.abspath(str(folder)))
+    _check_ancestors_not_reparse(abs_target, require_all_dirs=False)
+
+    # Create missing leaf directories one component at a time, checking every step for reparse points.
+    missing = []
+    cur = abs_target
+    while not cur.exists():
+        missing.append(cur)
         if cur.parent == cur:
             break
         cur = cur.parent
-    for path in reversed(ancestors):
-        if path.exists() and is_reparse_point(path):
+    for directory in reversed(missing):
+        directory.mkdir(exist_ok=True)
+        if is_reparse_point(directory) or not directory.is_dir():
             raise ReplayPathError("Refusing to open a linked replays folder.")
-    target.mkdir(parents=True, exist_ok=True)
-    if not target.is_dir() or is_reparse_point(target):
-        raise ReplayPathError("Replays folder is not an ordinary directory.")
+
+    trusted = validate_trusted_root(abs_target)
     if hasattr(os, "startfile"):
-        os.startfile(str(target.resolve()))
+        os.startfile(str(trusted))
     else:
         raise ReplayError("Opening folders is only supported on Windows.")
-    return target.resolve()
+    return trusted
 
 
 class ReplayLibrary:
@@ -541,12 +874,10 @@ class ReplayLibrary:
         issues = []
         if not root_dir.exists():
             return discovered, skipped, issues
-        if not root_dir.is_dir() or is_reparse_point(root_dir):
+        try:
+            trusted_root = validate_trusted_root(root_dir)
+        except ReplayPathError:
             issues.append(f"Skipped {root_key} replay folder because it is linked or unreadable.")
-            return discovered, skipped, issues
-        root_real = root_dir.resolve()
-        if is_reparse_point(root_real):
-            issues.append(f"Skipped {root_key} replay folder because it is linked.")
             return discovered, skipped, issues
 
         candidates = []
@@ -576,11 +907,12 @@ class ReplayLibrary:
                     continue
                 candidates.append(rel)
 
-        walk_dir(root_real, "", 0)
+        walk_dir(trusted_root, "", 0)
+        max_depth = MAX_SCAN_DEPTH if allow_subdirs else 1
 
         for rel in candidates:
             try:
-                resolved = resolve_confined_replay_path(root_real, rel, max_depth=MAX_SCAN_DEPTH if allow_subdirs else 1)
+                resolved = resolve_confined_replay_path(trusted_root, rel, max_depth=max_depth)
                 st = resolved.stat()
             except (ReplayError, OSError):
                 skipped += 1
@@ -588,30 +920,43 @@ class ReplayLibrary:
             if st.st_size == 0 or st.st_size > MAX_REPLAY_FILE_BYTES:
                 skipped += 1
                 continue
-            cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+            cache_key = (_norm_path_key(resolved), st.st_mtime_ns, st.st_size)
             cached = self._metadata_cache.get(cache_key)
             if cached is not None:
                 discovered.append(cached)
                 continue
             try:
-                text = _read_bounded_text(resolved, MAX_REPLAY_FILE_BYTES)
+                raw_bytes, read_size, handle_mtime, handle_mtime_ns = _read_confined_bytes_and_stat(
+                    trusted_root,
+                    rel,
+                    max_bytes=MAX_REPLAY_FILE_BYTES,
+                    max_depth=max_depth,
+                )
+                if read_size == 0:
+                    skipped += 1
+                    continue
+                try:
+                    text = raw_bytes.decode("utf-8-sig")
+                except UnicodeDecodeError as exc:
+                    raise ReplayFormatError("Replay file is not valid UTF-8.") from exc
                 payload = extract_replay_payload(text, is_json_file=resolved.suffix.lower() == ".json")
                 records, is_container = extract_records(payload)
-                summaries = tuple(_summarize_record(rec, idx, resolved.name) for idx, rec in enumerate(records))
+                summaries = tuple(_summarize_record(rec, resolved.name) for rec in records)
                 summary = _FileSummary(
                     root_key=root_key,
                     relative_path=rel,
                     filename=resolved.name,
                     stem=resolved.stem,
-                    file_size=st.st_size,
-                    mtime=st.st_mtime,
-                    mtime_ns=st.st_mtime_ns,
+                    file_size=read_size,
+                    mtime=handle_mtime,
+                    mtime_ns=handle_mtime_ns,
                     is_container=is_container,
                     records=summaries,
                 )
-                self._metadata_cache[cache_key] = summary
+                handle_cache_key = (_norm_path_key(resolved), handle_mtime_ns, read_size)
+                self._metadata_cache[handle_cache_key] = summary
                 discovered.append(summary)
-            except ReplayError:
+            except (ReplayError, OSError, UnicodeError, ValueError, TypeError, OverflowError, ArithmeticError, RecursionError):
                 skipped += 1
                 continue
         return discovered, skipped, issues
@@ -622,7 +967,7 @@ class ReplayLibrary:
         is_native = all(item.summary.is_native for item in ordered)
         is_legacy = not is_native
         first_summary = ordered[0].summary
-        map_name = first_summary.map_name
+        map_display = first_summary.map_display
         match_id = first_summary.match_id if all(item.summary.match_id == first_summary.match_id for item in ordered) else None
 
         # Merge scores across all recorded seats (matching replay.html's prepareReplay seat-authoritative logic).
@@ -686,13 +1031,28 @@ class ReplayLibrary:
         peace_minutes = next((item.summary.peace_minutes for item in ordered if item.summary.peace_minutes is not None), None)
 
         seat_entries = []
+        selectors = []
         for item in ordered:
-            seat_id = _deterministic_id("rec", item.root_key, f"{item.relative_path}#{item.record_index}")
+            sel = _RecordSelector(
+                root_key=item.root_key,
+                relative_path=item.relative_path,
+                seat=item.summary.seat,
+                match_id=item.summary.match_id,
+                raw_map=item.summary.raw_map,
+                is_native=item.summary.is_native,
+            )
+            selectors.append(sel)
+            # Identity-bound seat ID (never bound to a positional array index).
+            seat_identity = (
+                f"{item.relative_path}|seat={sel.seat}|match={sel.match_id or ''}"
+                f"|map={sel.raw_map or ''}|native={int(sel.is_native)}"
+            )
+            seat_id = _deterministic_id("rec", item.root_key, seat_identity)
             targets[seat_id] = _RenderTarget(
                 replay_id=seat_id,
                 is_combined=False,
                 is_native=item.summary.is_native,
-                selections=((item.root_key, item.relative_path, item.record_index),),
+                selectors=(sel,),
             )
             s_ticks = _display_ticks(item.summary.first_tick, item.summary.last_tick)
             seat_entries.append({
@@ -717,7 +1077,7 @@ class ReplayLibrary:
                 replay_id=match_token,
                 is_combined=True,
                 is_native=is_native,
-                selections=tuple((item.root_key, item.relative_path, item.record_index) for item in ordered),
+                selectors=tuple(selectors),
             )
             primary_id = match_token
         else:
@@ -737,7 +1097,7 @@ class ReplayLibrary:
             "source": root_key,
             "sourceLabel": "Live match" if root_key == "live" else "Skirmish battle",
             "title": title,
-            "map": map_name,
+            "map": map_display,
             "matchId": match_id,
             "schemaVersion": first_summary.schema_version,
             "isLegacy": is_legacy,
@@ -771,7 +1131,7 @@ class ReplayLibrary:
             for f in live_files + battles_files:
                 try:
                     resolved = resolve_confined_replay_path(self._root_for(f.root_key), f.relative_path)
-                    active_keys.add((str(resolved), f.mtime_ns, f.file_size))
+                    active_keys.add((_norm_path_key(resolved), f.mtime_ns, f.file_size))
                 except ReplayError:
                     pass
             if len(self._metadata_cache) > len(active_keys) + 64:
@@ -780,16 +1140,16 @@ class ReplayLibrary:
             targets = {}
             matches = []
 
-            # Group records sharing a matchId (same root, map, and clock schema).
+            # Group records sharing an exact raw matchId, exact raw map, and schema mode
+            # (strictly aligned with replay.html's prepareReplay equality checks).
             grouped = {}
             grouped_whole_flags = {}
             standalone_files = []
 
             for fsum in live_files + battles_files:
-                # Check if all records in this file have a shared matchId suitable for grouping.
-                if fsum.records and all(rec.match_id for rec in fsum.records):
+                if fsum.records and all(rec.match_id is not None for rec in fsum.records):
                     for rec in fsum.records:
-                        gkey = (fsum.root_key, rec.match_id.casefold(), rec.map_name, rec.is_native)
+                        gkey = (fsum.root_key, rec.match_id, rec.raw_map, rec.is_native)
                         bucket = grouped.setdefault(gkey, {})
                         if fsum.is_container:
                             grouped_whole_flags[gkey] = True
@@ -801,14 +1161,12 @@ class ReplayLibrary:
                             mtime=fsum.mtime,
                             mtime_ns=fsum.mtime_ns,
                             is_container=fsum.is_container,
-                            record_index=rec.record_index,
                             summary=rec,
                         )
                         existing = bucket.get(rec.seat)
                         if existing is None:
                             bucket[rec.seat] = candidate
                         else:
-                            # Prefer higher tick coverage, then newer mtime, then standalone file over container.
                             cand_rank = (rec.last_tick, fsum.mtime_ns, 0 if fsum.is_container else 1)
                             prev_rank = (existing.summary.last_tick, existing.mtime_ns, 0 if existing.is_container else 1)
                             if cand_rank > prev_rank:
@@ -817,12 +1175,12 @@ class ReplayLibrary:
                     standalone_files.append(fsum)
 
             for gkey, seat_map in grouped.items():
-                root_key, match_id_lower, map_name, is_native = gkey
+                root_key, raw_match_id, raw_map, is_native = gkey
                 selections = list(seat_map.values())
-                title = map_name
+                title = selections[0].summary.map_display
                 matches.append(self._build_match_entry(
                     root_key=root_key,
-                    group_key_material=f"{match_id_lower}|{map_name}|{int(is_native)}",
+                    group_key_material=f"{raw_match_id}|{raw_map or ''}|{int(is_native)}",
                     title=title,
                     seat_selections=selections,
                     has_whole_match_file=bool(grouped_whole_flags.get(gkey)),
@@ -830,9 +1188,13 @@ class ReplayLibrary:
                 ))
 
             for fsum in standalone_files:
-                # Deduplicate by seat within a multi-recording container without matchId.
+                # For standalone containers without matchId, keep only seats that agree on exact map & schema.
+                first_raw_map = fsum.records[0].raw_map if fsum.records else None
+                first_native = fsum.records[0].is_native if fsum.records else False
                 seat_map = {}
                 for rec in fsum.records:
+                    if rec.raw_map != first_raw_map or rec.is_native != first_native:
+                        continue
                     candidate = _SeatSelection(
                         root_key=fsum.root_key,
                         relative_path=fsum.relative_path,
@@ -841,7 +1203,6 @@ class ReplayLibrary:
                         mtime=fsum.mtime,
                         mtime_ns=fsum.mtime_ns,
                         is_container=fsum.is_container,
-                        record_index=rec.record_index,
                         summary=rec,
                     )
                     prev = seat_map.get(rec.seat)
@@ -850,7 +1211,7 @@ class ReplayLibrary:
                 selections = list(seat_map.values())
                 if not selections:
                     continue
-                first_map = selections[0].summary.map_name
+                first_map = selections[0].summary.map_display
                 title = fsum.stem if fsum.root_key == "battles" else first_map
                 matches.append(self._build_match_entry(
                     root_key=fsum.root_key,
@@ -870,10 +1231,31 @@ class ReplayLibrary:
             ))
 
             self._targets = targets
-            template_ok = self.template_path.is_file() and not is_reparse_point(self.template_path)
+            try:
+                template_ok = resolve_confined_replay_path(
+                    self.template_path.parent,
+                    self.template_path.name,
+                    max_depth=1,
+                    require_replay_ext=True,
+                ).is_file()
+            except ReplayError:
+                template_ok = False
             issues = live_issues + battles_issues
             if not template_ok:
                 issues.append("Replay Theater template (Mods/PlayerSkirmish/replay.html) is missing.")
+
+            live_folder_ok = False
+            try:
+                validate_trusted_root(self.live_dir)
+                live_folder_ok = True
+            except ReplayError:
+                pass
+            battles_folder_ok = False
+            try:
+                validate_trusted_root(self.battles_dir)
+                battles_folder_ok = True
+            except ReplayError:
+                pass
 
             live_count = sum(1 for m in matches if m["source"] == "live")
             battles_count = sum(1 for m in matches if m["source"] == "battles")
@@ -885,18 +1267,26 @@ class ReplayLibrary:
                     "battles": battles_count,
                 },
                 "liveFolder": str(self.live_dir),
-                "liveFolderExists": self.live_dir.is_dir() and not is_reparse_point(self.live_dir),
+                "liveFolderExists": live_folder_ok,
                 "battlesFolder": str(self.battles_dir),
-                "battlesFolderExists": self.battles_dir.is_dir() and not is_reparse_point(self.battles_dir),
+                "battlesFolderExists": battles_folder_ok,
                 "templateAvailable": template_ok,
                 "skippedCount": live_skipped + battles_skipped,
                 "issues": issues,
             }
 
     def _load_template(self):
-        if is_reparse_point(self.template_path) or not self.template_path.is_file():
-            raise ReplayNotFoundError("Replay Theater template is missing.")
-        template = _read_bounded_text(self.template_path, MAX_TEMPLATE_BYTES)
+        raw_bytes, _, _, _ = _read_confined_bytes_and_stat(
+            self.template_path.parent,
+            self.template_path.name,
+            max_bytes=MAX_TEMPLATE_BYTES,
+            max_depth=1,
+            require_replay_ext=True,
+        )
+        try:
+            template = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ReplayFormatError("Replay Theater template is not valid UTF-8.") from exc
         if template.count("__MATCH_DATA__") != 1:
             raise ReplayFormatError("Replay Theater template has an invalid match data slot.")
         return template
@@ -918,44 +1308,64 @@ class ReplayLibrary:
         cumulative_bytes = 0
         selected_records = []
 
-        for root_key, relative_path, record_index in target.selections:
-            cache_key = (root_key, relative_path)
+        for selector in target.selectors:
+            cache_key = (selector.root_key, selector.relative_path)
             if cache_key not in loaded_files:
-                root_dir = self._root_for(root_key)
-                max_depth = MAX_SCAN_DEPTH if root_key == "live" else 1
-                resolved = resolve_confined_replay_path(root_dir, relative_path, max_depth=max_depth)
-                raw_bytes = _read_bounded_bytes(resolved, MAX_REPLAY_FILE_BYTES)
-                cumulative_bytes += len(raw_bytes)
+                root_dir = self._root_for(selector.root_key)
+                max_depth = MAX_SCAN_DEPTH if selector.root_key == "live" else 1
+                raw_bytes, read_size, _, _ = _read_confined_bytes_and_stat(
+                    root_dir,
+                    selector.relative_path,
+                    max_bytes=MAX_REPLAY_FILE_BYTES,
+                    max_depth=max_depth,
+                )
+                cumulative_bytes += read_size
                 if cumulative_bytes > MAX_COMBINED_RENDER_BYTES:
                     raise ReplayTooLargeError("Combined replay exceeds the maximum allowed size.")
                 try:
                     text = raw_bytes.decode("utf-8-sig")
                 except UnicodeDecodeError as exc:
                     raise ReplayFormatError("Replay file is not valid UTF-8.") from exc
-                payload = extract_replay_payload(text, is_json_file=resolved.suffix.lower() == ".json")
+                payload = extract_replay_payload(
+                    text,
+                    is_json_file=Path(selector.relative_path).suffix.lower() == ".json",
+                )
                 records, _ = extract_records(payload)
                 loaded_files[cache_key] = records
             records = loaded_files[cache_key]
-            if not (0 <= record_index < len(records)):
-                raise ReplayNotFoundError("Requested seat recording is no longer present.")
-            selected_records.append(records[record_index])
+            # Resolve by verified recording identity on the opened snapshot (never by stale array index).
+            try:
+                matching = [rec for rec in records if _record_matches_selector(rec, selector)]
+                if not matching:
+                    raise ReplayNotFoundError("Requested seat recording is no longer present in this replay.")
+                if len(matching) == 1:
+                    chosen = matching[0]
+                else:
+                    chosen = max(
+                        matching,
+                        key=lambda rec: _record_ticks(rec, selector.is_native)[1],
+                    )
+            except ReplayError:
+                raise
+            except (ValueError, TypeError, OverflowError, KeyError, IndexError, ArithmeticError, RecursionError) as exc:
+                raise ReplayFormatError("Malformed replay metadata.") from exc
+            selected_records.append(chosen)
 
         if not selected_records:
             raise ReplayNotFoundError("Replay contains no records.")
 
         if target.is_combined and len(selected_records) > 1:
-            # Verify prepareReplay group invariants before combining.
             first = selected_records[0]
-            first_map = first.get("map")
-            first_native = _is_finite_number(first.get("schemaVersion")) and first["schemaVersion"] >= 3
+            first_map = _raw_map_name(first)
+            first_native = _is_native_record(first)
+            first_match_id = _raw_match_id(first)
             seen_seats = set()
             for rec in selected_records:
-                if rec.get("map") != first_map:
+                if _raw_map_name(rec) != first_map:
                     raise ReplayFormatError("Combined seat recordings reference different maps.")
-                rec_native = _is_finite_number(rec.get("schemaVersion")) and rec["schemaVersion"] >= 3
-                if rec_native != first_native:
+                if _is_native_record(rec) != first_native:
                     raise ReplayFormatError("Combined seat recordings mix legacy and native schemas.")
-                if first_native and (not first.get("matchId") or rec.get("matchId") != first.get("matchId")):
+                if first_native and (not first_match_id or _raw_match_id(rec) != first_match_id):
                     raise ReplayFormatError("Combined seat recordings have mismatched match IDs.")
                 seat = _source_seat(rec)
                 if seat in seen_seats:
