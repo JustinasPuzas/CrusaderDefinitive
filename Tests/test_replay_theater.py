@@ -1628,6 +1628,66 @@ class ReplayTheaterTests(unittest.TestCase):
             assert.equal(customColors[5], newColors.pitch);
             envCustom.dispose();
 
+            // 2C. Regression against substring collisions ('Forest'/'Pine forest' vs 'ore',
+            //     'Fertile soil' vs 'oil', 'Iron seam' vs 'sea', 'Stone wall' vs 'stone', 'Water moat' vs 'water')
+            //     and fertile label normalization ('Fertile ground' / 'Fertile soil' -> 'Fertile farmland (oasis)').
+            const collisionRec = {
+                schemaVersion: 3, matchId: 'terrain-collision', map: 'Woodlands', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100, playableRows: playable100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                terrain: {
+                    legend: {
+                        '2': 'Fertile ground',
+                        '5': 'Forest',
+                        '11': 'Pine forest',
+                        '12': 'pine_forest',
+                        '13': 'Fertile soil',
+                        '14': 'Iron seam',
+                        '15': 'Water moat',
+                        '16': 'Stone wall',
+                    },
+                    runs: [
+                        [100, 10, 0, 100, 2, 8, 0],   // Fertile ground -> fertile + 'Fertile farmland (oasis)'
+                        [100, 20, 0, 100, 5, 8, 0],   // Forest -> trees (NOT iron via 'ore')
+                        [100, 30, 0, 100, 11, 8, 0],  // Pine forest -> trees (NOT iron via 'ore')
+                        [100, 40, 0, 100, 12, 8, 0],  // pine_forest -> trees
+                        [100, 50, 0, 100, 13, 8, 0],  // Fertile soil -> fertile (NOT pitch via 'oil')
+                        [100, 60, 0, 100, 14, 8, 0],  // Iron seam -> iron (NOT water via 'sea')
+                        [100, 70, 0, 100, 15, 8, 0],  // Water moat -> moat (NOT natural water)
+                        [100, 80, 0, 100, 16, 8, 0],  // Stone wall -> masonry (NOT stone deposit)
+                    ],
+                },
+                frames: [{ tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], troops: [] }],
+            };
+            const envCol = createViewerEnv([collisionRec]);
+            assert.equal(baseFillAtRow(envCol, 10), newColors.fertile, 'Fertile ground must paint fertile color');
+            assert.equal(baseFillAtRow(envCol, 20), newColors.trees, 'Forest on code 5 must paint trees green, not iron rust');
+            assert.equal(baseFillAtRow(envCol, 30), newColors.trees, 'Pine forest must paint trees green, not iron rust');
+            assert.equal(baseFillAtRow(envCol, 40), newColors.trees, 'snake_case pine_forest must paint trees green');
+            assert.equal(baseFillAtRow(envCol, 50), newColors.fertile, 'Fertile soil must paint fertile green, not pitch via oil');
+            assert.equal(baseFillAtRow(envCol, 60), newColors.iron, 'Iron seam must paint iron rust, not water via sea');
+            assert.equal(baseFillAtRow(envCol, 70), newColors.moat, 'Water moat must paint dug moat, distinct from natural water');
+            assert.notEqual(baseFillAtRow(envCol, 80), newColors.stone, 'Stone wall must paint masonry, not stone deposit');
+            // Fertile soil must NOT trigger Pitch in the Terrain Key!
+            assert.ok(!envCol.ensure('terrain-key').children.some(el => el.dataset.terrain === 'pitch'),
+                'Fertile soil must not be misclassified as Pitch in the terrain key');
+
+            // Both 'Fertile ground' and 'Fertile soil' must normalize to 'Fertile farmland (oasis)' in tooltip & inspector!
+            for (const rowY of [10, 50]) {
+                hover(envCol, 50, rowY);
+                assert.match(envCol.tip.textContent, /Fertile farmland \(oasis\)/,
+                    'hover tooltip on fertile row ' + rowY + ' must include Fertile farmland (oasis)');
+                click(envCol, 50, rowY);
+                assert.match(envCol.ensure('tile-state').textContent, /Fertile farmland \(oasis\)/,
+                    'tile inspector on fertile row ' + rowY + ' must include Fertile farmland (oasis)');
+            }
+            hover(envCol, 50, 20);
+            assert.match(envCol.tip.textContent, /Forest/);
+            hover(envCol, 50, 60);
+            assert.match(envCol.tip.textContent, /Iron seam/);
+            envCol.dispose();
+
             // 3. Large zoomed-out map (800x800, scale < 2.5) skips heavy pattern overlay for 60 FPS performance.
             const largeRec = {
                 schemaVersion: 3, matchId: 'terrain-large', map: 'Huge', recordingSeat: 1, battlefieldSeat: 1,

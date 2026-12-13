@@ -616,20 +616,21 @@ const terrainKindCache=new Map(),terrainLabelCache=new Map();
 function classifyTerrain(code){
   if(terrainKindCache.has(code))return terrainKindCache.get(code);
   const raw=suppliedLabel(model.terrain?.legend,code) || '';
+  const text=raw.replace(/_/g,' ');
   let kind=null;
-  if(raw){
-    if(/unobserved/i.test(raw))kind='unobserved';
-    else if(/pitch|oil|tar/i.test(raw))kind='pitch';
-    else if(/moat/i.test(raw))kind='moat';
-    else if(/water|river|lake|sea|ford/i.test(raw))kind='water';
-    else if(/oasis|fertile|farm/i.test(raw))kind='fertile';
-    else if(/stone|quarry|limestone/i.test(raw))kind='stone';
-    else if(/iron|ore/i.test(raw))kind='iron';
-    else if(/tree|forest|wood|timber/i.test(raw))kind='trees';
-    else if(/masonry|wall/i.test(raw))kind='masonry';
-    else if(/building|footprint/i.test(raw))kind='footprint';
-    else if(/block|cliff|ridge|mountain/i.test(raw))kind='cliff';
-    else if(/open|plain|ground/i.test(raw))kind='open';
+  if(text){
+    if(/\bunobserved\b/i.test(text))kind='unobserved';
+    else if(/\b(?:buildings?|footprints?)\b/i.test(text))kind='footprint';
+    else if(/\b(?:masonry|walls?)\b/i.test(text))kind='masonry';
+    else if(/\bmoats?\b/i.test(text))kind='moat';
+    else if(/\b(?:oasis|oases|fertile|farmlands?|farms?)\b/i.test(text))kind='fertile';
+    else if(/\b(?:trees?|forest(?:s|ed|ry)?|woods?|woodlands?|timber)\b/i.test(text))kind='trees';
+    else if(/\b(?:iron|ores?)\b/i.test(text))kind='iron';
+    else if(/\b(?:(?:lime|sand)?stones?|stony|quarry|quarries)\b/i.test(text))kind='stone';
+    else if(/\b(?:pitch|oil|tar)\b/i.test(text))kind='pitch';
+    else if(/\b(?:water\w*|rivers?|lakes?|seas?|fords?)\b/i.test(text))kind='water';
+    else if(/\b(?:blocked|cliffs?|ridges?|mountains?)\b/i.test(text))kind='cliff';
+    else if(/\b(?:open|plains?|ground)\b/i.test(text))kind='open';
   }
   if(!kind)kind=terrainDefaultKinds.get(code) || 'other';
   terrainKindCache.set(code,kind);
@@ -639,14 +640,14 @@ function terrainLabel(code){
   if(terrainLabelCache.has(code))return terrainLabelCache.get(code);
   const raw=suppliedLabel(model.terrain?.legend,code) || '',kind=classifyTerrain(code);
   let label=raw;
-  if(kind==='fertile')label=/fertile/i.test(raw)?raw:'Fertile farmland (oasis)';
+  if(kind==='fertile')label=/fertile\s+farmland\s*\(oasis\)/i.test(raw)?raw:'Fertile farmland (oasis)';
   else if(kind==='stone')label=!raw || /^stone$/i.test(raw)?'Stone deposit':raw;
   else if(kind==='iron')label=!raw || /^iron$/i.test(raw)?'Iron ore':raw;
   else if(kind==='trees')label=!raw || /^trees?$/i.test(raw)?'Trees / forest':raw;
   else if(kind==='moat')label=!raw || /^moat$/i.test(raw)?'Dug moat':raw;
   else if(kind==='water')label=raw || 'Water';
   else if(kind==='pitch')label=raw || 'Pitch';
-  else if(kind==='cliff')label=!raw || /^blocked ground$/i.test(raw)?'Blocked ground (cliffs)':raw;
+  else if(kind==='cliff')label=!raw?'Blocked ground / cliffs':/^blocked ground$/i.test(raw)?'Blocked ground (cliffs / impassable)':raw;
   else if(kind==='footprint')label=raw || 'Building footprint';
   else if(kind==='masonry')label=raw || 'Masonry';
   else if(kind==='open')label=raw || 'Open ground';
@@ -883,12 +884,17 @@ function compass(){
   }
   ctx.restore();
 }
-const makeIcon=(path,detail='',unit=16)=>({path:new Path2D(path),detail:detail?new Path2D(detail):null,unit});
+const emptyDash=[];
+const makeIcon=(path,detail='',unit=16)=>({
+  path:typeof path==='string'?new Path2D(path):path,
+  detail:detail?(typeof detail==='string'?new Path2D(detail):detail):null,
+  unit,planDash:[unit*.18,unit*.13],planWidth:unit*.14,outlineWidth:unit*.2,detailWidth:unit*.085
+});
 const castlePath=new Path2D('M-12 9V-8H-9V-5H-6V-8H-4V-13H-1V-10H2V-13H5V-5H8V-8H12V9H3V5A3 3 0 0 0 -3 5V9Z');
 const gatePath=new Path2D('M-7 6V-6H-3V-3H3V-6H7V6H3V2A3 3 0 0 0 -3 2V6Z');
 const buildingIcons={
-  keep:{path:castlePath,detail:new Path2D('M-7 -2V2M7 -2V2M0 -8V-4'),unit:24},
-  gatehouse:{path:gatePath,detail:new Path2D('M-3 -3H3M-2 0H2M0 -2V2'),unit:14},
+  keep:makeIcon(castlePath,'M-7 -2V2M7 -2V2M0 -8V-4',24),
+  gatehouse:makeIcon(gatePath,'M-3 -3H3M-2 0H2M0 -2V2',14),
   drawbridge:makeIcon('M-7 6V-6H-4.5V6ZM4.5 6V-6H7V6ZM-4.5 -1H4.5V5.5H-4.5Z','M-4.5 -4L-1.5 -1M4.5 -4L1.5 -1M-4 1.5H4M-4 3.8H4'),
   stockpile:makeIcon('M-7 6V0.5H-0.5V6ZM0.5 6V0.5H7V6ZM-3.5 -0.2V-5.8H3.5V-0.2Z','M-6.2 1.3L-1.3 5.2M1.3 1.3L6.2 5.2M-2.7 -5L2.7 -1'),
   granary:makeIcon('M-7 -1L0 -7L7 -1H5.5V4H-5.5V-1ZM-5 4H-2.5V7H-5ZM2.5 4H5V7H2.5Z','M-5 -1H5M-2 0.8H2V3.5H-2ZM0 -5.5V-1.5'),
@@ -960,11 +966,11 @@ function drawBuildingIcon(c,spec,px,py,size,color,planned=false){
   const s=size/spec.unit;
   c.save();c.translate(px,py);c.scale(s,s);c.lineJoin='round';c.lineCap='round';
   if(planned){
-    c.strokeStyle=color;c.lineWidth=spec.unit*.14;c.setLineDash([spec.unit*.18,spec.unit*.13]);c.stroke(spec.path);
+    c.strokeStyle=color;c.lineWidth=spec.planWidth;c.setLineDash(spec.planDash);c.stroke(spec.path);
   }else{
-    c.strokeStyle='#081921';c.lineWidth=spec.unit*.2;c.setLineDash([]);c.stroke(spec.path);
+    c.strokeStyle='#081921';c.lineWidth=spec.outlineWidth;c.setLineDash(emptyDash);c.stroke(spec.path);
     c.fillStyle=color;c.fill(spec.path);
-    if(spec.detail && size>=9.5){c.strokeStyle='#081921';c.lineWidth=spec.unit*.085;c.stroke(spec.detail);}
+    if(spec.detail && size>=9.5){c.strokeStyle='#081921';c.lineWidth=spec.detailWidth;c.stroke(spec.detail);}
   }
   c.restore();
 }
@@ -1221,7 +1227,7 @@ function buildTerrainKey(){
     (model.terrain?.runs || []).some(r=>classifyTerrain(r[4])==='pitch');
   const entries=[
     ['fertile','Fertile farmland (oasis)'],['stone','Stone'],['iron','Iron'],['trees','Trees'],
-    ['water','Water'],['moat','Dug moat'],['cliff','Cliffs']
+    ['water','Water'],['moat','Dug moat'],['cliff','Cliffs / blocked']
   ];
   if(hasPitch)entries.push(['pitch','Pitch']);
   for(const [kind,label] of entries){
