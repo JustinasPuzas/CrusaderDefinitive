@@ -128,7 +128,7 @@ public sealed unsafe partial class Captain
             if(hud->resources[GoodStone]>=100 && hud->gold>=2000 && shared.LayerFunctional(buildings,Terrain,closedWorkerGates.Keys,out layerReason) &&
                 LayerSlots(shared,buildings,2).Count(s=>Terrain(s.X,s.Y).structure_layer==0)<2 && seat==shared.Keeps.Min(k=>k.Owner)) {
                 var section=shared.ManufacturingSection(enemy,buildings,Terrain);
-                if(section!=null) {shared=section;curtain=CurtainWork().Select(LocalSite).ToList();LayerSlots(shared,buildings,2);enclosed=false;if(wallPlanPath!=null)PublishFrontierWall();LayerStatus(tick,"manufacturing section expanded; new contour completion pending");}
+                if(section!=null) {shared=section;curtain=CurtainWork().Select(LocalSite).ToList();LayerSlots(shared,buildings,2);enclosed=false;nextStoneReview=0;if(wallPlanPath!=null)PublishFrontierWall();LayerStatus(tick,"manufacturing section expanded; new contour completion pending");}
                 else LayerStatus(tick,"no safe manufacturing section fits around minerals, roads and terrain");
             }
             return;
@@ -146,6 +146,7 @@ public sealed unsafe partial class Captain
         else if(firstCurtain==null)firstCurtain=curtain;
         shared=ring; reservedOuter=null; ringStage++; enclosed=false;
         curtain=CurtainWork().Select(LocalSite).ToList();
+        nextStoneReview=0;
         Log(tick,frontierName+" planning outer wall "+ringStage+" around seats "+String.Join(",",cluster.Select(k=>k.Owner))
             +" using "+ring.NaturalTiles+" impassable tiles and "+ring.ExistingWallTiles+" standing defenses.");
     }

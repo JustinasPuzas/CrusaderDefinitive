@@ -286,11 +286,11 @@ public sealed unsafe partial class Captain
             counts[p.Type] = total;
         }
         if(Count(counts,Granary)>0)hadGranary=true;
-        SurveyStoneSupply(tick,hud,own);
-        if(recordMatch && tick%100==0)RecordProductionGoals(tick,buildPlans);
         ObserveCopperRecruitSites(own);
         bool estateReady=frontierName==null || FrontierCoreReady(hud);
         EnsureCastleLayers(tick,buildings);
+        SurveyStoneSupply(tick,hud,own);
+        if(recordMatch && tick%100==0)RecordProductionGoals(tick,buildPlans);
         ObserveLayerServiceAttempts(tick,buildings,hud);
         ReconcileLayerSites(tick,buildings);
         RecordCastleLayers(tick,buildings);

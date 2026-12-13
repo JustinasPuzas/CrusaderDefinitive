@@ -15,7 +15,7 @@ public sealed unsafe partial class Captain
     private int frontierStoneTarget=20,stoneShortSince,nextStoneReview,nextStoneTrade,lastStoneTradeLog;
     private int frontierQuarryGoal,frontierOxGoal,nextStoneSiteRefresh,lastStoneSurvey;
     private int preQuarryFirstRingStoneBought,quarrySurveyMisses;
-    private bool hasFirstQuarry,quarryStoneDelivered;
+    private bool hasFirstQuarry,quarryStoneDelivered,stoneSupplySurveyed;
     private int firstQuarryClock,lastQuarryStoneClock,observedStoneProduced;
     private readonly Dictionary<int,int> stoneSiteTries=new Dictionary<int,int>();
     private readonly Dictionary<int,int> mineralRetryAfter=new Dictionary<int,int>();
@@ -33,18 +33,27 @@ public sealed unsafe partial class Captain
         return Math.Max(foodMoney,military)+Math.Max(0,population-80)*2;
     }
 
+    private int ComputeFrontierStoneTarget(out int pending)
+    {
+        pending=curtain==null ? 0 : curtain.Where(p=>!p.Confirmed)
+            .Sum(p=>p.Mapper==WallMapper ? 1 : p.Mapper==StairMapper ? 6 : p.Mapper==SquareTowerMapper ? 35 : 10);
+        pending+=FrontierResourceStoneDemand;
+        if(frontierEarlyPost!=null)pending+=frontierEarlyPost.Where(p=>!p.Confirmed)
+            .Sum(p=>p.Mapper==SquareTowerMapper ? 35 : p.Mapper==StairMapper ? 6 : 1);
+        bool repairs=allyDefenses!=null && allyDefenses.Values.Any(a=>a.Helping);
+        int engines=frontierRoster==null ? 0 : Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet);
+        return StoneRequirement(pending,repairs,engines);
+    }
+
     private void SurveyStoneSupply(int tick,E.PlayStateReturnData* hud,List<Building> own)
     {
         if(frontierName==null || tick<nextStoneReview)return;
         lastStoneSurvey=tick;
         nextStoneReview=tick+1200;
-        int pending=curtain==null ? 0 : curtain.Where(p=>!p.Confirmed)
-            .Sum(p=>p.Mapper==WallMapper ? 1 : p.Mapper==StairMapper ? 6 : p.Mapper==SquareTowerMapper ? 35 : 10);
-        pending+=FrontierResourceStoneDemand;
-        if(frontierEarlyPost!=null)pending+=frontierEarlyPost.Where(p=>!p.Confirmed)
-            .Sum(p=>p.Mapper==SquareTowerMapper ? 35 : p.Mapper==StairMapper ? 6 : 1);
-        bool repairs=allyDefenses.Values.Any(a=>a.Helping);
-        frontierStoneTarget=StoneRequirement(pending,repairs,Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet));
+        int pending;
+        frontierStoneTarget=ComputeFrontierStoneTarget(out pending);
+        if(curtain!=null && curtain.Count>0 || shared!=null || frontierEarlyPost!=null && frontierEarlyPost.Count>0)
+            stoneSupplySurveyed=true;
         if(hud->resources[GoodStone]<frontierStoneTarget/2 && pending>0) {
             if(stoneShortSince==0)stoneShortSince=tick;
         } else stoneShortSince=0;
@@ -507,7 +516,8 @@ public sealed unsafe partial class Captain
     private bool TradeFrontierStone(int tick,E.PlayStateReturnData* hud)
     {
         if(frontierName==null || Count(counts,Market)==0 || tick<nextStoneTrade)return false;
-        int stone=hud->resources[GoodStone],target=frontierStoneTarget;
+        int pendingStone;
+        int stone=hud->resources[GoodStone],target=Math.Max(frontierStoneTarget,ComputeFrontierStoneTarget(out pendingStone));
         int quarries=Count(counts,Quarry);
         bool foodEmergency=hud->total_food<25 && hud->gold<160;
         int liquidReserve=target+marketRequests[GoodStone];
@@ -520,7 +530,8 @@ public sealed unsafe partial class Captain
             frontierThreat,layerBreachObserved,curtainWallStarted,quarries,quarryStoneDelivered,
             lastQuarryStoneClock,Count(counts,StoneBarracks)>0,hud->gold,marketRequests[GoodStone]);
         if(preWallReserve<exportReserve)exportReserve=preWallReserve;
-        if(CanExport(hud,GoodStone,exportReserve)) {
+        bool allowStoneExport=foodEmergency || recentPreWallQuarry || stoneSupplySurveyed;
+        if(allowStoneExport && CanExport(hud,GoodStone,exportReserve)) {
             playerOrders.Sell(Goods.STORED_STONE_BLOCKS);nextStoneTrade=tick+300;return true;
         }
         if(quarries>0) {
@@ -868,7 +879,7 @@ public sealed unsafe partial class Captain
     private static bool ShouldBuyFrontierWood(string lord,bool missingGranary,bool hasStockpile,
         bool timberStaffed,bool timberDelivered,bool timberStalled,bool protectedWindow,
         int wood,int gold,int food,int population,bool needsFirstPost=false,
-        int woodQuote=20,int pendingGoldDebits=0)
+        int woodQuote=20,int pendingGoldDebits=0,bool openingTimberStartup=false)
     {
         int quote=Math.Max(0,woodQuote);
         if(wood<5 && missingGranary) {
@@ -886,9 +897,12 @@ public sealed unsafe partial class Captain
             int operatingFloor=wood<CopperTimberFloor || needsFirstPost ? WorkforceBudget.OperatingCashReserve : 230;
             return wood<target && gold-pendingGoldDebits-quote>=operatingFloor;
         }
+        // Align wood purchasing with OpeningTimberStartupBuildAllowed's 20-wood floor while local timber
+        // has not yet established flowing supply, preventing a wood=15..19 opening deadband.
+        int buyFloor=openingTimberStartup && hasStockpile && !missingGranary ? 20 : 15;
         if(lord=="The Copper Rider")
-            return wood<15 && gold-pendingGoldDebits-quote>=280;
-        return wood<15 && gold>300;
+            return wood<buyFloor && gold-pendingGoldDebits-quote>=280;
+        return wood<buyFloor && gold>300;
     }
 
     private static void SelectFrontierProvisionOrders(string lord,bool wantWood,bool wantBread,
@@ -931,10 +945,12 @@ public sealed unsafe partial class Captain
         int pendingDebits=frontierName=="The Copper Rider" ? PendingGoldDebits(hud->game_time) : 0;
         int woodQuote=GoodBuyQuote(hud,Goods.STORED_WOOD_PLANKS);
         int breadQuote=GoodBuyQuote(hud,Goods.STORED_FOOD_BREAD);
+        bool localTimberFlowing=workforce.TimberStaffed && timberOutput.Delivered && !timberOutput.Stalled(hud->game_time);
+        bool openingTimberStartup=!FrontierCoreReady(hud) && !localTimberFlowing;
         bool wantWood=ShouldBuyFrontierWood(frontierName,missingGranary,Count(counts,Stockpile)>0,
             workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),
             CopperTimberProtected(hud->game_time),wood,gold,hud->total_food,hud->population,
-            needsFirstPost,woodQuote,pendingDebits);
+            needsFirstPost,woodQuote,pendingDebits,openingTimberStartup);
         bool wantBread=ShouldBuyFrontierBread(frontierName,missingGranary,hud->total_food,foodTarget,
             hud->population,gold,breadQuote,pendingDebits);
         bool buyWood, buyBread;

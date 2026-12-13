@@ -317,6 +317,27 @@ public sealed partial class TeamEnclosure {
         }
         return ring.BlocksGateOutlet(site.X,site.Y,site.TowerAccess);
     }
+    private static bool SiteOverlapsStandingFarm(Site site,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read) {
+        if(site.Mapper==27) {
+            int sx=Math.Sign(site.EndX-site.X),sy=Math.Sign(site.EndY-site.Y);
+            int len=Math.Max(Math.Abs(site.EndX-site.X),Math.Abs(site.EndY-site.Y));
+            for(int i=0;i<=len;i++) {
+                int px=site.X+i*sx,py=site.Y+i*sy;
+                if(GameWorld.ContainsCoordinate(px,py) &&
+                    ((read(px,py).logic_layer&FarmPlotFlag)!=0 || OnStandingFarmFootprint(buildings,px,py)))
+                    return true;
+            }
+            return false;
+        }
+        int r=site.Mapper==113 ? 3 : (site.Mapper==110 || GateMapper(site.Mapper)) ? 2 : 0;
+        for(int dx=-r;dx<=r;dx++)for(int dy=-r;dy<=r;dy++) {
+            int px=site.X+dx,py=site.Y+dy;
+            if(GameWorld.ContainsCoordinate(px,py) &&
+                ((read(px,py).logic_layer&FarmPlotFlag)!=0 || OnStandingFarmFootprint(buildings,px,py)))
+                return true;
+        }
+        return false;
+    }
     private bool ValidateBypassResult(List<TeamEnclosure> innerRings,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,BypassBaseline baseline) {
         foreach(var ring in innerRings) {
             if(ring==null)continue;
@@ -372,6 +393,9 @@ public sealed partial class TeamEnclosure {
         Func<int,int,E.LogicDebugInfo> read,OuterTierBaseline baseline) {
         foreach(var site in plan.Sites.Where(p=>p.Mapper==25 || p.Mapper==110 || p.Mapper==113 || p.Mapper==27)) {
             if(SiteBlocksInnerOutlet(previous,site))return false;
+        }
+        foreach(var site in plan.Sites) {
+            if(SiteOverlapsStandingFarm(site,buildings,read))return false;
         }
         List<Building> virtualBuildings;Func<int,int,E.LogicDebugInfo> virtualRead;
         BuildVirtualPlanOverlay(plan,buildings,read,out virtualBuildings,out virtualRead);
@@ -550,6 +574,7 @@ public sealed partial class TeamEnclosure {
                     ownerPiles,read,(px,py)=>Reserved(px,py),regionOk));
             }
         }
+        var standingFarms=buildings.Where(b=>b.Id>0 && FarmPlotWidth(b.Type)>0).ToList();
         // Six-tile footprints, a full traversable tile between footprints, and
         // an extra aisle between each pair of columns / three rows.
         string[] core={"granary","armoury","barracks","market","stockpile","engineers"};
@@ -559,7 +584,7 @@ public sealed partial class TeamEnclosure {
             bool clear=true;
             for(int dx=-3;dx<=3 && clear;dx++)for(int dy=-3;dy<=3;dy++) {
                 var t=read(x+dx,y+dy);
-                if(Reserved(x+dx,y+dy) || stockpileReserve!=null && stockpileReserve.Contains(Key(x+dx,y+dy)) || t.path_connection_layer<=0 || t.structure_layer!=0 || Wall(t) || t.town_iron>0 || t.town_stone_value>0 || t.town_oasis>0 || (t.logic_layer&0x1000)!=0) {clear=false;break;}
+                if(Reserved(x+dx,y+dy) || stockpileReserve!=null && stockpileReserve.Contains(Key(x+dx,y+dy)) || t.path_connection_layer<=0 || t.structure_layer!=0 || Wall(t) || t.town_iron>0 || t.town_stone_value>0 || t.town_oasis>0 || (t.logic_layer&(0x1000|FarmPlotFlag))!=0 || standingFarms.Count>0 && OnStandingFarmFootprint(standingFarms,x+dx,y+dy)) {clear=false;break;}
             }
             if(clear && Keeps.All(k=>Distance(x,y,k.X+3,k.Y+3)>9))result.Add(new CapacitySite{X=x,Y=y,Size=6,Purpose=tier==1?(result.Count<core.Length?core[result.Count]:"core reserve"):"manufacturing"});
         }

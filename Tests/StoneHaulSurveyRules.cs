@@ -122,15 +122,15 @@ internal static class StoneHaulSurveyRules
         // Ford tiles remain walkable along a route even though they cannot host a building footprint.
         var ford = plain;
         ford.logic_layer = 0x200000;
-        for (int py = y - 24; py <= y + 27; py++) tiles[key(x - 7, py)] = ford;
+        for (int py = y - 80; py <= y + 80; py++) tiles[key(x - 7, py)] = ford;
         Require(survey().Quarry(x, y), "walkable river ford along haul route was rejected");
-        for (int py = y - 24; py <= y + 27; py++) tiles.Remove(key(x - 7, py));
+        for (int py = y - 80; py <= y + 80; py++) tiles.Remove(key(x - 7, py));
 
-        // Isolate a route across one raised gate and close all bypasses.
+        // Isolate a route across one raised gate and close all bypasses beyond WideRouteMargin.
         var wall = plain;
         wall.height_layer = 170;
         wall.wall_gfx_layer = 1;
-        for (int py = y - 24; py <= y + 27; py++) tiles[key(x - 7, py)] = wall;
+        for (int py = y - 80; py <= y + 80; py++) tiles[key(x - 7, py)] = wall;
         var eastGate = new Building { Id = 200, Type = 46, Owner = 1, X = x - 7, Y = y };
         var gate = wall;
         gate.structure_layer = eastGate.Id;
@@ -144,8 +144,6 @@ internal static class StoneHaulSurveyRules
         Require(!survey().Quarry(x, y), "one-way gate linkage was accepted");
 
         // Alternate open gate beyond RouteMargin (Crater Lake north gate 38 tiles north of stockpile).
-        for (int py = y - 50; py <= y + 27; py++) tiles[key(x - 7, py)] = wall;
-        tiles[key(x - 7, y)] = gate; // east gate still blocked (one-way)
         var northGate = new Building { Id = 201, Type = 46, Owner = 1, X = x - 7, Y = y - 38 };
         var northTile = wall;
         northTile.structure_layer = northGate.Id;
@@ -155,7 +153,7 @@ internal static class StoneHaulSurveyRules
         Require(!survey().Quarry(x, y), "closed distant north gate was accepted");
         openGates.Add(northGate);
         Require(survey().Quarry(x, y), "open alternate gate 38 tiles north of stockpile was clipped by route margin");
-        for (int py = y - 50; py < y - 24; py++) tiles.Remove(key(x - 7, py));
+        tiles[key(northGate.X, northGate.Y)] = wall;
         openGates.Clear();
 
         gate.path_linkage_layer = 4 | 64;
@@ -333,7 +331,7 @@ internal static class StoneHaulSurveyRules
         var wall = plain;
         wall.height_layer = 170;
         wall.wall_gfx_layer = 1;
-        for (int py = y - 50; py <= y + 27; py++) tiles[key(x - 8, py)] = wall;
+        for (int py = y - 80; py <= y + 80; py++) tiles[key(x - 8, py)] = wall;
         var northGate = new Building { Id = 211, Type = 46, Owner = 1, X = x - 8, Y = y - 38 };
         var northTile = wall;
         northTile.structure_layer = northGate.Id;
@@ -342,8 +340,20 @@ internal static class StoneHaulSurveyRules
         Require(!survey().IronMine(x, y), "iron mine accepted closed gate route");
         openGates.Add(northGate);
         Require(survey().IronMine(x, y), "iron mine rejected open distant north gate detour");
-        for (int py = y - 50; py <= y + 27; py++) tiles.Remove(key(x - 8, py));
+        for (int py = y - 80; py <= y + 80; py++) tiles.Remove(key(x - 8, py));
         openGates.Clear();
+
+        // Cliff-ramp detour beyond RouteMargin=16 (gap at y - 40, within WideRouteMargin=64).
+        var barrier = new E.LogicDebugInfo {
+            path_connection_layer = 0, path_linkage_layer = 0,
+            height_layer = 130, default_height_layer = 130, logic_layer = 0x80
+        };
+        for (int py = y - 80; py <= y + 80; py++) {
+            if (py >= y - 42 && py <= y - 39) continue;
+            tiles[key(x - 8, py)] = barrier;
+        }
+        Require(survey().IronMine(x, y), "iron mine rejected cliff-ramp detour requiring margin=40 within wide fallback");
+        for (int py = y - 80; py <= y + 80; py++) tiles.Remove(key(x - 8, py));
 
         // Quarry/ox corridor preservation: a 4-tile-wide canyon between a built quarry (east) and stockpile (west).
         var cliff = new E.LogicDebugInfo {

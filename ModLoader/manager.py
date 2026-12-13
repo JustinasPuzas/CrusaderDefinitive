@@ -78,6 +78,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "0eaf143c10d4a981201890cbcbb0d52ab94a616673b13b76c85079b7ad9a377d",  # tier2-walls-gates/stockpile2-reservation release
         "50197bc258b8309e49a075527fce5ab29493338ca04ccf229c5d78c6cf66333c",  # iron-mine mineral survey/corridor release
         "9562de88b03089f0d8fd39ee57df8e66f8421d436ffe583d495fe50af9324aae",  # inner-layer service fallback/opening freeze/early quarry release
+        "dbc6865b4fb2c232dffb7e4d486541ba901ada6938b74b3a8334d470ede4f878",  # cliff-ramp iron margin/wood deadband/pre-survey stone/tier2 orchard wall exclusion release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -90,6 +91,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "68e96ac87fad0e0af43569a9ef790c6ef4a396fbe977bed76697c736e163420a",  # iron-mine mineral survey/corridor release
         "8f251412a1cfa3d6ea36c1bc85e7aee14aedb24430b38fd96e4e9b2088812256",  # inner-layer service fallback/opening freeze/early quarry release
         "c0681da0b681b026e7dba52bcb48a1338bb3f41fd78236bcad744e899e19b432",  # farm refusal blacklist, widened fertile search, woodcutter/curtain stall release
+        "e97a154becb6eb41a4aa90be5adef019db36d8e8b7d88c77fb2b832d558dfec1",  # cliff-ramp iron margin/wood deadband/pre-survey stone/tier2 orchard wall exclusion release
     }),
 }
 
