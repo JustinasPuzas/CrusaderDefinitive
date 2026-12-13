@@ -2,7 +2,8 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import shutil
 import socket
 import subprocess
@@ -10,8 +11,9 @@ from subprocess import run as run_viewer
 import sys
 import tempfile
 import time
+import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Tools.FrontierSnapshots import snapshot
@@ -95,12 +97,38 @@ class SnapshotTest(unittest.TestCase):
         write(self.lease, {"id": "test", "device": snapshot.DEVICE, "slot": snapshot.SLOT,
                            "host": socket.gethostname(), "expires": time.time() + 600})
         self.run_args = ["--data", self.data, "--reservation", self.lease]
-        for ctx in (patch.dict(os.environ, WINEPREFIX=str(self.root / "prefix")),
-                    patch.object(snapshot, "NATIVE_SHA256", sha(self.native)),
-                    patch.object(snapshot, "LOCK", self.root / "native-slot.lock"),
-                    patch.object(snapshot.subprocess, "run", side_effect=self.process)):
-            self.addCleanup(ctx.stop)
-            self.launch = ctx.start()
+        prefix = self.root / "prefix"
+        patches = [
+            patch.dict(os.environ, WINEPREFIX=str(prefix)),
+            patch.object(snapshot, "NATIVE_SHA256", sha(self.native)),
+            patch.object(snapshot, "LOCK", self.root / "native-slot.lock"),
+        ]
+        if os.name == "nt":
+            patches.append(patch.object(snapshot.subprocess, "run", side_effect=self.process))
+            for ctx in patches:
+                self.addCleanup(ctx.stop)
+                self.launch = ctx.start()
+        else:
+            dosdevices = prefix / "dosdevices"
+            dosdevices.mkdir(parents=True)
+            (dosdevices / "z:").symlink_to("/")
+            self.launch = MagicMock(side_effect=self.process)
+
+            def fake_popen(cmd, *, cwd, **kwargs):
+                self.launch(cmd, cwd=cwd, **kwargs)
+                proc = MagicMock()
+                proc.pid = 12345
+                proc.wait.return_value = 0
+                proc.poll.return_value = 0
+                return proc
+
+            patches.extend([
+                patch.object(snapshot, "_stop_wineserver"),
+                patch.object(snapshot.subprocess, "Popen", side_effect=fake_popen),
+            ])
+            for ctx in patches:
+                self.addCleanup(ctx.stop)
+                ctx.start()
 
     def process(self, cmd, *, cwd, **kwargs):
         request = json.loads((cwd / "request.json").read_text())
@@ -314,3 +342,464 @@ console.log(JSON.stringify(probe(html)));
         with self.assertRaisesRegex(ValueError, "clock"):
             self.resume()
         self.assertFalse((self.root / "results").exists())
+
+
+class LinuxReservationTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.lease = self.root / "lease.json"
+        self.lock = self.root / "native-slot.lock"
+        self.fake_fcntl = types.ModuleType("fcntl")
+        self.fake_fcntl.LOCK_EX = 2
+        self.fake_fcntl.LOCK_NB = 4
+        self.fake_fcntl.flock = MagicMock()
+
+    def write_lease(self, **overrides):
+        data = {
+            "id": "res-ge72-001",
+            "device": "MSI GE72",
+            "slot": "simulation",
+            "host": socket.gethostname(),
+            "expires": time.time() + 600,
+        }
+        data.update(overrides)
+        self.lease.write_text(json.dumps(data, allow_nan=True), encoding="utf-8")
+        return data
+
+    def test_linux_reserve_accepts_msi_ge72_and_hps_slots_with_flock(self):
+        for device, slot in (("MSI GE72", "simulation"), ("HPS", "verification")):
+            with self.subTest(device=device, slot=slot):
+                self.fake_fcntl.flock.reset_mock()
+                expected = self.write_lease(device=device, slot=slot)
+                with patch.object(snapshot.os, "name", "posix"), \
+                        patch.object(snapshot, "LOCK", self.lock), \
+                        patch.dict(sys.modules, {"fcntl": self.fake_fcntl}):
+                    with snapshot.reserve(self.lease) as active:
+                        self.assertEqual(active, expected)
+                self.fake_fcntl.flock.assert_called_once()
+                lock_file, flags = self.fake_fcntl.flock.call_args.args
+                self.assertEqual(Path(lock_file.name), self.lock)
+                self.assertEqual(flags, self.fake_fcntl.LOCK_EX | self.fake_fcntl.LOCK_NB)
+
+    def test_linux_reserve_rejects_invalid_device_slot_host_id_and_expiry(self):
+        cases = [
+            ("windows_slot_on_linux", {"device": "MSI PC", "slot": "live-match"}),
+            ("cross_paired_ge72", {"device": "MSI GE72", "slot": "verification"}),
+            ("cross_paired_hps", {"device": "HPS", "slot": "simulation"}),
+            ("unknown_device", {"device": "OtherBox", "slot": "simulation"}),
+            ("unknown_slot", {"device": "MSI GE72", "slot": "other"}),
+            ("wrong_host", {"host": "wrong-host-name"}),
+            ("empty_id", {"id": ""}),
+            ("blank_id", {"id": "   "}),
+            ("none_id", {"id": None}),
+            ("bool_id", {"id": True}),
+            ("expired_zero", {"expires": 0}),
+            ("expired_past", {"expires": time.time() - 10}),
+            ("nan_expiry", {"expires": float("nan")}),
+            ("pos_inf_expiry", {"expires": float("inf")}),
+            ("neg_inf_expiry", {"expires": float("-inf")}),
+            ("str_expiry", {"expires": "9999999999"}),
+            ("bool_expiry", {"expires": True}),
+        ]
+        with patch.object(snapshot.os, "name", "posix"), \
+                patch.object(snapshot, "LOCK", self.lock), \
+                patch.dict(sys.modules, {"fcntl": self.fake_fcntl}):
+            for label, changes in cases:
+                with self.subTest(case=label):
+                    self.fake_fcntl.flock.reset_mock()
+                    self.write_lease(**changes)
+                    with self.assertRaises(ValueError):
+                        with snapshot.reserve(self.lease):
+                            pass
+                    self.fake_fcntl.flock.assert_not_called()
+
+            for missing_key in ("id", "host", "device", "slot", "expires"):
+                with self.subTest(missing=missing_key):
+                    self.fake_fcntl.flock.reset_mock()
+                    payload = self.write_lease()
+                    del payload[missing_key]
+                    write(self.lease, payload)
+                    with self.assertRaises(ValueError):
+                        with snapshot.reserve(self.lease):
+                            pass
+                    self.fake_fcntl.flock.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows strict slot check")
+    def test_windows_reserve_rejects_linux_slots_and_preserves_msi_pc(self):
+        with patch.object(snapshot, "LOCK", self.lock):
+            for device, slot in (("MSI GE72", "simulation"), ("HPS", "verification")):
+                with self.subTest(device=device, slot=slot):
+                    self.write_lease(device=device, slot=slot)
+                    with self.assertRaises(ValueError):
+                        with snapshot.reserve(self.lease):
+                            pass
+            expected = self.write_lease(device="MSI PC", slot="live-match")
+            with snapshot.reserve(self.lease) as active:
+                self.assertEqual(active, expected)
+
+
+class LinuxWineRunTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        (self.work / "controller.exe").write_bytes(b"controller")
+        self.data = self.root / "install" / (GAME_NAME + "_Data")
+        self.data.mkdir(parents=True)
+        self.prefix = self.root / "prefix"
+        self.prefix.mkdir()
+        self.lease_path = self.root / "lease.json"
+        self.lease = {
+            "id": "res-ge72-run",
+            "device": "MSI GE72",
+            "slot": "simulation",
+            "host": socket.gethostname(),
+            "expires": time.time() + 600,
+        }
+        write(self.lease_path, self.lease)
+        self.args = types.SimpleNamespace(data=self.data, reservation=self.lease_path)
+        self.request = {"mode": "resume", "map": "Crater Lake", "tick": 100, "ticks": 20}
+
+    def _fake_proc(self, *, pid=43210, returncode=0, wait_side_effect=None, log_bytes=b""):
+        proc = MagicMock()
+        proc.pid = pid
+        if wait_side_effect is not None:
+            proc.wait.side_effect = wait_side_effect
+            proc.poll.return_value = None
+        else:
+            proc.wait.return_value = returncode
+            proc.poll.return_value = returncode
+
+        def factory(cmd, *, cwd, env, stdout, **kwargs):
+            if log_bytes:
+                stdout.write(log_bytes)
+                stdout.flush()
+            return proc
+
+        return proc, factory
+
+    def _realpath_for_prefix(self, target="/", prefix=None):
+        expected = posixpath.join(str(self.prefix if prefix is None else prefix), "dosdevices", "z:")
+        real_realpath = os.path.realpath
+
+        def fake_realpath(path, **kwargs):
+            if os.fspath(path) == expected:
+                return target
+            return real_realpath(path, **kwargs)
+
+        return fake_realpath
+
+    def test_linux_run_hardens_wine_env_temp_paths_and_session(self):
+        _, factory = self._fake_proc(returncode=0)
+        dirty_env = {
+            "WINEPREFIX": str(self.prefix),
+            "DISPLAY": ":99",
+            "WAYLAND_DISPLAY": "wayland-0",
+            "WINEDEBUG": "warn+all",
+            "WINEDLLOVERRIDES": "legacy=b",
+            "TEMP": "/tmp",
+            "TMP": "/var/tmp",
+            "FRONTIER_REPLAY_DIR": "shared",
+            "CAPTAIN_ADVISER_DIR": "/tmp/adviser",
+        }
+        with patch.object(snapshot.os, "name", "posix"), \
+                patch.dict(os.environ, dirty_env, clear=True), \
+                patch.object(snapshot.os.path, "realpath", side_effect=self._realpath_for_prefix("/")) as realpath, \
+                patch.object(snapshot.os.path, "isfile", side_effect=lambda p: p == "/usr/lib/wine/wine64"), \
+                patch.object(snapshot.os, "access", side_effect=lambda p, mode: p == "/usr/lib/wine/wine64"), \
+                patch.object(snapshot.subprocess, "Popen", side_effect=factory) as popen, \
+                patch.object(snapshot.subprocess, "run") as ws_run:
+            elapsed = snapshot.run(self.work, self.args, self.request, self.lease)
+
+        self.assertGreaterEqual(elapsed, 0.0)
+        ws_run.assert_not_called()
+        expected_z = posixpath.join(str(self.prefix), "dosdevices", "z:")
+        self.assertEqual(realpath.call_args_list[0].args, (expected_z,))
+        popen.assert_called_once()
+        cmd = popen.call_args.args[0]
+        kwargs = popen.call_args.kwargs
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertEqual(kwargs["cwd"], self.work)
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
+        self.assertEqual(cmd[0], "/usr/lib/wine/wine64")
+        self.assertEqual(cmd[1], str(self.work / "controller.exe"))
+        self.assertTrue(cmd[2].startswith("Z:\\"))
+        self.assertTrue(cmd[2].endswith("\\" + GAME_NAME + "_Data"))
+        self.assertNotIn("/", cmd[2])
+
+        env = kwargs["env"]
+        self.assertEqual(env["DISPLAY"], "")
+        self.assertEqual(env["WAYLAND_DISPLAY"], "")
+        self.assertEqual(env["WINEDEBUG"], "-all")
+        self.assertEqual(env["WINEDLLOVERRIDES"], "zlib1=n;mshtml=;winemenubuilder.exe=d")
+        self.assertEqual(env["WINELOADER"], "/usr/lib/wine/wine64")
+        self.assertEqual(env["WINEPREFIX"], str(self.prefix))
+        self.assertEqual(env["FRONTIER_TEAM_RULES"], "default=local")
+        self.assertEqual(env["FRONTIER_REPLAY_DIR"], "off")
+        self.assertNotIn("CAPTAIN_ADVISER_DIR", env)
+        self.assertTrue((self.work / "tmp").is_dir())
+        self.assertEqual(env["TEMP"], env["TMP"])
+        self.assertTrue(env["TEMP"].startswith("Z:\\"))
+        self.assertNotIn("/", env["TEMP"])
+        self.assertTrue(env["TEMP"].endswith(f"\\{self.work.name}\\tmp"))
+
+    def test_linux_run_wineloader_resolution_and_override(self):
+        cases = [
+            (
+                "explicit_override",
+                {"WINEPREFIX": str(self.prefix), "WINELOADER": "/opt/custom/wine64"},
+                True,
+                {"wine64": "/usr/bin/wine64", "wine": "/usr/bin/wine"},
+                "/opt/custom/wine64",
+                "/opt/custom/wine64",
+            ),
+            (
+                "default_usr_lib_wine64",
+                {"WINEPREFIX": str(self.prefix)},
+                True,
+                {"wine64": "/usr/bin/wine64", "wine": "/usr/bin/wine"},
+                "/usr/lib/wine/wine64",
+                "/usr/lib/wine/wine64",
+            ),
+            (
+                "fallback_which_wine64",
+                {"WINEPREFIX": str(self.prefix)},
+                False,
+                {"wine64": "/usr/bin/wine64", "wine": "/usr/bin/wine"},
+                "/usr/bin/wine64",
+                "/usr/bin/wine64",
+            ),
+            (
+                "fallback_which_wine",
+                {"WINEPREFIX": str(self.prefix)},
+                False,
+                {"wine64": None, "wine": "/usr/bin/wine"},
+                "/usr/bin/wine",
+                "/usr/bin/wine",
+            ),
+            (
+                "fallback_bare_wine",
+                {"WINEPREFIX": str(self.prefix), "WINELOADER": "   "},
+                False,
+                {"wine64": None, "wine": None},
+                "wine",
+                None,
+            ),
+        ]
+        for label, base_env, has_default, which_map, expected_cmd0, expected_env_loader in cases:
+            with self.subTest(case=label):
+                _, factory = self._fake_proc(returncode=0)
+                with patch.object(snapshot.os, "name", "posix"), \
+                        patch.dict(os.environ, base_env, clear=True), \
+                        patch.object(snapshot.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
+                        patch.object(snapshot.os.path, "isfile",
+                                     side_effect=lambda p: has_default and p == "/usr/lib/wine/wine64"), \
+                        patch.object(snapshot.os, "access",
+                                     side_effect=lambda p, mode: has_default and p == "/usr/lib/wine/wine64"), \
+                        patch.object(snapshot.shutil, "which", side_effect=lambda name: which_map.get(name)), \
+                        patch.object(snapshot.subprocess, "Popen", side_effect=factory) as popen:
+                    snapshot.run(self.work, self.args, self.request, self.lease)
+                self.assertEqual(popen.call_args.args[0][0], expected_cmd0)
+                self.assertEqual(popen.call_args.kwargs["env"].get("WINELOADER"), expected_env_loader)
+
+    def test_linux_run_rejects_missing_wineprefix_or_invalid_z_drive(self):
+        with patch.object(snapshot.os, "name", "posix"), \
+                patch.object(snapshot.subprocess, "Popen") as popen:
+            for label, bad_env in (("unset", {}), ("blank", {"WINEPREFIX": "   "})):
+                with self.subTest(wineprefix=label), patch.dict(os.environ, bad_env, clear=True):
+                    with self.assertRaisesRegex(ValueError, "WINEPREFIX"):
+                        snapshot.run(self.work, self.args, self.request, self.lease)
+
+            for label, realpath_effect in (
+                ("missing_z", self._realpath_for_prefix(posixpath.join(str(self.prefix), "dosdevices", "z:"))),
+                ("wrong_target", self._realpath_for_prefix("/home/user")),
+                ("oserror", OSError("permission denied")),
+            ):
+                with self.subTest(z_drive=label), \
+                        patch.dict(os.environ, {"WINEPREFIX": str(self.prefix)}, clear=True), \
+                        patch.object(snapshot.os.path, "realpath", side_effect=realpath_effect):
+                    with self.assertRaisesRegex(ValueError, "dosdevices/z:"):
+                        snapshot.run(self.work, self.args, self.request, self.lease)
+            popen.assert_not_called()
+
+    def test_linux_run_timeout_terminates_process_group_and_stops_wineserver(self):
+        sigterm = getattr(snapshot.signal, "SIGTERM", 15)
+        sigkill = getattr(snapshot.signal, "SIGKILL", 9)
+
+        def stubborn_wait(timeout=None):
+            raise subprocess.TimeoutExpired(["/usr/lib/wine/wine64"], timeout)
+
+        proc, factory = self._fake_proc(pid=43210, wait_side_effect=stubborn_wait, log_bytes=b"hung in wine\n")
+        exec_paths = {"/usr/lib/wine/wine64", "/usr/lib/wine/wineserver64"}
+        with patch.object(snapshot.os, "name", "posix"), \
+                patch.dict(os.environ, {"WINEPREFIX": str(self.prefix), "PATH": "/usr/bin"}, clear=True), \
+                patch.object(snapshot.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
+                patch.object(snapshot.os.path, "isfile", side_effect=lambda p: p in exec_paths), \
+                patch.object(snapshot.os, "access", side_effect=lambda p, mode: p in exec_paths), \
+                patch.object(snapshot.os, "killpg", create=True) as killpg, \
+                patch.object(snapshot.signal, "SIGKILL", sigkill, create=True), \
+                patch.object(snapshot.subprocess, "Popen", side_effect=factory), \
+                patch.object(snapshot.subprocess, "run") as ws_run:
+            with self.assertRaisesRegex(ValueError, r"Failed native resume[\s\S]*hung in wine"):
+                snapshot.run(self.work, self.args, self.request, self.lease)
+
+        signals_sent = [call.args for call in killpg.call_args_list]
+        self.assertIn((43210, sigterm), signals_sent)
+        self.assertIn((43210, sigkill), signals_sent)
+        self.assertLess(signals_sent.index((43210, sigterm)), signals_sent.index((43210, sigkill)))
+        proc.kill.assert_called_once()
+        ws_run.assert_called_once()
+        self.assertEqual(ws_run.call_args.args[0], ["/usr/lib/wine/wineserver64", "-k"])
+        ws_env = ws_run.call_args.kwargs["env"]
+        self.assertEqual(ws_env["WINEPREFIX"], str(self.prefix))
+        self.assertEqual(ws_env["DISPLAY"], "")
+        self.assertEqual(ws_env["WAYLAND_DISPLAY"], "")
+        self.assertEqual(ws_env["WINEDEBUG"], "-all")
+        self.assertFalse(ws_run.call_args.kwargs["check"])
+
+    def test_linux_run_nonzero_failure_cleans_up_group_and_honors_wineserver_override(self):
+        sigterm = getattr(snapshot.signal, "SIGTERM", 15)
+        sigkill = getattr(snapshot.signal, "SIGKILL", 9)
+        _, factory = self._fake_proc(pid=54321, returncode=1, log_bytes=b"controller crash\n")
+
+        def group_exits_on_term(pid, sig):
+            if sig == 0:
+                raise ProcessLookupError
+
+        with patch.object(snapshot.os, "name", "posix"), \
+                patch.dict(os.environ, {
+                    "WINEPREFIX": str(self.prefix),
+                    "WINESERVER": "/opt/wine/bin/wineserver64",
+                }, clear=True), \
+                patch.object(snapshot.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
+                patch.object(snapshot.os.path, "isfile", side_effect=lambda p: p == "/usr/lib/wine/wine64"), \
+                patch.object(snapshot.os, "access", side_effect=lambda p, mode: p == "/usr/lib/wine/wine64"), \
+                patch.object(snapshot.os, "killpg", side_effect=group_exits_on_term, create=True) as killpg, \
+                patch.object(snapshot.signal, "SIGKILL", sigkill, create=True), \
+                patch.object(snapshot.subprocess, "Popen", side_effect=factory), \
+                patch.object(snapshot.subprocess, "run", side_effect=OSError("wineserver gone")) as ws_run:
+            with self.assertRaisesRegex(ValueError, r"Failed native resume[\s\S]*controller crash"):
+                snapshot.run(self.work, self.args, self.request, self.lease)
+
+        signals_sent = [call.args for call in killpg.call_args_list]
+        self.assertIn((54321, sigterm), signals_sent)
+        self.assertNotIn((54321, sigkill), signals_sent)
+        ws_run.assert_called_once()
+        self.assertEqual(ws_run.call_args.args[0], ["/opt/wine/bin/wineserver64", "-k"])
+        self.assertEqual(ws_run.call_args.kwargs["env"]["WINEPREFIX"], str(self.prefix))
+
+    def test_linux_ge72_capture_and_sweep_stamp_device_and_slot_in_outputs(self):
+        for name in ["Plugins/x86_64/CrusaderDE.dll", "StreamingAssets/Maps/Crater Lake.map",
+                     *["Managed/" + name + ".dll" for name in snapshot.MANAGED]]:
+            path = self.data / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        build = self.root / "build"
+        build.mkdir()
+        (build / "controller.exe").write_bytes(b"controller")
+        write(build / "controller.json", {
+            "version": 1,
+            "exe": sha(build / "controller.exe"),
+            "sources": {"Match.cs": "f" * 64},
+        })
+        frozen = self.root / "frozen"
+        out = self.root / "results"
+        fake_fcntl = types.ModuleType("fcntl")
+        fake_fcntl.LOCK_EX = 2
+        fake_fcntl.LOCK_NB = 4
+        fake_fcntl.flock = MagicMock()
+
+        def simulate_wine(cmd, *, cwd, env, stdout, **kwargs):
+            request = json.loads((cwd / "request.json").read_text(encoding="utf-8"))
+            if request["mode"] == "capture":
+                (cwd / "game.msv").write_bytes(b"native save")
+                write(cwd / "state.json", {
+                    "tick": 100, "clock": 101, "mapSize": 400,
+                    "units": [{"Serial": 7, "Type": 55, "Owner": 1}],
+                    "keeps": [{"Id": 2, "Owner": 1}],
+                })
+            else:
+                frame = dict(tick=120, nativeTick=121, gold=200, food=40, population=12,
+                             troops=[[1, 55], [1, 23], [2, 55]], buildings=[[1], [1], [2]])
+                scores = [dict(seat=1, alive=True, winner=1, recruits=4, buildingsLost=0),
+                          dict(seat=2, alive=False, winner=0, recruits=1, buildingsLost=1)]
+                write(cwd / "diagnostic.json", dict(
+                    tick=120, nativeTick=121, outcome="victorious",
+                    frames=[dict(frame, tick=101, nativeTick=102), frame],
+                    scores=scores, events=[],
+                ))
+            proc = MagicMock()
+            proc.pid = 7777
+            proc.wait.return_value = 0
+            proc.poll.return_value = 0
+            return proc
+
+        with patch.object(snapshot.os, "name", "posix"), \
+                patch.object(snapshot, "Path", type(self.root)), \
+                patch.object(snapshot, "NATIVE_SHA256", sha(self.data / "Plugins/x86_64/CrusaderDE.dll")), \
+                patch.object(snapshot, "LOCK", self.root / "native-slot.lock"), \
+                patch.dict(sys.modules, {"fcntl": fake_fcntl}), \
+                patch.dict(os.environ, {"WINEPREFIX": str(self.prefix)}, clear=True), \
+                patch.object(snapshot.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
+                patch.object(snapshot.os.path, "isfile", side_effect=lambda p: p == "/usr/lib/wine/wine64"), \
+                patch.object(snapshot.os, "access", side_effect=lambda p, mode: p == "/usr/lib/wine/wine64"), \
+                patch.object(snapshot.subprocess, "Popen", side_effect=simulate_wine):
+            snapshot.main([
+                "capture", "--data", str(self.data), "--reservation", str(self.lease_path),
+                "--out", str(frozen), "--tick", "100", "--map", "Crater Lake",
+                "--build", str(build), "--build-sha256", sha(build / "controller.json"),
+            ])
+            pin = sha(frozen / "manifest.json")
+            snapshot.main([
+                "resume", "--data", str(self.data), "--reservation", str(self.lease_path),
+                "--snapshot", str(frozen), "--sha256", pin, "--out", str(out), "--ticks", "20",
+            ])
+
+        manifest = json.loads((frozen / "manifest.json").read_text(encoding="utf-8"))
+        comparison = json.loads((out / "comparison.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["device"], "MSI GE72")
+        self.assertEqual(comparison["device"], "MSI GE72")
+        self.assertEqual(comparison["slot"], "simulation")
+        self.assertEqual(comparison["host"], socket.gethostname())
+
+    def test_linux_run_maps_posix_prefix_and_data_paths_to_z_drive(self):
+        posix_prefix = "/home/ge72/.local/share/crushader-verification/prefix-snapshot"
+        posix_data = PurePosixPath("/srv/crusader/" + GAME_NAME + "_Data")
+        args = types.SimpleNamespace(data=posix_data, reservation=self.lease_path)
+        _, factory = self._fake_proc(returncode=0)
+        with patch.object(snapshot.os, "name", "posix"), \
+                patch.dict(os.environ, {"WINEPREFIX": posix_prefix}, clear=True), \
+                patch.object(snapshot.os.path, "realpath",
+                             side_effect=self._realpath_for_prefix("/", prefix=posix_prefix)) as realpath, \
+                patch.object(snapshot.os.path, "isfile", side_effect=lambda p: p == "/usr/lib/wine/wine64"), \
+                patch.object(snapshot.os, "access", side_effect=lambda p, mode: p == "/usr/lib/wine/wine64"), \
+                patch.object(snapshot.subprocess, "Popen", side_effect=factory) as popen:
+            snapshot.run(self.work, args, self.request, self.lease)
+
+        self.assertEqual(realpath.call_args_list[0].args, (posix_prefix + "/dosdevices/z:",))
+        self.assertEqual(popen.call_args.args[0][2], "Z:\\srv\\crusader\\" + GAME_NAME + "_Data")
+
+    @unittest.skipUnless(os.name == "nt", "Windows byte-for-byte behavior check")
+    def test_windows_run_preserves_subprocess_run_and_environment(self):
+        win_lease = dict(self.lease, device="MSI PC", slot="live-match")
+        write(self.lease_path, win_lease)
+        with patch.dict(os.environ, {"TEMP": r"D:\tmp", "TMP": r"D:\tmp", "FRONTIER_EXTRA": "drop"}, clear=True), \
+                patch.object(snapshot.subprocess, "run") as run_mock, \
+                patch.object(snapshot.subprocess, "Popen") as popen_mock:
+            snapshot.run(self.work, self.args, self.request, win_lease)
+        popen_mock.assert_not_called()
+        run_mock.assert_called_once()
+        cmd = run_mock.call_args.args[0]
+        kwargs = run_mock.call_args.kwargs
+        self.assertEqual(cmd, [str(self.work / "controller.exe"), str(self.data)])
+        self.assertNotIn("start_new_session", kwargs)
+        self.assertEqual(kwargs["env"]["TEMP"], r"D:\tmp")
+        self.assertEqual(kwargs["env"]["TMP"], r"D:\tmp")
+        self.assertNotIn("WAYLAND_DISPLAY", kwargs["env"])
+        self.assertNotIn("FRONTIER_EXTRA", kwargs["env"])
+        self.assertFalse((self.work / "tmp").exists())
