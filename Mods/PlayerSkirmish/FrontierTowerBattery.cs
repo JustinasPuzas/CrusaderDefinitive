@@ -6,9 +6,6 @@ using E = EngineInterface;
 
 public sealed unsafe partial class Captain
 {
-    private const int MountedBallista=(int)Enums.eChimps.CHIMP_TYPE_BALLISTA;
-    private const int FieldCatapult=(int)Enums.eChimps.CHIMP_TYPE_CATAPULT;
-    private const int FieldTrebuchet=(int)Enums.eChimps.CHIMP_TYPE_TREBUCHET;
     private readonly Dictionary<int,int> mountRetry=new Dictionary<int,int>();
     private readonly Dictionary<uint,int> batteryCrewReview=new Dictionary<uint,int>();
     private readonly Dictionary<uint,uint> batteryTargets=new Dictionary<uint,uint>();
@@ -22,7 +19,7 @@ public sealed unsafe partial class Captain
 
     private static bool SupportsBallista(Building tower)
     {
-        return tower.Type==(int)Enums.eStructs.STRUCT_TOWER4 || tower.Type==(int)Enums.eStructs.STRUCT_TOWER5;
+        return tower.Type==SquareTower || tower.Type==RoundTower;
     }
 
     private static int BatteryPriority(Soldier unit)
@@ -54,7 +51,7 @@ public sealed unsafe partial class Captain
                 if(enemyGun==null)continue;
                 siegeCrew=new[]{piece.Id};siegeX=enemyGun.X;siegeY=enemyGun.Y;placementTick=tick;
                 siegeBuild=Enums.GameActionCommand.Troops_AttackHere;
-                siegeRecharge=hud->resources[(int)Enums.Goods.STORED_STONE_BLOCKS]>=10 && tick>=nextAmmoCheck;
+                siegeRecharge=hud->resources[GoodStone]>=10 && tick>=nextAmmoCheck;
                 Log(tick,"Defensive field bombardment at "+siegeX+","+siegeY+"; target "+enemyGun.Serial+" health "+enemyGun.Health+".");
                 AdvanceSiegePlacement(tick,hud);siegeFireReview[piece.Serial]=tick+1800;return true;
             }
@@ -66,11 +63,11 @@ public sealed unsafe partial class Captain
             if(observedMounts.Add(gun.Serial))Log(tick,"Mounted tower ballista confirmed at "+gun.X+","+gun.Y+".");
             if(peaceActive)continue;
             int retry;
-            int atGun=ours.Count(u=>u.Type==30 && u.Distance(gun.X,gun.Y)<=2 &&
+            int atGun=ours.Count(u=>u.Type==Engineer && u.Distance(gun.X,gun.Y)<=2 &&
                 assignedTowerCrew.ContainsKey(u.Serial) && assignedTowerCrew[u.Serial]==gun.Serial);
             if(atGun>=2 && mannedMounts.Add(gun.Serial))Log(tick,"Two engineers reached the tower ballista at "+gun.X+","+gun.Y+".");
             if(atGun<2 && (!batteryCrewReview.TryGetValue(gun.Serial,out retry) || tick>=retry)) {
-                var crew=ours.Where(u=>u.Type==30 && EngineerAvailable(u,tick) && u.Distance(gun.X,gun.Y)<=70 &&
+                var crew=ours.Where(u=>u.Type==Engineer && EngineerAvailable(u,tick) && u.Distance(gun.X,gun.Y)<=70 &&
                         !guns.Any(other=>assignedTowerCrew.ContainsKey(u.Serial) && assignedTowerCrew[u.Serial]==other.Serial && u.Distance(other.X,other.Y)<=2) && (!assignedTowerCrew.ContainsKey(u.Serial) ||
                         assignedTowerCrew[u.Serial]==gun.Serial || guns.All(other=>other.Serial!=assignedTowerCrew[u.Serial])))
                     .OrderBy(u=>u.Distance(gun.X,gun.Y)).ThenBy(u=>u.Serial).Take(2-atGun).ToList();
@@ -122,11 +119,10 @@ public sealed unsafe partial class Captain
         if(hud->gold<130 || hud->total_food<15)return false;
         foreach(var tower in towers) {
             int x=tower.X+3,y=tower.Y+3,retry;
-            if(guns.Any(u=>u.X==x && u.Y==y) || ours.Any(u=>u.Type==(int)Enums.eChimps.CHIMP_TYPE_MANGONEL && u.X==x && u.Y==y) ||
+            if(guns.Any(u=>u.X==x && u.Y==y) || ours.Any(u=>u.Type==Mangonel && u.X==x && u.Y==y) ||
                 mountRetry.TryGetValue(tower.Id,out retry) && tick<retry || Terrain(x,y).structure_layer!=tower.Id)continue;
             LogEstateOrder(tick,hud,"tower battery",(int)Enums.eMappers.MAPPER_BALLISTA,x,y,"artillery mount on tower "+tower.Id);
-            E.DLL_StartMapAction((int)Enums.eMappers.MAPPER_BALLISTA);
-            E.DLL_MapAction((int)Enums.eMappers.MAPPER_BALLISTA,x,y,0,seat,true,false,1);
+            playerOrders.PlaceMapTool(Enums.eMappers.MAPPER_BALLISTA,x,y);
             mountRetry[tower.Id]=tick+1200;
             return true;
         }

@@ -56,11 +56,27 @@ namespace Crusader.Game
         }
     }
 
+    internal interface INativeOrderSink
+    {
+        int GameAction(int action, int structureId, int value, int value2);
+        int StartMapAction(int mapper);
+        int MapAction(int mapper, int x, int y, int brushSize, int playerId, bool inGameNotMapEditor, bool constructingOnly, int mouseState);
+        void SetAppMode(int appMode, int appSubMode);
+    }
+
     // Create one for the seat the engine registered as local on this replica.
     // The caller checks lobby and HUD restrictions before submitting a request.
     public sealed class PlayerOrders
     {
+        private const int AllyOrderDefendKeep = 11;
+        private const int MaxAllyAttackSlot = 6;
+        private const int MaxRationLevel = 4;
+        private const int MaxTaxRate = 11;
+        private const int MaxMapMouseState = 3;
+        private static readonly HashSet<int> ValidMappers = BuildValidMappers();
+
         public readonly int LocalSeat;
+        private readonly INativeOrderSink sink;
         // Optional passive observer. Native commands are submitted exactly once.
         internal Action<Enums.Goods,bool> TradeSubmitted;
 
@@ -71,6 +87,107 @@ namespace Crusader.Game
             LocalSeat = localSeat;
         }
 
+        internal PlayerOrders(int localSeat, INativeOrderSink sink)
+        {
+            GameWorld.CheckSeat(localSeat);
+            if (sink == null) throw new ArgumentNullException("sink");
+            LocalSeat = localSeat;
+            this.sink = sink;
+        }
+
+        private int DispatchGameAction(Enums.GameActionCommand command, int structureId, int value, int value2)
+        {
+            return sink != null ? sink.GameAction((int)command, structureId, value, value2)
+                : E.DLL_GameAction((int)command, structureId, value, value2);
+        }
+
+        private int DispatchStartMapAction(Mapper mapper)
+        {
+            return sink != null ? sink.StartMapAction((int)mapper) : E.DLL_StartMapAction((int)mapper);
+        }
+
+        private int DispatchMapAction(Mapper mapper, int x, int y, bool constructingOnly, int mouseState)
+        {
+            return sink != null ? sink.MapAction((int)mapper, x, y, 0, LocalSeat, true, constructingOnly, mouseState)
+                : E.DLL_MapAction((int)mapper, x, y, 0, LocalSeat, true, constructingOnly, mouseState);
+        }
+
+        private void DispatchAppMode(Enums.AppModes appMode, int subMode)
+        {
+            if (sink != null) sink.SetAppMode((int)appMode, subMode);
+            else E.DLL_SetAppMode((int)appMode, subMode);
+        }
+
+        private static bool IsValidBuildingSlot(int slot)
+        {
+            return slot >= 1 && slot < Battlefield.MaxBuildingSlots;
+        }
+
+        private static bool IsKeepStructure(int type)
+        {
+            return type >= (int)Structure.STRUCT_KEEP_ONE && type <= (int)Structure.STRUCT_KEEP_FIVE;
+        }
+
+        private static bool IsSiegeBuildCommand(Enums.GameActionCommand command)
+        {
+            return command == Enums.GameActionCommand.EngBuild_Catapult ||
+                command == Enums.GameActionCommand.EngBuild_Trebuchet ||
+                command == Enums.GameActionCommand.EngBuild_SiegeTower ||
+                command == Enums.GameActionCommand.EngBuild_Shield ||
+                command == Enums.GameActionCommand.EngBuild_BatteringRam ||
+                command == Enums.GameActionCommand.EngBuild_ArabBallista;
+        }
+
+        private static bool IsStance(Mapper stance)
+        {
+            return stance == Mapper.MAPPER_STANCE_STAND ||
+                stance == Mapper.MAPPER_STANCE_DEFENSIVE ||
+                stance == Mapper.MAPPER_STANCE_AGGRESSIVE;
+        }
+
+        private static bool IsCraftedWeapon(Enums.Goods weapon)
+        {
+            return weapon >= Enums.Goods.STORED_BOWS && weapon <= Enums.Goods.STORED_METAL_ARMOUR;
+        }
+
+        private static HashSet<int> BuildValidMappers()
+        {
+            var mappers = new HashSet<int>();
+            foreach (Mapper value in Enum.GetValues(typeof(Mapper)))
+                if (value > Mapper.MAPPER_NULL && value < Mapper.END_OF_MAPPERS)
+                    mappers.Add((int)value);
+            return mappers;
+        }
+
+        public static bool IsValidMapper(Mapper mapper)
+        {
+            return ValidMappers.Contains((int)mapper);
+        }
+
+        private static void CheckMapper(Mapper mapper)
+        {
+            if (!IsValidMapper(mapper))
+                throw new ArgumentOutOfRangeException("mapper");
+        }
+
+        private static void CheckCoordinates(int x, int y)
+        {
+            if (!GameWorld.ContainsCoordinate(x, y)) throw new ArgumentOutOfRangeException("coordinates");
+        }
+
+        private static void CheckGoods(Enums.Goods goods)
+        {
+            if (goods <= Enums.Goods.STORED_NULL || goods >= Enums.Goods.Count)
+                throw new ArgumentOutOfRangeException("goods");
+        }
+
+        private void CheckOtherSeat(int seat, string paramName)
+        {
+            GameWorld.CheckSeat(seat);
+            if (seat == LocalSeat)
+                throw new ArgumentException("Seat must differ from the local seat.", paramName);
+        }
+
         public void Build(BuildOption building, int x, int y)
         {
             RequestBuild(building, x, y);
@@ -79,9 +196,30 @@ namespace Crusader.Game
         internal int RequestBuild(BuildOption building, int x, int y)
         {
             if (building == null) throw new ArgumentNullException("building");
-            if (!GameWorld.ContainsCoordinate(x, y)) throw new ArgumentOutOfRangeException("coordinates");
-            E.DLL_StartMapAction((int)building.Mapper);
-            return E.DLL_MapAction((int)building.Mapper, x, y, 0, LocalSeat, true, false, 1);
+            return PlaceMapTool(building.Mapper, x, y);
+        }
+
+        public void BeginMapTool(Mapper mapper)
+        {
+            CheckMapper(mapper);
+            DispatchStartMapAction(mapper);
+        }
+
+        public int StepMapTool(Mapper mapper, int x, int y, int mouseState, bool constructingOnly = false)
+        {
+            CheckMapper(mapper);
+            CheckCoordinates(x, y);
+            if (mouseState < 0 || mouseState > MaxMapMouseState)
+                throw new ArgumentOutOfRangeException("mouseState");
+            return DispatchMapAction(mapper, x, y, constructingOnly, mouseState);
+        }
+
+        public int PlaceMapTool(Mapper mapper, int x, int y)
+        {
+            CheckMapper(mapper);
+            CheckCoordinates(x, y);
+            DispatchStartMapAction(mapper);
+            return DispatchMapAction(mapper, x, y, false, 1);
         }
 
         // Recruitable troop families accepted by GameActionCommand.MakeTroop:
@@ -92,8 +230,9 @@ namespace Crusader.Game
         // engineer siege piece via GameActionCommand.EngBuild_ArabBallista + MAPPER_ARAB_BALLISTA, not MakeTroop.
         public static bool IsRecruitable(Enums.eChimps troop)
         {
-            int id = (int)troop;
-            return (id >= 22 && id <= 31) || (id >= 70 && id <= 76) || (id >= 78 && id <= 85);
+            return troop >= Enums.eChimps.CHIMP_TYPE_ARCHER && troop <= Enums.eChimps.CHIMP_TYPE_MINER1 ||
+                troop >= Enums.eChimps.CHIMP_TYPE_ARAB_BOW && troop <= Enums.eChimps.CHIMP_TYPE_ARAB_GRENADIER ||
+                troop >= Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER && troop <= Enums.eChimps.CHIMP_TYPE_BEDOUIN_DEMOLISHER;
         }
 
         public void Recruit(Enums.eChimps troop, int count)
@@ -101,50 +240,140 @@ namespace Crusader.Game
             if (count != 1 && count != 5 && count != 1000) throw new ArgumentOutOfRangeException("count");
             if (!IsRecruitable(troop))
                 throw new ArgumentOutOfRangeException("troop");
-            E.DLL_GameAction((int)Enums.GameActionCommand.MakeTroop, count, (int)troop, 0);
+            DispatchGameAction(Enums.GameActionCommand.MakeTroop, count, (int)troop, 0);
         }
 
         public void Buy(Enums.Goods goods) { Trade(Enums.GameActionCommand.BuyGoods, goods); }
         public void Sell(Enums.Goods goods) { Trade(Enums.GameActionCommand.SellGoods, goods); }
 
+        public void SendAllyGoods(int allySeat, Enums.Goods goods, int amount)
+        {
+            CheckOtherSeat(allySeat, "allySeat");
+            CheckGoods(goods);
+            if (amount <= 0) throw new ArgumentOutOfRangeException("amount");
+            DispatchGameAction(Enums.GameActionCommand.Ally_SendGoods, allySeat, (int)goods, amount);
+        }
+
+        public void RequestAllyGoods(int allySeat, Enums.Goods goods, int amount)
+        {
+            CheckOtherSeat(allySeat, "allySeat");
+            CheckGoods(goods);
+            if (amount <= 0) throw new ArgumentOutOfRangeException("amount");
+            DispatchGameAction(Enums.GameActionCommand.Ally_RequestGoods, allySeat, (int)goods, amount);
+        }
+
+        public void RequestAllyDefense(int allySeat)
+        {
+            CheckOtherSeat(allySeat, "allySeat");
+            DispatchGameAction(Enums.GameActionCommand.Ally_Orders, AllyOrderDefendKeep, allySeat, 0);
+        }
+
+        public void RequestAllyAttack(int allySeat, int targetSeat, int targetOrderSlot)
+        {
+            CheckOtherSeat(allySeat, "allySeat");
+            CheckOtherSeat(targetSeat, "targetSeat");
+            if (targetSeat == allySeat)
+                throw new ArgumentException("Target seat must differ from ally seat.", "targetSeat");
+            if (targetOrderSlot < 1 || targetOrderSlot > MaxAllyAttackSlot)
+                throw new ArgumentOutOfRangeException("targetOrderSlot");
+            DispatchGameAction(Enums.GameActionCommand.Ally_Orders, targetOrderSlot, allySeat, targetSeat);
+        }
+
         public void SetGateOpen(Building gate,bool open)
         {
-            if(gate==null || gate.Owner!=LocalSeat || !TeamEnclosure.Gate(gate.Type) || gate.Id<1 || gate.Id>=4000)
+            if(gate==null || gate.Owner!=LocalSeat || !TeamEnclosure.Gate(gate.Type) || !IsValidBuildingSlot(gate.Id))
                 throw new ArgumentException("Expected a gatehouse owned by the local seat.","gate");
             var state=open?Enums.GameActionValues.OPEN_GATE:Enums.GameActionValues.CLOSE_GATE;
-            E.DLL_GameAction((int)Enums.GameActionCommand.GateHouseState,gate.Id,(int)state,0);
+            DispatchGameAction(Enums.GameActionCommand.GateHouseState,gate.Id,(int)state,0);
         }
 
         private void Trade(Enums.GameActionCommand action, Enums.Goods goods)
         {
-            if ((int)goods <= 0 || (int)goods >= (int)Enums.Goods.Count) throw new ArgumentOutOfRangeException("goods");
-            E.DLL_GameAction((int)action, 0, (int)goods, 0);
+            CheckGoods(goods);
+            DispatchGameAction(action, 0, (int)goods, 0);
             if (TradeSubmitted != null) TradeSubmitted(goods, action == Enums.GameActionCommand.BuyGoods);
         }
 
         private void CheckKeep(Building keep)
         {
-            if (keep == null || keep.Owner != LocalSeat || keep.Type < 40 || keep.Type > 44 ||
-                keep.Id < 1 || keep.Id >= 4000) throw new ArgumentException("Expected a keep owned by the local seat.", "keep");
+            if (keep == null || keep.Owner != LocalSeat || !IsKeepStructure(keep.Type) ||
+                !IsValidBuildingSlot(keep.Id)) throw new ArgumentException("Expected a keep owned by the local seat.", "keep");
+        }
+
+        public void OpenBuilding(Structure structureType, Enums.InBuildingModes mode)
+        {
+            if (structureType <= Structure.STRUCT_NULL || !Enum.IsDefined(typeof(Structure), structureType))
+                throw new ArgumentOutOfRangeException("structureType");
+            if (mode <= Enums.InBuildingModes.INSIDE_NULL || !Enum.IsDefined(typeof(Enums.InBuildingModes), mode))
+                throw new ArgumentOutOfRangeException("mode");
+            DispatchGameAction(Enums.GameActionCommand.SelectBuildingType, (int)structureType, 0, 0);
+            DispatchAppMode(Enums.AppModes.APP_MODE_IN_BUILDING, (int)mode);
+        }
+
+        public void CloseBuilding()
+        {
+            DispatchAppMode(Enums.AppModes.APP_MODE_MAIN_GAME, 0);
         }
 
         public void OpenKeep(Building keep)
         {
             CheckKeep(keep);
-            E.DLL_GameAction((int)Enums.GameActionCommand.SelectBuildingType, keep.Type, 0, 0);
-            E.DLL_SetAppMode((int)Enums.AppModes.APP_MODE_IN_BUILDING, (int)Enums.InBuildingModes.INSIDE_KEEP);
+            OpenBuilding((Structure)keep.Type, Enums.InBuildingModes.INSIDE_KEEP);
         }
 
         public void CloseKeep()
         {
-            E.DLL_SetAppMode((int)Enums.AppModes.APP_MODE_MAIN_GAME, 0);
+            CloseBuilding();
         }
 
         public void SetTax(Building keep, int rate)
         {
             CheckKeep(keep);
-            if (rate < 0 || rate > 11) throw new ArgumentOutOfRangeException("rate");
-            E.DLL_GameAction((int)Enums.GameActionCommand.SetTaxRate, keep.Id, rate, 0);
+            if (rate < 0 || rate > MaxTaxRate) throw new ArgumentOutOfRangeException("rate");
+            DispatchGameAction(Enums.GameActionCommand.SetTaxRate, keep.Id, rate, 0);
+        }
+
+        public void SetRationing(Building granary, int level)
+        {
+            if (granary == null || granary.Owner != LocalSeat ||
+                granary.Type != (int)Structure.STRUCT_GRANARY || !IsValidBuildingSlot(granary.Id))
+                throw new ArgumentException("Expected a granary owned by the local seat.", "granary");
+            if (level < 0 || level > MaxRationLevel) throw new ArgumentOutOfRangeException("level");
+            DispatchGameAction(Enums.GameActionCommand.SetRationing, granary.Id, level, 0);
+        }
+
+        public void SetNextWeaponMade(int structureId, Enums.Goods weapon)
+        {
+            if (!IsValidBuildingSlot(structureId)) throw new ArgumentOutOfRangeException("structureId");
+            if (!IsCraftedWeapon(weapon)) throw new ArgumentOutOfRangeException("weapon");
+            DispatchGameAction(Enums.GameActionCommand.SetNextWeaponMade, structureId, (int)weapon, 0);
+        }
+
+        public void CloseTroopsPanel()
+        {
+            DispatchGameAction(Enums.GameActionCommand.CloseTroopsPanel, 0, 0, 0);
+        }
+
+        public void SetTroopStance(Mapper stance)
+        {
+            if (!IsStance(stance)) throw new ArgumentOutOfRangeException("stance");
+            DispatchGameAction(Enums.GameActionCommand.Troops_ChangeStance, -1, (int)stance, 0);
+        }
+
+        public void RechargeSiegeAmmo()
+        {
+            DispatchGameAction(Enums.GameActionCommand.AmmoRecharge, 0, 0, 0);
+        }
+
+        public void OrderAttackHere()
+        {
+            DispatchGameAction(Enums.GameActionCommand.Troops_AttackHere, 0, 0, 0);
+        }
+
+        public int RequestSiegeBuild(Enums.GameActionCommand buildCommand)
+        {
+            if (!IsSiegeBuildCommand(buildCommand)) throw new ArgumentOutOfRangeException("buildCommand");
+            return DispatchGameAction(buildCommand, 0, 0, 0);
         }
     }
 }

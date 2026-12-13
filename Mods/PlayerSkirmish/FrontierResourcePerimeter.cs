@@ -16,13 +16,13 @@ public sealed unsafe partial class Captain
     private string resourceSurveyStatus;
 
     private static bool FrontierResourceBuilding(Building b)
-    {return b.Type==5 || b.Type==20 || b.Type==30 || b.Type==32;}
+    {return b.Type==IronMine || b.Type==Quarry || b.Type==WheatFarm || b.Type==Orchard;}
 
     private bool FrontierResourceReserved(int x,int y)
     {return resourcePerimeter!=null && (resourcePerimeter.Reserved(x,y) || resourceRoads.Contains(x*800+y));}
 
     private int FrontierResourceStoneDemand
-    {get {return resourceCurtain==null ? 0 : resourceCurtain.Where(s=>!s.Confirmed && s.Tries<5).Sum(s=>s.Mapper==25?1:s.Mapper==27?6:10);}}
+    {get {return resourceCurtain==null ? 0 : resourceCurtain.Where(s=>!s.Confirmed && s.Tries<5).Sum(s=>s.Mapper==WallMapper?1:s.Mapper==StairMapper?6:10);}}
 
     private int ResourceArmyCashReserve(E.PlayStateReturnData* hud)
     {
@@ -34,14 +34,14 @@ public sealed unsafe partial class Captain
 
     private bool ResourceDistrictAffordable(TeamEnclosure plan,E.PlayStateReturnData* hud,List<Building> own,bool supplied)
     {
-        if(hud->gold<2200 || hud->total_food<65 || hud->resources[2]<20 || hud->resources[4]<40)return false;
-        if(supplied || hud->resources[4]>=100)return true;
-        if(!own.Any(b=>b.Type==26) || hud->trade_buy_costs[4]<=0)return false;
-        var gates=plan.Sites.Where(s=>s.Mapper==144 || s.Mapper==145).ToList();
-        int bill=35+plan.Sites.Sum(s=>s.Mapper==25 ?
-            !s.TowerAccess && gates.Any(g=>SupportDistance(s.X,s.Y,g.X,g.Y)<=3) ? 0 : 1 : s.Mapper==27?6:10);
-        int purchases=(Math.Max(0,bill-hud->resources[4])+4)/5;
-        return (long)hud->gold-ResourceArmyCashReserve(hud)>=(long)purchases*hud->trade_buy_costs[4];
+        if(hud->gold<2200 || hud->total_food<65 || hud->resources[GoodWood]<20 || hud->resources[GoodStone]<40)return false;
+        if(supplied || hud->resources[GoodStone]>=100)return true;
+        if(!own.Any(b=>b.Type==Market) || hud->trade_buy_costs[GoodStone]<=0)return false;
+        var gates=plan.Sites.Where(s=>IsStoneGateMapper(s.Mapper)).ToList();
+        int bill=35+plan.Sites.Sum(s=>s.Mapper==WallMapper ?
+            !s.TowerAccess && gates.Any(g=>SupportDistance(s.X,s.Y,g.X,g.Y)<=3) ? 0 : 1 : s.Mapper==StairMapper?6:10);
+        int purchases=(Math.Max(0,bill-hud->resources[GoodStone])+4)/5;
+        return (long)hud->gold-ResourceArmyCashReserve(hud)>=(long)purchases*hud->trade_buy_costs[GoodStone];
     }
 
     private void ResourceSurveyResult(int tick,string status)
@@ -61,7 +61,7 @@ public sealed unsafe partial class Captain
         if(!ready) {
             var forts=buildings.Where(b=>b.Owner==seat && SupportDistance(b.X,b.Y,home.X,home.Y)<=40).ToList();
             var access=frontierEarlyPost==null ? curtain : curtain==null ? frontierEarlyPost : frontierEarlyPost.Concat(curtain);
-            bool tower=forts.Any(b=>TeamEnclosure.Tower(b.Type) && access!=null && access.Any(s=>s.Mapper==27 &&
+            bool tower=forts.Any(b=>TeamEnclosure.Tower(b.Type) && access!=null && access.Any(s=>s.Mapper==StairMapper &&
                 SupportDistance(s.X,s.Y,b.X,b.Y)<=12 && TeamEnclosure.Stair(resourceTerrain(s.X,s.Y))));
             bool gate=forts.Any(b=>TeamEnclosure.Gate(b.Type) && resourceTerrain(b.X+3,b.Y+3).path_connection_layer>0);
             int cover=0;
@@ -120,11 +120,11 @@ public sealed unsafe partial class Captain
         if(cluster.Any(b=>b.X-7<=left || b.X+7>=right || b.Y-7<=top || b.Y+7>=bottom))return null;
         if(buildings.Any(b=>b.Owner!=seat && b.X>=left-7 && b.X<=right+7 && b.Y>=top-7 && b.Y<=bottom+7))return null;
         foreach(var site in plan.Sites) {
-            int footprint=site.Mapper==25?1:3;
+            int footprint=site.Mapper==WallMapper?1:3;
             for(int dx=-footprint;dx<=footprint;dx++)for(int dy=-footprint;dy<=footprint;dy++)
                 if(ResourceProtected(site.X+dx,site.Y+dy))return null;
         }
-        var gates=plan.Sites.Where(s=>s.Mapper==144 || s.Mapper==145).ToList();
+        var gates=plan.Sites.Where(s=>IsStoneGateMapper(s.Mapper)).ToList();
         if(workerGates && gates.Count<2)return null;
         foreach(var gate in gates) {
             int nx,ny;plan.GateDirection(gate,out nx,out ny);
@@ -141,14 +141,14 @@ public sealed unsafe partial class Captain
     {
         // An outside route must reach home independently, without slipping back
         // through another district gate that could close under siege.
-        var blocked=new HashSet<int>(plan.Sites.Where(s=>s.Mapper==25 && !s.TowerAccess)
+        var blocked=new HashSet<int>(plan.Sites.Where(s=>s.Mapper==WallMapper && !s.TowerAccess)
             .Select(s=>s.X*800+s.Y));
-        if(!inside)foreach(var gate in plan.Sites.Where(s=>s.Mapper==144 || s.Mapper==145))
+        if(!inside)foreach(var gate in plan.Sites.Where(s=>IsStoneGateMapper(s.Mapper)))
             for(int dx=-3;dx<=3;dx++)for(int dy=-3;dy<=3;dy++)blocked.Add((gate.X+dx)*800+gate.Y+dy);
         foreach(var site in plan.Sites.Where(s=>CastleTowerMapper(s.Mapper)))
             for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++)blocked.Add((site.X+dx)*800+site.Y+dy);
         var forts=new HashSet<int>(buildings.Where(b=>b.Owner==seat || frontierBuilders!=null && frontierBuilders.Contains(b.Owner))
-            .Where(b=>TeamEnclosure.Gate(b.Type) || b.Type>=40 && b.Type<=44).Select(b=>b.Id));
+            .Where(b=>TeamEnclosure.Gate(b.Type) || IsKeep(b.Type)).Select(b=>b.Id));
         Func<int,int,bool> pass=(x,y)=>{
             if(x<=left || x>=right || y<=top || y>=bottom || !GameWorld.ContainsCoordinate(x,y) || blocked.Contains(x*800+y))return false;
             var tile=resourceTerrain(x,y);
@@ -180,11 +180,11 @@ public sealed unsafe partial class Captain
     {
         if(tick<nextResourceSurvey)return;
         nextResourceSurvey=tick+1800;
-        bool supply=own.Count(b=>b.Type==20)>=3 && own.Count(b=>b.Type==4)>=6;
+        bool supply=own.Count(b=>b.Type==Quarry)>=3 && own.Count(b=>b.Type==OxTether)>=6;
         if(resourcePerimeter!=null || !ResourceHomeReady(tick,buildings) || tick<18000)return;
-        bool market=own.Any(b=>b.Type==26) && hud->trade_buy_costs[4]>0;
-        if(hud->gold<2200 || hud->total_food<65 || hud->resources[4]<40 || hud->resources[2]<20 ||
-            !supply && hud->resources[4]<100 && !market) {
+        bool market=own.Any(b=>b.Type==Market) && hud->trade_buy_costs[GoodStone]>0;
+        if(hud->gold<2200 || hud->total_food<65 || hud->resources[GoodStone]<40 || hud->resources[GoodWood]<20 ||
+            !supply && hud->resources[GoodStone]<100 && !market) {
             ResourceSurveyResult(tick,"waiting for operating reserves or a funded stone supply");return;
         }
         var resources=own.Where(FrontierResourceBuilding).Where(b=>SupportDistance(b.X,b.Y,home.X,home.Y)<=85 &&
@@ -192,7 +192,7 @@ public sealed unsafe partial class Captain
         var surveyed=new HashSet<string>();int attempts=0;bool eligible=false,feasible=false;
         foreach(var seed in resources.OrderByDescending(b=>resources.Count(r=>SupportDistance(b.X,b.Y,r.X,r.Y)<=22)).ThenBy(b=>b.Id)) {
             var cluster=resources.Where(b=>SupportDistance(b.X,b.Y,seed.X,seed.Y)<=22).ToList();
-            if(cluster.Count<3 && !(cluster.Count>=2 && cluster.All(b=>b.Type==5 || b.Type==20)))continue;
+            if(cluster.Count<3 && !(cluster.Count>=2 && cluster.All(b=>b.Type==IronMine || b.Type==Quarry)))continue;
             if(!surveyed.Add(String.Join(",",cluster.Select(b=>b.Id))))continue;
             if(attempts++>=4)break;
             // Already protected resources do not justify another ring. A gate can
@@ -226,27 +226,28 @@ public sealed unsafe partial class Captain
         if(closed && !resourceClosed)Log(tick,"Resource perimeter: physical gated district complete; worker roads retained.");
         resourceClosed=closed;
         int verified=0;
-        foreach(var site in resourceCurtain.OrderBy(s=>s.Mapper==144 || s.Mapper==145?0:s.Mapper==25 && !s.TowerAccess?1:2)) {
+        foreach(var site in resourceCurtain.OrderBy(s=>IsStoneGateMapper(s.Mapper)?0:s.Mapper==WallMapper && !s.TowerAccess?1:2)) {
             var tile=resourceTerrain(site.X,site.Y);
-            bool wall=site.Mapper==25;
+            bool wall=site.Mapper==WallMapper;
             bool exists=wall ? TeamEnclosure.NaturalBarrier(tile) || TeamEnclosure.Wall(tile) && tile.wall_owner_layer+1==seat ||
                 buildings.Any(b=>b.Id==tile.structure_layer && b.Owner==seat && (TeamEnclosure.Gate(b.Type)||TeamEnclosure.Tower(b.Type))) :
-                site.Mapper==27 ? TeamEnclosure.Stair(tile) : own.Any(b=>(CastleTowerMapper(site.Mapper)?b.Type==74+site.Mapper-110:TeamEnclosure.Gate(b.Type)) &&
+                site.Mapper==StairMapper ? TeamEnclosure.Stair(tile) : own.Any(b=>(CastleTowerMapper(site.Mapper)?b.Type==TowerStructureForMapper(site.Mapper):TeamEnclosure.Gate(b.Type)) &&
                     SupportDistance(b.X,b.Y,site.X,site.Y)<=3);
             site.Confirmed=exists;
             if(exists) {verified++;continue;}
             if(site.Next>tick || site.Tries>=5 || tile.path_connection_layer<=0 || tile.structure_layer!=0 || TeamEnclosure.Wall(tile))continue;
             // All planned exits must actually stand before walls can narrow traffic.
-            if(site.Mapper!=144 && site.Mapper!=145 && resourceCurtain.Any(s=>(s.Mapper==144 || s.Mapper==145) && !s.Confirmed))continue;
-            if(site.Mapper==27 || site.TowerAccess) {
+            if(!IsStoneGateMapper(site.Mapper) && resourceCurtain.Any(s=>IsStoneGateMapper(s.Mapper) && !s.Confirmed))continue;
+            if(site.Mapper==StairMapper || site.TowerAccess) {
                 if(!own.Any(b=>TeamEnclosure.Tower(b.Type) && SupportDistance(b.X,b.Y,site.X,site.Y)<=10))continue;
             }
-            int cost=wall?1:site.Mapper==27?6:10;
-            if(hud->resources[4]<cost+35)continue;
+            int cost=wall?1:site.Mapper==StairMapper?6:10;
+            if(hud->resources[GoodStone]<cost+35)continue;
             LogEstateOrder(tick,hud,"resource perimeter",site.Mapper,site.X,site.Y,"assigned work district site");
-            E.DLL_StartMapAction(site.Mapper);
-            if(wall || site.Mapper==27) {drawing=site;drawPhase=0;MouseX=site.X;MouseY=site.Y;}
-            else E.DLL_MapAction(site.Mapper,site.X,site.Y,0,seat,true,false,1);
+            if(wall || site.Mapper==StairMapper) {
+                playerOrders.BeginMapTool((Enums.eMappers)site.Mapper);
+                drawing=site;drawPhase=0;MouseX=site.X;MouseY=site.Y;
+            } else playerOrders.PlaceMapTool((Enums.eMappers)site.Mapper,site.X,site.Y);
             site.Tries++;site.Next=tick+1200;
             return true;
         }

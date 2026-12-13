@@ -48,8 +48,8 @@ public sealed unsafe partial class Captain
             orderName=="Regroup siege column" || orderName=="Gate approach" || orderName=="Gate retreat";
         if(activeOrder.NextPhase==5 && orderName=="Bombard fortification" && previousConfirmed>0) {
             if(hud->troops_show_get_ammo>0 && hud->troops_show_attack_here_number_rocks<5 &&
-                hud->resources[4]>=10 && tick>=nextAmmoCheck) {
-                E.DLL_GameAction((int)Enums.GameActionCommand.AmmoRecharge,0,0,0);
+                hud->resources[GoodStone]>=10 && tick>=nextAmmoCheck) {
+                playerOrders.RechargeSiegeAmmo();
                 nextAmmoCheck=tick+1200;
             }
         }
@@ -77,8 +77,8 @@ public sealed unsafe partial class Captain
         }
         var nearby = troops.Where(u => Opposes(u.Owner) && u.Distance(home.X,home.Y) <= 75).ToList();
         peakThreat = Math.Max(peakThreat, nearby.Count);
-        int engines = nearby.Count(u => u.Type==39 || u.Type==40 || u.Type==77);
-        int assault = nearby.Count(u => u.Type==25 || u.Type==27);
+        int engines = nearby.Count(u => u.Type==FieldCatapult || u.Type==FieldTrebuchet || u.Type==FireBallista);
+        int assault = nearby.Count(u => u.Type==Pikeman || u.Type==Swordsman);
         if ((nearby.Count >= 8 && engines > 0) || (nearby.Count >= 10 && assault >= 3)) {
             if (!siegeSeen) Log(tick, String.Format("{0} siege detected: {1} approaching, including {2} siege engines and {3} pikemen/swordsmen.",rivalName,nearby.Count,engines,assault));
             siegeSeen = true;

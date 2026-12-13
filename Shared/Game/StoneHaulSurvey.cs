@@ -1,0 +1,194 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using E = EngineInterface;
+
+namespace Crusader.Game
+{
+    // Survey only. The native mapper still decides placement and charges its normal cost.
+    internal sealed class StoneHaulSurvey
+    {
+        internal const int QuarrySize = 6;
+        internal const int QuarryArea = QuarrySize * QuarrySize;
+        internal const int QuarryOriginOffset = 3;
+        internal const int TetherSize = 2;
+        internal const int TetherOriginOffset = 1;
+        internal const int StoneFlag = 0x20000;
+        internal const int MinQuarryStoneTiles = 18;
+
+        private const int RouteMargin = 16;
+        private const int GateRouteRadius = 64;
+        private const int GateRouteMargin = 8;
+        private const int ArrivalMaxHeightDelta = 16;
+        private const int WetOrPlannedMoat = 0x40000000 | 0x4000;
+        // Sea, farm plot, slope, cliff, planned moat, river, ford, marsh/shallow water, wet moat.
+        // Fords stay walkable for haul routes via DryLinked, but cannot host quarry/tether footprints.
+        private const int UnbuildableLogic =
+            0x0001 | 0x0004 | 0x0008 | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
+        private static readonly int[] StepX = { 1, -1, 0, 0 };
+        private static readonly int[] StepY = { 0, 0, 1, -1 };
+        private static readonly int[] Link = { 4, 64, 16, 1 };
+
+        private readonly Func<int, int, E.LogicDebugInfo> read;
+        private readonly Func<int, int, bool> reserved;
+        private readonly IList<Building> stockpiles;
+        private readonly IList<Building> openGates;
+        private readonly HashSet<int> openGateIds;
+        private readonly Dictionary<int, E.LogicDebugInfo> tiles = new Dictionary<int, E.LogicDebugInfo>();
+
+        internal StoneHaulSurvey(Func<int, int, E.LogicDebugInfo> read, Func<int, int, bool> reserved,
+            IList<Building> stockpiles, IList<Building> openGates)
+        {
+            this.read = read;
+            this.reserved = reserved;
+            this.stockpiles = stockpiles ?? new Building[0];
+            this.openGates = openGates ?? new Building[0];
+            openGateIds = new HashSet<int>(this.openGates.Select(b => b.Id));
+        }
+
+        internal bool QuarryFootprint(int x, int y, out int stoneTiles)
+        {
+            stoneTiles = 0;
+            if (stockpiles.Count == 0 || !GameWorld.ContainsCoordinate(x, y)) return false;
+            var center = Tile(x, y);
+            if (center.town_stone_value <= 0 || (center.logic_layer & StoneFlag) == 0) return false;
+            int left = x - QuarryOriginOffset, top = y - QuarryOriginOffset;
+            if (!Footprint(left, top, QuarrySize)) return false;
+            int count = 0;
+            for (int px = left; px < left + QuarrySize; px++)
+                for (int py = top; py < top + QuarrySize; py++)
+                    if ((Tile(px, py).logic_layer & StoneFlag) != 0) count++;
+            stoneTiles = count;
+            return count >= MinQuarryStoneTiles;
+        }
+
+        internal bool QuarryRoute(int x, int y)
+        {
+            return stockpiles.Count > 0 && Route(x - QuarryOriginOffset, y - QuarryOriginOffset, QuarrySize, null);
+        }
+
+        internal bool Quarry(int x, int y)
+        {
+            int stoneTiles;
+            return QuarryFootprint(x, y, out stoneTiles) && QuarryRoute(x, y);
+        }
+
+        internal bool Tether(int x, int y, Building quarry)
+        {
+            return stockpiles.Count > 0 && quarry != null &&
+                Footprint(x - TetherOriginOffset, y - TetherOriginOffset, TetherSize) &&
+                Route(x - TetherOriginOffset, y - TetherOriginOffset, TetherSize, quarry);
+        }
+
+        private static int Key(int x, int y) { return x * GameWorld.NativeWidth + y; }
+
+        private E.LogicDebugInfo Tile(int x, int y)
+        {
+            int key = Key(x, y);
+            E.LogicDebugInfo tile;
+            if (!tiles.TryGetValue(key, out tile)) {
+                tile = read(x, y);
+                tiles.Add(key, tile);
+            }
+            return tile;
+        }
+
+        private static bool Ground(E.LogicDebugInfo tile)
+        {
+            return tile.structure_layer == 0 && tile.height_layer == tile.default_height_layer &&
+                !TeamEnclosure.Wall(tile) && ((tile.logic_layer & 0x1000) == 0 || tile.organism_layer <= 0);
+        }
+
+        private static bool DryLinked(E.LogicDebugInfo tile)
+        {
+            return tile.path_connection_layer > 0 && tile.path_linkage_layer > 0 &&
+                (tile.logic_layer & WetOrPlannedMoat) == 0;
+        }
+
+        private bool Footprint(int left, int top, int size)
+        {
+            if (!GameWorld.ContainsCoordinate(left, top) ||
+                !GameWorld.ContainsCoordinate(left + size - 1, top + size - 1)) return false;
+            int height = Tile(left, top).default_height_layer;
+            for (int x = left; x < left + size; x++)
+                for (int y = top; y < top + size; y++) {
+                    var tile = Tile(x, y);
+                    if (reserved(x, y) || !DryLinked(tile) || !Ground(tile) ||
+                        (tile.logic_layer & UnbuildableLogic) != 0 ||
+                        tile.default_height_layer != height || tile.occupancy_layer != 0) return false;
+                }
+            return true;
+        }
+
+        private bool Route(int left, int top, int size, Building quarry)
+        {
+            int right = left + size - 1, bottom = top + size - 1;
+            // Scan a belt around the estate, including room to detour through nearby open gates.
+            var targets = quarry == null ? stockpiles : stockpiles.Concat(new[] { quarry }).ToArray();
+            int minX = Math.Min(left, targets.Min(b => b.X)) - RouteMargin;
+            int minY = Math.Min(top, targets.Min(b => b.Y)) - RouteMargin;
+            int maxX = Math.Max(right, targets.Max(b => b.X)) + RouteMargin + 6;
+            int maxY = Math.Max(bottom, targets.Max(b => b.Y)) + RouteMargin + 6;
+            foreach (var gate in openGates) {
+                if (!stockpiles.Any(s => Math.Max(Math.Abs(gate.X - s.X), Math.Abs(gate.Y - s.Y)) <= GateRouteRadius))
+                    continue;
+                minX = Math.Min(minX, gate.X - GateRouteMargin);
+                minY = Math.Min(minY, gate.Y - GateRouteMargin);
+                maxX = Math.Max(maxX, gate.X + GateRouteMargin + 4);
+                maxY = Math.Max(maxY, gate.Y + GateRouteMargin + 4);
+            }
+            minX = Math.Max(0, minX);
+            minY = Math.Max(0, minY);
+            maxX = Math.Min(GameWorld.NativeWidth - 1, maxX);
+            maxY = Math.Min(GameWorld.NativeWidth - 1, maxY);
+            var stockIds = new HashSet<int>(stockpiles.Select(b => b.Id));
+            var visited = new HashSet<int>();
+            var queue = new Queue<int>();
+
+            for (int x = left - 1; x <= right + 1; x++)
+                for (int y = top - 1; y <= bottom + 1; y++) {
+                    if ((x < left || x > right) == (y < top || y > bottom) ||
+                        !GameWorld.ContainsCoordinate(x, y)) continue;
+                    int fx = x < left ? left : x > right ? right : x;
+                    int fy = y < top ? top : y > bottom ? bottom : y;
+                    int exitStep = x > right ? 0 : x < left ? 1 : y > bottom ? 2 : 3;
+                    var edge = Tile(fx, fy);
+                    var start = Tile(x, y);
+                    if ((edge.path_linkage_layer & Link[exitStep]) == 0 ||
+                        (start.path_linkage_layer & Link[exitStep ^ 1]) == 0 ||
+                        !Walkable(start) || !visited.Add(Key(x, y))) continue;
+                    // The quarry and receiver need access from the same side
+                    // of the proposed footprint, not from disconnected edges.
+                    bool reachesStock = false, reachesQuarry = quarry == null;
+                    queue.Enqueue(Key(x, y));
+                    while (queue.Count > 0) {
+                        int cell = queue.Dequeue();
+                        int cx = cell / GameWorld.NativeWidth, cy = cell % GameWorld.NativeWidth;
+                        var current = Tile(cx, cy);
+                        int links = current.path_linkage_layer;
+                        for (int step = 0; step < Link.Length; step++) {
+                            int nx = cx + StepX[step], ny = cy + StepY[step];
+                            if (nx < minX || nx > maxX || ny < minY || ny > maxY ||
+                                nx >= left && nx <= right && ny >= top && ny <= bottom) continue;
+                            var next = Tile(nx, ny);
+                            // Arrival is on ground beside the observed footprint at a compatible elevation.
+                            // The occupied store or quarry tile clears its own links once built.
+                            if (Math.Abs(current.default_height_layer - next.default_height_layer) <= ArrivalMaxHeightDelta) {
+                                reachesStock |= stockIds.Contains(next.structure_layer);
+                                reachesQuarry |= quarry != null && next.structure_layer == quarry.Id;
+                                if (reachesStock && reachesQuarry) return true;
+                            }
+                            if ((links & Link[step]) != 0 && (next.path_linkage_layer & Link[step ^ 1]) != 0 &&
+                                Walkable(next) && visited.Add(Key(nx, ny))) queue.Enqueue(Key(nx, ny));
+                        }
+                    }
+                }
+            return false;
+        }
+
+        private bool Walkable(E.LogicDebugInfo tile)
+        {
+            return DryLinked(tile) && (Ground(tile) || openGateIds.Contains(tile.structure_layer));
+        }
+    }
+}

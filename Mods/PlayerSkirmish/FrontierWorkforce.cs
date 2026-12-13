@@ -94,11 +94,12 @@ public sealed unsafe partial class Captain
         int slots;
         if(observedWorkplaceSlots.TryGetValue(type,out slots))return slots;
         switch(type) {
-            case 20: case 34: return 3; // Quarry workers and millers.
-            case 5: return 2;
-            case 3: case 4: case 7: case 8: case 9: case 12: case 13: case 14:
-            case 15: case 16: case 17: case 18: case 22: case 27: case 30: case 31:
-            case 32: case 33: return 1;
+            case Quarry: case Mill: return 3; // Quarry workers and millers.
+            case IronMine: return 2;
+            case Woodcutter: case OxTether: case Hunter: case MercenaryPost: case StoneBarracks:
+            case Fletcher: case Blacksmith: case Poleturner: case Armourer: case Tanner:
+            case Bakery: case Brewer: case Inn: case Well: case WheatFarm: case HopsFarm:
+            case Orchard: case DairyFarm: return 1;
             default: return 0;
         }
     }
@@ -109,7 +110,7 @@ public sealed unsafe partial class Captain
     private bool WorkforceMayBuild(Plan plan,E.PlayStateReturnData* hud)
     {
         bool stalled=workforce.FoodStaffed && hud->total_food<20 && foodOutput.Stalled(hud->game_time) ||
-            workforce.TimberStaffed && hud->resources[2]<10 && timberOutput.Stalled(hud->game_time);
+            workforce.TimberStaffed && hud->resources[GoodWood]<10 && timberOutput.Stalled(hud->game_time);
         return frontierName==null || workforce.MayOpen(plan.Type,WorkplaceSlots(plan.Type),
             hud->peasants_available_for_troops,PendingWorkplace(hud->game_time),stalled);
     }
@@ -126,31 +127,31 @@ public sealed unsafe partial class Captain
     private static int UnitGoldCost(Enums.eChimps type, int laddermanCost = 4, int eunuchCost = 100)
     {
         // Native gold costs matching GameData.getChimpGoldCost without requiring Director.instance.
-        switch ((int)type) {
-            case 22: return 12; // CHIMP_TYPE_ARCHER
-            case 23: return 20; // CHIMP_TYPE_XBOWMAN
-            case 24: return 8;  // CHIMP_TYPE_SPEARMAN
-            case 25: return 20; // CHIMP_TYPE_PIKEMAN
-            case 26: return 20; // CHIMP_TYPE_MACEMAN
-            case 27: return 40; // CHIMP_TYPE_SWORDSMAN
-            case 28: return 40; // CHIMP_TYPE_KNIGHT
-            case 29: return laddermanCost > 0 ? laddermanCost : 4; // CHIMP_TYPE_LADDERMAN
-            case 30: return 30; // CHIMP_TYPE_ENGINEER
-            case 70: return 75; // CHIMP_TYPE_ARAB_BOW
-            case 71: return 5;  // CHIMP_TYPE_ARAB_SLAVE
-            case 72: return 12; // CHIMP_TYPE_ARAB_SLINGER
-            case 73: return 60; // CHIMP_TYPE_ARAB_ASSASIN
-            case 74: return 80; // CHIMP_TYPE_ARAB_HORSEMAN
-            case 75: return 80; // CHIMP_TYPE_ARAB_SWORDSMAN
-            case 76: return 100; // CHIMP_TYPE_ARAB_GRENADIER
-            case 78: return 40; // CHIMP_TYPE_BEDOUIN_CAMEL_LANCER
-            case 79: return 100; // CHIMP_TYPE_BEDOUIN_HEALER
-            case 80: return eunuchCost > 0 ? eunuchCost : 100; // CHIMP_TYPE_BEDOUIN_EUNUCH
-            case 81: return 130; // CHIMP_TYPE_BEDOUIN_AMBUSHER
-            case 82: return 25; // CHIMP_TYPE_BEDOUIN_SKIRMISHER
-            case 83: return 100; // CHIMP_TYPE_BEDOUIN_HEAVY_CAMEL
-            case 84: return 50; // CHIMP_TYPE_BEDOUIN_SAPPER
-            case 85: return 80; // CHIMP_TYPE_BEDOUIN_DEMOLISHER
+        switch (type) {
+            case Enums.eChimps.CHIMP_TYPE_ARCHER: return 12;
+            case Enums.eChimps.CHIMP_TYPE_XBOWMAN: return 20;
+            case Enums.eChimps.CHIMP_TYPE_SPEARMAN: return 8;
+            case Enums.eChimps.CHIMP_TYPE_PIKEMAN: return 20;
+            case Enums.eChimps.CHIMP_TYPE_MACEMAN: return 20;
+            case Enums.eChimps.CHIMP_TYPE_SWORDSMAN: return 40;
+            case Enums.eChimps.CHIMP_TYPE_KNIGHT: return 40;
+            case Enums.eChimps.CHIMP_TYPE_LADDERMAN: return laddermanCost > 0 ? laddermanCost : 4;
+            case Enums.eChimps.CHIMP_TYPE_ENGINEER: return 30;
+            case Enums.eChimps.CHIMP_TYPE_ARAB_BOW: return 75;
+            case Enums.eChimps.CHIMP_TYPE_ARAB_SLAVE: return 5;
+            case Enums.eChimps.CHIMP_TYPE_ARAB_SLINGER: return 12;
+            case Enums.eChimps.CHIMP_TYPE_ARAB_ASSASIN: return 60;
+            case Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN: return 80;
+            case Enums.eChimps.CHIMP_TYPE_ARAB_SWORDSMAN: return 80;
+            case Enums.eChimps.CHIMP_TYPE_ARAB_GRENADIER: return 100;
+            case Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER: return 40;
+            case Enums.eChimps.CHIMP_TYPE_BEDOUIN_HEALER: return 100;
+            case Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH: return eunuchCost > 0 ? eunuchCost : 100;
+            case Enums.eChimps.CHIMP_TYPE_BEDOUIN_AMBUSHER: return 130;
+            case Enums.eChimps.CHIMP_TYPE_BEDOUIN_SKIRMISHER: return 25;
+            case Enums.eChimps.CHIMP_TYPE_BEDOUIN_HEAVY_CAMEL: return 100;
+            case Enums.eChimps.CHIMP_TYPE_BEDOUIN_SAPPER: return 50;
+            case Enums.eChimps.CHIMP_TYPE_BEDOUIN_DEMOLISHER: return 80;
             default: return 0;
         }
     }
@@ -220,13 +221,13 @@ public sealed unsafe partial class Captain
                 PendingWorkplace(clock),closeWorkforceThreat,defendersAtKeep))return;
         int cash=hud->gold-(hud->total_food<20 ? 300 : hud->total_food<40 ? 225 : 75);
         int type=0;
-        if(Count(counts,9)>0 && hud->resources[18]>0 && hud->resources[23]>0 && cash>=20)
-            type=(int)Enums.eChimps.CHIMP_TYPE_XBOWMAN;
-        else if(Count(counts,9)>0 && hud->resources[20]>0 && hud->resources[24]>0 && cash>=20)
-            type=(int)Enums.eChimps.CHIMP_TYPE_PIKEMAN;
-        else if(Count(counts,8)>0 && cash>=85)type=Bow;
-        else if(Count(counts,108)>0 && cash>=40)type=82;
-        else if(Count(counts,8)>0 && cash>=40)type=Sling;
+        if(Count(counts,StoneBarracks)>0 && hud->resources[GoodCrossbows]>0 && hud->resources[GoodLeatherArmour]>0 && cash>=20)
+            type=Crossbowman;
+        else if(Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 && cash>=20)
+            type=Pikeman;
+        else if(Count(counts,MercenaryPost)>0 && cash>=85)type=Bow;
+        else if(Count(counts,BedouinStockade)>0 && cash>=40)type=BedouinSkirmisher;
+        else if(Count(counts,MercenaryPost)>0 && cash>=40)type=Sling;
         if(type==0)return;
         RecruitFrontierUnit(tick,hud,(Enums.eChimps)type,true);
         emergencyWorkforceHires++;

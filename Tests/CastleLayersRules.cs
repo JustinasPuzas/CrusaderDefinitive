@@ -4,13 +4,14 @@ using System.Linq;
 using Crusader.Game;
 using E=EngineInterface;
 // Data-only stubs: this executable cannot load or call the native game.
-public class EngineInterface {public struct LogicDebugInfo {public int path_linkage_layer,path_connection_layer,structure_layer,height_layer,default_height_layer,wall_gfx_layer,logic_layer,wall_owner_layer,town_iron,town_stone_value,town_oasis;}}
+public class EngineInterface {public struct LogicDebugInfo {public int path_linkage_layer,path_connection_layer,structure_layer,height_layer,default_height_layer,wall_gfx_layer,logic_layer,wall_owner_layer,town_iron,town_stone_value,town_oasis,organism_layer,occupancy_layer;}}
 namespace Crusader.Game {public class Building {public int Id,Owner,Type,X,Y;}public static class GameWorld {public const int NativeWidth=800;public static bool ContainsCoordinate(int x,int y){return x>=0 && y>=0 && x<800 && y<800;}}}
 class CastleLayersRules {
  static void Need(bool ok,string reason){if(!ok)throw new Exception(reason);}
  static void Main(){
  var home=new Building{Id=1,Owner=1,Type=41,X=300,Y=300};var enemy=new Building{Id=2,Owner=2,Type=41,X=550,Y=300};
  CastleGroundRoutesRules.Run(home.X,home.Y);
+ StoneHaulSurveyRules.Run(home.X,home.Y);
  var buildings=new List<Building>{home,enemy};var tiles=new Dictionary<int,E.LogicDebugInfo>();
  Func<int,int,E.LogicDebugInfo> read=(x,y)=>tiles.ContainsKey(x*800+y)?tiles[x*800+y]:new E.LogicDebugInfo{path_connection_layer=1,path_linkage_layer=255,default_height_layer=8,height_layer=8};
  for(int dx=0;dx<7;dx++)for(int dy=0;dy<7;dy++)tiles[(home.X+dx)*800+home.Y+dy]=new E.LogicDebugInfo{structure_layer=home.Id,path_connection_layer=1,path_linkage_layer=255,default_height_layer=8,height_layer=8};
