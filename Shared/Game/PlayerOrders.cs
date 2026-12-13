@@ -246,20 +246,22 @@ namespace Crusader.Game
         public void Buy(Enums.Goods goods) { Trade(Enums.GameActionCommand.BuyGoods, goods); }
         public void Sell(Enums.Goods goods) { Trade(Enums.GameActionCommand.SellGoods, goods); }
 
-        public void SendAllyGoods(int allySeat, Enums.Goods goods, int amount)
+        private void DispatchAllyGoods(Enums.GameActionCommand command, int allySeat, Enums.Goods goods, int amount)
         {
             CheckOtherSeat(allySeat, "allySeat");
             CheckGoods(goods);
             if (amount <= 0) throw new ArgumentOutOfRangeException("amount");
-            DispatchGameAction(Enums.GameActionCommand.Ally_SendGoods, allySeat, (int)goods, amount);
+            DispatchGameAction(command, allySeat, (int)goods, amount);
+        }
+
+        public void SendAllyGoods(int allySeat, Enums.Goods goods, int amount)
+        {
+            DispatchAllyGoods(Enums.GameActionCommand.Ally_SendGoods, allySeat, goods, amount);
         }
 
         public void RequestAllyGoods(int allySeat, Enums.Goods goods, int amount)
         {
-            CheckOtherSeat(allySeat, "allySeat");
-            CheckGoods(goods);
-            if (amount <= 0) throw new ArgumentOutOfRangeException("amount");
-            DispatchGameAction(Enums.GameActionCommand.Ally_RequestGoods, allySeat, (int)goods, amount);
+            DispatchAllyGoods(Enums.GameActionCommand.Ally_RequestGoods, allySeat, goods, amount);
         }
 
         public void RequestAllyDefense(int allySeat)

@@ -40,7 +40,13 @@ public sealed unsafe partial class Captain
 
     private void ShareFrontierPlan(int tick)
     {
-        if(councilFile==null || tick%250!=0 || frontierBuilders.Length<2) return;
+        // In the regression peer, read after a frame barrier so process
+        // scheduling cannot decide whether a follower sees the new plan.
+        int readOffset=0;
+#if HEADLESS_LOCKSTEP
+        if(!frontierLeader) readOffset=50;
+#endif
+        if(councilFile==null || tick%250!=readOffset || frontierBuilders.Length<2) return;
         try {
             if(frontierLeader) {
                 frontierTarget=enemy==null ? 0 : enemy.Owner;

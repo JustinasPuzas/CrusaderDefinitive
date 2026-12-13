@@ -34,7 +34,8 @@ def build():
                  if page and page.is_dir()]
     pages = [p for folder in page_dirs for p in folder.rglob("*") if p.is_file() and p.resolve() == p.absolute()]
     play = [ROOT / "Start Terra Adviser.cmd", ROOT / "Play Skirmish.cmd"]
-    core = api_sources(offline=True) + [ROOT / "Shared/game.py", ROOT / "Shared/catalog.py", ROOT / "Shared/README.md"]
+    core = api_sources(offline=True) + [ROOT / "Shared/game.py", ROOT / "Shared/headless.py",
+                                       ROOT / "Shared/catalog.py", ROOT / "Shared/README.md"]
     release = ROOT / "dist"
     release.mkdir(exist_ok=True)
 

@@ -30,7 +30,8 @@ public sealed unsafe partial class Captain
     private readonly HashSet<uint> batteryScreen=new HashSet<uint>();
     private readonly Dictionary<uint,int> crewedAt=new Dictionary<uint,int>();
     private readonly Dictionary<uint,int> crewBusyUntil=new Dictionary<uint,int>();
-    private int placementTick, siegeX, siegeY, siegeMapper;
+    private int placementTick, siegeX, siegeY;
+    private Enums.eMappers siegeMapper;
     private Enums.GameActionCommand siegeBuild;
     private bool siegeRecharge;
     private Func<int,int,E.LogicDebugInfo> siegeTerrain=Terrain;
@@ -382,20 +383,21 @@ public sealed unsafe partial class Captain
                 return true;
             }
             if(phase==4) {
-                siegeMapper=playerOrders.RequestSiegeBuild(siegeBuild);
-                if(!PlayerOrders.IsValidMapper((Enums.eMappers)siegeMapper)) {
+                var mapper=(Enums.eMappers)playerOrders.RequestSiegeBuild(siegeBuild);
+                if(!PlayerOrders.IsValidMapper(mapper)) {
                     if(siegeBuild==Enums.GameActionCommand.EngBuild_Catapult || siegeBuild==Enums.GameActionCommand.EngBuild_Trebuchet)
                         Log(tick,"Native siege build command unavailable after crew selection; waiting before retry.");
-                    siegeMapper=0;siegeCrew=null;siegeRecharge=false;MouseX=MouseY=-1;return true;
+                    siegeMapper=Enums.eMappers.MAPPER_NULL;siegeCrew=null;siegeRecharge=false;MouseX=MouseY=-1;return true;
                 }
+                siegeMapper=mapper;
                 MouseX=siegeX; MouseY=siegeY;
             }
             if(phase==6) {
-                LogEstateOrder(tick,hud,"siege equipment",siegeMapper,siegeX,siegeY,"crew deployment site");
-                playerOrders.BeginMapTool((Enums.eMappers)siegeMapper);
+                LogEstateOrder(tick,hud,"siege equipment",(int)siegeMapper,siegeX,siegeY,"crew deployment site");
+                playerOrders.BeginMapTool(siegeMapper);
             }
-            if(phase>=8 && phase<=10) playerOrders.StepMapTool((Enums.eMappers)siegeMapper,siegeX,siegeY,phase-7);
-            if(phase>=13) {siegeMapper=0;siegeCrew=null;siegeRecharge=false; MouseX=MouseY=-1;}
+            if(phase>=8 && phase<=10) playerOrders.StepMapTool(siegeMapper,siegeX,siegeY,phase-7);
+            if(phase>=13) {siegeMapper=Enums.eMappers.MAPPER_NULL;siegeCrew=null;siegeRecharge=false; MouseX=MouseY=-1;}
         }
         return true;
     }

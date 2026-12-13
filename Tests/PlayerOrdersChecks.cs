@@ -535,7 +535,7 @@ public sealed unsafe partial class Captain
             bot.MouseY = 365;
             if (!bot.AdvanceSiegePlacement(754, &hud))
                 throw new Exception("Rejected siege mapper phase 4 did not consume tick for mapper " + rejectedMapper);
-            if (bot.siegeCrew != null || bot.siegeMapper != 0 || bot.siegeRecharge || bot.MouseX != -1 || bot.MouseY != -1)
+            if (bot.siegeCrew != null || bot.siegeMapper != Enums.eMappers.MAPPER_NULL || bot.siegeRecharge || bot.MouseX != -1 || bot.MouseY != -1)
                 throw new Exception("Rejected siege mapper did not clear pending placement state for mapper " + rejectedMapper);
             if (bot.AdvanceSiegePlacement(756, &hud) || bot.AdvanceSiegePlacement(758, &hud) ||
                 bot.AdvanceSiegePlacement(759, &hud) || bot.AdvanceSiegePlacement(760, &hud))
@@ -557,7 +557,7 @@ public sealed unsafe partial class Captain
         bot.AdvanceSiegePlacement(809, &hud);
         bot.AdvanceSiegePlacement(810, &hud);
         bot.AdvanceSiegePlacement(813, &hud);
-        if (bot.siegeCrew != null || bot.siegeMapper != 0 || bot.MouseX != -1 || bot.MouseY != -1)
+        if (bot.siegeCrew != null || bot.siegeMapper != Enums.eMappers.MAPPER_NULL || bot.MouseX != -1 || bot.MouseY != -1)
             throw new Exception("Completed siege build did not reset placement state.");
         if (!sink.Calls.SequenceEqual(new[] {
             "GameAction(" + (int)Enums.GameActionCommand.EngBuild_Catapult + ",0,0,0)",
