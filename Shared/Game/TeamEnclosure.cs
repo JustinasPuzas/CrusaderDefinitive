@@ -499,8 +499,8 @@ namespace Crusader.Game
             if (realWorkplaces.Count == 0) return crossings;
             var openGates = new HashSet<int>(buildings.Where(p => survey.Owners.Contains(p.Owner) && Gate(p.Type)).Select(p => p.Id));
             var camps = new HashSet<int>(buildings.Where(p => p.Type == 55 && survey.Owners.Contains(p.Owner)).Select(p => p.Id));
-            int[] foodTypes = { 30, 32, 34 };
-            int[] resourceTypes = { 3, 5, 20 };
+            int[] foodTypes = FoodWorkplaceTypes;
+            int[] resourceTypes = ResourceWorkplaceTypes;
             foreach (int owner in survey.Owners.OrderBy(o => o)) {
                 var ownerKeep = Keeps.Where(k => k.Owner == owner).ToList();
                 var pairs = new[] {
@@ -576,7 +576,7 @@ namespace Crusader.Game
                 }
             }
             var workplaces=buildings.Where(p=>survey.Owners.Contains(p.Owner) &&
-                new[]{3,5,20,30,32,34}.Contains(p.Type)).OrderBy(p=>p.Owner).ThenBy(p=>p.Id).ToList();
+                AllWorkplaceTypes.Contains(p.Type)).OrderBy(p=>p.Owner).ThenBy(p=>p.Id).ToList();
             var crossings = ActiveWorkplaceCrossings(b, survey, buildings, workplaces);
             for(int side=0;side<4;side++) {
                 var sideCrossings = crossings.Where(c => GateSide(b, c / Width, c % Width) == side).ToList();

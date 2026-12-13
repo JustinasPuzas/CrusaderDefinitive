@@ -37,6 +37,7 @@ public sealed unsafe partial class Captain
         CheckTier2PreservesOrchardGranaryRoutes();
         CheckTier2RefusesIsolatingNarrowOrchardPass();
         CheckAlliedGranaryDoesNotMaskSeveredOrchardAndGateFlankBlocksLateralTravel();
+        CheckGranaryObservedDoorwayLinkageProtectsSoleEntrance();
         CheckCurtainGateFirstHoldbackAndResourceRoadGate();
         CheckMultiOwnerCapacityReservationAndSurplusLookoutClearance();
         CheckBarracksAndCapacityPreserveStockpile2Pad();
@@ -1191,21 +1192,185 @@ public sealed unsafe partial class Captain
         RequireT2(!cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, true),
             "observed breach repair outside unbuilt gate footprint should remain permitted");
 
-        // Build all planned Tier 2 gates in buildings, then close one in closedWorkerGates -> STILL held back!
-        var builtGates = new List<Building>();
-        foreach (var g in tier2.Sites.Where(s => s.Mapper == 144 || s.Mapper == 145)) {
-            var gb = new Building { Id = nextId++, Owner = 1, Type = 46, X = g.X - 2, Y = g.Y - 2 };
-            buildings.Add(gb);
-            builtGates.Add(gb);
-        }
-        cap.closedWorkerGates[builtGates[0].Id] = new ClosedWorkerGate { X = builtGates[0].X, Y = builtGates[0].Y, LastDanger = 99999 };
-        RequireT2(cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, false),
-            "Tier 2 crossing wall should remain held back while a planned replacement gate is closed");
+        // Build all planned Tier 2 gates (both buildings AND native 5x5 tile footprints with open passage links).
+        var builtGates = new List<Tuple<TeamEnclosure.Site, Building>>();
+        var gateSites = tier2.Sites.Where(s => s.Mapper == 144 || s.Mapper == 145).ToList();
+        Action<TeamEnclosure.Site, Building, bool, bool> paintGate = (gs, gb, openLinks, wrongOrientation) => {
+            bool ew = gs.Mapper == 145;
+            if (wrongOrientation) ew = !ew;
+            int axisBits = ew ? (0x04 | 0x40) : (0x01 | 0x10);
+            for (int dx = -2; dx <= 2; dx++) {
+                for (int dy = -2; dy <= 2; dy++) {
+                    bool passage = ew ? (dy == 0) : (dx == 0);
+                    tiles[T2Key(gs.X + dx, gs.Y + dy)] = new E.LogicDebugInfo {
+                        structure_layer = gb.Id,
+                        path_connection_layer = 1,
+                        path_linkage_layer = (passage && openLinks) ? axisBits : 0,
+                        height_layer = H + 90,
+                        default_height_layer = H,
+                        wall_gfx_layer = 1,
+                        logic_layer = 0x8000
+                    };
+                }
+            }
+            // Threshold ground tiles at step = -3 and +3 along planned orientation.
+            int gdx = gs.Mapper == 145 ? 1 : 0, gdy = 1 - gdx;
+            int fwd = gdx == 1 ? 0x04 : 0x10, bck = gdx == 1 ? 0x40 : 0x01;
+            var negT = T2Ground(H);
+            var posT = T2Ground(H);
+            if (!openLinks) {
+                negT.path_linkage_layer &= ~fwd;
+                posT.path_linkage_layer &= ~bck;
+            }
+            tiles[T2Key(gs.X - 3 * gdx, gs.Y - 3 * gdy)] = negT;
+            tiles[T2Key(gs.X + 3 * gdx, gs.Y + 3 * gdy)] = posT;
+        };
 
-        // Reopen all standing planned Tier 2 gates -> curtain walls are now unblocked!
-        cap.closedWorkerGates.Clear();
+        // Mark gate #0 as owned by an ALLY (seat 4, in alliedLords, NOT in local closedWorkerGates).
+        cap.alliedLords.Add(4);
+        for (int i = 0; i < gateSites.Count; i++) {
+            var g = gateSites[i];
+            int owner = i == 0 ? 4 : 1;
+            var gb = new Building { Id = nextId++, Owner = owner, Type = 46, X = g.X - 2, Y = g.Y - 2 };
+            buildings.Add(gb);
+            builtGates.Add(Tuple.Create(g, gb));
+            paintGate(g, gb, true, false);
+        }
+
+        // 1. Standing gates physically open -> walls unblocked!
         RequireT2(!cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, false),
             "Tier 2 curtain wall remained blocked after all planned replacement gates were observed standing and open");
+
+        // 2. Local Captain closes its own gate in closedWorkerGates -> held back!
+        if (builtGates.Count > 1) {
+            var ownGate = builtGates[1].Item2;
+            cap.closedWorkerGates[ownGate.Id] = new ClosedWorkerGate { X = ownGate.X, Y = ownGate.Y, LastDanger = 99999 };
+            RequireT2(cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, false),
+                "Tier 2 crossing wall should remain held back while a locally closed gate is recorded");
+            cap.closedWorkerGates.Clear();
+        }
+
+        // 3. Round 2 QA Blocker #2: ALLIED standing gate physically LOCKED natively (positive path_connection_layer,
+        //    both doorway links removed, NOT in local closedWorkerGates) -> MUST stay held back!
+        var alliedSite = builtGates[0].Item1;
+        var alliedGate = builtGates[0].Item2;
+        paintGate(alliedSite, alliedGate, false, false);
+        RequireT2(cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, false),
+            "Tier 2 crossing wall resumed while standing allied replacement gate was physically locked natively");
+
+        // 4. Standing gate with WRONG orientation at planned center -> MUST stay held back!
+        paintGate(alliedSite, alliedGate, true, true);
+        RequireT2(cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, false),
+            "Tier 2 crossing wall resumed when standing replacement gate had the wrong passage orientation");
+
+        // 5. Restore native open doorway links at planned center & orientation -> walls unblocked cleanly!
+        paintGate(alliedSite, alliedGate, true, false);
+        RequireT2(!cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, false),
+            "Tier 2 curtain wall remained blocked after allied replacement gate reopened natively");
+    }
+
+    private static void CheckGranaryObservedDoorwayLinkageProtectsSoleEntrance()
+    {
+        // Round 2 QA Blocker #1 (Bram & Gideon) + Dairy(33)/OxTether(4) follow-up:
+        // 1. Granary with directional doorway linkage observed on its sole entrance tile must NOT allow
+        //    ValidateOuterTierPlan, public TeamEnclosure.Layered, or TryBypass to place a wall across that
+        //    sole linked doorway even when walkable ground remains open beside the rest of the granary facade.
+        // 2. Dairy Farm (33) -> Granary (19) and Ox Tether (4) -> Stockpile (10) routes are protected too.
+        const int H = 130;
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        var buildings = new List<Building>();
+        var home = new Building { Id = 1, Owner = 1, Type = 41, X = 400, Y = 400 };
+        var enemy = new Building { Id = 2, Owner = 2, Type = 41, X = 180, Y = 400 };
+        PaintKeepAndDoors(tiles, buildings, home, H);
+        buildings.Add(enemy);
+
+        // Build Tier 1 around keep (400,400) first.
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
+        };
+        var tier1 = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings, read, null, 1);
+        RequireT2(tier1 != null, "granary doorway fixture Tier 1 failed");
+        int nextId = 1300;
+        MaterializeEnclosure(tier1, tiles, buildings, read, ref nextId, includeTowers: false);
+
+        // Place owned Granary at (357,380) (matching Gideon's probe) with ONLY ONE linked doorway:
+        // tile (357,381) has West link 0x40 to (356,381); all other 15 granary tiles have linkage=0,
+        // while surrounding ground on all 4 sides of the granary facade stays completely walkable!
+        var granary = new Building { Id = 19, Owner = 1, Type = 19, X = 357, Y = 380 };
+        var orchard = new Building { Id = 32, Owner = 1, Type = 32, X = 325, Y = 380 };
+        var dairy = new Building { Id = 33, Owner = 1, Type = 33, X = 325, Y = 392 };
+        var stockpile = new Building { Id = 10, Owner = 1, Type = 10, X = 390, Y = 400 };
+        var oxTether = new Building { Id = 4, Owner = 1, Type = 4, X = 330, Y = 410 };
+        buildings.Add(granary);
+        buildings.Add(orchard);
+        buildings.Add(dairy);
+        buildings.Add(stockpile);
+        buildings.Add(oxTether);
+        PaintBlock(tiles, granary.Id, granary.X, granary.X + 3, granary.Y, granary.Y + 3, H);
+        // Set observed directional doorway linkage ONLY at (357,381) pointing West (0x40) to (356,381).
+        var doorTile = tiles[T2Key(357, 381)];
+        doorTile.path_linkage_layer = 0x40;
+        tiles[T2Key(357, 381)] = doorTile;
+        PaintBlock(tiles, orchard.Id, orchard.X, orchard.X + 2, orchard.Y, orchard.Y + 2, H);
+        PaintBlock(tiles, dairy.Id, dairy.X, dairy.X + 2, dairy.Y, dairy.Y + 2, H);
+        PaintBlock(tiles, stockpile.Id, stockpile.X, stockpile.X + 3, stockpile.Y, stockpile.Y + 3, H);
+        PaintBlock(tiles, oxTether.Id, oxTether.X, oxTether.X + 2, oxTether.Y, oxTether.Y + 2, H);
+
+        var captureMethod = typeof(TeamEnclosure).GetMethod("CaptureOuterBaseline", BindingFlags.NonPublic | BindingFlags.Static);
+        var validateMethod = typeof(TeamEnclosure).GetMethod("ValidateOuterTierPlan", BindingFlags.NonPublic | BindingFlags.Static);
+        RequireT2(captureMethod != null && validateMethod != null, "missing outer validation methods");
+
+        // (a) ValidateOuterTierPlan MUST reject a wall at (356,381) blocking the granary's sole linked approach
+        //     even though walkable ground remains open on all other sides of the granary facade!
+        object baseline = captureMethod.Invoke(null, new object[] { tier1, buildings, read });
+        var wallOnDoorway = TeamEnclosure.Import(tier1.Export(), new List<Building> { home });
+        wallOnDoorway.Sites.Add(new TeamEnclosure.Site { X = 356, Y = 381, Mapper = 25 });
+        bool acceptedDoorWall = (bool)validateMethod.Invoke(null, new object[] { wallOnDoorway, tier1, buildings, read, baseline });
+        RequireT2(!acceptedDoorWall,
+            "ValidateOuterTierPlan approved a wall at (356,381) blocking the granary's sole linked entrance");
+
+        // (b) Public TeamEnclosure.Layered MUST NOT emit a wall blocking (356,381), and TryBypass must never route onto it!
+        var tier2 = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings, read, tier1, 2);
+        RequireT2(tier2 != null, "Tier 2 should find a valid outer radius preserving the granary doorway at (356,381)");
+        RequireT2(!tier2.Sites.Any(s => s.Mapper == 25 && !s.TowerAccess && s.X == 356 && s.Y == 381),
+            "public TeamEnclosure.Layered emitted a wall at (356,381) blocking the granary's sole linked doorway");
+        var westNearDoor = tier2.Sites.FirstOrDefault(s => s.Mapper == 25 && !s.TowerAccess && s.X < 357 && s.Y == 381);
+        if (westNearDoor != null) {
+            tiles[T2Key(westNearDoor.X, westNearDoor.Y)] = new E.LogicDebugInfo {
+                structure_layer = 997, path_connection_layer = 0, path_linkage_layer = 0,
+                height_layer = H, default_height_layer = H, logic_layer = 0x8000
+            };
+            tier2.TryBypass(westNearDoor.X, westNearDoor.Y, buildings, read, new[] { tier1 });
+            RequireT2(!tier2.Sites.Any(s => s.Mapper == 25 && !s.TowerAccess && s.X == 356 && s.Y == 381),
+                "TryBypass routed a wall onto the granary's sole linked doorway at (356,381)");
+            tiles.Remove(T2Key(westNearDoor.X, westNearDoor.Y));
+        }
+
+        // (c) Dairy Farm (33) and Ox Tether (4): boxing off either workplace MUST be rejected by ValidateOuterTierPlan!
+        var wallBoxDairy = TeamEnclosure.Import(tier1.Export(), new List<Building> { home });
+        for (int px = dairy.X - 1; px <= dairy.X + 3; px++) {
+            wallBoxDairy.Sites.Add(new TeamEnclosure.Site { X = px, Y = dairy.Y - 1, Mapper = 25 });
+            wallBoxDairy.Sites.Add(new TeamEnclosure.Site { X = px, Y = dairy.Y + 3, Mapper = 25 });
+        }
+        for (int py = dairy.Y; py <= dairy.Y + 2; py++) {
+            wallBoxDairy.Sites.Add(new TeamEnclosure.Site { X = dairy.X - 1, Y = py, Mapper = 25 });
+            wallBoxDairy.Sites.Add(new TeamEnclosure.Site { X = dairy.X + 3, Y = py, Mapper = 25 });
+        }
+        RequireT2(!(bool)validateMethod.Invoke(null, new object[] { wallBoxDairy, tier1, buildings, read, baseline }),
+            "ValidateOuterTierPlan accepted a wall isolating Dairy Farm (type 33) from its granary");
+
+        var wallBoxTether = TeamEnclosure.Import(tier1.Export(), new List<Building> { home });
+        for (int px = oxTether.X - 1; px <= oxTether.X + 3; px++) {
+            wallBoxTether.Sites.Add(new TeamEnclosure.Site { X = px, Y = oxTether.Y - 1, Mapper = 25 });
+            wallBoxTether.Sites.Add(new TeamEnclosure.Site { X = px, Y = oxTether.Y + 3, Mapper = 25 });
+        }
+        for (int py = oxTether.Y; py <= oxTether.Y + 2; py++) {
+            wallBoxTether.Sites.Add(new TeamEnclosure.Site { X = oxTether.X - 1, Y = py, Mapper = 25 });
+            wallBoxTether.Sites.Add(new TeamEnclosure.Site { X = oxTether.X + 3, Y = py, Mapper = 25 });
+        }
+        RequireT2(!(bool)validateMethod.Invoke(null, new object[] { wallBoxTether, tier1, buildings, read, baseline }),
+            "ValidateOuterTierPlan accepted a wall isolating Ox Tether (type 4) from its stockpile");
     }
 
     private static void CheckMultiOwnerCapacityReservationAndSurplusLookoutClearance()

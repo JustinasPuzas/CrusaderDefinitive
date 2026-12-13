@@ -385,8 +385,11 @@ public sealed unsafe partial class Captain
                         missWhy = null;
                         break;
                     }
-                    // Ordinary Captain builds discard native status; cool down the tried cursor so
-                    // a silent native refusal rotates across the remaining unobstructed faces.
+                    // Ordinary Captain builds discard native status; skip cursors still cooling down
+                    // and apply a cooldown after submission so silent refusals wait/rotate cleanly.
+                    int retryUntil;
+                    if (stockpileSiteRetryAfter.TryGetValue(EstateCell(sx,sy), out retryUntil) && hud->game_time < retryUntil)
+                        continue;
                     stockpileSiteRetryAfter[EstateCell(sx,sy)] = hud->game_time + 600;
                     playerOrders.Build(p.Building, sx, sy);
                     TrackLayerServiceRequest(tick,p,buildings,hud,sx,sy);

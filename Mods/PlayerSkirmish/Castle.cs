@@ -346,16 +346,40 @@ public sealed unsafe partial class Captain
         return tower==null || own.Any(b=>b.Owner==seat && b.Type==TowerStructureForMapper(tower.Mapper) &&
             Math.Abs(b.X-tower.X)<=3 && Math.Abs(b.Y-tower.Y)<=3);
     }
-    private bool LayerGateUsable(int gx,int gy,List<Building> buildings)
+    private bool GatePassageOpen(int gx,int gy,int mapper,int gateId)
     {
-        return buildings.Any(b=>(b.Owner==seat || alliedLords.Contains(b.Owner) ||
-            shared!=null && shared.Keeps.Any(k=>k.Owner==b.Owner)) && TeamEnclosure.Gate(b.Type) &&
-            !closedWorkerGates.ContainsKey(b.Id) && SupportDistance(b.X,b.Y,gx,gy)<=3);
+        if(!IsStoneGateMapper(mapper) || !GameWorld.ContainsCoordinate(gx,gy))return false;
+        int dx=mapper==GateEastWestMapper?1:0,dy=1-dx;
+        int forward=dx==1?0x04:0x10,back=dx==1?0x40:0x01;
+        // Native small gatehouses keep path_connection_layer > 0 even when locked (or locked by an ally).
+        // Require the standing gate footprint at the planned center/orientation and both reciprocal doorway links.
+        for(int step=-3;step<=3;step++) {
+            int px=gx+dx*step,py=gy+dy*step;
+            if(!GameWorld.ContainsCoordinate(px,py))return false;
+            var t=layerTerrain(px,py);
+            if(t.path_connection_layer<=0 || (t.logic_layer&MoatFlag)!=0 ||
+                t.structure_layer!=0 && t.structure_layer!=gateId ||
+                t.structure_layer!=gateId && TeamEnclosure.Wall(t))return false;
+            if((step==-2 || step==0 || step==2) && t.structure_layer!=gateId)return false;
+            if(step<3 && (t.path_linkage_layer&forward)==0 || step>-3 && (t.path_linkage_layer&back)==0)return false;
+        }
+        return true;
+    }
+    private bool LayerGateUsable(int gx,int gy,int mapper,List<Building> buildings)
+    {
+        foreach(var b in buildings) {
+            if(!(b.Owner==seat || alliedLords.Contains(b.Owner) ||
+                shared!=null && shared.Keeps.Any(k=>k.Owner==b.Owner)))continue;
+            if(!TeamEnclosure.Gate(b.Type) || closedWorkerGates.ContainsKey(b.Id))continue;
+            if(SupportDistance(b.X+2,b.Y+2,gx,gy)>1 && SupportDistance(b.X,b.Y,gx,gy)>3)continue;
+            if(GatePassageOpen(gx,gy,mapper,b.Id))return true;
+        }
+        return false;
     }
     private bool CurtainWallBlockedByUnbuiltGate(Site site,List<Building> buildings,bool observedRepair)
     {
         if(shared==null || site.Mapper!=WallMapper || site.TowerAccess)return false;
-        var unbuilt=shared.Sites.Where(g=>IsStoneGateMapper(g.Mapper) && !LayerGateUsable(g.X,g.Y,buildings)).ToList();
+        var unbuilt=shared.Sites.Where(g=>IsStoneGateMapper(g.Mapper) && !LayerGateUsable(g.X,g.Y,g.Mapper,buildings)).ToList();
         if(unbuilt.Count==0)return false;
         // Never draw wall tiles inside an unbuilt gate's 5x5 footprint.
         if(unbuilt.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=3))return true;
@@ -363,7 +387,7 @@ public sealed unsafe partial class Captain
         // Follow the gate-first rule: keep active crossings open until planned gates on the
         // outer tier, our assigned curtain, or this curtain side are physically observed usable.
         if(previousPerimeters.Count>0)return true;
-        if(curtain!=null && curtain.Any(g=>IsStoneGateMapper(g.Mapper) && !LayerGateUsable(g.X,g.Y,buildings)))
+        if(curtain!=null && curtain.Any(g=>IsStoneGateMapper(g.Mapper) && !LayerGateUsable(g.X,g.Y,g.Mapper,buildings)))
             return true;
         return unbuilt.Any(g=>shared.SameBoundarySide(site.X,site.Y,g.X,g.Y));
     }

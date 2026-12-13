@@ -68,6 +68,9 @@ public sealed partial class TeamEnclosure {
         internal Dictionary<int,int> FoodStepsBefore=new Dictionary<int,int>();
         internal Dictionary<int,int> ResourceStepsBefore=new Dictionary<int,int>();
     }
+    private static readonly int[] FoodWorkplaceTypes = { 30, 32, 33, 34 };
+    private static readonly int[] ResourceWorkplaceTypes = { 3, 4, 5, 20 };
+    private static readonly int[] AllWorkplaceTypes = { 3, 4, 5, 20, 30, 32, 33, 34 };
     private static bool WorkplaceGroundWalkable(E.LogicDebugInfo tile,HashSet<int> openGates,HashSet<int> camps) {
         if(tile.path_connection_layer<=0 || (tile.logic_layer&(River|Sea|Cliff|0x4000|0x40000000))!=0)return false;
         if(openGates.Contains(tile.structure_layer))return true;
@@ -77,30 +80,53 @@ public sealed partial class TeamEnclosure {
     private static HashSet<int> CollectBuildingAccessTiles(Building b,int minX,int maxX,int minY,int maxY,
         Func<int,int,E.LogicDebugInfo> tile,HashSet<int> openGates,HashSet<int> camps) {
         var access=new HashSet<int>();
-        int span=b.Type==20 ? 7 : 6;
-        bool observed=false;
+        int span=b.Type==20 ? 7 : 8;
+        var observedCells=new List<int>();
+        bool hasObservedLinkage=false;
         for(int px=Math.Max(minX,b.X-1);px<=Math.Min(maxX,b.X+span);px++) {
             for(int py=Math.Max(minY,b.Y-1);py<=Math.Min(maxY,b.Y+span);py++) {
-                if(tile(px,py).structure_layer!=b.Id)continue;
-                observed=true;
+                var bt=tile(px,py);
+                if(bt.structure_layer!=b.Id)continue;
+                observedCells.Add(Key(px,py));
+                if(bt.path_linkage_layer!=0)hasObservedLinkage=true;
+            }
+        }
+        if(observedCells.Count>0) {
+            foreach(int cell in observedCells) {
+                int px=cell/Width,py=cell%Width;
+                var bt=tile(px,py);
+                foreach(int offset in Neighbours) {
+                    int next=cell+offset,nx=next/Width,ny=next%Width;
+                    if(Math.Abs(nx-px)+Math.Abs(ny-py)!=1 || nx<minX || nx>maxX || ny<minY || ny>maxY)continue;
+                    var nt=tile(nx,ny);
+                    if(!WorkplaceGroundWalkable(nt,openGates,camps))continue;
+                    if(Math.Abs(bt.default_height_layer-nt.default_height_layer)>16)continue;
+                    // When directional doorway linkage is observed on a building footprint,
+                    // require reciprocal doorway linkage rather than counting unlinked facade ground.
+                    if(hasObservedLinkage) {
+                        if(!GroundLink(px,py,nx,ny,bt,nt,true))continue;
+                    } else if(nt.path_linkage_layer!=0) {
+                        int inward=nx>px?64:nx<px?4:ny>py?1:16;
+                        if((nt.path_linkage_layer&inward)==0)continue;
+                    }
+                    access.Add(next);
+                }
+            }
+            return access;
+        }
+        int nom=b.Type==20 ? 6 : b.Type==10 ? 2 : b.Type==19 ? 4 : 3;
+        int x0=b.X,x1=b.X+nom-1,y0=b.Y,y1=b.Y+nom-1;
+        for(int px=Math.Max(minX,x0);px<=Math.Min(maxX,x1);px++) {
+            for(int py=Math.Max(minY,y0);py<=Math.Min(maxY,y1);py++) {
+                var bt=tile(px,py);
                 foreach(int offset in Neighbours) {
                     int next=Key(px,py)+offset,nx=next/Width,ny=next%Width;
                     if(Math.Abs(nx-px)+Math.Abs(ny-py)!=1 || nx<minX || nx>maxX || ny<minY || ny>maxY)continue;
-                    if(WorkplaceGroundWalkable(tile(nx,ny),openGates,camps))access.Add(next);
-                }
-            }
-        }
-        if(!observed) {
-            int nom=b.Type==20 ? 6 : b.Type==10 ? 2 : b.Type==19 ? 4 : 3;
-            int x0=b.X,x1=b.X+nom-1,y0=b.Y,y1=b.Y+nom-1;
-            for(int px=Math.Max(minX,x0);px<=Math.Min(maxX,x1);px++) {
-                for(int py=Math.Max(minY,y0);py<=Math.Min(maxY,y1);py++) {
-                    foreach(int offset in Neighbours) {
-                        int next=Key(px,py)+offset,nx=next/Width,ny=next%Width;
-                        if(Math.Abs(nx-px)+Math.Abs(ny-py)!=1 || nx<minX || nx>maxX || ny<minY || ny>maxY)continue;
-                        if(nx>=x0 && nx<=x1 && ny>=y0 && ny<=y1)continue;
-                        if(WorkplaceGroundWalkable(tile(nx,ny),openGates,camps))access.Add(next);
-                    }
+                    if(nx>=x0 && nx<=x1 && ny>=y0 && ny<=y1)continue;
+                    var nt=tile(nx,ny);
+                    if(!WorkplaceGroundWalkable(nt,openGates,camps))continue;
+                    if(Math.Abs(bt.default_height_layer-nt.default_height_layer)>16)continue;
+                    access.Add(next);
                 }
             }
         }
@@ -169,8 +195,8 @@ public sealed partial class TeamEnclosure {
             bool pos=preSurvey.Cells.Contains(Key(ig.X+7*dx,ig.Y+7*dy));
             baseline.InnerGateOutlets.Add(Tuple.Create(ig,neg,pos));
         }
-        baseline.FoodStepsBefore=MeasureWorkplaceSteps(previous.Keeps,buildings,read,19,new[]{30,32,34},previous.boundary);
-        baseline.ResourceStepsBefore=MeasureWorkplaceSteps(previous.Keeps,buildings,read,10,new[]{3,5,20},previous.boundary);
+        baseline.FoodStepsBefore=MeasureWorkplaceSteps(previous.Keeps,buildings,read,19,FoodWorkplaceTypes,previous.boundary);
+        baseline.ResourceStepsBefore=MeasureWorkplaceSteps(previous.Keeps,buildings,read,10,ResourceWorkplaceTypes,previous.boundary);
         return baseline;
     }
     private static void BuildVirtualPlanOverlay(TeamEnclosure plan,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,
@@ -267,8 +293,8 @@ public sealed partial class TeamEnclosure {
         foreach(var ring in innerRings) {
             if(ring!=null)b.InnerBaselines.Add(Tuple.Create(ring,CaptureOuterBaseline(ring,buildings,read)));
         }
-        b.FoodStepsBefore=MeasureWorkplaceSteps(Keeps,buildings,read,19,new[]{30,32,34},boundary);
-        b.ResourceStepsBefore=MeasureWorkplaceSteps(Keeps,buildings,read,10,new[]{3,5,20},boundary);
+        b.FoodStepsBefore=MeasureWorkplaceSteps(Keeps,buildings,read,19,FoodWorkplaceTypes,boundary);
+        b.ResourceStepsBefore=MeasureWorkplaceSteps(Keeps,buildings,read,10,ResourceWorkplaceTypes,boundary);
         return b;
     }
     private bool ValidateBypassResult(List<TeamEnclosure> innerRings,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,BypassBaseline baseline) {
@@ -302,7 +328,7 @@ public sealed partial class TeamEnclosure {
             }
         }
         if(baseline.FoodStepsBefore.Count>0) {
-            var afterFood=MeasureWorkplaceSteps(Keeps,virtualBuildings,virtualRead,19,new[]{30,32,34},boundary);
+            var afterFood=MeasureWorkplaceSteps(Keeps,virtualBuildings,virtualRead,19,FoodWorkplaceTypes,boundary);
             foreach(var kv in baseline.FoodStepsBefore) {
                 int after;
                 if(!afterFood.TryGetValue(kv.Key,out after))return false;
@@ -312,7 +338,7 @@ public sealed partial class TeamEnclosure {
             }
         }
         if(baseline.ResourceStepsBefore.Count>0) {
-            var afterRes=MeasureWorkplaceSteps(Keeps,virtualBuildings,virtualRead,10,new[]{3,5,20},boundary);
+            var afterRes=MeasureWorkplaceSteps(Keeps,virtualBuildings,virtualRead,10,ResourceWorkplaceTypes,boundary);
             foreach(var kv in baseline.ResourceStepsBefore) {
                 int after;
                 if(!afterRes.TryGetValue(kv.Key,out after))return false;
@@ -346,7 +372,7 @@ public sealed partial class TeamEnclosure {
             }
         }
         if(baseline!=null && baseline.FoodStepsBefore.Count>0) {
-            var afterFood=MeasureWorkplaceSteps(plan.Keeps,virtualBuildings,virtualRead,19,new[]{30,32,34},plan.boundary);
+            var afterFood=MeasureWorkplaceSteps(plan.Keeps,virtualBuildings,virtualRead,19,FoodWorkplaceTypes,plan.boundary);
             foreach(var kv in baseline.FoodStepsBefore) {
                 int after;
                 if(!afterFood.TryGetValue(kv.Key,out after))return false;
@@ -356,7 +382,7 @@ public sealed partial class TeamEnclosure {
             }
         }
         if(baseline!=null && baseline.ResourceStepsBefore.Count>0) {
-            var afterRes=MeasureWorkplaceSteps(plan.Keeps,virtualBuildings,virtualRead,10,new[]{3,5,20},plan.boundary);
+            var afterRes=MeasureWorkplaceSteps(plan.Keeps,virtualBuildings,virtualRead,10,ResourceWorkplaceTypes,plan.boundary);
             foreach(var kv in baseline.ResourceStepsBefore) {
                 int after;
                 if(!afterRes.TryGetValue(kv.Key,out after))return false;
@@ -371,7 +397,7 @@ public sealed partial class TeamEnclosure {
         Sites.RemoveAll(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==27 || p.TowerAccess);
         var survey=new Survey(read,buildings,Keeps);var b=boundary;
         var walls=Sites.Where(p=>p.Mapper==25).ToList();Sites.RemoveAll(p=>p.Mapper==25);
-        var workplaces=buildings.Where(p=>survey.Owners.Contains(p.Owner) && new[]{3,5,20,30,32,34}.Contains(p.Type)).ToList();
+        var workplaces=buildings.Where(p=>survey.Owners.Contains(p.Owner) && AllWorkplaceTypes.Contains(p.Type)).ToList();
         foreach(var gate in Sites.Where(p=>GateMapper(p.Mapper)).ToArray()) {
             int oldX=gate.X,oldY=gate.Y;
             int nx=gate.X==b.L?-1:gate.X==b.R?1:0,ny=gate.Y==b.T?-1:gate.Y==b.B?1:0;
