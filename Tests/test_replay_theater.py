@@ -29,16 +29,20 @@ class ResizeObserver {
 }
 function createMockCtx() {
   const stack = [];
-  let state = { tx: 0, ty: 0, sx: 1, sy: 1, strokeStyle: '', fillStyle: '', lineDash: [] };
+  let state = { tx: 0, ty: 0, sx: 1, sy: 1, strokeStyle: '', fillStyle: '', lineDash: [], lineWidth: 1, globalAlpha: 1 };
   const ops = [];
-  let path = [];
+  let path = [], lastArc = null;
   const ctx = {
     ops,
     get strokeStyle() { return state.strokeStyle; },
     set strokeStyle(v) { state.strokeStyle = v; },
     get fillStyle() { return state.fillStyle; },
     set fillStyle(v) { state.fillStyle = v; },
-    setTransform() { ops.length = 0; stack.length = 0; state = { tx: 0, ty: 0, sx: 1, sy: 1, strokeStyle: '', fillStyle: '', lineDash: [] }; path = []; },
+    get lineWidth() { return state.lineWidth; },
+    set lineWidth(v) { state.lineWidth = v; },
+    get globalAlpha() { return state.globalAlpha; },
+    set globalAlpha(v) { state.globalAlpha = v; },
+    setTransform() { ops.length = 0; stack.length = 0; state = { tx: 0, ty: 0, sx: 1, sy: 1, strokeStyle: '', fillStyle: '', lineDash: [], lineWidth: 1, globalAlpha: 1 }; path = []; lastArc = null; },
     clearRect() { ops.length = 0; },
     fillRect(x, y, w, h) { ops.push({ op: 'fillRect', x: state.tx + x * state.sx, y: state.ty + y * state.sy, w: w * state.sx, h: h * state.sy, fillStyle: state.fillStyle }); },
     strokeRect(x, y, w, h) { ops.push({ op: 'strokeRect', x: state.tx + x * state.sx, y: state.ty + y * state.sy, w: w * state.sx, h: h * state.sy, strokeStyle: state.strokeStyle, lineDash: state.lineDash.slice() }); },
@@ -52,21 +56,27 @@ function createMockCtx() {
     translate(x, y) { state.tx += x * state.sx; state.ty += y * state.sy; ops.push({ op: 'translate', x: state.tx, y: state.ty }); },
     scale(x, y) { state.sx *= x; state.sy *= y; },
     rotate() {},
-    beginPath() { path = []; },
+    beginPath() { path = []; lastArc = null; },
     moveTo(x, y) { path.push(['M', state.tx + x * state.sx, state.ty + y * state.sy]); },
     lineTo(x, y) { path.push(['L', state.tx + x * state.sx, state.ty + y * state.sy]); },
     closePath() {},
-    arc(x, y, r) { ops.push({ op: 'arc', x: state.tx + x * state.sx, y: state.ty + y * state.sy, r }); },
-    ellipse() {}, bezierCurveTo() {}, roundRect() {},
+    arc(x, y, r) {
+      lastArc = { op: 'arc', x: state.tx + x * state.sx, y: state.ty + y * state.sy, r, strokeStyle: state.strokeStyle, fillStyle: state.fillStyle, lineDash: state.lineDash.slice(), globalAlpha: state.globalAlpha };
+      ops.push(lastArc);
+    },
+    ellipse() {}, bezierCurveTo() {},
+    roundRect(x, y, w, h, r) { ops.push({ op: 'roundRect', x: state.tx + x * state.sx, y: state.ty + y * state.sy, w: w * state.sx, h: h * state.sy, r }); },
     stroke(p) {
       if (p instanceof Path2D) ops.push({ op: 'strokePath', d: p.d, x: state.tx, y: state.ty, strokeStyle: state.strokeStyle, lineDash: state.lineDash.slice() });
+      else if (lastArc) ops.push({ op: 'strokeArc', x: lastArc.x, y: lastArc.y, r: lastArc.r, strokeStyle: state.strokeStyle, lineDash: state.lineDash.slice(), lineWidth: state.lineWidth, globalAlpha: state.globalAlpha });
       else if (path.length) ops.push({ op: 'stroke', path: path.slice(), strokeStyle: state.strokeStyle, lineDash: state.lineDash.slice() });
     },
     fill(p) {
       if (p instanceof Path2D) ops.push({ op: 'fillPath', d: p.d, x: state.tx, y: state.ty, fillStyle: state.fillStyle });
+      else if (lastArc) ops.push({ op: 'fillArc', x: lastArc.x, y: lastArc.y, r: lastArc.r, fillStyle: state.fillStyle, globalAlpha: state.globalAlpha });
     },
     setLineDash(d) { state.lineDash = Array.isArray(d) ? d.slice() : []; },
-    fillText() {},
+    fillText(text, x, y) { ops.push({ op: 'fillText', text: String(text), x: state.tx + x * state.sx, y: state.ty + y * state.sy, fillStyle: state.fillStyle }); },
     measureText(text) { return { width: String(text).length * 7 }; },
   };
   return ctx;
@@ -177,9 +187,11 @@ function createViewerEnv(records) {
   graph.clientWidth = 360; graph.clientHeight = 200;
   graph._left = 860; graph._top = 120;
   ensure('pins', 'div').clientWidth = 400;
-  for (const id of ['plans', 'built', 'masonry', 'orders', 'workers', 'combat']) ensure('show-' + id, 'input').checked = true;
+  for (const id of ['plans', 'built', 'masonry', 'hotspots', 'orders', 'workers', 'combat']) ensure('show-' + id, 'input').checked = true;
   ensure('show-losses', 'input').checked = false;
+  ensure('show-ranges', 'input').checked = false;
   ensure('owner', 'select').value = 'all';
+  ensure('unit-filter', 'select').value = 'all';
   ensure('rate', 'select').value = '1';
   ensure('econ-seat', 'select').value = 'all';
   ensure('econ-metric', 'select');
@@ -1932,4 +1944,399 @@ class ReplayTheaterTests(unittest.TestCase):
             assert.equal(millArtPath, pathByKind.get(34), 'Site inspector schematic for Mill must draw the Mill vector icon');
             assert.notEqual(bakeryArtPath, millArtPath);
             env.dispose();
+        """)
+
+    def test_build_hotspots_aggregation_tick_bounds_toggle_and_inspection(self):
+        self.run_viewer_js(r"""
+            // Build 39 refused Iron Mine service attempts (ticks 200..4000, with 1-tile jitter) + 2 positive entries (must be ignored)
+            // + 89 blocked Stockpile construction rows (ticks 300..4700) + an unfulfilled planned Bakery + a moat refusal event.
+            const serviceChanges = [];
+            for (let i = 0; i < 39; i++) {
+                serviceChanges.push({
+                    tick: 101 + i * 100, // native 200..4000
+                    seat: 1, name: 'iron', state: 'refused',
+                    reason: i < 28 ? 'no native building after build-tool request' : 'no dry approach toward the stockpile',
+                    x: 24 + (i % 2), y: 26,
+                });
+            }
+            // Positive/resolved states must NEVER be counted as failure hotspots.
+            serviceChanges.push({ tick: 150, seat: 1, name: 'iron', state: 'requested', reason: 'native build tool requested', x: 24, y: 26 });
+            serviceChanges.push({ tick: 180, seat: 1, name: 'iron', state: 'observed', reason: 'native building observed', x: 24, y: 26 });
+            // Zero-coordinate waiting diagnostic anchors cleanly to the lord's keep courtyard.
+            serviceChanges.push({ tick: 401, seat: 1, name: 'barracks', state: 'waiting', reason: 'service resource floors not met', x: 0, y: 0 });
+            serviceChanges.push({ tick: 601, seat: 1, name: 'barracks', state: 'waiting', reason: 'service resource floors not met', x: 0, y: 0 });
+
+            const constructionChanges = [
+                [1, 1, 'built', 41, 70, 70],     // Seat 1 Keep (7x7 -> center 73,73)
+                [1, 2, 'built', 41, 75, 20],     // Seat 2 Keep
+                [1, 1, 'plan', 17, 45, 70],      // Planned Bakery -> unfulfilled after >=600 ticks, built at tick 2500
+                [2401, 1, 'built', 17, 45, 70],  // Built at native 2500
+                [1, 2, 'plan', 20, 55, 22],      // Seat 2 planned Quarry -> cancelled at native 400 (never built)
+                [301, 2, 'cancel', 20, 55, 22],
+            ];
+            for (let i = 0; i < 89; i++) {
+                constructionChanges.push([201 + i * 50, 1, 'blocked', 10, 52, 48, 52, 48, 'stockpile expansion blocked']);
+            }
+            const rec = {
+                schemaVersion: 3, matchId: 'hotspots', map: 'Valley', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 4901, nativeTick: 5000,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Widow' }],
+                castleServiceChanges: serviceChanges,
+                constructionChanges,
+                events: [
+                    // Castle service echo in events must NOT double-count serviceChanges.
+                    { tick: 101, seat: 1, message: 'Castle service iron refused: no native building after build-tool request at 24,26;' },
+                    // Explicit moat refusal event at (30, 55) MUST show up cleanly.
+                    { tick: 501, seat: 1, message: 'Native moat plan refused at 30,55; steep slope' },
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 70, 70], [2, 41, 75, 20]], troops: [] },
+                    { tick: 901, nativeTick: 1000, worldRecorded: true, buildings: [[1, 41, 70, 70], [2, 41, 75, 20]], troops: [] },
+                    { tick: 2401, nativeTick: 2500, worldRecorded: true, buildings: [[1, 41, 70, 70], [2, 41, 75, 20], [1, 17, 45, 70]], troops: [] },
+                    { tick: 4901, nativeTick: 5000, worldRecorded: true, buildings: [[1, 41, 70, 70], [2, 41, 75, 20], [1, 17, 45, 70]], troops: [] },
+                ],
+            };
+            const env = createViewerEnv([rec]);
+            const allocAfterMount = Path2D.allocations;
+            const texts = () => env.ctx.ops.filter(o => o.op === 'fillText').map(o => o.text);
+            const scrubTo = tick => { const s = env.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+
+            // At tick 100: zero failures yet!
+            assert.ok(!texts().some(t => /\d+×/.test(t)), 'tick 100 must have no hotspot repeat pills yet');
+
+            // At tick 1000: partial cumulative counts (9 Iron mine 200..1000, 15 Stockpile 300..1000, 2 Barracks waiting at keep,
+            // 1 unfulfilled Bakery plan >=600 ticks, 1 cancelled Quarry for Widow, 1 refused Moat at 30,55).
+            scrubTo(1000);
+            const t1000 = texts();
+            assert.ok(t1000.some(t => t.startsWith('9×') && /Iron mine/.test(t)), 'expected 9× Iron mine hotspot at tick 1000, got: ' + JSON.stringify(t1000));
+            assert.ok(t1000.some(t => t.startsWith('15×') && /Stockpile/.test(t)), 'expected 15× Stockpile hotspot at tick 1000');
+            assert.ok(t1000.some(t => t.startsWith('2×') && /Barracks/.test(t)), 'expected keep-anchored 2× Barracks deferred hotspot');
+            assert.ok(t1000.some(t => t.startsWith('1×') && /Bakery/.test(t)), 'expected unfulfilled planned Bakery hotspot at tick 1000');
+            assert.ok(t1000.some(t => t.startsWith('1×') && /Quarry/.test(t)), 'expected cancelled Quarry hotspot for Widow');
+            assert.ok(t1000.some(t => t.startsWith('1×') && /moat/i.test(t)), 'expected moat refusal hotspot from event');
+
+            // At tick 2500: Bakery is now built, so its temporary unfulfilled-plan hotspot disappears cleanly!
+            scrubTo(2500);
+            assert.ok(!texts().some(t => /Bakery/.test(t)), 'once Bakery is built, its temporary unfulfilled-plan hotspot must clear');
+
+            // At tick 5000: full 39× Iron mine and 89× Stockpile counts!
+            scrubTo(5000);
+            const t5000 = texts();
+            assert.ok(t5000.some(t => t.startsWith('39×') && /Iron mine/.test(t)), 'expected 39× Iron mine hotspot at tick 5000, got: ' + JSON.stringify(t5000));
+            assert.ok(t5000.some(t => t.startsWith('89×') && /Stockpile/.test(t)), 'expected 89× Stockpile hotspot at tick 5000, got: ' + JSON.stringify(t5000));
+
+            // Hovering the 39× Iron mine hotspot shows exact count, building name, tick span, and recorded reasons in #tip!
+            const ironTextOp = env.ctx.ops.find(o => o.op === 'fillText' && /^39×/.test(o.text));
+            assert.ok(ironTextOp, '39× Iron mine pill text op must be recorded');
+            env.canvas.dispatchEvent({
+                type: 'pointermove', pointerId: 1, pointerType: 'mouse',
+                clientX: env.canvas._left + ironTextOp.x, clientY: env.canvas._top + ironTextOp.y,
+                offsetX: ironTextOp.x, offsetY: ironTextOp.y,
+            });
+            assert.equal(env.tip.hidden, false);
+            assert.match(env.tip.textContent, /Hotspot · 39× Iron mine refused \(Copper\)/);
+            assert.ok(env.tip.textContent.includes('Span · Tick ' + (200).toLocaleString() + '–' + (4000).toLocaleString()),
+                'hover tooltip must show exact tick span, got: ' + env.tip.textContent);
+            assert.match(env.tip.textContent, /no native building after build-tool request \(28×\)/);
+            assert.match(env.tip.textContent, /no dry approach toward the stockpile \(11×\)/);
+
+            // Clicking the 89× Stockpile hotspot pill opens Site & Workforce inspector with full failure breakdown!
+            const stockTextOp = env.ctx.ops.find(o => o.op === 'fillText' && /^89×/.test(o.text));
+            assert.ok(stockTextOp);
+            env.canvas.dispatchEvent({
+                type: 'click',
+                clientX: env.canvas._left + stockTextOp.x, clientY: env.canvas._top + stockTextOp.y,
+            });
+            assert.equal(env.ensure('site').hidden, false);
+            assert.equal(env.ensure('tile-inspector').hidden, false);
+            assert.ok(env.ensure('entity-detail').textContent.includes('Copper · 89× Stockpile blocked · Tick ' + (300).toLocaleString() + '–' + (4700).toLocaleString()),
+                'inspector must show exact Stockpile hotspot span, got: ' + env.ensure('entity-detail').textContent);
+            assert.match(env.ensure('entity-detail').textContent, /stockpile expansion blocked \(89×\)/);
+
+            // Owner filter isolates seat 2 hotspots (Quarry only, hiding Copper's 39× Iron mine & 89× Stockpile).
+            const ownerSel = env.ensure('owner');
+            ownerSel.value = '2';
+            ownerSel.dispatchEvent({ type: 'change' });
+            const tOwner2 = texts();
+            assert.ok(tOwner2.some(t => /Quarry/.test(t)), 'seat 2 filter should show Widow Quarry hotspot');
+            assert.ok(!tOwner2.some(t => /Iron mine|Stockpile/.test(t)), 'seat 2 filter must hide Copper hotspots');
+            ownerSel.value = 'all';
+            ownerSel.dispatchEvent({ type: 'change' });
+
+            // Toggling #show-hotspots OFF hides all hotspot pills cleanly and disables hotspot hit-testing.
+            const hsToggle = env.ensure('show-hotspots');
+            hsToggle.checked = false;
+            hsToggle.dispatchEvent({ type: 'change' });
+            assert.ok(!texts().some(t => /39×|89×/.test(t)), 'unchecking #show-hotspots must hide all hotspot pills');
+            hsToggle.checked = true;
+            hsToggle.dispatchEvent({ type: 'change' });
+            assert.ok(texts().some(t => /39×/.test(t)) && texts().some(t => /89×/.test(t)), 're-checking #show-hotspots must restore hotspot pills');
+
+            assert.equal(Path2D.allocations, allocAfterMount, 'hotspot rendering must allocate zero new Path2D objects');
+            env.dispose();
+        """)
+
+    def test_unit_stack_count_badges_zoom_splitting_inspection_and_role_filter(self):
+        self.run_viewer_js(r"""
+            const troops = [];
+            let serial = 100;
+            // 12 Copper Archers (type 22, ranged) across 4 tightly adjacent tiles (50..51, 50..51)
+            for (const [x, y] of [[50,50],[50,50],[50,50],[51,50],[51,50],[51,50],[50,51],[50,51],[50,51],[51,51],[51,51],[51,51]]) {
+                troops.push([1, 22, x, y, ++serial, 100, 100]);
+            }
+            // 5 Widow Horse Archers (type 74, ranged + cavalry) overlapping at (51, 50): different owner, MUST NOT merge!
+            for (let i = 0; i < 5; i++) troops.push([2, 74, 51, 50, ++serial, 120, 120]);
+            // 4 Copper Crossbowmen (type 23, ranged) stacked on exact same tile (64, 50)
+            for (let i = 0; i < 4; i++) troops.push([1, 23, 64, 50, ++serial, 100, 100]);
+            // 3 Copper Knights (type 28, heavy + cavalry) at (30, 50)
+            for (let i = 0; i < 3; i++) troops.push([1, 28, 30, 50, ++serial, 200, 200]);
+            // 2 Copper Catapults (type 39, siege) at (40, 72)
+            for (let i = 0; i < 2; i++) troops.push([1, 39, 40, 72, ++serial, 150, 150]);
+            // 1 singleton Copper Pikeman (type 25, heavy + infantry) at (78, 50): MUST NOT render a stack badge!
+            troops.push([1, 25, 78, 50, ++serial, 160, 160]);
+
+            const rec = {
+                schemaVersion: 3, matchId: 'unit-stacks', map: 'Plains', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Widow' }],
+                frames: [{ tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], troops }],
+            };
+            const env = createViewerEnv([rec]);
+            const allocAfterMount = Path2D.allocations;
+            const badgeTexts = () => env.ctx.ops.filter(o => o.op === 'fillText' && /^\d+×$/.test(o.text)).map(o => o.text);
+
+            // At zoom 1 (scale ~5.58), tightly overlapping troops render crisp stack count badges (never merging across owners/types, no 1× badge).
+            const badgesAll = badgeTexts();
+            assert.deepEqual(badgesAll.slice().sort(), ['12×', '2×', '3×', '4×', '5×'],
+                'expected exact stack badges 12×, 5×, 4×, 3×, 2× (no 1× badge), got: ' + JSON.stringify(badgesAll));
+
+            // Hovering the 12× Archer stack badge shows stack summary in #tip!
+            const archerBadge = env.ctx.ops.find(o => o.op === 'fillText' && o.text === '12×');
+            assert.ok(archerBadge);
+            env.canvas.dispatchEvent({
+                type: 'pointermove', pointerId: 1, pointerType: 'mouse',
+                clientX: env.canvas._left + archerBadge.x, clientY: env.canvas._top + archerBadge.y,
+                offsetX: archerBadge.x, offsetY: archerBadge.y,
+            });
+            assert.equal(env.tip.hidden, false);
+            assert.match(env.tip.textContent, /Copper · 12× Archer \(4 tiles\)/);
+
+            // Clicking the 12× Archer stack badge exposes all 12 individual units in #entity-picker with serials & Follow unit!
+            env.canvas.dispatchEvent({
+                type: 'click',
+                clientX: env.canvas._left + archerBadge.x, clientY: env.canvas._top + archerBadge.y,
+            });
+            const picker = env.ensure('entity-picker');
+            const archerOptions = [...picker.options].filter(o => /Archer #\d+ · Copper/.test(o.textContent));
+            assert.equal(archerOptions.length, 12, 'clicking 12× stack badge must expose all 12 individual units for inspection');
+            assert.equal(env.ensure('track-unit').hidden, false, 'individual unit Follow button must remain available');
+
+            // Zooming in 4x (scale ~22.3 >= 12): the 4-tile 12-Archer group splits into four separate 3× tile stacks,
+            // while the exact same-tile 4× Crossbowman stack stays 4×!
+            env.ensure('zoom-in').click();
+            env.ensure('zoom-in').click();
+            const zoomedBadges = badgeTexts();
+            assert.ok(!zoomedBadges.includes('12×'), 'zooming in past threshold must split multi-tile 12× group into per-tile stacks: ' + JSON.stringify(zoomedBadges));
+            assert.equal(zoomedBadges.filter(t => t === '3×').length, 4, 'each of the 4 adjacent tiles with 3 archers should show its own 3× stack');
+            assert.ok(zoomedBadges.includes('4×'), 'exact same-tile 4× Crossbowman stack must remain stacked when zoomed in');
+            env.ensure('fit-map').click();
+
+            // Unit role filter tests:
+            const uf = env.ensure('unit-filter');
+            const setFilter = val => { uf.value = val; uf.dispatchEvent({ type: 'change' }); };
+
+            // Ranged -> 12× Archers, 5× Horse Archers, 4× Crossbowmen (hides Knights, Catapults, Pikeman).
+            setFilter('ranged');
+            assert.deepEqual(badgeTexts().slice().sort(), ['12×', '4×', '5×']);
+
+            // Heavy -> 3× Knights (plus singleton Pikeman, no badge) -> hides Archers, Crossbowmen, Horse Archers, Catapults.
+            setFilter('heavy');
+            assert.deepEqual(badgeTexts().slice().sort(), ['3×']);
+
+            // Cavalry -> 3× Knights + 5× Horse Archers!
+            setFilter('cavalry');
+            assert.deepEqual(badgeTexts().slice().sort(), ['3×', '5×']);
+
+            // Siege -> 2× Catapults only!
+            setFilter('siege');
+            assert.deepEqual(badgeTexts().slice().sort(), ['2×']);
+
+            // Clicking tile (50, 50) while Siege filter is active reports the hidden Archers on that tile cleanly.
+            const p50 = env.tilePoint(50, 50);
+            env.canvas.dispatchEvent({ type: 'click', clientX: p50.clientX, clientY: p50.clientY });
+            assert.match(env.ensure('tile-state').textContent, /3 more units hidden by siege filter/);
+
+            // Reset back to All restores all 5 badges.
+            setFilter('all');
+            assert.deepEqual(badgeTexts().slice().sort(), ['12×', '2×', '3×', '4×', '5×']);
+            assert.equal(Path2D.allocations, allocAfterMount, 'unit stack rendering & filtering must allocate zero new Path2D objects');
+            env.dispose();
+        """)
+
+    def test_fortification_and_siege_range_rings_hover_select_toggle_and_mounted_ballista(self):
+        self.run_viewer_js(r"""
+            const near = (a, b, tol = 0.25) => Math.abs(a - b) <= tol;
+            const rec = {
+                schemaVersion: 3, matchId: 'range-rings', map: 'Bastion', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                constructionChanges: [
+                    [1, 1, 'built', 74, 15, 20],  // Lookout Tower 3x3 -> center (16, 21), range 52t
+                    [1, 1, 'built', 75, 35, 20],  // Perimeter Turret 4x4 -> center (36.5, 21.5), range 42t
+                    [1, 1, 'built', 76, 55, 20],  // Defense Turret 5x5 -> center (57, 22), range 47t
+                    [1, 1, 'built', 77, 15, 55],  // Square Tower 6x6 -> center (17.5, 57.5), 47t + mounted Ballista 65t
+                    [1, 1, 'built', 78, 45, 55],  // Round Tower 6x6 -> center (47.5, 57.5), 47t + Ballista cap 65t
+                    [1, 1, 'built', 45, 72, 55],  // Large Gatehouse 7x7 -> center (75, 58), range 38t
+                    [1, 1, 'built', 80, 72, 20],  // Catapult Tent 3x3 -> center (73, 21), range 58t
+                    [1, 1, 'plan', 74, 20, 82],   // Planned Lookout Tower 3x3 -> center (21, 83), preview 52t
+                ],
+                frames: [{
+                    tick: 1, nativeTick: 100, worldRecorded: true,
+                    buildings: [[1,74,15,20],[1,75,35,20],[1,76,55,20],[1,77,15,55],[1,78,45,55],[1,45,72,55],[1,80,72,20]],
+                    troops: [
+                        [1, 61, 18, 58, 501, 100, 100], // Mounted Ballista on Square Tower (15..20, 55..60)
+                        [1, 40, 82, 82, 502, 150, 150], // Field Trebuchet at (82, 82), range 78t
+                    ],
+                }],
+            };
+            const env = createViewerEnv([rec]);
+            const allocAfterMount = Path2D.allocations;
+            const scale = Math.min((800 - 26) / 100, (600 - 42) / 100);
+            const rangeArcs = () => env.ctx.ops.filter(o => o.op === 'strokeArc' && o.r >= 20 * scale && o.lineDash.length > 0);
+            const hasRingAt = (tx, ty, radiusTiles) => {
+                const pt = env.tilePoint(tx, ty);
+                return rangeArcs().some(a => near(a.x, pt.px, 0.8) && near(a.y, pt.py, 0.8) && near(a.r, radiusTiles * scale, 0.8));
+            };
+            const hoverTile = (tx, ty) => {
+                const pt = env.tilePoint(tx, ty);
+                env.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            };
+            const clickTile = (tx, ty) => {
+                const pt = env.tilePoint(tx, ty);
+                env.canvas.dispatchEvent({ type: 'click', clientX: pt.clientX, clientY: pt.clientY });
+            };
+
+            // Default (#show-ranges unchecked, nothing hovered or selected): zero fortification range rings drawn.
+            assert.equal(rangeArcs().length, 0, 'no tactical range rings should draw by default without hover/selection/toggle');
+
+            // 1. Hover Lookout Tower (74): draws 52t ring centered on (16, 21) and shows Range line in #tip.
+            hoverTile(16, 21);
+            assert.ok(hasRingAt(16, 21, 52), 'hovering Lookout Tower must draw 52-tile firing range ring');
+            assert.match(env.tip.textContent, /Range · Garrison 52t/);
+
+            // Leaving canvas clears the hovered range ring cleanly.
+            env.canvas.dispatchEvent({ type: 'pointerleave', pointerId: 1, pointerType: 'mouse' });
+            assert.equal(rangeArcs().length, 0, 'pointerleave must clear hovered fortification range ring');
+
+            // 2. Hover Square Tower (77) with Mounted Ballista (61) on it: draws BOTH 47t garrison & 65t Mounted Ballista rings!
+            hoverTile(18, 58);
+            assert.ok(hasRingAt(17.5, 57.5, 47), 'Square Tower must draw 47t garrison range ring');
+            assert.ok(hasRingAt(17.5, 57.5, 65), 'Square Tower with Mounted Ballista must draw 65t mounted ballista range ring');
+            assert.match(env.tip.textContent, /Mounted Tower Ballista 65t/);
+
+            // 3. Hover Round Tower (78) without artillery: draws 47t garrison + 65t ballista capability preview ring!
+            hoverTile(47, 57);
+            assert.ok(hasRingAt(47.5, 57.5, 47), 'Round Tower must draw 47t garrison range ring');
+            assert.ok(hasRingAt(47.5, 57.5, 65), 'hovered Round Tower must draw 65t ballista capability ring');
+
+            // 4. Hover Planned Lookout Tower (74): draws planned 52t preview ring!
+            hoverTile(21, 83);
+            assert.ok(hasRingAt(21, 83, 52), 'hovering planned Lookout Tower must draw 52t preview ring');
+            env.canvas.dispatchEvent({ type: 'pointerleave', pointerId: 1, pointerType: 'mouse' });
+
+            // 5. Clicking Gatehouse (45) persists 38t range ring after hover clears AND adds Tactical range in #site-facts!
+            clickTile(75, 58);
+            assert.ok(hasRingAt(75, 58, 38), 'selecting Gatehouse must draw 38t parapet range ring');
+            const factsText = env.ensure('site-facts').children.map(div => div.children.map(c => c.textContent).join(': ')).join(' | ');
+            assert.match(factsText, /Tactical range: Parapet 38t/);
+
+            // 6. Clicking Catapult Tent (80) draws 58t artillery site range ring!
+            clickTile(73, 21);
+            assert.ok(hasRingAt(73, 21, 58), 'selecting Catapult Tent must draw 58t artillery range ring');
+
+            // 7. Clicking field Trebuchet unit (40) draws 78t siege range ring!
+            clickTile(82, 82);
+            assert.ok(hasRingAt(82, 82, 78), 'selecting field Trebuchet unit must draw 78t siege range ring');
+
+            // 8. Clicking open ground clears selected range ring.
+            clickTile(5, 5);
+            assert.equal(rangeArcs().length, 0, 'clicking open ground must clear selected range ring');
+
+            // 9. Toggling #show-ranges ON draws all standing fortifications & deployed artillery at once without duplicating the mounted tower ballista!
+            const rangeToggle = env.ensure('show-ranges');
+            rangeToggle.checked = true;
+            rangeToggle.dispatchEvent({ type: 'change' });
+            assert.ok(hasRingAt(16, 21, 52), 'global ranges toggle must draw Lookout Tower 52t');
+            assert.ok(hasRingAt(36.5, 21.5, 42), 'global ranges toggle must draw Perimeter Turret 42t');
+            assert.ok(hasRingAt(57, 22, 47), 'global ranges toggle must draw Defense Turret 47t');
+            assert.ok(hasRingAt(17.5, 57.5, 47) && hasRingAt(17.5, 57.5, 65), 'global ranges toggle must draw Square Tower 47t + mounted Ballista 65t');
+            assert.ok(hasRingAt(47.5, 57.5, 47), 'global ranges toggle must draw Round Tower 47t');
+            assert.ok(hasRingAt(75, 58, 38), 'global ranges toggle must draw Gatehouse 38t');
+            assert.ok(hasRingAt(73, 21, 58), 'global ranges toggle must draw Catapult Tent 58t');
+            assert.ok(hasRingAt(82, 82, 78), 'global ranges toggle must draw field Trebuchet 78t');
+            // Mounted Ballista on Square Tower should produce only ONE 65t ring at the tower (no duplicate unit ring).
+            const ballista65Rings = rangeArcs().filter(a => near(a.r, 65 * scale, 0.8));
+            assert.equal(ballista65Rings.length, 1, 'mounted tower ballista must not draw duplicate 65t rings in global toggle mode');
+
+            // Toggling #show-ranges OFF clears all ambient rings cleanly.
+            rangeToggle.checked = false;
+            rangeToggle.dispatchEvent({ type: 'change' });
+            assert.equal(rangeArcs().length, 0, 'unchecking #show-ranges must clear ambient range rings');
+
+            assert.equal(Path2D.allocations, allocAfterMount, 'range ring rendering must allocate zero new Path2D objects');
+            env.dispose();
+        """)
+
+    def test_overlay_pure_helpers_edge_cases(self):
+        self.run_js("""
+            // classifyHotspotState ignores positive/non-failure states and distinguishes danger vs deferred.
+            for (const ok of ['observed', 'requested', 'funding', 'built', 'complete', 'ok', 'ready']) {
+                assert.equal(classifyHotspotState(ok, 'anything'), null);
+            }
+            assert.equal(classifyHotspotState('refused', 'no building'), 'refused');
+            assert.equal(classifyHotspotState('blocked', 'overlap'), 'blocked');
+            assert.equal(classifyHotspotState('waiting', 'no walkable perimeter access'), 'blocked');
+            assert.equal(classifyHotspotState('waiting', 'service resource floors not met'), 'deferred');
+            assert.equal(classifyHotspotState('failed', 'timeout'), 'failed');
+
+            // aggregateHotspotRecords respects tick cutoff, owner filter, spatial merge radius, and reason frequency ordering.
+            const recs = [
+                { tick: 100, owner: 1, kind: 5, buildingKey: 'kind:5', buildingName: 'Iron mine', x: 40, y: 40, state: 'refused', reason: 'reason A', count: 3 },
+                { tick: 200, owner: 1, kind: 5, buildingKey: 'kind:5', buildingName: 'Iron mine', x: 42, y: 41, state: 'deferred', reason: 'reason B', count: 1 },
+                { tick: 300, owner: 1, kind: 5, buildingKey: 'kind:5', buildingName: 'Iron mine', x: 80, y: 80, state: 'failed', reason: 'far site', count: 2 },
+                { tick: 500, owner: 1, kind: 5, buildingKey: 'kind:5', buildingName: 'Iron mine', x: 40, y: 40, state: 'refused', reason: 'future', count: 10 },
+            ];
+            const agg = aggregateHotspotRecords(recs, 400);
+            assert.equal(agg.length, 2, 'nearby records within <=3 tiles merge while distant site stays separate; future tick excluded');
+            assert.equal(agg[0].count, 4);
+            assert.equal(agg[0].primaryState, 'refused');
+            assert.equal(agg[0].topReason, 'reason A');
+            assert.deepEqual([agg[0].firstTick, agg[0].lastTick], [100, 200]);
+            assert.equal(agg[1].count, 2);
+
+            // clusterTroops never clusters Lords (type 55) or distinct types/owners, and respects scale zoom threshold.
+            const rows = [
+                [1, 55, 10, 10, 1], [1, 55, 10, 10, 2],
+                [1, 22, 20, 20, 3], [1, 22, 21, 20, 4], [1, 22, 20, 20, 5],
+                [2, 22, 20, 20, 6], [1, 25, 20, 20, 7],
+            ];
+            const zoomedOut = clusterTroops(rows, 5);
+            assert.equal(zoomedOut.filter(c => c.type === 55).length, 2, 'Lords stay unclustered singletons');
+            assert.equal(zoomedOut.find(c => c.owner === 1 && c.type === 22).units.length, 3);
+            const zoomedIn = clusterTroops(rows, 16);
+            const seat1ArchersZoomed = zoomedIn.filter(c => c.owner === 1 && c.type === 22).map(c => c.units.length).sort();
+            assert.deepEqual(seat1ArchersZoomed, [1, 2], 'at scale >= 12 adjacent tiles split while exact same-tile units stay stacked');
+
+            // unitMatchesFilter dual-role classification checks.
+            assert.equal(unitMatchesFilter(28, 'heavy'), true);
+            assert.equal(unitMatchesFilter(28, 'cavalry'), true);
+            assert.equal(unitMatchesFilter(28, 'ranged'), false);
+            assert.equal(unitMatchesFilter(74, 'ranged'), true);
+            assert.equal(unitMatchesFilter(74, 'cavalry'), true);
+            assert.equal(unitMatchesFilter(61, 'siege'), true);
+            assert.equal(unitMatchesFilter(55, 'all'), true);
+            assert.equal(unitMatchesFilter(55, 'siege'), false);
         """)
