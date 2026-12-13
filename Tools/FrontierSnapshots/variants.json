@@ -1,0 +1,4 @@
+[
+  {"name": "hold", "posture": "fortify", "focus": "ranged", "milestone": "economy"},
+  {"name": "push", "posture": "assault", "focus": "mobile", "milestone": "muster"}
+]
