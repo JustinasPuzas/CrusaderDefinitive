@@ -230,7 +230,7 @@ public sealed unsafe partial class Captain
     private readonly Dictionary<int,List<int>> deposits=new Dictionary<int,List<int>>();
     private bool ResourceSite(Plan p,int attempt,List<Building> buildings,ref int x,ref int y)
     {
-        if(p.Type!=IronMine && p.Type!=Quarry && p.Type!=Orchard && p.Type!=WheatFarm && p.Type!=DairyFarm) return true;
+        if(p.Type!=IronMine && p.Type!=Quarry && !IsFertileFarm(p.Type)) return true;
         List<int> cells;
         if(!deposits.TryGetValue(p.Type,out cells)) {
             cells=new List<int>();
@@ -368,8 +368,26 @@ public sealed unsafe partial class Captain
             }
             if (CopperOrchardPlacement(p.Type)) {
                 string why;
-                if (!FindCopperOrchardSite(p,own,buildings,out x,out y,out why)) {
+                if (!FindCopperOrchardSite(p,hud->game_time,own,buildings,out x,out y,out why)) {
                     EstateBuildMiss(p,tick,hud,"no clear fertile orchard site linked to an owned granary");
+                    continue;
+                }
+                if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
+                continue;
+            }
+            if (frontierName != null && IsFertileFarm(p.Type)) {
+                string why;
+                if (!FindFrontierFarmSite(p,hud->game_time,own,buildings,out x,out y,out why)) {
+                    EstateBuildMiss(p,tick,hud,"no clear fertile "+p.Name+" site linked to an owned storehouse");
+                    continue;
+                }
+                if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
+                continue;
+            }
+            if (frontierName != null && p.Type == Woodcutter) {
+                string why;
+                if (!FindFrontierWoodcutterSite(p,tick,hud->game_time,own,buildings,out x,out y,out why)) {
+                    EstateBuildMiss(p,tick,hud,"no clear woodcutter site near reachable standing timber");
                     continue;
                 }
                 if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
@@ -444,7 +462,7 @@ public sealed unsafe partial class Captain
                 continue;
             }
             var ground=(layerTerrain ?? Terrain)(x,y);
-            if (ground.structure_layer!=0 || ((p.Type==Orchard || p.Type==DairyFarm) && ground.town_oasis==0) ||
+            if (ground.structure_layer!=0 || (IsFertileFarm(p.Type) && ground.town_oasis==0) ||
                 FrontierMineralReserved(p.Type,x,y)) {
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site occupied, unfertile or reserved for minerals");
                 continue;

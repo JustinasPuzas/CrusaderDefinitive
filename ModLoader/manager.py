@@ -89,6 +89,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "bbf42f78d46f85646461ec73ea0c981eef3472eae8be8c49d749ef878be25f3f",  # quarry-aware pre-quarry stone-import cap release
         "68e96ac87fad0e0af43569a9ef790c6ef4a396fbe977bed76697c736e163420a",  # iron-mine mineral survey/corridor release
         "8f251412a1cfa3d6ea36c1bc85e7aee14aedb24430b38fd96e4e9b2088812256",  # inner-layer service fallback/opening freeze/early quarry release
+        "c0681da0b681b026e7dba52bcb48a1338bb3f41fd78236bcad744e899e19b432",  # farm refusal blacklist, widened fertile search, woodcutter/curtain stall release
     }),
 }
 
