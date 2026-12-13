@@ -785,6 +785,68 @@ class GuardTests(unittest.TestCase):
                 if os.path.lexists(junction):
                     os.rmdir(junction)
 
+    @unittest.skipUnless(os.name == "nt" and Path("D:/").is_dir(), "Windows D: extended namespace path identity")
+    def test_on_d_preserves_filesystem_identity_and_rejects_extended_namespace_aliasing(self):
+        with tempfile.TemporaryDirectory(prefix="on-d-identity-", dir=headless.scratch()) as tmp:
+            base = Path(tmp).resolve()
+            plain_dir = base / "slot"
+            plain_dir.mkdir()
+            space_dir = Path("\\\\?\\" + str(base) + "\\slot ")
+            space_child = Path("\\\\?\\" + str(base) + "\\slot \\child")
+            dot_dir = Path("\\\\?\\" + str(base) + "\\slot.")
+            nul_dir = Path("\\\\?\\" + str(base) + "\\NUL")
+            os.mkdir(space_dir)
+            os.mkdir(space_child)
+            os.mkdir(dot_dir)
+            os.mkdir(nul_dir)
+            try:
+                # Confirm the two-directory fixture creates distinct NTFS objects.
+                self.assertFalse(os.path.samefile(plain_dir, space_dir))
+                self.assertFalse(os.path.samefile(plain_dir, dot_dir))
+
+                # Ordinary existing and missing \\?\D:\ paths preserve exact destination identity.
+                ext_plain = Path("\\\\?\\" + str(plain_dir))
+                norm_existing = headless.on_d(ext_plain)
+                self.assertEqual(norm_existing, plain_dir)
+                self.assertFalse(str(norm_existing).startswith("\\\\?\\"))
+                self.assertTrue(os.path.samefile(ext_plain, norm_existing))
+
+                ext_missing = Path("\\\\?\\" + str(plain_dir / "missing" / "child"))
+                norm_missing = headless.on_d(ext_missing)
+                self.assertEqual(norm_missing, plain_dir / "missing" / "child")
+                norm_missing.mkdir(parents=True)
+                self.assertTrue(os.path.samefile(ext_missing, norm_missing))
+
+                # Spellings whose Windows destination changes without \\?\ must be rejected.
+                for bad in (
+                    space_dir,
+                    space_child,
+                    Path("\\\\?\\" + str(base) + "\\slot \\missing"),
+                    dot_dir,
+                    Path("\\\\?\\" + str(base) + "\\slot.\\missing"),
+                    nul_dir,
+                    Path("\\\\?\\" + str(base) + "\\NUL\\missing"),
+                    Path(str(base) + "\\missing "),
+                    Path(str(base) + "\\missing."),
+                    Path(str(base) + "\\NUL"),
+                    Path("\\\\?\\" + str(plain_dir) + "\\..\\slot"),
+                ):
+                    with self.subTest(bad=str(bad)), self.assertRaises(ValueError):
+                        headless.on_d(bad)
+
+                # If opening the prefix-free spelling fails (e.g. MAX_PATH restriction), do not strip \\?\.
+                real_stat = os.stat
+                def reject_plain_stat(target, *args, **kwargs):
+                    if str(target) == str(plain_dir):
+                        raise FileNotFoundError(2, "simulated plain open failure", str(target))
+                    return real_stat(target, *args, **kwargs)
+                with patch.object(os, "stat", side_effect=reject_plain_stat), self.assertRaises(ValueError):
+                    headless.on_d(ext_plain)
+            finally:
+                for ext_path in (space_child, space_dir, dot_dir, nul_dir):
+                    if os.path.exists(ext_path):
+                        os.rmdir(ext_path)
+
     @unittest.skipUnless(os.name == "nt" and Path("D:/").is_dir(), "Windows D: concurrent realpath race test")
     def test_on_d_concurrent_resolve_and_mkdir_across_four_threads_zero_of_thirty(self):
         trials = 30

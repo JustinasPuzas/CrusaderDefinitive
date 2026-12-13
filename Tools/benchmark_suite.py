@@ -982,15 +982,16 @@ def _is_within(child: Path, parent: Path) -> bool:
 def _is_reparse_node(node: Path) -> bool:
     if node.is_symlink():
         return True
-    if os.name == "nt" and node.exists():
-        attrs = ctypes.windll.kernel32.GetFileAttributesW(str(node))
+    if os.name == "nt":
+        attrs = ctypes.windll.kernel32.GetFileAttributesW(str(node)) & 0xFFFFFFFF
         if attrs != 0xFFFFFFFF and (attrs & 0x0400):  # FILE_ATTRIBUTE_REPARSE_POINT
             return True
     return False
 
 
 def _check_ancestors_not_reparse(target: Path, *, context_label: str) -> None:
-    abs_target = Path(os.path.abspath(str(target)))
+    text = str(target)
+    abs_target = Path(text) if (os.name == "nt" and text.startswith("\\\\?\\")) else Path(os.path.abspath(text))
     chain: list[Path] = []
     cur = abs_target
     while True:
@@ -1003,6 +1004,10 @@ def _check_ancestors_not_reparse(target: Path, *, context_label: str) -> None:
             continue
         if _is_reparse_node(node):
             raise DriveGuardrailError(f"Refusing to write {context_label} through symlink or reparse point: {node}")
+
+
+def _resolve_protected_root(path: Path) -> Path:
+    return headless.strip_extended_prefix(Path(path).resolve())
 
 
 def resolve_contained_path(base_dir: Path, *parts: str, require_d: bool = True) -> Path:
@@ -1028,6 +1033,7 @@ def resolve_contained_path(base_dir: Path, *parts: str, require_d: bool = True) 
         resolved_candidate = headless.on_d(candidate) if require_d else candidate.resolve()
     except ValueError as exc:
         raise DriveGuardrailError(str(exc)) from exc
+    _check_ancestors_not_reparse(resolved_candidate, context_label="benchmark output")
     if resolved_candidate == resolved_base or not _is_within(resolved_candidate, resolved_base):
         raise DriveGuardrailError(
             f"Resolved output path {resolved_candidate} escapes validated root {resolved_base}."
@@ -1088,22 +1094,29 @@ def validate_work_dir(
         resolved = headless.on_d(candidate)
     except ValueError as exc:
         raise DriveGuardrailError(str(exc)) from exc
+    _check_ancestors_not_reparse(resolved, context_label="benchmark work directory")
 
     if resolved.parent == resolved:
         raise DriveGuardrailError(f"Benchmark work directory must be a subdirectory on D:, not drive root {resolved}.")
 
     protected: list[tuple[str, Path]] = []
     if game is not None:
-        protected.append(("game installation", Path(game).resolve()))
+        protected.append(("game installation", _resolve_protected_root(game)))
     if profile is not None:
-        protected.append(("player profile", Path(profile).resolve()))
+        protected.append(("player profile", _resolve_protected_root(profile)))
     if local_low_root is not None:
-        protected.append(("LocalLow", Path(local_low_root).resolve()))
+        protected.append(("LocalLow", _resolve_protected_root(local_low_root)))
     for label, path in extra_protected:
-        protected.append((label, Path(path).resolve()))
+        protected.append((label, _resolve_protected_root(path)))
 
     for label, root in protected:
-        if resolved == root or _is_within(resolved, root) or _is_within(root, resolved):
+        same_target = False
+        if resolved.exists() and root.exists():
+            try:
+                same_target = os.path.samefile(resolved, root)
+            except OSError:
+                same_target = False
+        if same_target or resolved == root or _is_within(resolved, root) or _is_within(root, resolved):
             raise DriveGuardrailError(
                 f"Benchmark work directory {resolved} must not overlap the {label} ({root})."
             )
@@ -1112,13 +1125,14 @@ def validate_work_dir(
 
 def _assert_contained_path(path: Path, root: Path, *, label: str, require_d: bool = True) -> Path:
     """Verify an externally returned output path stays strictly inside root (and on D: when required)."""
-    abs_path = Path(os.path.abspath(str(path)))
-    _check_ancestors_not_reparse(abs_path, context_label=label)
+    raw_path = Path(path)
+    _check_ancestors_not_reparse(raw_path, context_label=label)
     try:
-        resolved_path = headless.on_d(abs_path) if require_d else abs_path.resolve()
-        resolved_root = headless.on_d(root) if require_d else Path(root).resolve()
+        resolved_path = headless.on_d(raw_path) if require_d else raw_path.resolve()
+        resolved_root = headless.on_d(Path(root)) if require_d else Path(root).resolve()
     except ValueError as exc:
         raise DriveGuardrailError(f"Invalid {label} {path}: {exc}") from exc
+    _check_ancestors_not_reparse(resolved_path, context_label=label)
     if resolved_path == resolved_root or not _is_within(resolved_path, resolved_root):
         raise DriveGuardrailError(
             f"Resolved {label} {resolved_path} escapes validated root {resolved_root}."

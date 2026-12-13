@@ -528,6 +528,50 @@ class DriveGuardrailAndSlotConcurrencyTests(BenchmarkSuiteTestBase):
             with self.subTest(bad_base=str(bad_base)), self.assertRaises(bs.DriveGuardrailError):
                 bs.resolve_contained_path(bad_base, "scenarios", "crater_lake_1v1", require_d=True)
 
+    @unittest.skipUnless(os.name == "nt" and Path("D:/").is_dir(), "Windows D: work-dir path identity guardrails")
+    def test_validate_work_dir_preserves_identity_and_rejects_extended_namespace_aliasing(self):
+        protected_dir = self.root / "GameDir"
+        protected_dir.mkdir()
+        valid_dir = self.root / "ValidWork"
+        valid_dir.mkdir()
+        space_dir = Path("\\\\?\\" + str(self.root) + "\\GameDir ")
+        dot_dir = Path("\\\\?\\" + str(self.root) + "\\GameDir.")
+        os.mkdir(space_dir)
+        os.mkdir(dot_dir)
+        try:
+            self.assertFalse(os.path.samefile(protected_dir, space_dir))
+            self.assertFalse(os.path.samefile(protected_dir, dot_dir))
+
+            # Trailing space/dot extended paths must never silently redirect to protected_dir.
+            for bad_work in (
+                space_dir,
+                Path("\\\\?\\" + str(self.root) + "\\GameDir \\sub"),
+                dot_dir,
+                Path("\\\\?\\" + str(self.root) + "\\GameDir.\\sub"),
+                Path(str(self.root) + "\\MissingWork "),
+            ):
+                with self.subTest(bad_work=str(bad_work)), self.assertRaises(bs.DriveGuardrailError):
+                    bs.validate_work_dir(bad_work, game=protected_dir)
+
+            # _assert_contained_path must also reject extended aliasing instead of stripping via abspath.
+            with self.assertRaises(bs.DriveGuardrailError):
+                bs._assert_contained_path(space_dir, self.root, label="report path", require_d=True)
+
+            # Normal extended work_dir preserves exact samefile identity and detects extended protected overlap.
+            ext_valid = Path("\\\\?\\" + str(valid_dir))
+            ext_protected = Path("\\\\?\\" + str(protected_dir))
+            validated = bs.validate_work_dir(ext_valid, game=ext_protected)
+            self.assertEqual(validated, valid_dir.resolve())
+            self.assertFalse(str(validated).startswith("\\\\?\\"))
+            self.assertTrue(os.path.samefile(ext_valid, validated))
+
+            with self.assertRaises(bs.DriveGuardrailError):
+                bs.validate_work_dir(valid_dir, game=ext_valid)
+        finally:
+            for ext_path in (space_dir, dot_dir):
+                if os.path.exists(ext_path):
+                    os.rmdir(ext_path)
+
     def test_output_containment_and_protected_publish_replays_dir_guardrails(self):
         game, profile, lords = make_fake_environment(self.root)
         work_root = self.root / "contained-root"
