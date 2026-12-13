@@ -21,36 +21,33 @@ public sealed unsafe partial class Captain
         get { return highestArmy; }
     }
 
-    internal bool BenchmarkWallSealed(List<Building> buildings)
+    internal bool BenchmarkEnclosed
     {
-        return enclosed
-            || previousPerimeters.Count > 0
-            || (shared != null && shared.LayerSealed(buildings, Terrain));
+        get { return enclosed; }
     }
 
-    internal bool BenchmarkSharedWallActive
+    internal int BenchmarkFirstWallSealTick()
     {
-        get { return !String.IsNullOrEmpty(wallPlanPath) || (shared != null && shared.Keeps.Count >= 2); }
+        return BenchmarkEventTracker.FirstMatchingTick(events, BenchmarkEventTracker.IsWallSealMessage);
     }
 
-    internal bool BenchmarkProvidingRelief
+    internal bool BenchmarkAdoptedSharedWall()
     {
-        get { return allyDefenses.Values.Any(a => a.Helping); }
+        if (BenchmarkEventTracker.CountMatching(events, BenchmarkEventTracker.IsSharedWallAdoptionMessage) > 0)
+            return true;
+        return shared != null
+            && shared.Keeps != null
+            && BenchmarkEventTracker.IsFollowerSharedWallState(seat, shared.Keeps.Select(k => k.Owner), wallPlanPath);
     }
 
-    internal int BenchmarkEventCountMatching(string needle)
+    internal int BenchmarkReliefEventCount()
     {
-        int count = 0;
-        foreach (object entry in events)
-        {
-            if (entry == null) continue;
-            PropertyInfo prop = entry.GetType().GetProperty("message");
-            if (prop == null) continue;
-            string message = prop.GetValue(entry, null) as string;
-            if (message != null && message.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
-                count++;
-        }
-        return count;
+        return BenchmarkEventTracker.CountMatching(events, BenchmarkEventTracker.IsReliefMessage);
+    }
+
+    internal int BenchmarkAllyGiftEventCount()
+    {
+        return BenchmarkEventTracker.CountMatching(events, BenchmarkEventTracker.IsAllyGiftMessage);
     }
 
     internal void BenchmarkWriteReport(
@@ -116,6 +113,97 @@ public sealed unsafe partial class Captain
             benchmark = benchmarkPayload
         });
         File.WriteAllText(path, json, new UTF8Encoding(false));
+    }
+}
+
+internal static class BenchmarkEventTracker
+{
+    internal static bool IsWallSealMessage(string message)
+    {
+        return message != null
+            && message.StartsWith("Assigned perimeter complete around ", StringComparison.Ordinal);
+    }
+
+    internal static bool IsSharedWallAdoptionMessage(string message)
+    {
+        return message != null
+            && message.StartsWith("Adopted team enclosure ", StringComparison.Ordinal);
+    }
+
+    internal static bool IsFollowerSharedWallState(int seat, IEnumerable<int> keepOwners, string wallPlanPath)
+    {
+        if (String.IsNullOrEmpty(wallPlanPath) || keepOwners == null) return false;
+        int minOwner = int.MaxValue;
+        int count = 0;
+        foreach (int owner in keepOwners)
+        {
+            count++;
+            if (owner < minOwner) minOwner = owner;
+        }
+        return count >= 2 && seat != minOwner;
+    }
+
+    internal static bool IsReliefMessage(string message)
+    {
+        return message != null
+            && message.StartsWith("Providing relief to allied seat ", StringComparison.Ordinal);
+    }
+
+    internal static bool IsAllyGiftMessage(string message)
+    {
+        return message != null
+            && message.StartsWith("Sent ", StringComparison.Ordinal)
+            && message.IndexOf(" to allied seat ", StringComparison.Ordinal) >= 0;
+    }
+
+    internal static int CountMatching(IEnumerable<object> events, Func<string, bool> predicate)
+    {
+        if (events == null) return 0;
+        int count = 0;
+        foreach (object entry in events)
+        {
+            string message = ReadStringProperty(entry, "message");
+            if (predicate(message)) count++;
+        }
+        return count;
+    }
+
+    internal static int FirstMatchingTick(IEnumerable<object> events, Func<string, bool> predicate)
+    {
+        if (events == null) return 0;
+        int earliest = 0;
+        foreach (object entry in events)
+        {
+            string message = ReadStringProperty(entry, "message");
+            if (!predicate(message)) continue;
+            int tick = ReadIntProperty(entry, "tick");
+            if (tick > 0 && (earliest == 0 || tick < earliest))
+                earliest = tick;
+        }
+        return earliest;
+    }
+
+    internal static int CombineSealTicks(int observedStepTick, int eventTick)
+    {
+        if (eventTick > 0 && (observedStepTick <= 0 || eventTick < observedStepTick))
+            return eventTick;
+        return observedStepTick > 0 ? observedStepTick : 0;
+    }
+
+    private static string ReadStringProperty(object entry, string name)
+    {
+        if (entry == null) return null;
+        PropertyInfo prop = entry.GetType().GetProperty(name);
+        return prop == null ? null : prop.GetValue(entry, null) as string;
+    }
+
+    private static int ReadIntProperty(object entry, string name)
+    {
+        if (entry == null) return 0;
+        PropertyInfo prop = entry.GetType().GetProperty(name);
+        if (prop == null) return 0;
+        object val = prop.GetValue(entry, null);
+        return val is int ? (int)val : 0;
     }
 }
 
@@ -369,8 +457,9 @@ internal static unsafe class BenchmarkMatch
         var board = new Battlefield();
         var eliminated = new Dictionary<int, int>();
         int[] enemySeats = job.seats.Where(s => s.team != localSpec.team).Select(s => s.seat).ToArray();
+        var frontierSet = new HashSet<int> { localSpec.seat };
         int wallSealTick = 0;
-        bool sharedWallAdopted = false;
+        int simultaneousTeamPeakArmy = 0;
         int tick = 0;
         bool finished = false;
         int finalTick = 0;
@@ -402,6 +491,8 @@ internal static unsafe class BenchmarkMatch
                     UpdateEliminations(tick, hud, &score, job.seats, eliminated);
                     captain.ObserveResult(tick, hud, &score, job.seats.Select(s => s.name).ToArray(), job.seats.Length - 1);
                 }
+                int liveTeamArmy = board.Army().Count(u => frontierSet.Contains(u.Owner));
+                if (liveTeamArmy > simultaneousTeamPeakArmy) simultaneousTeamPeakArmy = liveTeamArmy;
                 bool won = tick >= 50 && !eliminated.ContainsKey(localSpec.seat) && enemySeats.All(id => eliminated.ContainsKey(id));
                 bool lost = tick >= 50 && eliminated.ContainsKey(localSpec.seat);
                 finished = won || lost || tick == job.ticks;
@@ -409,32 +500,30 @@ internal static unsafe class BenchmarkMatch
             if (!finished)
                 captain.Step(tick, hud, board, selected);
 
-            if (tick % 120 == 0 || finished)
-            {
-                var buildings = board.Buildings().ToList();
-                if (wallSealTick == 0 && captain.BenchmarkWallSealed(buildings))
-                    wallSealTick = tick;
-                if (captain.BenchmarkSharedWallActive)
-                    sharedWallAdopted = true;
-            }
+            if (wallSealTick == 0 && captain.BenchmarkEnclosed)
+                wallSealTick = tick;
+
             if (finished)
             {
                 finalTick = tick;
                 if (job.recordReplay) captain.RecordReplayCheckpoint(tick, hud, board, true);
                 var finalScore = GameWorld.ReadScore();
                 UpdateEliminations(tick, hud, &finalScore, job.seats, eliminated);
+                int finalTeamArmy = board.Army().Count(u => frontierSet.Contains(u.Owner));
+                if (finalTeamArmy > simultaneousTeamPeakArmy) simultaneousTeamPeakArmy = finalTeamArmy;
+                int exactSeal = BenchmarkEventTracker.CombineSealTicks(wallSealTick, captain.BenchmarkFirstWallSealTick());
                 var telemetry = new Dictionary<int, PeerTelemetry>();
                 telemetry[localSpec.seat] = new PeerTelemetry
                 {
                     seat = localSpec.seat,
                     peakArmy = captain.BenchmarkPeakArmy,
-                    wallSealTick = wallSealTick,
-                    sharedWallAdopted = sharedWallAdopted,
-                    teamReliefEvents = captain.BenchmarkEventCountMatching("Providing relief to allied seat"),
-                    allyGiftEvents = captain.BenchmarkEventCountMatching("to allied seat"),
+                    wallSealTick = exactSeal,
+                    sharedWallAdopted = captain.BenchmarkAdoptedSharedWall(),
+                    teamReliefEvents = captain.BenchmarkReliefEventCount(),
+                    allyGiftEvents = captain.BenchmarkAllyGiftEventCount(),
                     steps = tick
                 };
-                EmitUnifiedReport(job, loaded.mapSize, finalTick, hud, &finalScore, captain, eliminated, telemetry);
+                EmitUnifiedReport(job, job.seed, loaded.mapSize, finalTick, simultaneousTeamPeakArmy, hud, &finalScore, captain, eliminated, telemetry);
             }
         };
 
@@ -470,7 +559,8 @@ internal static unsafe class BenchmarkMatch
             Require(loaded.mapSize > 0 && loaded.playerID == localSeat,
                 "Map did not register expected host seat " + localSeat + " (got " + loaded.playerID + ").");
             E.SetUTF8MapName(job.mapName);
-            int seed = job.lockstep ? job.seed : E.StartMultiplayerGame(false);
+            if (!job.lockstep) E.StartMultiplayerGame(false);
+            int actualSeed = job.seed;
 
             foreach (var peerSpec in frontierSeats.Skip(1))
             {
@@ -490,14 +580,14 @@ internal static unsafe class BenchmarkMatch
                     wire.Timeout(30000);
                     wires.Add(peerSpec.seat, wire);
                     Require(wire.Input.ReadString() == token, "Peer token mismatch on seat " + peerSpec.seat);
-                    wire.Output.Write(seed);
+                    wire.Output.Write(actualSeed);
                     wire.Output.Flush();
                     Require(wire.Input.ReadInt32() == loaded.mapSize, "Peer map size mismatch on seat " + peerSpec.seat);
                 }
                 finally { server.Stop(); }
             }
 
-            E.DLL_SetMPRandSeed(seed);
+            E.DLL_SetMPRandSeed(actualSeed);
             E.DLL_StartMultiplayerGameSynced();
 
             var captain = CreateCaptain(job, localSeat, loaded.mapSize, data);
@@ -508,13 +598,12 @@ internal static unsafe class BenchmarkMatch
             var orders = new byte[1000000];
             var selection = new int[20000];
             var eliminated = new Dictionary<int, int>();
+            var frontierSet = new HashSet<int>(playerSeats);
 
             int lastClock = -1;
             int steps = 0;
             int wallSealTick = 0;
-            bool sharedWallAdopted = false;
-            bool wasHelping = false;
-            int reliefTransitions = 0;
+            int simultaneousTeamPeakArmy = 0;
 
             fixed (short* t = tiles)
             fixed (byte* r = radar, d = state, c = orders)
@@ -562,6 +651,8 @@ internal static unsafe class BenchmarkMatch
                             var score = GameWorld.ReadScore();
                             if (steps >= 50)
                                 UpdateEliminations(steps, hud, &score, job.seats, eliminated);
+                            int liveTeamArmy = board.Army().Count(u => frontierSet.Contains(u.Owner));
+                            if (liveTeamArmy > simultaneousTeamPeakArmy) simultaneousTeamPeakArmy = liveTeamArmy;
                             bool allEnemiesDown = steps >= 50 && enemySeats.All(id => eliminated.ContainsKey(id));
                             bool allAlliesDown = steps >= 50 && playerSeats.All(id => eliminated.ContainsKey(id));
                             endNow = allEnemiesDown || allAlliesDown || frame == job.ticks;
@@ -569,17 +660,9 @@ internal static unsafe class BenchmarkMatch
                         if (!endNow && !eliminated.ContainsKey(localSeat))
                             captain.Step(steps, hud, board, selected);
 
-                        if (steps % 120 == 0 || endNow)
-                        {
-                            var buildings = board.Buildings().ToList();
-                            if (wallSealTick == 0 && captain.BenchmarkWallSealed(buildings))
-                                wallSealTick = steps;
-                            if (captain.BenchmarkSharedWallActive)
-                                sharedWallAdopted = true;
-                            bool helping = captain.BenchmarkProvidingRelief;
-                            if (helping && !wasHelping) reliefTransitions++;
-                            wasHelping = helping;
-                        }
+                        if (wallSealTick == 0 && captain.BenchmarkEnclosed)
+                            wallSealTick = steps;
+
                         if (endNow) break;
                     }
                 }
@@ -598,19 +681,21 @@ internal static unsafe class BenchmarkMatch
 
                 var finalScore = GameWorld.ReadScore();
                 UpdateEliminations(steps, finalHud, &finalScore, job.seats, eliminated);
+                int finalTeamArmy = board.Army().Count(u => frontierSet.Contains(u.Owner));
+                if (finalTeamArmy > simultaneousTeamPeakArmy) simultaneousTeamPeakArmy = finalTeamArmy;
                 if (job.recordReplay && finalHud != null)
                     captain.RecordReplayCheckpoint(steps, finalHud, board, true);
 
                 var telemetry = new Dictionary<int, PeerTelemetry>();
-                int hostRelief = Math.Max(reliefTransitions, captain.BenchmarkEventCountMatching("Providing relief to allied seat"));
+                int hostSeal = BenchmarkEventTracker.CombineSealTicks(wallSealTick, captain.BenchmarkFirstWallSealTick());
                 telemetry[localSeat] = new PeerTelemetry
                 {
                     seat = localSeat,
                     peakArmy = captain.BenchmarkPeakArmy,
-                    wallSealTick = wallSealTick,
-                    sharedWallAdopted = sharedWallAdopted,
-                    teamReliefEvents = hostRelief,
-                    allyGiftEvents = captain.BenchmarkEventCountMatching("to allied seat"),
+                    wallSealTick = hostSeal,
+                    sharedWallAdopted = captain.BenchmarkAdoptedSharedWall(),
+                    teamReliefEvents = captain.BenchmarkReliefEventCount(),
+                    allyGiftEvents = captain.BenchmarkAllyGiftEventCount(),
                     steps = steps
                 };
                 foreach (var peerSpec in frontierSeats.Skip(1))
@@ -619,7 +704,7 @@ internal static unsafe class BenchmarkMatch
                     if (File.Exists(peerFile))
                         telemetry[peerSpec.seat] = Json.Deserialize<PeerTelemetry>(File.ReadAllText(peerFile, Encoding.UTF8));
                 }
-                EmitUnifiedReport(job, loaded.mapSize, steps, finalHud, &finalScore, captain, eliminated, telemetry);
+                EmitUnifiedReport(job, actualSeed, loaded.mapSize, steps, simultaneousTeamPeakArmy, finalHud, &finalScore, captain, eliminated, telemetry);
             }
             return 0;
         }
@@ -682,8 +767,6 @@ internal static unsafe class BenchmarkMatch
                     var selection = new int[20000];
 
                     int lastClock = -1, engineClock = -1, steps = 0, wallSealTick = 0;
-                    bool sharedWallAdopted = false, wasHelping = false;
-                    int reliefTransitions = 0;
 
                     fixed (short* t = tiles)
                     fixed (byte* r = radar, d = state, c = orders)
@@ -735,30 +818,21 @@ internal static unsafe class BenchmarkMatch
                                 steps++;
                                 if (hud->lord_alive[localSeat - 1] != 0)
                                     captain.Step(steps, hud, board, selected);
-                                if (steps % 120 == 0)
-                                {
-                                    var buildings = board.Buildings().ToList();
-                                    if (wallSealTick == 0 && captain.BenchmarkWallSealed(buildings))
-                                        wallSealTick = steps;
-                                    if (captain.BenchmarkSharedWallActive)
-                                        sharedWallAdopted = true;
-                                    bool helping = captain.BenchmarkProvidingRelief;
-                                    if (helping && !wasHelping) reliefTransitions++;
-                                    wasHelping = helping;
-                                }
+                                if (wallSealTick == 0 && captain.BenchmarkEnclosed)
+                                    wallSealTick = steps;
                             }
                         }
                     }
 
-                    int reliefCount = Math.Max(reliefTransitions, captain.BenchmarkEventCountMatching("Providing relief to allied seat"));
+                    int exactSeal = BenchmarkEventTracker.CombineSealTicks(wallSealTick, captain.BenchmarkFirstWallSealTick());
                     var telemetry = new PeerTelemetry
                     {
                         seat = localSeat,
                         peakArmy = captain.BenchmarkPeakArmy,
-                        wallSealTick = wallSealTick,
-                        sharedWallAdopted = sharedWallAdopted,
-                        teamReliefEvents = reliefCount,
-                        allyGiftEvents = captain.BenchmarkEventCountMatching("to allied seat"),
+                        wallSealTick = exactSeal,
+                        sharedWallAdopted = captain.BenchmarkAdoptedSharedWall(),
+                        teamReliefEvents = captain.BenchmarkReliefEventCount(),
+                        allyGiftEvents = captain.BenchmarkAllyGiftEventCount(),
                         steps = steps
                     };
                     string outPath = Path.Combine(Environment.CurrentDirectory, "peer-" + localSeat + "-telemetry.json");
@@ -774,8 +848,8 @@ internal static unsafe class BenchmarkMatch
     }
 
     private static void EmitUnifiedReport(
-        Request job, int mapSize, int finalTick, E.PlayStateReturnData* hud,
-        E.multiplayer_stats_export* score, Captain captain,
+        Request job, int actualSeed, int mapSize, int finalTick, int simultaneousTeamPeakArmy,
+        E.PlayStateReturnData* hud, E.multiplayer_stats_export* score, Captain captain,
         Dictionary<int, int> eliminated, Dictionary<int, PeerTelemetry> telemetry)
     {
         var frontierSeats = job.seats.Where(s => s.kind == "frontier").ToArray();
@@ -802,7 +876,7 @@ internal static unsafe class BenchmarkMatch
         int frontierStone = 0, rivalStone = 0;
         int frontierIron = 0, rivalIron = 0;
         int frontierFood = 0, frontierWood = 0;
-        int frontierPeakArmy = 0;
+        int singleSeatPeak = 0;
         int earliestWallSeal = 0;
         bool sharedWallAdopted = false;
         int teamReliefEvents = 0;
@@ -833,7 +907,7 @@ internal static unsafe class BenchmarkMatch
                 frontierIron += iron;
                 frontierFood += food;
                 frontierWood += wood;
-                frontierPeakArmy += seatPeak;
+                if (seatPeak > singleSeatPeak) singleSeatPeak = seatPeak;
                 if (seatSeal > 0 && (earliestWallSeal == 0 || seatSeal < earliestWallSeal))
                     earliestWallSeal = seatSeal;
                 if (pt != null)
@@ -886,15 +960,22 @@ internal static unsafe class BenchmarkMatch
             });
         }
 
+        // For 1v1 preserve single-seat HUD peak; for 2v2 report true simultaneous
+        // team troop count observed on the same tick (never summing separate seat peaks).
+        int frontierPeakArmy = frontierSeats.Length == 1
+            ? Math.Max(simultaneousTeamPeakArmy, singleSeatPeak)
+            : simultaneousTeamPeakArmy;
+
         object benchmarkPayload = new
         {
             scenarioId = job.scenarioId,
             map = job.mapName,
             mapSize,
-            seed = job.seed,
+            seed = actualSeed,
             ticksLimit = job.ticks,
             peaceMinutes = job.peaceMinutes,
             prebuilt = job.prebuilt,
+            warChest = job.warChest,
             lockstep = job.lockstep,
             outcome = normalizedOutcome,
             outcomeDetail = outcomeText,
@@ -920,7 +1001,7 @@ internal static unsafe class BenchmarkMatch
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(job.reportPath)));
         captain.BenchmarkWriteReport(
-            job.reportPath, finalTick, job.seed, hud, score,
+            job.reportPath, finalTick, actualSeed, hud, score,
             job.warChest ? 10000 : 2000, outcomeText, scoresList.ToArray(), benchmarkPayload);
     }
 }

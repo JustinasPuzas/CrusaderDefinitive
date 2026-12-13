@@ -124,6 +124,74 @@ OUTCOME_RANK: dict[str, int] = {
 }
 
 _SAFE_FILE_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SCENARIO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_WIN_RESERVED_NAMES: frozenset[str] = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
+def validate_scenario_id(scenario_id: Any) -> str:
+    """Validate that a scenario ID is a single safe path component with no traversal or reserved names."""
+    if not isinstance(scenario_id, str) or not scenario_id.strip():
+        raise ValueError("Scenario 'id' must be a non-empty string.")
+    sid = scenario_id.strip()
+    if sid != scenario_id:
+        raise ValueError(f"Scenario id {scenario_id!r} must not have leading or trailing whitespace.")
+    if ".." in sid or "/" in sid or "\\" in sid or ":" in sid or "\x00" in sid:
+        raise ValueError(f"Scenario id {sid!r} must be a single path component without separators or '..'.")
+    if not _SCENARIO_ID_RE.fullmatch(sid):
+        raise ValueError(
+            f"Scenario id {sid!r} contains unsupported characters; use 1..64 ASCII letters, digits, '.', '_', or '-' starting with alphanumeric."
+        )
+    base_stem = sid.split(".", 1)[0].casefold()
+    if base_stem in _WIN_RESERVED_NAMES:
+        raise ValueError(f"Scenario id {sid!r} uses a reserved Windows device name.")
+    return sid
+
+
+def validate_castle_file(castle_path: Path) -> None:
+    """Validate that a custom lord .aivjson castle file parses cleanly into AIVLoader.SaveData shape."""
+    try:
+        raw = Path(castle_path).read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise ValueError(f"Could not read castle file {castle_path}: {exc}") from exc
+    try:
+        payload = _loads_strict_json(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid JSON in castle file {castle_path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"Castle file {castle_path} must be a JSON object.")
+    frames = payload.get("frames")
+    if not isinstance(frames, list):
+        raise ValueError(f"Castle file {castle_path} must contain a 'frames' list of frame objects.")
+    for idx, frame in enumerate(frames):
+        if not isinstance(frame, dict):
+            raise ValueError(f"Castle file {castle_path} frames[{idx}] must be an object.")
+        if "itemType" in frame and type(frame["itemType"]) is not int:
+            raise ValueError(f"Castle file {castle_path} frames[{idx}].itemType must be an integer.")
+        if "tilePositionOfsets" in frame:
+            offsets = frame["tilePositionOfsets"]
+            if not isinstance(offsets, list) or any(type(v) is not int for v in offsets):
+                raise ValueError(
+                    f"Castle file {castle_path} frames[{idx}].tilePositionOfsets must be a list of integers."
+                )
+        if "shouldPause" in frame and not isinstance(frame["shouldPause"], bool):
+            raise ValueError(f"Castle file {castle_path} frames[{idx}].shouldPause must be a boolean.")
+    misc = payload.get("miscItems")
+    if misc is not None:
+        if not isinstance(misc, list):
+            raise ValueError(f"Castle file {castle_path} 'miscItems' must be a list of objects when present.")
+        for idx, item in enumerate(misc):
+            if not isinstance(item, dict):
+                raise ValueError(f"Castle file {castle_path} miscItems[{idx}] must be an object.")
+            for key in ("itemType", "positionOfset", "number"):
+                if key in item and type(item[key]) is not int:
+                    raise ValueError(f"Castle file {castle_path} miscItems[{idx}].{key} must be an integer.")
+    pause_delay = payload.get("pauseDelayAmount")
+    if pause_delay is not None and type(pause_delay) is not int:
+        raise ValueError(f"Castle file {castle_path} 'pauseDelayAmount' must be an integer when present.")
 
 
 # ---------------------------------------------------------------------------
@@ -442,11 +510,12 @@ def load_manifest(manifest_path: Optional[Path] = None) -> tuple[ScenarioSpec, .
         if not isinstance(row, dict):
             errors.append(f"{prefix}: expected an object.")
             continue
-        sid = row.get("id")
-        if not isinstance(sid, str) or not sid.strip():
-            errors.append(f"{prefix}: missing non-empty 'id'.")
+        raw_sid = row.get("id")
+        try:
+            sid = validate_scenario_id(raw_sid)
+        except ValueError as exc:
+            errors.append(f"{prefix}: {exc}")
             continue
-        sid = sid.strip()
         map_name = row.get("map") or row.get("map_name")
         if not isinstance(map_name, str) or not map_name.strip():
             errors.append(f"{sid}: missing non-empty 'map'.")
@@ -590,9 +659,9 @@ def _discover_lord_index(lords_roots: Sequence[Path]) -> tuple[dict[str, catalog
         for folder in folders:
             try:
                 lord = catalog.lord_files(folder)
-                profile_data = lord.read_profile()
-                if not isinstance(profile_data, dict):
-                    errors.append(f"Lord profile {lord.profile} has non-object 'lord' payload.")
+                raw_root = _loads_strict_json(lord.profile.read_text(encoding="utf-8-sig"))
+                if not isinstance(raw_root, dict) or not isinstance(raw_root.get("lord"), dict):
+                    errors.append(f"Lord profile {lord.profile} must contain an object 'lord' payload.")
                     continue
             except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 errors.append(f"Invalid custom lord asset in {folder}: {exc}")
@@ -669,6 +738,11 @@ def validate_manifest(
         seen_ids.add(effective_spec.id)
 
         scenario_errors: list[str] = []
+        try:
+            validate_scenario_id(effective_spec.id)
+        except ValueError as exc:
+            scenario_errors.append(str(exc))
+
         if not 0 <= effective_spec.peace_minutes <= 60:
             scenario_errors.append(f"{effective_spec.id}: peace_minutes must be 0..60, got {effective_spec.peace_minutes}.")
         if not 1 <= effective_spec.ticks <= 2147483646:
@@ -685,6 +759,16 @@ def validate_manifest(
             if actual_nums != expected_nums:
                 scenario_errors.append(
                     f"{effective_spec.id}: seat numbers must be contiguous {expected_nums}, got {actual_nums}."
+                )
+
+        for s in ordered_seats:
+            if type(s.team) is not int or not 1 <= s.team <= 8:
+                scenario_errors.append(
+                    f"{effective_spec.id} seat {s.seat}: team must be in 1..8, got {s.team!r}."
+                )
+            if not isinstance(s.name, str) or not s.name.strip():
+                scenario_errors.append(
+                    f"{effective_spec.id} seat {s.seat}: seat name must be a non-empty string."
                 )
 
         teams = {s.team for s in ordered_seats}
@@ -725,6 +809,7 @@ def validate_manifest(
         # Resolve and validate every seat's lord assets
         resolved_seats: list[ResolvedSeat] = []
         next_custom_slot = 30
+        used_custom_slots: set[int] = set()
         for s in ordered_seats:
             if s.kind == "frontier":
                 if s.name not in FRONTIER_LORDS:
@@ -776,14 +861,29 @@ def validate_manifest(
                         f"{effective_spec.id} seat {s.seat}: custom lord '{s.name}' has no .aivjson castle file."
                     )
                     continue
-                assigned_slot = s.lord_type if s.lord_type is not None else next_custom_slot
+                try:
+                    validate_castle_file(castle_path)
+                except ValueError as exc:
+                    scenario_errors.append(f"{effective_spec.id} seat {s.seat}: {exc}")
+                    continue
+                if s.lord_type is not None:
+                    assigned_slot = s.lord_type
+                else:
+                    while next_custom_slot in used_custom_slots:
+                        next_custom_slot += 1
+                    assigned_slot = next_custom_slot
+                    next_custom_slot += 1
                 if not 30 <= assigned_slot <= 37:
                     scenario_errors.append(
                         f"{effective_spec.id} seat {s.seat}: custom lord_type must be 30..37, got {assigned_slot}."
                     )
                     continue
-                if s.lord_type is None:
-                    next_custom_slot += 1
+                if assigned_slot in used_custom_slots:
+                    scenario_errors.append(
+                        f"{effective_spec.id} seat {s.seat}: duplicate custom lord_type {assigned_slot}."
+                    )
+                    continue
+                used_custom_slots.add(assigned_slot)
                 resolved_seats.append(ResolvedSeat(
                     seat=s.seat,
                     team=s.team,
@@ -847,11 +947,99 @@ def _is_within(child: Path, parent: Path) -> bool:
         return False
 
 
+def _is_reparse_node(node: Path) -> bool:
+    if node.is_symlink():
+        return True
+    if os.name == "nt" and node.exists():
+        attrs = ctypes.windll.kernel32.GetFileAttributesW(str(node))
+        if attrs != 0xFFFFFFFF and (attrs & 0x0400):  # FILE_ATTRIBUTE_REPARSE_POINT
+            return True
+    return False
+
+
+def _check_ancestors_not_reparse(target: Path, *, context_label: str) -> None:
+    abs_target = Path(os.path.abspath(str(target)))
+    chain: list[Path] = []
+    cur = abs_target
+    while True:
+        chain.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for node in reversed(chain):
+        if node.parent == node:
+            continue
+        if _is_reparse_node(node):
+            raise DriveGuardrailError(f"Refusing to write {context_label} through symlink or reparse point: {node}")
+
+
+def resolve_contained_path(base_dir: Path, *parts: str, require_d: bool = True) -> Path:
+    """Resolve a descendant path strictly contained within base_dir (and on D: when require_d)."""
+    resolved_base = headless.on_d(Path(base_dir)) if require_d else Path(base_dir).resolve()
+    for part in parts:
+        if (
+            not isinstance(part, str)
+            or not part
+            or part in (".", "..")
+            or "/" in part
+            or "\\" in part
+            or ":" in part
+            or "\x00" in part
+        ):
+            raise DriveGuardrailError(f"Unsafe output path component {part!r} under {resolved_base}.")
+    candidate = resolved_base.joinpath(*parts)
+    _check_ancestors_not_reparse(candidate, context_label="benchmark output")
+    try:
+        resolved_candidate = headless.on_d(candidate) if require_d else candidate.resolve()
+    except ValueError as exc:
+        raise DriveGuardrailError(str(exc)) from exc
+    if resolved_candidate == resolved_base or not _is_within(resolved_candidate, resolved_base):
+        raise DriveGuardrailError(
+            f"Resolved output path {resolved_candidate} escapes validated root {resolved_base}."
+        )
+    return resolved_candidate
+
+
+def validate_publish_replays_dir(
+    publish_dir: Path,
+    *,
+    game: Optional[Path] = None,
+    profile: Optional[Path] = None,
+    local_low_root: Optional[Path] = None,
+    extra_protected: Sequence[tuple[str, Path]] = (),
+) -> Path:
+    """Validate that a replay publish directory is non-reparse and outside protected game/LocalLow trees."""
+    abs_path = Path(os.path.abspath(str(publish_dir)))
+    _check_ancestors_not_reparse(abs_path, context_label="published replays")
+    resolved = abs_path.resolve()
+    if resolved.parent == resolved:
+        raise DriveGuardrailError(f"Replay publish directory must not be a drive root: {resolved}.")
+
+    protected: list[tuple[str, Path]] = []
+    if game is not None:
+        protected.append(("game installation", Path(game).resolve()))
+    if profile is not None:
+        protected.append(("player profile", Path(profile).resolve()))
+    if local_low_root is not None:
+        protected.append(("LocalLow", Path(local_low_root).resolve()))
+    for label, path in extra_protected:
+        protected.append((label, Path(path).resolve()))
+
+    for label, root in protected:
+        if resolved == root or _is_within(resolved, root) or _is_within(root, resolved):
+            raise DriveGuardrailError(
+                f"Replay publish directory {resolved} must not overlap {label} ({root})."
+            )
+    return resolved
+
+
 def validate_work_dir(
     work_dir: Optional[Path],
     *,
     game: Optional[Path] = None,
     profile: Optional[Path] = None,
+    local_low_root: Optional[Path] = None,
+    extra_protected: Sequence[tuple[str, Path]] = (),
 ) -> Path:
     """Validate that the benchmark scratch/output folder lives strictly on D: and outside protected trees."""
     if work_dir is None:
@@ -860,6 +1048,7 @@ def validate_work_dir(
     else:
         candidate = Path(work_dir)
 
+    _check_ancestors_not_reparse(candidate, context_label="benchmark work directory")
     try:
         resolved = headless.on_d(candidate)
     except ValueError as exc:
@@ -873,6 +1062,10 @@ def validate_work_dir(
         protected.append(("game installation", Path(game).resolve()))
     if profile is not None:
         protected.append(("player profile", Path(profile).resolve()))
+    if local_low_root is not None:
+        protected.append(("LocalLow", Path(local_low_root).resolve()))
+    for label, path in extra_protected:
+        protected.append((label, Path(path).resolve()))
 
     for label, root in protected:
         if resolved == root or _is_within(resolved, root) or _is_within(root, resolved):
@@ -880,6 +1073,22 @@ def validate_work_dir(
                 f"Benchmark work directory {resolved} must not overlap the {label} ({root})."
             )
     return resolved
+
+
+def _assert_contained_path(path: Path, root: Path, *, label: str, require_d: bool = True) -> Path:
+    """Verify an externally returned output path stays strictly inside root (and on D: when required)."""
+    abs_path = Path(os.path.abspath(str(path)))
+    _check_ancestors_not_reparse(abs_path, context_label=label)
+    try:
+        resolved_path = headless.on_d(abs_path) if require_d else abs_path.resolve()
+        resolved_root = headless.on_d(root) if require_d else Path(root).resolve()
+    except ValueError as exc:
+        raise DriveGuardrailError(f"Invalid {label} {path}: {exc}") from exc
+    if resolved_path == resolved_root or not _is_within(resolved_path, resolved_root):
+        raise DriveGuardrailError(
+            f"Resolved {label} {resolved_path} escapes validated root {resolved_root}."
+        )
+    return resolved_path
 
 
 def compute_slot_plan(
@@ -1165,13 +1374,14 @@ class HostAuditor:
         after: HostAuditSnapshot,
         *,
         published_replay_paths: Sequence[Path] = (),
+        allowed_captain_dirs: Sequence[Path] = (),
     ) -> dict[str, Any]:
         allowed_captain_rel: set[str] = set()
-        if self.captain_root is not None and published_replay_paths:
+        if self.captain_root is not None and (published_replay_paths or allowed_captain_dirs):
             cap_resolved = self.captain_root.resolve()
-            for pub in published_replay_paths:
+            for allowed in (*published_replay_paths, *allowed_captain_dirs):
                 try:
-                    rel_path = Path(pub).resolve().relative_to(cap_resolved)
+                    rel_path = Path(allowed).resolve().relative_to(cap_resolved)
                 except ValueError:
                     continue
                 # Allow the published replay file and any parent directories created under CrusaderCaptain.
@@ -1264,7 +1474,7 @@ def compile_benchmark_runner(
 ) -> Path:
     """Compile Tools/BenchmarkMatch.cs once into stage/BenchmarkMatch.exe via D: build cache."""
     fw = framework_dir()
-    exe = headless.on_d(stage / "BenchmarkMatch.exe")
+    exe = resolve_contained_path(stage, "BenchmarkMatch.exe", require_d=True)
     refs = [fw / "System.Web.Extensions.dll"] + [data / "Managed" / (name + ".dll") for name in MANAGED]
     shim, main_flag = write_utf8_bootstrap(stage, "BenchmarkMatch")
     command = [
@@ -1347,14 +1557,17 @@ def _ensure_non_reparse_directory(target: Path) -> Path:
     for node in reversed(chain):
         if node.parent == node:
             continue
-        if node.is_symlink():
-            raise ValueError(f"Refusing to publish replays through symlinked path: {node}")
-        if os.name == "nt" and node.exists():
-            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(node))
-            if attrs != 0xFFFFFFFF and (attrs & 0x0400):  # FILE_ATTRIBUTE_REPARSE_POINT
-                raise ValueError(f"Refusing to publish replays through reparse point: {node}")
+        if _is_reparse_node(node):
+            raise ValueError(f"Refusing to publish replays through symlink or reparse point: {node}")
         if not node.exists():
-            node.mkdir()
+            try:
+                node.mkdir()
+            except FileExistsError:
+                pass
+        if _is_reparse_node(node):
+            raise ValueError(f"Refusing to publish replays through symlink or reparse point: {node}")
+        if not node.is_dir():
+            raise ValueError(f"Replay publish path component is not a directory: {node}")
     return target
 
 
@@ -1383,19 +1596,23 @@ def publish_replay_file(
     publish_dir: Path,
     *,
     stamp: Optional[str] = None,
+    actual_seed: Optional[int] = None,
 ) -> Path:
     """Atomically publish a completed benchmark HTML replay into the Replay Theater directory."""
     verified_dir = _ensure_non_reparse_directory(publish_dir)
     ts = stamp or datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
+    seed_val = scenario.spec.seed if actual_seed is None else actual_seed
     name = (
         f"{ts}_benchmark_{_safe_filename_stem(scenario.spec.id)}"
-        f"_{_safe_filename_stem(scenario.map_path.stem)}_seed-{scenario.spec.seed}.html"
+        f"_{_safe_filename_stem(scenario.map_path.stem)}_seed-{seed_val}.html"
     )
-    dest = verified_dir / name
-    pending = verified_dir / (name + ".pending")
+    dest = resolve_contained_path(verified_dir, name, require_d=False)
     data = Path(local_html).read_bytes()
+    fd, pending_name = tempfile.mkstemp(prefix=name + ".", suffix=".pending", dir=str(verified_dir))
+    pending = Path(pending_name)
     try:
-        pending.write_bytes(data)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
         os.replace(pending, dest)
     finally:
         if pending.exists():
@@ -1417,15 +1634,15 @@ def run_scenario_worker(
     timeout: int,
 ) -> tuple[int, Path, Path, float]:
     """Execute one scenario inside its own isolated D: Shared/headless.py Slot."""
-    scenario_dir = headless.on_d(work_root / "scenarios" / resolved.spec.id)
+    scenario_dir = resolve_contained_path(work_root, "scenarios", resolved.spec.id, require_d=True)
     scenario_dir.mkdir(parents=True, exist_ok=True)
     slot = headless.Slot(scenario_dir, replays=False)
     slot.env["FRONTIER_TEAM_RULES"] = resolved.spec.team_rules
     slot.env["CRUSADER_SLOT_TIMINGS"] = "1"
 
-    report_path = scenario_dir / "report.json"
-    request_path = scenario_dir / "request.json"
-    log_path = scenario_dir / "runner.log"
+    report_path = resolve_contained_path(scenario_dir, "report.json", require_d=True)
+    request_path = resolve_contained_path(scenario_dir, "request.json", require_d=True)
+    log_path = resolve_contained_path(scenario_dir, "runner.log", require_d=True)
     request_payload = build_scenario_request_payload(
         resolved,
         report_path=report_path,
@@ -1604,6 +1821,8 @@ def aggregate_suite_summary(
     suite_wall_clock_seconds: float,
     host_audit: Mapping[str, Any],
     comparison: Optional[Mapping[str, Any]] = None,
+    run_dir: Optional[Path] = None,
+    setup_error: Optional[str] = None,
 ) -> dict[str, Any]:
     """Assemble the unified machine-readable suite-summary.json structure."""
     completed = [r for r in scenario_results if r.get("status") == "completed"]
@@ -1655,7 +1874,8 @@ def aggregate_suite_summary(
     }
 
     passed = (
-        len(failed) == 0
+        setup_error is None
+        and len(failed) == 0
         and bool(host_audit.get("passed", False))
         and (dry_run or len(completed) == len(scenario_results))
     )
@@ -1674,6 +1894,10 @@ def aggregate_suite_summary(
         "hostAudit": dict(host_audit),
         "scenarios": [dict(r) for r in scenario_results],
     }
+    if run_dir is not None:
+        summary["runDir"] = str(run_dir)
+    if setup_error is not None:
+        summary["setupError"] = setup_error
     if comparison is not None:
         summary["comparison"] = dict(comparison)
     return summary
@@ -1706,6 +1930,78 @@ def _num_delta(current: Any, baseline: Any) -> Optional[float | int]:
     return None
 
 
+def _normalize_seat_inputs(raw_seats: Any) -> Optional[tuple[tuple[int, int, str, str], ...]]:
+    if not isinstance(raw_seats, list):
+        return None
+    normalized: list[tuple[int, int, str, str]] = []
+    for entry in raw_seats:
+        if not isinstance(entry, dict):
+            return None
+        seat = entry.get("seat")
+        team = entry.get("team")
+        kind = entry.get("kind")
+        name = entry.get("name")
+        if type(seat) is not int or type(team) is not int or not isinstance(kind, str) or not isinstance(name, str):
+            return None
+        normalized.append((seat, team, kind.strip().casefold(), name.strip().casefold()))
+    normalized.sort(key=lambda item: item[0])
+    return tuple(normalized)
+
+
+def _extract_input_signature(row: Mapping[str, Any], suite: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract normalized match input fields recorded on a scenario row or parent suite."""
+    sig: dict[str, Any] = {}
+    if "map" in row:
+        sig["map"] = str(row["map"]).strip().casefold() if row["map"] is not None else None
+    if "mode" in row:
+        sig["mode"] = str(row["mode"]).strip().casefold() if row["mode"] is not None else None
+    if "seed" in row:
+        sig["seed"] = row["seed"] if type(row["seed"]) is int else None
+    elif isinstance(row.get("metrics"), Mapping) and "seed" in row["metrics"]:
+        mseed = row["metrics"]["seed"]
+        sig["seed"] = mseed if type(mseed) is int else None
+    if "peaceMinutes" in row:
+        sig["peaceMinutes"] = row["peaceMinutes"] if type(row["peaceMinutes"]) is int else None
+    if "ticksLimit" in row:
+        sig["ticksLimit"] = row["ticksLimit"] if type(row["ticksLimit"]) is int else None
+    if "prebuilt" in row:
+        sig["prebuilt"] = row["prebuilt"] if isinstance(row["prebuilt"], bool) else None
+    if "warChest" in row:
+        sig["warChest"] = row["warChest"] if isinstance(row["warChest"], bool) else None
+    if "lockstep" in row:
+        sig["lockstep"] = row["lockstep"] if isinstance(row["lockstep"], bool) else None
+    elif "lockstep" in suite:
+        sig["lockstep"] = suite["lockstep"] if isinstance(suite["lockstep"], bool) else None
+    if "teamRules" in row:
+        sig["teamRules"] = str(row["teamRules"]).strip() if row["teamRules"] is not None else None
+    if "seats" in row:
+        sig["seats"] = _normalize_seat_inputs(row["seats"])
+    return sig
+
+
+def _compare_scenario_inputs(
+    cur_row: Mapping[str, Any],
+    current: Mapping[str, Any],
+    base_row: Mapping[str, Any],
+    baseline: Mapping[str, Any],
+) -> list[str]:
+    """Return human-readable mismatch descriptions whenever comparable match inputs differ."""
+    cur_sig = _extract_input_signature(cur_row, current)
+    base_sig = _extract_input_signature(base_row, baseline)
+    mismatches: list[str] = []
+    for field in ("map", "mode", "seed", "peaceMinutes", "ticksLimit", "prebuilt", "warChest", "lockstep", "teamRules", "seats"):
+        if field not in cur_sig or field not in base_sig:
+            continue
+        c_val = cur_sig[field]
+        b_val = base_sig[field]
+        if c_val != b_val:
+            if field == "seats":
+                mismatches.append("seats roster changed")
+            else:
+                mismatches.append(f"{field} ({b_val!r} -> {c_val!r})")
+    return mismatches
+
+
 def compare_suite_summaries(
     current: Mapping[str, Any],
     baseline: Mapping[str, Any],
@@ -1732,6 +2028,7 @@ def compare_suite_summaries(
     regressed_count = 0
     unchanged_count = 0
     mixed_count = 0
+    non_comparable_count = 0
 
     for sid, cur_row in cur_by_id.items():
         base_row = base_by_id.get(sid)
@@ -1739,6 +2036,7 @@ def compare_suite_summaries(
             scenario_diffs.append({
                 "id": sid,
                 "status": "added",
+                "comparable": False,
                 "verdict": "new",
                 "notes": ["Not present in baseline."],
             })
@@ -1756,8 +2054,22 @@ def compare_suite_summaries(
             scenario_diffs.append({
                 "id": sid,
                 "status": "matched",
+                "comparable": False,
                 "verdict": verdict,
                 "notes": notes,
+            })
+            continue
+
+        input_mismatches = _compare_scenario_inputs(cur_row, current, base_row, baseline)
+        if input_mismatches:
+            non_comparable_count += 1
+            scenario_diffs.append({
+                "id": sid,
+                "status": "matched",
+                "comparable": False,
+                "verdict": "non_comparable",
+                "inputMismatches": input_mismatches,
+                "notes": [f"Match inputs differ: {'; '.join(input_mismatches)}"],
             })
             continue
 
@@ -1850,6 +2162,7 @@ def compare_suite_summaries(
         scenario_diffs.append({
             "id": sid,
             "status": "matched",
+            "comparable": True,
             "verdict": verdict,
             "baselineOutcome": b_out,
             "currentOutcome": c_out,
@@ -1864,6 +2177,7 @@ def compare_suite_summaries(
             scenario_diffs.append({
                 "id": sid,
                 "status": "removed",
+                "comparable": False,
                 "verdict": "missing",
                 "notes": ["Present in baseline but not in current run."],
             })
@@ -1891,10 +2205,12 @@ def compare_suite_summaries(
         "baseline": baseline_label,
         "baselineGeneratedAt": baseline.get("generatedAt"),
         "matchedScenarios": sum(1 for d in scenario_diffs if d["status"] == "matched"),
+        "comparableScenarios": sum(1 for d in scenario_diffs if d.get("comparable")),
         "improved": improved_count,
         "regressed": regressed_count,
         "mixed": mixed_count,
         "unchanged": unchanged_count,
+        "nonComparable": non_comparable_count,
         "aggregateDeltas": aggregate_deltas,
         "scenarios": scenario_diffs,
     }
@@ -1928,6 +2244,18 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
         f"(requested `{slots.get('requestedSlots')}`, RAM cap `{slots.get('ramCapSlots', 0)}`, "
         f"free RAM `{slots.get('availableRamGiB', 0)} GiB`)",
         f"- **Work Dir:** `{summary.get('workDir', '')}`",
+    ]
+    if summary.get("runDir"):
+        lines.append(f"- **Run Dir:** `{summary.get('runDir')}`")
+    if summary.get("setupError"):
+        lines.extend([
+            "",
+            "## Suite Setup Failure",
+            "",
+            f"- `{summary.get('setupError')}`",
+        ])
+
+    lines.extend([
         "",
         "## Executive Summary",
         "",
@@ -1953,7 +2281,7 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
         "",
         "| Scenario | Mode | Topology | Map | Peace | Status / Outcome | Survival Tick | Peak Army | Recruits | Stone | Iron | Wall Seal Tick | Bldgs Lost | Runtime |",
         "| --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ]
+    ])
 
     for row in scenarios:
         status = row.get("status", "unknown")
@@ -2040,7 +2368,8 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
             f"## Baseline Comparison (`{comparison.get('baseline', 'baseline')}`)",
             "",
             f"- **Improved:** {comparison.get('improved', 0)} | **Regressed:** {comparison.get('regressed', 0)} "
-            f"| **Mixed:** {comparison.get('mixed', 0)} | **Unchanged:** {comparison.get('unchanged', 0)}",
+            f"| **Mixed:** {comparison.get('mixed', 0)} | **Unchanged:** {comparison.get('unchanged', 0)} "
+            f"| **Non-comparable:** {comparison.get('nonComparable', 0)}",
             "",
             "| Scenario | Verdict | Outcome | Survival Δ | Peak Army Δ | Recruits Δ | Stone Δ | Iron Δ | Wall Seal Δ | Bldgs Lost Δ | Runtime Δ |",
             "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -2048,7 +2377,7 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
         for diff in comparison.get("scenarios", []):
             if diff.get("status") != "matched" or "deltas" not in diff:
                 notes = "; ".join(diff.get("notes", [])) or diff.get("status", "")
-                lines.append(f"| `{diff.get('id', '')}` | {diff.get('verdict', '')} | {notes} | - | - | - | - | - | - | - | - |")
+                lines.append(f"| `{diff.get('id', '')}` | **{diff.get('verdict', '')}** | {notes} | - | - | - | - | - | - | - | - |")
                 continue
             d = diff["deltas"]
             out_str = (
@@ -2115,7 +2444,7 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     _atomic_write_text(path, text)
 
 
-def _scenario_base_record(resolved: ResolvedScenario) -> dict[str, Any]:
+def _scenario_base_record(resolved: ResolvedScenario, *, lockstep: bool = False) -> dict[str, Any]:
     return {
         "id": resolved.spec.id,
         "title": resolved.spec.title,
@@ -2128,6 +2457,9 @@ def _scenario_base_record(resolved: ResolvedScenario) -> dict[str, Any]:
         "ticksLimit": resolved.spec.ticks,
         "seed": resolved.spec.seed,
         "prebuilt": resolved.spec.prebuilt,
+        "warChest": resolved.spec.war_chest,
+        "lockstep": lockstep,
+        "teamRules": resolved.spec.team_rules,
         "seats": [
             {"seat": s.seat, "team": s.team, "kind": s.kind, "name": s.name}
             for s in resolved.seats
@@ -2179,15 +2511,6 @@ def run_suite(
     )
 
     baseline_summary = load_baseline_summary(compare_path) if compare_path is not None else None
-    resolved_work = validate_work_dir(work_dir, game=resolved_game, profile=resolved_profile)
-
-    avail_ram = int(available_ram_fn())
-    slot_plan = compute_slot_plan(
-        requested_slots,
-        avail_ram,
-        len(resolved_scenarios),
-        enforce_ram_floor=not dry_run,
-    )
 
     if auditor is not None:
         host_auditor = auditor
@@ -2203,105 +2526,203 @@ def run_suite(
             local_low_root=inferred_local_low,
         )
 
+    extra_protected: list[tuple[str, Path]] = []
+    if host_auditor.install_root is not None:
+        extra_protected.append(("audited game installation", host_auditor.install_root))
+    if host_auditor.local_low_root is not None:
+        extra_protected.append(("audited LocalLow", host_auditor.local_low_root))
+
+    resolved_work = validate_work_dir(
+        work_dir,
+        game=resolved_game,
+        profile=resolved_profile,
+        local_low_root=host_auditor.local_low_root,
+        extra_protected=extra_protected,
+    )
+
+    replay_target_dir: Optional[Path] = None
+    if publish_replays or publish_replays_dir is not None:
+        raw_replay_dir = Path(publish_replays_dir) if publish_replays_dir is not None else default_publish_replays_dir()
+        replay_target_dir = validate_publish_replays_dir(
+            raw_replay_dir,
+            game=resolved_game,
+            profile=resolved_profile,
+            local_low_root=host_auditor.local_low_root,
+            extra_protected=extra_protected,
+        )
+
+    avail_ram = int(available_ram_fn())
+    slot_plan = compute_slot_plan(
+        requested_slots,
+        avail_ram,
+        len(resolved_scenarios),
+        enforce_ram_floor=not dry_run,
+    )
+
     pre_audit = host_auditor.capture()
     suite_start = time.monotonic()
     published_paths: list[Path] = []
+    allowed_captain_dirs: list[Path] = []
     results_by_id: dict[str, dict[str, Any]] = {}
+    setup_error: Optional[str] = None
+    run_root: Optional[Path] = None
 
-    if dry_run:
-        for res in resolved_scenarios:
-            rec = _scenario_base_record(res)
-            rec.update({
-                "status": "dry_run",
-                "wallClockSeconds": 0.0,
-                "requestPreview": build_scenario_request_payload(
-                    res,
-                    report_path=resolved_work / "scenarios" / res.spec.id / "report.json",
-                    lockstep=lockstep,
-                    record_replay=publish_replays,
-                ),
-            })
-            results_by_id[res.spec.id] = rec
-    else:
-        data_dir = verify_engine_fn(resolved_game)
-        resolved_work.mkdir(parents=True, exist_ok=True)
-        build_stage = headless.on_d(resolved_work / "build")
-        build_stage.mkdir(parents=True, exist_ok=True)
-        build_slot = headless.Slot(build_stage, replays=False)
-        compile_impl = compiler_fn or compile_benchmark_runner
-        runner_exe = compile_impl(data_dir, build_stage, slot=build_slot, lockstep=lockstep)
-
-        worker_impl = worker_runner_fn or run_scenario_worker
-        replay_target_dir = Path(publish_replays_dir) if publish_replays_dir is not None else default_publish_replays_dir()
-
-        def _execute_one(res: ResolvedScenario) -> tuple[str, dict[str, Any], Optional[Path]]:
-            rec = _scenario_base_record(res)
-            pub_path: Optional[Path] = None
-            start_ts = time.monotonic()
-            try:
-                exit_code, report_path, log_path, elapsed = worker_impl(
-                    res,
-                    work_root=resolved_work,
-                    data_dir=data_dir,
-                    runner_exe=runner_exe,
-                    lockstep=lockstep,
-                    record_replay=publish_replays,
-                    timeout=timeout,
+    try:
+        if dry_run:
+            for res in resolved_scenarios:
+                rec = _scenario_base_record(res, lockstep=lockstep)
+                preview_report = resolve_contained_path(
+                    resolved_work, "scenarios", res.spec.id, "report.json", require_d=True,
                 )
-                rec["exitCode"] = exit_code
-                rec["logPath"] = str(log_path)
-                rec["reportPath"] = str(report_path)
-                rec["wallClockSeconds"] = round(float(elapsed), 3)
-                if exit_code != 0:
+                rec.update({
+                    "status": "dry_run",
+                    "wallClockSeconds": 0.0,
+                    "requestPreview": build_scenario_request_payload(
+                        res,
+                        report_path=preview_report,
+                        lockstep=lockstep,
+                        record_replay=publish_replays,
+                    ),
+                })
+                results_by_id[res.spec.id] = rec
+        else:
+            data_dir = verify_engine_fn(resolved_game)
+            resolved_work.mkdir(parents=True, exist_ok=True)
+            run_id = f"run-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+            run_root = resolve_contained_path(resolved_work, "runs", run_id, require_d=True)
+            run_root.mkdir(parents=True, exist_ok=False)
+
+            build_stage = resolve_contained_path(run_root, "build", require_d=True)
+            build_stage.mkdir(parents=True, exist_ok=False)
+            build_slot = headless.Slot(build_stage, replays=False)
+            compile_impl = compiler_fn or compile_benchmark_runner
+            runner_exe = headless.on_d(compile_impl(data_dir, build_stage, slot=build_slot, lockstep=lockstep))
+
+            if publish_replays:
+                assert replay_target_dir is not None
+                replay_target_dir = _ensure_non_reparse_directory(replay_target_dir)
+                allowed_captain_dirs.append(replay_target_dir)
+
+            worker_impl = worker_runner_fn or run_scenario_worker
+
+            def _execute_one(res: ResolvedScenario) -> tuple[str, dict[str, Any], Optional[Path]]:
+                rec = _scenario_base_record(res, lockstep=lockstep)
+                pub_path: Optional[Path] = None
+                start_ts = time.monotonic()
+                default_log = resolve_contained_path(run_root, "scenarios", res.spec.id, "runner.log", require_d=True)
+                try:
+                    exit_code, raw_report_path, raw_log_path, elapsed = worker_impl(
+                        res,
+                        work_root=run_root,
+                        data_dir=data_dir,
+                        runner_exe=runner_exe,
+                        lockstep=lockstep,
+                        record_replay=publish_replays,
+                        timeout=timeout,
+                    )
+                    report_path = _assert_contained_path(raw_report_path, run_root, label="report path", require_d=True)
+                    log_path = _assert_contained_path(raw_log_path, run_root, label="log path", require_d=True)
+                    rec["exitCode"] = exit_code
+                    rec["logPath"] = str(log_path)
+                    rec["reportPath"] = str(report_path)
+                    rec["wallClockSeconds"] = round(float(elapsed), 3)
+                    if exit_code != 0:
+                        rec["status"] = "failed"
+                        rec["error"] = f"Benchmark worker exited with code {exit_code}."
+                        return res.spec.id, rec, None
+                    if not report_path.is_file():
+                        rec["status"] = "failed"
+                        rec["error"] = f"Expected report JSON missing: {report_path}."
+                        return res.spec.id, rec, None
+
+                    report_data = _loads_strict_json(report_path.read_text(encoding="utf-8-sig"))
+                    if not isinstance(report_data, dict):
+                        raise ValueError("Worker report payload is not a JSON object.")
+
+                    bench_obj = report_data.get("benchmark") if isinstance(report_data.get("benchmark"), dict) else {}
+                    actual_seed = bench_obj.get("seed")
+                    if type(actual_seed) is not int:
+                        actual_seed = report_data.get("seed")
+                    if type(actual_seed) is int:
+                        if actual_seed != res.spec.seed:
+                            rec["requestedSeed"] = res.spec.seed
+                        rec["seed"] = actual_seed
+
+                    rec["status"] = "completed"
+                    rec["metrics"] = extract_scenario_metrics(report_data, wall_clock_seconds=elapsed)
+
+                    if publish_replays:
+                        assert replay_target_dir is not None
+                        local_html = resolve_contained_path(
+                            report_path.parent,
+                            report_path.stem + ".html",
+                            require_d=True,
+                        )
+                        _assert_contained_path(local_html, run_root, label="local replay HTML", require_d=True)
+                        replay_html_fn(report_path, local_html)
+                        rec["localReplayPath"] = str(local_html)
+                        if replay_publish_fn is publish_replay_file:
+                            pub_raw = publish_replay_file(
+                                local_html,
+                                res,
+                                replay_target_dir,
+                                actual_seed=rec["seed"],
+                            )
+                        else:
+                            pub_raw = replay_publish_fn(local_html, res, replay_target_dir)
+                        pub_path = _assert_contained_path(
+                            Path(pub_raw),
+                            replay_target_dir,
+                            label="published replay",
+                            require_d=False,
+                        )
+                        rec["publishedReplayPath"] = str(pub_path)
+
+                    return res.spec.id, rec, pub_path
+                except subprocess.TimeoutExpired as exc:
                     rec["status"] = "failed"
-                    rec["error"] = f"Benchmark worker exited with code {exit_code}."
+                    rec["exitCode"] = -1
+                    rec["wallClockSeconds"] = round(time.monotonic() - start_ts, 3)
+                    rec["error"] = f"Scenario timed out after {exc.timeout}s."
+                    rec["logPath"] = str(default_log)
                     return res.spec.id, rec, None
-                if not report_path.is_file():
+                except Exception as exc:  # Isolate partial failures so sibling slots still complete.
                     rec["status"] = "failed"
-                    rec["error"] = f"Expected report JSON missing: {report_path}."
+                    rec.setdefault("exitCode", -1)
+                    rec["wallClockSeconds"] = round(time.monotonic() - start_ts, 3)
+                    rec["error"] = f"{type(exc).__name__}: {exc}"
+                    rec.setdefault("logPath", str(default_log))
                     return res.spec.id, rec, None
 
-                report_data = _loads_strict_json(report_path.read_text(encoding="utf-8-sig"))
-                if not isinstance(report_data, dict):
-                    raise ValueError("Worker report payload is not a JSON object.")
-
-                rec["status"] = "completed"
-                rec["metrics"] = extract_scenario_metrics(report_data, wall_clock_seconds=elapsed)
-
-                if publish_replays:
-                    local_html = report_path.with_suffix(".html")
-                    replay_html_fn(report_path, local_html)
-                    rec["localReplayPath"] = str(local_html)
-                    pub_path = replay_publish_fn(local_html, res, replay_target_dir)
-                    rec["publishedReplayPath"] = str(pub_path)
-
-                return res.spec.id, rec, pub_path
-            except subprocess.TimeoutExpired as exc:
-                rec["status"] = "failed"
-                rec["exitCode"] = -1
-                rec["wallClockSeconds"] = round(time.monotonic() - start_ts, 3)
-                rec["error"] = f"Scenario timed out after {exc.timeout}s."
-                rec["logPath"] = str(resolved_work / "scenarios" / res.spec.id / "runner.log")
-                return res.spec.id, rec, None
-            except Exception as exc:  # Isolate partial failures so sibling slots still complete.
-                rec["status"] = "failed"
-                rec.setdefault("exitCode", -1)
-                rec["wallClockSeconds"] = round(time.monotonic() - start_ts, 3)
-                rec["error"] = f"{type(exc).__name__}: {exc}"
-                rec.setdefault("logPath", str(resolved_work / "scenarios" / res.spec.id / "runner.log"))
-                return res.spec.id, rec, None
-
-        with ThreadPoolExecutor(max_workers=max(1, slot_plan.effective)) as pool:
-            futures = [pool.submit(_execute_one, res) for res in resolved_scenarios]
-            for future in as_completed(futures):
-                sid, rec, pub_path = future.result()
-                results_by_id[sid] = rec
-                if pub_path is not None:
-                    published_paths.append(pub_path)
+            with ThreadPoolExecutor(max_workers=max(1, slot_plan.effective)) as pool:
+                futures = [pool.submit(_execute_one, res) for res in resolved_scenarios]
+                for future in as_completed(futures):
+                    sid, rec, pub_path = future.result()
+                    results_by_id[sid] = rec
+                    if pub_path is not None:
+                        published_paths.append(pub_path)
+    except Exception as exc:
+        setup_error = f"{type(exc).__name__}: {exc}"
+        for res in resolved_scenarios:
+            if res.spec.id not in results_by_id:
+                rec = _scenario_base_record(res, lockstep=lockstep)
+                rec.update({
+                    "status": "failed",
+                    "exitCode": -1,
+                    "wallClockSeconds": 0.0,
+                    "error": f"Suite setup failed before scenario launch: {setup_error}",
+                })
+                results_by_id[res.spec.id] = rec
+    finally:
+        post_audit = host_auditor.capture()
 
     ordered_results = [results_by_id[res.spec.id] for res in resolved_scenarios]
-    post_audit = host_auditor.capture()
-    audit_report = host_auditor.compare(pre_audit, post_audit, published_replay_paths=published_paths)
+    audit_report = host_auditor.compare(
+        pre_audit,
+        post_audit,
+        published_replay_paths=published_paths,
+        allowed_captain_dirs=allowed_captain_dirs,
+    )
     suite_elapsed = round(time.monotonic() - suite_start, 3)
 
     preliminary = aggregate_suite_summary(
@@ -2314,6 +2735,8 @@ def run_suite(
         publish_replays=publish_replays,
         suite_wall_clock_seconds=suite_elapsed,
         host_audit=audit_report,
+        run_dir=run_root,
+        setup_error=setup_error,
     )
 
     comparison = (
@@ -2333,6 +2756,8 @@ def run_suite(
             suite_wall_clock_seconds=suite_elapsed,
             host_audit=audit_report,
             comparison=comparison,
+            run_dir=run_root,
+            setup_error=setup_error,
         )
         if comparison is not None
         else preliminary
@@ -2341,8 +2766,10 @@ def run_suite(
     # Write unified scorecards when executing or when an explicit D: work-dir was provided.
     if not dry_run or work_dir is not None:
         resolved_work.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(resolved_work / "suite-summary.json", summary)
-        _atomic_write_text(resolved_work / "SuiteReport.md", render_suite_report_markdown(summary))
+        summary_out = resolve_contained_path(resolved_work, "suite-summary.json", require_d=True)
+        report_out = resolve_contained_path(resolved_work, "SuiteReport.md", require_d=True)
+        _atomic_write_json(summary_out, summary)
+        _atomic_write_text(report_out, render_suite_report_markdown(summary))
 
     return summary
 

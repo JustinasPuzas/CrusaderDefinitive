@@ -94,11 +94,16 @@ def make_fake_environment(root: Path) -> tuple[Path, Path, Path]:
         ("The Salt Widow", "The Salt Exchange"),
         ("The Orchard Keeper", "Citrus Court"),
     ]
+    valid_castle = json.dumps({
+        "pauseDelayAmount": 30,
+        "frames": [{"itemType": 61, "tilePositionOfsets": [5643], "shouldPause": False}],
+        "miscItems": [{"itemType": 9020, "positionOfset": 3546, "number": 0}],
+    })
     for name, castle in frontier_lords:
         folder = lords / name
         folder.mkdir(parents=True, exist_ok=True)
         (folder / f"{name}.lordjson").write_text(json.dumps({"lord": {"name": name}}), encoding="utf-8")
-        (folder / f"{castle}.aivjson").write_text(json.dumps({"tiles": []}), encoding="utf-8")
+        (folder / f"{castle}.aivjson").write_text(valid_castle, encoding="utf-8")
 
     hard_lords = [
         ("The Iron Warden", "Iron Gate"),
@@ -109,7 +114,7 @@ def make_fake_environment(root: Path) -> tuple[Path, Path, Path]:
         folder = lords / "Hard Lords" / name
         folder.mkdir(parents=True, exist_ok=True)
         (folder / f"{name}.lordjson").write_text(json.dumps({"lord": {"name": name}}), encoding="utf-8")
-        (folder / f"{castle}.aivjson").write_text(json.dumps({"tiles": []}), encoding="utf-8")
+        (folder / f"{castle}.aivjson").write_text(valid_castle, encoding="utf-8")
 
     return game, profile, lords
 
@@ -129,6 +134,7 @@ def make_benchmark_report(
     team_relief_events: int = 0,
     ally_gift_events: int = 0,
     map_name: str = "Crater Lake",
+    seed: int = 1234,
 ) -> dict:
     return {
         "schemaVersion": 3,
@@ -136,7 +142,7 @@ def make_benchmark_report(
         "clock": "steps",
         "nativeTick": survival_tick,
         "map": map_name,
-        "seed": 1234,
+        "seed": seed,
         "tick": survival_tick,
         "outcome": f"Frontier {outcome}",
         "scores": [
@@ -150,6 +156,7 @@ def make_benchmark_report(
         "benchmark": {
             "scenarioId": scenario_id,
             "map": map_name,
+            "seed": seed,
             "outcome": outcome,
             "outcomeDetail": f"Frontier {outcome}",
             "survivalTick": survival_tick,
@@ -311,6 +318,115 @@ class CanonicalManifestAndHeaderTests(BenchmarkSuiteTestBase):
         with self.assertRaises(bs.ManifestValidationError):
             bs.load_manifest(bad_manifest)
 
+    def test_preflight_rejects_corrupt_castle_out_of_range_team_and_duplicate_custom_slot(self):
+        game, profile, lords = make_fake_environment(self.root)
+        # 1. Corrupt .aivjson (invalid JSON) fails preflight before launch
+        castle_file = lords / "Hard Lords/The Iron Warden/Iron Gate.aivjson"
+        castle_file.write_text("{corrupt json", encoding="utf-8")
+        with self.assertRaises(bs.ManifestValidationError) as ctx:
+            bs.validate_manifest(
+                bs.filter_scenarios(bs.CANONICAL_SCENARIOS, ["crater_lake_1v1"]),
+                game=game, profile=profile, lords_root=lords,
+            )
+        self.assertIn("Iron Gate.aivjson", "\n".join(ctx.exception.errors))
+
+        # 2. Valid JSON but wrong AIVLoader.SaveData shape (missing frames list / wrong field type)
+        castle_file.write_text(json.dumps({"tiles": []}), encoding="utf-8")
+        with self.assertRaises(bs.ManifestValidationError) as ctx2:
+            bs.validate_manifest(
+                bs.filter_scenarios(bs.CANONICAL_SCENARIOS, ["crater_lake_1v1"]),
+                game=game, profile=profile, lords_root=lords,
+            )
+        self.assertIn("frames", "\n".join(ctx2.exception.errors))
+
+        castle_file.write_text(json.dumps({
+            "pauseDelayAmount": 30,
+            "frames": [{"itemType": "not-an-int"}],
+            "miscItems": [],
+        }), encoding="utf-8")
+        with self.assertRaises(bs.ManifestValidationError) as ctx3:
+            bs.validate_manifest(
+                bs.filter_scenarios(bs.CANONICAL_SCENARIOS, ["crater_lake_1v1"]),
+                game=game, profile=profile, lords_root=lords,
+            )
+        self.assertIn("itemType", "\n".join(ctx3.exception.errors))
+
+        # Restore valid castle for team & slot checks
+        castle_file.write_text(json.dumps({"pauseDelayAmount": 30, "frames": [], "miscItems": []}), encoding="utf-8")
+
+        # 3. Out-of-range team IDs (9 and 0) fail preflight cleanly
+        for bad_team in (0, 9):
+            bad_team_spec = bs.ScenarioSpec(
+                id="bad_team_case",
+                title="Bad Team",
+                topology="test",
+                mode="1v1",
+                map_name="Crater Lake",
+                seats=(
+                    bs.SeatSpec(seat=1, team=1, kind="frontier", name="The Copper Rider"),
+                    bs.SeatSpec(seat=2, team=bad_team, kind="custom", name="The Iron Warden", castle_name="Iron Gate"),
+                ),
+                peace_minutes=10,
+                ticks=10000,
+            )
+            with self.subTest(bad_team=bad_team), self.assertRaises(bs.ManifestValidationError) as tctx:
+                bs.validate_manifest([bad_team_spec], game=game, profile=profile, lords_root=lords)
+            self.assertIn("team must be in 1..8", "\n".join(tctx.exception.errors))
+
+        # 4. Duplicate custom lord_type slot fails preflight
+        dup_slot_spec = bs.ScenarioSpec(
+            id="dup_slot_case",
+            title="Dup Slot",
+            topology="test",
+            mode="2v2",
+            map_name="MP-Two Falls",
+            seats=(
+                bs.SeatSpec(seat=1, team=1, kind="frontier", name="The Copper Rider"),
+                bs.SeatSpec(seat=2, team=1, kind="frontier", name="The Bellfounder"),
+                bs.SeatSpec(seat=3, team=2, kind="custom", name="The Iron Warden", castle_name="Iron Gate", lord_type=30),
+                bs.SeatSpec(seat=4, team=2, kind="custom", name="The Kestrel", castle_name="Falcon Roost", lord_type=30),
+            ),
+            peace_minutes=10,
+            ticks=10000,
+        )
+        with self.assertRaises(bs.ManifestValidationError) as dctx:
+            bs.validate_manifest([dup_slot_spec], game=game, profile=profile, lords_root=lords)
+        self.assertIn("duplicate custom lord_type", "\n".join(dctx.exception.errors))
+
+    def test_manifest_rejects_traversal_and_reserved_scenario_ids(self):
+        game, profile, lords = make_fake_environment(self.root)
+        for bad_id in ("../escape", "sub/name", "sub\\name", "CON", "nul.txt", "a:b", " leading"):
+            with self.subTest(bad_id=bad_id):
+                manifest_file = self.root / f"bad_id_{abs(hash(bad_id))}.json"
+                manifest_file.write_text(json.dumps({
+                    "scenarios": [{
+                        "id": bad_id,
+                        "map": "Crater Lake",
+                        "seats": [
+                            {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider"},
+                            {"seat": 2, "team": 2, "kind": "classic", "name": "Saladin"},
+                        ],
+                    }]
+                }), encoding="utf-8")
+                with self.assertRaises(bs.ManifestValidationError):
+                    bs.load_manifest(manifest_file)
+
+                spec = bs.ScenarioSpec(
+                    id=bad_id,
+                    title="Bad",
+                    topology="test",
+                    mode="1v1",
+                    map_name="Crater Lake",
+                    seats=(
+                        bs.SeatSpec(seat=1, team=1, kind="frontier", name="The Copper Rider"),
+                        bs.SeatSpec(seat=2, team=2, kind="classic", name="Saladin", lord_type=4),
+                    ),
+                    peace_minutes=0,
+                    ticks=1000,
+                )
+                with self.assertRaises(bs.ManifestValidationError):
+                    bs.validate_manifest([spec], game=game, profile=profile, lords_root=lords)
+
 
 class DriveGuardrailAndSlotConcurrencyTests(BenchmarkSuiteTestBase):
     @unittest.skipUnless(os.name == "nt", "Windows drive-letter guardrails")
@@ -330,6 +446,54 @@ class DriveGuardrailAndSlotConcurrencyTests(BenchmarkSuiteTestBase):
 
         clean = bs.validate_work_dir(self.root / "valid-work", game=game_on_d, profile=profile_on_d)
         self.assertEqual(clean, (self.root / "valid-work").resolve())
+
+    def test_output_containment_and_protected_publish_replays_dir_guardrails(self):
+        game, profile, lords = make_fake_environment(self.root)
+        work_root = self.root / "contained-root"
+        work_root.mkdir()
+
+        # resolve_contained_path rejects traversal/separators/drive components
+        for bad_part in ("..", ".", "a/b", "a\\b", "D:foo", ""):
+            with self.subTest(bad_part=bad_part), self.assertRaises(bs.DriveGuardrailError):
+                bs.resolve_contained_path(work_root, "scenarios", bad_part, require_d=True)
+
+        # validate_publish_replays_dir rejects game install, profile, and LocalLow overlaps
+        local_low = profile.parent.parent
+        for bad_pub in (game, game / "Sub", profile, local_low, local_low / "Replays"):
+            with self.subTest(bad_pub=bad_pub), self.assertRaises(bs.DriveGuardrailError):
+                bs.validate_publish_replays_dir(bad_pub, game=game, profile=profile, local_low_root=local_low)
+
+        # run_suite rejects protected --publish-replays-dir BEFORE pre-audit or any write
+        capture_calls = 0
+
+        class CountingAuditor(bs.HostAuditor):
+            def capture(self):
+                nonlocal capture_calls
+                capture_calls += 1
+                return super().capture()
+
+        auditor = CountingAuditor(
+            install_root=game,
+            local_low_root=local_low,
+            captain_root=self.root / "captain",
+            hkcu_snapshot_fn=lambda _sub: {},
+            process_snapshot_fn=lambda: (),
+        )
+        with self.assertRaises(bs.DriveGuardrailError):
+            bs.run_suite(
+                scenario_filters=["crater_lake_1v1"],
+                work_dir=self.root / "work-protect",
+                game=game,
+                profile=profile,
+                lords_root=lords,
+                dry_run=True,
+                publish_replays=True,
+                publish_replays_dir=game / "BadReplays",
+                available_ram_fn=lambda: 10 * 1024 ** 3,
+                auditor=auditor,
+            )
+        self.assertEqual(capture_calls, 0)
+        self.assertFalse((game / "BadReplays").exists())
 
     def test_slot_concurrency_caps_and_ram_floor(self):
         gib = 1024 ** 3
@@ -498,6 +662,7 @@ class WorkerExecutionAndOrchestrationTests(BenchmarkSuiteTestBase):
                     team_relief_events=3 if is_2v2 else 0,
                     ally_gift_events=2 if is_2v2 else 0,
                     map_name=resolved.map_path.stem,
+                    seed=resolved.spec.seed,
                 )
                 report_path.write_text(json.dumps(payload), encoding="utf-8")
                 return 0, report_path, log_path, 0.25
@@ -540,6 +705,7 @@ class WorkerExecutionAndOrchestrationTests(BenchmarkSuiteTestBase):
         report_md = work_dir / "SuiteReport.md"
         self.assertTrue(summary_file.is_file())
         self.assertTrue(report_md.is_file())
+        self.assertTrue(Path(summary["runDir"]).is_dir())
         parsed_disk = json.loads(summary_file.read_text(encoding="utf-8"))
         self.assertEqual(parsed_disk["aggregate"]["completedScenarios"], 4)
         md_text = report_md.read_text(encoding="utf-8")
@@ -547,6 +713,256 @@ class WorkerExecutionAndOrchestrationTests(BenchmarkSuiteTestBase):
         self.assertIn("Scenario Failures", md_text)
         self.assertIn("open_desert_rush_1v1", md_text)
         self.assertIn("timed out", md_text)
+
+    def test_parallel_replay_publication_race_on_first_use_succeeds(self):
+        game, profile, lords = make_fake_environment(self.root)
+        work_dir = self.root / "parallel-pub-work"
+        pub_dir = self.root / "captain/FreshReplays/FirstUse"
+        self.assertFalse(pub_dir.exists())
+
+        # 1. Parallel workers inside run_suite with non-existent publish_dir
+        worker_barrier = threading.Barrier(2)
+
+        def fake_compile(_data, stage, *, slot, lockstep=False):
+            exe = stage / "BenchmarkMatch.exe"
+            exe.write_bytes(b"exe")
+            return exe
+
+        def fake_worker(resolved, *, work_root, data_dir, runner_exe, lockstep, record_replay, timeout):
+            worker_barrier.wait(timeout=5)
+            sc_dir = work_root / "scenarios" / resolved.spec.id
+            sc_dir.mkdir(parents=True, exist_ok=True)
+            log_path = sc_dir / "runner.log"
+            log_path.write_text("ok\n", encoding="utf-8")
+            report_path = sc_dir / "report.json"
+            payload = make_benchmark_report(
+                resolved.spec.id,
+                map_name=resolved.map_path.stem,
+                seed=resolved.spec.seed,
+            )
+            report_path.write_text(json.dumps(payload), encoding="utf-8")
+            return 0, report_path, log_path, 0.15
+
+        auditor = bs.HostAuditor(
+            install_root=game,
+            local_low_root=profile.parent.parent,
+            captain_root=self.root / "captain",
+            hkcu_snapshot_fn=lambda _sub: {},
+            process_snapshot_fn=lambda: (),
+        )
+        summary = bs.run_suite(
+            scenario_filters=["crater_lake_1v1", "open_desert_rush_1v1"],
+            requested_slots=2,
+            work_dir=work_dir,
+            game=game,
+            profile=profile,
+            lords_root=lords,
+            publish_replays=True,
+            publish_replays_dir=pub_dir,
+            available_ram_fn=lambda: 12 * 1024 ** 3,
+            verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=fake_compile,
+            worker_runner_fn=fake_worker,
+            auditor=auditor,
+        )
+        self.assertTrue(summary["passed"], summary)
+        self.assertTrue(summary["hostAudit"]["passed"])
+        self.assertEqual(summary["aggregate"]["completedScenarios"], 2)
+        published_files = sorted(pub_dir.glob("*.html"))
+        self.assertEqual(len(published_files), 2)
+        self.assertEqual(list(pub_dir.glob("*.pending")), [])
+
+        # 2. Direct synchronized mkdir race in publish_replay_file / _ensure_non_reparse_directory
+        direct_pub = self.root / "captain/DirectRace/Nested"
+        resolved_two = bs.validate_manifest(
+            bs.filter_scenarios(bs.CANONICAL_SCENARIOS, ["crater_lake_1v1", "open_desert_rush_1v1"]),
+            game=game, profile=profile, lords_root=lords,
+        )
+        src_html_a = self.root / "a.html"
+        src_html_b = self.root / "b.html"
+        src_html_a.write_text("<html>a</html>", encoding="utf-8")
+        src_html_b.write_text("<html>b</html>", encoding="utf-8")
+
+        mkdir_barrier = threading.Barrier(2)
+        orig_mkdir = Path.mkdir
+
+        def synced_mkdir(path_self, *args, **kwargs):
+            if path_self == direct_pub:
+                mkdir_barrier.wait(timeout=5)
+            return orig_mkdir(path_self, *args, **kwargs)
+
+        outcomes: list[Path] = []
+        errors: list[Exception] = []
+
+        def run_pub(src: Path, sc: bs.ResolvedScenario) -> None:
+            try:
+                outcomes.append(bs.publish_replay_file(src, sc, direct_pub, stamp="2026-12-13_12-00-00"))
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch.object(Path, "mkdir", synced_mkdir):
+            t1 = threading.Thread(target=run_pub, args=(src_html_a, resolved_two[0]))
+            t2 = threading.Thread(target=run_pub, args=(src_html_b, resolved_two[1]))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(outcomes), 2)
+        self.assertTrue(all(p.is_file() for p in outcomes))
+        self.assertEqual(list(direct_pub.glob("*.pending")), [])
+
+    def test_explicit_work_dir_is_reusable_and_setup_failure_still_post_audits(self):
+        game, profile, lords = make_fake_environment(self.root)
+        reused_work = self.root / "reusable-work"
+
+        def fake_compile(_data, stage, *, slot, lockstep=False):
+            exe = stage / "BenchmarkMatch.exe"
+            exe.write_bytes(b"exe")
+            return exe
+
+        def fake_worker(resolved, *, work_root, data_dir, runner_exe, lockstep, record_replay, timeout):
+            sc_dir = work_root / "scenarios" / resolved.spec.id
+            sc_dir.mkdir(parents=True, exist_ok=True)
+            log_path = sc_dir / "runner.log"
+            log_path.write_text("ok\n", encoding="utf-8")
+            report_path = sc_dir / "report.json"
+            report_path.write_text(
+                json.dumps(make_benchmark_report(resolved.spec.id, map_name=resolved.map_path.stem, seed=resolved.spec.seed)),
+                encoding="utf-8",
+            )
+            return 0, report_path, log_path, 0.1
+
+        # Two consecutive runs sharing the exact same explicit D: work_dir both pass cleanly
+        first = bs.run_suite(
+            scenario_filters=["crater_lake_1v1"],
+            work_dir=reused_work,
+            game=game,
+            profile=profile,
+            lords_root=lords,
+            available_ram_fn=lambda: 10 * 1024 ** 3,
+            verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=fake_compile,
+            worker_runner_fn=fake_worker,
+            auditor=self._clean_auditor(game, profile),
+        )
+        second = bs.run_suite(
+            scenario_filters=["crater_lake_1v1"],
+            work_dir=reused_work,
+            game=game,
+            profile=profile,
+            lords_root=lords,
+            available_ram_fn=lambda: 10 * 1024 ** 3,
+            verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=fake_compile,
+            worker_runner_fn=fake_worker,
+            auditor=self._clean_auditor(game, profile),
+        )
+        self.assertTrue(first["passed"], first)
+        self.assertTrue(second["passed"], second)
+        self.assertNotEqual(first["runDir"], second["runDir"])
+        self.assertTrue(Path(first["runDir"]).is_dir())
+        self.assertTrue(Path(second["runDir"]).is_dir())
+
+        # Injected compiler failure after pre-audit must STILL run post-audit and emit failure summary
+        capture_count = 0
+
+        class CountingAuditor(bs.HostAuditor):
+            def capture(self):
+                nonlocal capture_count
+                capture_count += 1
+                return super().capture()
+
+        def failing_compile(_data, _stage, *, slot, lockstep=False):
+            raise RuntimeError("injected csc.exe failure")
+
+        failed_work = self.root / "setup-fail-work"
+        failed_summary = bs.run_suite(
+            scenario_filters=["crater_lake_1v1"],
+            work_dir=failed_work,
+            game=game,
+            profile=profile,
+            lords_root=lords,
+            available_ram_fn=lambda: 10 * 1024 ** 3,
+            verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=failing_compile,
+            worker_runner_fn=fake_worker,
+            auditor=CountingAuditor(
+                install_root=game,
+                local_low_root=profile.parent.parent,
+                captain_root=self.root / "empty-captain",
+                hkcu_snapshot_fn=lambda _sub: {},
+                process_snapshot_fn=lambda: (),
+            ),
+        )
+        self.assertEqual(capture_count, 2)
+        self.assertFalse(failed_summary["passed"])
+        self.assertIn("injected csc.exe failure", failed_summary["setupError"])
+        self.assertTrue(failed_summary["hostAudit"]["passed"])
+        self.assertEqual(failed_summary["aggregate"]["failedScenarios"], 1)
+        self.assertTrue((failed_work / "suite-summary.json").is_file())
+        md = (failed_work / "SuiteReport.md").read_text(encoding="utf-8")
+        self.assertIn("Suite Setup Failure", md)
+        self.assertIn("injected csc.exe failure", md)
+
+    def test_worker_returning_escaped_path_is_rejected_and_actual_seed_is_persisted(self):
+        game, profile, lords = make_fake_environment(self.root)
+        work_dir = self.root / "worker-bounds-work"
+        outside_report = self.root / "escaped-report.json"
+        outside_report.write_text(json.dumps(make_benchmark_report("crater_lake_1v1")), encoding="utf-8")
+
+        def fake_compile(_data, stage, *, slot, lockstep=False):
+            exe = stage / "BenchmarkMatch.exe"
+            exe.write_bytes(b"exe")
+            return exe
+
+        def escaping_worker(resolved, *, work_root, data_dir, runner_exe, lockstep, record_replay, timeout):
+            sc_dir = work_root / "scenarios" / resolved.spec.id
+            sc_dir.mkdir(parents=True, exist_ok=True)
+            log_path = sc_dir / "runner.log"
+            log_path.write_text("ok\n", encoding="utf-8")
+            if resolved.spec.id == "crater_lake_1v1":
+                return 0, outside_report, log_path, 0.1
+            report_path = sc_dir / "report.json"
+            # Report an actual runtime seed distinct from requested seed
+            report_path.write_text(
+                json.dumps(make_benchmark_report(resolved.spec.id, map_name=resolved.map_path.stem, seed=77777)),
+                encoding="utf-8",
+            )
+            return 0, report_path, log_path, 0.1
+
+        pub_dir = self.root / "captain/SeedReplays"
+        auditor = bs.HostAuditor(
+            install_root=game,
+            local_low_root=profile.parent.parent,
+            captain_root=self.root / "captain",
+            hkcu_snapshot_fn=lambda _sub: {},
+            process_snapshot_fn=lambda: (),
+        )
+        summary = bs.run_suite(
+            scenario_filters=["crater_lake_1v1", "open_desert_rush_1v1"],
+            work_dir=work_dir,
+            game=game,
+            profile=profile,
+            lords_root=lords,
+            publish_replays=True,
+            publish_replays_dir=pub_dir,
+            available_ram_fn=lambda: 10 * 1024 ** 3,
+            verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=fake_compile,
+            worker_runner_fn=escaping_worker,
+            auditor=auditor,
+        )
+        by_id = {r["id"]: r for r in summary["scenarios"]}
+        self.assertEqual(by_id["crater_lake_1v1"]["status"], "failed")
+        self.assertIn("escapes validated root", by_id["crater_lake_1v1"]["error"])
+        self.assertFalse(outside_report.with_suffix(".html").exists())
+
+        self.assertEqual(by_id["open_desert_rush_1v1"]["status"], "completed")
+        self.assertEqual(by_id["open_desert_rush_1v1"]["seed"], 77777)
+        self.assertEqual(by_id["open_desert_rush_1v1"]["requestedSeed"], 1234)
+        self.assertIn("seed-77777.html", by_id["open_desert_rush_1v1"]["publishedReplayPath"])
 
     def test_dry_run_skips_compilation_and_execution_and_writes_plan(self):
         game, profile, lords = make_fake_environment(self.root)
@@ -712,6 +1128,7 @@ class WorkerExecutionAndOrchestrationTests(BenchmarkSuiteTestBase):
         baseline_summary = {
             "schemaVersion": 1,
             "generatedAt": "2026-12-12T00:00:00+00:00",
+            "lockstep": False,
             "aggregate": {
                 "victories": 0, "defeats": 1, "unresolved": 0, "winRate": 0.0,
                 "avgSurvivalTick": 100000.0, "avgPeakArmy": 55.0,
@@ -721,6 +1138,18 @@ class WorkerExecutionAndOrchestrationTests(BenchmarkSuiteTestBase):
             "scenarios": [
                 {
                     "id": "crater_lake_1v1",
+                    "mode": "1v1",
+                    "map": "Crater Lake",
+                    "peaceMinutes": 30,
+                    "ticksLimit": 160000,
+                    "seed": 1234,
+                    "prebuilt": True,
+                    "warChest": False,
+                    "lockstep": False,
+                    "seats": [
+                        {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider"},
+                        {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden"},
+                    ],
                     "status": "completed",
                     "metrics": bs.extract_scenario_metrics(
                         make_benchmark_report("crater_lake_1v1", outcome="defeat", survival_tick=100000,
@@ -926,6 +1355,106 @@ class ScorecardAndComparisonTests(BenchmarkSuiteTestBase):
         with self.assertRaisesRegex(ValueError, "scenarios"):
             bs.load_baseline_summary(missing_key)
 
+    def test_compare_marks_changed_match_inputs_as_non_comparable(self):
+        audit_ok = {
+            "passed": True,
+            "gameInstall": {"clean": True, "changeCount": 0},
+            "localLow": {"clean": True, "changeCount": 0},
+            "crusaderCaptain": {"clean": True, "changeCount": 0},
+            "hkcu": {"clean": True, "changeCount": 0},
+            "processes": {"clean": True, "residualCount": 0, "residual": []},
+        }
+        slot_plan = bs.compute_slot_plan(2, 16 * 1024 ** 3, 2)
+        seats_a = [
+            {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider"},
+            {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden"},
+        ]
+        seats_b = [
+            {"seat": 1, "team": 1, "kind": "frontier", "name": "The Salt Widow"},
+            {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden"},
+        ]
+
+        baseline = bs.aggregate_suite_summary(
+            scenario_results=[
+                {
+                    "id": "seed_changed", "mode": "1v1", "topology": "lake", "map": "Crater Lake",
+                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 1234, "prebuilt": True, "warChest": False,
+                    "seats": seats_a, "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("seed_changed", outcome="defeat", seed=1234),
+                        wall_clock_seconds=50.0,
+                    ),
+                },
+                {
+                    "id": "setup_changed", "mode": "1v1", "topology": "lake", "map": "Crater Lake",
+                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 1234, "prebuilt": True, "warChest": False,
+                    "seats": seats_a, "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("setup_changed", outcome="defeat", seed=1234),
+                        wall_clock_seconds=50.0,
+                    ),
+                },
+            ],
+            slot_plan=slot_plan,
+            work_dir=self.root / "cmp-base",
+            game=self.root / "game",
+            lockstep=False,
+            dry_run=False,
+            publish_replays=False,
+            suite_wall_clock_seconds=50.0,
+            host_audit=audit_ok,
+        )
+
+        current = bs.aggregate_suite_summary(
+            scenario_results=[
+                {
+                    "id": "seed_changed", "mode": "1v1", "topology": "lake", "map": "Crater Lake",
+                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 9999, "prebuilt": True, "warChest": False,
+                    "seats": seats_a, "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("seed_changed", outcome="victory", seed=9999),
+                        wall_clock_seconds=45.0,
+                    ),
+                },
+                {
+                    "id": "setup_changed", "mode": "1v1", "topology": "lake", "map": "Crater Lake",
+                    "peaceMinutes": 15, "ticksLimit": 160000, "seed": 1234, "prebuilt": True, "warChest": False,
+                    "seats": seats_b, "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("setup_changed", outcome="victory", seed=1234),
+                        wall_clock_seconds=45.0,
+                    ),
+                },
+            ],
+            slot_plan=slot_plan,
+            work_dir=self.root / "cmp-cur",
+            game=self.root / "game",
+            lockstep=True,  # suite-level lockstep also differs!
+            dry_run=False,
+            publish_replays=False,
+            suite_wall_clock_seconds=45.0,
+            host_audit=audit_ok,
+        )
+
+        diff = bs.compare_suite_summaries(current, baseline, baseline_label="base.json")
+        self.assertEqual(diff["improved"], 0)
+        self.assertEqual(diff["regressed"], 0)
+        self.assertEqual(diff["nonComparable"], 2)
+        self.assertEqual(diff["comparableScenarios"], 0)
+        by_id = {d["id"]: d for d in diff["scenarios"]}
+        self.assertEqual(by_id["seed_changed"]["verdict"], "non_comparable")
+        self.assertFalse(by_id["seed_changed"]["comparable"])
+        self.assertTrue(any("seed" in m for m in by_id["seed_changed"]["inputMismatches"]))
+        self.assertTrue(any("lockstep" in m for m in by_id["seed_changed"]["inputMismatches"]))
+        self.assertEqual(by_id["setup_changed"]["verdict"], "non_comparable")
+        self.assertTrue(any("peaceMinutes" in m for m in by_id["setup_changed"]["inputMismatches"]))
+        self.assertTrue(any("seats" in m for m in by_id["setup_changed"]["inputMismatches"]))
+
+        md = bs.render_suite_report_markdown(dict(current, comparison=diff))
+        self.assertIn("**Non-comparable:** 2", md)
+        self.assertIn("non_comparable", md)
+        self.assertIn("Match inputs differ", md)
+
 
 class OfflineCSharpCompilationTests(BenchmarkSuiteTestBase):
     @unittest.skipUnless(os.name == "nt", "Windows .NET Framework compiler required")
@@ -943,6 +1472,98 @@ class OfflineCSharpCompilationTests(BenchmarkSuiteTestBase):
                 exe = bs.compile_benchmark_runner(data, slot.work, slot=slot, lockstep=lockstep)
                 self.assertTrue(exe.is_file())
                 self.assertGreater(exe.stat().st_size, 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows .NET Framework compiler required")
+    def test_csharp_benchmark_event_tracker_and_telemetry_contracts(self):
+        """Compile and run managed C# assertions against BenchmarkEventTracker (zero native DLL)."""
+        fw = framework_dir()
+        game = find_game()
+        data = game / (GAME_NAME + "_Data") if game else None
+        if not (fw / "csc.exe").is_file() or data is None or not all(
+            (data / "Managed" / f"{n}.dll").is_file() for n in MANAGED
+        ):
+            self.skipTest("Installed DE managed assemblies or csc.exe unavailable on this host")
+
+        driver_cs = r"""
+using System;
+using System.Collections.Generic;
+
+internal static class BenchmarkEventTrackerSelfTest
+{
+    private static void Assert(bool cond, string message)
+    {
+        if (!cond) throw new Exception("Assertion failed: " + message);
+    }
+
+    public static int Main()
+    {
+        var events = new List<object>
+        {
+            new { tick = 100, message = "Team enclosure for seats 1, 2 with 12 terrain tiles." },
+            new { tick = 120, message = "Adopted team enclosure 0 for seats 1,2." },
+            new { tick = 500, message = "Providing relief to allied seat 2" },
+            new { tick = 900, message = "Allied seat 2 has restored its defenses; ending relief." },
+            new { tick = 1200, message = "Sent 25 STORED_STONE_BLOCKS to allied seat 2" },
+            new { tick = 1800, message = "Sent 10 STORED_FOOD_APPLES to allied seat 1" },
+            new { tick = 4200, message = "Assigned perimeter complete around 2 keeps. Standing perimeter tiles by seat: 1=40, 2=35." },
+            new { tick = 8900, message = "Assigned perimeter complete around 2 keeps. Standing perimeter tiles by seat: 1=60, 2=55." },
+        };
+
+        // Wall seal event matching & CombineSealTicks
+        Assert(BenchmarkEventTracker.FirstMatchingTick(events, BenchmarkEventTracker.IsWallSealMessage) == 4200,
+            "Expected earliest wall seal tick 4200");
+        Assert(BenchmarkEventTracker.CombineSealTicks(0, 0) == 0, "Unsealed must remain 0");
+        Assert(BenchmarkEventTracker.CombineSealTicks(4201, 4200) == 4200, "Earliest seal tick must win");
+        Assert(BenchmarkEventTracker.CombineSealTicks(0, 4200) == 4200, "Event tick must work when step flag missed");
+
+        // Shared wall adoption excludes host publication and credits follower adoption only
+        Assert(BenchmarkEventTracker.CountMatching(events, BenchmarkEventTracker.IsSharedWallAdoptionMessage) == 1,
+            "Only 'Adopted team enclosure ' should match shared wall adoption message");
+        Assert(!BenchmarkEventTracker.IsSharedWallAdoptionMessage("Team enclosure for seats 1, 2 with 12 terrain tiles."),
+            "Host team enclosure publication must not match follower adoption message");
+        Assert(!BenchmarkEventTracker.IsFollowerSharedWallState(1, new[] { 1, 2 }, "c:/plan"),
+            "Host/architect seat must not be credited as follower adoption");
+        Assert(BenchmarkEventTracker.IsFollowerSharedWallState(2, new[] { 1, 2 }, "c:/plan"),
+            "Follower seat with 2-keep wallPlanPath must be credited as follower adoption");
+        Assert(!BenchmarkEventTracker.IsFollowerSharedWallState(2, new[] { 2 }, "c:/plan"),
+            "Single-keep plan must not be credited as shared wall adoption");
+        Assert(!BenchmarkEventTracker.IsFollowerSharedWallState(2, new[] { 1, 2 }, null),
+            "Missing wallPlanPath must not be credited");
+
+        // Relief and ally gift counters must be strictly disjoint
+        Assert(BenchmarkEventTracker.CountMatching(events, BenchmarkEventTracker.IsReliefMessage) == 1,
+            "Relief count must count only 'Providing relief to allied seat '");
+        Assert(BenchmarkEventTracker.CountMatching(events, BenchmarkEventTracker.IsAllyGiftMessage) == 2,
+            "Gift count must count only 'Sent <amount> <good> to allied seat <id>'");
+        Assert(!BenchmarkEventTracker.IsAllyGiftMessage("Providing relief to allied seat 2"),
+            "Relief announcement must never match gift counter");
+        Assert(!BenchmarkEventTracker.IsReliefMessage("Sent 25 STORED_STONE_BLOCKS to allied seat 2"),
+            "Gift announcement must never match relief counter");
+
+        return 0;
+    }
+}
+"""
+        with headless.temporary_slot() as slot:
+            driver_path = slot.work / "BenchmarkEventTrackerSelfTest.cs"
+            driver_path.write_text(driver_cs, encoding="utf-8")
+            exe = slot.work / "BenchmarkEventTrackerSelfTest.exe"
+            refs = [fw / "System.Web.Extensions.dll"] + [data / "Managed" / (name + ".dll") for name in MANAGED]
+            command = [
+                str(fw / "csc.exe"),
+                "/nologo",
+                "/utf8output",
+                "/unsafe",
+                "/platform:x64",
+                "/main:BenchmarkEventTrackerSelfTest",
+                "/out:" + str(exe),
+                *("/r:" + str(ref) for ref in refs),
+                *(str(src) for src in bs.benchmark_cs_sources()),
+                str(driver_path),
+            ]
+            slot.compile(command)
+            completed = slot.run([str(exe)], cwd=slot.work, timeout=30)
+            self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
 
 
 if __name__ == "__main__":
