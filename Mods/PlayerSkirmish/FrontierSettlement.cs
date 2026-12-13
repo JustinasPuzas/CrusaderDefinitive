@@ -64,7 +64,7 @@ public sealed unsafe partial class Captain
             } else {
                 estateRetries.Remove(type);
                 if (request.InitialRecruit && !string.IsNullOrEmpty(request.ServiceName))
-                    ClearLayerServiceRefusals(request.ServiceName);
+                    ClearLayerServiceRefusals(request.ServiceName, request.X, request.Y);
                 Log(tick,"Estate seat "+seat+" observed "+request.Name+" at native "+hud->game_time+
                     " for "+request.X+","+request.Y+" as structure "+built.Id+" serial "+built.Serial+
                     (request.AcceptsRawFailure ? ", submitted raw status " + request.RawStatus : "") + ".");

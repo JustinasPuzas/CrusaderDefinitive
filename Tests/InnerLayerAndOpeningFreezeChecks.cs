@@ -522,24 +522,32 @@ public sealed unsafe partial class Captain
             "selected fallback (" + ax + "," + ay + ") must satisfy EstatePlacement: " + approachWhy);
 
         // Verify Standards readback alignment: ObserveLayerServiceAttempts waits while settlementRequests
-        // is still awaiting its 80-native-tick serial window, and recognizes a reused slot Id with a new Serial.
+        // is still awaiting its 80-native-tick serial window, recognizes a reused slot Id with a new Serial,
+        // and clears the per-cursor refusal tally on successful readback so a later rebuild does not
+        // blacklist on one fresh refusal.
         OpeningOrderSink rbSink;
         var rbCap = CreateILCaptain(home, enemy, read, tier1, out rbSink);
         var rbBuildings = new List<Building>(buildings);
+        rbCap.RecordLayerServiceRefusal("barracks", 645, 439, 900); // 1 prior transient refusal at (645,439)
         rbCap.TrackLayerServiceRequest(1000, barracksPlan, rbBuildings, &hud, 645, 439);
         rbCap.settlementRequests[StoneBarracks] = new SettlementRequest {
             X = 645, Y = 439, Expires = 1080, Name = barracksPlan.Name,
             ServiceName = barracksPlan.Building.Name, Existing = new HashSet<uint>()
         };
         rbCap.ObserveLayerServiceAttempts(1025, rbBuildings, &hud);
-        RequireIL(rbCap.LayerServiceRefusalCount("barracks") == 0 && rbCap.layerServiceAttempts.Count == 1,
+        RequireIL(rbCap.LayerServiceRefusalCount("barracks") == 1 && rbCap.layerServiceAttempts.Count == 1,
             "ObserveLayerServiceAttempts must wait while settlementRequests is still awaiting native confirmation");
-        // New building arrives reusing an existing slot Id (home.Id = 1) with a fresh Serial -> must count as seen!
+        // New building arrives reusing an existing slot Id (home.Id = 1) with a fresh Serial -> must count as seen
+        // and reset the per-cursor refusal tally at (645,439)!
         rbCap.settlementRequests.Remove(StoneBarracks);
         rbBuildings.Add(new Building { Id = 1, Serial = 99999u, Owner = 1, Type = StoneBarracks, X = 645, Y = 439 });
         rbCap.ObserveLayerServiceAttempts(1050, rbBuildings, &hud);
         RequireIL(rbCap.LayerServiceRefusalCount("barracks") == 0 && rbCap.layerServiceAttempts.Count == 0,
             "ObserveLayerServiceAttempts must recognize a newly built structure with a reused slot Id and fresh Serial");
+        // If that building later falls and (645,439) sees ONE fresh refusal, it must NOT immediately blacklist!
+        rbCap.RecordLayerServiceRefusal("barracks", 645, 439, 5000);
+        RequireIL(!rbCap.IsLayerSiteBlacklisted("barracks", 645, 439),
+            "successful placement at (645,439) must clear its prior per-cursor refusal tally");
 
         // Also verify Tier 2 preference: when Tier 2 (ringStage == 2) exists and (645,439) is blacklisted,
         // StoneBarracks falls back INSIDE Tier 2 (shared) first!
@@ -771,6 +779,196 @@ public sealed unsafe partial class Captain
         var wideRoutes = discInner.SurveyGroundRoutes(discBuildings, discRead, null, 68).Cells;
         RequireIL(ServiceFootprintTouchesRoute(wx, wy, wideRoutes),
             "selected wide exterior pad (" + wx + "," + wy + ") must touch the verified keep route component");
+
+        // Verify Round 2 QA Finding (Bram & Gideon): shared two-keep Tier 2 enclosure where a wall line
+        // + closed worker gate splits the 12-tile survey so the larger allied component wins unfiltered
+        // SurveyGroundRoutes. Both normal service fallback (granary/market) and Copper FindInitialRecruitSite
+        // (StoneBarracks) must route from the acting keep (reconnecting detour AND separate components)
+        // while never crossing into an unreachable ally-only component!
+        CheckSharedEnclosureActingKeepFallbackAndRecruiting();
+    }
+
+    private static void CheckSharedEnclosureActingKeepFallbackAndRecruiting()
+    {
+        const int H = 8;
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        var buildings = new List<Building>();
+        var home = new Building { Id = 1, Owner = 1, Type = 41, X = 300, Y = 300 };
+        var ally = new Building { Id = 3, Owner = 3, Type = 41, X = 355, Y = 300 };
+        var enemy = new Building { Id = 2, Owner = 2, Type = 41, X = 560, Y = 300 };
+        PaintILKeepAndDoors(tiles, buildings, home, H);
+        PaintILKeepAndDoors(tiles, buildings, ally, H);
+        buildings.Add(enemy);
+
+        var campground = new Building { Id = 55, Owner = 1, Type = 55, X = 300, Y = 308 };
+        buildings.Add(campground);
+        PaintILBlock(tiles, campground.Id, 300, 306, 308, 312, H);
+        tiles[ILKey(295, 295)] = new E.LogicDebugInfo {
+            structure_layer = 0, path_connection_layer = 1, path_linkage_layer = 255,
+            height_layer = H, default_height_layer = H, logic_layer = 0x1000, organism_layer = 1
+        };
+        int[][] quads = { new[] { 307, 301 }, new[] { 310, 301 }, new[] { 307, 304 }, new[] { 310, 304 } };
+        for (int q = 0; q < quads.Length; q++) {
+            var sp = new Building { Id = 100 + q, Owner = 1, Type = Stockpile, X = quads[q][0], Y = quads[q][1] };
+            buildings.Add(sp);
+            PaintILBlock(tiles, sp.Id, sp.X, sp.X + 1, sp.Y, sp.Y + 1, H);
+        }
+
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(H);
+        };
+        var compactInner = BuildCompactRadius13Enclosure(home, enemy, buildings, read);
+        var sharedTier2 = TeamEnclosure.Layered(new List<Building> { home, ally }, enemy, buildings, read, null, 2);
+        RequireIL(sharedTier2 != null, "shared two-keep Tier 2 plan failed in acting-keep fallback fixture");
+
+        // Model an observed wall line at x = 322, y = 238..362 with an allied worker gate at (322, 298).
+        var dividerGate = new Building { Id = 600, Owner = 3, Type = 46, X = 320, Y = 296 };
+        buildings.Add(dividerGate);
+        for (int py = 238; py <= 362; py++) {
+            if (Math.Abs(py - 298) <= 2) continue;
+            tiles[ILKey(322, py)] = ILWall(H, 3);
+        }
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dy = -2; dy <= 2; dy++) {
+                bool passage = dy == 0;
+                tiles[ILKey(322 + dx, 298 + dy)] = new E.LogicDebugInfo {
+                    structure_layer = dividerGate.Id,
+                    path_connection_layer = 1,
+                    path_linkage_layer = passage ? (4 | 64) : 0,
+                    height_layer = H + 90,
+                    default_height_layer = H,
+                    wall_gfx_layer = 1,
+                    logic_layer = 0x8000
+                };
+            }
+        }
+
+        // Precondition: open gate connects both keeps in 12-tile survey; closing the gate makes the
+        // larger ally component win unfiltered SurveyGroundRoutes(..., 12), excluding home (Id = 1)!
+        var openSurvey = sharedTier2.SurveyGroundRoutes(buildings, read, null, 12);
+        RequireIL(openSurvey.AllKeepsConnected,
+            "precondition: open divider gate must connect both allied keeps in narrow survey");
+        var closedSurvey = sharedTier2.SurveyGroundRoutes(buildings, read, new[] { dividerGate.Id }, 12);
+        RequireIL(!closedSurvey.AllKeepsConnected && !closedSurvey.Seeds.Any(s => s.KeepId == home.Id && s.Reached),
+            "precondition: closed divider gate must cause larger ally component to win unfiltered 12-tile survey");
+        var wideReconnectSurvey = sharedTier2.SurveyGroundRoutes(buildings, read, new[] { dividerGate.Id }, 68);
+        RequireIL(wideReconnectSurvey.AllKeepsConnected,
+            "precondition: 68-tile wide survey must reconnect both keeps around the y=238..362 wall");
+
+        // Case 1 (Reconnecting wide detour + closed worker gate):
+        // Granary, market (normal service fallback), and Copper StoneBarracks (FindInitialRecruitSite)
+        // must ALL succeed cleanly!
+        OpeningOrderSink sink1;
+        var cap1 = CreateILCaptain(home, enemy, read, sharedTier2, out sink1);
+        cap1.alliedLords.Add(3);
+        cap1.previousPerimeters.Add(compactInner);
+        cap1.ringStage = 2;
+        cap1.closedWorkerGates[dividerGate.Id] = new ClosedWorkerGate();
+        cap1.layerPlacementTick = 12000;
+        var own1 = buildings.Where(b => b.Owner == 1).ToList();
+
+        var granPlan = new Plan("granary", 1, 24);
+        var mktPlan = new Plan("market", 1, 24);
+        var barracksPlan = new Plan("barracks", 1, 22);
+        int gx = home.X, gy = home.Y;
+        RequireIL(cap1.LayerPlacement(granPlan, buildings, ref gx, ref gy),
+            "shared Tier 2 with closed worker gate must still place granary via acting-keep routes");
+        int mx = home.X, my = home.Y;
+        RequireIL(cap1.LayerPlacement(mktPlan, buildings, ref mx, ref my),
+            "shared Tier 2 with closed worker gate must still place market via acting-keep routes");
+        var recSite1 = cap1.FindInitialRecruitSite(barracksPlan, 12000, 22, own1, buildings);
+        RequireIL(recSite1 != null,
+            "shared Tier 2 with closed worker gate must still find initial Copper StoneBarracks site");
+
+        // Case 1b (Wide-detour-only interior pad): block all buildable pads on home's west side (x <= 321)
+        // while keeping (325, 272) clear inside home's estate (dist to home=28 < dist to ally=30) so the
+        // ONLY valid Tier-2/recruiting pad requires the wide 68-tile detour around y=238..362!
+        var detourTiles = new Dictionary<int, E.LogicDebugInfo>(tiles);
+        for (int px = 220; px <= 321; px++) {
+            for (int py = 220; py <= 380; py++) {
+                if (detourTiles.ContainsKey(ILKey(px, py))) continue;
+                if (px >= 299 && px <= 307 && py >= 306 && py <= 314) continue; // keep door ingress
+                if ((px - 220) % 4 == 0 && (py - 220) % 4 == 0) {
+                    detourTiles[ILKey(px, py)] = new E.LogicDebugInfo {
+                        structure_layer = 0, path_connection_layer = 1, path_linkage_layer = 255,
+                        height_layer = H, default_height_layer = H, logic_layer = 0x1000, organism_layer = 1
+                    };
+                }
+            }
+        }
+        Func<int, int, E.LogicDebugInfo> detourRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return detourTiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(H);
+        };
+        OpeningOrderSink detourSink;
+        var detourCap = CreateILCaptain(home, enemy, detourRead, sharedTier2, out detourSink);
+        detourCap.alliedLords.Add(3);
+        detourCap.previousPerimeters.Add(compactInner);
+        detourCap.ringStage = 2;
+        detourCap.closedWorkerGates[dividerGate.Id] = new ClosedWorkerGate();
+        detourCap.layerPlacementTick = 13000;
+        int dgx = home.X, dgy = home.Y;
+        RequireIL(detourCap.LayerPlacement(granPlan, buildings, ref dgx, ref dgy) && dgx > 322,
+            "shared Tier 2 must use wide 68-tile detour when only buildable pad is across closed gate (got " + dgx + "," + dgy + ")");
+        var detourRec = detourCap.FindInitialRecruitSite(barracksPlan, 13000, 22, own1, buildings);
+        RequireIL(detourRec != null && detourRec.X > 322,
+            "FindInitialRecruitSite must also verify interior/Tier-2 cursors via wide 68-tile detour");
+
+        // Case 2 (Permanently separate keep components even at margin=68):
+        // Extend the x=322 barrier to y=170..430 so no detour exists, leaving home and ally in separate
+        // components while unfiltered 68-tile SurveyGroundRoutes STILL picks the larger ally component!
+        var splitTiles = new Dictionary<int, E.LogicDebugInfo>(tiles);
+        for (int py = 170; py <= 430; py++) {
+            if (Math.Abs(py - 298) <= 2) continue;
+            splitTiles[ILKey(322, py)] = ILWall(H, 3);
+        }
+        Func<int, int, E.LogicDebugInfo> splitRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return splitTiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(H);
+        };
+        var splitUnfiltered = sharedTier2.SurveyGroundRoutes(buildings, splitRead, new[] { dividerGate.Id }, 68);
+        RequireIL(!splitUnfiltered.AllKeepsConnected && !splitUnfiltered.Seeds.Any(s => s.KeepId == home.Id && s.Reached),
+            "precondition: extended barrier must leave home excluded from unfiltered 68-tile survey");
+
+        OpeningOrderSink splitSink;
+        var splitCap = CreateILCaptain(home, enemy, splitRead, sharedTier2, out splitSink);
+        splitCap.alliedLords.Add(3);
+        splitCap.previousPerimeters.Add(compactInner);
+        splitCap.ringStage = 2;
+        splitCap.closedWorkerGates[dividerGate.Id] = new ClosedWorkerGate();
+        splitCap.layerPlacementTick = 15600;
+        int sgx = home.X, sgy = home.Y;
+        RequireIL(splitCap.LayerPlacement(granPlan, buildings, ref sgx, ref sgy) && sgx < 322,
+            "separate keep component must place granary on acting keep's reachable side (x<322), got (" + sgx + "," + sgy + ")");
+        var splitRec = splitCap.FindInitialRecruitSite(barracksPlan, 15600, 22, own1, buildings);
+        RequireIL(splitRec != null && splitRec.X < 322,
+            "separate keep component must place StoneBarracks on acting keep's reachable side (x<322)");
+
+        // Negative control on Case 2: if home's west side (x <= 321) has NO clear buildable pad while
+        // the closed wall blocks x >= 322 permanently, BOTH LayerPlacement and FindInitialRecruitSite
+        // must reject the unreachable ally side (never accepting disconnected x > 322 pads)!
+        var splitBlockedTiles = new Dictionary<int, E.LogicDebugInfo>(detourTiles);
+        for (int py = 170; py <= 430; py++) {
+            if (Math.Abs(py - 298) <= 2) continue;
+            splitBlockedTiles[ILKey(322, py)] = ILWall(H, 3);
+        }
+        Func<int, int, E.LogicDebugInfo> splitBlockedRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return splitBlockedTiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(H);
+        };
+        OpeningOrderSink sbSink;
+        var sbCap = CreateILCaptain(home, enemy, splitBlockedRead, sharedTier2, out sbSink);
+        sbCap.alliedLords.Add(3);
+        sbCap.previousPerimeters.Add(compactInner);
+        sbCap.ringStage = 2;
+        sbCap.closedWorkerGates[dividerGate.Id] = new ClosedWorkerGate();
+        sbCap.layerPlacementTick = 16000;
+        int sbx = home.X, sby = home.Y;
+        RequireIL(!sbCap.LayerPlacement(granPlan, buildings, ref sbx, ref sby),
+            "permanently cut-off ally side must be rejected when acting keep's side has no pad (got " + sbx + "," + sby + ")");
+        RequireIL(sbCap.FindInitialRecruitSite(barracksPlan, 16000, 22, own1, buildings) == null,
+            "FindInitialRecruitSite must reject permanently cut-off ally-side pads");
     }
 
     private static void CheckWoodcutter1StallDoesNotFreezeOpeningEconomy()

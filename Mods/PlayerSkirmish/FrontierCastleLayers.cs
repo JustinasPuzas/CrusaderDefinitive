@@ -140,10 +140,16 @@ public sealed unsafe partial class Captain {
         }
         if(layerPlacementRetryAfter!=null)layerPlacementRetryAfter.Remove(name);
     }
-    private void ClearLayerServiceRefusals(string name) {
+    private void ClearLayerServiceRefusals(string name,int x=-1,int y=-1) {
         if(string.IsNullOrEmpty(name))return;
         if(layerServiceRefusalCounts!=null)layerServiceRefusalCounts.Remove(name);
         if(layerPlacementRetryAfter!=null)layerPlacementRetryAfter.Remove(name);
+        if(x>=0 && y>=0) {
+            string siteKey=ServiceSite(name,x,y);
+            if(layerSiteRefusalCounts!=null)layerSiteRefusalCounts.Remove(siteKey);
+            if(layerRejectedSites!=null)layerRejectedSites.Remove(siteKey);
+            if(layerBlacklistedSites!=null)layerBlacklistedSites.Remove(siteKey);
+        }
     }
     private void ServiceDiagnostic(int tick,string name,string state,string reason,E.PlayStateReturnData* hud,int x=0,int y=0) {
         string key=name+":"+state+":"+reason;int last;
@@ -162,7 +168,7 @@ public sealed unsafe partial class Captain {
             // its 80-native-tick serial window instead of recording a premature refusal at 20 ticks.
             if(!seen && settlementRequests!=null && settlementRequests.ContainsKey(attempt.Type))continue;
             if(!seen)RecordLayerServiceRefusal(attempt.Name,attempt.X,attempt.Y,tick);
-            else ClearLayerServiceRefusals(attempt.Name);
+            else ClearLayerServiceRefusals(attempt.Name,attempt.X,attempt.Y);
             ServiceDiagnostic(tick,attempt.Name,seen?"observed":"refused",seen?"native building observed":
                 IsLayerSiteBlacklisted(attempt.Name,attempt.X,attempt.Y)
                     ?"native building refused repeatedly; site permanently blacklisted for exterior/Tier-2 fallback"
@@ -382,6 +388,14 @@ public sealed unsafe partial class Captain {
             : layerPlacementTick+600;
         return false;
     }
+    private HashSet<int> ActingKeepRoutes(TeamEnclosure routePlan,List<Building> buildings,
+        Func<int,int,E.LogicDebugInfo> read,int margin) {
+        if(routePlan==null || home==null || buildings==null || read==null)return null;
+        var closed=closedWorkerGates!=null?(IEnumerable<int>)closedWorkerGates.Keys:null;
+        var survey=routePlan.SurveyGroundRoutes(buildings,read,closed,margin,home.Id);
+        if(survey==null || survey.Cells==null || survey.Cells.Count==0)return null;
+        return survey.Seeds.Any(s=>s.KeepId==home.Id && s.Reached) ? survey.Cells : null;
+    }
     private bool TryLayerServiceExteriorFallback(Plan plan,TeamEnclosure region,List<Building> own,List<Building> buildings,
         List<TeamEnclosure.CapacitySite> promises,HashSet<int> stockpileReserve,Func<int,int,bool> baseReserved,
         Func<int,int,bool> candidateAllowed,Func<int,int,int> externalCooldownUntil,ref int x,ref int y) {
@@ -401,22 +415,19 @@ public sealed unsafe partial class Captain {
         };
         int keepHeight=home!=null ? cachedRead(home.X,home.Y).default_height_layer : 0;
         var routePlan=shared!=null && ringStage>=2 ? shared : InnerLayer;
-        var closed=closedWorkerGates!=null?(IEnumerable<int>)closedWorkerGates.Keys:null;
-        Func<TeamEnclosure.GroundRouteSurvey,HashSet<int>> validRoutes=survey=>
-            survey!=null && survey.Cells!=null && survey.Cells.Count>0 &&
-            (survey.AllKeepsConnected || home!=null && survey.Seeds.Any(s=>s.KeepId==home.Id && s.Reached))
-                ? survey.Cells : null;
-        var localRoutes=validRoutes(routePlan.SurveyGroundRoutes(buildings,cachedRead,closed,12));
-        if(localRoutes==null)return false;
+        // Always root routes at the acting keep (never an ally-only component), and keep
+        // the wide 68-tile survey eligible even if the narrow 12-tile survey finds no route.
+        var localRoutes=ActingKeepRoutes(routePlan,buildings,cachedRead,12);
         HashSet<int> wideRoutes=null;
         bool wideComputed=false;
         Func<HashSet<int>> getWideRoutes=()=>{
             if(!wideComputed) {
                 wideComputed=true;
-                wideRoutes=validRoutes(routePlan.SurveyGroundRoutes(buildings,cachedRead,closed,68));
+                wideRoutes=ActingKeepRoutes(routePlan,buildings,cachedRead,68);
             }
             return wideRoutes;
         };
+        if(localRoutes==null && getWideRoutes()==null)return false;
         Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,bool,int,int[],bool> pick=(pool,routesFilter,checkElevation,resRadius,chosen)=>{
             if(routesFilter==null || routesFilter.Count==0)return false;
             foreach(var slot in pool) {

@@ -582,9 +582,12 @@ public sealed partial class TeamEnclosure {
             (to.path_linkage_layer==0 && !requireObserved || (to.path_linkage_layer&inward)!=0);
     }
     public GroundRouteSurvey SurveyGroundRoutes(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,IEnumerable<int> closedGates=null) {
-        return SurveyGroundRoutes(buildings,read,closedGates,12);
+        return SurveyGroundRoutes(buildings,read,closedGates,12,0);
     }
     public GroundRouteSurvey SurveyGroundRoutes(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,IEnumerable<int> closedGates,int margin) {
+        return SurveyGroundRoutes(buildings,read,closedGates,margin,0);
+    }
+    public GroundRouteSurvey SurveyGroundRoutes(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,IEnumerable<int> closedGates,int margin,int requiredKeepId) {
         int pad=Math.Max(12,margin);
         var result=new GroundRouteSurvey();
         var closed=new HashSet<int>(closedGates ?? Enumerable.Empty<int>());
@@ -632,9 +635,11 @@ public sealed partial class TeamEnclosure {
             }
         }
         // Never union disconnected courtyards. Select a single component rooted
-        // at physical keep ingress; all participating keeps must share it.
+        // at physical keep ingress; when requiredKeepId > 0, restrict selection
+        // to components rooted at that acting keep instead of an ally-only component.
         var examined=new HashSet<int>();int bestKeeps=-1,bestInterior=-1;
         foreach(var seed in result.Seeds) {
+            if(requiredKeepId>0 && seed.KeepId!=requiredKeepId)continue;
             int start=Key(seed.X,seed.Y);if(examined.Contains(start))continue;
             var reached=new HashSet<int>{start};var queue=new Queue<int>();queue.Enqueue(start);
             while(queue.Count>0 && reached.Count<180000) {
@@ -646,6 +651,7 @@ public sealed partial class TeamEnclosure {
                 }
             }
             examined.UnionWith(reached);result.Components++;
+            if(requiredKeepId>0 && !result.Seeds.Any(s=>s.KeepId==requiredKeepId && reached.Contains(Key(s.X,s.Y))))continue;
             int keepCount=result.Seeds.Where(s=>reached.Contains(Key(s.X,s.Y))).Select(s=>s.KeepId).Distinct().Count();
             int interior=reached.Count(c=>ContainsInterior(c/Width,c%Width));
             if(keepCount>bestKeeps || keepCount==bestKeeps && interior>bestInterior) {result.Cells=reached;result.SeedX=seed.X;result.SeedY=seed.Y;bestKeeps=keepCount;bestInterior=interior;}

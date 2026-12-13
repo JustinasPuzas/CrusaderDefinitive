@@ -80,20 +80,18 @@ public sealed unsafe partial class Captain
         if (region == null) return SelectInitialRecruitSite(home,radius,layerTerrain,reserved,allowed);
 
         var routePlan = shared != null && ringStage >= 2 ? shared : region;
-        var routes = routePlan.GroundRoutes(buildings,layerTerrain,closedWorkerGates.Keys);
-        if (routes.Count == 0) return null;
+        var localRoutes = ActingKeepRoutes(routePlan,buildings,layerTerrain,12);
         HashSet<int> wideRoutes = null;
         bool wideRouteChecked = false;
         Func<HashSet<int>> getWideRoutes = () => {
             if (!wideRouteChecked) {
                 wideRouteChecked = true;
-                var wideSurvey = routePlan.SurveyGroundRoutes(buildings,layerTerrain,closedWorkerGates.Keys,68);
-                if (wideSurvey.Cells.Count > 0 && (wideSurvey.AllKeepsConnected ||
-                    home != null && wideSurvey.Seeds.Any(s => s.KeepId == home.Id && s.Reached)))
-                    wideRoutes = wideSurvey.Cells;
+                wideRoutes = ActingKeepRoutes(routePlan,buildings,layerTerrain,68);
             }
             return wideRoutes;
         };
+        var routes = localRoutes ?? getWideRoutes();
+        if (routes == null || routes.Count == 0) return null;
         Func<int,int,int> recruitCooldown = (x,y) => {
             int after;
             return recruitSiteRetryAfter.TryGetValue(RecruitSiteRetryKey(plan.Type,x,y), out after) && clock < after
@@ -108,7 +106,7 @@ public sealed unsafe partial class Captain
             string why = geometricAllowed(x,y,layerTerrain(x,y));
             if (why == null) return false;
             bool reaches = InitialRecruitTouchesRoute(x,y,routes);
-            if (!reaches && !routePlan.ContainsInterior(x,y,-10)) {
+            if (!reaches) {
                 var wider = getWideRoutes();
                 reaches = wider != null && InitialRecruitTouchesRoute(x,y,wider);
             }
@@ -129,7 +127,12 @@ public sealed unsafe partial class Captain
                 (x,y) => reserved(x,y) || region.ContainsInterior(x,y,0) ||
                     layerCapacity.Values.SelectMany(slots => slots).Any(p => Math.Abs(p.X-x)<7 && Math.Abs(p.Y-y)<7),
                 (x,y,tile) => {
-                    if (!InitialRecruitTouchesRoute(x,y,routes)) return null;
+                    bool touches = InitialRecruitTouchesRoute(x,y,routes);
+                    if (!touches) {
+                        var wider = getWideRoutes();
+                        touches = wider != null && InitialRecruitTouchesRoute(x,y,wider);
+                    }
+                    if (!touches) return null;
                     string why = allowed(x,y,tile);
                     return why == null ? null : why + ", reachable outside fallback";
                 }, checkUnlayeredRoute: false));

@@ -103,6 +103,7 @@ class CastleLayerRules(unittest.TestCase):
         self.assertIn("CurtainWallStartDeferred(", castle)
         self.assertIn("RecordLayerServiceRefusal(", layers)
         self.assertIn("TryLayerServiceExteriorFallback(", layers)
+        self.assertIn("ActingKeepRoutes(", layers)
         self.assertIn("ServiceFootprintTouchesRoute(", layers)
         self.assertIn("OpeningTimberStartupBuildAllowed(", (ROOT / "Mods/PlayerSkirmish/FrontierEstate.cs").read_text())
         self.assertIn("BuildLoopWoodAffordable(", captain)
