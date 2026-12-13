@@ -40,6 +40,7 @@ public sealed unsafe partial class Captain
         CheckGranaryObservedDoorwayLinkageProtectsSoleEntrance();
         CheckCurtainGateFirstHoldbackAndResourceRoadGate();
         CheckMultiOwnerCapacityReservationAndSurplusLookoutClearance();
+        CheckSurplusLookoutPreservesOrchardAndGranaryRoutes();
         CheckBarracksAndCapacityPreserveStockpile2Pad();
         CheckMilitaryPlacementLeavesStockpile2Unblocked();
         CheckStockpile2MultiFaceFallbackAndBarracksAt670_444();
@@ -1438,12 +1439,21 @@ public sealed unsafe partial class Captain
         var t2 = TeamEnclosure.Layered(new List<Building> { home }, foe, soloBuildings, soloRead, t1, 2);
         RequireT2(t2 != null, "surplus lookout fixture Tier 2 failed");
         MaterializeEnclosure(t2, soloTiles, soloBuildings, soloRead, ref nid, includeTowers: false);
-        int beforeSites = t2.Sites.Count;
-        // Repeatedly add surplus lookouts and verify NONE (nor their access walls/stairs) encroach on t1 gate outlets!
+        var priorSites = new HashSet<TeamEnclosure.Site>(t2.Sites);
+        // Repeatedly add surplus lookouts, assert at least one lookout+access+stair was added,
+        // and inspect the actual newly added sites by identity snapshot (not Sites.Skip).
+        int addedLookouts = 0;
         for (int k = 0; k < 4; k++) {
             if (!t2.AddSurplusLookout(soloBuildings, soloRead, null, new[] { t1 })) break;
+            addedLookouts++;
         }
-        foreach (var s in t2.Sites.Skip(beforeSites)) {
+        RequireT2(addedLookouts > 0, "surplus lookout fixture should admit at least one surplus lookout");
+        var newlyAdded = t2.Sites.Where(s => !priorSites.Contains(s)).ToList();
+        RequireT2(newlyAdded.Any(s => s.Mapper == 110) &&
+            newlyAdded.Any(s => s.Mapper == 25 && s.TowerAccess) &&
+            newlyAdded.Any(s => s.Mapper == 27),
+            "AddSurplusLookout must add a lookout (110), tower-access wall (25), and stair (27)");
+        foreach (var s in newlyAdded) {
             if (s.Mapper == 110 || s.Mapper == 113) {
                 int r = s.Mapper == 113 ? 3 : 2;
                 for (int dx = -r; dx <= r; dx++)
@@ -1460,6 +1470,226 @@ public sealed unsafe partial class Captain
                 RequireT2(!t1.BlocksGateOutlet(s.X, s.Y, true),
                     "AddSurplusLookout placed access wall overlapping inner gate outlet at (" + s.X + "," + s.Y + ")");
             }
+        }
+    }
+
+    private static void CheckSurplusLookoutPreservesOrchardAndGranaryRoutes()
+    {
+        // Round 3 QA Blocker (Cora & Gideon):
+        // On a functional Tier 1 + sealed/accessible Tier 2 with production Capacity reservations,
+        // AddSurplusLookout MUST validate its proposed tower, access wall, AND full stair run against
+        // existing owned food/haul routes before committing!
+        const int H = 130;
+        var home = new Building { Id = 1, Owner = 1, Type = 41, X = 654, Y = 448 };
+        var foe = new Building { Id = 2, Owner = 2, Type = 41, X = 320, Y = 448 };
+
+        // Step 0: Probe clean sealed Tier 2 to discover the exact first surplus lookout + access wall + stair run.
+        var probeTiles = new Dictionary<int, E.LogicDebugInfo>();
+        var probeBuildings = new List<Building>();
+        PaintKeepAndDoors(probeTiles, probeBuildings, home, H);
+        probeBuildings.Add(foe);
+        Func<int, int, E.LogicDebugInfo> probeRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return probeTiles.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
+        };
+        var t1Probe = TeamEnclosure.Layered(new List<Building> { home }, foe, probeBuildings, probeRead, null, 1);
+        RequireT2(t1Probe != null, "surplus route probe Tier 1 failed");
+        int probeId = 1400;
+        MaterializeEnclosure(t1Probe, probeTiles, probeBuildings, probeRead, ref probeId, includeTowers: false);
+        var t2Probe = TeamEnclosure.Layered(new List<Building> { home }, foe, probeBuildings, probeRead, t1Probe, 2);
+        RequireT2(t2Probe != null, "surplus route probe Tier 2 failed");
+        MaterializeEnclosure(t2Probe, probeTiles, probeBuildings, probeRead, ref probeId, includeTowers: false);
+        var reservedCap = t1Probe.Capacity(probeBuildings, probeRead, 1)
+            .Concat(t2Probe.Capacity(probeBuildings, probeRead, 2)).ToList();
+        var probeBefore = new HashSet<TeamEnclosure.Site>(t2Probe.Sites);
+        RequireT2(t2Probe.AddSurplusLookout(probeBuildings, probeRead, reservedCap, new[] { t1Probe }),
+            "surplus route probe expected a baseline surplus lookout addition");
+        var probeAdded = t2Probe.Sites.Where(s => !probeBefore.Contains(s)).ToList();
+        var probeTower = probeAdded.FirstOrDefault(s => s.Mapper == 110);
+        var probeAccess = probeAdded.FirstOrDefault(s => s.Mapper == 25 && s.TowerAccess);
+        var probeStair = probeAdded.FirstOrDefault(s => s.Mapper == 27);
+        RequireT2(probeTower != null && probeAccess != null && probeStair != null,
+            "surplus route probe did not emit lookout + access wall + stair");
+
+        int stDx = Math.Sign(probeStair.EndX - probeStair.X);
+        int stDy = Math.Sign(probeStair.EndY - probeStair.Y);
+        int midX = probeStair.X + 2 * stDx, midY = probeStair.Y + 2 * stDy;
+
+        // Subtest A (Cora #1): Sole linked route from an owned orchard to an owned granary passes through the
+        // proposed surplus lookout / access wall corridor (leaving probeTower's 5x5 footprint and stair tiles
+        // completely open to survey.Footprint/survey.Open so route validation itself must reject the cut!).
+        {
+            var tiles = new Dictionary<int, E.LogicDebugInfo>(probeTiles);
+            var buildings = new List<Building>(probeBuildings);
+            int perpX = stDy != 0 ? 1 : 0, perpY = stDx != 0 ? 1 : 0;
+            // Place a granary strictly OUTSIDE probeTower's 5x5 footprint [tx-2..tx+2, ty-2..ty+2],
+            // directly adjacent to probeStair start (probeStair.X, probeStair.Y) = edge+1 from tower center,
+            // with sole linked doorway opening onto (probeStair.X, probeStair.Y) (Cora's stair-start case)
+            // AND verify the route cannot be severed by tower, access wall, or stair!
+            int sx0 = probeStair.X, sy0 = probeStair.Y;
+            int gx = stDx < 0 ? sx0 - 3 : stDx > 0 ? sx0 : sx0 + perpX;
+            int gy = stDy < 0 ? sy0 - 3 : stDy > 0 ? sy0 : sy0 + perpY;
+            var gran = new Building { Id = 19, Owner = 1, Type = 19, X = gx, Y = gy };
+            var orchard = new Building { Id = 32, Owner = 1, Type = 32, X = 581, Y = 463 };
+            buildings.Add(gran);
+            buildings.Add(orchard);
+            PaintBlock(tiles, gran.Id, gran.X, gran.X + 3, gran.Y, gran.Y + 3, H);
+            int doorX = sx0 + perpX, doorY = sy0 + perpY;
+            RequireT2(tiles[T2Key(doorX, doorY)].structure_layer == gran.Id,
+                "stair-start granary doorway tile (" + doorX + "," + doorY + ") not inside granary footprint");
+            int doorLink = sx0 > doorX ? 0x04 : sx0 < doorX ? 0x40 : sy0 > doorY ? 0x10 : 0x01;
+            var dt = tiles[T2Key(doorX, doorY)];
+            dt.path_linkage_layer = doorLink;
+            tiles[T2Key(doorX, doorY)] = dt;
+            PaintBlock(tiles, orchard.Id, orchard.X, orchard.X + 2, orchard.Y, orchard.Y + 2, H);
+
+            // Confirm probeTower's entire 5x5 footprint AND probeAccess AND probeStair remain completely unobstructed!
+            for (int dx = -2; dx <= 2; dx++)
+                for (int dy = -2; dy <= 2; dy++)
+                    RequireT2(!tiles.ContainsKey(T2Key(probeTower.X + dx, probeTower.Y + dy)) ||
+                        tiles[T2Key(probeTower.X + dx, probeTower.Y + dy)].structure_layer == 0,
+                        "granary overlapped probeTower footprint in Subtest A");
+
+            Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+                E.LogicDebugInfo t;
+                return tiles.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
+            };
+            int beforeSteps = ShortestGroundSteps(sx0, sy0,
+                (px, py) => Math.Abs(px - (orchard.X + 1)) <= 2 && Math.Abs(py - (orchard.Y + 1)) <= 2,
+                buildings, read, 540, 740, 340, 560);
+            RequireT2(beforeSteps > 0 && beforeSteps < 200,
+                "stair-start surplus fixture needs a valid baseline orchard route (got " + beforeSteps + ")");
+
+            var t2Copy = TeamEnclosure.Import(t2Probe.Export(), new List<Building> { home });
+            t2Copy.Sites.RemoveAll(s =>
+                (s.Mapper == 110 && s.X == probeTower.X && s.Y == probeTower.Y) ||
+                (s.Mapper == 25 && s.TowerAccess && s.X == probeAccess.X && s.Y == probeAccess.Y) ||
+                (s.Mapper == 27 && s.X == probeStair.X && s.Y == probeStair.Y));
+            var before = new HashSet<TeamEnclosure.Site>(t2Copy.Sites);
+            bool addedAny = t2Copy.AddSurplusLookout(buildings, read, reservedCap, new[] { t1Probe });
+            RequireT2(addedAny, "AddSurplusLookout should pick a safe alternate stair direction or lookout site");
+            var added = t2Copy.Sites.Where(s => !before.Contains(s)).ToList();
+            RequireT2(added.Any(s => s.Mapper == 110) && added.Any(s => s.Mapper == 25 && s.TowerAccess) && added.Any(s => s.Mapper == 27),
+                "safe surplus lookout fallback did not emit tower + access wall + stair");
+            foreach (var s in added) {
+                if (s.Mapper == 110 || s.Mapper == 113) {
+                    int r = s.Mapper == 113 ? 3 : 2;
+                    PaintBlock(tiles, 1800, s.X - r, s.X + r, s.Y - r, s.Y + r, H);
+                } else if (s.Mapper == 27) {
+                    int sx = Math.Sign(s.EndX - s.X), sy = Math.Sign(s.EndY - s.Y);
+                    int len = Math.Max(Math.Abs(s.EndX - s.X), Math.Abs(s.EndY - s.Y));
+                    for (int i = 0; i <= len; i++)
+                        tiles[T2Key(s.X + i * sx, s.Y + i * sy)] = new E.LogicDebugInfo {
+                            path_connection_layer = 1, path_linkage_layer = 0,
+                            height_layer = H + 74, default_height_layer = H, wall_gfx_layer = 1, logic_layer = 0x8000
+                        };
+                } else if (s.Mapper == 25) {
+                    tiles[T2Key(s.X, s.Y)] = new E.LogicDebugInfo {
+                        path_connection_layer = 0, path_linkage_layer = 0,
+                        height_layer = H + 90, default_height_layer = H, wall_gfx_layer = 1, logic_layer = 0x8000
+                    };
+                }
+            }
+            RequireT2(read(sx0, sy0).height_layer == H && read(sx0, sy0).structure_layer == 0,
+                "AddSurplusLookout raised stair/wall onto granary sole linked doorstep (" + sx0 + "," + sy0 + ")");
+            int afterSteps = ShortestGroundSteps(sx0, sy0,
+                (px, py) => Math.Abs(px - (orchard.X + 1)) <= 2 && Math.Abs(py - (orchard.Y + 1)) <= 2,
+                buildings, read, 540, 740, 340, 560);
+            RequireT2(afterSteps > 0 && afterSteps <= beforeSteps + 48,
+                "AddSurplusLookout severed or inflated orchard route (before=" + beforeSteps + ", after=" + afterSteps + ")");
+        }
+
+        // Subtest B (Gideon exact stair-midpoint probe): Owned granary strictly outside probeTower's 5x5
+        // footprint with sole linked doorstep at stair midpoint (midX, midY) of probeStair.
+        // AddSurplusLookout MUST NOT commit a stair across (midX, midY) and must preserve the orchard route!
+        {
+            var tiles = new Dictionary<int, E.LogicDebugInfo>(probeTiles);
+            var buildings = new List<Building>(probeBuildings);
+            int perpX = stDy != 0 ? 1 : 0, perpY = stDx != 0 ? 1 : 0;
+            int gx = stDx < 0 ? midX - 1 : stDx > 0 ? midX - 2 : midX + perpX;
+            int gy = stDy < 0 ? midY - 1 : stDy > 0 ? midY - 2 : midY + perpY;
+            var gran = new Building { Id = 19, Owner = 1, Type = 19, X = gx, Y = gy };
+            var orchard = new Building { Id = 32, Owner = 1, Type = 32, X = 581, Y = 463 };
+            buildings.Add(gran);
+            buildings.Add(orchard);
+            PaintBlock(tiles, gran.Id, gran.X, gran.X + 3, gran.Y, gran.Y + 3, H);
+            int doorX = midX + perpX, doorY = midY + perpY;
+            RequireT2(tiles[T2Key(doorX, doorY)].structure_layer == gran.Id,
+                "stair-midpoint granary doorway tile (" + doorX + "," + doorY + ") not inside granary footprint");
+            int doorLink = midX > doorX ? 0x04 : midX < doorX ? 0x40 : midY > doorY ? 0x10 : 0x01;
+            var dt = tiles[T2Key(doorX, doorY)];
+            dt.path_linkage_layer = doorLink;
+            tiles[T2Key(doorX, doorY)] = dt;
+            PaintBlock(tiles, orchard.Id, orchard.X, orchard.X + 2, orchard.Y, orchard.Y + 2, H);
+
+            // Confirm probeTower's entire 5x5 footprint AND stair run remain open before AddSurplusLookout!
+            for (int dx = -2; dx <= 2; dx++)
+                for (int dy = -2; dy <= 2; dy++)
+                    RequireT2(!tiles.ContainsKey(T2Key(probeTower.X + dx, probeTower.Y + dy)) ||
+                        tiles[T2Key(probeTower.X + dx, probeTower.Y + dy)].structure_layer == 0,
+                        "granary overlapped probeTower footprint in Subtest B");
+
+            Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+                E.LogicDebugInfo t;
+                return tiles.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
+            };
+            int beforeSteps = ShortestGroundSteps(midX, midY,
+                (px, py) => Math.Abs(px - (orchard.X + 1)) <= 2 && Math.Abs(py - (orchard.Y + 1)) <= 2,
+                buildings, read, 540, 740, 340, 560);
+            RequireT2(beforeSteps > 0 && beforeSteps < 200,
+                "stair-doorstep surplus fixture needs a valid baseline orchard route (got " + beforeSteps + ")");
+
+            var t2Copy = TeamEnclosure.Import(t2Probe.Export(), new List<Building> { home });
+            t2Copy.Sites.RemoveAll(s =>
+                (s.Mapper == 110 && s.X == probeTower.X && s.Y == probeTower.Y) ||
+                (s.Mapper == 25 && s.TowerAccess && s.X == probeAccess.X && s.Y == probeAccess.Y) ||
+                (s.Mapper == 27 && s.X == probeStair.X && s.Y == probeStair.Y));
+            var before = new HashSet<TeamEnclosure.Site>(t2Copy.Sites);
+            bool addedAny = t2Copy.AddSurplusLookout(buildings, read, reservedCap, new[] { t1Probe });
+            RequireT2(addedAny, "AddSurplusLookout should pick a safe alternate stair direction or lookout site in Subtest B");
+            var added = t2Copy.Sites.Where(s => !before.Contains(s)).ToList();
+            foreach (var s in added) {
+                if (s.Mapper == 110 || s.Mapper == 113) {
+                    int r = s.Mapper == 113 ? 3 : 2;
+                    PaintBlock(tiles, 1801, s.X - r, s.X + r, s.Y - r, s.Y + r, H);
+                } else if (s.Mapper == 27) {
+                    int sx = Math.Sign(s.EndX - s.X), sy = Math.Sign(s.EndY - s.Y);
+                    int len = Math.Max(Math.Abs(s.EndX - s.X), Math.Abs(s.EndY - s.Y));
+                    for (int i = 0; i <= len; i++)
+                        tiles[T2Key(s.X + i * sx, s.Y + i * sy)] = new E.LogicDebugInfo {
+                            path_connection_layer = 1, path_linkage_layer = 0,
+                            height_layer = H + 74, default_height_layer = H, wall_gfx_layer = 1, logic_layer = 0x8000
+                        };
+                } else if (s.Mapper == 25) {
+                    tiles[T2Key(s.X, s.Y)] = new E.LogicDebugInfo {
+                        path_connection_layer = 0, path_linkage_layer = 0,
+                        height_layer = H + 90, default_height_layer = H, wall_gfx_layer = 1, logic_layer = 0x8000
+                    };
+                }
+            }
+            RequireT2(read(midX, midY).height_layer == H && read(midX, midY).structure_layer == 0,
+                "AddSurplusLookout raised masonry or stair onto granary's sole linked doorstep (" + midX + "," + midY + ")");
+            int afterSteps = ShortestGroundSteps(midX, midY,
+                (px, py) => Math.Abs(px - (orchard.X + 1)) <= 2 && Math.Abs(py - (orchard.Y + 1)) <= 2,
+                buildings, read, 540, 740, 340, 560);
+            RequireT2(afterSteps > 0 && afterSteps <= beforeSteps + 48,
+                "AddSurplusLookout severed or inflated orchard route via stair (before=" + beforeSteps + ", after=" + afterSteps + ")");
+        }
+
+        // Subtest C: Direct BuildVirtualPlanOverlay check confirming BOTH TowerAccess walls AND full
+        // Mapper=27 stair runs are modeled as impassable masonry in virtual route validation!
+        {
+            var overlayMethod = typeof(TeamEnclosure).GetMethod("BuildVirtualPlanOverlay", BindingFlags.NonPublic | BindingFlags.Static);
+            RequireT2(overlayMethod != null, "missing BuildVirtualPlanOverlay for surplus access/stair overlay check");
+            var args = new object[] { t2Probe, probeBuildings, probeRead, null, null };
+            overlayMethod.Invoke(null, args);
+            var vRead = (Func<int, int, E.LogicDebugInfo>)args[4];
+            var vAccess = vRead(probeAccess.X, probeAccess.Y);
+            var vMidStair = vRead(midX, midY);
+            RequireT2(vAccess.path_connection_layer == 0 && vAccess.height_layer > H,
+                "BuildVirtualPlanOverlay did not model TowerAccess wall (" + probeAccess.X + "," + probeAccess.Y + ") as impassable masonry");
+            RequireT2(vMidStair.path_connection_layer == 0 && vMidStair.height_layer > H,
+                "BuildVirtualPlanOverlay did not model full stair tile (" + midX + "," + midY + ") as raised impassable terrain");
         }
     }
 }

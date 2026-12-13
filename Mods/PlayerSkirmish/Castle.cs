@@ -393,7 +393,29 @@ public sealed unsafe partial class Captain
     }
     private bool CurtainSiteBlockedByResourceRoad(Site site)
     {
-        return shared!=null && site.Mapper!=WallMapper && !IsStoneGateMapper(site.Mapper) && FrontierResourceReserved(site.X,site.Y);
+        if(shared==null || site.Mapper==WallMapper || IsStoneGateMapper(site.Mapper))return false;
+        if(site.Mapper==StairMapper) {
+            int sx=Math.Sign(site.EndX-site.X),sy=Math.Sign(site.EndY-site.Y);
+            int len=Math.Max(Math.Abs(site.EndX-site.X),Math.Abs(site.EndY-site.Y));
+            for(int i=0;i<=len;i++)if(FrontierResourceReserved(site.X+i*sx,site.Y+i*sy))return true;
+            return false;
+        }
+        return FrontierResourceReserved(site.X,site.Y);
+    }
+    private bool CurtainAccessBlocksInnerOutlet(Site site)
+    {
+        if(shared==null || previousPerimeters.Count==0)return false;
+        if(site.Mapper==WallMapper && site.TowerAccess)
+            return previousPerimeters.Any(p=>p.BlocksGateOutlet(site.X,site.Y,true));
+        if(site.Mapper==StairMapper) {
+            int sx=Math.Sign(site.EndX-site.X),sy=Math.Sign(site.EndY-site.Y);
+            int len=Math.Max(Math.Abs(site.EndX-site.X),Math.Abs(site.EndY-site.Y));
+            for(int i=0;i<=len;i++) {
+                int px=site.X+i*sx,py=site.Y+i*sy;
+                if(previousPerimeters.Any(p=>p.BlocksGateOutlet(px,py,true)))return true;
+            }
+        }
+        return false;
     }
     private bool BuildCurtain(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings,bool immediateOnly)
     {
@@ -427,6 +449,7 @@ public sealed unsafe partial class Captain
             site.Confirmed=false;
             if(!FrontierAccessReady(site,own))continue;
             if(CurtainWallBlockedByUnbuiltGate(site,buildings,observedRepair))continue;
+            if(CurtainAccessBlocksInnerOutlet(site)) { site.Next=tick+600; continue; }
             // Never build a new outer wall tile across an existing inner-tier gatehouse outlet.
             if(shared!=null && wall && !site.TowerAccess && previousPerimeters.Count>0 &&
                 previousPerimeters.Any(p=>p.BlocksGateOutlet(site.X,site.Y,false))) {

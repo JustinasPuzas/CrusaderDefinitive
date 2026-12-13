@@ -67,7 +67,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "53ac8207f66704e78ef93e4544754731f1018b44caa2fa6c115c999a0b7cc345",  # authenticated-lobby release
         "fdd0837e023093b1059fe7bc482b622fbba1370d4e002251fe8acff1383551ae",  # combined copper/adviser release
         "1b074c41848783af3c93355702b3e7953597c7ef254eb75ea1208d0ea7813410",  # replay-theater/snapshots/player-skirmish release
-        "2e0e9c6edb8cfcf97d67b8dd724db6c8fe28bd5e3bf4414933f31174ddbb2e8f",  # tier2-walls-gates/stockpile2-reservation release
+        "0eaf143c10d4a981201890cbcbb0d52ab94a616673b13b76c85079b7ad9a377d",  # tier2-walls-gates/stockpile2-reservation release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -75,7 +75,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "4f728a3d6999fbccdcfd446049bb5e37ae9966f8be87272af534e16659e31700",  # combined copper/adviser release
         "086647efcb4122f32fe3d074b27fa8d3f589e44c7dbf5d9a3ab17414821caa0b",  # replay-theater/snapshots/player-skirmish release
         "0605ebf692c9ca39b6a1037c71537eaa656d2f3efaf650e2b8e7a603e3672b5c",  # copper post-peace recruit/stone/lord-withdrawal release
-        "78272f48e4ff22c4a0f2b775ec96387e0743c1502d4c24df8f7a5ca430a587af",  # tier2-walls-gates/stockpile2-reservation release
+        "a35c68dd7fe4c4cbd64c18e08d36d861bdb3f001fa501c4475c24dd351016e40",  # tier2-walls-gates/stockpile2-reservation release
     }),
 }
 
