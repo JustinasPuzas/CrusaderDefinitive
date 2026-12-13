@@ -633,7 +633,18 @@ class ReplayTheaterTests(unittest.TestCase):
             scrub.dispatchEvent({ type: 'input' });
             assert.match(graph.title, /Build bakery/);
 
-            // Switching seat filter to seat 2 removes seat 1's marker and refreshes graph.title cleanly.
+            // Scrolling the Charts panel 30 CSS px shifts graph upward under the stationary pointer
+            // (moving the pointer out of the top event marker band): graph.title refreshes cleanly.
+            const charts = ensure('charts');
+            graph._top -= 30;
+            charts.dispatchEvent({ type: 'scroll' });
+            assert.doesNotMatch(graph.title, /Build bakery/, 'scrolling chart panel must not leave stale event marker tooltip');
+            assert.match(graph.title, /Tick 200/);
+
+            // Scroll back to the marker band, then switch seat filter to seat 2: marker disappears cleanly.
+            graph._top += 30;
+            charts.dispatchEvent({ type: 'scroll' });
+            assert.match(graph.title, /Build bakery/);
             const econSeat = ensure('econ-seat');
             econSeat.value = '2';
             econSeat.dispatchEvent({ type: 'change' });
@@ -644,4 +655,100 @@ class ReplayTheaterTests(unittest.TestCase):
             graph.dispatchEvent({ type: 'pointerleave', pointerId: 1, pointerType: 'mouse' });
             assert.equal(graph.title, '');
             dispose();
+        """)
+
+    def test_hover_tooltip_hides_before_first_world_or_tactical_observation_and_restores_on_coverage(self):
+        self.run_viewer_js("""
+            // 1. Two-seat replay where helper economy starts at tick 100 and battlefield frames start at tick 300.
+            const helperEarly = {
+                schemaVersion: 3, matchId: 'pre-world', map: 'Valley', recordingSeat: 2,
+                clockMap: [[1, 100]], tick: 601, nativeTick: 700, frames: [],
+                scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Widow' }],
+                economy: { samples: [{ seat: 2, tick: 100, gold: 100 }, { seat: 2, tick: 700, gold: 220 }] },
+            };
+            const worldLater = {
+                schemaVersion: 3, matchId: 'pre-world', map: 'Valley', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 300]], tick: 201, nativeTick: 500,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Widow' }],
+                frames: [
+                    { tick: 1, nativeTick: 300, worldRecorded: true, buildings: [[1, 3, 50, 50]], troops: [[1, 22, 50, 50, 7]] },
+                    { tick: 201, nativeTick: 500, worldRecorded: true, buildings: [[1, 3, 50, 50]], troops: [[2, 25, 50, 50, 9]] },
+                ],
+                economy: { samples: [{ seat: 1, tick: 300, gold: 150 }, { seat: 1, tick: 500, gold: 180 }] },
+            };
+            const env1 = createViewerEnv({ schemaVersion: 3, recordings: [helperEarly, worldLater] });
+            const pt = env1.tilePoint(50, 50);
+            const step1 = tick => { const s = env1.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+
+            // Hover at tick 100 (before first battlefield sample at tick 300): tooltip must stay hidden.
+            env1.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            assert.equal(env1.tip.hidden, true, 'tooltip must stay hidden before first world sample (tick 100)');
+            step1(200);
+            assert.equal(env1.tip.hidden, true, 'tooltip must remain hidden at tick 200 before world coverage');
+
+            // Advance to tick 300 (first valid battlefield observation) with stationary pointer: tooltip appears cleanly.
+            step1(300);
+            assert.equal(env1.tip.hidden, false, 'tooltip must appear once valid battlefield frame begins at tick 300');
+            assert.match(env1.tip.textContent, /Tile 50, 50/);
+            assert.match(env1.tip.textContent, /Copper · Archer #7/);
+
+            // Advance to tick 500: live-updates without moving mouse.
+            step1(500);
+            assert.equal(env1.tip.hidden, false);
+            assert.match(env1.tip.textContent, /Widow · Pikeman #9/);
+
+            // Seek back before first observation (tick 200): hides cleanly again.
+            step1(200);
+            assert.equal(env1.tip.hidden, true, 'seeking back before first world sample must hide tooltip');
+
+            // Seek back onto valid coverage (tick 300) and then past worldEnd (tick 700).
+            step1(300);
+            assert.equal(env1.tip.hidden, false);
+            step1(700);
+            assert.equal(env1.tip.hidden, true, 'seeking past worldEnd must hide tooltip');
+            env1.dispose();
+
+            // 2. Tactical-only replay with synthetic clock frame at tick 100, zero-unit tactical chunk at tick 300,
+            //    unit upsert at tick 400, tactical gap 450..490, and chunk at tick 500.
+            const helperTactical = {
+                schemaVersion: 3, matchId: 'tactical-only', map: 'Valley', recordingSeat: 2,
+                clockMap: [[1, 100]], tick: 501, nativeTick: 600, frames: [],
+                scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Widow' }],
+                economy: { samples: [{ seat: 2, tick: 100, gold: 100 }, { seat: 2, tick: 600, gold: 200 }] },
+            };
+            const tacticalOnly = {
+                schemaVersion: 3, matchId: 'tactical-only', map: 'Valley', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 300]], tick: 201, nativeTick: 500, frames: [],
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Widow' }],
+                tactical: {
+                    gaps: [{ start: 450, end: 490, reason: 'Thinned' }],
+                    chunks: [
+                        { tick: 300, units: [], samples: [{ tick: 400, upsert: [[1, 22, 50, 50, 7]] }] },
+                        { tick: 500, units: [], samples: [] },
+                    ],
+                },
+            };
+            const env2 = createViewerEnv({ schemaVersion: 3, recordings: [helperTactical, tacticalOnly] });
+            const pt2 = env2.tilePoint(50, 50);
+            const step2 = tick => { const s = env2.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+
+            env2.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt2.clientX, clientY: pt2.clientY, offsetX: pt2.px, offsetY: pt2.py });
+            assert.equal(env2.tip.hidden, true, 'synthetic clock frame at tick 100 must not enable hover before first tactical chunk');
+            step2(200);
+            assert.equal(env2.tip.hidden, true);
+            step2(300);
+            assert.equal(env2.tip.hidden, false, 'valid tactical-only observation with zero units must show hover tooltip');
+            assert.match(env2.tip.textContent, /Tile 50, 50/);
+            step2(400);
+            assert.equal(env2.tip.hidden, false);
+            assert.match(env2.tip.textContent, /Copper · Archer #7/);
+            step2(470);
+            assert.equal(env2.tip.hidden, true, 'tactical-only gap with no world frame must hide tooltip');
+            step2(500);
+            assert.equal(env2.tip.hidden, false);
+            step2(200);
+            assert.equal(env2.tip.hidden, true, 'seeking back before first tactical chunk must hide tooltip');
+            env2.dispose();
         """)

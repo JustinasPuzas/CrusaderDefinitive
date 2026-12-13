@@ -550,9 +550,12 @@ function footprintAt(x,y,tick){
 const unitsAt=tacticalReader(model);
 function displayedFrame(){
   const tick=clockTick(),i=atOrBefore(frames,tick),base=i<0?{}:frames[i];
-  if(model.hasWorld && tick>model.worldEnd)return {tick,troops:[],worldEnded:true};
+  if(model.hasWorld && tick>model.worldEnd)return {tick,troops:[],worldEnded:true,hasBattlefield:false};
   const tactical=unitsAt(tick,base);
-  return {...base,tick,sampledTick:model.hasWorld?base.tick:null,unitTick:tactical.tick ?? (Array.isArray(base.troops)?base.tick:null),
+  const hasWorldFrame=Array.isArray(base.troops) || Array.isArray(base.buildings);
+  const unitTick=tactical.tick ?? (Array.isArray(base.troops)?base.tick:null);
+  return {...base,tick,sampledTick:model.hasWorld && hasWorldFrame?base.tick:null,unitTick,
+    hasBattlefield:model.hasWorld && (hasWorldFrame || Number.isFinite(tactical.tick)),
     troops:tactical.rows || base.troops || [],gap:tactical.gap};
 }
 function backdrop(f,X,Y,scale,w,h){
@@ -1120,7 +1123,7 @@ function canvasPointer(event){
 function clearHover(){hoverPointer=null;$('tip').hidden=true;}
 function updateHoverTip(f=displayedFrame()){
   const tip=$('tip');
-  if(!view || drag || !hoverPointer || !f || f.worldEnded || !model.hasWorld || !(view.w>0 && view.h>0 && view.scale>0)){
+  if(!view || drag || !hoverPointer || !f || f.worldEnded || !f.hasBattlefield || !(view.w>0 && view.h>0 && view.scale>0)){
     tip.hidden=true;return;
   }
   const {x:px,y:py}=hoverPointer;
@@ -1512,8 +1515,24 @@ function renderGraph(key,tick){
 function graphPointer(event){
   const b=graph.getBoundingClientRect();
   const hasBounds=Number.isFinite(b.left) && Number.isFinite(b.top) && (b.width>0 || b.height>0);
-  const x=hasBounds && Number.isFinite(event.clientX)?event.clientX-b.left:event.offsetX;
-  const y=hasBounds && Number.isFinite(event.clientY)?event.clientY-b.top:event.offsetY;
+  const hasClient=hasBounds && Number.isFinite(event.clientX) && Number.isFinite(event.clientY);
+  const x=hasClient?event.clientX-b.left:event.offsetX;
+  const y=hasClient?event.clientY-b.top:event.offsetY;
+  const w=b.width || graph.clientWidth,h=b.height || graph.clientHeight;
+  if(!Number.isFinite(x) || !Number.isFinite(y) || !(w>0 && h>0) || x<0 || y<0 || x>w || y>h)return null;
+  return hasClient?{clientX:event.clientX,clientY:event.clientY}:{x,y};
+}
+function graphHoverCoords(pointer){
+  if(!pointer)return null;
+  const b=graph.getBoundingClientRect();
+  const hasBounds=Number.isFinite(b.left) && Number.isFinite(b.top) && (b.width>0 || b.height>0);
+  const hasClient=hasBounds && Number.isFinite(pointer.clientX) && Number.isFinite(pointer.clientY);
+  if(hasClient){
+    const panel=$('charts').getBoundingClientRect();
+    if(panel.width>0 && panel.height>0 && (pointer.clientX<panel.left || pointer.clientX>panel.right || pointer.clientY<panel.top || pointer.clientY>panel.bottom))return null;
+  }
+  const x=hasClient?pointer.clientX-b.left:pointer.x;
+  const y=hasClient?pointer.clientY-b.top:pointer.y;
   const w=b.width || graph.clientWidth,h=b.height || graph.clientHeight;
   if(!Number.isFinite(x) || !Number.isFinite(y) || !(w>0 && h>0) || x<0 || y<0 || x>w || y>h)return null;
   return {x,y};
@@ -1525,15 +1544,15 @@ function graphTargetAt(x,y){
   return {near,tick:Math.max(t0,Math.min(t1,Math.round(t0+(x-left)*(t1-t0)/(right-left))))};
 }
 function graphTarget(event){
-  const pt=graphPointer(event);
+  const pt=graphHoverCoords(graphPointer(event));
   return pt?graphTargetAt(pt.x,pt.y):null;
 }
 function clearGraphHover(){graphHoverPointer=null;if(graph.title)graph.title='';}
 function updateGraphTip(){
   if(!graphLayout || !graphHoverPointer || $('charts').hidden){if(graph.title)graph.title='';return;}
-  const w=graph.clientWidth,h=graph.clientHeight;
-  if(graphHoverPointer.x<0 || graphHoverPointer.y<0 || graphHoverPointer.x>w || graphHoverPointer.y>h){clearGraphHover();return;}
-  const t=graphTargetAt(graphHoverPointer.x,graphHoverPointer.y);
+  const pt=graphHoverCoords(graphHoverPointer);
+  if(!pt){if(graph.title)graph.title='';return;}
+  const t=graphTargetAt(pt.x,pt.y);
   const title=t?.near?dated(t.near.seat,t.near.tick)+' · '+t.near.label:t?formatTick(t.tick):'';
   if(graph.title!==title)graph.title=title;
 }
@@ -1541,6 +1560,7 @@ graph.addEventListener('click',e=>{const target=graphTarget(e);if(target){if(tar
 graph.addEventListener('pointermove',e=>{graphHoverPointer=e.pointerType==='touch'?null:graphPointer(e);updateGraphTip();});
 graph.addEventListener('pointerleave',clearGraphHover);
 graph.addEventListener('pointercancel',clearGraphHover);
+$('charts').addEventListener('scroll',updateGraphTip,{passive:true});
 function netFlow(e,seat,good){
   if(e.good!==good || !Number.isFinite(e.quantity))return 0;
   if(e.kind==='transfer'){
