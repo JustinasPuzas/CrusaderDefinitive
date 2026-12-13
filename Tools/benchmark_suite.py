@@ -47,7 +47,7 @@ from Shared.game import (
 )
 
 
-SUITE_SCHEMA_VERSION = 1
+SUITE_SCHEMA_VERSION = 2
 MAX_SLOTS = 4
 DEFAULT_SEED = 1234
 DEFAULT_TIMEOUT_SECONDS = 1200
@@ -145,10 +145,27 @@ def validate_scenario_id(scenario_id: Any) -> str:
         raise ValueError(
             f"Scenario id {sid!r} contains unsupported characters; use 1..64 ASCII letters, digits, '.', '_', or '-' starting with alphanumeric."
         )
+    if sid.endswith("."):
+        raise ValueError(f"Scenario id {sid!r} must not end with '.' (Windows strips trailing dots).")
     base_stem = sid.split(".", 1)[0].casefold()
     if base_stem in _WIN_RESERVED_NAMES:
         raise ValueError(f"Scenario id {sid!r} uses a reserved Windows device name.")
     return sid
+
+
+def _check_unique_scenario_ids(scenarios: Sequence[ScenarioSpec]) -> list[str]:
+    """Enforce Windows case-insensitive uniqueness across scenario IDs before filtering or dispatch."""
+    seen: dict[str, str] = {}
+    errors: list[str] = []
+    for spec in scenarios:
+        key = spec.id.casefold()
+        if key in seen:
+            errors.append(
+                f"Duplicate Windows-equivalent scenario id: '{spec.id}' conflicts with '{seen[key]}'."
+            )
+        else:
+            seen[key] = spec.id
+    return errors
 
 
 def validate_castle_file(castle_path: Path) -> None:
@@ -505,6 +522,7 @@ def load_manifest(manifest_path: Optional[Path] = None) -> tuple[ScenarioSpec, .
 
     errors: list[str] = []
     specs: list[ScenarioSpec] = []
+    seen_folded: dict[str, str] = {}
     for idx, row in enumerate(rows):
         prefix = f"scenarios[{idx}]"
         if not isinstance(row, dict):
@@ -516,6 +534,13 @@ def load_manifest(manifest_path: Optional[Path] = None) -> tuple[ScenarioSpec, .
         except ValueError as exc:
             errors.append(f"{prefix}: {exc}")
             continue
+        folded_sid = sid.casefold()
+        if folded_sid in seen_folded:
+            errors.append(
+                f"{prefix}: duplicate Windows-equivalent scenario id '{sid}' conflicts with '{seen_folded[folded_sid]}'."
+            )
+            continue
+        seen_folded[folded_sid] = sid
         map_name = row.get("map") or row.get("map_name")
         if not isinstance(map_name, str) or not map_name.strip():
             errors.append(f"{sid}: missing non-empty 'map'.")
@@ -605,6 +630,10 @@ def filter_scenarios(
     selected_filters: Optional[Sequence[str]],
 ) -> tuple[ScenarioSpec, ...]:
     """Filter scenarios by comma-separated or repeated scenario IDs."""
+    dup_errors = _check_unique_scenario_ids(scenarios)
+    if dup_errors:
+        raise ManifestValidationError(dup_errors)
+
     if not selected_filters:
         return tuple(scenarios)
 
@@ -629,8 +658,8 @@ def filter_scenarios(
     chosen: list[ScenarioSpec] = []
     for name in requested:
         spec = by_id[name.casefold()]
-        if spec.id not in seen:
-            seen.add(spec.id)
+        if spec.id.casefold() not in seen:
+            seen.add(spec.id.casefold())
             chosen.append(spec)
     return tuple(chosen)
 
@@ -710,7 +739,7 @@ def validate_manifest(
     lord_index, lord_errors = _discover_lord_index(lord_roots)
     errors.extend(lord_errors)
 
-    seen_ids: set[str] = set()
+    seen_ids: dict[str, str] = {}
     resolved_list: list[ResolvedScenario] = []
 
     for spec in scenarios:
@@ -732,10 +761,13 @@ def validate_manifest(
             description=spec.description,
         )
 
-        if effective_spec.id in seen_ids:
-            errors.append(f"Duplicate scenario id: '{effective_spec.id}'.")
+        folded_id = effective_spec.id.casefold()
+        if folded_id in seen_ids:
+            errors.append(
+                f"Duplicate Windows-equivalent scenario id: '{effective_spec.id}' conflicts with '{seen_ids[folded_id]}'."
+            )
             continue
-        seen_ids.add(effective_spec.id)
+        seen_ids[folded_id] = effective_spec.id
 
         scenario_errors: list[str] = []
         try:
@@ -1590,6 +1622,17 @@ def write_replay_html(
     return dest_html
 
 
+def _exclusive_publish_file(pending: Path, dest: Path) -> None:
+    """Atomically move pending to dest without overwriting an existing published replay."""
+    if os.name == "nt":
+        # On Windows, os.rename invokes MoveFileExW without MOVEFILE_REPLACE_EXISTING,
+        # raising FileExistsError atomically if dest already exists.
+        os.rename(pending, dest)
+    else:
+        os.link(pending, dest)
+        pending.unlink()
+
+
 def publish_replay_file(
     local_html: Path,
     scenario: ResolvedScenario,
@@ -1598,29 +1641,35 @@ def publish_replay_file(
     stamp: Optional[str] = None,
     actual_seed: Optional[int] = None,
 ) -> Path:
-    """Atomically publish a completed benchmark HTML replay into the Replay Theater directory."""
+    """Atomically publish a completed benchmark HTML replay to a unique non-colliding path."""
     verified_dir = _ensure_non_reparse_directory(publish_dir)
     ts = stamp or datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
     seed_val = scenario.spec.seed if actual_seed is None else actual_seed
-    name = (
-        f"{ts}_benchmark_{_safe_filename_stem(scenario.spec.id)}"
-        f"_{_safe_filename_stem(scenario.map_path.stem)}_seed-{seed_val}.html"
-    )
-    dest = resolve_contained_path(verified_dir, name, require_d=False)
+    id_stem = _safe_filename_stem(scenario.spec.id)
+    map_stem = _safe_filename_stem(scenario.map_path.stem)
     data = Path(local_html).read_bytes()
-    fd, pending_name = tempfile.mkstemp(prefix=name + ".", suffix=".pending", dir=str(verified_dir))
+
+    fd, pending_name = tempfile.mkstemp(prefix=f"{ts}_benchmark_{id_stem}.", suffix=".pending", dir=str(verified_dir))
     pending = Path(pending_name)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        os.replace(pending, dest)
+        for _attempt in range(32):
+            nonce = uuid.uuid4().hex[:8]
+            name = f"{ts}_benchmark_{id_stem}_{map_stem}_{nonce}_seed-{seed_val}.html"
+            dest = resolve_contained_path(verified_dir, name, require_d=False)
+            try:
+                _exclusive_publish_file(pending, dest)
+                return dest
+            except FileExistsError:
+                continue
+        raise FileExistsError(f"Could not allocate unique replay filename in {verified_dir} after 32 attempts.")
     finally:
         if pending.exists():
             try:
                 pending.unlink()
             except OSError:
                 pass
-    return dest
 
 
 def run_scenario_worker(
@@ -1930,53 +1979,179 @@ def _num_delta(current: Any, baseline: Any) -> Optional[float | int]:
     return None
 
 
-def _normalize_seat_inputs(raw_seats: Any) -> Optional[tuple[tuple[int, int, str, str], ...]]:
-    if not isinstance(raw_seats, list):
-        return None
-    normalized: list[tuple[int, int, str, str]] = []
-    for entry in raw_seats:
+def _normalize_resolved_seats(
+    raw_seats: Any,
+    *,
+    side: str,
+) -> tuple[Optional[list[dict[str, Any]]], list[str]]:
+    """Validate and normalize resolved per-seat worker inputs (including lordType & castle)."""
+    issues: list[str] = []
+    if not isinstance(raw_seats, list) or len(raw_seats) < 2:
+        return None, [f"{side} missing resolved seats list"]
+
+    normalized: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_seats):
         if not isinstance(entry, dict):
-            return None
+            issues.append(f"{side} seat[{idx}] is not an object")
+            continue
         seat = entry.get("seat")
         team = entry.get("team")
         kind = entry.get("kind")
         name = entry.get("name")
-        if type(seat) is not int or type(team) is not int or not isinstance(kind, str) or not isinstance(name, str):
-            return None
-        normalized.append((seat, team, kind.strip().casefold(), name.strip().casefold()))
-    normalized.sort(key=lambda item: item[0])
-    return tuple(normalized)
+        if type(seat) is not int or type(team) is not int or not isinstance(kind, str) or not isinstance(name, str) or not name.strip():
+            issues.append(f"{side} seat[{idx}] missing seat/team/kind/name")
+            continue
+        kind_norm = kind.strip().casefold()
+        name_norm = name.strip().casefold()
+
+        raw_lord_type = entry.get("lordType")
+        lord_type: Optional[int] = raw_lord_type if type(raw_lord_type) is int else None
+        raw_castle = entry.get("castle")
+        castle: Optional[str] = (
+            raw_castle.strip().casefold()
+            if isinstance(raw_castle, str) and raw_castle.strip()
+            else None
+        )
+        raw_profile = entry.get("profile")
+        profile: Optional[str] = (
+            raw_profile.strip().casefold()
+            if isinstance(raw_profile, str) and raw_profile.strip()
+            else None
+        )
+        castle_hash = entry.get("castleSha256") if isinstance(entry.get("castleSha256"), str) else None
+        profile_hash = entry.get("profileSha256") if isinstance(entry.get("profileSha256"), str) else None
+
+        if kind_norm == "classic":
+            if lord_type is None or not 0 <= lord_type <= 28:
+                issues.append(f"{side} classic seat {seat} missing resolved lordType")
+                continue
+        elif kind_norm == "custom":
+            if lord_type is None or not 30 <= lord_type <= 37:
+                issues.append(f"{side} custom seat {seat} missing resolved lordType")
+                continue
+            if castle is None:
+                issues.append(f"{side} custom seat {seat} missing resolved castle")
+                continue
+        elif kind_norm == "frontier":
+            if lord_type is None:
+                lord_type = -1
+            castle = None
+            castle_hash = None
+            profile = None
+            profile_hash = None
+
+        normalized.append({
+            "seat": seat,
+            "team": team,
+            "kind": kind_norm,
+            "name": name_norm,
+            "lordType": lord_type,
+            "castle": castle,
+            "castleSha256": castle_hash,
+            "profile": profile,
+            "profileSha256": profile_hash,
+        })
+
+    if issues:
+        return None, issues
+    normalized.sort(key=lambda item: item["seat"])
+    return normalized, []
 
 
-def _extract_input_signature(row: Mapping[str, Any], suite: Mapping[str, Any]) -> dict[str, Any]:
-    """Extract normalized match input fields recorded on a scenario row or parent suite."""
+def _extract_verified_setup(
+    row: Mapping[str, Any],
+    suite: Mapping[str, Any],
+    *,
+    side: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Extract and validate required resolved setup inputs and actual seed provenance."""
+    issues: list[str] = []
     sig: dict[str, Any] = {}
-    if "map" in row:
-        sig["map"] = str(row["map"]).strip().casefold() if row["map"] is not None else None
-    if "mode" in row:
-        sig["mode"] = str(row["mode"]).strip().casefold() if row["mode"] is not None else None
-    if "seed" in row:
-        sig["seed"] = row["seed"] if type(row["seed"]) is int else None
-    elif isinstance(row.get("metrics"), Mapping) and "seed" in row["metrics"]:
-        mseed = row["metrics"]["seed"]
-        sig["seed"] = mseed if type(mseed) is int else None
-    if "peaceMinutes" in row:
-        sig["peaceMinutes"] = row["peaceMinutes"] if type(row["peaceMinutes"]) is int else None
-    if "ticksLimit" in row:
-        sig["ticksLimit"] = row["ticksLimit"] if type(row["ticksLimit"]) is int else None
-    if "prebuilt" in row:
-        sig["prebuilt"] = row["prebuilt"] if isinstance(row["prebuilt"], bool) else None
-    if "warChest" in row:
-        sig["warChest"] = row["warChest"] if isinstance(row["warChest"], bool) else None
-    if "lockstep" in row:
-        sig["lockstep"] = row["lockstep"] if isinstance(row["lockstep"], bool) else None
-    elif "lockstep" in suite:
-        sig["lockstep"] = suite["lockstep"] if isinstance(suite["lockstep"], bool) else None
-    if "teamRules" in row:
-        sig["teamRules"] = str(row["teamRules"]).strip() if row["teamRules"] is not None else None
-    if "seats" in row:
-        sig["seats"] = _normalize_seat_inputs(row["seats"])
-    return sig
+
+    raw_map = row.get("map")
+    if isinstance(raw_map, str) and raw_map.strip():
+        sig["map"] = raw_map.strip().casefold()
+    else:
+        issues.append(f"{side} missing map")
+
+    if isinstance(row.get("mapSha256"), str) and row["mapSha256"].strip():
+        sig["mapSha256"] = row["mapSha256"].strip().casefold()
+
+    raw_mode = row.get("mode")
+    if isinstance(raw_mode, str) and raw_mode.strip():
+        sig["mode"] = raw_mode.strip().casefold()
+    else:
+        issues.append(f"{side} missing mode")
+
+    raw_seed = row.get("seed")
+    if type(raw_seed) is int:
+        sig["seed"] = raw_seed
+    else:
+        issues.append(f"{side} missing seed")
+
+    schema_ver = suite.get("schemaVersion")
+    seed_verified = row.get("seedVerified")
+    if seed_verified is not True:
+        if seed_verified is False:
+            issues.append(f"{side} actual seed is unverified (seedVerified=False)")
+        elif type(schema_ver) is not int or schema_ver < 2:
+            issues.append(f"{side} legacy schemaVersion={schema_ver!r} lacks verified actual seed provenance")
+        else:
+            issues.append(f"{side} missing seedVerified provenance")
+
+    for int_field in ("peaceMinutes", "ticksLimit"):
+        val = row.get(int_field)
+        if type(val) is int:
+            sig[int_field] = val
+        else:
+            issues.append(f"{side} missing {int_field}")
+
+    for bool_field in ("prebuilt", "warChest"):
+        val = row.get(bool_field)
+        if isinstance(val, bool):
+            sig[bool_field] = val
+        else:
+            issues.append(f"{side} missing {bool_field}")
+
+    lockstep_val = row.get("lockstep") if "lockstep" in row else suite.get("lockstep")
+    if isinstance(lockstep_val, bool):
+        sig["lockstep"] = lockstep_val
+    else:
+        issues.append(f"{side} missing lockstep")
+
+    raw_rules = row.get("teamRules")
+    if isinstance(raw_rules, str):
+        sig["teamRules"] = raw_rules.replace("\r\n", "\n").strip()
+    else:
+        issues.append(f"{side} missing teamRules")
+
+    seats_norm, seat_issues = _normalize_resolved_seats(row.get("seats"), side=side)
+    if seat_issues:
+        issues.extend(seat_issues)
+    else:
+        sig["seats"] = seats_norm
+
+    return sig, issues
+
+
+def _compare_seat_lists(
+    base_seats: Sequence[Mapping[str, Any]],
+    cur_seats: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    mismatches: list[str] = []
+    if len(base_seats) != len(cur_seats):
+        return [f"seat count ({len(base_seats)} -> {len(cur_seats)})"]
+    for b_seat, c_seat in zip(base_seats, cur_seats):
+        seat_num = c_seat["seat"]
+        for key in ("seat", "team", "kind", "name", "lordType", "castle"):
+            if b_seat.get(key) != c_seat.get(key):
+                mismatches.append(f"seat {seat_num} {key} ({b_seat.get(key)!r} -> {c_seat.get(key)!r})")
+        for opt_key in ("profile", "castleSha256", "profileSha256"):
+            b_val = b_seat.get(opt_key)
+            c_val = c_seat.get(opt_key)
+            if b_val is not None and c_val is not None and b_val != c_val:
+                mismatches.append(f"seat {seat_num} {opt_key} ({b_val!r} -> {c_val!r})")
+    return mismatches
 
 
 def _compare_scenario_inputs(
@@ -1985,20 +2160,18 @@ def _compare_scenario_inputs(
     base_row: Mapping[str, Any],
     baseline: Mapping[str, Any],
 ) -> list[str]:
-    """Return human-readable mismatch descriptions whenever comparable match inputs differ."""
-    cur_sig = _extract_input_signature(cur_row, current)
-    base_sig = _extract_input_signature(base_row, baseline)
-    mismatches: list[str] = []
-    for field in ("map", "mode", "seed", "peaceMinutes", "ticksLimit", "prebuilt", "warChest", "lockstep", "teamRules", "seats"):
-        if field not in cur_sig or field not in base_sig:
-            continue
-        c_val = cur_sig[field]
-        b_val = base_sig[field]
-        if c_val != b_val:
-            if field == "seats":
-                mismatches.append("seats roster changed")
-            else:
-                mismatches.append(f"{field} ({b_val!r} -> {c_val!r})")
+    """Return mismatch descriptions whenever required setup/seed provenance is missing or differs."""
+    cur_sig, cur_issues = _extract_verified_setup(cur_row, current, side="current")
+    base_sig, base_issues = _extract_verified_setup(base_row, baseline, side="baseline")
+    mismatches: list[str] = [*base_issues, *cur_issues]
+
+    for field in ("map", "mode", "seed", "peaceMinutes", "ticksLimit", "prebuilt", "warChest", "lockstep", "teamRules"):
+        if field in cur_sig and field in base_sig and cur_sig[field] != base_sig[field]:
+            mismatches.append(f"{field} ({base_sig[field]!r} -> {cur_sig[field]!r})")
+    if "mapSha256" in cur_sig and "mapSha256" in base_sig and cur_sig["mapSha256"] != base_sig["mapSha256"]:
+        mismatches.append(f"mapSha256 ({base_sig['mapSha256']!r} -> {cur_sig['mapSha256']!r})")
+    if "seats" in cur_sig and "seats" in base_sig:
+        mismatches.extend(_compare_seat_lists(base_sig["seats"], cur_sig["seats"]))
     return mismatches
 
 
@@ -2444,8 +2617,39 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     _atomic_write_text(path, text)
 
 
+def _file_sha256_short(path: Optional[Path]) -> Optional[str]:
+    if path is None:
+        return None
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    except OSError:
+        return None
+
+
 def _scenario_base_record(resolved: ResolvedScenario, *, lockstep: bool = False) -> dict[str, Any]:
-    return {
+    seats_records: list[dict[str, Any]] = []
+    for s in resolved.seats:
+        seat_entry: dict[str, Any] = {
+            "seat": s.seat,
+            "team": s.team,
+            "kind": s.kind,
+            "name": s.name,
+            "lordType": s.lord_type,
+        }
+        if s.kind == "custom":
+            if s.profile_path is not None:
+                seat_entry["profile"] = s.profile_path.stem
+                profile_hash = _file_sha256_short(s.profile_path)
+                if profile_hash is not None:
+                    seat_entry["profileSha256"] = profile_hash
+            if s.castle_path is not None:
+                seat_entry["castle"] = s.castle_path.stem
+                castle_hash = _file_sha256_short(s.castle_path)
+                if castle_hash is not None:
+                    seat_entry["castleSha256"] = castle_hash
+        seats_records.append(seat_entry)
+
+    record: dict[str, Any] = {
         "id": resolved.spec.id,
         "title": resolved.spec.title,
         "topology": resolved.spec.topology,
@@ -2456,15 +2660,17 @@ def _scenario_base_record(resolved: ResolvedScenario, *, lockstep: bool = False)
         "peaceMinutes": resolved.spec.peace_minutes,
         "ticksLimit": resolved.spec.ticks,
         "seed": resolved.spec.seed,
+        "seedVerified": False,
         "prebuilt": resolved.spec.prebuilt,
         "warChest": resolved.spec.war_chest,
         "lockstep": lockstep,
         "teamRules": resolved.spec.team_rules,
-        "seats": [
-            {"seat": s.seat, "team": s.team, "kind": s.kind, "name": s.name}
-            for s in resolved.seats
-        ],
+        "seats": seats_records,
     }
+    map_hash = _file_sha256_short(resolved.map_path)
+    if map_hash is not None:
+        record["mapSha256"] = map_hash
+    return record
 
 
 def run_suite(
@@ -2532,12 +2738,16 @@ def run_suite(
     if host_auditor.local_low_root is not None:
         extra_protected.append(("audited LocalLow", host_auditor.local_low_root))
 
+    work_extra_protected = list(extra_protected)
+    if host_auditor.captain_root is not None:
+        work_extra_protected.append(("audited CrusaderCaptain", host_auditor.captain_root))
+
     resolved_work = validate_work_dir(
         work_dir,
         game=resolved_game,
         profile=resolved_profile,
         local_low_root=host_auditor.local_low_root,
-        extra_protected=extra_protected,
+        extra_protected=work_extra_protected,
     )
 
     replay_target_dir: Optional[Path] = None
@@ -2643,10 +2853,14 @@ def run_suite(
                     actual_seed = bench_obj.get("seed")
                     if type(actual_seed) is not int:
                         actual_seed = report_data.get("seed")
+                    seed_verified_flag = bench_obj.get("seedVerified")
                     if type(actual_seed) is int:
                         if actual_seed != res.spec.seed:
                             rec["requestedSeed"] = res.spec.seed
                         rec["seed"] = actual_seed
+                        rec["seedVerified"] = seed_verified_flag is not False
+                    else:
+                        rec["seedVerified"] = False
 
                     rec["status"] = "completed"
                     rec["metrics"] = extract_scenario_metrics(report_data, wall_clock_seconds=elapsed)

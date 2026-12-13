@@ -972,6 +972,7 @@ internal static unsafe class BenchmarkMatch
             map = job.mapName,
             mapSize,
             seed = actualSeed,
+            seedVerified = true,
             ticksLimit = job.ticks,
             peaceMinutes = job.peaceMinutes,
             prebuilt = job.prebuilt,

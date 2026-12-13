@@ -135,10 +135,12 @@ def make_benchmark_report(
     ally_gift_events: int = 0,
     map_name: str = "Crater Lake",
     seed: int = 1234,
+    match_id: str = "abc123def4567890",
+    seed_verified: bool = True,
 ) -> dict:
     return {
         "schemaVersion": 3,
-        "matchId": "abc123def4567890",
+        "matchId": match_id,
         "clock": "steps",
         "nativeTick": survival_tick,
         "map": map_name,
@@ -157,6 +159,7 @@ def make_benchmark_report(
             "scenarioId": scenario_id,
             "map": map_name,
             "seed": seed,
+            "seedVerified": seed_verified,
             "outcome": outcome,
             "outcomeDetail": f"Frontier {outcome}",
             "survivalTick": survival_tick,
@@ -427,6 +430,52 @@ class CanonicalManifestAndHeaderTests(BenchmarkSuiteTestBase):
                 with self.assertRaises(bs.ManifestValidationError):
                     bs.validate_manifest([spec], game=game, profile=profile, lords_root=lords)
 
+    def test_windows_equivalent_case_only_and_trailing_dot_scenario_ids_rejected(self):
+        game, profile, lords = make_fake_environment(self.root)
+        # Trailing dot is stripped by Windows filesystem
+        with self.assertRaises(ValueError):
+            bs.validate_scenario_id("trial.")
+
+        # Case-only variants ("Trial" vs "trial") collide on Windows directory names
+        seats = (
+            bs.SeatSpec(seat=1, team=1, kind="frontier", name="The Copper Rider"),
+            bs.SeatSpec(seat=2, team=2, kind="classic", name="Saladin", lord_type=4),
+        )
+        s_upper = bs.ScenarioSpec(id="Trial", title="T1", topology="t", mode="1v1", map_name="Crater Lake",
+                                  seats=seats, peace_minutes=0, ticks=1000)
+        s_lower = bs.ScenarioSpec(id="trial", title="T2", topology="t", mode="1v1", map_name="Crater Lake",
+                                  seats=seats, peace_minutes=0, ticks=1000)
+        with self.assertRaises(bs.ManifestValidationError) as fctx:
+            bs.filter_scenarios([s_upper, s_lower], None)
+        self.assertIn("Windows-equivalent", "\n".join(fctx.exception.errors))
+
+        with self.assertRaises(bs.ManifestValidationError) as vctx:
+            bs.validate_manifest([s_upper, s_lower], game=game, profile=profile, lords_root=lords)
+        self.assertIn("Windows-equivalent", "\n".join(vctx.exception.errors))
+
+        dup_manifest = self.root / "case_dup_manifest.json"
+        dup_manifest.write_text(json.dumps({
+            "scenarios": [
+                {
+                    "id": "Trial", "map": "Crater Lake",
+                    "seats": [
+                        {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider"},
+                        {"seat": 2, "team": 2, "kind": "classic", "name": "Saladin"},
+                    ],
+                },
+                {
+                    "id": "trial", "map": "Crater Lake",
+                    "seats": [
+                        {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider"},
+                        {"seat": 2, "team": 2, "kind": "classic", "name": "Saladin"},
+                    ],
+                },
+            ]
+        }), encoding="utf-8")
+        with self.assertRaises(bs.ManifestValidationError) as mctx:
+            bs.load_manifest(dup_manifest)
+        self.assertIn("Windows-equivalent", "\n".join(mctx.exception.errors))
+
 
 class DriveGuardrailAndSlotConcurrencyTests(BenchmarkSuiteTestBase):
     @unittest.skipUnless(os.name == "nt", "Windows drive-letter guardrails")
@@ -494,6 +543,22 @@ class DriveGuardrailAndSlotConcurrencyTests(BenchmarkSuiteTestBase):
             )
         self.assertEqual(capture_calls, 0)
         self.assertFalse((game / "BadReplays").exists())
+
+        # Explicit work-dir overlapping D:-hosted audited CrusaderCaptain tree is rejected before pre-audit
+        captain_on_d = self.root / "captain"
+        with self.assertRaises(bs.DriveGuardrailError):
+            bs.run_suite(
+                scenario_filters=["crater_lake_1v1"],
+                work_dir=captain_on_d / "dry-run-work",
+                game=game,
+                profile=profile,
+                lords_root=lords,
+                dry_run=True,
+                available_ram_fn=lambda: 10 * 1024 ** 3,
+                auditor=auditor,
+            )
+        self.assertEqual(capture_calls, 0)
+        self.assertFalse((captain_on_d / "dry-run-work").exists())
 
     def test_slot_concurrency_caps_and_ram_floor(self):
         gib = 1024 ** 3
@@ -964,6 +1029,195 @@ class WorkerExecutionAndOrchestrationTests(BenchmarkSuiteTestBase):
         self.assertEqual(by_id["open_desert_rush_1v1"]["requestedSeed"], 1234)
         self.assertIn("seed-77777.html", by_id["open_desert_rush_1v1"]["publishedReplayPath"])
 
+    def test_parallel_replay_publication_never_collides_on_sanitized_ids_or_duplicate_nonce(self):
+        game, profile, lords = make_fake_environment(self.root)
+        work_dir = self.root / "collide-pub-work"
+        pub_dir = self.root / "captain/NoCollisionReplays"
+        seats = (
+            bs.SeatSpec(seat=1, team=1, kind="frontier", name="The Copper Rider"),
+            bs.SeatSpec(seat=2, team=2, kind="custom", name="The Iron Warden", castle_name="Iron Gate"),
+        )
+        # Distinct valid IDs whose sanitized stems both collapse to "duel"
+        sc_a = bs.ScenarioSpec(id="duel", title="Duel A", topology="lake", mode="1v1",
+                               map_name="Crater Lake", seats=seats, peace_minutes=15, ticks=10000, seed=1234)
+        sc_b = bs.ScenarioSpec(id="duel_", title="Duel B", topology="lake", mode="1v1",
+                               map_name="Crater Lake", seats=seats, peace_minutes=15, ticks=10000, seed=1234)
+
+        def fake_compile(_data, stage, *, slot, lockstep=False):
+            exe = stage / "BenchmarkMatch.exe"
+            exe.write_bytes(b"exe")
+            return exe
+
+        barrier = threading.Barrier(2)
+
+        def fake_worker(resolved, *, work_root, data_dir, runner_exe, lockstep, record_replay, timeout):
+            barrier.wait(timeout=5)
+            sc_dir = work_root / "scenarios" / resolved.spec.id
+            sc_dir.mkdir(parents=True, exist_ok=True)
+            log_path = sc_dir / "runner.log"
+            log_path.write_text("ok\n", encoding="utf-8")
+            report_path = sc_dir / "report.json"
+            mid = "1111111111111111" if resolved.spec.id == "duel" else "2222222222222222"
+            payload = make_benchmark_report(
+                resolved.spec.id,
+                map_name=resolved.map_path.stem,
+                seed=resolved.spec.seed,
+                match_id=mid,
+            )
+            report_path.write_text(json.dumps(payload), encoding="utf-8")
+            return 0, report_path, log_path, 0.1
+
+        auditor = bs.HostAuditor(
+            install_root=game,
+            local_low_root=profile.parent.parent,
+            captain_root=self.root / "captain",
+            hkcu_snapshot_fn=lambda _sub: {},
+            process_snapshot_fn=lambda: (),
+        )
+        summary = bs.run_suite(
+            scenarios=[sc_a, sc_b],
+            requested_slots=2,
+            work_dir=work_dir,
+            game=game,
+            profile=profile,
+            lords_root=lords,
+            publish_replays=True,
+            publish_replays_dir=pub_dir,
+            available_ram_fn=lambda: 12 * 1024 ** 3,
+            verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=fake_compile,
+            worker_runner_fn=fake_worker,
+            auditor=auditor,
+        )
+        self.assertTrue(summary["passed"], summary)
+        paths = [Path(r["publishedReplayPath"]) for r in summary["scenarios"]]
+        self.assertEqual(len(paths), 2)
+        self.assertNotEqual(paths[0], paths[1])
+        self.assertTrue(all(p.is_file() for p in paths))
+        self.assertEqual(len(list(pub_dir.glob("*.html"))), 2)
+        self.assertEqual(list(pub_dir.glob("*.pending")), [])
+
+        # Verify Replay Theater discovers both distinct published matches
+        import replays as theater
+        lib = theater.ReplayLibrary(live_dir=pub_dir, battles_dir=self.root / "empty-battles")
+        self.assertEqual(len(lib.scan()["replays"]), 2)
+
+        # Direct publish_replay_file test with identical stamp AND forced first-attempt UUID collision
+        resolved_pair = bs.validate_manifest([sc_a, sc_b], game=game, profile=profile, lords_root=lords)
+        direct_dir = self.root / "captain/DirectNonceCollision"
+        html_a = self.root / "duel_a.html"
+        html_b = self.root / "duel_b.html"
+        html_a.write_text("<html>duel-a</html>", encoding="utf-8")
+        html_b.write_text("<html>duel-b</html>", encoding="utf-8")
+
+        class FakeUUID:
+            def __init__(self, hex_val: str):
+                self.hex = hex_val
+
+        uuids = iter([FakeUUID("aaaaaaaa11111111"), FakeUUID("aaaaaaaa11111111"), FakeUUID("bbbbbbbb22222222")])
+        with patch.object(bs.uuid, "uuid4", side_effect=lambda: next(uuids)):
+            out_a = bs.publish_replay_file(html_a, resolved_pair[0], direct_dir, stamp="2026-12-13_12-00-00")
+            out_b = bs.publish_replay_file(html_b, resolved_pair[1], direct_dir, stamp="2026-12-13_12-00-00")
+
+        self.assertNotEqual(out_a, out_b)
+        self.assertEqual(out_a.read_text(encoding="utf-8"), "<html>duel-a</html>")
+        self.assertEqual(out_b.read_text(encoding="utf-8"), "<html>duel-b</html>")
+        self.assertEqual(list(direct_dir.glob("*.pending")), [])
+
+    def test_run_suite_compare_detects_changed_classic_lord_id_and_custom_castle(self):
+        game, profile, lords = make_fake_environment(self.root)
+        # Add a second castle for The Iron Warden under the same lord name
+        alt_castle = lords / "Hard Lords/The Iron Warden/Alt Gate.aivjson"
+        alt_castle.write_text(json.dumps({
+            "pauseDelayAmount": 30,
+            "frames": [{"itemType": 52, "tilePositionOfsets": [1111], "shouldPause": False}],
+            "miscItems": [],
+        }), encoding="utf-8")
+
+        def fake_compile(_data, stage, *, slot, lockstep=False):
+            exe = stage / "BenchmarkMatch.exe"
+            exe.write_bytes(b"exe")
+            return exe
+
+        def make_worker(outcome: str):
+            def _worker(resolved, *, work_root, data_dir, runner_exe, lockstep, record_replay, timeout):
+                sc_dir = work_root / "scenarios" / resolved.spec.id
+                sc_dir.mkdir(parents=True, exist_ok=True)
+                log_path = sc_dir / "runner.log"
+                log_path.write_text("ok\n", encoding="utf-8")
+                report_path = sc_dir / "report.json"
+                report_path.write_text(json.dumps(make_benchmark_report(
+                    resolved.spec.id, outcome=outcome, map_name=resolved.map_path.stem, seed=resolved.spec.seed,
+                )), encoding="utf-8")
+                return 0, report_path, log_path, 1.0
+            return _worker
+
+        # Run 1 (baseline): classic lordType=4 (Saladin) + custom castle Iron Gate
+        base_scenarios = [
+            bs.ScenarioSpec(
+                id="classic_case", title="Classic", topology="t", mode="1v1", map_name="Border Patrol",
+                seats=(
+                    bs.SeatSpec(seat=1, team=1, kind="frontier", name="The Orchard Keeper"),
+                    bs.SeatSpec(seat=2, team=2, kind="classic", name="Rival", lord_type=4),
+                ),
+                peace_minutes=15, ticks=50000, seed=1234,
+            ),
+            bs.ScenarioSpec(
+                id="castle_case", title="Castle", topology="t", mode="1v1", map_name="Crater Lake",
+                seats=(
+                    bs.SeatSpec(seat=1, team=1, kind="frontier", name="The Copper Rider"),
+                    bs.SeatSpec(seat=2, team=2, kind="custom", name="The Iron Warden", castle_name="Iron Gate"),
+                ),
+                peace_minutes=30, ticks=50000, seed=1234,
+            ),
+        ]
+        base_work = self.root / "ab-setup-base"
+        base_summary = bs.run_suite(
+            scenarios=base_scenarios, work_dir=base_work, game=game, profile=profile, lords_root=lords,
+            available_ram_fn=lambda: 10 * 1024 ** 3, verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=fake_compile, worker_runner_fn=make_worker("defeat"),
+            auditor=self._clean_auditor(game, profile),
+        )
+        self.assertEqual(base_summary["schemaVersion"], 2)
+        self.assertTrue(all(r["seedVerified"] is True for r in base_summary["scenarios"]))
+
+        # Run 2 (changed): classic lordType=5 under same display name "Rival", and castle "Alt Gate" under same lord
+        cur_scenarios = [
+            bs.ScenarioSpec(
+                id="classic_case", title="Classic", topology="t", mode="1v1", map_name="Border Patrol",
+                seats=(
+                    bs.SeatSpec(seat=1, team=1, kind="frontier", name="The Orchard Keeper"),
+                    bs.SeatSpec(seat=2, team=2, kind="classic", name="Rival", lord_type=5),
+                ),
+                peace_minutes=15, ticks=50000, seed=1234,
+            ),
+            bs.ScenarioSpec(
+                id="castle_case", title="Castle", topology="t", mode="1v1", map_name="Crater Lake",
+                seats=(
+                    bs.SeatSpec(seat=1, team=1, kind="frontier", name="The Copper Rider"),
+                    bs.SeatSpec(seat=2, team=2, kind="custom", name="The Iron Warden", castle_name="Alt Gate"),
+                ),
+                peace_minutes=30, ticks=50000, seed=1234,
+            ),
+        ]
+        cur_work = self.root / "ab-setup-cur"
+        cur_summary = bs.run_suite(
+            scenarios=cur_scenarios, work_dir=cur_work, game=game, profile=profile, lords_root=lords,
+            compare_path=base_work / "suite-summary.json",
+            available_ram_fn=lambda: 10 * 1024 ** 3, verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+            compiler_fn=fake_compile, worker_runner_fn=make_worker("victory"),
+            auditor=self._clean_auditor(game, profile),
+        )
+        cmp_out = cur_summary["comparison"]
+        self.assertEqual(cmp_out["improved"], 0)
+        self.assertEqual(cmp_out["comparableScenarios"], 0)
+        self.assertEqual(cmp_out["nonComparable"], 2)
+        by_id = {d["id"]: d for d in cmp_out["scenarios"]}
+        self.assertEqual(by_id["classic_case"]["verdict"], "non_comparable")
+        self.assertTrue(any("lordType" in m for m in by_id["classic_case"]["inputMismatches"]))
+        self.assertEqual(by_id["castle_case"]["verdict"], "non_comparable")
+        self.assertTrue(any("castle" in m for m in by_id["castle_case"]["inputMismatches"]))
+
     def test_dry_run_skips_compilation_and_execution_and_writes_plan(self):
         game, profile, lords = make_fake_environment(self.root)
         work_dir = self.root / "dry-run-out"
@@ -1126,7 +1380,7 @@ class WorkerExecutionAndOrchestrationTests(BenchmarkSuiteTestBase):
         game, profile, lords = make_fake_environment(self.root)
         baseline_file = self.root / "prior-suite-summary.json"
         baseline_summary = {
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "generatedAt": "2026-12-12T00:00:00+00:00",
             "lockstep": False,
             "aggregate": {
@@ -1143,12 +1397,14 @@ class WorkerExecutionAndOrchestrationTests(BenchmarkSuiteTestBase):
                     "peaceMinutes": 30,
                     "ticksLimit": 160000,
                     "seed": 1234,
+                    "seedVerified": True,
                     "prebuilt": True,
                     "warChest": False,
                     "lockstep": False,
+                    "teamRules": "default=local",
                     "seats": [
-                        {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider"},
-                        {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden"},
+                        {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider", "lordType": -1},
+                        {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden", "lordType": 30, "castle": "Iron Gate"},
                     ],
                     "status": "completed",
                     "metrics": bs.extract_scenario_metrics(
@@ -1244,29 +1500,47 @@ class ScorecardAndComparisonTests(BenchmarkSuiteTestBase):
         }
         slot_plan = bs.compute_slot_plan(4, 16 * 1024 ** 3, 4)
 
+        def _row(sid: str, topo: str, map_name: str, peace: int, metrics: dict, mode: str = "1v1") -> dict:
+            return {
+                "id": sid,
+                "mode": mode,
+                "topology": topo,
+                "map": map_name,
+                "peaceMinutes": peace,
+                "ticksLimit": 130000,
+                "seed": 1234,
+                "seedVerified": True,
+                "prebuilt": True,
+                "warChest": False,
+                "lockstep": True,
+                "teamRules": "default=local",
+                "seats": [
+                    {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider", "lordType": -1},
+                    {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden", "lordType": 30, "castle": "Iron Gate"},
+                ],
+                "status": "completed",
+                "metrics": metrics,
+            }
+
         baseline = bs.aggregate_suite_summary(
             scenario_results=[
-                {"id": "s_improve", "mode": "1v1", "topology": "lake", "map": "Crater Lake", "peaceMinutes": 30,
-                 "status": "completed", "metrics": bs.extract_scenario_metrics(
-                     make_benchmark_report("s_improve", outcome="defeat", survival_tick=110000, peak_army=50,
-                                           total_recruits=100, stone_mined=200, iron_mined=100,
-                                           wall_seal_tick=None, buildings_lost=25),
-                     wall_clock_seconds=60.0)},
-                {"id": "s_regress", "mode": "1v1", "topology": "desert", "map": "Wide_Open_Plain", "peaceMinutes": 0,
-                 "status": "completed", "metrics": bs.extract_scenario_metrics(
-                     make_benchmark_report("s_regress", outcome="victory", survival_tick=60000, peak_army=90,
-                                           total_recruits=180, stone_mined=300, iron_mined=250,
-                                           wall_seal_tick=20000, buildings_lost=1),
-                     wall_clock_seconds=40.0)},
-                {"id": "s_same", "mode": "1v1", "topology": "river", "map": "The Ford Across the River", "peaceMinutes": 15,
-                 "status": "completed", "metrics": bs.extract_scenario_metrics(
-                     make_benchmark_report("s_same", outcome="unresolved", survival_tick=130000, peak_army=70,
-                                           total_recruits=150, stone_mined=350, iron_mined=200,
-                                           wall_seal_tick=35000, buildings_lost=5),
-                     wall_clock_seconds=50.0)},
-                {"id": "s_removed", "mode": "1v1", "topology": "ridge", "map": "Bow Ridge", "peaceMinutes": 15,
-                 "status": "completed", "metrics": bs.extract_scenario_metrics(
-                     make_benchmark_report("s_removed", outcome="victory"), wall_clock_seconds=30.0)},
+                _row("s_improve", "lake", "Crater Lake", 30, bs.extract_scenario_metrics(
+                    make_benchmark_report("s_improve", outcome="defeat", survival_tick=110000, peak_army=50,
+                                          total_recruits=100, stone_mined=200, iron_mined=100,
+                                          wall_seal_tick=None, buildings_lost=25),
+                    wall_clock_seconds=60.0)),
+                _row("s_regress", "desert", "Wide_Open_Plain", 0, bs.extract_scenario_metrics(
+                    make_benchmark_report("s_regress", outcome="victory", survival_tick=60000, peak_army=90,
+                                          total_recruits=180, stone_mined=300, iron_mined=250,
+                                          wall_seal_tick=20000, buildings_lost=1),
+                    wall_clock_seconds=40.0)),
+                _row("s_same", "river", "The Ford Across the River", 15, bs.extract_scenario_metrics(
+                    make_benchmark_report("s_same", outcome="unresolved", survival_tick=130000, peak_army=70,
+                                          total_recruits=150, stone_mined=350, iron_mined=200,
+                                          wall_seal_tick=35000, buildings_lost=5),
+                    wall_clock_seconds=50.0)),
+                _row("s_removed", "ridge", "Bow Ridge", 15, bs.extract_scenario_metrics(
+                    make_benchmark_report("s_removed", outcome="victory"), wall_clock_seconds=30.0)),
             ],
             slot_plan=slot_plan,
             work_dir=self.root / "base",
@@ -1280,28 +1554,24 @@ class ScorecardAndComparisonTests(BenchmarkSuiteTestBase):
 
         current = bs.aggregate_suite_summary(
             scenario_results=[
-                {"id": "s_improve", "mode": "1v1", "topology": "lake", "map": "Crater Lake", "peaceMinutes": 30,
-                 "status": "completed", "metrics": bs.extract_scenario_metrics(
-                     make_benchmark_report("s_improve", outcome="victory", survival_tick=135000, peak_army=95,
-                                           total_recruits=220, stone_mined=450, iron_mined=320,
-                                           wall_seal_tick=38000, buildings_lost=3),
-                     wall_clock_seconds=55.0)},
-                {"id": "s_regress", "mode": "1v1", "topology": "desert", "map": "Wide_Open_Plain", "peaceMinutes": 0,
-                 "status": "completed", "metrics": bs.extract_scenario_metrics(
-                     make_benchmark_report("s_regress", outcome="defeat", survival_tick=45000, peak_army=40,
-                                           total_recruits=80, stone_mined=120, iron_mined=90,
-                                           wall_seal_tick=None, buildings_lost=20),
-                     wall_clock_seconds=45.0)},
-                {"id": "s_same", "mode": "1v1", "topology": "river", "map": "The Ford Across the River", "peaceMinutes": 15,
-                 "status": "completed", "metrics": bs.extract_scenario_metrics(
-                     make_benchmark_report("s_same", outcome="unresolved", survival_tick=130000, peak_army=70,
-                                           total_recruits=150, stone_mined=350, iron_mined=200,
-                                           wall_seal_tick=35000, buildings_lost=5),
-                     wall_clock_seconds=50.0)},
-                {"id": "s_added", "mode": "2v2", "topology": "allied-2v2", "map": "MP-Two Falls", "peaceMinutes": 15,
-                 "status": "completed", "metrics": bs.extract_scenario_metrics(
-                     make_benchmark_report("s_added", outcome="victory", shared_wall_adopted=True, team_relief_events=2),
-                     wall_clock_seconds=65.0)},
+                _row("s_improve", "lake", "Crater Lake", 30, bs.extract_scenario_metrics(
+                    make_benchmark_report("s_improve", outcome="victory", survival_tick=135000, peak_army=95,
+                                          total_recruits=220, stone_mined=450, iron_mined=320,
+                                          wall_seal_tick=38000, buildings_lost=3),
+                    wall_clock_seconds=55.0)),
+                _row("s_regress", "desert", "Wide_Open_Plain", 0, bs.extract_scenario_metrics(
+                    make_benchmark_report("s_regress", outcome="defeat", survival_tick=45000, peak_army=40,
+                                          total_recruits=80, stone_mined=120, iron_mined=90,
+                                          wall_seal_tick=None, buildings_lost=20),
+                    wall_clock_seconds=45.0)),
+                _row("s_same", "river", "The Ford Across the River", 15, bs.extract_scenario_metrics(
+                    make_benchmark_report("s_same", outcome="unresolved", survival_tick=130000, peak_army=70,
+                                          total_recruits=150, stone_mined=350, iron_mined=200,
+                                          wall_seal_tick=35000, buildings_lost=5),
+                    wall_clock_seconds=50.0)),
+                _row("s_added", "allied-2v2", "MP-Two Falls", 15, bs.extract_scenario_metrics(
+                    make_benchmark_report("s_added", outcome="victory", shared_wall_adopted=True, team_relief_events=2),
+                    wall_clock_seconds=65.0), mode="2v2"),
             ],
             slot_plan=slot_plan,
             work_dir=self.root / "cur",
@@ -1366,19 +1636,20 @@ class ScorecardAndComparisonTests(BenchmarkSuiteTestBase):
         }
         slot_plan = bs.compute_slot_plan(2, 16 * 1024 ** 3, 2)
         seats_a = [
-            {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider"},
-            {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden"},
+            {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider", "lordType": -1},
+            {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden", "lordType": 30, "castle": "Iron Gate"},
         ]
         seats_b = [
-            {"seat": 1, "team": 1, "kind": "frontier", "name": "The Salt Widow"},
-            {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden"},
+            {"seat": 1, "team": 1, "kind": "frontier", "name": "The Salt Widow", "lordType": -1},
+            {"seat": 2, "team": 2, "kind": "custom", "name": "The Iron Warden", "lordType": 30, "castle": "Iron Gate"},
         ]
 
         baseline = bs.aggregate_suite_summary(
             scenario_results=[
                 {
                     "id": "seed_changed", "mode": "1v1", "topology": "lake", "map": "Crater Lake",
-                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 1234, "prebuilt": True, "warChest": False,
+                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 1234, "seedVerified": True,
+                    "prebuilt": True, "warChest": False, "teamRules": "default=local",
                     "seats": seats_a, "status": "completed",
                     "metrics": bs.extract_scenario_metrics(
                         make_benchmark_report("seed_changed", outcome="defeat", seed=1234),
@@ -1387,7 +1658,8 @@ class ScorecardAndComparisonTests(BenchmarkSuiteTestBase):
                 },
                 {
                     "id": "setup_changed", "mode": "1v1", "topology": "lake", "map": "Crater Lake",
-                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 1234, "prebuilt": True, "warChest": False,
+                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 1234, "seedVerified": True,
+                    "prebuilt": True, "warChest": False, "teamRules": "default=local",
                     "seats": seats_a, "status": "completed",
                     "metrics": bs.extract_scenario_metrics(
                         make_benchmark_report("setup_changed", outcome="defeat", seed=1234),
@@ -1409,7 +1681,8 @@ class ScorecardAndComparisonTests(BenchmarkSuiteTestBase):
             scenario_results=[
                 {
                     "id": "seed_changed", "mode": "1v1", "topology": "lake", "map": "Crater Lake",
-                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 9999, "prebuilt": True, "warChest": False,
+                    "peaceMinutes": 30, "ticksLimit": 160000, "seed": 9999, "seedVerified": True,
+                    "prebuilt": True, "warChest": False, "teamRules": "default=local",
                     "seats": seats_a, "status": "completed",
                     "metrics": bs.extract_scenario_metrics(
                         make_benchmark_report("seed_changed", outcome="victory", seed=9999),
@@ -1418,7 +1691,8 @@ class ScorecardAndComparisonTests(BenchmarkSuiteTestBase):
                 },
                 {
                     "id": "setup_changed", "mode": "1v1", "topology": "lake", "map": "Crater Lake",
-                    "peaceMinutes": 15, "ticksLimit": 160000, "seed": 1234, "prebuilt": True, "warChest": False,
+                    "peaceMinutes": 15, "ticksLimit": 160000, "seed": 1234, "seedVerified": True,
+                    "prebuilt": True, "warChest": False, "teamRules": "default=local",
                     "seats": seats_b, "status": "completed",
                     "metrics": bs.extract_scenario_metrics(
                         make_benchmark_report("setup_changed", outcome="victory", seed=1234),
@@ -1448,12 +1722,144 @@ class ScorecardAndComparisonTests(BenchmarkSuiteTestBase):
         self.assertTrue(any("lockstep" in m for m in by_id["seed_changed"]["inputMismatches"]))
         self.assertEqual(by_id["setup_changed"]["verdict"], "non_comparable")
         self.assertTrue(any("peaceMinutes" in m for m in by_id["setup_changed"]["inputMismatches"]))
-        self.assertTrue(any("seats" in m for m in by_id["setup_changed"]["inputMismatches"]))
+        self.assertTrue(any("seat 1 name" in m for m in by_id["setup_changed"]["inputMismatches"]))
 
         md = bs.render_suite_report_markdown(dict(current, comparison=diff))
         self.assertIn("**Non-comparable:** 2", md)
         self.assertIn("non_comparable", md)
         self.assertIn("Match inputs differ", md)
+
+    def test_compare_rejects_legacy_unverified_seed_and_missing_resolved_setup(self):
+        audit_ok = {
+            "passed": True,
+            "gameInstall": {"clean": True, "changeCount": 0},
+            "localLow": {"clean": True, "changeCount": 0},
+            "crusaderCaptain": {"clean": True, "changeCount": 0},
+            "hkcu": {"clean": True, "changeCount": 0},
+            "processes": {"clean": True, "residualCount": 0, "residual": []},
+        }
+        slot_plan = bs.compute_slot_plan(2, 16 * 1024 ** 3, 2)
+        allied_seats = [
+            {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider", "lordType": -1},
+            {"seat": 2, "team": 1, "kind": "frontier", "name": "The Bellfounder", "lordType": -1},
+            {"seat": 3, "team": 2, "kind": "custom", "name": "The Iron Warden", "lordType": 30, "castle": "Iron Gate"},
+            {"seat": 4, "team": 2, "kind": "custom", "name": "The Kestrel", "lordType": 31, "castle": "Falcon Roost"},
+        ]
+
+        # Round 1 legacy schemaVersion=1 non-lockstep 2v2 baseline without seedVerified provenance
+        legacy_baseline = {
+            "schemaVersion": 1,
+            "generatedAt": "2026-12-13T11:30:00+00:00",
+            "lockstep": False,
+            "aggregate": {},
+            "scenarios": [
+                {
+                    "id": "allied_2v2_skirmish",
+                    "mode": "2v2",
+                    "map": "MP-Two Falls",
+                    "peaceMinutes": 15,
+                    "ticksLimit": 130000,
+                    "seed": 1234,
+                    "prebuilt": True,
+                    "warChest": False,
+                    "teamRules": "default=local\nshared_distance=80",
+                    "seats": allied_seats,
+                    "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("allied_2v2_skirmish", outcome="defeat", seed=1234),
+                        wall_clock_seconds=50.0,
+                    ),
+                },
+                {
+                    "id": "orchard_vs_saladin_1v1",
+                    "mode": "1v1",
+                    "map": "Border Patrol",
+                    "peaceMinutes": 15,
+                    "ticksLimit": 130000,
+                    "seed": 1234,
+                    "seedVerified": True,
+                    "prebuilt": True,
+                    "warChest": False,
+                    "teamRules": "default=local",
+                    # Classic seat omits resolved lordType!
+                    "seats": [
+                        {"seat": 1, "team": 1, "kind": "frontier", "name": "The Orchard Keeper", "lordType": -1},
+                        {"seat": 2, "team": 2, "kind": "classic", "name": "Saladin"},
+                    ],
+                    "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("orchard_vs_saladin_1v1", outcome="defeat", seed=1234),
+                        wall_clock_seconds=40.0,
+                    ),
+                },
+            ],
+        }
+
+        current = bs.aggregate_suite_summary(
+            scenario_results=[
+                {
+                    "id": "allied_2v2_skirmish",
+                    "mode": "2v2",
+                    "topology": "allied-2v2",
+                    "map": "MP-Two Falls",
+                    "peaceMinutes": 15,
+                    "ticksLimit": 130000,
+                    "seed": 1234,
+                    "seedVerified": True,
+                    "prebuilt": True,
+                    "warChest": False,
+                    "lockstep": False,
+                    "teamRules": "default=local\nshared_distance=80",
+                    "seats": allied_seats,
+                    "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("allied_2v2_skirmish", outcome="victory", seed=1234),
+                        wall_clock_seconds=45.0,
+                    ),
+                },
+                {
+                    "id": "orchard_vs_saladin_1v1",
+                    "mode": "1v1",
+                    "topology": "classic-skirmish",
+                    "map": "Border Patrol",
+                    "peaceMinutes": 15,
+                    "ticksLimit": 130000,
+                    "seed": 1234,
+                    "seedVerified": True,
+                    "prebuilt": True,
+                    "warChest": False,
+                    "lockstep": False,
+                    "teamRules": "default=local",
+                    "seats": [
+                        {"seat": 1, "team": 1, "kind": "frontier", "name": "The Orchard Keeper", "lordType": -1},
+                        {"seat": 2, "team": 2, "kind": "classic", "name": "Saladin", "lordType": 4},
+                    ],
+                    "status": "completed",
+                    "metrics": bs.extract_scenario_metrics(
+                        make_benchmark_report("orchard_vs_saladin_1v1", outcome="victory", seed=1234),
+                        wall_clock_seconds=35.0,
+                    ),
+                },
+            ],
+            slot_plan=slot_plan,
+            work_dir=self.root / "cur-verified",
+            game=self.root / "game",
+            lockstep=False,
+            dry_run=False,
+            publish_replays=False,
+            suite_wall_clock_seconds=45.0,
+            host_audit=audit_ok,
+        )
+
+        diff = bs.compare_suite_summaries(current, legacy_baseline, baseline_label="round1.json")
+        self.assertEqual(diff["improved"], 0)
+        self.assertEqual(diff["comparableScenarios"], 0)
+        self.assertEqual(diff["nonComparable"], 2)
+        by_id = {d["id"]: d for d in diff["scenarios"]}
+        self.assertEqual(by_id["allied_2v2_skirmish"]["verdict"], "non_comparable")
+        self.assertTrue(any("provenance" in m for m in by_id["allied_2v2_skirmish"]["inputMismatches"]))
+        self.assertEqual(by_id["orchard_vs_saladin_1v1"]["verdict"], "non_comparable")
+        self.assertTrue(any("lordType" in m for m in by_id["orchard_vs_saladin_1v1"]["inputMismatches"]))
 
 
 class OfflineCSharpCompilationTests(BenchmarkSuiteTestBase):
