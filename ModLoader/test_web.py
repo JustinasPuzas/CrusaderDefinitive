@@ -943,33 +943,50 @@ class WebLibraryTests(unittest.TestCase):
         healthy_path = self.live_replays_dir / "healthy.json"
         healthy_path.write_text(json.dumps(healthy), encoding="utf-8")
 
-        # Four hostile/malformed files that trigger RecursionError, int-str digit ValueError, NaN/Infinity, and 1e400 float overflow.
+        # Hostile/malformed files: RecursionError, oversized int (>32 digits, independent of Python int_max_str_digits),
+        # NaN/Infinity constant, 1e400 float overflow, and escaped unpaired UTF-16 surrogates in map/matchId/events.
         (self.live_replays_dir / "deep_nest.json").write_text('{"frames":' + "[" * 10000 + "]" * 10000 + "}", encoding="utf-8")
         (self.live_replays_dir / "huge_int.json").write_text('{"frames":[{"tick":' + ("9" * 5000) + "}]}", encoding="utf-8")
         (self.live_replays_dir / "nan_const.json").write_text('{"frames":[],"tick":Infinity}', encoding="utf-8")
         (self.live_replays_dir / "inf_float.json").write_text('{"frames":[],"tick":1e400}', encoding="utf-8")
-        # Plus a valid-JSON extreme clockMap that would overflow naive float addition (native + tick -> inf).
+        (self.live_replays_dir / "surrogate_map.json").write_text('{"map":"Bad \\ud800 Map","frames":[]}', encoding="utf-8")
+        (self.live_replays_dir / "surrogate_match_id.json").write_text(
+            '{"schemaVersion":3,"matchId":"bad\\udc00id","map":"Lake","frames":[]}', encoding="utf-8"
+        )
+        (self.live_replays_dir / "surrogate_nested.json").write_text(
+            '{"map":"Lake","events":[{"tick":1,"message":"lone \\ud83d"}],"frames":[]}', encoding="utf-8"
+        )
+        # Valid-JSON extreme clockMap (would overflow naive float addition) AND valid astral surrogate pair (\uD83C\uDFF0 -> 🏰).
         (self.live_replays_dir / "extreme_clock.json").write_text(
             '{"schemaVersion":3,"map":"Extreme Clock","clockMap":[[0,1e308]],"tick":1e308,"frames":[]}', encoding="utf-8"
         )
+        (self.live_replays_dir / "valid_surrogate_pair.json").write_text(
+            '{"map":"Castle \\uD83C\\uDFF0","frames":[]}', encoding="utf-8"
+        )
 
-        # Catalog MUST stay HTTP 200, keep healthy + valid-JSON extreme_clock, and skip all 4 malformed files.
+        # Catalog MUST stay HTTP 200, keep all valid recordings, and skip all 7 malformed files.
         status, listing = self.request("GET", self.server.prefix + "api/replays")
         self.assertEqual(status, 200)
         by_title = {m["title"]: m for m in listing["replays"]}
-        self.assertEqual(set(by_title), {"Healthy Map", "Extreme Clock"})
+        self.assertEqual(set(by_title), {"Healthy Map", "Extreme Clock", "Castle \U0001f3f0"})
         self.assertEqual(by_title["Extreme Clock"]["ticks"], 0)
-        self.assertEqual(listing["skippedCount"], 4)
+        self.assertEqual(listing["skippedCount"], 7)
 
-        # Direct Watch on a file mutated into malformed JSON returns controlled HTTP 422 (never HTTP 500).
+        # Valid astral surrogate pair renders cleanly with HTTP 200.
+        self.assertEqual(self.request("GET", self.server.prefix + by_title["Castle \U0001f3f0"]["watchUrl"])[0], 200)
+
+        # Direct Watch on a file mutated into malformed JSON/surrogates returns controlled HTTP 422 (never HTTP 500).
         watch_url = by_title["Healthy Map"]["watchUrl"]
         for bad_body in (
             '{"frames":[],"tick":Infinity}',
             '{"frames":[],"tick":1e400}',
             '{"frames":' + "[" * 10000 + "]" * 10000 + "}",
             '{"frames":[{"tick":' + ("9" * 5000) + "}]}",
+            '{"map":"Bad \\ud800 Map","frames":[]}',
+            '{"schemaVersion":3,"matchId":"bad\\udc00id","map":"Healthy Map","frames":[]}',
+            '{"map":"Healthy Map","events":[{"tick":1,"message":"lone \\ud83d"}],"frames":[]}',
         ):
-            with self.subTest(bad_body_prefix=bad_body[:30]):
+            with self.subTest(bad_body_prefix=bad_body[:36]):
                 healthy_path.write_text(bad_body, encoding="utf-8")
                 watch_status, watch_err = self.request("GET", self.server.prefix + watch_url)
                 self.assertEqual(watch_status, 422)

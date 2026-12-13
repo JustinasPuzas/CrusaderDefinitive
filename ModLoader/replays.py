@@ -27,6 +27,7 @@ MAX_SCAN_DEPTH = 2
 CHUNK_BYTES = 64 * 1024
 TICKS_PER_SECOND = 40
 MAX_SAFE_NUMERIC_MAGNITUDE = 1e15
+MAX_JSON_INT_DIGITS = 32
 
 REPLAY_ID_RE = re.compile(r"^(?:match|rec)-(?:live|battles)-[0-9a-f]{16}$")
 _SCRIPT_OPEN_RE = re.compile(r"<script\b([^>]{0,512})>", re.IGNORECASE)
@@ -34,6 +35,8 @@ _ID_DATA_RE = re.compile(r"""\bid\s*=\s*(?:"data"|'data')""", re.IGNORECASE)
 _TYPE_JSON_RE = re.compile(r"""\btype\s*=\s*(?:"application/json"|'application/json')""", re.IGNORECASE)
 _SCRIPT_CLOSE_RE = re.compile(r"</script\s*>", re.IGNORECASE)
 _FILENAME_SEAT_RE = re.compile(r"_seat-(\d+)_([^_]+?)(?:_[0-9a-f]{32})?$", re.IGNORECASE)
+_SURROGATE_ESCAPE_RE = re.compile(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
+_SURROGATE_CHAR_RE = re.compile(r"[\ud800-\udfff]")
 
 # Win32 constants for publication-compatible, handle-confined replay reads.
 _GENERIC_READ = 0x80000000
@@ -251,8 +254,8 @@ def _is_ignored_filename(name):
 def _validate_relative_parts(relative_path, *, max_depth=MAX_SCAN_DEPTH, require_replay_ext=True):
     if not isinstance(relative_path, str) or not relative_path:
         raise ReplayPathError("Replay path is empty.")
-    if "\\" in relative_path or relative_path.startswith("/") or "\x00" in relative_path:
-        raise ReplayPathError("Unsupported replay path: " + relative_path)
+    if "\\" in relative_path or relative_path.startswith("/") or "\x00" in relative_path or _SURROGATE_CHAR_RE.search(relative_path):
+        raise ReplayPathError("Unsupported replay path: " + repr(relative_path))
     try:
         parts = safe_parts(relative_path)
     except ValueError as exc:
@@ -413,6 +416,30 @@ def _parse_finite_float(token):
     return value
 
 
+def _parse_bounded_int(token):
+    digits = token[1:] if token.startswith("-") else token
+    if len(digits) > MAX_JSON_INT_DIGITS:
+        raise ReplayFormatError("Replay JSON integer exceeds allowed digit length.")
+    return int(token)
+
+
+def _reject_unpaired_surrogates(value):
+    """Iteratively verify no decoded JSON string key or value contains unpaired UTF-16 surrogates."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _SURROGATE_CHAR_RE.search(current):
+                raise ReplayFormatError("Replay JSON contains unpaired Unicode surrogates.")
+        elif isinstance(current, list):
+            stack.extend(current)
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str) and _SURROGATE_CHAR_RE.search(key):
+                    raise ReplayFormatError("Replay JSON contains unpaired Unicode surrogates.")
+                stack.append(item)
+
+
 def extract_replay_payload(source_text, *, is_json_file=False):
     """Extract inert JSON replay payload from HTML or raw JSON without executing markup."""
     if not isinstance(source_text, str):
@@ -437,16 +464,21 @@ def extract_replay_payload(source_text, *, is_json_file=False):
         raw_json = source_text[data_tag.end():close_match.start()].strip()
         if not raw_json or raw_json == "__MATCH_DATA__" or not raw_json.startswith("{"):
             raise ReplayFormatError("Replay data element is empty or unpopulated.")
+    if _SURROGATE_CHAR_RE.search(raw_json):
+        raise ReplayFormatError("Replay JSON contains unpaired Unicode surrogates.")
     try:
         payload = json.loads(
             raw_json,
             parse_constant=_reject_nonstandard_json_constant,
             parse_float=_parse_finite_float,
+            parse_int=_parse_bounded_int,
         )
     except ReplayError:
         raise
     except (json.JSONDecodeError, ValueError, TypeError, RecursionError, OverflowError) as exc:
         raise ReplayFormatError("Replay payload is not valid JSON.") from exc
+    if _SURROGATE_ESCAPE_RE.search(raw_json):
+        _reject_unpaired_surrogates(payload)
     return payload
 
 
@@ -1380,10 +1412,17 @@ class ReplayLibrary:
             output_payload = selected_records[0]
 
         serialized = _safe_json_for_script(output_payload)
-        if len(serialized.encode("utf-8")) > MAX_COMBINED_RENDER_BYTES:
+        try:
+            serialized_bytes = serialized.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ReplayFormatError("Replay payload contains invalid Unicode.") from exc
+        if len(serialized_bytes) > MAX_COMBINED_RENDER_BYTES:
             raise ReplayTooLargeError("Rendered replay exceeds the maximum allowed size.")
         template = self._load_template()
         head, tail = template.split("__MATCH_DATA__", 1)
         if 'rel="icon"' not in head and "</title>" in head:
             head = head.replace("</title>", '</title><link rel="icon" href="data:,">', 1)
-        return (head + serialized + tail).encode("utf-8")
+        try:
+            return (head + serialized + tail).encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ReplayFormatError("Replay output could not be encoded as UTF-8.") from exc
