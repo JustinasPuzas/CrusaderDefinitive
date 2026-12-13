@@ -5,13 +5,15 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import uuid
 
 from Shared import headless
@@ -889,3 +891,644 @@ class GuardTests(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 module.main()
             self.assertEqual(error.exception.code, 2)
+
+
+class PosixWineHeadlessTests(unittest.TestCase):
+    def setUp(self):
+        base = headless.scratch() if os.name == "nt" and Path("D:/").is_dir() else None
+        temp = tempfile.TemporaryDirectory(prefix="posix-headless-", dir=base)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.headless_root = self.root / "headless"
+        self.headless_root.mkdir()
+        self.prefix = self.root / "wineprefix"
+        (self.prefix / "dosdevices").mkdir(parents=True)
+
+    def _realpath_for_prefix(self, target="/", prefixes=None):
+        prefix_list = [self.prefix] if prefixes is None else list(prefixes)
+        expected = {posixpath.join(str(p), "dosdevices", "z:") for p in prefix_list}
+        real_realpath = os.path.realpath
+
+        def fake_realpath(path, **kwargs):
+            text = os.fspath(path)
+            if text in expected:
+                return target
+            return real_realpath(path, **kwargs)
+
+        return fake_realpath
+
+    def _fake_popen(self, *, pid=43210, returncode=0, stdout="", stderr="",
+                    communicate_side_effect=None, wait_side_effect=None):
+        proc = MagicMock()
+        proc.pid = pid
+        proc.stdin = None
+        proc.stdout = None
+        proc.stderr = None
+        if communicate_side_effect is not None:
+            proc.communicate.side_effect = communicate_side_effect
+            proc.poll.return_value = None
+            proc.returncode = None
+        else:
+            proc.communicate.return_value = (stdout, stderr)
+            proc.poll.return_value = returncode
+            proc.returncode = returncode
+        if wait_side_effect is not None:
+            proc.wait.side_effect = wait_side_effect
+        else:
+            proc.wait.return_value = returncode
+        return proc
+
+    def test_posix_root_defaults_override_and_realpath_containment(self):
+        default_root = "/home/ubuntu/.local/share/crushader-verification/headless"
+        custom_root = "/srv/crushader/headless"
+
+        def fake_realpath(path, **kwargs):
+            text = os.fspath(path)
+            if text == default_root + "/escape-link" or text.startswith(default_root + "/escape-link/"):
+                suffix = text[len(default_root + "/escape-link"):]
+                return "/etc" + suffix
+            return posixpath.normpath(text)
+
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {"HOME": "/home/ubuntu"}, clear=True), \
+                patch.object(headless.os.path, "realpath", side_effect=fake_realpath):
+            self.assertEqual(str(headless.headless_root()), default_root)
+            contained = headless.on_d(default_root + "/slot-1/sub")
+            self.assertEqual(str(contained), default_root + "/slot-1/sub")
+            self.assertEqual(
+                str(headless.on_d("~/.local/share/crushader-verification/headless/slot-2")),
+                default_root + "/slot-2",
+            )
+            self.assertEqual(str(headless.on_d(default_root + "/a/../b")), default_root + "/b")
+            for escaped in (
+                "/tmp/outside",
+                "/etc/passwd",
+                default_root + "/../outside",
+                default_root + "2/prefix-collision",
+                default_root + "/escape-link",
+                default_root + "/escape-link/passwd",
+                "",
+                default_root + "/bad\x00name",
+            ):
+                with self.subTest(escaped=escaped), self.assertRaises(ValueError):
+                    headless.on_d(escaped)
+
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {"HOME": "/home/ubuntu", "CRUSADER_HEADLESS_ROOT": custom_root}, clear=True), \
+                patch.object(headless.os.path, "realpath", side_effect=lambda p, **kw: posixpath.normpath(os.fspath(p))):
+            self.assertEqual(str(headless.headless_root()), custom_root)
+            self.assertEqual(str(headless.on_d(custom_root + "/match-1")), custom_root + "/match-1")
+            with self.assertRaises(ValueError):
+                headless.on_d(default_root + "/match-1")
+
+        # Reject filesystem root '/' as CRUSADER_HEADLESS_ROOT.
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {"CRUSADER_HEADLESS_ROOT": "/"}, clear=True), \
+                patch.object(headless.os.path, "realpath", side_effect=lambda p, **kw: posixpath.normpath(os.fspath(p))):
+            with self.assertRaises(ValueError):
+                headless.on_d("/etc/passwd")
+
+        # Real filesystem scratch() + containment inside CRUSADER_HEADLESS_ROOT.
+        real_root = self.root / "posix-scratch"
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {"CRUSADER_HEADLESS_ROOT": str(real_root)}, clear=True):
+            created = headless.scratch()
+            self.assertEqual(created, real_root)
+            self.assertTrue(created.is_dir())
+            self.assertEqual(headless.on_d(real_root / "slot-a"), real_root / "slot-a")
+            with self.assertRaises(ValueError):
+                headless.on_d(self.root / "outside-slot")
+
+    def test_proc_meminfo_ram_calculation_fallback_and_slot_capping(self):
+        from Tools import benchmark_suite as bs
+
+        meminfo = self.root / "meminfo"
+        # Realistic MSI GE72 (11 GiB RAM, 8 GiB MemAvailable, MemFree listed earlier).
+        meminfo.write_text(
+            "MemTotal:       11468800 kB\n"
+            "MemFree:         2097152 kB\n"
+            "MemAvailable:    8388608 kB\n"
+            "Buffers:          131072 kB\n",
+            encoding="ascii",
+        )
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless, "PROC_MEMINFO", meminfo):
+            self.assertEqual(headless.available_bytes(), 8 * 1024**3)
+            self.assertAlmostEqual(headless.free_ram_gib(), 8.0, places=6)
+            self.assertEqual(headless.max_concurrent_slots(), 3)
+            plan = bs.compute_slot_plan(None, headless.available_bytes(), 6)
+            self.assertEqual(plan.ram_cap, 3)
+            self.assertEqual(plan.effective, 3)
+
+        # Fallback to MemFree when MemAvailable is absent.
+        meminfo.write_text(
+            "MemTotal:       11468800 kB\n"
+            "MemFree:         5242880 kB\n",
+            encoding="ascii",
+        )
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless, "PROC_MEMINFO", meminfo):
+            self.assertEqual(headless.available_bytes(), 5 * 1024**3)
+            self.assertAlmostEqual(headless.free_ram_gib(), 5.0, places=6)
+            self.assertEqual(headless.max_concurrent_slots(), 2)
+
+        # MemAvailable: 0 kB must NOT fall back to MemFree.
+        meminfo.write_text(
+            "MemTotal:       11468800 kB\n"
+            "MemFree:         6291456 kB\n"
+            "MemAvailable:          0 kB\n",
+            encoding="ascii",
+        )
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless, "PROC_MEMINFO", meminfo):
+            self.assertEqual(headless.available_bytes(), 0)
+            self.assertEqual(headless.max_concurrent_slots(), 0)
+
+        # High RAM caps at max_slots=4.
+        meminfo.write_text("MemAvailable:   16777216 kB\n", encoding="ascii")
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless, "PROC_MEMINFO", meminfo):
+            self.assertEqual(headless.max_concurrent_slots(), 4)
+
+        # Below 2.5 GiB floor prevents Slot.run() from spawning Wine.
+        meminfo.write_text("MemAvailable:    2097152 kB\n", encoding="ascii")
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless, "PROC_MEMINFO", meminfo), \
+                patch.dict(os.environ, {
+                    "CRUSADER_HEADLESS_ROOT": str(self.headless_root),
+                    "WINEPREFIX": str(self.prefix),
+                }, clear=True), \
+                patch.object(headless.subprocess, "Popen") as popen:
+            slot = headless.Slot(self.headless_root / "low-ram")
+            with self.assertRaisesRegex(RuntimeError, "2.5 GiB"):
+                slot.run(["/opt/prebuilt/Captain.exe"], timeout=5)
+            popen.assert_not_called()
+
+        # Missing both MemAvailable and MemFree raises RuntimeError.
+        meminfo.write_text("MemTotal:       11468800 kB\n", encoding="ascii")
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless, "PROC_MEMINFO", meminfo):
+            with self.assertRaisesRegex(RuntimeError, "/proc/meminfo"):
+                headless.available_bytes()
+
+    def test_resolve_wineloader_and_wineserver_ubuntu_2604_and_2404(self):
+        loader_cases = [
+            ("env_override", {"WINELOADER": "/opt/custom/wine64"}, True,
+             {"wine64": "/usr/bin/wine64", "wine": "/usr/bin/wine"}, "/opt/custom/wine64"),
+            ("ubuntu_2404_usr_lib_wine64", {}, True,
+             {"wine64": "/usr/bin/wine64", "wine": "/usr/bin/wine"}, "/usr/lib/wine/wine64"),
+            ("ubuntu_2604_ge72_which_wine64", {}, False,
+             {"wine64": "/usr/bin/wine64", "wine": "/usr/bin/wine"}, "/usr/bin/wine64"),
+            ("fallback_which_wine", {}, False,
+             {"wine64": None, "wine": "/usr/bin/wine"}, "/usr/bin/wine"),
+            ("fallback_bare_wine", {"WINELOADER": "   "}, False,
+             {"wine64": None, "wine": None}, "wine"),
+        ]
+        for label, env, has_default, which_map, expected in loader_cases:
+            with self.subTest(loader=label), \
+                    patch.object(headless.os.path, "isfile", side_effect=lambda p: has_default and p == "/usr/lib/wine/wine64"), \
+                    patch.object(headless.os, "access", side_effect=lambda p, m: has_default and p == "/usr/lib/wine/wine64"), \
+                    patch.object(headless.shutil, "which", side_effect=lambda name: which_map.get(name)):
+                self.assertEqual(headless.resolve_wineloader(env), expected)
+
+        server_cases = [
+            ("env_override", {"WINESERVER": "/custom/wineserver"},
+             {"wineserver64": "/usr/bin/wineserver64", "wineserver": "/usr/bin/wineserver"},
+             {"/usr/lib/x86_64-linux-gnu/wine/wineserver", "/usr/lib/wine/wineserver64"},
+             "/usr/bin/wine64", "/custom/wineserver"),
+            ("which_wineserver64", {},
+             {"wineserver64": "/usr/bin/wineserver64", "wineserver": "/usr/bin/wineserver"},
+             {"/usr/lib/x86_64-linux-gnu/wine/wineserver"},
+             "/usr/bin/wine64", "/usr/bin/wineserver64"),
+            ("which_wineserver", {},
+             {"wineserver64": None, "wineserver": "/usr/bin/wineserver"},
+             {"/usr/lib/x86_64-linux-gnu/wine/wineserver"},
+             "/usr/bin/wine64", "/usr/bin/wineserver"),
+            ("ubuntu_2604_ge72_wine10", {},
+             {"wineserver64": None, "wineserver": None},
+             {"/usr/lib/x86_64-linux-gnu/wine/wineserver", "/usr/lib/wine/wineserver64", "/usr/lib/wine/wineserver"},
+             "/usr/bin/wine64", "/usr/lib/x86_64-linux-gnu/wine/wineserver"),
+            ("ubuntu_2404_wineserver64", {},
+             {"wineserver64": None, "wineserver": None},
+             {"/usr/lib/wine/wineserver64", "/usr/lib/wine/wineserver"},
+             "/usr/lib/wine/wine64", "/usr/lib/wine/wineserver64"),
+            ("ubuntu_2404_wineserver", {},
+             {"wineserver64": None, "wineserver": None},
+             {"/usr/lib/wine/wineserver"},
+             "/usr/lib/wine/wine64", "/usr/lib/wine/wineserver"),
+            ("loader_sibling", {},
+             {"wineserver64": None, "wineserver": None},
+             {"/opt/wine/bin/wineserver"},
+             "/opt/wine/bin/wine64", "/opt/wine/bin/wineserver"),
+            ("none_available", {},
+             {"wineserver64": None, "wineserver": None},
+             set(),
+             "/usr/bin/wine64", None),
+        ]
+        for label, env, which_map, exec_paths, loader, expected in server_cases:
+            with self.subTest(server=label), \
+                    patch.object(headless.os.path, "isfile", side_effect=lambda p: p in exec_paths), \
+                    patch.object(headless.os, "access", side_effect=lambda p, m: p in exec_paths), \
+                    patch.object(headless.shutil, "which", side_effect=lambda name: which_map.get(name)):
+                self.assertEqual(headless.resolve_wineserver(env, loader), expected)
+
+    def test_verify_wine_prefix_and_to_wine_path(self):
+        posix_prefix = "/home/ubuntu/.local/share/crushader-verification/prefix"
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless.os.path, "realpath", side_effect=self._realpath_for_prefix("/", [posix_prefix])):
+            self.assertEqual(headless.verify_wine_prefix(posix_prefix), posix_prefix)
+
+        for bad in (None, "", "   ", "/bad\x00prefix"):
+            with self.subTest(bad_prefix=bad), self.assertRaisesRegex(ValueError, "WINEPREFIX"):
+                headless.verify_wine_prefix(bad)
+
+        for label, effect in (
+            ("missing_z", self._realpath_for_prefix(posix_prefix + "/dosdevices/z:", [posix_prefix])),
+            ("wrong_target", self._realpath_for_prefix("/home/ubuntu", [posix_prefix])),
+            ("oserror", OSError("permission denied")),
+        ):
+            with self.subTest(z_drive=label), \
+                    patch.object(headless.os.path, "realpath", side_effect=effect):
+                with self.assertRaisesRegex(ValueError, "dosdevices/z:"):
+                    headless.verify_wine_prefix(posix_prefix)
+
+        self.assertEqual(
+            headless.to_wine_path("/home/ubuntu/.local/share/crushader-verification/Data"),
+            r"Z:\home\ubuntu\.local\share\crushader-verification\Data",
+        )
+        self.assertEqual(
+            headless.to_wine_path(PurePosixPath("/srv/crusader/Maps/Crater Lake.map")),
+            r"Z:\srv\crusader\Maps\Crater Lake.map",
+        )
+        self.assertEqual(headless.to_wine_path("/"), "Z:\\")
+        self.assertEqual(headless.to_wine_path("/home/ubuntu/a/../b"), r"Z:\home\ubuntu\b")
+        self.assertEqual(headless.to_wine_path(r"Z:\already\mapped"), r"Z:\already\mapped")
+        with patch.dict(os.environ, {"HOME": "/home/ubuntu"}, clear=True):
+            self.assertEqual(headless.to_wine_path("~/Data"), r"Z:\home\ubuntu\Data")
+        for bad_path in (None, "", "   ", "/bad\x00file", PurePosixPath("relative/path")):
+            with self.subTest(bad_path=bad_path), self.assertRaises(ValueError):
+                headless.to_wine_path(bad_path)
+
+    def test_build_key_normalizes_posix_paths_compiler_lookup_and_prebuilt_exe(self):
+        compiler = self.root / "mcs"
+        source = self.root / "Match.cs"
+        ref = self.root / "Assembly-CSharp.dll"
+        prebuilt = self.root / "Captain.exe"
+        for p, payload in ((compiler, b"mcs-v1"), (source, b"class A {}"), (ref, b"dll-v1"), (prebuilt, b"MZ-v1")):
+            p.write_bytes(payload)
+
+        with patch.object(headless.shutil, "which", side_effect=lambda name: str(compiler) if name == "mcs" else None):
+            k1 = headless._build_key(["mcs", "-nologo", "/optimize+", "-out:/slot1/probe.exe",
+                                      "-r:" + str(ref), str(source)])
+            k2 = headless._build_key(["mcs", "-nologo", "/optimize+", "/out:D:\\slot2\\probe.exe",
+                                      "/r:" + str(ref), str(source)])
+            self.assertEqual(k1, k2)
+
+            compiler.write_bytes(b"mcs-v2")
+            k3 = headless._build_key(["mcs", "-nologo", "/optimize+", "-out:/slot1/probe.exe",
+                                      "-r:" + str(ref), str(source)])
+            self.assertNotEqual(k1, k3)
+
+        # POSIX /path missing file must raise FileNotFoundError rather than colliding with /switch.
+        with self.assertRaises(FileNotFoundError):
+            headless._build_key([str(compiler), "/nologo", "/nonexistent/dir/Missing.cs"])
+
+        # Prebuilt .exe key invalidates when binary bytes change.
+        p1 = headless._build_key([str(prebuilt)])
+        prebuilt.write_bytes(b"MZ-v2")
+        p2 = headless._build_key([str(prebuilt)])
+        self.assertNotEqual(p1, p2)
+
+        # compile_hidden passes creationflags=0 on POSIX.
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless.subprocess, "run") as run_mock:
+            headless.compile_hidden(["mcs", "-out:foo.exe", "foo.cs"])
+        self.assertEqual(run_mock.call_args.kwargs["creationflags"], 0)
+
+    def test_posix_slot_run_hardens_wine10_env_translates_paths_and_uses_session(self):
+        proc = self._fake_popen(pid=11111, returncode=0, stdout="ok\n", stderr="")
+        dirty_env = {
+            "CRUSADER_HEADLESS_ROOT": str(self.headless_root),
+            "WINEPREFIX": str(self.prefix),
+            "DISPLAY": ":99",
+            "WAYLAND_DISPLAY": "wayland-0",
+            "WINEDEBUG": "warn+all",
+            "WINEDLLOVERRIDES": "zlib1=n",
+            "LC_ALL": "en_US.ISO-8859-1",
+            "FRONTIER_REPLAY_DIR": "shared",
+            "CAPTAIN_ADVISER_DIR": "/tmp/inherited-adviser",
+            "PATH": "/usr/bin",
+        }
+        data_arg = PurePosixPath("/home/ubuntu/.local/share/crushader-verification/Data")
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, dirty_env, clear=True), \
+                patch.object(headless, "available_bytes", return_value=8 * 1024**3), \
+                patch.object(headless.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
+                patch.object(headless.os.path, "isfile", return_value=False), \
+                patch.object(headless.os, "access", return_value=False), \
+                patch.object(headless.shutil, "which", side_effect=lambda name: "/usr/bin/wine64" if name == "wine64" else None), \
+                patch.object(headless.subprocess, "Popen", return_value=proc) as popen, \
+                patch.object(headless.subprocess, "run") as ws_run:
+            slot = headless.Slot(self.headless_root / "ge72-slot", replays=True)
+            exe = slot.work / "Captain.exe"
+            result = slot.run(
+                [str(exe), data_arg, str(slot.work), "16000", "1234",
+                 "/home/ubuntu/.local/share/crushader-verification/headless/out.json",
+                 "--report=/home/ubuntu/rep.json", "", "Border Patrol"],
+                timeout=30,
+            )
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "ok\n")
+        ws_run.assert_not_called()  # External configured prefix + clean exit
+        popen.assert_called_once()
+        cmd = popen.call_args.args[0]
+        kwargs = popen.call_args.kwargs
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertEqual(kwargs["creationflags"], 0)
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(cmd[0], "/usr/bin/wine64")
+        self.assertEqual(cmd[1], str(exe))
+        self.assertEqual(cmd[2], r"Z:\home\ubuntu\.local\share\crushader-verification\Data")
+        self.assertTrue(cmd[3].startswith("Z:\\") and "/" not in cmd[3])
+        self.assertEqual(cmd[4], "16000")
+        self.assertEqual(cmd[5], "1234")
+        self.assertEqual(cmd[6], r"Z:\home\ubuntu\.local\share\crushader-verification\headless\out.json")
+        self.assertEqual(cmd[7], r"--report=Z:\home\ubuntu\rep.json")
+        self.assertEqual(cmd[8], "")
+        self.assertEqual(cmd[9], "Border Patrol")
+
+        env = kwargs["env"]
+        self.assertEqual(env["WINEPREFIX"], str(self.prefix))
+        self.assertEqual(env["WINELOADER"], "/usr/bin/wine64")
+        self.assertEqual(env["DISPLAY"], "")
+        self.assertEqual(env["WAYLAND_DISPLAY"], "")
+        self.assertEqual(env["WINEDEBUG"], "-all")
+        self.assertEqual(env["WINEDLLOVERRIDES"], "zlib1=n,b;mshtml=;winemenubuilder.exe=d")
+        self.assertEqual(env["LC_ALL"], "C.UTF-8")
+        self.assertEqual(env["TEMP"], env["TMP"])
+        self.assertTrue(env["TEMP"].startswith("Z:\\") and "/" not in env["TEMP"])
+        self.assertEqual(env["TMPDIR"], str(slot.work / "temp"))
+        self.assertTrue(env["CAPTAIN_ADVISER_DIR"].startswith("Z:\\") and "/" not in env["CAPTAIN_ADVISER_DIR"])
+        self.assertTrue(env["FRONTIER_REPLAY_DIR"].startswith("Z:\\") and "/" not in env["FRONTIER_REPLAY_DIR"])
+
+        # Native non-.exe command on POSIX runs directly without Wine.
+        native_proc = self._fake_popen(pid=22222, returncode=0, stdout="py\n", stderr="")
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {"CRUSADER_HEADLESS_ROOT": str(self.headless_root)}, clear=True), \
+                patch.object(headless, "available_bytes", return_value=8 * 1024**3), \
+                patch.object(headless.subprocess, "Popen", return_value=native_proc) as native_popen:
+            native_slot = headless.Slot(self.headless_root / "native-py")
+            native_res = native_slot.run(["/usr/bin/python3", "-c", "print('py')"], timeout=5)
+        self.assertEqual(native_res.returncode, 0)
+        self.assertEqual(native_popen.call_args.args[0], ["/usr/bin/python3", "-c", "print('py')"])
+        self.assertTrue(native_popen.call_args.kwargs["start_new_session"])
+        self.assertEqual(native_popen.call_args.kwargs["creationflags"], 0)
+
+    def test_posix_slot_run_timeout_interrupt_and_error_killpg_and_scoped_wineserver(self):
+        sigterm = getattr(headless.signal, "SIGTERM", 15)
+        sigkill = getattr(headless.signal, "SIGKILL", 9)
+        exec_paths = {"/usr/lib/x86_64-linux-gnu/wine/wineserver"}
+
+        # 1. Timeout -> SIGTERM -> SIGKILL -> proc.kill() + scoped wineserver -k
+        def stubborn_comm(timeout=None):
+            raise subprocess.TimeoutExpired(["/usr/bin/wine64"], timeout)
+
+        def stubborn_wait(timeout=None):
+            raise subprocess.TimeoutExpired(["/usr/bin/wine64"], timeout)
+
+        timeout_proc = self._fake_popen(
+            pid=43210, communicate_side_effect=stubborn_comm, wait_side_effect=stubborn_wait,
+        )
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {
+                    "CRUSADER_HEADLESS_ROOT": str(self.headless_root),
+                    "WINEPREFIX": str(self.prefix),
+                    "PATH": "/usr/bin",
+                }, clear=True), \
+                patch.object(headless, "available_bytes", return_value=8 * 1024**3), \
+                patch.object(headless.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
+                patch.object(headless.os.path, "isfile", side_effect=lambda p: p in exec_paths), \
+                patch.object(headless.os, "access", side_effect=lambda p, m: p in exec_paths), \
+                patch.object(headless.shutil, "which", side_effect=lambda n: "/usr/bin/wine64" if n == "wine64" else None), \
+                patch.object(headless.os, "killpg", create=True) as killpg, \
+                patch.object(headless.signal, "SIGKILL", sigkill, create=True), \
+                patch.object(headless.subprocess, "Popen", return_value=timeout_proc), \
+                patch.object(headless.subprocess, "run") as ws_run:
+            slot = headless.Slot(self.headless_root / "timeout-slot")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                slot.run(["/opt/Captain.exe"], timeout=1)
+
+        sent = [c.args for c in killpg.call_args_list]
+        self.assertIn((43210, sigterm), sent)
+        self.assertIn((43210, sigkill), sent)
+        self.assertLess(sent.index((43210, sigterm)), sent.index((43210, sigkill)))
+        timeout_proc.kill.assert_called_once()
+        ws_run.assert_called_once()
+        self.assertEqual(ws_run.call_args.args[0], ["/usr/lib/x86_64-linux-gnu/wine/wineserver", "-k"])
+        self.assertEqual(ws_run.call_args.kwargs["env"]["WINEPREFIX"], str(self.prefix))
+        self.assertEqual(ws_run.call_args.kwargs["env"]["DISPLAY"], "")
+        self.assertEqual(ws_run.call_args.kwargs["env"]["WAYLAND_DISPLAY"], "")
+        self.assertEqual(ws_run.call_args.kwargs["creationflags"], 0)
+        self.assertFalse(ws_run.call_args.kwargs["check"])
+
+        # 2. KeyboardInterrupt -> killpg + scoped wineserver -k and re-raise
+        interrupt_proc = self._fake_popen(
+            pid=54321, communicate_side_effect=KeyboardInterrupt,
+        )
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {
+                    "CRUSADER_HEADLESS_ROOT": str(self.headless_root),
+                    "WINEPREFIX": str(self.prefix),
+                    "WINESERVER": "/opt/wine/bin/wineserver64",
+                }, clear=True), \
+                patch.object(headless, "available_bytes", return_value=8 * 1024**3), \
+                patch.object(headless.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
+                patch.object(headless.os.path, "isfile", return_value=False), \
+                patch.object(headless.os, "access", return_value=False), \
+                patch.object(headless.shutil, "which", side_effect=lambda n: "/usr/bin/wine64" if n == "wine64" else None), \
+                patch.object(headless.os, "killpg", create=True) as killpg_int, \
+                patch.object(headless.signal, "SIGKILL", sigkill, create=True), \
+                patch.object(headless.subprocess, "Popen", return_value=interrupt_proc), \
+                patch.object(headless.subprocess, "run") as ws_int:
+            slot = headless.Slot(self.headless_root / "interrupt-slot")
+            with self.assertRaises(KeyboardInterrupt):
+                slot.run(["/opt/Captain.exe"], timeout=5)
+        self.assertIn((54321, sigterm), [c.args for c in killpg_int.call_args_list])
+        ws_int.assert_called_once()
+        self.assertEqual(ws_int.call_args.args[0], ["/opt/wine/bin/wineserver64", "-k"])
+
+        # 3. Non-zero exit -> group exits cleanly on SIGTERM (no SIGKILL) + scoped wineserver -k
+        err_proc = self._fake_popen(pid=65432, returncode=1, stdout="", stderr="crash\n")
+
+        def exits_on_term(pid, sig):
+            if sig == 0:
+                raise ProcessLookupError
+
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {
+                    "CRUSADER_HEADLESS_ROOT": str(self.headless_root),
+                    "WINEPREFIX": str(self.prefix),
+                }, clear=True), \
+                patch.object(headless, "available_bytes", return_value=8 * 1024**3), \
+                patch.object(headless.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
+                patch.object(headless.os.path, "isfile", side_effect=lambda p: p in exec_paths), \
+                patch.object(headless.os, "access", side_effect=lambda p, m: p in exec_paths), \
+                patch.object(headless.shutil, "which", side_effect=lambda n: "/usr/bin/wine64" if n == "wine64" else None), \
+                patch.object(headless.os, "killpg", side_effect=exits_on_term, create=True) as killpg_err, \
+                patch.object(headless.signal, "SIGKILL", sigkill, create=True), \
+                patch.object(headless.subprocess, "Popen", return_value=err_proc), \
+                patch.object(headless.subprocess, "run") as ws_err:
+            slot = headless.Slot(self.headless_root / "err-slot")
+            res = slot.run(["/opt/Captain.exe"], timeout=5)
+        self.assertEqual(res.returncode, 1)
+        sent_err = [c.args for c in killpg_err.call_args_list]
+        self.assertIn((65432, sigterm), sent_err)
+        self.assertNotIn((65432, sigkill), sent_err)
+        ws_err.assert_called_once()
+        self.assertEqual(ws_err.call_args.args[0], ["/usr/lib/x86_64-linux-gnu/wine/wineserver", "-k"])
+
+    def test_per_slot_private_wineprefix_isolation_and_clean_wineserver_wait(self):
+        template = self.root / "prefix-template"
+        (template / "dosdevices").mkdir(parents=True)
+        (template / "drive_c").mkdir(parents=True)
+        (template / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+
+        exec_paths = {"/usr/lib/x86_64-linux-gnu/wine/wineserver"}
+        real_realpath = os.path.realpath
+
+        def fake_realpath(path, **kwargs):
+            text = os.fspath(path)
+            if text.replace("\\", "/").endswith("/dosdevices/z:"):
+                return "/"
+            return real_realpath(path, **kwargs)
+
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {
+                    "CRUSADER_HEADLESS_ROOT": str(self.headless_root),
+                    "CRUSADER_WINEPREFIX_TEMPLATE": str(template),
+                }, clear=True), \
+                patch.object(headless, "available_bytes", return_value=8 * 1024**3), \
+                patch.object(headless.os.path, "realpath", side_effect=fake_realpath), \
+                patch.object(headless.os.path, "isfile", side_effect=lambda p: p in exec_paths), \
+                patch.object(headless.os, "access", side_effect=lambda p, m: p in exec_paths), \
+                patch.object(headless.shutil, "which", side_effect=lambda n: "/usr/bin/wine64" if n == "wine64" else None), \
+                patch.object(headless.subprocess, "Popen", side_effect=[
+                    self._fake_popen(pid=1001, returncode=0),
+                    self._fake_popen(pid=1002, returncode=0),
+                    self._fake_popen(pid=1003, returncode=0),
+                ]) as popen, \
+                patch.object(headless.subprocess, "run") as ws_run:
+            slot1 = headless.Slot(self.headless_root / "slot-1")
+            slot2 = headless.Slot(self.headless_root / "slot-2")
+            slot1.run(["/opt/Captain.exe"], timeout=10)
+            slot2.run(["/opt/Captain.exe"], timeout=10)
+            # Second run in slot1 reuses its already-cloned private prefix.
+            slot1.run(["/opt/Captain.exe"], timeout=10)
+
+        p1 = slot1.work / "wineprefix"
+        p2 = slot2.work / "wineprefix"
+        self.assertNotEqual(p1, p2)
+        self.assertTrue((p1 / "system.reg").is_file())
+        self.assertTrue((p2 / "system.reg").is_file())
+        self.assertTrue(slot1.private_wineprefix)
+        self.assertTrue(slot2.private_wineprefix)
+        self.assertEqual(popen.call_args_list[0].kwargs["env"]["WINEPREFIX"], str(p1))
+        self.assertEqual(popen.call_args_list[1].kwargs["env"]["WINEPREFIX"], str(p2))
+        self.assertEqual(popen.call_args_list[2].kwargs["env"]["WINEPREFIX"], str(p1))
+        # Clean exit on slot-private prefixes runs scoped wineserver -w (never killing sibling slot).
+        self.assertEqual(ws_run.call_count, 3)
+        self.assertEqual(ws_run.call_args_list[0].args[0], ["/usr/lib/x86_64-linux-gnu/wine/wineserver", "-w"])
+        self.assertEqual(ws_run.call_args_list[0].kwargs["env"]["WINEPREFIX"], str(p1))
+        self.assertEqual(ws_run.call_args_list[1].kwargs["env"]["WINEPREFIX"], str(p2))
+
+        # If wineserver -w times out on a private prefix, fall back to wineserver -k.
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {"CRUSADER_HEADLESS_ROOT": str(self.headless_root)}, clear=True), \
+                patch.object(headless, "available_bytes", return_value=8 * 1024**3), \
+                patch.object(headless.os.path, "realpath", side_effect=fake_realpath), \
+                patch.object(headless.os.path, "isfile", side_effect=lambda p: p in exec_paths), \
+                patch.object(headless.os, "access", side_effect=lambda p, m: p in exec_paths), \
+                patch.object(headless.shutil, "which", side_effect=lambda n: "/usr/bin/wine64" if n == "wine64" else None), \
+                patch.object(headless.subprocess, "Popen", return_value=self._fake_popen(pid=1004, returncode=0)), \
+                patch.object(headless.subprocess, "run", side_effect=[
+                    subprocess.TimeoutExpired(["/usr/lib/x86_64-linux-gnu/wine/wineserver", "-w"], 10),
+                    MagicMock(),
+                ]) as ws_fallback:
+            slot1.run(["/opt/Captain.exe"], timeout=10)
+        self.assertEqual(
+            [c.args[0] for c in ws_fallback.call_args_list],
+            [
+                ["/usr/lib/x86_64-linux-gnu/wine/wineserver", "-w"],
+                ["/usr/lib/x86_64-linux-gnu/wine/wineserver", "-k"],
+            ],
+        )
+
+    def test_prepare_wine_prefix_fresh_init_and_containment_guard(self):
+        dest = self.headless_root / "fresh-slot" / "wineprefix"
+        exec_paths = {"/usr/lib/x86_64-linux-gnu/wine/wineserver"}
+        real_realpath = os.path.realpath
+
+        def fake_realpath(path, **kwargs):
+            text = os.fspath(path)
+            if text.replace("\\", "/").endswith("/dosdevices/z:"):
+                return "/"
+            return real_realpath(path, **kwargs)
+
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {"CRUSADER_HEADLESS_ROOT": str(self.headless_root)}, clear=True), \
+                patch.object(headless.os.path, "realpath", side_effect=fake_realpath), \
+                patch.object(headless.os.path, "isfile", side_effect=lambda p: p in exec_paths), \
+                patch.object(headless.os, "access", side_effect=lambda p, m: p in exec_paths), \
+                patch.object(headless.shutil, "which", side_effect=lambda n: "/usr/bin/wine64" if n == "wine64" else None), \
+                patch.object(headless.subprocess, "Popen", return_value=self._fake_popen(pid=2001, returncode=0)) as popen, \
+                patch.object(headless.subprocess, "run") as ws_run:
+            created = headless.prepare_wine_prefix(dest)
+            with self.assertRaises(ValueError):
+                headless.prepare_wine_prefix(self.root / "outside-prefix")
+
+        self.assertEqual(created, dest)
+        self.assertEqual(popen.call_args.args[0], ["/usr/bin/wine64", "wineboot", "--init"])
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["WINEPREFIX"], str(dest))
+        self.assertEqual(env["WINEDLLOVERRIDES"], "zlib1=n,b;mshtml=;winemenubuilder.exe=d")
+        self.assertEqual(env["DISPLAY"], "")
+        self.assertEqual(env["WAYLAND_DISPLAY"], "")
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertEqual(popen.call_args.kwargs["creationflags"], 0)
+        ws_run.assert_called_once()
+        self.assertEqual(ws_run.call_args.args[0], ["/usr/lib/x86_64-linux-gnu/wine/wineserver", "-w"])
+
+    def test_posix_slot_run_rejects_missing_wineprefix_or_invalid_z_drive(self):
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless, "available_bytes", return_value=8 * 1024**3), \
+                patch.object(headless.subprocess, "Popen") as popen:
+            for label, bad_env in (
+                ("unset", {"CRUSADER_HEADLESS_ROOT": str(self.headless_root)}),
+                ("blank", {"CRUSADER_HEADLESS_ROOT": str(self.headless_root), "WINEPREFIX": "   "}),
+            ):
+                with self.subTest(prefix=label), patch.dict(os.environ, bad_env, clear=True):
+                    slot = headless.Slot(self.headless_root / ("no-prefix-" + label))
+                    with self.assertRaisesRegex(ValueError, "WINEPREFIX"):
+                        slot.run(["/opt/Captain.exe"], timeout=5)
+
+            def oserror_on_z(path, **kwargs):
+                if os.fspath(path) == posixpath.join(str(self.prefix), "dosdevices", "z:"):
+                    raise OSError("permission denied")
+                return os.path.normpath(os.fspath(path))
+
+            for label, realpath_effect in (
+                ("missing_z", self._realpath_for_prefix(posixpath.join(str(self.prefix), "dosdevices", "z:"))),
+                ("wrong_target", self._realpath_for_prefix("/home/ubuntu")),
+                ("oserror", oserror_on_z),
+            ):
+                with self.subTest(z_drive=label), \
+                        patch.dict(os.environ, {
+                            "CRUSADER_HEADLESS_ROOT": str(self.headless_root),
+                            "WINEPREFIX": str(self.prefix),
+                        }, clear=True), \
+                        patch.object(headless.os.path, "realpath", side_effect=realpath_effect):
+                    slot = headless.Slot(self.headless_root / ("bad-z-" + label))
+                    with self.assertRaisesRegex(ValueError, "dosdevices/z:"):
+                        slot.run(["/opt/Captain.exe"], timeout=5)
+            popen.assert_not_called()

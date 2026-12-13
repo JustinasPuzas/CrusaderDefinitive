@@ -4436,3 +4436,168 @@ class GameApiTest(unittest.TestCase):
             recruit_work.mkdir()
             _run([str(exe), str(data), str(recruit_work), str(ROOT / "CustomLords/Hard Lords/The Iron Warden"), "recruit"],
                  cwd=recruit_work, timeout=120)
+
+
+class PosixGameSeamTests(unittest.TestCase):
+    def setUp(self):
+        base = headless.scratch() if os.name == "nt" and Path("D:/").is_dir() else None
+        temp = tempfile.TemporaryDirectory(prefix="posix-game-seam-", dir=base)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def _populate_data_dir(self, data_dir, *, include_native=True, include_managed=True, extra_managed=()):
+        if include_managed:
+            managed = data_dir / "Managed"
+            managed.mkdir(parents=True, exist_ok=True)
+            for name in tuple(MANAGED) + tuple(extra_managed):
+                (managed / (name + ".dll")).write_bytes(b"dll")
+        if include_native:
+            native = data_dir / "Plugins/x86_64/CrusaderDE.dll"
+            native.parent.mkdir(parents=True, exist_ok=True)
+            native.write_bytes(b"native")
+        return data_dir
+
+    def test_default_profile_on_posix_without_userprofile_or_windir(self):
+        with mock.patch.object(shared_game.os, "name", "posix"), \
+                mock.patch.dict(os.environ, {"HOME": "/home/ubuntu"}, clear=True):
+            profile = shared_game.default_profile()
+            self.assertEqual(profile.as_posix(), "/home/ubuntu/.local/share/crushader-verification/profile")
+
+        with mock.patch.object(shared_game.os, "name", "posix"), \
+                mock.patch.dict(os.environ, {
+                    "HOME": "/home/ubuntu",
+                    "CRUSADER_PROFILE_DIR": "~/custom-profile",
+                }, clear=True):
+            profile = shared_game.default_profile()
+            self.assertEqual(profile.as_posix(), "/home/ubuntu/custom-profile")
+
+        # Must not crash even if HOME, USERPROFILE and WINDIR are all absent.
+        with mock.patch.object(shared_game.os, "name", "posix"), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            profile = shared_game.default_profile()
+            self.assertTrue(profile.as_posix().endswith("crushader-verification/profile"))
+
+        # Windows behavior remains unchanged.
+        with mock.patch.object(shared_game.os, "name", "nt"), \
+                mock.patch.dict(os.environ, {"USERPROFILE": r"C:\Users\Player"}, clear=True):
+            self.assertEqual(
+                shared_game.default_profile(),
+                Path(r"C:\Users\Player") / "AppData/LocalLow/Firefly Studios" / GAME_NAME,
+            )
+
+    def test_find_game_honors_crusader_data_dir_before_steam_and_resolves_linux_layouts(self):
+        # Set up a valid Steam install so we prove CRUSADER_DATA_DIR wins ahead of C:/F: Steam.
+        steam_lib = self.root / "SteamLib"
+        steam_game = steam_lib / "steamapps/common" / GAME_NAME
+        steam_game.mkdir(parents=True)
+        (steam_game / (GAME_NAME + ".exe")).write_bytes(b"exe")
+        self._populate_data_dir(steam_game / (GAME_NAME + "_Data"))
+
+        # 1. Direct Linux Data directory (~ubuntu/.local/share/crushader-verification/Data style).
+        linux_home = self.root / "home-ubuntu"
+        direct_data = self._populate_data_dir(linux_home / ".local/share/crushader-verification/Data")
+        with mock.patch.object(shared_game.os, "name", "posix"), \
+                mock.patch.dict(os.environ, {
+                    "HOME": str(linux_home),
+                    "CRUSADER_DATA_DIR": str(direct_data),
+                }, clear=True), \
+                mock.patch.object(shared_game, "_steam_registry_roots", return_value=[steam_lib]), \
+                mock.patch.object(shared_game, "_default_steam_root", return_value=steam_lib), \
+                mock.patch.object(shared_game, "_LEGACY_FALLBACK", steam_lib):
+            self.assertEqual(shared_game.find_game(), direct_data)
+            self.assertEqual(shared_game.game_data_dir(), direct_data)
+
+        # 2. Tilde expansion via HOME on POSIX (~/.local/share/crushader-verification/Data).
+        with mock.patch.object(shared_game.os, "name", "posix"), \
+                mock.patch.dict(os.environ, {
+                    "HOME": str(linux_home),
+                    "CRUSADER_DATA_DIR": "~/.local/share/crushader-verification/Data",
+                }, clear=True), \
+                mock.patch.object(shared_game, "_steam_registry_roots", return_value=[steam_lib]), \
+                mock.patch.object(shared_game, "_default_steam_root", return_value=steam_lib), \
+                mock.patch.object(shared_game, "_LEGACY_FALLBACK", steam_lib):
+            self.assertEqual(shared_game.find_game(), direct_data)
+
+        # 3. Default POSIX ~/.local/share/crushader-verification/Data fallback when CRUSADER_DATA_DIR unset.
+        with mock.patch.object(shared_game.os, "name", "posix"), \
+                mock.patch.dict(os.environ, {"HOME": str(linux_home)}, clear=True), \
+                mock.patch.object(shared_game, "_steam_registry_roots", return_value=[steam_lib]), \
+                mock.patch.object(shared_game, "_default_steam_root", return_value=steam_lib), \
+                mock.patch.object(shared_game, "_LEGACY_FALLBACK", steam_lib):
+            self.assertEqual(shared_game.find_game(), direct_data)
+
+        # 4. CRUSADER_DATA_DIR pointing to <parent>/<GAME_NAME>_Data returns parent so game/<GAME_NAME>_Data works.
+        named_game = self.root / "NamedInstall"
+        named_data = self._populate_data_dir(named_game / (GAME_NAME + "_Data"))
+        with mock.patch.dict(os.environ, {"CRUSADER_DATA_DIR": str(named_data)}, clear=False), \
+                mock.patch.object(shared_game, "_steam_registry_roots", return_value=[steam_lib]), \
+                mock.patch.object(shared_game, "_default_steam_root", return_value=steam_lib), \
+                mock.patch.object(shared_game, "_LEGACY_FALLBACK", steam_lib):
+            found = shared_game.find_game()
+            self.assertEqual(found, named_game)
+            self.assertEqual(found / (GAME_NAME + "_Data"), named_data)
+            self.assertEqual(shared_game.game_data_dir(found), named_data)
+
+        # 5. Incomplete CRUSADER_DATA_DIR (missing CrusaderDE.dll or Managed/ or extra_managed) falls back.
+        no_native = self._populate_data_dir(self.root / "NoNative", include_native=False, include_managed=True)
+        no_managed = self._populate_data_dir(self.root / "NoManaged", include_native=True, include_managed=False)
+        empty_home = self.root / "empty-home"
+        empty_home.mkdir()
+        for bad_dir in (no_native, no_managed, self.root / "does-not-exist"):
+            with self.subTest(bad_dir=bad_dir.name), \
+                    mock.patch.object(shared_game.os, "name", "posix"), \
+                    mock.patch.dict(os.environ, {"HOME": str(empty_home), "CRUSADER_DATA_DIR": str(bad_dir)}, clear=True), \
+                    mock.patch.object(shared_game, "_steam_registry_roots", return_value=[steam_lib]), \
+                    mock.patch.object(shared_game, "_default_steam_root", return_value=steam_lib), \
+                    mock.patch.object(shared_game, "_LEGACY_FALLBACK", steam_lib):
+                self.assertEqual(shared_game.find_game(), steam_game)
+
+        with mock.patch.object(shared_game.os, "name", "posix"), \
+                mock.patch.dict(os.environ, {"HOME": str(empty_home), "CRUSADER_DATA_DIR": str(direct_data)}, clear=True), \
+                mock.patch.object(shared_game, "_steam_registry_roots", return_value=[steam_lib]), \
+                mock.patch.object(shared_game, "_default_steam_root", return_value=steam_lib), \
+                mock.patch.object(shared_game, "_LEGACY_FALLBACK", steam_lib):
+            # Missing requested extra_managed skips direct_data and falls back.
+            self.assertEqual(shared_game.find_game(extra_managed=("UnityEngine.IMGUIModule",)), steam_game)
+
+    def test_framework_dir_and_prebuilt_exe_decoupling_on_posix_and_windows(self):
+        prebuilt = self.root / "Captain.exe"
+        prebuilt.write_bytes(b"MZ-prebuilt")
+        compile_called = []
+
+        # On POSIX without WINDIR: framework_dir() gives an actionable RuntimeError (not KeyError).
+        with mock.patch.object(shared_game.os, "name", "posix"), \
+                mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=True):
+            self.assertFalse(shared_game.has_windows_compiler())
+            with self.assertRaisesRegex(RuntimeError, r"csc\.exe[\s\S]*prebuilt"):
+                shared_game.framework_dir()
+
+            # Prebuilt .exe resolves cleanly without touching csc.exe or compile_fn.
+            resolved = shared_game.resolve_executable(
+                prebuilt=prebuilt,
+                compile_fn=lambda: compile_called.append("compiled"),
+            )
+            self.assertEqual(resolved, prebuilt)
+            self.assertEqual(compile_called, [])
+
+            # Attempting compilation on POSIX without a prebuilt .exe fails with an actionable error.
+            with self.assertRaisesRegex(RuntimeError, r"prebuilt \.exe"):
+                shared_game.resolve_executable(prebuilt=None, compile_fn=lambda: prebuilt)
+
+            # Missing prebuilt path raises FileNotFoundError.
+            with self.assertRaises(FileNotFoundError):
+                shared_game.resolve_executable(prebuilt=self.root / "missing.exe")
+
+        # On Windows: framework_dir() and compile_fn path remain unchanged.
+        with mock.patch.object(shared_game.os, "name", "nt"), \
+                mock.patch.dict(os.environ, {"WINDIR": r"C:\Windows"}, clear=True):
+            self.assertEqual(
+                shared_game.framework_dir(),
+                Path(r"C:\Windows") / "Microsoft.NET/Framework64/v4.0.30319",
+            )
+            built = shared_game.resolve_executable(
+                prebuilt=None,
+                compile_fn=lambda: (compile_called.append("win"), prebuilt)[1],
+            )
+            self.assertEqual(built, prebuilt)
+            self.assertEqual(compile_called, ["win"])
