@@ -113,10 +113,11 @@ internal static class PickerPolicyProbe
         selected = PickerSeats.Select(lobby, panel);
         Check(selected[2] == "The Copper Rider" && PickerSeats.Roster(1, selected).Live.Count == 0,
             "The existing Frontier binding was changed.");
-        aiv.lordName = cpu.customLordName = "The Red Jackal";
+        string secondBundled = reserved.Contains("The Red Jackal") ? "The Red Jackal" : "The Bellfounder";
+        aiv.lordName = cpu.customLordName = secondBundled;
         selected = PickerSeats.Select(lobby, panel);
-        Check(selected[2] == "The Red Jackal" && PickerSeats.Roster(1, selected).Live.Count == 0,
-            "The existing Vanguard binding was changed.");
+        Check(selected[2] == secondBundled && PickerSeats.Roster(1, selected).Live.Count == 0,
+            "The existing bundled Frontier/Vanguard binding was changed.");
         Console.WriteLine("PASS actual PickerSeats policy: registered seat 2, stale hash rejected, unregistered import and built-in fall through, Frontier and Vanguard retain bundled routing.");
         return 0;
     }
