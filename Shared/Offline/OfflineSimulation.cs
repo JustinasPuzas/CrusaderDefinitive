@@ -55,9 +55,16 @@ namespace Crusader.Offline
         // Validate the returned map and seats before starting it.
         public static OfflineSimulation Start(int seed)
         {
+            return Start(seed, false);
+        }
+
+        public static OfflineSimulation Start(int seed, bool lockstep)
+        {
             GameBuild.EnsureSupported();
-            E.StartMultiplayerGame(false);
+            // Take the same seeded start path as a synchronized replica.
+            if (!lockstep) E.StartMultiplayerGame(false);
             E.DLL_SetMPRandSeed(seed);
+            if (lockstep) E.DLL_StartMultiplayerGameSynced();
             return new OfflineSimulation();
         }
 

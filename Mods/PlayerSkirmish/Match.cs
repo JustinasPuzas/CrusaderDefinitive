@@ -34,7 +34,8 @@ public static class Program
     {
         return Match.Run(args[0], args[1], int.Parse(args[2]), int.Parse(args[3]), args[4], bool.Parse(args[5]), bool.Parse(args[6]),
             args.Length>7 ? int.Parse(args[7]) : 1,args.Length>8 && bool.Parse(args[8]),args.Length>9 && bool.Parse(args[9]),
-            args.Length>10 ? int.Parse(args[10]) : 0,args.Length>11 ? args[11] : "Border Patrol",args.Length<=12 || bool.Parse(args[12]), args.Length>13 ? args[13] : null);
+            args.Length>10 ? int.Parse(args[10]) : 0,args.Length>11 ? args[11] : "Border Patrol",args.Length<=12 || bool.Parse(args[12]), args.Length>13 ? args[13] : null,
+            args.Length>14 && bool.Parse(args[14]));
     }
 }
 
@@ -77,15 +78,18 @@ public static unsafe class Match
         return loaded;
     }
 
-    public static int Run(string data, string work, int limit, int seed, string report, bool capture, bool interactive,int rivals,bool terra,bool warChest,int peaceMinutes,string mapName,bool prebuilt,string frontier=null)
+    public static int Run(string data, string work, int limit, int seed, string report, bool capture, bool interactive,
+                          int rivals, bool terra, bool warChest, int peaceMinutes, string mapName, bool prebuilt,
+                          string frontier = null, bool lockstep = false)
     {
+        if (lockstep && (interactive || terra)) throw new ArgumentException("Lockstep requires autonomous controllers.");
         string assets = Path.Combine(data, "StreamingAssets");
         string map = Path.Combine(assets, "Maps", mapName+".map");
         if (!File.Exists(map)) throw new FileNotFoundException(map);
         var setup = OfflineSimulation.BeginSetup(assets, work);
         var names = Register(setup, work, rivals, warChest, peaceMinutes, prebuilt, frontier);
         var loaded = LoadFresh(map, seed, rivals);
-        var simulation = OfflineSimulation.Start(seed);
+        var simulation = OfflineSimulation.Start(seed, lockstep);
         var captain = new Captain(1,names[1],false,Enumerable.Range(2,rivals).ToArray());
         if(!String.IsNullOrEmpty(frontier)) {
             captain.SetFrontier(frontier,new[]{1},1);

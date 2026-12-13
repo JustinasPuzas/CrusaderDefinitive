@@ -54,13 +54,15 @@ internal static unsafe class FrontierMatchProbe
         logs.Add(stderr);
         var launch = new ProcessStartInfo {
             FileName = helper,
-            WorkingDirectory = Path.GetDirectoryName(helper),
+            WorkingDirectory = work,
             Arguments = "\"" + data + "\" " + port + " " + token + " steam",
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = utf8, StandardErrorEncoding = utf8
         };
         launch.EnvironmentVariables["CRUSADER_CONSOLE_UTF8"] = "1";
+        string replayDir = Environment.GetEnvironmentVariable("FRONTIER_REPLAY_DIR");
+        launch.EnvironmentVariables["FRONTIER_REPLAY_DIR"] = String.IsNullOrWhiteSpace(replayDir) ? "off" : replayDir;
         launch.EnvironmentVariables["FRONTIER_SESSION"] = session;
         launch.EnvironmentVariables["FRONTIER_TEAM_RULES"] = "default=local";
         var process = Process.Start(launch);
@@ -79,6 +81,7 @@ internal static unsafe class FrontierMatchProbe
         bool prebuilt = Boolean.Parse(args[5]);
         int limit = Int32.Parse(args[6]);
         int peaceMinutes = Int32.Parse(args[8]);
+        bool lockstep = args.Length > 9;
         Directory.CreateDirectory(work);
         var names = FrontierLords.Names.ToArray();
         Require(names.Length == 4 && names.Distinct().Count() == 4, "Expected four distinct Frontier lord names.");
@@ -87,7 +90,7 @@ internal static unsafe class FrontierMatchProbe
         var processes = new Dictionary<int, Process>();
         var wires = new SortedDictionary<int, DuelWire>();
         var logs = new List<StreamWriter>();
-        string session = Guid.NewGuid().ToString("N");
+        string session = Environment.GetEnvironmentVariable("FRONTIER_SESSION") ?? Guid.NewGuid().ToString("N");
         bool success = false;
         try
         {
@@ -138,7 +141,7 @@ internal static unsafe class FrontierMatchProbe
             var loaded = GameWorld.LoadSkirmishMap(map);
             Require(loaded.playerID == 1 && loaded.mapSize > 0, "Incorrect observer seat or map.");
             E.SetUTF8MapName(Path.GetFileNameWithoutExtension(map));
-            int seed = E.StartMultiplayerGame(false);
+            int seed = lockstep ? Int32.Parse(args[9]) : E.StartMultiplayerGame(false);
             foreach (int seat in roster.Controllers)
             {
                 var server = new TcpListener(IPAddress.Loopback, 0);
@@ -198,7 +201,7 @@ internal static unsafe class FrontierMatchProbe
                     false, prebuilt ? 24000 : -32767, prebuilt ? -32767 : 32000, 0, 32, 0, 32);
                 var hud = (E.PlayStateReturnData*)d;
                 var report = TeamFrames.Make(hud->game_time, flags, orders, board);
-                LobbyFrames.Host(1, seats, wires, report, flags, null, null);
+                LobbyFrames.Host(1, seats, wires, report, flags, null, null, clocked: lockstep);
                 if (audit) { audits++; finalHash = report.Hash; finalClock = report.Clock; }
                 if (frame == 1100) pauseClock = hud->game_time;
                 if (paused) Require(hud->game_time == pauseClock, "The host clock advanced while paused.");
@@ -265,7 +268,7 @@ internal static unsafe class FrontierMatchProbe
                 Require(entry.Value.ExitCode == 0, "Controller " + entry.Key + " exited with " + entry.Value.ExitCode);
             }
             string result = new JavaScriptSerializer().Serialize(new {
-                mode, prebuilt, peaceMinutes, seed, frames = limit, audits, replicaComparisons = audits * 4, finalClock, finalHash,
+                mode, prebuilt, peaceMinutes, seed, lockstep, frames = limit, audits, replicaComparisons = audits * 4, finalClock, finalHash,
                 peaceClock, cpuEarlyBuildings, names, checkpoints
             });
             File.WriteAllText(Path.Combine(work, "result.json"), result);

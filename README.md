@@ -27,6 +27,31 @@ git worktree add -b codex/map-tools ../agent-map-tools main
 
 ## Verify and package
 
+### Concurrent Windows simulations
+
+Use `python -B Tests/HeadlessSoak.py` for a **build-only** check of four simultaneous launchers.
+It prints the diagnostics directory on D: and warms the compiler cache. Headless slots use
+`D:\CrusaderHeadless` for private work, temporary files and cached builds. Each launch needs
+at least 2.5 GiB of free physical RAM. Frontier sessions and local team plans are shared only
+within a match. Automatic replays are disabled unless `Tests/FrontierMatchProbe.py --replays`
+is requested, which keeps them inside the match folder.
+
+Coordinate all native matches through the shared native trials queue. During an exclusive
+reservation on `WinSta0\Default`, run `python -B Tests/HeadlessSoak.py --native` from the
+checkout. It runs two Captain benchmarks, one Frontier match with four peers and a 1600-wide
+write, march and resume sequence. It repeats Captain and Frontier across a wall-clock second.
+Check `summary.json` and the individual `runner.log` files. A pass requires overlapping native
+processes, matching repeat results, at least 15% average system idle during the mixed batch,
+no top-level window shows and unchanged file names, sizes and write times in the game install,
+LocalLow and CrusaderCaptain. Unrelated desktop activity can affect these measurements.
+
+For individual runs, use `Mods/PlayerSkirmish/play.py --headless`, `Tests/FrontierMatchProbe.py`
+or `Mods/LargeMaps/probe.py --match --size 1600`. Add `--lockstep --seed 1234` for synchronized
+regression starts. Captain lockstep implies headless mode and excludes live advice, terminal
+input and automatic browser opening. Use distinct D: output paths for simultaneous reports.
+
+### Test suites and releases
+
 ```powershell
 py -3 -B -m unittest discover -s ModLoader -v
 py -3 -B -m unittest discover -s Tests -v

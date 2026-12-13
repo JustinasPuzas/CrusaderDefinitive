@@ -1,14 +1,14 @@
-"""Run four production Frontier controllers against native engine replicas in TEMP."""
+"""Run four Frontier controllers against isolated native engine replicas on D:."""
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = Path(__file__).resolve()
+ROOT = SCRIPT.parents[1]
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 
@@ -16,6 +16,7 @@ from Shared.game import (
     GAME_NAME, MANAGED, NO_WINDOW,
     api_sources, emit_output, find_game, framework_dir, hidden_stdio, write_utf8_bootstrap,
 )
+from Shared import headless
 from Shared.bepinex import get_loader
 from Mods.CaptainDuel.setup import EXTRA_MANAGED, PLUGIN, build
 from Mods.LargeMaps.generate import generate
@@ -25,40 +26,42 @@ def source_hashes():
     sources = [*api_sources(online=True, steam=True)]
     for folder in ("Mods/CaptainDuel", "Mods/PlayerSkirmish", "Mods/MarchMarshal"):
         sources.extend((ROOT / folder).glob("*.cs"))
-    sources.extend((ROOT / "Mods/CaptainDuel/setup.py", Path(__file__), Path(__file__).with_suffix(".cs")))
+    sources.extend((ROOT / "Mods/CaptainDuel/setup.py", ROOT / "Shared/headless.py",
+                    SCRIPT, SCRIPT.with_suffix(".cs")))
     return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(set(sources))}
 
 
-def compile_probe(data, stage):
+def compile_probe(data, stage, *, slot=None):
     framework = framework_dir()
     refs = [framework / "System.Web.Extensions.dll"] + [data / "Managed" / (n + ".dll") for n in MANAGED]
-    sources = [Path(__file__).with_suffix(".cs"), *api_sources(online=True)]
+    sources = [SCRIPT.with_suffix(".cs"), *api_sources(online=True)]
     sources.extend(ROOT / "Mods/CaptainDuel" / (n + ".cs")
                    for n in ("DuelWire", "DuelState", "TeamMatch", "SkirmishRoster", "LobbyFrames"))
     probe = stage / "FrontierMatchProbe.exe"
     shim, main_flag = write_utf8_bootstrap(stage, "FrontierMatchProbe")
-    with hidden_stdio(encoding="utf-8") as stdio:
-        subprocess.run([str(framework / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64",
-                        main_flag, "/out:" + str(probe)]
-                       + ["/r:" + str(p) for p in refs] + [str(p) for p in sources] + [str(shim)],
-                       check=True, creationflags=NO_WINDOW, **stdio)
+    command = [str(framework / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64",
+               main_flag, "/out:" + str(probe)]
+    command.extend("/r:" + str(p) for p in refs)
+    command.extend(str(p) for p in sources + [shim])
+    if slot is not None:
+        slot.compile(command)
+    else:
+        with hidden_stdio(encoding="utf-8") as stdio:
+            subprocess.run(command, check=True, creationflags=NO_WINDOW, **stdio)
     return probe
 
 
-def run_probe_job(command, cwd, env, log_path, timeout=900):
+def run_probe_job(command, cwd, env, log_path, timeout=900, *, slot=None):
     child_encoding = "utf-8" if (env or {}).get("CRUSADER_CONSOLE_UTF8") == "1" else None
     with log_path.open("w", encoding="utf-8") as log, \
             hidden_stdio(stdout=log, stderr=subprocess.STDOUT, encoding=child_encoding) as stdio:
-        job = subprocess.Popen(command, cwd=cwd, env=env, creationflags=NO_WINDOW, **stdio)
-        try:
-            job.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            subprocess.run(["taskkill", "/PID", str(job.pid), "/T", "/F"],
-                           capture_output=True, creationflags=NO_WINDOW)
-            job.wait()
-            raise
-    emit_output(log_path.read_text(encoding="utf-8"), sys.stdout, end="\n", flush=True)
+        if slot is not None:
+            job = slot.run(command, cwd=cwd, timeout=timeout, **stdio)
+        else:
+            with headless.hidden_process(command, cwd=cwd, env=env, **stdio) as job:
+                job.wait(timeout=timeout)
+    emit_output(log_path.read_text(encoding="utf-8", errors="replace"), sys.stdout, end="\n", flush=True)
     return job.returncode
 
 
@@ -70,13 +73,19 @@ def main():
     parser.add_argument("--teams", choices=("split", "all", "both"), default="both")
     parser.add_argument("--prebuilt", choices=("on", "off", "both"), default="both")
     parser.add_argument("--build-only", action="store_true")
+    parser.add_argument("--lockstep", action="store_true", help="Use a fixed start seed and check peer clocks every frame")
+    parser.add_argument("--seed", type=int, help="Lockstep seed (default 1234)")
+    parser.add_argument("--replays", action="store_true", help="Record inside each match directory (default off)")
     parser.add_argument("--map", type=Path, help="Use an existing six-start map from a temporary fixture")
     args = parser.parse_args()
+    if args.seed is not None and (not args.lockstep or not -2147483648 <= args.seed <= 2147483647):
+        parser.error("--seed requires --lockstep and a signed 32-bit value.")
     if args.ticks < 5000:
         parser.error("At least 5000 frames are needed to observe peacetime and recruitment.")
     if args.peace_minutes * 2400 + 2500 > args.ticks:
         parser.error("Allow at least 2500 frames after peacetime for the recruitment check.")
-    work = (args.work or Path(tempfile.mkdtemp(prefix="frontier-native-probe-"))).resolve()
+    work = headless.on_d(args.work) if args.work else Path(tempfile.mkdtemp(
+        prefix="frontier-native-probe-", dir=headless.scratch()))
     work.mkdir(parents=True, exist_ok=True)
     print(work, flush=True)
     game = find_game(extra_managed=EXTRA_MANAGED)
@@ -84,37 +93,38 @@ def main():
     before = source_hashes()
     stage = work / "build"
     stage.mkdir()
+    builder = headless.Slot(stage)
     files = get_loader()
-    build(data, files, stage)
+    build(data, files, stage, compile_command=builder.compile, lockstep=args.lockstep)
+    helper = stage / "CaptainPeer.exe"
+    assert helper.read_bytes() == files["game", (PLUGIN / "CaptainPeer.exe").as_posix()]
+    probe = compile_probe(data, stage, slot=builder)
     after = source_hashes()
     if before != after:
         raise RuntimeError("Production source changed during compilation. Re-run after the source settles.")
     (work / "sources.json").write_text(json.dumps(after, indent=2), encoding="utf-8")
-    helper = stage / "CaptainPeer.exe"
-    assert helper.read_bytes() == files["game", (PLUGIN / "CaptainPeer.exe").as_posix()]
-    probe = compile_probe(data, stage)
     if args.build_only:
         return 0
     if args.map:
         map_path = args.map.resolve()
     else:
-        map_path, report = generate(game, work / "maps", "2v4", 42, title="Frontier native test")
+        map_path, report = generate(game, work / "maps", "2v4", 42, title="Frontier native test", slot=builder)
         print(report, flush=True)
     modes = ("split", "all") if args.teams == "both" else (args.teams,)
     starts = (False, True) if args.prebuilt == "both" else (args.prebuilt == "on",)
-    env = dict(os.environ, CAPTAIN_ADVISER_DIR=str(work / "unused-adviser"), CRUSADER_CONSOLE_UTF8="1")
     results = []
     failures = []
     for mode in modes:
         for prebuilt in starts:
             run = work / (mode + ("-prebuilt" if prebuilt else "-empty"))
-            run.mkdir()
-            returncode = run_probe_job(
-                [str(probe), str(data), str(map_path), str(helper),
-                 str(run), mode, str(prebuilt), str(args.ticks),
-                 str(ROOT / "CustomLords/Hard Lords/The Iron Warden"), str(args.peace_minutes)],
-                cwd=run, env=env, log_path=run / "host.log", timeout=900,
-            )
+            slot = headless.Slot(run, replays=args.replays)
+            # The host passes this slot's FRONTIER_REPLAY_DIR and session to all four helpers.
+            command = [str(probe), str(data), str(map_path), str(helper), str(run), mode,
+                       str(prebuilt), str(args.ticks), str(ROOT / "CustomLords/Hard Lords/The Iron Warden"),
+                       str(args.peace_minutes)]
+            if args.lockstep:
+                command.append(str(1234 if args.seed is None else args.seed))
+            returncode = run_probe_job(command, run, slot.env, run / "host.log", slot=slot)
             if returncode:
                 failures.append({"mode": mode, "prebuilt": prebuilt, "exitCode": returncode,
                                  "log": str(run / "host.log")})

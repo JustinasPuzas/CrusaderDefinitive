@@ -68,7 +68,10 @@ internal static class EnclosureSyncProbe
         Require(copy.IsClosed(buildings,read),"Impassable water did not close the curtain.");
         gate.Owner=3;
         Require(!copy.IsClosed(buildings,read),"An enemy gate counted as our gate.");
-        Captain.CheckPublishedEnclosure(folder,group,foe,buildings,plan);
+        Captain.CheckPublishedEnclosure(folder,group,foe,buildings,plan,true);
+#if HEADLESS_LOCKSTEP
+        Captain.CheckPublishedEnclosure(folder,group,foe,buildings,plan,false);
+#endif
         Console.WriteLine("Shared blueprint, tower assignments, roads, physical closure and peer adoption checks passed.");
     }
 }
@@ -76,27 +79,42 @@ internal static class EnclosureSyncProbe
 public sealed unsafe partial class Captain
 {
     internal static void CheckPublishedEnclosure(string folder,List<Building> group,Building foe,
-        List<Building> buildings,TeamEnclosure plan)
+        List<Building> buildings,TeamEnclosure plan,bool publishFirst)
     {
         var captain=new Captain(2,"Observer",false,new[]{3},new[]{1});
         captain.frontierName="The Copper Rider";
         captain.frontierBuilders=new[]{1,2};
         captain.sharedDistance=64;
         captain.home=group.Single(k=>k.Owner==2);
-        captain.councilFile=Path.Combine(folder,"team");
+        captain.councilFile=Path.Combine(folder,"team-"+publishFirst);
         string path=captain.FrontierWallPath(group);
         Publish(path,"0\n"+Guid.NewGuid().ToString("N")+"\n"+plan.Export());
         var adopted=captain.FrontierWallPlan(group,foe,buildings,null,12,0);
         EnclosureSyncProbe.Require(adopted.Export()==plan.Export(),"The follower recalculated the architect's plan.");
         captain.shared=adopted;
         captain.curtain=captain.CurtainWork().Select(LocalSite).ToList();
-        Publish(path,"1\n"+Guid.NewGuid().ToString("N")+"\n"+plan.Export());
-        captain.SyncFrontierWalls(60,buildings);
+        var architect=new Captain(1,"Observer",false,new[]{3},new[]{2});
+        architect.wallPlanPath=path;
+        architect.wallPlanStage=1;
+        architect.shared=plan;
+        if(publishFirst) architect.PublishFrontierWall();
+        captain.SyncFrontierWalls(1200,buildings);
+        if(!publishFirst) architect.PublishFrontierWall();
+#if HEADLESS_LOCKSTEP
+        EnclosureSyncProbe.Require(captain.ringStage==0 && captain.previousPerimeters.Count==0,
+            "A same-frame wall update reached the follower before the frame barrier.");
+        architect.FlushFrontierWalls(1201);
+        captain.SyncFrontierWalls(1260,buildings);
+#endif
         EnclosureSyncProbe.Require(captain.ringStage==1 && captain.previousPerimeters.Count==1 &&
             captain.shared.Export()==plan.Export(),"The follower did not adopt a new team ring while saving the inner roads.");
         string before=captain.shared.Export();
         var blocked=captain.shared.Sites.First(s=>s.Mapper==25 && !s.TowerAccess);
         captain.BypassCurtain(blocked.X,blocked.Y,buildings);
+#if HEADLESS_LOCKSTEP
+        EnclosureSyncProbe.Require(!File.Exists(path+".request-2"),"A same-frame bypass request escaped.");
+        captain.FlushFrontierWalls(1261);
+#endif
         EnclosureSyncProbe.Require(captain.shared.Export()==before && File.Exists(path+".request-2"),
             "The follower privately changed the team's bypass route.");
     }
