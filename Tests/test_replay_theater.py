@@ -14,7 +14,13 @@ VIEWER_SCRIPT = SCRIPT.split("const importInput=")[0]
 
 
 DOM_HARNESS = r"""
-class Path2D { constructor(d) { this.d = d; } }
+class Path2D {
+  constructor(d) {
+    this.d = d;
+    Path2D.allocations = (Path2D.allocations || 0) + 1;
+  }
+}
+Path2D.allocations = 0;
 const resizeObservers = [];
 class ResizeObserver {
   constructor(cb) { this.cb = cb; resizeObservers.push(this); }
@@ -37,6 +43,10 @@ function createMockCtx() {
     fillRect(x, y, w, h) { ops.push({ op: 'fillRect', x: state.tx + x * state.sx, y: state.ty + y * state.sy, w: w * state.sx, h: h * state.sy, fillStyle: state.fillStyle }); },
     strokeRect(x, y, w, h) { ops.push({ op: 'strokeRect', x: state.tx + x * state.sx, y: state.ty + y * state.sy, w: w * state.sx, h: h * state.sy, strokeStyle: state.strokeStyle, lineDash: state.lineDash.slice() }); },
     createRadialGradient() { return { addColorStop() {} }; },
+    createPattern(source, repeat) {
+      const pat = { __pattern: true, source, repeat, matrix: null, setTransform(m) { this.matrix = { ...m }; } };
+      return pat;
+    },
     save() { stack.push({ ...state, lineDash: state.lineDash.slice() }); },
     restore() { if (stack.length) state = stack.pop(); },
     translate(x, y) { state.tx += x * state.sx; state.ty += y * state.sy; ops.push({ op: 'translate', x: state.tx, y: state.ty }); },
@@ -1416,4 +1426,368 @@ class ReplayTheaterTests(unittest.TestCase):
             picker.dispatchEvent({ type: 'change' });
             assert.match(envRepl.ensure('entity-detail').textContent, /Native structure #105.*superseded/);
             envRepl.dispose();
+        """)
+
+    def test_terrain_high_contrast_colors_elevation_patterns_and_labels_legacy_and_new(self):
+        self.run_viewer_js(r"""
+            const near = (a, b, tol = 0.2) => Math.abs(a - b) <= tol;
+            const playable100 = Array.from({ length: 100 }, (_, y) => [y, 0, 100]);
+
+            // 1. Legacy replay WITHOUT code 5 (Trees) and with classic legend ('2': 'Oasis', '8': 'Moat').
+            const legacyRec = {
+                schemaVersion: 3, matchId: 'terrain-legacy', map: 'Reedwater', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100, playableRows: playable100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                terrain: {
+                    legend: {
+                        '-1': 'Unobserved', '0': 'Open ground', '1': 'Blocked ground',
+                        '2': 'Oasis', '3': 'Stone', '4': 'Iron',
+                        '6': 'Building footprint', '7': 'Masonry', '8': 'Moat',
+                    },
+                    runs: [
+                        [100, 10, 0, 100, 0, 8, 0],  // Open ground
+                        [100, 20, 0, 100, 1, 8, 0],  // Blocked ground (cliffs)
+                        [100, 30, 0, 100, 2, 8, 0],  // Oasis -> Fertile farmland (oasis)
+                        [100, 40, 0, 100, 3, 8, 0],  // Stone
+                        [100, 50, 0, 100, 4, 8, 0],  // Iron
+                        [100, 60, 0, 100, 8, 8, 0],  // Moat
+                    ],
+                },
+                frames: [{ tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], troops: [] }],
+            };
+            const envLeg = createViewerEnv([legacyRec]);
+            const baseFillAtRow = (env, y) => {
+                const pt = env.tilePoint(0, y);
+                const matches = env.ctx.ops.filter(o => o.op === 'fillRect' && typeof o.fillStyle === 'string' &&
+                    o.fillStyle.startsWith('#') && near(o.y + o.h / 2, pt.py, 1.5) && o.w > 200);
+                return matches.length ? matches.at(-1).fillStyle : null;
+            };
+            const legacyColors = {
+                open: baseFillAtRow(envLeg, 10),
+                cliff: baseFillAtRow(envLeg, 20),
+                fertile: baseFillAtRow(envLeg, 30),
+                stone: baseFillAtRow(envLeg, 40),
+                iron: baseFillAtRow(envLeg, 50),
+                moat: baseFillAtRow(envLeg, 60),
+            };
+            for (const [k, v] of Object.entries(legacyColors)) {
+                assert.ok(v, 'legacy terrain row must paint a hex color for ' + k);
+            }
+            assert.equal(new Set(Object.values(legacyColors)).size, 6,
+                'open, cliff, fertile, stone, iron, and moat must all have distinct colors: ' + JSON.stringify(legacyColors));
+
+            // Tooltips and tile inspector must clearly label Fertile farmland (oasis), Stone, Iron, Dug moat, Cliffs.
+            const hover = (env, tx, ty) => {
+                const pt = env.tilePoint(tx, ty);
+                env.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            };
+            const click = (env, tx, ty) => {
+                const pt = env.tilePoint(tx, ty);
+                env.canvas.dispatchEvent({ type: 'click', clientX: pt.clientX, clientY: pt.clientY });
+            };
+            hover(envLeg, 50, 30);
+            assert.match(envLeg.tip.textContent, /Fertile farmland \(oasis\)/);
+            click(envLeg, 50, 30);
+            assert.match(envLeg.ensure('tile-state').textContent, /Fertile farmland \(oasis\)/);
+
+            hover(envLeg, 50, 40);
+            assert.match(envLeg.tip.textContent, /Stone/i);
+            hover(envLeg, 50, 50);
+            assert.match(envLeg.tip.textContent, /Iron/i);
+            hover(envLeg, 50, 60);
+            assert.match(envLeg.tip.textContent, /Dug moat/i);
+            click(envLeg, 50, 60);
+            assert.match(envLeg.ensure('tile-state').textContent, /Observed moat/);
+            hover(envLeg, 50, 20);
+            assert.match(envLeg.tip.textContent, /cliffs/i);
+
+            // Terrain key renders expected items (without Pitch) and toggles cleanly via #toggle-terrain-key.
+            const terrainKey = envLeg.ensure('terrain-key');
+            const swatchKinds = terrainKey.children.map(el => el.dataset.terrain);
+            assert.deepEqual(swatchKinds, ['fertile', 'stone', 'iron', 'trees', 'water', 'moat', 'cliff']);
+            const fertileSwatchText = terrainKey.children[0].children.map(c => c.textContent).join('');
+            assert.match(fertileSwatchText, /Fertile farmland \(oasis\)/);
+            const toggleBtn = envLeg.ensure('toggle-terrain-key');
+            assert.equal(terrainKey.hidden, false);
+            toggleBtn.click();
+            assert.equal(terrainKey.hidden, true);
+            assert.equal(toggleBtn.attributes['aria-pressed'], 'false');
+            toggleBtn.click();
+            assert.equal(terrainKey.hidden, false);
+            assert.equal(toggleBtn.attributes['aria-pressed'], 'true');
+            envLeg.dispose();
+
+            // 2. New replay WITH code 5 (Trees/Forest), Natural Water vs Dug Moat, Pitch, and multi-elevation cliffs.
+            const newRec = {
+                schemaVersion: 3, matchId: 'terrain-new', map: 'Highlands', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100, playableRows: playable100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                terrain: {
+                    legend: {
+                        '-1': 'Unobserved', '0': 'Open ground', '1': 'Blocked ground',
+                        '2': 'Oasis', '3': 'Stone', '4': 'Iron', '5': 'Trees',
+                        '6': 'Building footprint', '7': 'Masonry', '8': 'Moat',
+                        '9': 'River water', '10': 'Pitch',
+                    },
+                    runs: [
+                        [100, 10, 0, 100, 0, 8, 0],    // Open lowland
+                        [100, 15, 0, 100, 1, 8, 0],    // Low cliff
+                        [100, 20, 0, 100, 1, 128, 0],  // High plateau cliff
+                        [100, 30, 0, 100, 2, 8, 0],    // Fertile farmland (oasis)
+                        [100, 40, 0, 100, 3, 24, 0],   // Stone
+                        [100, 50, 0, 100, 4, 24, 0],   // Iron
+                        [100, 60, 0, 100, 5, 8, 0],    // Trees / forest
+                        [100, 70, 0, 100, 9, 0, 0],    // Natural river water
+                        [100, 80, 0, 100, 8, 8, 0],    // Dug moat
+                        [100, 90, 0, 100, 10, 8, 0],   // Pitch
+                    ],
+                },
+                frames: [{ tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], troops: [] }],
+            };
+            const envNew = createViewerEnv([newRec]);
+            const newColors = {
+                open: baseFillAtRow(envNew, 10),
+                cliffLow: baseFillAtRow(envNew, 15),
+                cliffHigh: baseFillAtRow(envNew, 20),
+                fertile: baseFillAtRow(envNew, 30),
+                stone: baseFillAtRow(envNew, 40),
+                iron: baseFillAtRow(envNew, 50),
+                trees: baseFillAtRow(envNew, 60),
+                water: baseFillAtRow(envNew, 70),
+                moat: baseFillAtRow(envNew, 80),
+                pitch: baseFillAtRow(envNew, 90),
+            };
+            assert.equal(new Set(Object.values(newColors)).size, 10,
+                'all 10 terrain/elevation states (including low vs high cliffs, trees, natural water vs dug moat, pitch) must render distinct colors: ' + JSON.stringify(newColors));
+            assert.notEqual(newColors.water, newColors.moat, 'natural water and dug moat must have distinct colors');
+            assert.notEqual(newColors.fertile, newColors.trees, 'fertile farmland and trees/forest must have distinct colors');
+            assert.notEqual(newColors.cliffLow, newColors.cliffHigh, 'cliff height r[5] must modulate cliff elevation shading');
+
+            // Zoomed-in scale (~5.58 >= 2.5) must overlay world-locked CanvasPattern textures on resource/terrain rows.
+            const patternOps = envNew.ctx.ops.filter(o => o.op === 'fillRect' && o.fillStyle && o.fillStyle.__pattern);
+            assert.ok(patternOps.length >= 8, 'zoomed-in view should overlay canvas textures on terrain/resource runs');
+            const distinctPatterns = new Set(patternOps.map(o => o.fillStyle));
+            assert.ok(distinctPatterns.size >= 8, 'each patterned terrain kind should bind its own pre-allocated CanvasPattern');
+            assert.ok(patternOps.every(o => o.fillStyle.matrix && o.fillStyle.matrix.a > 0),
+                'patterns should update world-locked transform matrix');
+
+            // Hover & click labels for Trees, River water, Dug moat, Pitch.
+            hover(envNew, 50, 60);
+            assert.match(envNew.tip.textContent, /Trees \/ forest/);
+            hover(envNew, 50, 70);
+            assert.match(envNew.tip.textContent, /River water/);
+            click(envNew, 50, 70);
+            assert.match(envNew.ensure('tile-state').textContent, /Observed water/);
+            hover(envNew, 50, 80);
+            assert.match(envNew.tip.textContent, /Dug moat/);
+            click(envNew, 50, 80);
+            assert.match(envNew.ensure('tile-state').textContent, /Observed moat/);
+            hover(envNew, 50, 90);
+            assert.match(envNew.tip.textContent, /Pitch/);
+            click(envNew, 50, 90);
+            assert.match(envNew.ensure('tile-state').textContent, /Observed pitch/);
+
+            // Terrain key dynamically includes Pitch when present in replay.
+            assert.ok(envNew.ensure('terrain-key').children.some(el => el.dataset.terrain === 'pitch'),
+                'terrain key should include Pitch when replay contains pitch terrain');
+            envNew.dispose();
+
+            // 2B. Custom terrain codes classified purely by legend regex (/fertile|farm/i, /stone/i, /iron/i, /forest|timber/i, /ford|lake/i, /pitch/i).
+            const customRec = {
+                schemaVersion: 3, matchId: 'terrain-custom', map: 'Custom', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100, playableRows: playable100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                terrain: {
+                    legend: {
+                        '11': 'Fertile valley', '12': 'Limestone outcrop', '13': 'Iron vein',
+                        '14': 'Pine timber', '15': 'River ford', '16': 'Tar pitch',
+                    },
+                    runs: [
+                        [100, 15, 0, 100, 11, 8, 0],
+                        [100, 25, 0, 100, 12, 8, 0],
+                        [100, 35, 0, 100, 13, 8, 0],
+                        [100, 45, 0, 100, 14, 8, 0],
+                        [100, 55, 0, 100, 15, 8, 0],
+                        [100, 65, 0, 100, 16, 8, 0],
+                    ],
+                },
+                frames: [{ tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], troops: [] }],
+            };
+            const envCustom = createViewerEnv([customRec]);
+            const customColors = [15, 25, 35, 45, 55, 65].map(y => baseFillAtRow(envCustom, y));
+            assert.equal(new Set(customColors).size, 6,
+                'custom terrain codes matched by legend regex must render 6 distinct colors: ' + JSON.stringify(customColors));
+            assert.equal(customColors[0], newColors.fertile);
+            assert.equal(customColors[1], newColors.stone);
+            assert.equal(customColors[2], newColors.iron);
+            assert.equal(customColors[3], newColors.trees);
+            assert.equal(customColors[4], newColors.water);
+            assert.equal(customColors[5], newColors.pitch);
+            envCustom.dispose();
+
+            // 3. Large zoomed-out map (800x800, scale < 2.5) skips heavy pattern overlay for 60 FPS performance.
+            const largeRec = {
+                schemaVersion: 3, matchId: 'terrain-large', map: 'Huge', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 800, height: 800, loadedSize: 800 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                terrain: {
+                    legend: { '2': 'Oasis', '3': 'Stone', '4': 'Iron', '5': 'Trees' },
+                    runs: [
+                        [100, 380, 300, 500, 2, 8, 0],
+                        [100, 390, 300, 500, 3, 8, 0],
+                        [100, 400, 300, 500, 4, 8, 0],
+                        [100, 410, 300, 500, 5, 8, 0],
+                    ],
+                },
+                frames: [{ tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], troops: [] }],
+            };
+            const envLarge = createViewerEnv([largeRec]);
+            const zoomedOutPatterns = envLarge.ctx.ops.filter(o => o.op === 'fillRect' && o.fillStyle && o.fillStyle.__pattern);
+            assert.equal(zoomedOutPatterns.length, 0, 'zoomed-out full map (scale < 2.5) should skip pattern pass for 60 FPS');
+            // Zoom in 4x (scale ~2.8 >= 2.5) activates patterns seamlessly.
+            envLarge.ensure('zoom-in').click();
+            envLarge.ensure('zoom-in').click();
+            const zoomedInPatterns = envLarge.ctx.ops.filter(o => o.op === 'fillRect' && o.fillStyle && o.fillStyle.__pattern);
+            assert.ok(zoomedInPatterns.length >= 4, 'zooming in above threshold should enable terrain patterns');
+            envLarge.dispose();
+        """)
+
+    def test_distinct_building_icons_across_categories_and_building_key(self):
+        self.run_viewer_js(r"""
+            const near = (a, b, tol = 0.08) => Math.abs(a - b) <= tol;
+            // Major building categories across Core/Storage, Housing/Civic, Resource Extraction,
+            // Food/Farming, Workshops, Military/Siege, plus fallback unknown kind.
+            const specs = [
+                // [kind, name, w, h, x, y]
+                [41, 'Keep', 7, 7, 4, 4],
+                [10, 'Stockpile', 2, 2, 16, 4],
+                [19, 'Granary', 4, 4, 24, 4],
+                [11, 'Armoury', 4, 4, 34, 4],
+                [26, 'Market', 5, 5, 44, 4],
+                [1,  'Hovel', 4, 4, 54, 4],
+                [22, 'Inn', 5, 5, 64, 4],
+                [36, 'Church', 6, 6, 74, 4],
+                [23, 'Healer', 6, 6, 86, 4],
+                [27, 'Well', 3, 3, 4, 20],
+                [20, 'Quarry', 6, 6, 14, 20],
+                [4,  'Ox tether', 2, 2, 26, 20],
+                [5,  'Iron mine', 4, 4, 34, 20],
+                [3,  'Woodcutter', 3, 3, 44, 20],
+                [6,  'Pitch digger', 4, 4, 54, 20],
+                [7,  'Hunter', 3, 3, 64, 20],
+                [32, 'Orchard', 3, 3, 74, 20],
+                [30, 'Wheat farm', 3, 3, 84, 20],
+                [33, 'Dairy farm', 3, 3, 4, 36],
+                [31, 'Hops farm', 3, 3, 14, 36],
+                [34, 'Mill', 3, 3, 24, 36],
+                [17, 'Bakery', 4, 4, 34, 36],
+                [12, 'Fletcher', 4, 4, 44, 36],
+                [13, 'Blacksmith', 4, 4, 54, 36],
+                [15, 'Armourer', 4, 4, 64, 36],
+                [14, 'Poleturner', 4, 4, 74, 36],
+                [16, 'Tanner', 4, 4, 84, 36],
+                [18, 'Brewer', 4, 4, 4, 52],
+                [9,  'Barracks', 5, 5, 14, 52],
+                [8,  'Mercenary post', 5, 5, 24, 52],
+                [24, 'Engineers guild', 5, 5, 34, 52],
+                [25, 'Tunnellers guild', 5, 5, 44, 52],
+                [80, 'Catapult tent', 3, 3, 54, 52],
+                [35, 'Stables', 6, 6, 64, 52],
+                [45, 'Gatehouse', 7, 7, 76, 52],
+                [49, 'Drawbridge', 5, 5, 88, 52],
+                [999, 'Unknown structure', 1, 1, 4, 70],
+            ];
+            // Also include Bedouin stockade (108) which should share Mercenary post's crescent pavilion icon,
+            // and a planned Quarry at (20, 70).
+            const bedouin = [108, 'Bedouin stockade', 5, 5, 14, 70];
+            const rec = {
+                schemaVersion: 3, matchId: 'building-icons', map: 'Citadel', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 101, nativeTick: 200,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                constructionChanges: [
+                    ...specs.map(([kind, , , , x, y]) => [1, 1, 'built', kind, x, y]),
+                    [1, 1, 'built', bedouin[0], bedouin[4], bedouin[5]],
+                    [1, 1, 'plan', 20, 30, 70],
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [...specs, bedouin].map(([kind, , , , x, y]) => [1, kind, x, y]), troops: [] },
+                    { tick: 101, nativeTick: 200, worldRecorded: true, buildings: [...specs, bedouin].map(([kind, , , , x, y]) => [1, kind, x, y]), troops: [] },
+                ],
+            };
+            const env = createViewerEnv([rec]);
+            const allocAfterMount = Path2D.allocations;
+            assert.ok(allocAfterMount >= 35, 'distinct Path2D icons must be pre-allocated at mount');
+
+            // Verify every building drew a fillPath centered on its full footprint, and all 37 archetypes are pairwise distinct!
+            const fills = env.ctx.ops.filter(o => o.op === 'fillPath');
+            const pathByKind = new Map();
+            const oldHousePath = 'M-5 0L0 -5L5 0H4V4H1V1H-1V4H-4V0Z';
+            const oldMilitaryPath = 'M-4 5V-6L6 -3L-2 0V5Z';
+            for (const [kind, name, w, h, x, y] of specs) {
+                const center = env.tilePoint(x + (w - 1) / 2, y + (h - 1) / 2);
+                const drawOp = fills.find(o => near(o.x, center.px) && near(o.y, center.py));
+                assert.ok(drawOp, name + ' (kind ' + kind + ') must draw a fillPath centered on its footprint');
+                assert.notEqual(drawOp.d, oldHousePath, name + ' must not collapse onto legacy generic housePath');
+                assert.notEqual(drawOp.d, oldMilitaryPath, name + ' must not collapse onto legacy generic militaryPath');
+                pathByKind.set(kind, drawOp.d);
+            }
+            const uniquePaths = new Set(pathByKind.values());
+            assert.equal(uniquePaths.size, specs.length,
+                'every major building category archetype must map to its own distinct Path2D vector silhouette');
+
+            // Bedouin stockade (108) uses the same crescent-pavilion silhouette as Mercenary post (8).
+            const bedCenter = env.tilePoint(bedouin[4] + 2, bedouin[5] + 2);
+            const bedOp = fills.find(o => near(o.x, bedCenter.px) && near(o.y, bedCenter.py));
+            assert.ok(bedOp && bedOp.d === pathByKind.get(8), 'Bedouin stockade should use the Mercenary/Bedouin pavilion icon');
+
+            // Planned Quarry at (30, 70) (6x6 -> center 32.5, 72.5) strokes the Quarry Path2D dashed!
+            const planQuarryCenter = env.tilePoint(32.5, 72.5);
+            const planOp = env.ctx.ops.find(o => o.op === 'strokePath' && near(o.x, planQuarryCenter.px) && near(o.y, planQuarryCenter.py));
+            assert.ok(planOp && planOp.d === pathByKind.get(20) && planOp.lineDash.length > 0,
+                'planned Quarry must draw a dashed stroke of the Quarry Path2D');
+
+            // Zero per-frame Path2D allocations across scrub/zoom/pan redraws!
+            const scrub = env.ensure('scrub');
+            scrub.value = '200';
+            scrub.dispatchEvent({ type: 'input' });
+            env.ensure('zoom-in').click();
+            env.ensure('zoom-out').click();
+            env.ensure('fit-map').click();
+            assert.equal(Path2D.allocations, allocAfterMount,
+                'drawing/scrubbing/zooming frames must allocate zero new Path2D objects');
+
+            // Building Icon Key renders organized categories and opens via #open-building-key.
+            const bKeyBody = env.ensure('building-key-body');
+            assert.equal(bKeyBody.children.length, 6, 'Building Icon Key should have 6 organized category groups');
+            const chips = bKeyBody.children.flatMap(group => group.children[1].children);
+            assert.ok(chips.length >= 34, 'Building Icon Key should list all major building icons (got ' + chips.length + ')');
+            assert.ok(chips.some(c => c.dataset.icon === 'granary'));
+            assert.ok(chips.some(c => c.dataset.icon === 'quarry'));
+            assert.ok(chips.some(c => c.dataset.icon === 'orchard'));
+            assert.ok(chips.some(c => c.dataset.icon === 'fletcher'));
+            assert.ok(chips.some(c => c.dataset.icon === 'barracks'));
+            env.ensure('open-building-key').click();
+            assert.equal(env.ensure('site').hidden, false);
+            assert.equal(env.ensure('building-key').open, true);
+
+            // Selecting different non-fortification buildings updates #site-art with distinct icon paths!
+            const clickTile = (tx, ty) => {
+                const pt = env.tilePoint(tx, ty);
+                env.canvas.dispatchEvent({ type: 'click', clientX: pt.clientX, clientY: pt.clientY });
+            };
+            clickTile(35, 37); // Bakery (kind 17)
+            const bakeryCanvas = env.ensure('site-art').children.find(c => c.tagName === 'CANVAS');
+            const bakeryArtPath = bakeryCanvas.getContext('2d').ops.find(o => o.op === 'fillPath')?.d;
+            assert.equal(bakeryArtPath, pathByKind.get(17), 'Site inspector schematic for Bakery must draw the Bakery vector icon');
+            clickTile(25, 37); // Mill (kind 34)
+            const millCanvas = env.ensure('site-art').children.find(c => c.tagName === 'CANVAS');
+            const millArtPath = millCanvas.getContext('2d').ops.find(o => o.op === 'fillPath')?.d;
+            assert.equal(millArtPath, pathByKind.get(34), 'Site inspector schematic for Mill must draw the Mill vector icon');
+            assert.notEqual(bakeryArtPath, millArtPath);
+            env.dispose();
         """)
