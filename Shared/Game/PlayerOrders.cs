@@ -73,6 +73,7 @@ namespace Crusader.Game
         private const int MaxRationLevel = 4;
         private const int MaxTaxRate = 11;
         private const int MaxMapMouseState = 3;
+        private static readonly HashSet<int> ValidMappers = BuildValidMappers();
 
         public readonly int LocalSeat;
         private readonly INativeOrderSink sink;
@@ -149,9 +150,23 @@ namespace Crusader.Game
             return weapon >= Enums.Goods.STORED_BOWS && weapon <= Enums.Goods.STORED_METAL_ARMOUR;
         }
 
+        private static HashSet<int> BuildValidMappers()
+        {
+            var mappers = new HashSet<int>();
+            foreach (Mapper value in Enum.GetValues(typeof(Mapper)))
+                if (value > Mapper.MAPPER_NULL && value < Mapper.END_OF_MAPPERS)
+                    mappers.Add((int)value);
+            return mappers;
+        }
+
+        public static bool IsValidMapper(Mapper mapper)
+        {
+            return ValidMappers.Contains((int)mapper);
+        }
+
         private static void CheckMapper(Mapper mapper)
         {
-            if (mapper <= Mapper.MAPPER_NULL || mapper >= Mapper.END_OF_MAPPERS)
+            if (!IsValidMapper(mapper))
                 throw new ArgumentOutOfRangeException("mapper");
         }
 

@@ -383,10 +383,10 @@ public sealed unsafe partial class Captain
             }
             if(phase==4) {
                 siegeMapper=playerOrders.RequestSiegeBuild(siegeBuild);
-                if(siegeMapper<=0) {
+                if(!PlayerOrders.IsValidMapper((Enums.eMappers)siegeMapper)) {
                     if(siegeBuild==Enums.GameActionCommand.EngBuild_Catapult || siegeBuild==Enums.GameActionCommand.EngBuild_Trebuchet)
                         Log(tick,"Native siege build command unavailable after crew selection; waiting before retry.");
-                    siegeCrew=null;MouseX=MouseY=-1;return true;
+                    siegeMapper=0;siegeCrew=null;siegeRecharge=false;MouseX=MouseY=-1;return true;
                 }
                 MouseX=siegeX; MouseY=siegeY;
             }
@@ -395,7 +395,7 @@ public sealed unsafe partial class Captain
                 playerOrders.BeginMapTool((Enums.eMappers)siegeMapper);
             }
             if(phase>=8 && phase<=10) playerOrders.StepMapTool((Enums.eMappers)siegeMapper,siegeX,siegeY,phase-7);
-            if(phase>=13) {siegeCrew=null;siegeRecharge=false; MouseX=MouseY=-1;}
+            if(phase>=13) {siegeMapper=0;siegeCrew=null;siegeRecharge=false; MouseX=MouseY=-1;}
         }
         return true;
     }
