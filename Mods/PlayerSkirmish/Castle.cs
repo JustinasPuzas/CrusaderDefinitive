@@ -554,10 +554,43 @@ public sealed unsafe partial class Captain
         }
         return false;
     }
+    private void FinalizePerimeterEnclosure(int tick, List<Building> buildings)
+    {
+        if (shared == null || curtain == null || drawing != null) return;
+        var read = layerTerrain ?? Terrain;
+        bool complete = shared.IsClosed(buildings, read);
+        if (complete && !enclosed) {
+            var friendlyForts = buildings.Where(b => shared.Keeps.Any(k => k.Owner == b.Owner) &&
+                (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))).ToDictionary(b => b.Id, b => b.Owner);
+            var contributions = new Dictionary<int, int>();
+            foreach (var wallSite in curtain.Where(p => p.Mapper == WallMapper && !p.TowerAccess)) {
+                var tile = read(wallSite.X, wallSite.Y);
+                int owner = 0;
+                if (!friendlyForts.TryGetValue(tile.structure_layer, out owner) && StandingWall(tile))
+                    owner = tile.wall_owner_layer + 1;
+                if (owner != 0 && shared.Keeps.Any(k => k.Owner == owner)) {
+                    contributions[owner] = Count(contributions, owner) + 1;
+                    ObserveLayerSite(wallSite);
+                    wallSite.Confirmed = true;
+                } else if (TeamEnclosure.NaturalBarrier(tile)) {
+                    wallSite.Confirmed = true;
+                } else {
+                    wallSite.Confirmed = false;
+                    wallSite.Next = tick;
+                    complete = false;
+                }
+            }
+            if (complete) Log(tick, "Assigned perimeter complete around " + shared.Keeps.Count + " keeps. Standing perimeter tiles by seat: " +
+                String.Join(", ", contributions.OrderBy(pair => pair.Key).Select(pair => pair.Key + "=" + pair.Value)) + ".");
+        }
+        enclosed = complete;
+    }
+
     private bool BuildCurtain(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings,bool immediateOnly)
     {
         if (tick<600 || tick<nextCurtainBuild || drawing!=null || Count(counts,Market)==0 && !NeedsLayerRepair(buildings)) return false;
         EnsureEarlyFiringPost(tick,own);
+        FinalizePerimeterEnclosure(tick,buildings);
         var friendlyForts=shared==null ? null : buildings.Where(b=>shared.Keeps.Any(k=>k.Owner==b.Owner) &&
             (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))).ToDictionary(b=>b.Id,b=>b.Owner);
         if(shared!=null && !enclosed && tick%6000==0) {
@@ -677,26 +710,7 @@ public sealed unsafe partial class Captain
                 return true;
             }
         }
-        bool complete=shared!=null && shared.IsClosed(buildings,read);
-        if(complete && !enclosed) {
-            var contributions=new Dictionary<int,int>();
-            foreach(var wallSite in curtain.Where(p=>p.Mapper==WallMapper && !p.TowerAccess)) {
-                var tile=read(wallSite.X,wallSite.Y);
-                int owner;
-                if(!friendlyForts.TryGetValue(tile.structure_layer,out owner) && StandingWall(tile))
-                    owner=tile.wall_owner_layer+1;
-                if(owner!=0 && shared.Keeps.Any(k=>k.Owner==owner))
-                    contributions[owner]=Count(contributions,owner)+1;
-                else {
-                    wallSite.Confirmed=false;
-                    wallSite.Next=tick;
-                    complete=false;
-                }
-            }
-            if(complete) Log(tick,"Assigned perimeter complete around "+shared.Keeps.Count+" keeps. Standing perimeter tiles by seat: "+
-                String.Join(", ",contributions.OrderBy(pair=>pair.Key).Select(pair=>pair.Key+"="+pair.Value))+".");
-        }
-        enclosed=complete;
+        FinalizePerimeterEnclosure(tick,buildings);
         nextCurtainBuild=tick+60;
         return false;
     }

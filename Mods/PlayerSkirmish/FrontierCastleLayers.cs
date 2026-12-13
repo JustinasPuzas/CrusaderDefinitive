@@ -61,11 +61,12 @@ public sealed unsafe partial class Captain {
         }
     }
     private bool LayerRepairSite(Site site) {return layerObservedSites.Contains(LayerSiteKey(site));}
-    private bool NeedsLayerRepair(List<Building> buildings) {return frontierName!=null && (previousPerimeters.Any(p=>!p.LayerSealed(buildings,Terrain)) || shared!=null && !shared.LayerSealed(buildings,Terrain));}
+    private bool NeedsLayerRepair(List<Building> buildings) {var read=layerTerrain ?? Terrain;return frontierName!=null && (previousPerimeters.Any(p=>!p.LayerSealed(buildings,read)) || shared!=null && !shared.LayerSealed(buildings,read));}
     private void ReconcileLayerSites(int tick,List<Building> buildings) {
         if(frontierName==null || shared==null || drawing!=null || frontierThreat>0)return;
+        var read=layerTerrain ?? Terrain;
         foreach(var site in curtain.Where(p=>p.Mapper==WallMapper || IsStoneGateMapper(p.Mapper))) {
-            var t=Terrain(site.X,site.Y);
+            var t=read(site.X,site.Y);
             if(StandingWall(t) || buildings.Any(b=>b.Id==t.structure_layer && (b.Owner==seat || alliedLords.Contains(b.Owner)) && (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))))ObserveLayerSite(site);
         }
         foreach(var failed in curtain.Where(s=>CastleTowerMapper(s.Mapper) && s.Tries>=6 && !buildings.Any(b=>b.Owner==seat && b.Type==TowerStructureForMapper(s.Mapper) && SupportDistance(b.X,b.Y,s.X,s.Y)<=3)).ToArray()) {
@@ -430,22 +431,22 @@ public sealed unsafe partial class Captain {
             return wideRoutes;
         };
         if(localRoutes==null && getWideRoutes()==null)return false;
-        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,bool,int,int[],bool> pick=(pool,routesFilter,checkElevation,resRadius,chosen)=>{
+        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,bool,int,int,bool,int[],bool> pick=(pool,routesFilter,checkElevation,envRadius,resRadius,flat6x6,chosen)=>{
             if(routesFilter==null || routesFilter.Count==0)return false;
             foreach(var slot in pool) {
                 int sx=slot.X,sy=slot.Y;
                 if(!GameWorld.ContainsCoordinate(sx,sy) || IsLayerSiteRejected(name,sx,sy))continue;
                 if(externalCooldownUntil!=null && externalCooldownUntil(sx,sy)>0)continue;
+                if(!ServiceFootprintTouchesRoute(sx,sy,routesFilter))continue;
+                if(checkElevation && home!=null && Math.Abs(cachedRead(sx,sy).default_height_layer-keepHeight)>16)continue;
                 if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
                 if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
                 if(Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy) || FrontierMineralReserved(plan.Type,sx,sy))continue;
                 if(home!=null && !WithinKeepEstate(home,buildings,sx,sy))continue;
                 if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
-                if(!ServiceFootprintTouchesRoute(sx,sy,routesFilter))continue;
-                if(checkElevation && home!=null && Math.Abs(cachedRead(sx,sy).default_height_layer-keepHeight)>16)continue;
                 string reason;
-                if(!CastleServicePolicy.ClearCursor(sx,sy,cachedRead,exteriorReserved,resRadius,out reason))continue;
-                if(!CastleServicePolicy.FlatServiceFootprint(sx,sy,cachedRead))continue;
+                if(!CastleServicePolicy.ClearCursor(sx,sy,cachedRead,exteriorReserved,envRadius,resRadius,out reason))continue;
+                if(!(flat6x6 ? CastleServicePolicy.FlatServiceFootprint(sx,sy,cachedRead,-3,2) : CastleServicePolicy.FlatServiceFootprint(sx,sy,cachedRead)))continue;
                 string estateWhy;
                 if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,cachedRead(sx,sy),out estateWhy))continue;
                 if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
@@ -455,6 +456,7 @@ public sealed unsafe partial class Captain {
             return false;
         };
         int[] chosenOut=new int[2];
+        bool isBarracks=plan.Type==StoneBarracks;
         // Priority 1: protected Tier 2 interior (outside the exhausted InnerLayer).
         // Tier 2 Capacity packs 7x7 pads between the inner and outer +/-3 wall reservations,
         // so match Capacity's 3-tile reservation clearance while keeping full 9x9 structure clearance.
@@ -475,13 +477,18 @@ public sealed unsafe partial class Captain {
             for(int d=12;d<=64;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
                 if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)
                     addT2(new TeamEnclosure.CapacitySite{X=home.X+dx,Y=home.Y+dy,Purpose="tier2 service fallback",Size=6});
-            if(pick(tier2Pool,localRoutes,true,3,chosenOut) ||
-                pick(tier2Pool,getWideRoutes(),true,3,chosenOut)) {
+            if(pick(tier2Pool,localRoutes,true,4,3,false,chosenOut) ||
+                pick(tier2Pool,getWideRoutes(),true,4,3,false,chosenOut) ||
+                pick(tier2Pool,localRoutes,false,4,3,false,chosenOut) ||
+                pick(tier2Pool,getWideRoutes(),false,4,3,false,chosenOut)) {
                 x=chosenOut[0];y=chosenOut[1];
                 return true;
             }
         }
         // Priority 2: validated keep-approach exterior site with a verified keep ground route.
+        // Scan fast stride-4 rings around keep first, then dense stride-2 rings around owned services
+        // (Mill/Bakery/Granary/Market/Stockpile/Armoury/Post) and keep, relaxing keep-elevation delta
+        // and compact 7x7 envelope when ridge/terraced maps (e.g. Bow Ridge) exhaust roomy same-height pads.
         var exteriorPool=new List<TeamEnclosure.CapacitySite>();
         var seenExt=new HashSet<int>();
         Action<int,int> addExt=(px,py)=>{
@@ -491,12 +498,50 @@ public sealed unsafe partial class Captain {
         };
         for(int d=8;d<=68;d+=4)for(int dx=-d;dx<=d;dx+=4)for(int dy=-d;dy<=d;dy+=4)
             if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addExt(home.X+dx,home.Y+dy);
-        for(int d=10;d<=34;d+=4)for(int dx=-d;dx<=d;dx+=4)for(int dy=-d;dy<=d;dy+=4)
+        for(int d=10;d<=50;d+=4)for(int dx=-d;dx<=d;dx+=4)for(int dy=-d;dy<=d;dy+=4)
             if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addExt(home.X+dx,home.Y+dy);
-        if(pick(exteriorPool,localRoutes,true,4,chosenOut) ||
-            pick(exteriorPool,getWideRoutes(),true,4,chosenOut)) {
+        var serviceAnchors=own.Where(b=>b.Type==Granary || b.Type==Market || b.Type==Stockpile ||
+            b.Type==Mill || b.Type==Bakery || b.Type==Armoury || b.Type==MercenaryPost)
+            .OrderBy(b=>SupportDistance(home.X,home.Y,b.X,b.Y)).Take(12).ToList();
+        foreach(var anchor in serviceAnchors) {
+            for(int d=6;d<=28;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
+                if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d && SupportDistance(home.X,home.Y,anchor.X+dx,anchor.Y+dy)<=68)
+                    addExt(anchor.X+dx,anchor.Y+dy);
+        }
+        for(int d=8;d<=68;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
+            if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addExt(home.X+dx,home.Y+dy);
+        if(pick(exteriorPool,localRoutes,true,4,4,isBarracks,chosenOut) ||
+            pick(exteriorPool,getWideRoutes(),true,4,4,isBarracks,chosenOut) ||
+            pick(exteriorPool,localRoutes,false,4,4,isBarracks,chosenOut) ||
+            pick(exteriorPool,getWideRoutes(),false,4,4,isBarracks,chosenOut) ||
+            pick(exteriorPool,localRoutes,false,3,3,isBarracks,chosenOut) ||
+            pick(exteriorPool,getWideRoutes(),false,3,3,isBarracks,chosenOut)) {
             x=chosenOut[0];y=chosenOut[1];
             return true;
+        }
+        if(isBarracks) {
+            var barracksPool=new List<TeamEnclosure.CapacitySite>();
+            Action<int,int> addDense=(px,py)=>{
+                if(GameWorld.ContainsCoordinate(px,py) && !region.ContainsInterior(px,py,4) &&
+                    SupportDistance(home.X,home.Y,px,py)<=68 &&
+                    seenExt.Add(px*GameWorld.NativeWidth+py))
+                    barracksPool.Add(new TeamEnclosure.CapacitySite{X=px,Y=py,Purpose="barracks dense fallback",Size=6});
+            };
+            foreach(var anchor in serviceAnchors) {
+                for(int d=5;d<=18;d++)for(int dx=-d;dx<=d;dx++)for(int dy=-d;dy<=d;dy++)
+                    if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(anchor.X+dx,anchor.Y+dy);
+                for(int d=20;d<=32;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
+                    if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(anchor.X+dx,anchor.Y+dy);
+            }
+            for(int d=8;d<=44;d++)for(int dx=-d;dx<=d;dx++)for(int dy=-d;dy<=d;dy++)
+                if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(home.X+dx,home.Y+dy);
+            if(pick(barracksPool,localRoutes,false,3,3,true,chosenOut) ||
+                pick(barracksPool,getWideRoutes(),false,3,3,true,chosenOut) ||
+                pick(exteriorPool,getWideRoutes(),false,3,3,false,chosenOut) ||
+                pick(barracksPool,getWideRoutes(),false,3,3,false,chosenOut)) {
+                x=chosenOut[0];y=chosenOut[1];
+                return true;
+            }
         }
         return false;
     }
