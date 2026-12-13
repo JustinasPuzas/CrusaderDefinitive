@@ -1315,7 +1315,7 @@ function collectHotspotSources(){
     dedup.add(sig);
     staticRecords.push({tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:rx,y:ry,tileX:Math.round(rx),tileY:Math.round(ry),state,reason,count,anchoredToKeep,locationNote,source:'event'});
   };
-  const pendingEstateOrders=new Map();
+  const pendingEstateOrders=new Map(),moatRefusals=[];
   for(const e of events){
     const msg=e.message || '';
     if(!msg || /^Castle service /i.test(msg))continue;
@@ -1348,7 +1348,12 @@ function collectHotspotSources(){
       continue;
     }
     m=/^Native moat plan refused at (\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
-    if(m){addRefusalEvent(e.tick,e.seat ?? recordingSeat,-1,'moat',+m[1],+m[2],'refused',m[3] || 'Native moat plan refused');continue;}
+    if(m){
+      const owner=e.seat ?? recordingSeat,rx=+m[1],ry=+m[2];
+      addRefusalEvent(e.tick,owner,-1,'moat',rx,ry,'refused',m[3] || 'Native moat plan refused');
+      moatRefusals.push({tick:e.tick,owner,x:rx,y:ry});
+      continue;
+    }
     m=/constrained tower site refused\s+([a-z]+|\d+)\s+funded\s+attempts?\s+at\s+(\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
     if(m){addTowerRefusal(e.tick,e.seat ?? recordingSeat,m[1],+m[2],+m[3],(m[4] || '').trim());continue;}
     m=/^Estate seat (\d+)\s+deferred\s+([a-z][a-z0-9 _-]*?)\s+at\s+(\d+)\s*,\s*(\d+)[,:;]\s*(.+)/i.exec(msg);
@@ -1359,7 +1364,47 @@ function collectHotspotSources(){
     const m=/constrained tower site refused\s+([a-z]+|\d+)\s+funded\s+attempts?\s+at\s+(\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
     if(m)addTowerRefusal(lc.tick,lc.seat ?? recordingSeat,m[1],+m[2],+m[3],(m[4] || '').trim());
   }
-  for(const c of cancelPool)if(!c.subsumed)staticRecords.push(c);
+  const tileCancelBuckets=new Map();
+  for(const c of cancelPool){
+    if(c.subsumed)continue;
+    if(c.kind<0){
+      const bk=c.owner+'|'+c.kind+'|'+c.tick;
+      let list=tileCancelBuckets.get(bk);if(!list){list=[];tileCancelBuckets.set(bk,list);}
+      list.push(c);
+    }else{
+      staticRecords.push(c);
+    }
+  }
+  // Same-tick connected tile plans (3x3 moat patches, stair runs, wall segments) retire as one patch,
+  // and moat patches retiring after a recorded Native moat plan refused event are subsumed by that refusal.
+  for(const list of tileCancelBuckets.values()){
+    const byPos=new Map();
+    for(const item of list)byPos.set(item.tileX+','+item.tileY,item);
+    const seen=new Set();
+    for(const start of list){
+      const sk=start.tileX+','+start.tileY;
+      if(seen.has(sk))continue;
+      const comp=[],q=[start];seen.add(sk);
+      for(let qi=0;qi<q.length;qi++){
+        const cur=q[qi];comp.push(cur);
+        for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){
+          if(!dx && !dy)continue;
+          const nk=(cur.tileX+dx)+','+(cur.tileY+dy);
+          if(seen.has(nk))continue;
+          const nb=byPos.get(nk);
+          if(nb){seen.add(nk);q.push(nb);}
+        }
+      }
+      const first=comp[0];
+      if(first.kind===-1 && moatRefusals.some(r=>r.owner===first.owner && first.tick>=r.tick-150 && first.tick<=r.tick+3000 && comp.some(t=>Math.max(Math.abs(t.tileX-r.x),Math.abs(t.tileY-r.y))<=2))){
+        continue;
+      }
+      let sx=0,sy=0;
+      for(const t of comp){sx+=t.x;sy+=t.y;}
+      const cx=sx/comp.length,cy=sy/comp.length;
+      staticRecords.push({...first,x:cx,y:cy,tileX:Math.round(cx),tileY:Math.round(cy),count:1});
+    }
+  }
   staticRecords.sort(byTick);
   hotspotSources={staticRecords,plannedStructureSites};
   return hotspotSources;
@@ -1454,7 +1499,9 @@ function resolveMountedArtillery(frame){
     const st=constructionAt(site,frame.tick);
     if(!st.built)continue;
     const c=siteCenter(site,frame.tick,st);
-    towers.push({site,b:c.bounds,cx:c.x,cy:c.y});
+    const sinceTick=siteInstanceTick(site,frame.tick,st);
+    const id=terrainTicks.length?siteBuildingIdAt(site,frame.tick,st,sinceTick):0;
+    towers.push({site,b:c.bounds,cx:c.x,cy:c.y,sinceTick,id});
   }
   if(!towers.length)return {bySite,byUnit};
   towers.sort((a,b)=>a.site.key<b.site.key?-1:a.site.key>b.site.key?1:0);
@@ -1470,14 +1517,13 @@ function resolveMountedArtillery(frame){
       }
       continue;
     }
-    if(terrainTicks.length){
-      const land=terrainAt(terrainRows,ux,uy,frame.tick);
-      if(land && land[4]>=0 && land[6]===0)continue;
-    }
+    const land=terrainTicks.length?terrainAt(terrainRows,ux,uy,frame.tick):null;
+    const survey=land && land[4]>=0?Math.max(land[0],terrainAt(coverageRows,ux,uy,frame.tick)?.[0]??-1):-1;
     let best=null,bestDist=Infinity;
     for(const t of towers){
       if(t.site.owner!==u[0])continue;
       if(ux<t.b.minX || ux>t.b.maxX || uy<t.b.minY || uy>t.b.maxY)continue;
+      if(survey>=t.sinceTick && (land[6]===0 || (t.id>0 && land[6]!==t.id)))continue;
       const d=Math.hypot(ux-t.cx,uy-t.cy);
       if(d<bestDist){best=t;bestDist=d;}
     }
@@ -1520,9 +1566,12 @@ function unitRangeInfo(unit){
 function rangeKeyForTarget(target,f,mounted=null){
   if(!target)return null;
   const m=mounted || resolveMountedArtillery(f);
+  if(target.unit){
+    const mountKey=m.byUnit.get(target.unit);
+    if(mountKey)return 'site:'+mountKey;
+    if(UNIT_ARTILLERY_RANGES.has(target.unit[1]))return unitRangeKey(target.unit);
+  }
   const siteInfo=target.site?siteRangeInfo(target.site,f.tick,f,true,m):null;
-  if(siteInfo && target.unit && m.byUnit.get(target.unit)===target.site.key)return siteInfo.key;
-  if(target.unit && UNIT_ARTILLERY_RANGES.has(target.unit[1]))return unitRangeKey(target.unit);
   if(siteInfo)return siteInfo.key;
   return null;
 }
@@ -1537,8 +1586,9 @@ function drawRangeRings(f,X,Y,scale){
   }
   if(hoveredRangeKey){
     focusedKeys.add(hoveredRangeKey);
-    if(hoveredRangeKey.startsWith('site:') && hoveredTarget?.site){
-      const info=siteRangeInfo(hoveredTarget.site,f.tick,f,true,mounted);
+    if(hoveredRangeKey.startsWith('site:')){
+      const hs=sites.get(hoveredRangeKey.slice(5)) || hoveredTarget?.site;
+      const info=hs?siteRangeInfo(hs,f.tick,f,true,mounted):null;
       if(info)entries.set(info.key,info);
     }else if(hoveredRangeKey.startsWith('unit:') && hoveredTarget?.unit){
       const info=unitRangeInfo(hoveredTarget.unit);
@@ -1556,7 +1606,11 @@ function drawRangeRings(f,X,Y,scale){
     const live=(f.troops || []).find(u=>u[0]===selectedUnitRef.owner && (selectedUnitRef.id!=null?u[4]===selectedUnitRef.id:u[1]===selectedUnitRef.type && u[2]===selectedUnitRef.x && u[3]===selectedUnitRef.y));
     if(live && ownerAllowed(live[0]) && unitAllowed(live[1])){
       const mountKey=mounted.byUnit.get(live);
-      if(!(mountKey && entries.has('site:'+mountKey))){
+      if(mountKey){
+        const ms=sites.get(mountKey);
+        const info=ms?siteRangeInfo(ms,f.tick,f,true,mounted):null;
+        if(info){focusedKeys.add(info.key);entries.set(info.key,info);}
+      }else{
         const info=unitRangeInfo(live);
         if(info){focusedKeys.add(info.key);entries.set(info.key,info);}
       }
@@ -2366,15 +2420,15 @@ function mapTarget(x,y,f){
   }
   const tileHotspot=pillHit?.hotspot || anchorHit?.hotspot || (layer('hotspots')?hitHotspots.find(h=>Math.max(Math.abs(h.hotspot.tileX-tx),Math.abs(h.hotspot.tileY-ty))<=1)?.hotspot:null) || null;
   if(pillHit){
-    let pillSite=site;
-    if(!pillSite && !pillHit.hotspot.anchoredToKeep){
+    let pillSite=null;
+    if(!pillHit.hotspot.anchoredToKeep){
       if(pillHit.hotspot.siteKey)pillSite=sites.get(pillHit.hotspot.siteKey) || null;
       if(!pillSite){
         const under=hitSites.find(s=>pillHit.x>=s.left && pillHit.x<s.right && pillHit.y>=s.top && pillHit.y<s.bottom);
         if(under)pillSite=sites.get(under.key) || null;
       }
     }
-    return {x:pillHit.hotspot.tileX,y:pillHit.hotspot.tileY,site:pillSite,unit:best===0?unit:null,cluster:best===0?cluster:null,hotspot:pillHit.hotspot,hotspotHit:true};
+    return {x:pillHit.hotspot.tileX,y:pillHit.hotspot.tileY,site:pillSite,unit:null,cluster:null,hotspot:pillHit.hotspot,hotspotHit:true};
   }
   if(anchorHit && !site)return {x:anchorHit.hotspot.tileX,y:anchorHit.hotspot.tileY,site:null,unit:best===0?unit:null,cluster:best===0?cluster:null,hotspot:anchorHit.hotspot,hotspotHit:true};
   if(badgeHit)return {x:Math.round(badgeHit.cluster.x),y:Math.round(badgeHit.cluster.y),site,unit,cluster:badgeHit.cluster,hotspot:tileHotspot,badgeHit:true};

@@ -2465,36 +2465,62 @@ class ReplayTheaterTests(unittest.TestCase):
             const near = (a, b, tol = 0.25) => Math.abs(a - b) <= tol;
             const rec = {
                 schemaVersion: 3, matchId: 'strict-mount', map: 'Rampart', recordingSeat: 1, battlefieldSeat: 1,
-                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                clockMap: [[1, 100]], tick: 501, nativeTick: 600,
                 mapInfo: { width: 100, height: 100, loadedSize: 100 },
                 scores: [{ seat: 1, name: 'Copper' }],
                 constructionChanges: [
-                    [1, 1, 'built', 77, 40, 40], // Square Tower A covering tiles 40..45, 40..45 -> center (42.5, 42.5)
-                    [1, 1, 'built', 77, 46, 40], // Adjacent Square Tower B covering tiles 46..51, 40..45 -> center (48.5, 42.5)
-                    [1, 1, 'built', 78, 70, 40], // Round Tower C covering tiles 70..75, 40..45 -> center (72.5, 42.5)
+                    [1, 1, 'built', 77, 40, 40],   // Square Tower A covering tiles 40..45, 40..45 -> center (42.5, 42.5)
+                    [1, 1, 'built', 77, 46, 40],   // Adjacent Square Tower B covering tiles 46..51, 40..45 -> center (48.5, 42.5)
+                    [1, 1, 'built', 78, 70, 40],   // Round Tower C covering tiles 70..75, 40..45 -> center (72.5, 42.5)
+                    [301, 1, 'built', 77, 15, 15], // Square Tower D built later at native 400 -> center (17.5, 17.5)
                 ],
                 terrain: {
                     legend: { '0': 'Open ground', '6': 'Building footprint' },
                     runs: [
-                        // Terrain survey explicitly proves tile (72, 42) inside Round Tower C default box has structureId=0 (clear)!
-                        [1, 42, 70, 76, 0, 8, 0],
+                        // Current terrain survey at native 100 (>= Tower C builtTick 100) proves (72,42) is clear (structureId=0)!
+                        [100, 42, 70, 76, 0, 8, 0],
+                        // Pre-build clear survey at native 100 (< Tower D builtTick 400) MUST NOT suppress Tower D's mount at tick 500!
+                        [100, 18, 15, 21, 0, 8, 0],
+                        // Newer clear survey at native 600 (>= Tower D builtTick 400) DOES suppress Tower D's mount at tick 600!
+                        [600, 18, 15, 21, 0, 8, 0],
                     ],
                 },
-                frames: [{
-                    tick: 1, nativeTick: 100, worldRecorded: true,
-                    buildings: [[1, 77, 40, 40], [1, 77, 46, 40], [1, 78, 70, 40]],
-                    troops: [
-                        [1, 61, 45, 42, 601, 100, 100], // Ballista strictly inside Tower A (40..45), 1 tile outside Tower B (46..51)
-                        [1, 41, 46, 42, 602, 100, 100], // Mangonel strictly inside Tower B (46..51), 1 tile outside Tower A (40..45)
-                        [1, 41, 39, 42, 603, 100, 100], // Off-tower Mangonel 1 tile outside Tower A's west edge (39 < 40)!
-                        [1, 61, 72, 42, 604, 100, 100], // Ballista on terrain-proved structure_layer=0 tile inside Round Tower C's default box!
-                        [1, 39, 18, 76, null, 150, 150], // Serial-less Catapult at (18, 76)
-                        [1, 40, 18, 76, null, 150, 150], // Serial-less Trebuchet co-located at (18, 76)
-                    ],
-                    workerStates: [
-                        [1, 2, 18, 76, 901, 0], // Co-located worker on (18, 76)
-                    ],
-                }],
+                frames: [
+                    {
+                        tick: 1, nativeTick: 100, worldRecorded: true,
+                        buildings: [[1, 77, 40, 40], [1, 77, 46, 40], [1, 78, 70, 40]],
+                        troops: [
+                            [1, 61, 45, 42, 601, 100, 100], // Ballista strictly inside Tower A (40..45), 1 tile outside Tower B (46..51)
+                            [1, 41, 46, 42, 602, 100, 100], // Mangonel strictly inside Tower B (46..51), 1 tile outside Tower A (40..45)
+                            [1, 41, 39, 42, 603, 100, 100], // Off-tower Mangonel 1 tile outside Tower A's west edge (39 < 40)!
+                            [1, 61, 72, 42, 604, 100, 100], // Ballista on terrain-proved structure_layer=0 tile inside Round Tower C's default box!
+                            [1, 39, 18, 76, null, 150, 150], // Serial-less Catapult at (18, 76)
+                            [1, 40, 18, 76, null, 150, 150], // Serial-less Trebuchet co-located at (18, 76)
+                        ],
+                        workerStates: [
+                            [1, 2, 18, 76, 901, 0], // Co-located worker on (18, 76)
+                        ],
+                    },
+                    {
+                        tick: 401, nativeTick: 500, worldRecorded: true,
+                        buildings: [[1, 77, 40, 40], [1, 77, 46, 40], [1, 78, 70, 40], [1, 77, 15, 15]],
+                        troops: [
+                            [1, 61, 45, 42, 601, 100, 100],
+                            [1, 41, 46, 42, 602, 100, 100],
+                            [1, 41, 39, 42, 603, 100, 100],
+                            [1, 61, 72, 42, 604, 100, 100],
+                            [1, 61, 18, 18, 605, 100, 100], // Mounted Ballista on Tower D (older clear survey from tick 100 predates tower!)
+                        ],
+                    },
+                    {
+                        tick: 501, nativeTick: 600, worldRecorded: true,
+                        buildings: [[1, 77, 40, 40], [1, 77, 46, 40], [1, 78, 70, 40], [1, 77, 15, 15]],
+                        troops: [
+                            [1, 61, 45, 42, 601, 100, 100],
+                            [1, 61, 18, 18, 605, 100, 100],
+                        ],
+                    },
+                ],
             };
             const env = createViewerEnv([rec]);
             const scale = Math.min((800 - 26) / 100, (600 - 42) / 100);
@@ -2534,24 +2560,38 @@ class ReplayTheaterTests(unittest.TestCase):
             assert.ok(!/Mounted Tower Ballista/.test(env.tip.textContent), 'clear terrain tile must prevent false tower mount claim');
             env.canvas.dispatchEvent({ type: 'pointerleave', pointerId: 1, pointerType: 'mouse' });
 
-            // 5. Clicking mounted Ballista tile (45, 42) inside Tower A draws ONLY ONE 65t ring (no tower+unit duplicate).
+            // 5. Clicking mounted Ballista tile (45, 42) inside Tower A draws ONLY ONE 65t ring centered on Tower A (42.5, 42.5).
+            //    Choosing that same mounted Ballista in #entity-picker MUST keep the ring centered on Tower A (42.5, 42.5),
+            //    and enabling global #show-ranges while it remains selected MUST NOT draw a second 65t ring at (45, 42)!
             clickTile(45, 42);
-            const selected65 = rangeArcs().filter(a => near(a.r, 65 * scale, 0.8));
+            let selected65 = rangeArcs().filter(a => near(a.r, 65 * scale, 0.8));
             assert.equal(selected65.length, 1, 'clicking mounted ballista inside its tower must draw exactly one 65t ring');
+            assert.ok(hasRingAt(42.5, 42.5, 65), 'mounted ballista ring must center on Tower A (42.5, 42.5)');
 
-            // 6. Global #show-ranges ON: Tower A gets 65t, Tower B gets 55t, unmounted (39,42) gets 55t at (39,42),
-            //    and terrain-rejected Ballista (72,42) stays centered on (72,42) — zero double-mounted rings!
-            clickTile(5, 5);
+            const pickerA = env.ensure('entity-picker');
+            const ballistaOpt = [...pickerA.options].find(o => /Ballista #601/.test(o.textContent));
+            assert.ok(ballistaOpt, 'mounted Ballista #601 must appear in #entity-picker');
+            pickerA.value = ballistaOpt.value;
+            pickerA.dispatchEvent({ type: 'change' });
+            selected65 = rangeArcs().filter(a => near(a.r, 65 * scale, 0.8));
+            assert.equal(selected65.length, 1, 'picking mounted ballista in #entity-picker must keep a single 65t ring');
+            assert.ok(hasRingAt(42.5, 42.5, 65) && !hasRingAt(45, 42, 65), 'picking mounted ballista must keep tower-centered origin (42.5, 42.5), not jump to (45, 42)');
+
             const rangeToggle = env.ensure('show-ranges');
             rangeToggle.checked = true;
             rangeToggle.dispatchEvent({ type: 'change' });
-            assert.ok(hasRingAt(42.5, 42.5, 65), 'Tower A should render its mounted 65t ballista');
+            const towerA65WithToggle = rangeArcs().filter(a => near(a.r, 65 * scale, 0.8) && Math.abs(a.x - env.tilePoint(42.5, 42.5).px) < 40);
+            assert.equal(towerA65WithToggle.length, 1, 'enabling #show-ranges while mounted ballista is selected in #entity-picker must draw ONLY ONE 65t ring for Tower A');
+            assert.ok(hasRingAt(42.5, 42.5, 65) && !hasRingAt(45, 42, 65), 'Tower A mounted ballista must stay single tower-centered ring with #show-ranges ON');
+
+            // 6. Global #show-ranges ON also checks Tower B, off-tower Mangonel, and terrain-rejected Ballista (72,42).
             assert.ok(hasRingAt(48.5, 42.5, 55), 'Tower B should render its mounted 55t mangonel');
             assert.ok(hasRingAt(39, 42, 55), 'off-tower Mangonel must stay centered on (39,42)');
             assert.ok(hasRingAt(72, 42, 65), 'terrain-unmounted Ballista must stay centered on (72,42)');
-            assert.ok(!hasRingAt(72.5, 42.5, 65), 'Round Tower C must NOT mount Ballista on clear terrain tile');
+            assert.ok(!hasRingAt(72.5, 42.5, 65), 'Round Tower C must NOT mount Ballista on current clear terrain tile');
             rangeToggle.checked = false;
             rangeToggle.dispatchEvent({ type: 'change' });
+            clickTile(5, 5);
 
             // 7. Serial-less co-located Catapult (39) and Trebuchet (40) at (18, 76) have distinct range keys,
             //    and selecting a co-located worker in #entity-picker clears any stale range ring!
@@ -2574,6 +2614,19 @@ class ReplayTheaterTests(unittest.TestCase):
             picker.value = workerOpt.value;
             picker.dispatchEvent({ type: 'change' });
             assert.equal(rangeArcs().length, 0, 'selecting co-located worker must clear any stale artillery range ring');
+
+            // 8. Pre-build clear terrain survey (native 100 < Tower D builtTick 400) MUST NOT suppress Tower D's mounted Ballista at tick 500,
+            //    whereas a fresh clear survey at native 600 (>= builtTick 400) DOES suppress it!
+            const scrubTo = tick => { const s = env.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+            scrubTo(500);
+            hoverTile(17, 17);
+            assert.match(env.tip.textContent, /Mounted Tower Ballista 65t \(AI ref\)/, 'pre-build clear survey from tick 100 must NOT suppress Tower D built at tick 400: ' + env.tip.textContent);
+            assert.ok(hasRingAt(17.5, 17.5, 65), 'Tower D must draw mounted 65t ring despite older pre-build clear survey');
+
+            scrubTo(600);
+            hoverTile(17, 17);
+            assert.ok(!/Mounted Tower Ballista/.test(env.tip.textContent), 'fresh clear survey at tick 600 (>= builtTick 400) must suppress Tower D mount: ' + env.tip.textContent);
+            assert.match(env.tip.textContent, /Ballista cap 65t \(AI ref\)/);
             env.dispose();
         """)
 
@@ -2587,11 +2640,12 @@ class ReplayTheaterTests(unittest.TestCase):
                 scores: [{ seat: 1, name: 'Copper' }],
                 constructionChanges: [
                     [1, 1, 'built', 41, 14, 14], // Keep
+                    [1, 1, 'built', 74, 42, 38], // Built Lookout Tower directly north of Perimeter Turret (underneath its displaced floating pill!)
                     [1, 1, 'plan', 75, 42, 42],  // Planned Perimeter Turret 4x4 -> center (43.5, 43.5), unfulfilled >=600t at tick 1000!
                 ],
                 frames: [
-                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
-                    { tick: 901, nativeTick: 1000, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 14, 14], [1, 74, 42, 38]], troops: [] },
+                    { tick: 901, nativeTick: 1000, worldRecorded: true, buildings: [[1, 41, 14, 14], [1, 74, 42, 38]], troops: [] },
                 ],
             };
             const env = createViewerEnv([rec]);
@@ -2632,12 +2686,91 @@ class ReplayTheaterTests(unittest.TestCase):
             assert.equal(rangeArcs().length, 0);
 
             env.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: env.canvas._left + pillOp.x, clientY: env.canvas._top + pillOp.y, offsetX: pillOp.x, offsetY: pillOp.y });
-            assert.ok(hasRingAt(43.5, 43.5, 42), 'hovering hotspot pill linked to Perimeter Turret must also show its 42t ring');
+            assert.ok(hasRingAt(43.5, 43.5, 42), 'hovering displaced Perimeter Turret pill over Lookout Tower must show Perimeter 42t ring');
+            assert.ok(!hasRingAt(43, 39, 52), 'displaced Perimeter Turret pill must NOT show underlying Lookout 52t ring');
+            assert.match(env.tip.textContent, /Perimeter Turret · Plan/);
             assert.match(env.tip.textContent, /Range · Garrison ~42t \(est\.\)/);
+            assert.ok(!/Lookout Tower/.test(env.tip.textContent), 'displaced Perimeter Turret pill must NOT misreport Lookout Tower: ' + env.tip.textContent);
 
             env.canvas.dispatchEvent({ type: 'click', clientX: env.canvas._left + pillOp.x, clientY: env.canvas._top + pillOp.y });
-            assert.ok(env.ensure('site-picker').value, 'clicking hotspot pill linked to Perimeter Turret must keep #site-picker populated');
+            const selectedSiteOpt = [...env.ensure('site-picker').options].find(o => o.value === env.ensure('site-picker').value);
+            assert.ok(selectedSiteOpt && /Perimeter Turret/.test(selectedSiteOpt.textContent),
+                'clicking displaced Perimeter Turret pill over Lookout Tower must populate #site-picker with Perimeter Turret, got: ' + (selectedSiteOpt?.textContent || 'empty'));
             assert.ok(hasRingAt(43.5, 43.5, 42), 'clicking hotspot pill linked to Perimeter Turret must persist its 42t ring');
             assert.match(env.ensure('entity-detail').textContent, /Planned site unfulfilled/);
+            env.dispose();
+        """)
+
+    def test_moat_patch_refusal_correlates_nine_tile_cancellations_across_checkpoints(self):
+        self.run_viewer_js(r"""
+            // FrontierRecording.cs:232-238 emits 9 per-tile moat plan rows per 3x3 patch,
+            // and FrontierMoat.cs:206-210,369-374 logs one refusal and later retires the patch's 9 tiles.
+            const constructionChanges = [[1, 1, 'built', 41, 12, 12]];
+            // Patch 1 at (40, 40): 3x3 planned at native 100, refused at native 850, all 9 tiles cancelled at native 900.
+            for (let dx = -1; dx <= 1; dx++) {
+                for (let dy = -1; dy <= 1; dy++) {
+                    constructionChanges.push([1, 1, 'plan', -1, 40 + dx, 40 + dy]);
+                    constructionChanges.push([801, 1, 'cancel', -1, 40 + dx, 40 + dy]);
+                }
+            }
+            // Patch 2 at (22, 62): 3x3 refused at native 850, retired 1500 ticks later at native 2350 (SurveyFrontierMoat cadence).
+            for (let dx = -1; dx <= 1; dx++) {
+                for (let dy = -1; dy <= 1; dy++) {
+                    constructionChanges.push([1, 1, 'plan', -1, 22 + dx, 62 + dy]);
+                    constructionChanges.push([2251, 1, 'cancel', -1, 22 + dx, 62 + dy]);
+                }
+            }
+            // Patch 3 at (78, 78): unrefused 3x3 moat patch cancelled at native 900 -> collapses to ONE 1× patch cancellation (not 9×)!
+            for (let dx = -1; dx <= 1; dx++) {
+                for (let dy = -1; dy <= 1; dy++) {
+                    constructionChanges.push([1, 1, 'plan', -1, 78 + dx, 78 + dy]);
+                    constructionChanges.push([801, 1, 'cancel', -1, 78 + dx, 78 + dy]);
+                }
+            }
+            const rec = {
+                schemaVersion: 3, matchId: 'moat-patch-cancel', map: 'Moatfield', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 2401, nativeTick: 2500,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                constructionChanges,
+                events: [
+                    { tick: 751, seat: 1, message: 'Native moat plan refused at 40,40; height 8, ground height 8, logic 0. Cooling down this tile.' },
+                    { tick: 751, seat: 1, message: 'Native moat plan refused at 22,62; steep bank. Cooling down this tile.' },
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 12, 12]], troops: [] },
+                    { tick: 751, nativeTick: 850, worldRecorded: true, buildings: [[1, 41, 12, 12]], troops: [] },
+                    { tick: 801, nativeTick: 900, worldRecorded: true, buildings: [[1, 41, 12, 12]], troops: [] },
+                    { tick: 2401, nativeTick: 2500, worldRecorded: true, buildings: [[1, 41, 12, 12]], troops: [] },
+                ],
+            };
+            const env = createViewerEnv([rec]);
+            const scrubTo = tick => { const s = env.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+            const moatPills = () => env.ctx.ops.filter(o => o.op === 'fillText' && /moat/i.test(o.text));
+
+            // At native tick 850 (refusal logged, cancellations not yet emitted): 1× at (40,40) and 1× at (22,62).
+            scrubTo(850);
+            assert.deepEqual(moatPills().map(o => o.text), ['1× Dug moat', '1× Dug moat']);
+
+            // At native tick 900 (after 9-tile cancellation checkpoint): (40,40) MUST stay 1× (NEVER 10×!) with its native refusal reason,
+            // and the separate unrefused 3x3 patch at (78,78) MUST count as 1× (NEVER 9×!).
+            scrubTo(900);
+            const pills900 = moatPills();
+            assert.deepEqual(pills900.map(o => o.text), ['1× Dug moat', '1× Dug moat', '1× Dug moat'],
+                'expected three 1× Dug moat hotspots (never 10× or 9×), got: ' + JSON.stringify(pills900.map(o => o.text)));
+
+            // Clicking the (40,40) hotspot preserves the native refusal reason without "Plan cancelled before construction".
+            const pt40 = env.tilePoint(40, 40);
+            const pill40 = pills900.slice().sort((a, b) => Math.hypot(a.x - pt40.px, a.y - pt40.py) - Math.hypot(b.x - pt40.px, b.y - pt40.py))[0];
+            env.canvas.dispatchEvent({ type: 'click', clientX: env.canvas._left + pill40.x, clientY: env.canvas._top + pill40.y });
+            const detail40 = env.ensure('entity-detail').textContent;
+            assert.match(detail40, /1× Dug moat refused/);
+            assert.match(detail40, /height 8, ground height 8, logic 0\. Cooling down this tile\./);
+            assert.ok(!/Plan cancelled before construction/.test(detail40), 'subsumed patch cancellations must not leak into refusal reasons: ' + detail40);
+
+            // At native tick 2500 (after delayed 1500-tick retirement of Patch 2 at 22,62): STILL three 1× hotspots!
+            scrubTo(2500);
+            assert.deepEqual(moatPills().map(o => o.text), ['1× Dug moat', '1× Dug moat', '1× Dug moat'],
+                'delayed 1500-tick moat patch retirement must remain 1×');
             env.dispose();
         """)
