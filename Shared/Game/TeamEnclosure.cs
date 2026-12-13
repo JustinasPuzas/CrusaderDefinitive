@@ -22,6 +22,7 @@ namespace Crusader.Game
         public readonly List<Building> Keeps;
         public int NaturalTiles, ExistingWallTiles;
         private readonly HashSet<int> reserved = new HashSet<int>();
+        private HashSet<int> roadReserved;
         private Bounds boundary;
         private const int Width = GameWorld.NativeWidth;
         private const int River = 0x100000, Ford = 0x200000, Sea = 1, Cliff = 0x80;
@@ -207,13 +208,72 @@ namespace Crusader.Game
             throw new ArgumentException("Home keep missing");
         }
 
+        private struct InnerGateCorridor
+        {
+            internal int X, Y, Dx, Dy, Mapper;
+        }
+
+        private List<InnerGateCorridor> CollectInnerGates()
+        {
+            var result = new List<InnerGateCorridor>();
+            foreach (var gate in Sites.Where(p => GateMapper(p.Mapper))) {
+                int dx, dy;
+                GateDirection(gate, out dx, out dy);
+                if (dx == 0 && dy == 0) continue;
+                result.Add(new InnerGateCorridor { X = gate.X, Y = gate.Y, Dx = dx, Dy = dy, Mapper = gate.Mapper });
+            }
+            return result;
+        }
+
+        public bool BlocksGateOutlet(int x, int y, bool includeGateBody = false)
+        {
+            foreach (var gate in Sites.Where(p => GateMapper(p.Mapper))) {
+                int dx, dy;
+                GateDirection(gate, out dx, out dy);
+                if (dx == 0 && dy == 0) continue;
+                int along = (x - gate.X) * dx + (y - gate.Y) * dy;
+                int across = Math.Abs((x - gate.X) * dy - (y - gate.Y) * dx);
+                if (across <= 4 && along >= -11 && along <= 11 && (includeGateBody || along != 0))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool BlocksInnerGateOutlet(int x, int y, List<InnerGateCorridor> innerGates, bool allowReusedAxis)
+        {
+            if (innerGates == null || innerGates.Count == 0) return false;
+            for (int i = 0; i < innerGates.Count; i++) {
+                var ig = innerGates[i];
+                int along = (x - ig.X) * ig.Dx + (y - ig.Y) * ig.Dy;
+                int across = Math.Abs((x - ig.X) * ig.Dy - (y - ig.Y) * ig.Dx);
+                if (across > 4) continue;
+                if (along >= 1 && along <= 11 || along >= -11 && along <= -1) return true;
+                if (!allowReusedAxis && along == 0 && across <= 3) return true;
+            }
+            return false;
+        }
+
+        private static bool EdgeClear(Survey s, int x, int y, List<InnerGateCorridor> innerGates)
+        {
+            return s.Edge(x, y) && !BlocksInnerGateOutlet(x, y, innerGates, true);
+        }
+
+        private static bool StepLinked(int x, int y, int nx, int ny, E.LogicDebugInfo from, E.LogicDebugInfo to)
+        {
+            if (!GroundLink(x, y, nx, ny, from, to)) return false;
+            if (from.path_linkage_layer != 0 && to.structure_layer == 0 && to.path_linkage_layer == 0) return false;
+            if (to.path_linkage_layer != 0 && from.structure_layer == 0 && from.path_linkage_layer == 0) return false;
+            if (Math.Abs(from.default_height_layer - to.default_height_layer) > 16) return false;
+            return true;
+        }
+
         private struct Bounds
         {
             internal int L,R,T,B;
-            internal bool ClearSide(Survey survey,int side,int at)
+            internal bool ClearSide(Survey survey,int side,int at,List<InnerGateCorridor> innerGates=null)
             {
-                if(side<2) {for(int y=T;y<=B;y++) if(!survey.Edge(at,y)) return false;}
-                else {for(int x=L;x<=R;x++) if(!survey.Edge(x,at)) return false;}
+                if(side<2) {for(int y=T;y<=B;y++) if(!EdgeClear(survey,at,y,innerGates)) return false;}
+                else {for(int x=L;x<=R;x++) if(!EdgeClear(survey,x,at,innerGates)) return false;}
                 return true;
             }
             internal IEnumerable<int> Outline()
@@ -221,6 +281,19 @@ namespace Crusader.Game
                 for(int x=L;x<=R;x++){yield return Key(x,T);yield return Key(x,B);}
                 for(int y=T+1;y<B;y++){yield return Key(L,y);yield return Key(R,y);}
             }
+        }
+
+        private static Bounds CurtainBounds(TeamEnclosure previous)
+        {
+            var old = previous.boundary;
+            var curtainSites = previous.Sites.Where(p => p.Mapper == 25 && !p.TowerAccess || GateMapper(p.Mapper)).ToList();
+            if (curtainSites.Count > 0) {
+                old.L = Math.Min(old.L, curtainSites.Min(p => p.X));
+                old.R = Math.Max(old.R, curtainSites.Max(p => p.X));
+                old.T = Math.Min(old.T, curtainSites.Min(p => p.Y));
+                old.B = Math.Max(old.B, curtainSites.Max(p => p.Y));
+            }
+            return old;
         }
 
         private static TeamEnclosure ForGroup(List<Building> keeps,Building enemy,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
@@ -234,62 +307,68 @@ namespace Crusader.Game
         public static TeamEnclosure Outer(List<Building> keeps,Building enemy,IList<Building> buildings,
             Func<int,int,E.LogicDebugInfo> read,TeamEnclosure previous,int radius,bool artillery=false,bool workerGates=false)
         {
+            return OuterFiltered(keeps,enemy,buildings,read,previous,radius,artillery,workerGates,null);
+        }
+
+        private static TeamEnclosure OuterFiltered(List<Building> keeps,Building enemy,IList<Building> buildings,
+            Func<int,int,E.LogicDebugInfo> read,TeamEnclosure previous,int radius,bool artillery,bool workerGates,
+            Func<TeamEnclosure,bool> accept)
+        {
             if(keeps.Count==0 || enemy==null) return null;
             var min=new Bounds{L=keeps.Min(k=>k.X)-radius,R=keeps.Max(k=>k.X)+radius,
                 T=keeps.Min(k=>k.Y)-radius,B=keeps.Max(k=>k.Y)+radius};
             if(previous!=null) {
-                var old=previous.boundary;
-                // A repaired curtain may extend beyond its original rectangle.
-                old.L=Math.Min(old.L,previous.Sites.Min(p=>p.X)); old.R=Math.Max(old.R,previous.Sites.Max(p=>p.X));
-                old.T=Math.Min(old.T,previous.Sites.Min(p=>p.Y)); old.B=Math.Max(old.B,previous.Sites.Max(p=>p.Y));
-                min.L=Math.Min(min.L,old.L-7); min.R=Math.Max(min.R,old.R+7);
-                min.T=Math.Min(min.T,old.T-7); min.B=Math.Max(min.B,old.B+7);
+                var old=CurtainBounds(previous);
+                int pad=previous.Sites.Any(p=>GateMapper(p.Mapper)) ? 12 : 7;
+                min.L=Math.Min(min.L,old.L-pad); min.R=Math.Max(min.R,old.R+pad);
+                min.T=Math.Min(min.T,old.T-pad); min.B=Math.Max(min.B,old.B+pad);
             }
-            var ring=Around(keeps,enemy,buildings,read,min,true,artillery,workerGates);
-            if(ring!=null) return ring;
+            var ring=Around(keeps,enemy,buildings,read,min,true,artillery,workerGates,previous);
+            if(ring!=null && (accept==null || accept(ring))) return ring;
             // A whole square may run into farms, fords or the build boundary. Try growing
-            // one district at a time, keeping the earlier curtain inside the new outline.
-            var core=previous!=null ? previous.boundary : new Bounds{L=keeps.Min(k=>k.X)-13,
+            // one district at a time, keeping the earlier curtain inside the new outline
+            // without offsetting unexpanded sides onto projecting lookouts across inner gates.
+            var core=previous!=null ? CurtainBounds(previous) : new Bounds{L=keeps.Min(k=>k.X)-13,
                 R=keeps.Max(k=>k.X)+13,T=keeps.Min(k=>k.Y)-13,B=keeps.Max(k=>k.Y)+13};
-            if(previous!=null) {
-                core.L=Math.Min(core.L,previous.Sites.Min(p=>p.X)); core.R=Math.Max(core.R,previous.Sites.Max(p=>p.X));
-                core.T=Math.Min(core.T,previous.Sites.Min(p=>p.Y)); core.B=Math.Max(core.B,previous.Sites.Max(p=>p.Y));
-            }
             TeamEnclosure best=null;
+            int grow=Math.Max(12,radius-10);
             for(int side=0;side<4;side++) {
                 var district=core;
-                if(side==0)district.L-=radius-10; else if(side==1)district.R+=radius-10;
-                else if(side==2)district.T-=radius-10; else district.B+=radius-10;
-                var candidate=Around(keeps,enemy,buildings,read,district,true,artillery,workerGates);
-                if(candidate!=null && (best==null || candidate.Sites.Count-candidate.ExistingWallTiles <
+                if(side==0)district.L-=grow; else if(side==1)district.R+=grow;
+                else if(side==2)district.T-=grow; else district.B+=grow;
+                var candidate=Around(keeps,enemy,buildings,read,district,true,artillery,workerGates,previous);
+                if(candidate!=null && (accept==null || accept(candidate)) &&
+                    (best==null || candidate.Sites.Count-candidate.ExistingWallTiles <
                     best.Sites.Count-best.ExistingWallTiles)) best=candidate;
             }
             return best;
         }
 
         private static TeamEnclosure Around(List<Building> keeps,Building enemy,IList<Building> buildings,
-            Func<int,int,E.LogicDebugInfo> read,Bounds min,bool outer,bool artillery=false,bool workerGates=false)
+            Func<int,int,E.LogicDebugInfo> read,Bounds min,bool outer,bool artillery=false,bool workerGates=false,
+            TeamEnclosure previous=null)
         {
             var s=new Survey(read,buildings,keeps);
+            var innerGates=previous!=null ? previous.CollectInnerGates() : null;
             // A future courtyard needs a little room around the keep even with no prebuilt castle.
             var box=min;
             for(;;) {
                 if(box.L<5 || box.T<5 || box.R>=Width-5 || box.B>=Width-5 ||
                     min.L-box.L>36 || box.R-min.R>36 || min.T-box.T>36 || box.B-min.B>36) return null;
-                bool west=box.ClearSide(s,0,box.L),east=box.ClearSide(s,1,box.R);
-                bool north=box.ClearSide(s,2,box.T),south=box.ClearSide(s,3,box.B);
+                bool west=box.ClearSide(s,0,box.L,innerGates),east=box.ClearSide(s,1,box.R,innerGates);
+                bool north=box.ClearSide(s,2,box.T,innerGates),south=box.ClearSide(s,3,box.B,innerGates);
                 if(west&&east&&north&&south) break;
                 if(!west)box.L--; if(!east)box.R++; if(!north)box.T--; if(!south)box.B++;
             }
             // Move a clear side onto a nearby bank or stretch of an allied curtain.
             // Compare the entire outline, so extra stone at both ends counts too.
             for(int side=0;side<4;side++) {
-                var best=box; int bestCost=Cost(box,s);
+                var best=box; int bestCost=Cost(box,s,innerGates);
                 for(int shift=1;shift<=18;shift++) {
                     var b=box;
                     switch(side){case 0:b.L-=shift;break;case 1:b.R+=shift;break;case 2:b.T-=shift;break;default:b.B+=shift;break;}
                     if(b.L<5||b.T<5||b.R>=Width-5||b.B>=Width-5) break;
-                    int cost=Cost(b,s);
+                    int cost=Cost(b,s,innerGates);
                     if(cost<bestCost) {best=b;bestCost=cost;}
                 }
                 box=best;
@@ -297,14 +376,14 @@ namespace Crusader.Game
             if(outer && buildings.Any(k=>k.Type>=40 && k.Type<=44 && !s.Owners.Contains(k.Owner) &&
                 k.X>=box.L-5 && k.X<=box.R+5 && k.Y>=box.T-5 && k.Y<=box.B+5)) return null;
             var plan=new TeamEnclosure(keeps);
-            return plan.CompletePlan(box,s,enemy,artillery,workerGates,buildings) ? plan : null;
+            return plan.CompletePlan(box,s,enemy,artillery,workerGates,buildings,previous) ? plan : null;
         }
-        private static int Cost(Bounds b,Survey s)
+        private static int Cost(Bounds b,Survey s,List<InnerGateCorridor> innerGates=null)
         {
             int cost=0;
             foreach(int p in b.Outline()) {
                 int x=p/Width,y=p%Width;
-                if(!s.Edge(x,y)) return int.MaxValue;
+                if(!EdgeClear(s,x,y,innerGates)) return int.MaxValue;
                 if(!NaturalBarrier(s.Tile(x,y)) && !s.Friendly(s.Tile(x,y))) cost++;
             }
             return cost;
@@ -333,18 +412,191 @@ namespace Crusader.Game
             dy=gate.Mapper==144 ? gate.Y==boundary.T?-1:1 : 0;
         }
 
-        private void AddWorkerGates(Bounds b,Survey survey,Building enemy,IList<Building> buildings,
-            List<KeyValuePair<int,int>> candidates)
+        private static bool GateFootprintWalkable(E.LogicDebugInfo tile, Survey survey, bool allowOpenGate)
         {
+            if (tile.path_connection_layer <= 0 || (tile.logic_layer & (River | Sea | Cliff | 0x4000 | 0x40000000)) != 0)
+                return false;
+            Building fort;
+            bool openGate = allowOpenGate && tile.structure_layer != 0 &&
+                survey.Forts.TryGetValue(tile.structure_layer, out fort) && Gate(fort.Type);
+            if (openGate) return true;
+            return tile.structure_layer == 0 && !Wall(tile) && tile.height_layer == tile.default_height_layer;
+        }
+
+        private static bool GateExteriorReachable(Bounds b, Survey s, int gx, int gy, int nx, int ny)
+        {
+            int startX = gx + 4 * nx, startY = gy + 4 * ny;
+            int outletX = gx + 7 * nx, outletY = gy + 7 * ny;
+            if (!GameWorld.ContainsCoordinate(startX, startY) || !GameWorld.ContainsCoordinate(outletX, outletY))
+                return false;
+            int start = Key(startX, startY), outlet = Key(outletX, outletY);
+            if (!GateFootprintWalkable(s.Tile(startX, startY), s, false)) return false;
+            var visited = new HashSet<int> { start };
+            var queue = new Queue<int>();
+            queue.Enqueue(start);
+            bool sawOutlet = start == outlet, far = false;
+            while (queue.Count > 0 && visited.Count < 64) {
+                int cell = queue.Dequeue(), cx = cell / Width, cy = cell % Width;
+                if (cell == outlet) sawOutlet = true;
+                if (Distance(cx, cy, gx, gy) >= 10) far = true;
+                if (sawOutlet && (far || visited.Count >= 24)) return true;
+                var cur = s.Tile(cx, cy);
+                foreach (int offset in Neighbours) {
+                    int next = cell + offset, px = next / Width, py = next % Width;
+                    if (Math.Abs(px - cx) + Math.Abs(py - cy) != 1 || !GameWorld.ContainsCoordinate(px, py)) continue;
+                    if (px >= b.L && px <= b.R && py >= b.T && py <= b.B) continue;
+                    if (Distance(px, py, gx, gy) > 24 || visited.Contains(next)) continue;
+                    var to = s.Tile(px, py);
+                    if (!GateFootprintWalkable(to, s, true) || !StepLinked(cx, cy, px, py, cur, to)) continue;
+                    visited.Add(next);
+                    queue.Enqueue(next);
+                }
+            }
+            return sawOutlet && (far || visited.Count >= 20);
+        }
+
+        private static bool GateSiteValid(Bounds b, Survey s, int x, int y, bool checkExterior)
+        {
+            bool vertical = x == b.L || x == b.R;
+            if ((vertical ? Math.Min(y - b.T, b.B - y) : Math.Min(x - b.L, b.R - x)) < 6) return false;
+            if (!s.Footprint(x, y, 3)) return false;
+            int nx = x == b.L ? -1 : x == b.R ? 1 : 0, ny = y == b.T ? -1 : y == b.B ? 1 : 0;
+            if (nx == 0 && ny == 0) return false;
+            int gateHeight = s.Tile(x, y).default_height_layer;
+            for (int dx = -2; dx <= 2; dx++) {
+                for (int dy = -2; dy <= 2; dy++) {
+                    var t = s.Tile(x + dx, y + dy);
+                    if (t.default_height_layer != gateHeight || t.height_layer != t.default_height_layer ||
+                        (t.logic_layer & (0x08 | 0x4000 | 0x20000000 | 0x40000000)) != 0) return false;
+                }
+            }
+            for (int n = 4; n <= 8; n++) {
+                int px = x + n * nx, py = y + n * ny;
+                if (!GameWorld.ContainsCoordinate(px, py) || !GateFootprintWalkable(s.Tile(px, py), s, false)) return false;
+            }
+            int minD = -7;
+            for (int n = -3; n >= -7; n--) {
+                int px = x + n * nx, py = y + n * ny;
+                if (!GameWorld.ContainsCoordinate(px, py) || px <= b.L || px >= b.R || py <= b.T || py >= b.B) {
+                    if (n >= -3) return false;
+                    minD = n + 1;
+                    break;
+                }
+                if (!GateFootprintWalkable(s.Tile(px, py), s, n <= -5)) return false;
+            }
+            for (int d = minD; d < 8; d++) {
+                int ax = x + d * nx, ay = y + d * ny, bx = ax + nx, by = ay + ny;
+                if (!StepLinked(ax, ay, bx, by, s.Tile(ax, ay), s.Tile(bx, by))) return false;
+            }
+            return !checkExterior || GateExteriorReachable(b, s, x, y, nx, ny);
+        }
+
+        private List<int> ActiveWorkplaceCrossings(Bounds b, Survey survey, IList<Building> buildings, IList<Building> workplaces)
+        {
+            var crossings = new List<int>();
+            if (workplaces == null || workplaces.Count == 0) return crossings;
+            var realWorkplaces = workplaces.Where(w => w.Id > 0).ToList();
+            if (realWorkplaces.Count == 0) return crossings;
+            var openGates = new HashSet<int>(buildings.Where(p => survey.Owners.Contains(p.Owner) && Gate(p.Type)).Select(p => p.Id));
+            var camps = new HashSet<int>(buildings.Where(p => p.Type == 55 && survey.Owners.Contains(p.Owner)).Select(p => p.Id));
+            int[] foodTypes = FoodWorkplaceTypes;
+            int[] resourceTypes = ResourceWorkplaceTypes;
+            foreach (int owner in survey.Owners.OrderBy(o => o)) {
+                var ownerKeep = Keeps.Where(k => k.Owner == owner).ToList();
+                var pairs = new[] {
+                    Tuple.Create(
+                        buildings.Where(p => p.Owner == owner && p.Type == 19).ToList(),
+                        realWorkplaces.Where(w => w.Owner == owner && foodTypes.Contains(w.Type)).ToList()),
+                    Tuple.Create(
+                        buildings.Where(p => p.Owner == owner && p.Type == 10).ToList(),
+                        realWorkplaces.Where(w => w.Owner == owner && resourceTypes.Contains(w.Type)).ToList())
+                };
+                foreach (var pair in pairs) {
+                    var groupWorkplaces = pair.Item2;
+                    if (groupWorkplaces.Count == 0) continue;
+                    var destinations = pair.Item1.Count > 0 ? pair.Item1 : ownerKeep;
+                    if (destinations.Count == 0) continue;
+                    int minX = Math.Max(1, Math.Min(b.L, Math.Min(destinations.Min(d => d.X), groupWorkplaces.Min(w => w.X))) - 32);
+                    int maxX = Math.Min(Width - 2, Math.Max(b.R, Math.Max(destinations.Max(d => d.X), groupWorkplaces.Max(w => w.X))) + 32);
+                    int minY = Math.Max(1, Math.Min(b.T, Math.Min(destinations.Min(d => d.Y), groupWorkplaces.Min(w => w.Y))) - 32);
+                    int maxY = Math.Min(Width - 2, Math.Max(b.B, Math.Max(destinations.Max(d => d.Y), groupWorkplaces.Max(w => w.Y))) + 32);
+                    var prev = new Dictionary<int, int>();
+                    var queue = new Queue<int>();
+                    foreach (var dest in destinations) {
+                        foreach (int cell in CollectBuildingAccessTiles(dest, minX, maxX, minY, maxY, survey.Tile, openGates, camps)) {
+                            if (!prev.ContainsKey(cell)) { prev.Add(cell, -1); queue.Enqueue(cell); }
+                        }
+                    }
+                    while (queue.Count > 0 && prev.Count < 80000) {
+                        int cell = queue.Dequeue(), cx = cell / Width, cy = cell % Width;
+                        var cur = survey.Tile(cx, cy);
+                        foreach (int offset in Neighbours) {
+                            int next = cell + offset, nx = next / Width, ny = next % Width;
+                            if (Math.Abs(nx - cx) + Math.Abs(ny - cy) != 1 || nx < minX || nx > maxX || ny < minY || ny > maxY || prev.ContainsKey(next))
+                                continue;
+                            var to = survey.Tile(nx, ny);
+                            if (!WorkplaceGroundWalkable(to, openGates, camps) || !StepLinked(cx, cy, nx, ny, cur, to)) continue;
+                            prev.Add(next, cell);
+                            queue.Enqueue(next);
+                        }
+                    }
+                    foreach (var wp in groupWorkplaces) {
+                        int bestCell = -1, bestDist = int.MaxValue;
+                        foreach (int cell in CollectBuildingAccessTiles(wp, minX, maxX, minY, maxY, survey.Tile, openGates, camps)) {
+                            if (!prev.ContainsKey(cell)) continue;
+                            int d = Distance(cell / Width, cell % Width, wp.X + 1, wp.Y + 1);
+                            if (d < bestDist) { bestDist = d; bestCell = cell; }
+                        }
+                        for (int cur = bestCell; cur != -1 && prev.ContainsKey(cur); cur = prev[cur]) {
+                            int cx = cur / Width, cy = cur % Width;
+                            if (cx >= b.L && cx <= b.R && cy >= b.T && cy <= b.B && (cx == b.L || cx == b.R || cy == b.T || cy == b.B)) {
+                                if (!crossings.Contains(cur)) crossings.Add(cur);
+                            }
+                        }
+                    }
+                }
+            }
+            return crossings;
+        }
+
+        private void AddWorkerGates(Bounds b,Survey survey,Building enemy,IList<Building> buildings,
+            List<KeyValuePair<int,int>> candidates,List<InnerGateCorridor> innerGates)
+        {
+            // Align verified pass-through outer gates with enclosed inner gates before general worker gates.
+            if (innerGates != null && innerGates.Count > 0) {
+                foreach (var ig in innerGates) {
+                    int side = ig.Dx < 0 ? 0 : ig.Dx > 0 ? 1 : ig.Dy < 0 ? 2 : 3;
+                    bool enclosed = side == 0 ? b.L < ig.X : side == 1 ? b.R > ig.X : side == 2 ? b.T < ig.Y : b.B > ig.Y;
+                    if (!enclosed) continue;
+                    var aligned = candidates.Where(c => GateSide(b, c.Key / Width, c.Key % Width) == side)
+                        .OrderBy(c => side < 2 ? Math.Abs(c.Key % Width - ig.Y) : Math.Abs(c.Key / Width - ig.X))
+                        .ThenBy(c => c.Key).Take(16);
+                    foreach (var choice in aligned)
+                        if (AddWorkerGate(b, survey, choice.Key, null)) break;
+                }
+            }
             var workplaces=buildings.Where(p=>survey.Owners.Contains(p.Owner) &&
-                new[]{3,5,20,30,32,34}.Contains(p.Type)).OrderBy(p=>p.Owner).ThenBy(p=>p.Id).ToList();
+                AllWorkplaceTypes.Contains(p.Type)).OrderBy(p=>p.Owner).ThenBy(p=>p.Id).ToList();
+            var crossings = ActiveWorkplaceCrossings(b, survey, buildings, workplaces);
             for(int side=0;side<4;side++) {
-                if(Sites.Any(g=>GateSide(b,g.X,g.Y)==side))continue;
+                var sideCrossings = crossings.Where(c => GateSide(b, c / Width, c % Width) == side).ToList();
                 var destinations=workplaces.Where(p=>side==0?p.X<b.L:side==1?p.X>b.R:side==2?p.Y<b.T:p.Y>b.B).ToList();
+                if (sideCrossings.Count > 0) {
+                    foreach (int cross in sideCrossings) {
+                        int cx = cross / Width, cy = cross % Width;
+                        if (Sites.Any(g => GateSide(b, g.X, g.Y) == side && Distance(g.X, g.Y, cx, cy) <= 14)) continue;
+                        var nearCrossing = candidates.Where(c => GateSide(b, c.Key / Width, c.Key % Width) == side)
+                            .OrderBy(c => Math.Abs(c.Key / Width - cx) + Math.Abs(c.Key % Width - cy))
+                            .ThenBy(c => c.Key).Take(16);
+                        foreach (var choice in nearCrossing)
+                            if (AddWorkerGate(b, survey, choice.Key, null)) break;
+                    }
+                }
+                if(Sites.Any(g=>GateSide(b,g.X,g.Y)==side))continue;
                 if(destinations.Count==0)continue;
                 var choices=candidates.Where(c=>GateSide(b,c.Key/Width,c.Key%Width)==side)
                     .OrderBy(c=>destinations.Min(p=>Math.Abs(c.Key/Width-p.X)+Math.Abs(c.Key%Width-p.Y)))
-                    .ThenByDescending(c=>Distance(c.Key/Width,c.Key%Width,enemy.X,enemy.Y)).ThenBy(c=>c.Key).Take(8);
+                    .ThenByDescending(c=>Distance(c.Key/Width,c.Key%Width,enemy.X,enemy.Y)).ThenBy(c=>c.Key).Take(16);
                 foreach(var choice in choices)
                     if(AddWorkerGate(b,survey,choice.Key,destinations))break;
             }
@@ -362,12 +614,20 @@ namespace Crusader.Game
             if(Sites.Any(g=>Distance(x,y,g.X,g.Y)<16))return false;
             int nx=x==b.L?-1:x==b.R?1:0,ny=y==b.T?-1:y==b.B?1:0;
             var saved=new HashSet<int>(reserved);
-            if(!Approaches(b,survey,Key(x-nx,y-ny),new HashSet<int>(),true) ||
+            if(!Approaches(b,survey,Key(x-3*nx,y-3*ny),new HashSet<int>(),true) ||
                 destinations!=null && !WorkplaceApproach(b,survey,x+8*nx,y+8*ny,destinations)) {
                 reserved.Clear();reserved.UnionWith(saved);return false;
             }
             Sites.Add(new Site{X=x,Y=y,Mapper=nx!=0?145:144});
-            for(int i=-10;i<=10;i++)Reserve(x+i*nx,y+i*ny,3);
+            for(int i=-10;i<=10;i++) {
+                int rx=x+i*nx,ry=y+i*ny;
+                if(i<-7) {
+                    if(Keeps.Any(k=>Distance(rx,ry,k.X+3,k.Y+3)<=12))continue;
+                    Reserve(rx,ry,1);
+                    continue;
+                }
+                Reserve(rx,ry,3);
+            }
             return true;
         }
 
@@ -380,62 +640,89 @@ namespace Crusader.Game
                 int cell=queue.Dequeue(),cx=cell/Width,cy=cell%Width;
                 if(cx<left || cx>right || cy<top || cy>bottom || cx>=b.L && cx<=b.R && cy>=b.T && cy<=b.B)continue;
                 var tile=survey.Tile(cx,cy);
-                if(tile.path_connection_layer<=0 || Wall(tile) || (tile.logic_layer&0x1000)!=0)continue;
+                if(tile.path_connection_layer<=0 || Wall(tile) || (tile.logic_layer&(0x1000|River|Sea|Cliff|0x4000|0x40000000))!=0)continue;
                 Building fort;
-                if(tile.structure_layer!=0 && (!survey.Forts.TryGetValue(tile.structure_layer,out fort) || !Gate(fort.Type)))continue;
+                bool gate=tile.structure_layer!=0 && survey.Forts.TryGetValue(tile.structure_layer,out fort) && Gate(fort.Type);
+                if(tile.structure_layer!=0 && !gate || !gate && tile.height_layer!=tile.default_height_layer)continue;
                 if(destinations.Any(p=>Distance(cx,cy,p.X,p.Y)<=7)) {
                     for(int point=cell;point!=-1;point=previous[point])Reserve(point/Width,point%Width,2);
                     return true;
                 }
                 foreach(int offset in Neighbours) {
-                    int next=cell+offset;
-                    if(!previous.ContainsKey(next)) {previous.Add(next,cell);queue.Enqueue(next);}
+                    int next=cell+offset,nx=next/Width,ny=next%Width;
+                    if(Math.Abs(nx-cx)+Math.Abs(ny-cy)!=1 || !GameWorld.ContainsCoordinate(nx,ny) || previous.ContainsKey(next))continue;
+                    if(!StepLinked(cx,cy,nx,ny,tile,survey.Tile(nx,ny)))continue;
+                    previous.Add(next,cell);queue.Enqueue(next);
                 }
             }
             return false;
         }
-        private bool CompletePlan(Bounds b,Survey s,Building enemy,bool artillery,bool workerGates,IList<Building> buildings)
+        private bool CompletePlan(Bounds b,Survey s,Building enemy,bool artillery,bool workerGates,IList<Building> buildings,TeamEnclosure previous=null)
         {
             boundary=b;
+            var innerGates=previous!=null ? previous.CollectInnerGates() : null;
             var line=b.Outline().ToArray();
             var gates=new List<KeyValuePair<int,int>>();
             foreach(int p in line) {
                 int x=p/Width,y=p%Width;
                 bool vertical=x==b.L||x==b.R;
-                if((vertical?Math.Min(y-b.T,b.B-y):Math.Min(x-b.L,b.R-x))<6) continue;
-                int nx=x==b.L?-1:x==b.R?1:0,ny=y==b.T?-1:y==b.B?1:0;
                 int score=Distance(x,y,enemy.X,enemy.Y)*2+
                     Math.Abs(vertical?2*y-b.T-b.B:2*x-b.L-b.R);
-                if(!s.Footprint(x,y,3)) continue;
-                bool outside=true;
-                for(int n=4;n<=8;n++) {
-                    var t=s.Tile(x+n*nx,y+n*ny);
-                    if(t.path_connection_layer<=0||t.structure_layer!=0||Wall(t)) outside=false;
-                }
-                if(outside) gates.Add(new KeyValuePair<int,int>(p,score));
+                if(GateSiteValid(b,s,x,y,workerGates)) gates.Add(new KeyValuePair<int,int>(p,score));
             }
+            // Reuse any existing inner gate that lies directly on a shared outer boundary side.
+            if(innerGates!=null) {
+                foreach(var ig in innerGates) {
+                    bool onSide=(ig.Dx<0 && ig.X==b.L || ig.Dx>0 && ig.X==b.R) && ig.Y>b.T && ig.Y<b.B ||
+                        (ig.Dy<0 && ig.Y==b.T || ig.Dy>0 && ig.Y==b.B) && ig.X>b.L && ig.X<b.R;
+                    if(!onSide)continue;
+                    Sites.Add(new Site{X=ig.X,Y=ig.Y,Mapper=ig.Mapper});
+                    for(int i=-10;i<=10;i++) {
+                        int rx=ig.X+i*ig.Dx,ry=ig.Y+i*ig.Dy;
+                        if(i<-7) {
+                            if(Keeps.Any(k=>Distance(rx,ry,k.X+3,k.Y+3)<=12))continue;
+                            Reserve(rx,ry,1);
+                            continue;
+                        }
+                        Reserve(rx,ry,3);
+                    }
+                }
+            }
+            var baseReserved=new HashSet<int>(reserved);
             int gate=-1;var disconnected=new HashSet<int>();
             foreach(var candidate in gates.OrderBy(g=>g.Value)) {
                 int x=candidate.Key/Width,y=candidate.Key%Width;
-                int inside=Key(x+(x==b.L?1:x==b.R?-1:0),y+(y==b.T?1:y==b.B?-1:0));
+                if(Sites.Any(g=>Distance(x,y,g.X,g.Y)<16)) continue;
+                int nx=x==b.L?-1:x==b.R?1:0,ny=y==b.T?-1:y==b.B?1:0;
+                int inside=Key(x-3*nx,y-3*ny);
                 if(disconnected.Contains(inside)) continue;
                 if(Approaches(b,s,inside,disconnected,workerGates)) {gate=candidate.Key;break;}
                 reserved.Clear();
+                reserved.UnionWith(baseReserved);
             }
-            if(gate<0)return false;
-            int gx=gate/Width,gy=gate%Width,dx=gx==b.L?1:gx==b.R?-1:0,dy=gy==b.T?1:gy==b.B?-1:0;
-            Sites.Add(new Site{X=gx,Y=gy,Mapper=dx!=0?145:144});
-            for(int i=-6;i<=6;i++) Reserve(gx+i*dx,gy+i*dy,3);
-            if(workerGates) AddWorkerGates(b,s,enemy,buildings,gates);
+            if(gate>=0) {
+                int gx=gate/Width,gy=gate%Width,dx=gx==b.L?1:gx==b.R?-1:0,dy=gy==b.T?1:gy==b.B?-1:0;
+                Sites.Add(new Site{X=gx,Y=gy,Mapper=dx!=0?145:144});
+                for(int i=-6;i<=6;i++) Reserve(gx+i*dx,gy+i*dy,3);
+            } else if(Sites.Count==0) {
+                return false;
+            }
+            if(workerGates) AddWorkerGates(b,s,enemy,buildings,gates,innerGates);
             var anchors=new List<int>();var walls=new List<Site>();
             foreach(int p in line) {
                 int x=p/Width,y=p%Width;var t=s.Tile(x,y);
                 if(NaturalBarrier(t)){NaturalTiles++;anchors.Add(p);continue;}
                 if(s.Friendly(t)) ExistingWallTiles++;
-                // Keep existing friendly structures in the work list so a breach can be repaired.
-                if(!Sites.Any(site=>site.X==x && site.Y==y && (site.Mapper==144 || site.Mapper==145)))
+                // Keep existing friendly structures in the work list so a breach can be repaired,
+                // except planned/reused gates and tiles physically occupied by a reused standing gatehouse.
+                Building existingGate;
+                bool onReusedGate = previous != null && t.structure_layer != 0 &&
+                    s.Forts.TryGetValue(t.structure_layer, out existingGate) && Gate(existingGate.Type) &&
+                    Sites.Any(site => GateMapper(site.Mapper) && Distance(site.X, site.Y, x, y) <= 3);
+                if(!onReusedGate && !Sites.Any(site=>GateMapper(site.Mapper) && site.X==x && site.Y==y))
                     walls.Add(new Site{X=x,Y=y,Mapper=25});
             }
+            roadReserved = new HashSet<int>(reserved);
             PlaceTowers(b,s,enemy,anchors,artillery,artillery && workerGates);
             foreach(var keep in Keeps) {
                 if(s.Forts.Values.Any(f=>f.Owner==keep.Owner && Tower(f.Type) && Distance(f.X,f.Y,keep.X,keep.Y)<=24))continue;
@@ -459,34 +746,40 @@ namespace Crusader.Game
         {
             var prev=new Dictionary<int,int>{{start,-1}};var q=new Queue<int>();q.Enqueue(start);
             var unreached=new HashSet<int>(Keeps.Select(k=>k.Owner));
+            var keepHeights=new Dictionary<int,int>();
+            foreach(var k in Keeps) keepHeights[k.Owner]=s.Tile(k.X,k.Y).default_height_layer;
             while(q.Count!=0) {
                 int p=q.Dequeue(),x=p/Width,y=p%Width;
                 if(x<=b.L||x>=b.R||y<=b.T||y>=b.B) continue;
-                var t=s.Tile(x,y); if(t.path_connection_layer<=0) continue;
+                var t=s.Tile(x,y);
+                if(t.path_connection_layer<=0 || (t.logic_layer&(River|Sea|Cliff|0x4000|0x40000000))!=0) continue;
                 Building fort; s.Forts.TryGetValue(t.structure_layer,out fort);
+                bool openGate=fort!=null && Gate(fort.Type);
+                if(!openGate && t.structure_layer==0 && t.height_layer!=t.default_height_layer) continue;
                 foreach(var k in Keeps) {
                     if(!unreached.Contains(k.Owner))continue;
-                    bool arrived=t.structure_layer==k.Id || !reachKeep && fort!=null && Gate(fort.Type) && fort.Owner==k.Owner ||
+                    bool sameLevel=Math.Abs(t.default_height_layer-keepHeights[k.Owner])<=16;
+                    bool arrived=sameLevel && (t.structure_layer==k.Id || !reachKeep && openGate && fort.Owner==k.Owner ||
                         t.structure_layer==0 && !Wall(t) && (Distance(x,y,k.X,k.Y)<=5 ||
-                        !reachKeep && s.Forts.Values.Any(g=>Gate(g.Type)&&g.Owner==k.Owner && Distance(x,y,g.X+3,g.Y+3)<=5));
+                        !reachKeep && s.Forts.Values.Any(g=>Gate(g.Type)&&g.Owner==k.Owner && Distance(x,y,g.X+3,g.Y+3)<=5)));
                     if(!arrived) continue;
                     unreached.Remove(k.Owner);
                     for(int cell=p;cell!=-1;cell=prev[cell]) {
                         int rx=cell/Width,ry=cell%Width;
-                        if(Keeps.All(h=>Distance(rx,ry,h.X,h.Y)>12)) Reserve(rx,ry,3);
+                        int keepDist=Keeps.Min(h=>Distance(rx,ry,h.X+3,h.Y+3));
+                        if(keepDist>12) Reserve(rx,ry,keepDist<=16 ? 1 : 2);
                     }
                 }
                 if(unreached.Count==0) return true;
-                if(Wall(t) && (fort==null || !Gate(fort.Type))) continue;
-                if(reachKeep && t.structure_layer!=0 && (fort==null || !Gate(fort.Type)))continue;
+                if(Wall(t) && !openGate) continue;
+                if(reachKeep && t.structure_layer!=0 && !openGate)continue;
                 foreach(int offset in Neighbours) {
                     int next=p+offset;
                     if(prev.ContainsKey(next))continue;
                     int nx=next/Width,ny=next%Width;
                     if(Math.Abs(nx-x)+Math.Abs(ny-y)!=1 || !GameWorld.ContainsCoordinate(nx,ny))continue;
                     var to=s.Tile(nx,ny);
-                    int outward=nx>x?4:nx<x?64:ny>y?16:1,inward=nx>x?64:nx<x?4:ny>y?1:16;
-                    if(t.path_linkage_layer!=0 && (t.path_linkage_layer&outward)==0 || to.path_linkage_layer!=0 && (to.path_linkage_layer&inward)==0)continue;
+                    if(!StepLinked(x,y,nx,ny,t,to))continue;
                     prev.Add(next,p);q.Enqueue(next);
                 }
             }
@@ -522,19 +815,35 @@ namespace Crusader.Game
             return false;
         }
 
+        public bool SameBoundarySide(int ax, int ay, int bx, int by)
+        {
+            int sideB = GateSide(boundary, bx, by);
+            if (sideB < 0) return false;
+            int sideA = GateSide(boundary, ax, ay);
+            if (sideA == sideB) return true;
+            if (sideB == 0) return Math.Abs(ax - boundary.L) <= 20 && ay >= boundary.T - 6 && ay <= boundary.B + 6;
+            if (sideB == 1) return Math.Abs(ax - boundary.R) <= 20 && ay >= boundary.T - 6 && ay <= boundary.B + 6;
+            if (sideB == 2) return Math.Abs(ay - boundary.T) <= 20 && ax >= boundary.L - 6 && ax <= boundary.R + 6;
+            return Math.Abs(ay - boundary.B) <= 20 && ax >= boundary.L - 6 && ax <= boundary.R + 6;
+        }
+
         // A native castle can keep expanding after the first survey. Join both ends
         // of the original curtain around an obstruction, leaving it inside the ring.
-        public bool TryBypass(int x,int y,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+        public bool TryBypass(int x,int y,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,IEnumerable<TeamEnclosure> innerRings=null)
         {
             int dx=x==boundary.L?-1:x==boundary.R?1:0,dy=y==boundary.T?-1:y==boundary.B?1:0;
             var survey=new Survey(read,buildings,Keeps);
+            var rings=innerRings==null ? new List<TeamEnclosure>() : innerRings.Where(r=>r!=null).ToList();
+            var innerGates=new List<InnerGateCorridor>();
+            foreach(var ring in rings)innerGates.AddRange(ring.CollectInnerGates());
+            var bypassBaseline=CaptureBypassBaseline(rings,buildings,read);
             var original=new HashSet<int>(Sites.Where(p=>p.Mapper==25 && !p.TowerAccess).Select(p=>Key(p.X,p.Y)));
             int cx=x-boundary.L<boundary.R-x?boundary.L:boundary.R,cy=y-boundary.T<boundary.B-y?boundary.T:boundary.B;
-            if(Distance(x,y,cx,cy)<=12 && CornerBypass(x,y,cx,cy,survey,original))return true;
+            if(Distance(x,y,cx,cy)<=12 && CornerBypass(x,y,cx,cy,survey,original,innerGates,rings,buildings,read,bypassBaseline))return true;
             if(Math.Abs(dx)+Math.Abs(dy)!=1)return false;
             int before=1,after=1;
-            while(before<=16 && !survey.Edge(x-before*dy,y-before*dx))before++;
-            while(after<=16 && !survey.Edge(x+after*dy,y+after*dx))after++;
+            while(before<=16 && !EdgeClear(survey,x-before*dy,y-before*dx,innerGates))before++;
+            while(after<=16 && !EdgeClear(survey,x+after*dy,y+after*dx,innerGates))after++;
             if(before>16 || after>16)return false;
             for(int extra=0;extra<=5;extra++) {
                 int left=before+extra,right=after+extra;
@@ -548,14 +857,30 @@ namespace Crusader.Game
                     for(int j=0;j<n;j++)foreach(int end in new[]{-left,right})
                         bypass.Add(Key(x+end*dy+j*dx*sign,y+end*dx+j*dy*sign));
                     if(sign<0 && bypass.Any(p=>Keeps.Any(k=>Distance(p/Width,p%Width,k.X,k.Y)<=9)))continue;
-                    if(bypass.Any(p=>!GameWorld.ContainsCoordinate(p/Width,p%Width) || !survey.Edge(p/Width,p%Width))) continue;
-                    // Do not draw across the outer approach of our gate or into an existing bypass.
+                    if(bypass.Any(p=>!GameWorld.ContainsCoordinate(p/Width,p%Width) || !EdgeClear(survey,p/Width,p%Width,innerGates))) continue;
+                    // Do not draw across the outer approach of our gate, any inner gate outlet, or into an existing bypass.
                     if(bypass.Any(p=>Sites.Any(g=>(g.Mapper==144 || g.Mapper==145) && Distance(g.X,g.Y,p/Width,p%Width)<6)) ||
                         bypass.Any(p=>original.Contains(p) && p!=Key(x-left*dy,y-left*dx) && p!=Key(x+right*dy,y+right*dx)))continue;
-                    ReplaceWalls(replaced,bypass,original,survey);
-                    return true;
+                    if(TryApplyValidatedBypass(replaced,bypass,original,survey,rings,buildings,read,bypassBaseline))
+                        return true;
                 }
             }
+            return false;
+        }
+        private bool TryApplyValidatedBypass(HashSet<int> replaced,HashSet<int> bypass,HashSet<int> original,Survey survey,
+            List<TeamEnclosure> innerRings,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,BypassBaseline baseline)
+        {
+            var savedSites=Sites.ToList();
+            var savedTowerAccess=Sites.Select(s=>s.TowerAccess).ToList();
+            var savedReserved=new HashSet<int>(reserved);
+            ReplaceWalls(replaced,bypass,original,survey);
+            if(ValidateBypassResult(innerRings,buildings,read,baseline)) return true;
+            Sites.Clear();
+            for(int i=0;i<savedSites.Count;i++) {
+                savedSites[i].TowerAccess=savedTowerAccess[i];
+                Sites.Add(savedSites[i]);
+            }
+            reserved.Clear(); reserved.UnionWith(savedReserved);
             return false;
         }
         private void ReplaceWalls(HashSet<int> replaced,HashSet<int> bypass,HashSet<int> original,Survey survey)
@@ -570,12 +895,13 @@ namespace Crusader.Game
                 Reserve(x,y,3);
             }
         }
-        private bool CornerBypass(int x,int y,int cx,int cy,Survey s,HashSet<int> original)
+        private bool CornerBypass(int x,int y,int cx,int cy,Survey s,HashSet<int> original,List<InnerGateCorridor> innerGates,
+            List<TeamEnclosure> innerRings,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,BypassBaseline baseline)
         {
             int ix=cx==boundary.L?1:-1,iy=cy==boundary.T?1:-1;
             int a=Math.Abs(x-cx)+1,b=Math.Abs(y-cy)+1;
-            while(a<=18 && !s.Edge(cx+a*ix,cy))a++;
-            while(b<=18 && !s.Edge(cx,cy+b*iy))b++;
+            while(a<=18 && !EdgeClear(s,cx+a*ix,cy,innerGates))a++;
+            while(b<=18 && !EdgeClear(s,cx,cy+b*iy,innerGates))b++;
             if(a>18 || b>18)return false;
             var replaced=new HashSet<int>();
             for(int i=0;i<a;i++) replaced.Add(Key(cx+i*ix,cy));
@@ -587,9 +913,9 @@ namespace Crusader.Game
                 for(int i=-d;i<=a;i++)path.Add(Key(cx+i*ix,cy-d*iy));
                 for(int i=-d;i<=b;i++)path.Add(Key(cx-d*ix,cy+i*iy));
                 for(int i=-d;i<=0;i++) {path.Add(Key(cx+a*ix,cy+i*iy)); path.Add(Key(cx+i*ix,cy+b*iy));}
-                if(path.Any(p=> !s.Edge(p/Width,p%Width) || (p!=start && p!=end && original.Contains(p)) ||
+                if(path.Any(p=> !EdgeClear(s,p/Width,p%Width,innerGates) || (p!=start && p!=end && original.Contains(p)) ||
                     Sites.Any(g=>(g.Mapper==144 || g.Mapper==145) && Distance(p/Width,p%Width,g.X,g.Y)<6)))continue;
-                ReplaceWalls(replaced,path,original,s);return true;
+                if(TryApplyValidatedBypass(replaced,path,original,s,innerRings,buildings,read,baseline)) return true;
             }
             return false;
         }

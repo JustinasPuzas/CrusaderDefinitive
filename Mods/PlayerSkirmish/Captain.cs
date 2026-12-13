@@ -363,12 +363,40 @@ public sealed unsafe partial class Captain
                 continue;
             }
             if (p.Type==Stockpile) {
-                var piles=own.Where(z=>z.Type==Stockpile).ToList();
-                if(piles.Count==0) continue;
-                var adjacent=piles[placement.Next(piles.Count)];
-                int offset=placement.Next(2)==0 ? -4 : 4;
-                x=adjacent.X+(attempt%2==0 ? offset : 0);
-                y=adjacent.Y+(attempt%2==0 ? 0 : offset);
+                var stockpileSites = RankedStockpileExpansionSites(own,buildings,hud->game_time);
+                string missWhy = "no clear adjacent stockpile expansion site";
+                foreach (var pad in stockpileSites) {
+                    int sx = pad.X, sy = pad.Y;
+                    if (!LayerPlacement(p,buildings,ref sx,ref sy)) { missWhy = "no suitable castle service site"; continue; }
+                    if (!GameWorld.ContainsCoordinate(sx,sy) || Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy)) {
+                        missWhy = "site outside buildable bounds or reserved"; continue;
+                    }
+                    var sGround = layerTerrain(sx,sy);
+                    if (sGround.structure_layer!=0 || FrontierMineralReserved(p.Type,sx,sy)) {
+                        missWhy = "site occupied or reserved for minerals"; continue;
+                    }
+                    if (frontierName!=null) {
+                        string why;
+                        if (!EstatePlacement(p,own,buildings,sx,sy,sGround,out why)) { missWhy = why; continue; }
+                        if (TryFrontierSettlementBuild(p,tick,hud,own,board,sx,sy,why)) {
+                            TrackLayerServiceRequest(tick,p,buildings,hud,sx,sy);
+                            return;
+                        }
+                        missWhy = null;
+                        break;
+                    }
+                    // Ordinary Captain builds discard native status; skip cursors still cooling down
+                    // and apply a cooldown after submission so silent refusals wait/rotate cleanly.
+                    int retryUntil;
+                    if (stockpileSiteRetryAfter.TryGetValue(EstateCell(sx,sy), out retryUntil) && hud->game_time < retryUntil)
+                        continue;
+                    stockpileSiteRetryAfter[EstateCell(sx,sy)] = hud->game_time + 600;
+                    playerOrders.Build(p.Building, sx, sy);
+                    TrackLayerServiceRequest(tick,p,buildings,hud,sx,sy);
+                    return;
+                }
+                if (frontierName!=null && missWhy!=null) EstateBuildMiss(p,tick,hud,missWhy);
+                continue;
             }
             if(p.Type==OxTether) {
                 if(frontierName!=null) {
@@ -388,7 +416,8 @@ public sealed unsafe partial class Captain
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"no suitable resource or castle service site");
                 continue;
             }
-            if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y)) {
+            if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y) ||
+                StockpileExpansionBlocked(p.Type,x,y,buildings)) {
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site outside buildable bounds or reserved");
                 continue;
             }

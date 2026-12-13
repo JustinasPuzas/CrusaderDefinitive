@@ -147,7 +147,7 @@ public sealed unsafe partial class Captain
                 wallRequests[member]=request;
                 string[] parts=request.Split('|'); int x,y;
                 if(parts.Length!=4 || parts[0]!=wallRevision || !int.TryParse(parts[1],out x) || !int.TryParse(parts[2],out y)) continue;
-                if(shared.TryBypass(x,y,buildings,Terrain)) {
+                if(shared.TryBypass(x,y,buildings,Terrain,previousPerimeters)) {
                     PublishFrontierWall(); RefreshCurtain();
                     Log(tick,"Updated team wall around obstruction reported by seat "+member+".");
                 }
@@ -159,13 +159,13 @@ public sealed unsafe partial class Captain
     private bool BypassCurtain(int x,int y,List<Building> buildings)
     {
         if(frontierName==null || wallPlanPath==null || shared.Keeps.Count<2)
-            return shared.TryBypass(x,y,buildings,Terrain);
+            return shared.TryBypass(x,y,buildings,Terrain,previousPerimeters);
         try {
             if(seat!=shared.Keeps.Min(k=>k.Owner)) {
                 SendWallUpdate(wallPlanPath+".request-"+seat,wallRevision+"|"+x+"|"+y+"|"+Guid.NewGuid().ToString("N"));
                 return false;
             }
-            if(!shared.TryBypass(x,y,buildings,Terrain)) return false;
+            if(!shared.TryBypass(x,y,buildings,Terrain,previousPerimeters)) return false;
             PublishFrontierWall();
             return true;
         } catch(IOException) {return false;}
@@ -346,6 +346,77 @@ public sealed unsafe partial class Captain
         return tower==null || own.Any(b=>b.Owner==seat && b.Type==TowerStructureForMapper(tower.Mapper) &&
             Math.Abs(b.X-tower.X)<=3 && Math.Abs(b.Y-tower.Y)<=3);
     }
+    private bool GatePassageOpen(int gx,int gy,int mapper,int gateId)
+    {
+        if(!IsStoneGateMapper(mapper) || !GameWorld.ContainsCoordinate(gx,gy))return false;
+        int dx=mapper==GateEastWestMapper?1:0,dy=1-dx;
+        int forward=dx==1?0x04:0x10,back=dx==1?0x40:0x01;
+        // Native small gatehouses keep path_connection_layer > 0 even when locked (or locked by an ally).
+        // Require the standing gate footprint at the planned center/orientation and both reciprocal doorway links.
+        for(int step=-3;step<=3;step++) {
+            int px=gx+dx*step,py=gy+dy*step;
+            if(!GameWorld.ContainsCoordinate(px,py))return false;
+            var t=layerTerrain(px,py);
+            if(t.path_connection_layer<=0 || (t.logic_layer&MoatFlag)!=0 ||
+                t.structure_layer!=0 && t.structure_layer!=gateId ||
+                t.structure_layer!=gateId && TeamEnclosure.Wall(t))return false;
+            if((step==-2 || step==0 || step==2) && t.structure_layer!=gateId)return false;
+            if(step<3 && (t.path_linkage_layer&forward)==0 || step>-3 && (t.path_linkage_layer&back)==0)return false;
+        }
+        return true;
+    }
+    private bool LayerGateUsable(int gx,int gy,int mapper,List<Building> buildings)
+    {
+        foreach(var b in buildings) {
+            if(!(b.Owner==seat || alliedLords.Contains(b.Owner) ||
+                shared!=null && shared.Keeps.Any(k=>k.Owner==b.Owner)))continue;
+            if(!TeamEnclosure.Gate(b.Type) || closedWorkerGates.ContainsKey(b.Id))continue;
+            if(SupportDistance(b.X+2,b.Y+2,gx,gy)>1 && SupportDistance(b.X,b.Y,gx,gy)>3)continue;
+            if(GatePassageOpen(gx,gy,mapper,b.Id))return true;
+        }
+        return false;
+    }
+    private bool CurtainWallBlockedByUnbuiltGate(Site site,List<Building> buildings,bool observedRepair)
+    {
+        if(shared==null || site.Mapper!=WallMapper || site.TowerAccess)return false;
+        var unbuilt=shared.Sites.Where(g=>IsStoneGateMapper(g.Mapper) && !LayerGateUsable(g.X,g.Y,g.Mapper,buildings)).ToList();
+        if(unbuilt.Count==0)return false;
+        // Never draw wall tiles inside an unbuilt gate's 5x5 footprint.
+        if(unbuilt.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=3))return true;
+        if(observedRepair)return false;
+        // Follow the gate-first rule: keep active crossings open until planned gates on the
+        // outer tier, our assigned curtain, or this curtain side are physically observed usable.
+        if(previousPerimeters.Count>0)return true;
+        if(curtain!=null && curtain.Any(g=>IsStoneGateMapper(g.Mapper) && !LayerGateUsable(g.X,g.Y,g.Mapper,buildings)))
+            return true;
+        return unbuilt.Any(g=>shared.SameBoundarySide(site.X,site.Y,g.X,g.Y));
+    }
+    private bool CurtainSiteBlockedByResourceRoad(Site site)
+    {
+        if(shared==null || site.Mapper==WallMapper || IsStoneGateMapper(site.Mapper))return false;
+        if(site.Mapper==StairMapper) {
+            int sx=Math.Sign(site.EndX-site.X),sy=Math.Sign(site.EndY-site.Y);
+            int len=Math.Max(Math.Abs(site.EndX-site.X),Math.Abs(site.EndY-site.Y));
+            for(int i=0;i<=len;i++)if(FrontierResourceReserved(site.X+i*sx,site.Y+i*sy))return true;
+            return false;
+        }
+        return FrontierResourceReserved(site.X,site.Y);
+    }
+    private bool CurtainAccessBlocksInnerOutlet(Site site)
+    {
+        if(shared==null || previousPerimeters.Count==0)return false;
+        if(site.Mapper==WallMapper && site.TowerAccess)
+            return previousPerimeters.Any(p=>p.BlocksGateOutlet(site.X,site.Y,true));
+        if(site.Mapper==StairMapper) {
+            int sx=Math.Sign(site.EndX-site.X),sy=Math.Sign(site.EndY-site.Y);
+            int len=Math.Max(Math.Abs(site.EndX-site.X),Math.Abs(site.EndY-site.Y));
+            for(int i=0;i<=len;i++) {
+                int px=site.X+i*sx,py=site.Y+i*sy;
+                if(previousPerimeters.Any(p=>p.BlocksGateOutlet(px,py,true)))return true;
+            }
+        }
+        return false;
+    }
     private bool BuildCurtain(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings,bool immediateOnly)
     {
         if (tick<600 || tick%60!=0 || Count(counts,Market)==0 && !NeedsLayerRepair(buildings)) return false;
@@ -377,6 +448,18 @@ public sealed unsafe partial class Captain
             }
             site.Confirmed=false;
             if(!FrontierAccessReady(site,own))continue;
+            if(CurtainWallBlockedByUnbuiltGate(site,buildings,observedRepair))continue;
+            if(CurtainAccessBlocksInnerOutlet(site)) { site.Next=tick+600; continue; }
+            // Never build a new outer wall tile across an existing inner-tier gatehouse outlet.
+            if(shared!=null && wall && !site.TowerAccess && previousPerimeters.Count>0 &&
+                previousPerimeters.Any(p=>p.BlocksGateOutlet(site.X,site.Y,false))) {
+                if(tick>=nextBypass) {
+                    if(BypassCurtain(site.X,site.Y,buildings))RefreshCurtain();
+                    nextBypass=tick+600;
+                }
+                site.Next=tick+600;
+                continue;
+            }
             // Each teammate enforces its own surveyed worker routes, even on
             // a revised shared plan published by another lord.
             if(shared!=null && wall && FrontierResourceReserved(site.X,site.Y)) {
@@ -387,7 +470,7 @@ public sealed unsafe partial class Captain
                 site.Next=tick+600;
                 continue;
             }
-            if(shared!=null && !wall && FrontierResourceReserved(site.X,site.Y))continue;
+            if(CurtainSiteBlockedByResourceRoad(site))continue;
             if(shared!=null && wall && !site.TowerAccess && tick>=nextBypass && (site.Tries>=4 || tile.structure_layer!=0 || tile.path_connection_layer<=0)) {
                 if(BypassCurtain(site.X,site.Y,buildings)) {
                     Log(tick,"Linking the wall around blocked tile "+site.X+","+site.Y+".");
