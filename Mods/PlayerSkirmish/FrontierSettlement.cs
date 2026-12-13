@@ -30,6 +30,8 @@ public sealed unsafe partial class Captain
                     CopperInn ? building.X == X - InnFootprintRadius && building.Y == Y - InnFootprintRadius :
                     StoneHaul ? (type == Quarry ?
                         building.X == X - StoneHaulSurvey.QuarryOriginOffset && building.Y == Y - StoneHaulSurvey.QuarryOriginOffset :
+                        type == IronMine ?
+                        building.X == X - StoneHaulSurvey.IronMineOriginOffset && building.Y == Y - StoneHaulSurvey.IronMineOriginOffset :
                         building.X == X - StoneHaulSurvey.TetherOriginOffset && building.Y == Y - StoneHaulSurvey.TetherOriginOffset) :
                     Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 4);
         }
@@ -127,7 +129,7 @@ public sealed unsafe partial class Captain
         // The synchronized call can return -1 before a paid building enters the owned table.
         bool copperOrchard = CopperOrchardPlacement(plan.Type);
         bool copperInn = CopperInnPlacement(plan.Type);
-        bool stoneHaul = plan.Type == Quarry || plan.Type == OxTether;
+        bool stoneHaul = plan.Type == Quarry || plan.Type == OxTether || plan.Type == IronMine;
         bool stockpileExpansion = plan.Type == Stockpile;
         if (stoneHaul) {
             int key = StoneSiteKey(plan.Type, x, y);

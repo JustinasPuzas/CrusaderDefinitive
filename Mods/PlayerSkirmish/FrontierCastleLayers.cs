@@ -162,16 +162,17 @@ public sealed unsafe partial class Captain {
         if(LayerCore.Contains(name))return InnerLayer;
         return LayerManufacturing(name) || name=="post" ? (ringStage>=2?shared:InnerLayer) : null;
     }
-    private HashSet<int> StockpileExpansionReserve(List<Building> buildings,TeamEnclosure region) {
-        if(buildings==null)return new HashSet<int>();
+    private HashSet<int> StockpileExpansionReserve(List<Building> buildings,TeamEnclosure region,Func<int,int,E.LogicDebugInfo> terrain=null) {
+        var read=terrain ?? layerTerrain;
+        if(buildings==null || read==null)return new HashSet<int>();
         var ownStockpiles=buildings.Where(b=>b.Owner==seat && b.Type==Stockpile).ToList();
         if(ownStockpiles.Count==0)return new HashSet<int>();
         Func<int,int,bool> wallReserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py) || FrontierMineralReserved(Stockpile,px,py);
-        Func<int,int,bool> eligible=(px,py)=>StockpileExpansionSiteEligible(buildings,px,py);
+        Func<int,int,bool> eligible=(px,py)=>StockpileExpansionSiteEligible(buildings,px,py,read);
         Func<int,int,bool> inRegion=region==null ? eligible : (px,py)=>region.ContainsInterior(px,py,3) && eligible(px,py);
-        var reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,layerTerrain,wallReserved,inRegion);
+        var reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,read,wallReserved,inRegion);
         if(reserved.Count==0 && region!=null)
-            reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,layerTerrain,wallReserved,eligible);
+            reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,read,wallReserved,eligible);
         return reserved;
     }
     private bool StockpileExpansionBlocked(int type,int x,int y,List<Building> buildings,HashSet<int> reserve=null) {

@@ -72,6 +72,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "fdd0837e023093b1059fe7bc482b622fbba1370d4e002251fe8acff1383551ae",  # combined copper/adviser release
         "1b074c41848783af3c93355702b3e7953597c7ef254eb75ea1208d0ea7813410",  # replay-theater/snapshots/player-skirmish release
         "0eaf143c10d4a981201890cbcbb0d52ab94a616673b13b76c85079b7ad9a377d",  # tier2-walls-gates/stockpile2-reservation release
+        "e1d71a3b1c47b441f293aad792b8fd4b3d4b2fdf4ade6bd3b0a0bd8bd24ab889",  # iron-mine mineral survey/corridor release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -81,6 +82,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "0605ebf692c9ca39b6a1037c71537eaa656d2f3efaf650e2b8e7a603e3672b5c",  # copper post-peace recruit/stone/lord-withdrawal release
         "a35c68dd7fe4c4cbd64c18e08d36d861bdb3f001fa501c4475c24dd351016e40",  # tier2-walls-gates/stockpile2-reservation release
         "bbf42f78d46f85646461ec73ea0c981eef3472eae8be8c49d749ef878be25f3f",  # quarry-aware pre-quarry stone-import cap release
+        "df5f871108d2ef9e502de710af31f89d41808ff14bd8eadddf456374b7bf03d6",  # iron-mine mineral survey/corridor release
     }),
 }
 

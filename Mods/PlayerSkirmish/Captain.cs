@@ -239,15 +239,15 @@ public sealed unsafe partial class Captain
                 if(!GameWorld.ContainsCoordinate(home.X+dx,home.Y+dy))continue;
                 var t=frontierName!=null ? mineralTerrain(home.X+dx,home.Y+dy) : Terrain(home.X+dx,home.Y+dy);
                 bool fits=p.Type==IronMine ? t.town_iron>0 : p.Type==Quarry ? t.town_stone_value>0 : t.town_oasis>0;
-                if(fits) cells.Add((home.X+dx)*800+home.Y+dy);
+                if(fits) cells.Add((home.X+dx)*GameWorld.NativeWidth+home.Y+dy);
             }
-            cells=cells.OrderBy(c=>Math.Abs(c/800-home.X)+Math.Abs(c%800-home.Y)).ToList();
+            cells=cells.OrderBy(c=>Math.Abs(c/GameWorld.NativeWidth-home.X)+Math.Abs(c%GameWorld.NativeWidth-home.Y)).ToList();
             deposits[p.Type]=cells;
         }
         if(cells.Count==0) return false;
         if(frontierName!=null && (p.Type==Quarry || p.Type==IronMine))return FrontierMineralSite(p,cells,buildings,ref x,ref y);
         int cell=cells[placement.Next(Math.Min(cells.Count,20+attempt*2))];
-        x=cell/800; y=cell%800;
+        x=cell/GameWorld.NativeWidth; y=cell%GameWorld.NativeWidth;
         if(frontierName==null) {
             x+=placement.Next(-1,2);
             y+=placement.Next(-1,2);
@@ -429,7 +429,7 @@ public sealed unsafe partial class Captain
             }
             if(frontierName!=null) {
                 string why;
-                if(p.Type==Quarry || p.Type==OxTether) {
+                if(p.Type==Quarry || p.Type==OxTether || p.Type==IronMine) {
                     if(!StoneHaulPreSubmitValid(p,own,buildings,x,y,ground,out why)) {
                         EstateBuildMiss(p,tick,hud,why);
                         continue;

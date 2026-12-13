@@ -866,11 +866,12 @@ public sealed unsafe partial class Captain
 
     private int stockpilePlacementClock;
 
-    private bool StockpileExpansionSiteEligible(List<Building> buildings, int px, int py)
+    private bool StockpileExpansionSiteEligible(List<Building> buildings, int px, int py, Func<int,int,E.LogicDebugInfo> terrain = null)
     {
-        if (!GameWorld.ContainsCoordinate(px, py)) return false;
+        var read = terrain ?? layerTerrain;
+        if (read == null || !GameWorld.ContainsCoordinate(px, py)) return false;
         if (frontierName != null && home != null && !WithinKeepEstate(home, buildings, px, py)) return false;
-        var ground = layerTerrain(px, py);
+        var ground = read(px, py);
         if (ground.structure_layer != 0 || TeamEnclosure.Wall(ground) || (ground.logic_layer & MoatFlag) != 0) return false;
         return !FrontierMineralReserved(Stockpile, px, py);
     }
