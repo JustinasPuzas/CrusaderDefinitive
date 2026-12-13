@@ -142,9 +142,23 @@ def hidden_process(command, *, cwd, env, stdout=subprocess.PIPE, stderr=subproce
                     raise errors[0]
 
 
+def _strip_extended_prefix(resolved):
+    if os.name != "nt":
+        return resolved
+    text = str(resolved)
+    if not text.startswith("\\\\?\\"):
+        return resolved
+    tail = text[4:]
+    if tail[:4].upper() == "UNC\\":
+        return Path("\\\\" + tail[4:])
+    if len(tail) >= 3 and tail[0].isascii() and tail[0].isalpha() and tail[1:3] == ":\\":
+        return Path(tail)
+    return resolved
+
+
 def on_d(path):
-    resolved = path.resolve()
-    if resolved.drive.upper() != "D:":
+    resolved = _strip_extended_prefix(Path(path).resolve())
+    if resolved.drive.upper() != "D:" or (os.name == "nt" and resolved.root != "\\"):
         raise ValueError("Headless scratch and output must be on D: " + str(path))
     return resolved
 

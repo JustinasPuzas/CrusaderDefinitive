@@ -1007,7 +1007,10 @@ def _check_ancestors_not_reparse(target: Path, *, context_label: str) -> None:
 
 def resolve_contained_path(base_dir: Path, *parts: str, require_d: bool = True) -> Path:
     """Resolve a descendant path strictly contained within base_dir (and on D: when require_d)."""
-    resolved_base = headless.on_d(Path(base_dir)) if require_d else Path(base_dir).resolve()
+    try:
+        resolved_base = headless.on_d(Path(base_dir)) if require_d else Path(base_dir).resolve()
+    except ValueError as exc:
+        raise DriveGuardrailError(str(exc)) from exc
     for part in parts:
         if (
             not isinstance(part, str)
@@ -1683,7 +1686,9 @@ def run_scenario_worker(
     timeout: int,
 ) -> tuple[int, Path, Path, float]:
     """Execute one scenario inside its own isolated D: Shared/headless.py Slot."""
-    scenario_dir = resolve_contained_path(work_root, "scenarios", resolved.spec.id, require_d=True)
+    scenarios_root = resolve_contained_path(work_root, "scenarios", require_d=True)
+    scenarios_root.mkdir(parents=True, exist_ok=True)
+    scenario_dir = resolve_contained_path(scenarios_root, resolved.spec.id, require_d=True)
     scenario_dir.mkdir(parents=True, exist_ok=True)
     slot = headless.Slot(scenario_dir, replays=False)
     slot.env["FRONTIER_TEAM_RULES"] = resolved.spec.team_rules
@@ -2798,9 +2803,13 @@ def run_suite(
         else:
             data_dir = verify_engine_fn(resolved_game)
             resolved_work.mkdir(parents=True, exist_ok=True)
+            runs_root = resolve_contained_path(resolved_work, "runs", require_d=True)
+            runs_root.mkdir(parents=True, exist_ok=True)
             run_id = f"run-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
-            run_root = resolve_contained_path(resolved_work, "runs", run_id, require_d=True)
+            run_root = resolve_contained_path(runs_root, run_id, require_d=True)
             run_root.mkdir(parents=True, exist_ok=False)
+            scenarios_root = resolve_contained_path(run_root, "scenarios", require_d=True)
+            scenarios_root.mkdir(parents=True, exist_ok=False)
 
             build_stage = resolve_contained_path(run_root, "build", require_d=True)
             build_stage.mkdir(parents=True, exist_ok=False)
@@ -2819,8 +2828,9 @@ def run_suite(
                 rec = _scenario_base_record(res, lockstep=lockstep)
                 pub_path: Optional[Path] = None
                 start_ts = time.monotonic()
-                default_log = resolve_contained_path(run_root, "scenarios", res.spec.id, "runner.log", require_d=True)
+                default_log = scenarios_root / res.spec.id / "runner.log"
                 try:
+                    default_log = resolve_contained_path(scenarios_root, res.spec.id, "runner.log", require_d=True)
                     exit_code, raw_report_path, raw_log_path, elapsed = worker_impl(
                         res,
                         work_root=run_root,
