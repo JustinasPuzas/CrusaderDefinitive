@@ -1688,6 +1688,88 @@ class ReplayTheaterTests(unittest.TestCase):
             assert.match(envCol.tip.textContent, /Iron seam/);
             envCol.dispose();
 
+            // 2D. Compound water/woodland aliases and non-override of numeric defaults by generic 'ground':
+            //     Code 8 'Seawater' -> natural water (NOT dug moat), custom 'Freshwater' -> natural water,
+            //     Code 5 'Wooded ground' -> trees (NOT open ground), custom 'Lakeshore' -> natural water (NOT iron),
+            //     custom 'Rainforest' -> trees, and Code 5 with unfamiliar 'Brushy ground' -> falls back to trees.
+            const compoundRec = {
+                schemaVersion: 3, matchId: 'terrain-compound', map: 'Coast', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100, playableRows: playable100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                terrain: {
+                    legend: {
+                        '5': 'Wooded ground',
+                        '8': 'Seawater',
+                        '9': 'Freshwater',
+                        '10': 'Dug moat',
+                        '11': 'Lakeshore',
+                        '12': 'Rainforest',
+                        '13': 'Saltwater',
+                    },
+                    runs: [
+                        [100, 15, 0, 100, 5, 8, 0],   // Wooded ground -> trees
+                        [100, 25, 0, 100, 8, 8, 0],   // Seawater on code 8 -> natural water (NOT dug moat)
+                        [100, 35, 0, 100, 9, 8, 0],   // Freshwater -> natural water
+                        [100, 45, 0, 100, 10, 8, 0],  // Dug moat -> dug moat (distinct from Seawater/Freshwater)
+                        [100, 55, 0, 100, 11, 8, 0],  // Lakeshore -> natural water (NOT iron via 'ore')
+                        [100, 65, 0, 100, 12, 8, 0],  // Rainforest -> trees
+                        [100, 75, 0, 100, 13, 8, 0],  // Saltwater -> natural water
+                    ],
+                },
+                frames: [{ tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], troops: [] }],
+            };
+            const envCmp = createViewerEnv([compoundRec]);
+            const patternAtRow = (env, y) => {
+                const pt = env.tilePoint(0, y);
+                const m = env.ctx.ops.find(o => o.op === 'fillRect' && o.fillStyle && o.fillStyle.__pattern &&
+                    near(o.y + o.h / 2, pt.py, 1.5) && o.w > 200);
+                return m ? m.fillStyle : null;
+            };
+            assert.equal(baseFillAtRow(envCmp, 15), newColors.trees, 'Code 5 Wooded ground must paint trees green');
+            assert.equal(baseFillAtRow(envCmp, 25), newColors.water, 'Code 8 Seawater must paint natural water blue, not moat');
+            assert.equal(baseFillAtRow(envCmp, 35), newColors.water, 'Custom Freshwater must paint natural water blue');
+            assert.equal(baseFillAtRow(envCmp, 45), newColors.moat, 'Dug moat must remain distinct from Seawater and Freshwater');
+            assert.equal(baseFillAtRow(envCmp, 55), newColors.water, 'Lakeshore must paint natural water blue, not iron');
+            assert.equal(baseFillAtRow(envCmp, 65), newColors.trees, 'Rainforest must paint trees green');
+            assert.equal(baseFillAtRow(envCmp, 75), newColors.water, 'Saltwater must paint natural water blue');
+            // Zoomed-in pattern for Seawater matches Freshwater (natural water) and differs from Dug moat!
+            const seaPat = patternAtRow(envCmp, 25), freshPat = patternAtRow(envCmp, 35), moatPat = patternAtRow(envCmp, 45);
+            const woodPat = patternAtRow(envCmp, 15), rainPat = patternAtRow(envCmp, 65);
+            assert.ok(seaPat && seaPat === freshPat && seaPat !== moatPat,
+                'Seawater and Freshwater must share natural water texture and differ from dug moat hatching');
+            assert.ok(woodPat && woodPat === rainPat,
+                'Wooded ground must draw forest canopy pattern matching Rainforest');
+            // Inspector and hover tooltip verify Seawater & Freshwater -> Observed water (NOT Observed moat).
+            click(envCmp, 50, 25);
+            assert.match(envCmp.ensure('tile-state').textContent, /Observed water · Seawater/);
+            hover(envCmp, 50, 25);
+            assert.match(envCmp.tip.textContent, /Seawater/);
+            click(envCmp, 50, 35);
+            assert.match(envCmp.ensure('tile-state').textContent, /Observed water · Freshwater/);
+            click(envCmp, 50, 45);
+            assert.match(envCmp.ensure('tile-state').textContent, /Observed moat · Dug moat/);
+            hover(envCmp, 50, 15);
+            assert.match(envCmp.tip.textContent, /Wooded ground/);
+            envCmp.dispose();
+
+            // Generic '* ground' phrase with no explicit open keyword must NOT override code 5 tree default.
+            const fallbackTreeRec = {
+                schemaVersion: 3, matchId: 'terrain-tree-default', map: 'Grove', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100, playableRows: playable100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                terrain: {
+                    legend: { '5': 'Brushy ground' },
+                    runs: [[100, 20, 0, 100, 5, 8, 0]],
+                },
+                frames: [{ tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], troops: [] }],
+            };
+            const envFb = createViewerEnv([fallbackTreeRec]);
+            assert.equal(baseFillAtRow(envFb, 20), newColors.trees,
+                'Code 5 with unrecognized "... ground" legend must keep numeric default trees rather than open');
+            envFb.dispose();
+
             // 3. Large zoomed-out map (800x800, scale < 2.5) skips heavy pattern overlay for 60 FPS performance.
             const largeRec = {
                 schemaVersion: 3, matchId: 'terrain-large', map: 'Huge', recordingSeat: 1, battlefieldSeat: 1,

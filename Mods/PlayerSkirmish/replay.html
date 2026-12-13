@@ -619,18 +619,18 @@ function classifyTerrain(code){
   const text=raw.replace(/_/g,' ');
   let kind=null;
   if(text){
-    if(/\bunobserved\b/i.test(text))kind='unobserved';
-    else if(/\b(?:buildings?|footprints?)\b/i.test(text))kind='footprint';
-    else if(/\b(?:masonry|walls?)\b/i.test(text))kind='masonry';
-    else if(/\bmoats?\b/i.test(text))kind='moat';
-    else if(/\b(?:oasis|oases|fertile|farmlands?|farms?)\b/i.test(text))kind='fertile';
-    else if(/\b(?:trees?|forest(?:s|ed|ry)?|woods?|woodlands?|timber)\b/i.test(text))kind='trees';
-    else if(/\b(?:iron|ores?)\b/i.test(text))kind='iron';
-    else if(/\b(?:(?:lime|sand)?stones?|stony|quarry|quarries)\b/i.test(text))kind='stone';
-    else if(/\b(?:pitch|oil|tar)\b/i.test(text))kind='pitch';
-    else if(/\b(?:water\w*|rivers?|lakes?|seas?|fords?)\b/i.test(text))kind='water';
-    else if(/\b(?:blocked|cliffs?|ridges?|mountains?)\b/i.test(text))kind='cliff';
-    else if(/\b(?:open|plains?|ground)\b/i.test(text))kind='open';
+    if(/\bunobserved\b|\bunknown\b/i.test(text))kind='unobserved';
+    else if(/\b(?:buildings?|footprints?|structures?)\b/i.test(text))kind='footprint';
+    else if(/\b(?:masonry|walls?|walled|parapets?|battlements?)\b/i.test(text))kind='masonry';
+    else if(/\bmoat(?:s|ed)?\b|\b(?:dug|water)moats?\b/i.test(text))kind='moat';
+    else if(/\b(?:oases|oasis|fertile\w*|farm\w*)\b|oasis|farmland/i.test(text))kind='fertile';
+    else if(/tree|forest|wood|timber/i.test(text))kind='trees';
+    else if(/\b(?:iron\w*|ores?)\b/i.test(text))kind='iron';
+    else if(/stone|\bstony\b|\bquarr(?:y|ies|ied)\b/i.test(text))kind='stone';
+    else if(/\b(?:pitch\w*|oil(?:s|y|ed)?|tar(?:s|ry|red|pits?)?)\b/i.test(text))kind='pitch';
+    else if(/water|\b(?:river\w*|lake\w*|sea(?:s|water|side|shore|bed|floor|way)?|ford(?:s|able|ing)?)\b/i.test(text))kind='water';
+    else if(/\b(?:blocked|cliffs?|ridges?|mountains?|impassable|ledges?|crags?|steep)\b/i.test(text))kind='cliff';
+    else if(/\b(?:open|plains?|flat|clear|passable|desert|sand(?:y)?)\b|^ground$/i.test(text))kind='open';
   }
   if(!kind)kind=terrainDefaultKinds.get(code) || 'other';
   terrainKindCache.set(code,kind);
@@ -884,7 +884,7 @@ function compass(){
   }
   ctx.restore();
 }
-const emptyDash=[];
+const emptyDash=[],sitePlanDash=[3,3];
 const makeIcon=(path,detail='',unit=16)=>({
   path:typeof path==='string'?new Path2D(path):path,
   detail:detail?(typeof detail==='string'?new Path2D(detail):detail):null,
@@ -1463,7 +1463,7 @@ function drawConstruction(frame,X,Y,scale){
     const px=X((bounds.minX+bounds.maxX)/2),py=Y((bounds.minY+bounds.maxY)/2),ex=X(site.sx),ey=Y(site.sy);
     ctx.strokeStyle=site.kind===-1 && state.built?'#65b6d6':sides[site.owner] || '#e4ddd0';ctx.fillStyle=ctx.strokeStyle;
     ctx.globalAlpha=lost?.55:1;ctx.lineWidth=selectedSite===site.key?2.4:1;
-    ctx.setLineDash(planned?[3,3]:[]);
+    ctx.setLineDash(planned?sitePlanDash:emptyDash);
     if(site.x!==site.sx || site.y!==site.sy){ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(ex,ey);ctx.stroke();}
     if(kind<0 || kind>=74 && kind<=78)drawFortification(ctx,kind,px,py,size,{color:sides[site.owner] || '#e4ddd0',planned:!state.built,direction:masonry?.direction,unknownSubtype:kind===-25 && (!masonry?.typed || masonry.height===null)});
     else drawBuildingIcon(ctx,buildingIconFor(kind),px,py,size,sides[site.owner] || '#e4ddd0',!state.built);
@@ -1471,7 +1471,7 @@ function drawConstruction(frame,X,Y,scale){
     if(lost){ctx.beginPath();ctx.moveTo(px-3,py-3);ctx.lineTo(px+3,py+3);ctx.moveTo(px+3,py-3);ctx.lineTo(px-3,py+3);ctx.stroke();}
     hitSites.push({key:site.key,x:px,y:py,size:Math.max(7,size),rank:state.built?2:planned?1:0,minX:bounds.minX,maxX:bounds.maxX,minY:bounds.minY,maxY:bounds.maxY,left:X(bounds.minX-.5),right:X(bounds.maxX+.5),top:Y(bounds.minY-.5),bottom:Y(bounds.maxY+.5)});
   }
-  ctx.setLineDash([]);ctx.globalAlpha=1;
+  ctx.setLineDash(emptyDash);ctx.globalAlpha=1;
 }
 function ordersAt(tick){
   if(selectedOrder && selectedOrder.tick<=tick && ownerAllowed(selectedOrder.seat))return [selectedOrder];
