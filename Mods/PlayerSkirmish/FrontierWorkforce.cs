@@ -214,14 +214,24 @@ public sealed unsafe partial class Captain
         return true;
     }
 
+    private static int EmergencyBreadCashFloor(E.PlayStateReturnData* hud, bool closeAssault)
+    {
+        // Match FrontierEconomy.ShouldBuyFrontierBread: below 20 food, emergency bread requires
+        // at least Math.Max(40, live bread quote) remaining after pending debits.
+        int breadQuote = Math.Max(40, GoodBuyQuote(hud, Enums.Goods.STORED_FOOD_BREAD));
+        if (closeAssault)
+            return hud->total_food < 20 ? breadQuote : 20;
+        return breadQuote * 2;
+    }
+
     private void RecruitWorkforceEmergency(int tick,E.PlayStateReturnData* hud)
     {
         int clock=hud->game_time;
         if(peaceActive || !WorkforceBudget.EmergencyAllowance(emergencyWorkforceHires,clock,nextEmergencyHire) ||
             !workforce.MayHireDefender(hud->peasants_available_for_troops,
                 PendingWorkplace(clock),closeWorkforceThreat,defendersAtKeep))return;
-        int pendingDebits=frontierName=="The Copper Rider" ? PendingGoldDebits(clock) : 0;
-        int stockedFloor=hud->total_food<15 ? Math.Max(40,GoodBuyQuote(hud,Enums.Goods.STORED_FOOD_BREAD)) : 20;
+        int pendingDebits=PendingGoldDebits(clock);
+        int stockedFloor=EmergencyBreadCashFloor(hud,true);
         int stockedCash=hud->gold-pendingDebits-stockedFloor;
         int cash=hud->gold-pendingDebits-(hud->total_food<20 ? 300 : hud->total_food<40 ? 225 : 75);
         int type=0;

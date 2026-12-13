@@ -192,23 +192,33 @@ public sealed unsafe partial class Captain
         bool postOpening=firstRegularHireObserved || fighters>0;
         // Preserve opening pre-first-hire paid-supply recovery when there is no active threat.
         if(!activeThreat && (!postOpening || !hasStockedWeapons))return false;
-        int pendingDebits=frontierName=="The Copper Rider" ? PendingGoldDebits(clock) : 0;
-        int breadQuote=Math.Max(40,GoodBuyQuote(hud,Enums.Goods.STORED_FOOD_BREAD));
-        int famineFloor=closeWorkforceThreat>=3 ? (hud->total_food<15 ? breadQuote : 20) : breadQuote*2;
+        int pendingDebits=PendingGoldDebits(clock);
+        int famineFloor=EmergencyBreadCashFloor(hud,closeWorkforceThreat>=3);
         int defensiveFunds=hud->gold-pendingDebits-famineFloor;
         if(defensiveFunds<12)return false;
-        int minScreen=(shooters>=4 || heavyEnemies>=3 || closeWorkforceThreat>=2) ?
-            (shooters>=8 || heavyEnemies>=5 ? 4 : 2) : 0;
-        if(melee<minScreen) {
+        int wantedLine=Math.Max(4,Math.Min((guard+2)/3,Math.Max(4,(heavyEnemies+2)/3)));
+        bool needMeleeScreen=melee<wantedLine &&
+            ((melee<2 && (shooters>=(melee==0 ? 3 : 4) || closeWorkforceThreat>=2)) ||
+             ((melee+1)*3<=shooters) || (heavyEnemies>=5 && melee*2<shooters));
+        if(needMeleeScreen) {
             if(hasPikes && defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_PIKEMAN,hud))
                 return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_PIKEMAN,true);
-            if(closeWorkforceThreat>=2 && melee<2 && Count(counts,MercenaryPost)>0 &&
-                defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SWORDSMAN,hud))
-                return RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sword,true);
-            if(closeWorkforceThreat>=2 && melee<2 && Count(counts,BedouinStockade)>0 &&
-                defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH,hud))
-                return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH,true);
+            if(hud->total_food>=20 || closeWorkforceThreat>=2) {
+                if(Count(counts,MercenaryPost)>0 &&
+                    defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SWORDSMAN,hud))
+                    return RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sword,true);
+                if(Count(counts,BedouinStockade)>0 &&
+                    defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH,hud))
+                    return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_EUNUCH,true);
+            }
         }
+        int horses=Math.Max(ownMix[2],Count(frontierRoster,Horse));
+        int horseCost=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN,hud);
+        int wantedHorses=Math.Max(6,Math.Min(32,Math.Max(6,fighters/3)));
+        if(specialty==FrontierLords.Specialty.Cavalry && Count(counts,MercenaryPost)>0 &&
+            hud->total_food>=25 && closeWorkforceThreat<5 && defensiveFunds>=horseCost &&
+            shooters>=3 && melee>=2 && horses<wantedHorses && (horses+1)*2<=shooters)
+            return RecruitFrontierUnit(tick,hud,(Enums.eChimps)Horse,true);
         int stockedCap=Math.Max(guard+12,28);
         if(hasCrossbows && (activeThreat || Count(frontierRoster,Crossbowman)<stockedCap) &&
             defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))
@@ -219,7 +229,7 @@ public sealed unsafe partial class Captain
         if(hasBows && (activeThreat || fighters<stockedCap) &&
             defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud))
             return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER,true);
-        if(!activeThreat)return false;
+        if(!activeThreat || hasCrossbows || hasPikes)return false;
         if(melee<2 && (shooters>=4 || heavyEnemies>=3) && hud->total_food>=20) {
             if(Count(counts,MercenaryPost)>0 && defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SWORDSMAN,hud))
                 return RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sword,true);
@@ -294,7 +304,7 @@ public sealed unsafe partial class Captain
         // shooter and keep-screen core is standing and funds/food permit.
         int wantedHorses=Math.Max(6,Math.Min(32,Math.Max(6,fighters/3)));
         if(specialty==FrontierLords.Specialty.Cavalry && Count(counts,MercenaryPost)>0 && hud->total_food>=25 &&
-            closeWorkforceThreat<5 && funds>=horseCost && shooters>=4 && melee>=2 &&
+            closeWorkforceThreat<5 && funds>=horseCost && shooters>=3 && melee>=2 &&
             horses<wantedHorses && (horses+1)*2<=shooters &&
             RecruitFrontierUnit(tick,hud,(Enums.eChimps)Horse))
             return;
@@ -409,30 +419,45 @@ public sealed unsafe partial class Captain
             (lord.Elevation>0 || tile.height_layer>tile.default_height_layer || tile.structure_layer!=0)));
     }
 
-    private bool LordStepWalkable(int x,int y,List<Building> buildings)
+    private struct KeepExit
+    {
+        public int DoorX, DoorY, GroundX, GroundY, ApproachClearance, ExitClearance;
+    }
+
+    private static bool LordLink(int x,int y,int nx,int ny,Func<int,int,E.LogicDebugInfo> read)
+    {
+        int dx=Math.Sign(nx-x),dy=Math.Sign(ny-y);
+        if(dx==0 && dy==0)return false;
+        // Native directions run clockwise from north (1), east (4), south (16), west (64).
+        int link=dx>0 ? dy<0?2:dy>0?8:4 : dx<0 ? dy<0?128:dy>0?32:64 : dy<0?1:16;
+        int reverse=((link<<4)|(link>>4))&255;
+        return (read(x,y).path_linkage_layer&link)!=0 &&
+            (read(nx,ny).path_linkage_layer&reverse)!=0;
+    }
+
+    private bool LordStepWalkable(int x,int y,List<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
     {
         if(!GameWorld.ContainsCoordinate(x,y))return false;
-        var tile=(siegeTerrain ?? Terrain)(x,y);
-        if(tile.path_connection_layer<=0 || (tile.logic_layer&MoatFlag)!=0)return false;
+        var tile=read(x,y);
+        if(tile.path_connection_layer<=0 || (tile.logic_layer&(0x4000|MoatFlag))!=0)return false;
         if(tile.structure_layer==0 && !TeamEnclosure.Wall(tile))return true;
         if(buildings==null)return false;
         return buildings.Any(b=>b.Id==tile.structure_layer &&
             (b.Owner==seat || alliedLords!=null && alliedLords.Contains(b.Owner)) &&
-            (IsKeepDoor(b.Type) || TeamEnclosure.Gate(b.Type) &&
-                (closedWorkerGates==null || !closedWorkerGates.ContainsKey(b.Id))));
+            (IsKeepDoor(b.Type) || b.Type==Campground && tile.height_layer==tile.default_height_layer ||
+                TeamEnclosure.Gate(b.Type) && (closedWorkerGates==null || !closedWorkerGates.ContainsKey(b.Id))));
     }
 
-    private bool LordWithdrawalLegSafe(int fromX,int fromY,int toX,int toY,List<Soldier> meleeFoes,
-        List<Building> buildings,out int minClearance)
+    private static bool LordSegmentMeleeSafe(int fromX,int fromY,int toX,int toY,List<Soldier> meleeFoes,out int minClearance)
     {
         minClearance=999;
         int steps=SupportDistance(fromX,fromY,toX,toY);
-        if(steps<=0)return false;
-        int px=fromX,py=fromY;
+        if(steps<=0) {
+            minClearance=meleeFoes.Select(u=>u.Distance(fromX,fromY)).DefaultIfEmpty(999).Min();
+            return true;
+        }
         for(int step=1;step<=steps;step++) {
             int nx=fromX+(toX-fromX)*step/steps, ny=fromY+(toY-fromY)*step/steps;
-            if(!LordStepWalkable(nx,ny,buildings))return false;
-            if(nx!=px && ny!=py && !LordStepWalkable(nx,py,buildings) && !LordStepWalkable(px,ny,buildings))return false;
             foreach(var foe in meleeFoes) {
                 int startDist=SupportDistance(fromX,fromY,foe.X,foe.Y);
                 int dist=SupportDistance(nx,ny,foe.X,foe.Y);
@@ -441,34 +466,108 @@ public sealed unsafe partial class Captain
                 int required=startDist<10 ? Math.Min(10,startDist+step/2) : 10;
                 if(dist<required)return false;
             }
+        }
+        return true;
+    }
+
+    private bool LordWithdrawalLegSafe(int fromX,int fromY,int toX,int toY,List<Soldier> meleeFoes,
+        List<Building> buildings,Func<int,int,E.LogicDebugInfo> read,out int minClearance)
+    {
+        minClearance=999;
+        int steps=SupportDistance(fromX,fromY,toX,toY);
+        if(steps<=0)return false;
+        int px=fromX,py=fromY;
+        for(int step=1;step<=steps;step++) {
+            int nx=fromX+(toX-fromX)*step/steps, ny=fromY+(toY-fromY)*step/steps;
+            if(!LordStepWalkable(nx,ny,buildings,read) || !LordLink(px,py,nx,ny,read))return false;
+            if(nx!=px && ny!=py && (!LordStepWalkable(nx,py,buildings,read) || !LordStepWalkable(px,ny,buildings,read)))return false;
+            foreach(var foe in meleeFoes) {
+                int startDist=SupportDistance(fromX,fromY,foe.X,foe.Y);
+                int dist=SupportDistance(nx,ny,foe.X,foe.Y);
+                if(dist<minClearance)minClearance=dist;
+                int required=startDist<10 ? Math.Min(10,startDist+step/2) : 10;
+                if(dist<required)return false;
+            }
             px=nx;py=ny;
         }
         return true;
     }
 
+    private List<KeepExit> CollectKeepExits(Building keep,List<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+    {
+        var exits=new List<KeepExit>();
+        var body=new HashSet<int>();
+        for(int x=keep.X-2;x<=keep.X+12;x++)for(int y=keep.Y-2;y<=keep.Y+12;y++)
+            if(GameWorld.ContainsCoordinate(x,y) && read(x,y).structure_layer==keep.Id)
+                body.Add(x*GameWorld.NativeWidth+y);
+        if(body.Count==0)return exits;
+        var entries=buildings==null ? new Dictionary<int,Building>() :
+            buildings.Where(b=>b.Owner==keep.Owner && IsKeepDoor(b.Type) &&
+                SupportDistance(b.X,b.Y,keep.X+3,keep.Y+3)<=10).ToDictionary(b=>b.Id);
+        var camps=buildings==null ? new HashSet<int>() :
+            new HashSet<int>(buildings.Where(b=>b.Type==Campground && b.Owner==keep.Owner &&
+                SupportDistance(b.X,b.Y,keep.X+3,keep.Y+3)<=12).Select(b=>b.Id));
+        int[][] orth={new[]{0,-1},new[]{1,0},new[]{0,1},new[]{-1,0}};
+        var attachedEntries=new HashSet<int>();
+        foreach(int cell in body) {
+            int cx=cell/GameWorld.NativeWidth, cy=cell%GameWorld.NativeWidth;
+            foreach(var dir in orth) {
+                int nx=cx+dir[0], ny=cy+dir[1];
+                if(!GameWorld.ContainsCoordinate(nx,ny))continue;
+                int id=read(nx,ny).structure_layer;
+                if(entries.ContainsKey(id))attachedEntries.Add(id);
+            }
+        }
+        var seen=new HashSet<int>();
+        for(int x=keep.X-3;x<=keep.X+13;x++)for(int y=keep.Y-3;y<=keep.Y+13;y++) {
+            if(!GameWorld.ContainsCoordinate(x,y))continue;
+            var via=read(x,y);
+            bool floor=body.Contains(x*GameWorld.NativeWidth+y) && via.height_layer==via.default_height_layer;
+            bool door=entries.ContainsKey(via.structure_layer) && attachedEntries.Contains(via.structure_layer);
+            if((!floor && !door) || via.path_connection_layer<=0 || (via.logic_layer&(0x4000|MoatFlag))!=0)continue;
+            foreach(var dir in orth) {
+                int gx=x+dir[0], gy=y+dir[1];
+                if(!GameWorld.ContainsCoordinate(gx,gy))continue;
+                var ground=read(gx,gy);
+                if(ground.path_connection_layer<=0 || TeamEnclosure.Wall(ground) ||
+                    (ground.logic_layer&(0x4000|MoatFlag))!=0 ||
+                    ground.structure_layer!=0 && !camps.Contains(ground.structure_layer) ||
+                    ground.height_layer!=ground.default_height_layer)continue;
+                if(!LordLink(x,y,gx,gy,read))continue;
+                if(!seen.Add(gx*GameWorld.NativeWidth+gy))continue;
+                exits.Add(new KeepExit{DoorX=x,DoorY=y,GroundX=gx,GroundY=gy});
+            }
+        }
+        return exits;
+    }
+
     private int[] SelectLordWithdrawalTarget(Soldier lord,List<Soldier> ours,List<Soldier> enemies,
         List<Soldier> meleeFoes,List<Building> buildings)
     {
+        var read=siegeTerrain ?? Terrain;
         var currentKeep=LordCurrentKeep(lord,buildings);
-        int exitX=lord.X, exitY=lord.Y;
-        int exitClearance=999;
+        var safeExits=new List<KeepExit>();
+        var threatenedExits=new List<KeepExit>();
         if(currentKeep!=null) {
-            var doors=buildings==null ? new List<Building>() : buildings.Where(b=>b.Owner==currentKeep.Owner &&
-                IsKeepDoor(b.Type) && SupportDistance(b.X,b.Y,currentKeep.X+3,currentKeep.Y+3)<=10).ToList();
-            if(doors.Count==0) {
-                // Without an observed keep door, we cannot verify which side the stairs descend on.
-                // Hold the keep top whenever enemy melee threatens the keep perimeter.
-                if(meleeFoes.Any(u=>u.Distance(currentKeep.X+3,currentKeep.Y+3)<=10 || u.Distance(lord.X,lord.Y)<=8))
-                    return null;
-            } else {
-                var safeDoor=doors.Where(d=>meleeFoes.All(u=>u.Distance(d.X,d.Y)>=10 &&
-                        u.Distance(d.X,d.Y)>=lord.Distance(u.X,u.Y)))
-                    .OrderByDescending(d=>meleeFoes.Select(u=>u.Distance(d.X,d.Y)).DefaultIfEmpty(999).Min())
-                    .ThenBy(d=>d.Id).FirstOrDefault();
-                if(safeDoor==null)return null;
-                exitX=safeDoor.X; exitY=safeDoor.Y;
-                exitClearance=meleeFoes.Select(u=>u.Distance(exitX,exitY)).DefaultIfEmpty(999).Min();
+            var exits=CollectKeepExits(currentKeep,buildings,read);
+            if(exits.Count==0)return null;
+            foreach(var exit in exits) {
+                int approachClearance;
+                bool doorClear=meleeFoes.All(u=>u.Distance(exit.DoorX,exit.DoorY)>=10 &&
+                    u.Distance(exit.GroundX,exit.GroundY)>=10 &&
+                    u.Distance(exit.DoorX,exit.DoorY)>=lord.Distance(u.X,u.Y) &&
+                    u.Distance(exit.GroundX,exit.GroundY)>=lord.Distance(u.X,u.Y));
+                if(doorClear && LordSegmentMeleeSafe(lord.X,lord.Y,exit.DoorX,exit.DoorY,meleeFoes,out approachClearance)) {
+                    var verified=exit;
+                    verified.ApproachClearance=approachClearance;
+                    verified.ExitClearance=meleeFoes.Select(u=>Math.Min(u.Distance(exit.DoorX,exit.DoorY),
+                        u.Distance(exit.GroundX,exit.GroundY))).DefaultIfEmpty(999).Min();
+                    safeExits.Add(verified);
+                } else {
+                    threatenedExits.Add(exit);
+                }
             }
+            if(safeExits.Count==0)return null;
         }
         var candidates=new List<int[]>();
         var seen=new HashSet<int>();
@@ -497,9 +596,31 @@ public sealed unsafe partial class Captain
             int dist=lord.Distance(cx,cy);
             if(dist<8 || dist>90)continue;
             if(enemies.Any(u=>u.Distance(cx,cy)<12) || meleeFoes.Any(u=>u.Distance(cx,cy)<14))continue;
-            int pathClearance;
-            if(!LordWithdrawalLegSafe(exitX,exitY,cx,cy,meleeFoes,buildings,out pathClearance))continue;
-            int minClearance=Math.Min(exitClearance,pathClearance);
+            int minClearance;
+            if(currentKeep!=null) {
+                int bestExitDist=int.MaxValue;
+                KeepExit chosenExit=default(KeepExit);
+                bool foundExit=false;
+                foreach(var exit in safeExits) {
+                    int exitDist=SupportDistance(exit.GroundX,exit.GroundY,cx,cy);
+                    if(exitDist<bestExitDist) {
+                        bestExitDist=exitDist;
+                        chosenExit=exit;
+                        foundExit=true;
+                    }
+                }
+                if(!foundExit)continue;
+                // Native move orders receive only the destination tile; reject destinations
+                // where a threatened attached exit is closer or tied with the clear exit.
+                if(threatenedExits.Any(t=>SupportDistance(t.GroundX,t.GroundY,cx,cy)<=bestExitDist+2))continue;
+                int pathClearance;
+                if(!LordWithdrawalLegSafe(chosenExit.GroundX,chosenExit.GroundY,cx,cy,meleeFoes,buildings,read,out pathClearance))continue;
+                minClearance=Math.Min(chosenExit.ExitClearance,Math.Min(chosenExit.ApproachClearance,pathClearance));
+            } else {
+                int pathClearance;
+                if(!LordWithdrawalLegSafe(lord.X,lord.Y,cx,cy,meleeFoes,buildings,read,out pathClearance))continue;
+                minClearance=pathClearance;
+            }
             int defenders=ours.Count(u=>FieldSoldier(u) && u.Distance(cx,cy)<=10);
             int heavyDefenders=ours.Count(u=>FormationHeavy(u) && u.Distance(cx,cy)<=10);
             bool insideCastle=shared!=null && shared.ContainsInterior(cx,cy,2);

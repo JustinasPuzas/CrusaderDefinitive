@@ -95,9 +95,10 @@ public sealed unsafe partial class Captain
         hud.trade_buy_costs[GoodBread] = 40;
 
         CheckCombat(!cap.FrontierFoodServed(&hud), "precondition: foodServed is false under raid food disruption");
+        hud.gold = 140; // below 80+80 for Sword/Horse, above 80+20 for stocked Crossbowman
         cap.RecruitFrontier(87110, &hud);
         CheckCombat(sink.Recruited.Count == 1 && sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_XBOWMAN,
-            "unblock stocked-crossbow defensive recruitment when foodServed is false and cash is 180g");
+            "unblock stocked-crossbow defensive recruitment when foodServed is false and cash is 140g");
 
         // Even during a raid lull (frontierThreat == 0), post-opening Copper with 20 idle peasants
         // and stocked crossbows must not freeze recruitment at 12 crossbows.
@@ -105,12 +106,13 @@ public sealed unsafe partial class Captain
         cap.frontierThreat = 0;
         cap.nextFrontierHire = 0;
         hud.game_time = 87200;
+        hud.gold = 140;
         cap.RecruitFrontier(87200, &hud);
         CheckCombat(sink.Recruited.Count == 1 && sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_XBOWMAN,
             "keep hiring stocked crossbows in raid lulls when idle peasants and armoury stock are available");
 
         // Regular path with foodServed == true, food < 40 (225g reserve), and CopperPaidSupplyReserve (200g)
-        // at gold = 210 must still hire stocked crossbowmen after opening hire.
+        // at gold = 210 must still hire defensive troops after opening hire.
         sink.Recruited.Clear();
         cap.previousFoodBuy = 86500;
         cap.lastFoodBuy = 87000;
@@ -122,8 +124,165 @@ public sealed unsafe partial class Captain
         CheckCombat(cap.FrontierFoodServed(&hud) && cap.CopperPaidSupplyActive(&hud),
             "precondition: foodServed true via paid supply with food < 40 and paidSupplyActive");
         cap.RecruitFrontier(87300, &hud);
-        CheckCombat(sink.Recruited.Count == 1 && sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_XBOWMAN,
-            "unblock stocked-crossbow recruitment when food<40 and paid-supply reserves pin cash at 210g");
+        CheckCombat(sink.Recruited.Count == 1 &&
+            (sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_XBOWMAN || sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_ARAB_SWORDSMAN),
+            "unblock defensive recruitment when food<40 and paid-supply reserves pin cash at 210g");
+
+        // QA Finding 1: Disrupted food service (MayHireRegular == false) at 235g, 35 food, 20 idle peasants,
+        // MercenaryPost, and sustained stocked crossbows must still build Copper's mixed composition.
+        // Run A: existing 4-sword screen across 10 opportunities -> must hire Horse Archers alongside Crossbowmen.
+        RecordingOrderSink mixSinkA;
+        var capMixA = CreateCombatCaptain("The Copper Rider", out mixSinkA);
+        capMixA.SetPeaceMinutes(30); capMixA.peaceActive = false; capMixA.firstRegularHireObserved = true;
+        capMixA.counts[Granary] = 1; capMixA.counts[Market] = 1; capMixA.counts[Stockpile] = 1;
+        capMixA.counts[MercenaryPost] = 1; capMixA.counts[StoneBarracks] = 1; capMixA.counts[Armoury] = 1;
+        capMixA.workforce.Observe(Woodcutter, 0, 1, 1); capMixA.workforce.Observe(Orchard, 0, 1, 1);
+        capMixA.timberOutput.Observe(80000, 100, true); capMixA.timberOutput.Observe(86000, 110, true);
+        capMixA.foodOutput.Observe(80000, 80, true); capMixA.foodOutput.Observe(84000, 84, true); // foodServed == false
+        capMixA.frontierRoster[Sword] = 4;
+        capMixA.frontierThreat = 3; capMixA.closeWorkforceThreat = 0;
+        var mixHudA = default(E.PlayStateReturnData);
+        mixHudA.population = 56; mixHudA.total_food = 35; mixHudA.resources[GoodWood] = 60;
+        mixHudA.peasants_available_for_troops = 20; mixHudA.trade_buy_costs[GoodBread] = 40;
+        int mixProdA = 0;
+        for (int step = 0; step < 10; step++) {
+            int t = 87400 + step * 30;
+            mixHudA.game_time = t;
+            mixHudA.gold = 235;
+            mixHudA.resources[GoodCrossbows] = 24; mixHudA.resources[GoodLeatherArmour] = 24;
+            int before = mixSinkA.Recruited.Count;
+            capMixA.RecruitFrontier(t, &mixHudA);
+            CheckCombat(mixSinkA.Recruited.Count == before + 1, "disrupted-supply mixed-army run A must recruit on step " + step);
+            int hiredType = (int)mixSinkA.Recruited[mixSinkA.Recruited.Count - 1];
+            capMixA.frontierRoster[hiredType] = Count(capMixA.frontierRoster, hiredType) + 1;
+            int idx = Array.IndexOf(mercTypes, hiredType);
+            if (idx >= 0) capMixA.ownMix[idx]++;
+            capMixA.ObserveRegularHireCompletion(t + 2, ++mixProdA);
+        }
+        CheckCombat(Count(capMixA.frontierRoster, Horse) >= 2 && Count(capMixA.frontierRoster, Crossbowman) >= 4,
+            "train horse archers alongside stocked crossbows during disrupted food service with existing sword screen (horses=" +
+            Count(capMixA.frontierRoster, Horse) + ", xbows=" + Count(capMixA.frontierRoster, Crossbowman) + ")");
+
+        // Run B: zero heavy melee and no pikes across 10 opportunities (raid outside close-workforce radius)
+        // -> must recruit heavy melee screen (Sword) AND Horse Archers alongside Crossbowmen.
+        RecordingOrderSink mixSinkB;
+        var capMixB = CreateCombatCaptain("The Copper Rider", out mixSinkB);
+        capMixB.SetPeaceMinutes(30); capMixB.peaceActive = false; capMixB.firstRegularHireObserved = true;
+        capMixB.counts[Granary] = 1; capMixB.counts[Market] = 1; capMixB.counts[Stockpile] = 1;
+        capMixB.counts[MercenaryPost] = 1; capMixB.counts[StoneBarracks] = 1; capMixB.counts[Armoury] = 1;
+        capMixB.workforce.Observe(Woodcutter, 0, 1, 1); capMixB.workforce.Observe(Orchard, 0, 1, 1);
+        capMixB.timberOutput.Observe(80000, 100, true); capMixB.timberOutput.Observe(86000, 110, true);
+        capMixB.foodOutput.Observe(80000, 80, true); capMixB.foodOutput.Observe(84000, 84, true); // foodServed == false
+        capMixB.frontierThreat = 3; capMixB.closeWorkforceThreat = 0;
+        var mixHudB = default(E.PlayStateReturnData);
+        mixHudB.population = 56; mixHudB.total_food = 35; mixHudB.resources[GoodWood] = 60;
+        mixHudB.peasants_available_for_troops = 20; mixHudB.trade_buy_costs[GoodBread] = 40;
+        int mixProdB = 0;
+        for (int step = 0; step < 10; step++) {
+            int t = 87400 + step * 30;
+            mixHudB.game_time = t;
+            mixHudB.gold = 235;
+            mixHudB.resources[GoodCrossbows] = 24; mixHudB.resources[GoodLeatherArmour] = 24;
+            int before = mixSinkB.Recruited.Count;
+            capMixB.RecruitFrontier(t, &mixHudB);
+            CheckCombat(mixSinkB.Recruited.Count == before + 1, "disrupted-supply mixed-army run B must recruit on step " + step);
+            int hiredType = (int)mixSinkB.Recruited[mixSinkB.Recruited.Count - 1];
+            capMixB.frontierRoster[hiredType] = Count(capMixB.frontierRoster, hiredType) + 1;
+            int idx = Array.IndexOf(mercTypes, hiredType);
+            if (idx >= 0) capMixB.ownMix[idx]++;
+            capMixB.ObserveRegularHireCompletion(t + 2, ++mixProdB);
+        }
+        CheckCombat(Count(capMixB.frontierRoster, Sword) >= 2 && Count(capMixB.frontierRoster, Horse) >= 1 &&
+            Count(capMixB.frontierRoster, Crossbowman) >= 4,
+            "train heavy melee screen and horse archers alongside crossbows during disrupted food service (swords=" +
+            Count(capMixB.frontierRoster, Sword) + ", horses=" + Count(capMixB.frontierRoster, Horse) +
+            ", xbows=" + Count(capMixB.frontierRoster, Crossbowman) + ")");
+
+        // Also check flat-budget 235g (no cash replenishment) with 4-sword screen starting from 0 shooters -> still hires a Horse Archer above 80g bread floor.
+        RecordingOrderSink flatSink;
+        var capFlat = CreateCombatCaptain("The Copper Rider", out flatSink);
+        capFlat.SetPeaceMinutes(30); capFlat.peaceActive = false; capFlat.firstRegularHireObserved = true;
+        capFlat.counts[Granary] = 1; capFlat.counts[Market] = 1; capFlat.counts[Stockpile] = 1;
+        capFlat.counts[MercenaryPost] = 1; capFlat.counts[StoneBarracks] = 1; capFlat.counts[Armoury] = 1;
+        capFlat.workforce.Observe(Woodcutter, 0, 1, 1); capFlat.workforce.Observe(Orchard, 0, 1, 1);
+        capFlat.timberOutput.Observe(80000, 100, true); capFlat.timberOutput.Observe(86000, 110, true);
+        capFlat.foodOutput.Observe(80000, 80, true); capFlat.foodOutput.Observe(84000, 84, true);
+        capFlat.frontierRoster[Sword] = 4;
+        capFlat.frontierThreat = 3; capFlat.closeWorkforceThreat = 0;
+        var flatHud = default(E.PlayStateReturnData);
+        flatHud.gold = 235; flatHud.population = 56; flatHud.total_food = 35; flatHud.resources[GoodWood] = 60;
+        flatHud.resources[GoodCrossbows] = 24; flatHud.resources[GoodLeatherArmour] = 24;
+        flatHud.peasants_available_for_troops = 20; flatHud.trade_buy_costs[GoodBread] = 40;
+        int flatProd = 0;
+        for (int step = 0; step < 10; step++) {
+            int t = 87400 + step * 30;
+            flatHud.game_time = t;
+            int before = flatSink.Recruited.Count;
+            capFlat.RecruitFrontier(t, &flatHud);
+            if (flatSink.Recruited.Count == before) break;
+            var hired = flatSink.Recruited[flatSink.Recruited.Count - 1];
+            flatHud.gold -= UnitGoldCost(hired, &flatHud);
+            flatHud.peasants_available_for_troops--;
+            int hiredType = (int)hired;
+            if (hiredType == Crossbowman) { flatHud.resources[GoodCrossbows]--; flatHud.resources[GoodLeatherArmour]--; }
+            capFlat.frontierRoster[hiredType] = Count(capFlat.frontierRoster, hiredType) + 1;
+            int idx = Array.IndexOf(mercTypes, hiredType);
+            if (idx >= 0) capFlat.ownMix[idx]++;
+            capFlat.ObserveRegularHireCompletion(t + 2, ++flatProd);
+        }
+        CheckCombat(Count(capFlat.frontierRoster, Horse) >= 1 && flatHud.gold >= 80,
+            "hire at least one horse archer on a flat 235g disrupted-supply budget while preserving 80g bread floor (horses=" +
+            Count(capFlat.frontierRoster, Horse) + ", gold=" + flatHud.gold + ")");
+
+        // QA Finding 2: Close defense at 15..19 food MUST NOT spend the last affordable emergency bread purchase.
+        RecordingOrderSink breadFloorSink;
+        var capBreadFloor = CreateCombatCaptain("The Copper Rider", out breadFloorSink);
+        capBreadFloor.SetPeaceMinutes(30); capBreadFloor.peaceActive = false; capBreadFloor.firstRegularHireObserved = true;
+        capBreadFloor.counts[Granary] = 1; capBreadFloor.counts[Market] = 1; capBreadFloor.counts[Stockpile] = 1;
+        capBreadFloor.counts[MercenaryPost] = 1; capBreadFloor.counts[StoneBarracks] = 1; capBreadFloor.counts[Armoury] = 1;
+        capBreadFloor.workforce.Observe(Woodcutter, 0, 1, 1); capBreadFloor.workforce.Observe(Orchard, 0, 1, 1);
+        capBreadFloor.timberOutput.Observe(80000, 100, true); capBreadFloor.timberOutput.Observe(86000, 110, true);
+        capBreadFloor.foodOutput.Observe(80000, 80, true); capBreadFloor.foodOutput.Observe(84000, 84, true);
+        capBreadFloor.frontierRoster[Crossbowman] = 12;
+        capBreadFloor.closeWorkforceThreat = 4; capBreadFloor.frontierThreat = 4;
+        var bfHud = default(E.PlayStateReturnData);
+        bfHud.game_time = 87900; bfHud.gold = 55; bfHud.population = 56; bfHud.total_food = 17;
+        bfHud.resources[GoodWood] = 60; bfHud.resources[GoodCrossbows] = 20; bfHud.resources[GoodLeatherArmour] = 20;
+        bfHud.peasants_available_for_troops = 20; bfHud.trade_buy_costs[GoodBread] = 40;
+        capBreadFloor.RecruitFrontier(87900, &bfHud);
+        CheckCombat(breadFloorSink.Recruited.Count == 0,
+            "refuse 20g crossbow hire at 17 food and 55g under close assault so 40g emergency bread stays affordable");
+        // Live higher bread quote (50g) at 65g must also block a 20g hire (65 - 20 = 45 < 50).
+        bfHud.gold = 65; bfHud.trade_buy_costs[GoodBread] = 50;
+        capBreadFloor.RecruitFrontier(87910, &bfHud);
+        CheckCombat(breadFloorSink.Recruited.Count == 0,
+            "honor live 50g bread quote at 17 food and 65g under close assault");
+        // Pending 10g debit at 65g with 40g bread quote leaves 65 - 10 - 40 = 15 < 20 -> must block.
+        bfHud.trade_buy_costs[GoodBread] = 40;
+        capBreadFloor.pendingTrades.Add(new ReplayTrade { Kind = "buy", Issued = 87920, Good = GoodWood, Quantity = 5, QuotedGold = -10 });
+        bfHud.game_time = 87920;
+        capBreadFloor.RecruitFrontier(87920, &bfHud);
+        CheckCombat(breadFloorSink.Recruited.Count == 0,
+            "include pending debits when enforcing emergency bread floor at 17 food under close assault");
+        capBreadFloor.pendingTrades.Clear();
+        // Exact 60g with 40g bread quote leaves 40g after 20g crossbow -> allowed.
+        bfHud.gold = 60; bfHud.game_time = 87930;
+        capBreadFloor.RecruitFrontier(87930, &bfHud);
+        CheckCombat(breadFloorSink.Recruited.Count == 1 && breadFloorSink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_XBOWMAN,
+            "allow 20g stocked crossbow at 17 food and 60g under close assault, leaving 40g for emergency bread");
+        // Direct RecruitWorkforceEmergency check (low spare peasants = 2, closeWorkforceThreat = 7, 17 food, 55g vs 60g).
+        breadFloorSink.Recruited.Clear();
+        capBreadFloor.closeWorkforceThreat = 7; capBreadFloor.defendersAtKeep = 0;
+        capBreadFloor.emergencyWorkforceHires = 0; capBreadFloor.nextEmergencyHire = 0; capBreadFloor.nextFrontierHire = 0;
+        capBreadFloor.ObserveRegularHireCompletion(87935, 1);
+        bfHud.peasants_available_for_troops = 2; bfHud.gold = 55; bfHud.game_time = 87940;
+        capBreadFloor.RecruitWorkforceEmergency(87940, &bfHud);
+        CheckCombat(breadFloorSink.Recruited.Count == 0,
+            "RecruitWorkforceEmergency must refuse 20g crossbow at 17 food and 55g to protect 40g emergency bread");
+        bfHud.gold = 60; bfHud.game_time = 87950;
+        capBreadFloor.RecruitWorkforceEmergency(87950, &bfHud);
+        CheckCombat(breadFloorSink.Recruited.Count == 1 && breadFloorSink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_XBOWMAN,
+            "RecruitWorkforceEmergency allows 20g crossbow at 17 food and 60g leaving 40g for emergency bread");
 
         // Negative guardrail 1: preserve famine bread cash when food < 20 and gold is too low (85g) with no close assault.
         sink.Recruited.Clear();
@@ -489,11 +648,12 @@ public sealed unsafe partial class Captain
             !(cap.orderX >= 622 && cap.orderX <= 626 && cap.orderY >= 448 && cap.orderY <= 452)),
             "never target an occupied tower tile where a guard stands (got " + cap.orderX + "," + cap.orderY + ")");
 
-        // Case 7 (Positive): Keep lord with uncontested opposite-side KeepDoor (west at 653,451) and melee only on east (666,451).
+        // Case 7 (Positive): Keep lord with attached, ground-linked opposite-side KeepDoor (west at 654,451 touching keep 655..661)
+        // and melee only on east (666,451).
         cap.nextLordMove = 0;
         cap.orderName = null;
-        var westDoor = new Building { Id = 6, Owner = 1, Type = 71, X = 653, Y = 451 };
-        tiles[EstateCell(653, 451)] = new E.LogicDebugInfo {
+        var westDoor = new Building { Id = 6, Owner = 1, Type = 71, X = 654, Y = 451 };
+        tiles[EstateCell(654, 451)] = new E.LogicDebugInfo {
             structure_layer = 6, height_layer = 8, default_height_layer = 8,
             path_connection_layer = 1, path_linkage_layer = 255
         };
@@ -509,10 +669,9 @@ public sealed unsafe partial class Captain
         bool moved7 = cap.ProtectFrontierLord(108600, farWestDefenders, farEastFoe, new List<Building> { keep, westDoor });
         CheckCombat(moved7 && cap.orderName == "Withdraw wounded lord" &&
             cap.orderX < 650 && readTile(cap.orderX, cap.orderY).structure_layer == 0,
-            "allow keep withdrawal through an uncontested opposite-side keep door to open ground behind defenders (got " + cap.orderX + "," + cap.orderY + ")");
+            "allow keep withdrawal through an attached, linked opposite-side keep door to open ground behind defenders (got " + cap.orderX + "," + cap.orderY + ")");
 
-        // Case 8: Close melee at distance 3 on open ground still allows straight-away retreat behind western defenders,
-        // while rejecting a perpendicular route that skirts past a closer melee threat.
+        // Case 8: Close melee at distance 3 on open ground still allows straight-away retreat behind western defenders.
         cap.nextLordMove = 0;
         cap.orderName = null;
         cap.frontierLord = new Soldier { Id = 10, Serial = 10, Owner = 1, Type = LordChimp, X = 640, Y = 450, Elevation = 0, Health = 90000, MaxHealth = 160000 };
@@ -523,6 +682,94 @@ public sealed unsafe partial class Captain
         CheckCombat(moved8 && cap.orderName == "Withdraw wounded lord" &&
             cap.orderX < 636 && readTile(cap.orderX, cap.orderY).structure_layer == 0,
             "allow straight-away ground withdrawal when melee starts at distance 3 (got " + cap.orderX + "," + cap.orderY + ")");
+
+        // QA Finding 3A: Retreat leg crossing cells with zero native path_linkage_layer MUST be rejected.
+        var unlinkedTiles = new Dictionary<int, E.LogicDebugInfo>(tiles);
+        var unlinkedGround = open;
+        unlinkedGround.path_linkage_layer = 0;
+        for (int uy = 440; uy <= 460; uy++) unlinkedTiles[EstateCell(632, uy)] = unlinkedGround;
+        cap.siegeTerrain = (x, y) => {
+            E.LogicDebugInfo cell;
+            return unlinkedTiles.TryGetValue(EstateCell(x, y), out cell) ? cell : open;
+        };
+        cap.nextLordMove = 0;
+        cap.orderName = null;
+        cap.frontierLord = new Soldier { Id = 10, Serial = 10, Owner = 1, Type = LordChimp, X = 640, Y = 450, Elevation = 0, Health = 90000, MaxHealth = 160000 };
+        bool moved9 = cap.ProtectFrontierLord(108800, westDefenders, eastAttacker, new List<Building> { keep });
+        CheckCombat(!moved9,
+            "reject withdrawal leg across tiles with zero native path_linkage_layer (got " + cap.orderX + "," + cap.orderY + ")");
+
+        // QA Finding 3B: Detached unlinked KeepDoor across the keep while attached stairs (657,455) are threatened
+        // MUST NOT allow a destination-only withdrawal to (682,450).
+        var detachedTiles = new Dictionary<int, E.LogicDebugInfo>(tiles);
+        detachedTiles.Remove(EstateCell(654, 451));
+        var detachedDoor = new Building { Id = 99, Owner = 1, Type = 72, X = 666, Y = 450 };
+        detachedTiles[EstateCell(666, 450)] = new E.LogicDebugInfo {
+            structure_layer = 99, height_layer = 8, default_height_layer = 8,
+            path_connection_layer = 1, path_linkage_layer = 0
+        };
+        cap.siegeTerrain = (x, y) => {
+            E.LogicDebugInfo cell;
+            return detachedTiles.TryGetValue(EstateCell(x, y), out cell) ? cell : open;
+        };
+        cap.nextLordMove = 0;
+        cap.orderName = null;
+        cap.frontierLord = new Soldier { Id = 10, Serial = 10, Owner = 1, Type = LordChimp, X = 660, Y = 453, Elevation = 212, Health = 90000, MaxHealth = 160000 };
+        var eastDefenders = new List<Soldier> {
+            new Soldier { Id = 560, Serial = 560, Owner = 1, Type = Crossbowman, X = 682, Y = 450, Health = 1000, MaxHealth = 1000 },
+            new Soldier { Id = 561, Serial = 561, Owner = 1, Type = Crossbowman, X = 682, Y = 451, Health = 1000, MaxHealth = 1000 },
+            new Soldier { Id = 562, Serial = 562, Owner = 1, Type = Pikeman, X = 681, Y = 450, Health = 1000, MaxHealth = 1000 }
+        };
+        bool moved10 = cap.ProtectFrontierLord(108900, eastDefenders, closeSwords, new List<Building> { keep, keepDoor, detachedDoor });
+        CheckCombat(!moved10,
+            "hold keep when attached stairs (657,455) are threatened even if a detached unlinked KeepDoor exists across the keep (got " + cap.orderX + "," + cap.orderY + ")");
+
+        // QA Finding 3C: Even an attached KeepDoor must be rejected if it lacks reciprocal ground linkage
+        // OR if enemy melee sits on the lord-to-exit segment.
+        var unlinkedDoorTiles = new Dictionary<int, E.LogicDebugInfo>(tiles);
+        unlinkedDoorTiles[EstateCell(654, 451)] = new E.LogicDebugInfo {
+            structure_layer = 6, height_layer = 8, default_height_layer = 8,
+            path_connection_layer = 1, path_linkage_layer = 0
+        };
+        cap.siegeTerrain = (x, y) => {
+            E.LogicDebugInfo cell;
+            return unlinkedDoorTiles.TryGetValue(EstateCell(x, y), out cell) ? cell : open;
+        };
+        cap.nextLordMove = 0;
+        cap.orderName = null;
+        cap.frontierLord = new Soldier { Id = 10, Serial = 10, Owner = 1, Type = LordChimp, X = 661, Y = 451, Elevation = 212, Health = 90000, MaxHealth = 160000 };
+        bool moved11 = cap.ProtectFrontierLord(109000, farWestDefenders, farEastFoe, new List<Building> { keep, westDoor });
+        CheckCombat(!moved11,
+            "reject attached KeepDoor whose door tile has zero reciprocal linkage to ground");
+
+        // Attached linked door at (654,451), but enemy melee stands between lord (661,451) and door on the keep at (658,451)
+        // plus a closer east foe -> lord-to-exit segment passes through closer melee at (658,451) -> MUST hold keep.
+        cap.siegeTerrain = readTile;
+        cap.nextLordMove = 0;
+        cap.orderName = null;
+        var midKeepMelee = new List<Soldier> {
+            new Soldier { Id = 350, Serial = 350, Owner = 2, Type = Swordsman, X = 658, Y = 451, Health = 1000, MaxHealth = 1000 }
+        };
+        bool moved12 = cap.ProtectFrontierLord(109100, farWestDefenders, midKeepMelee, new List<Building> { keep, westDoor });
+        CheckCombat(!moved12,
+            "reject keep withdrawal when enemy melee stands on the lord-to-exit segment");
+
+        // Keep with TWO attached linked doors: threatened south door (657,455) and clear west door (654,451).
+        // A southern target closer to threatened door (657,455) than to clear west door (654,451) must be rejected
+        // because native move orders carry no exit waypoint.
+        cap.nextLordMove = 0;
+        cap.orderName = null;
+        cap.frontierLord = new Soldier { Id = 10, Serial = 10, Owner = 1, Type = LordChimp, X = 659, Y = 451, Elevation = 212, Health = 90000, MaxHealth = 160000 };
+        var southThreat = new List<Soldier> {
+            new Soldier { Id = 360, Serial = 360, Owner = 2, Type = Swordsman, X = 659, Y = 457, Health = 1000, MaxHealth = 1000 }
+        };
+        var southDefenders = new List<Soldier> {
+            new Soldier { Id = 570, Serial = 570, Owner = 1, Type = Crossbowman, X = 659, Y = 475, Health = 1000, MaxHealth = 1000 },
+            new Soldier { Id = 571, Serial = 571, Owner = 1, Type = Crossbowman, X = 658, Y = 475, Health = 1000, MaxHealth = 1000 }
+        };
+        bool moved13 = cap.ProtectFrontierLord(109200, southDefenders, southThreat, new List<Building> { keep, keepDoor, westDoor });
+        CheckCombat(!moved13,
+            "reject destination closer to a threatened attached keep exit than to the clear exit (got " + cap.orderX + "," + cap.orderY + ")");
     }
 
     private static void CheckTradeFrontierStoneOrchardThresholds()
