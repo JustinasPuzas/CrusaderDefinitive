@@ -234,6 +234,133 @@ public sealed unsafe partial class Captain
             "hire at least one horse archer on a flat 235g disrupted-supply budget while preserving 80g bread floor (horses=" +
             Count(capFlat.frontierRoster, Horse) + ", gold=" + flatHud.gold + ")");
 
+        // Round 2 QA Finding 2: Real Captain.cs census cadence (ReadArmies + SurveyFrontierArmy every 50 ticks,
+        // RecruitFrontier every 10 ticks, 20-tick native hire cooldown) across all 5 start phases (+0..+40)
+        // on a flat 235g disrupted-supply budget must hire a Horse Archer (with 4 swords) and Sword (with 0 melee)
+        // even when a hire settles after the 50-tick census boundary.
+        int[] settlementDelays = { 2, 12 };
+        foreach (int settleDelay in settlementDelays) {
+            for (int phase = 0; phase < 50; phase += 10) {
+                RecordingOrderSink cadSink;
+                var capCad = CreateCombatCaptain("The Copper Rider", out cadSink);
+                capCad.SetPeaceMinutes(30); capCad.peaceActive = false; capCad.firstRegularHireObserved = true;
+                capCad.counts[Granary] = 1; capCad.counts[Market] = 1; capCad.counts[Stockpile] = 1;
+                capCad.counts[MercenaryPost] = 1; capCad.counts[StoneBarracks] = 1; capCad.counts[Armoury] = 1;
+                capCad.workforce.Observe(Woodcutter, 0, 1, 1); capCad.workforce.Observe(Orchard, 0, 1, 1);
+                capCad.timberOutput.Observe(80000, 100, true); capCad.timberOutput.Observe(86000, 110, true);
+                capCad.foodOutput.Observe(80000, 80, true); capCad.foodOutput.Observe(84000, 84, true); // foodServed == false
+                var sitesCad = new List<Building> { capCad.home, capCad.enemy };
+                var troopsCad = new List<Soldier> {
+                    new Soldier { Id = 101, Serial = 101, Owner = 1, Type = Sword, X = 660, Y = 456, Health = 1000, MaxHealth = 1000 },
+                    new Soldier { Id = 102, Serial = 102, Owner = 1, Type = Sword, X = 661, Y = 456, Health = 1000, MaxHealth = 1000 },
+                    new Soldier { Id = 103, Serial = 103, Owner = 1, Type = Sword, X = 662, Y = 456, Health = 1000, MaxHealth = 1000 },
+                    new Soldier { Id = 104, Serial = 104, Owner = 1, Type = Sword, X = 663, Y = 456, Health = 1000, MaxHealth = 1000 },
+                    new Soldier { Id = 201, Serial = 201, Owner = 2, Type = Swordsman, X = 695, Y = 450, Health = 1000, MaxHealth = 1000 },
+                    new Soldier { Id = 202, Serial = 202, Owner = 2, Type = Swordsman, X = 696, Y = 450, Health = 1000, MaxHealth = 1000 },
+                    new Soldier { Id = 203, Serial = 203, Owner = 2, Type = Swordsman, X = 697, Y = 450, Health = 1000, MaxHealth = 1000 }
+                };
+                var pendingSpawns = new List<KeyValuePair<int, int>>(); // (spawnTick, chimpType)
+                uint nextSerial = 300;
+                int cadProduced = 0;
+                var cadHud = default(E.PlayStateReturnData);
+                cadHud.gold = 235; cadHud.population = 56; cadHud.total_food = 35; cadHud.resources[GoodWood] = 60;
+                cadHud.resources[GoodCrossbows] = 24; cadHud.resources[GoodLeatherArmour] = 24;
+                cadHud.peasants_available_for_troops = 20; cadHud.trade_buy_costs[GoodBread] = 40;
+                // Initial census at 87400 (mirroring Captain.cs tick % 50 == 0 before recruitment begins at 87400 + phase).
+                capCad.ReadArmies(troopsCad);
+                capCad.SurveyFrontierArmy(87400, troopsCad, sitesCad);
+                for (int t = 87400 + phase; t <= 87400 + phase + 250; t += 10) {
+                    for (int i = pendingSpawns.Count - 1; i >= 0; i--) {
+                        if (t >= pendingSpawns[i].Key) {
+                            int sType = pendingSpawns[i].Value;
+                            troopsCad.Add(new Soldier { Id = (int)nextSerial, Serial = nextSerial, Owner = 1, Type = sType, X = 660, Y = 457, Health = 1000, MaxHealth = 1000 });
+                            nextSerial++;
+                            cadProduced++;
+                            capCad.ObserveRegularHireCompletion(pendingSpawns[i].Key, cadProduced);
+                            pendingSpawns.RemoveAt(i);
+                        }
+                    }
+                    cadHud.game_time = t;
+                    if (t % 50 == 0) {
+                        capCad.ReadArmies(troopsCad);
+                        capCad.SurveyFrontierArmy(t, troopsCad, sitesCad);
+                    }
+                    int before = cadSink.Recruited.Count;
+                    capCad.RecruitFrontier(t, &cadHud);
+                    if (cadSink.Recruited.Count > before) {
+                        var hired = cadSink.Recruited[cadSink.Recruited.Count - 1];
+                        int hType = (int)hired;
+                        cadHud.gold -= UnitGoldCost(hired, &cadHud);
+                        cadHud.peasants_available_for_troops--;
+                        if (hType == Crossbowman) { cadHud.resources[GoodCrossbows]--; cadHud.resources[GoodLeatherArmour]--; }
+                        pendingSpawns.Add(new KeyValuePair<int, int>(t + settleDelay, hType));
+                    }
+                }
+                int hiredHorses = cadSink.Recruited.Count(u => u == Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN);
+                int hiredXbows = cadSink.Recruited.Count(u => u == Enums.eChimps.CHIMP_TYPE_XBOWMAN);
+                CheckCombat(hiredHorses >= 1 && hiredXbows >= 3 && cadHud.gold >= 80,
+                    "real 50-tick census cadence must hire >=1 horse archer and >=3 crossbows while keeping >=80g bread floor " +
+                    "(phase=+" + phase + ", settleDelay=" + settleDelay + ", horses=" + hiredHorses + ", xbows=" + hiredXbows + ", gold=" + cadHud.gold + ")");
+            }
+        }
+
+        // Also check zero-melee flat 235g under real 50-tick cadence across all 5 phases -> hires heavy-melee Sword screen.
+        for (int phase = 0; phase < 50; phase += 10) {
+            RecordingOrderSink zmSink;
+            var capZm = CreateCombatCaptain("The Copper Rider", out zmSink);
+            capZm.SetPeaceMinutes(30); capZm.peaceActive = false; capZm.firstRegularHireObserved = true;
+            capZm.counts[Granary] = 1; capZm.counts[Market] = 1; capZm.counts[Stockpile] = 1;
+            capZm.counts[MercenaryPost] = 1; capZm.counts[StoneBarracks] = 1; capZm.counts[Armoury] = 1;
+            capZm.workforce.Observe(Woodcutter, 0, 1, 1); capZm.workforce.Observe(Orchard, 0, 1, 1);
+            capZm.timberOutput.Observe(80000, 100, true); capZm.timberOutput.Observe(86000, 110, true);
+            capZm.foodOutput.Observe(80000, 80, true); capZm.foodOutput.Observe(84000, 84, true);
+            var sitesZm = new List<Building> { capZm.home, capZm.enemy };
+            var troopsZm = new List<Soldier> {
+                new Soldier { Id = 201, Serial = 201, Owner = 2, Type = Swordsman, X = 695, Y = 450, Health = 1000, MaxHealth = 1000 },
+                new Soldier { Id = 202, Serial = 202, Owner = 2, Type = Swordsman, X = 696, Y = 450, Health = 1000, MaxHealth = 1000 },
+                new Soldier { Id = 203, Serial = 203, Owner = 2, Type = Swordsman, X = 697, Y = 450, Health = 1000, MaxHealth = 1000 }
+            };
+            var pendingSpawns = new List<KeyValuePair<int, int>>();
+            uint nextSerial = 400;
+            int zmProd = 0;
+            var zmHud = default(E.PlayStateReturnData);
+            zmHud.gold = 235; zmHud.population = 56; zmHud.total_food = 35; zmHud.resources[GoodWood] = 60;
+            zmHud.resources[GoodCrossbows] = 24; zmHud.resources[GoodLeatherArmour] = 24;
+            zmHud.peasants_available_for_troops = 20; zmHud.trade_buy_costs[GoodBread] = 40;
+            capZm.ReadArmies(troopsZm);
+            capZm.SurveyFrontierArmy(87400, troopsZm, sitesZm);
+            for (int t = 87400 + phase; t <= 87400 + phase + 250; t += 10) {
+                for (int i = pendingSpawns.Count - 1; i >= 0; i--) {
+                    if (t >= pendingSpawns[i].Key) {
+                        int sType = pendingSpawns[i].Value;
+                        troopsZm.Add(new Soldier { Id = (int)nextSerial, Serial = nextSerial, Owner = 1, Type = sType, X = 660, Y = 457, Health = 1000, MaxHealth = 1000 });
+                        nextSerial++;
+                        capZm.ObserveRegularHireCompletion(pendingSpawns[i].Key, ++zmProd);
+                        pendingSpawns.RemoveAt(i);
+                    }
+                }
+                zmHud.game_time = t;
+                if (t % 50 == 0) {
+                    capZm.ReadArmies(troopsZm);
+                    capZm.SurveyFrontierArmy(t, troopsZm, sitesZm);
+                }
+                int before = zmSink.Recruited.Count;
+                capZm.RecruitFrontier(t, &zmHud);
+                if (zmSink.Recruited.Count > before) {
+                    var hired = zmSink.Recruited[zmSink.Recruited.Count - 1];
+                    int hType = (int)hired;
+                    zmHud.gold -= UnitGoldCost(hired, &zmHud);
+                    zmHud.peasants_available_for_troops--;
+                    if (hType == Crossbowman) { zmHud.resources[GoodCrossbows]--; zmHud.resources[GoodLeatherArmour]--; }
+                    pendingSpawns.Add(new KeyValuePair<int, int>(t + 2, hType));
+                }
+            }
+            int hiredSwords = zmSink.Recruited.Count(u => u == Enums.eChimps.CHIMP_TYPE_ARAB_SWORDSMAN);
+            CheckCombat(hiredSwords >= 1 && zmHud.gold >= 80,
+                "real 50-tick census cadence with zero heavy melee must hire >=1 heavy-melee Sword screen on 235g flat budget " +
+                "(phase=+" + phase + ", swords=" + hiredSwords + ", gold=" + zmHud.gold + ")");
+        }
+
         // QA Finding 2: Close defense at 15..19 food MUST NOT spend the last affordable emergency bread purchase.
         RecordingOrderSink breadFloorSink;
         var capBreadFloor = CreateCombatCaptain("The Copper Rider", out breadFloorSink);
@@ -770,6 +897,106 @@ public sealed unsafe partial class Captain
         bool moved13 = cap.ProtectFrontierLord(109200, southDefenders, southThreat, new List<Building> { keep, keepDoor, westDoor });
         CheckCombat(!moved13,
             "reject destination closer to a threatened attached keep exit than to the clear exit (got " + cap.orderX + "," + cap.orderY + ")");
+
+        // Round 2 QA Finding 1A (Cora probe): Lord at (661,451) on keep [655..661, 448..454], single reciprocal descent
+        // through threatened south stair (657,455); west door (654,451) touches keep (655,451) and reciprocally links
+        // ONLY to ground (653,451) (west bit 64), with NO link to the roof -> MUST hold keep.
+        var noRoofWestTiles = new Dictionary<int, E.LogicDebugInfo>(tiles);
+        noRoofWestTiles[EstateCell(654, 451)] = new E.LogicDebugInfo {
+            structure_layer = 6, height_layer = 8, default_height_layer = 8,
+            path_connection_layer = 1, path_linkage_layer = 64 // west to ground (653,451) ONLY; no east/roof link
+        };
+        cap.siegeTerrain = (x, y) => {
+            E.LogicDebugInfo cell;
+            return noRoofWestTiles.TryGetValue(EstateCell(x, y), out cell) ? cell : open;
+        };
+        cap.nextLordMove = 0;
+        cap.orderName = null;
+        cap.frontierLord = new Soldier { Id = 10, Serial = 10, Owner = 1, Type = LordChimp, X = 661, Y = 451, Elevation = 212, Health = 90000, MaxHealth = 160000 };
+        bool moved14 = cap.ProtectFrontierLord(109300, farWestDefenders, closeSwords, new List<Building> { keep, keepDoor, westDoor });
+        CheckCombat(!moved14,
+            "hold keep when west door (654,451) touches keep and links to ground but has NO roof link (Cora probe; got " +
+            cap.orderName + " " + cap.orderX + "," + cap.orderY + ")");
+
+        // Round 2 QA Finding 1B (Gideon probe): Tick 108100, lord at (660,451), single reciprocal descent at (661,455)
+        // near swordsman (665,454); west door (654,451) has reciprocal ground link ONLY (no roof link) -> MUST hold keep.
+        var gideonTiles = new Dictionary<int, E.LogicDebugInfo>(noRoofWestTiles);
+        gideonTiles.Remove(EstateCell(657, 455));
+        var southEastStair = new Building { Id = 7, Owner = 1, Type = 73, X = 661, Y = 455 };
+        gideonTiles[EstateCell(661, 455)] = new E.LogicDebugInfo {
+            structure_layer = 7, height_layer = 8, default_height_layer = 8,
+            path_connection_layer = 1, path_linkage_layer = 1 | 16 // north to keep roof (661,454) + south to ground (661,456)
+        };
+        cap.siegeTerrain = (x, y) => {
+            E.LogicDebugInfo cell;
+            return gideonTiles.TryGetValue(EstateCell(x, y), out cell) ? cell : open;
+        };
+        cap.nextLordMove = 0;
+        cap.orderName = null;
+        cap.frontierLord = new Soldier { Id = 10, Serial = 10, Owner = 1, Type = LordChimp, X = 660, Y = 451, Elevation = 212, Health = 90044, MaxHealth = 160000 };
+        var gideonSwordsman = new List<Soldier> {
+            new Soldier { Id = 370, Serial = 370, Owner = 2, Type = Swordsman, X = 665, Y = 454, Health = 1000, MaxHealth = 1000 }
+        };
+        bool moved15 = cap.ProtectFrontierLord(108100, farWestDefenders, gideonSwordsman, new List<Building> { keep, southEastStair, westDoor });
+        CheckCombat(!moved15,
+            "hold keep when only reachable descent (661,455) is threatened by swordsman (665,454) and west door lacks roof link (Gideon probe; got " +
+            cap.orderName + " " + cap.orderX + "," + cap.orderY + ")");
+
+        // Round 2 QA Finding 1C: West door (654,451) IS reciprocally linked to the keep roof, ONLY via a southern roof
+        // corridor (660,451)->(660,454)->(655,454)->(655,451)->(654,451) that steps closer to swordsman (665,454) -> MUST hold keep.
+        var detourTiles = new Dictionary<int, E.LogicDebugInfo>();
+        for (int kx = 655; kx <= 661; kx++)
+            for (int ky = 448; ky <= 454; ky++)
+                detourTiles[EstateCell(kx, ky)] = new E.LogicDebugInfo {
+                    structure_layer = 1, height_layer = 220, default_height_layer = 8,
+                    path_connection_layer = 1, path_linkage_layer = 0
+                };
+        // Wire ONLY the southern detour: (660,451)->(660,454), (660,454)->(655,454), (655,454)->(655,451), (655,451)->(654,451)->(653,451).
+        Action<int, int, int, int> linkKeepPair = (ax, ay, bx, by) => {
+            int dx = Math.Sign(bx - ax), dy = Math.Sign(by - ay);
+            int bit = dx > 0 ? (dy < 0 ? 2 : dy > 0 ? 8 : 4) : dx < 0 ? (dy < 0 ? 128 : dy > 0 ? 32 : 64) : (dy < 0 ? 1 : 16);
+            int rev = ((bit << 4) | (bit >> 4)) & 255;
+            var ta = detourTiles.ContainsKey(EstateCell(ax, ay)) ? detourTiles[EstateCell(ax, ay)] : open;
+            var tb = detourTiles.ContainsKey(EstateCell(bx, by)) ? detourTiles[EstateCell(bx, by)] : open;
+            ta.path_linkage_layer |= bit;
+            tb.path_linkage_layer |= rev;
+            detourTiles[EstateCell(ax, ay)] = ta;
+            detourTiles[EstateCell(bx, by)] = tb;
+        };
+        detourTiles[EstateCell(654, 451)] = new E.LogicDebugInfo {
+            structure_layer = 6, height_layer = 8, default_height_layer = 8,
+            path_connection_layer = 1, path_linkage_layer = 64 // linked to ground (653,451)
+        };
+        for (int y = 451; y < 454; y++) linkKeepPair(660, y, 660, y + 1);
+        for (int x = 660; x > 655; x--) linkKeepPair(x, 454, x - 1, 454);
+        for (int y = 454; y > 451; y--) linkKeepPair(655, y, 655, y - 1);
+        linkKeepPair(655, 451, 654, 451);
+        cap.siegeTerrain = (x, y) => {
+            E.LogicDebugInfo cell;
+            return detourTiles.TryGetValue(EstateCell(x, y), out cell) ? cell : open;
+        };
+        cap.nextLordMove = 0;
+        cap.orderName = null;
+        cap.frontierLord = new Soldier { Id = 10, Serial = 10, Owner = 1, Type = LordChimp, X = 660, Y = 451, Elevation = 212, Health = 90044, MaxHealth = 160000 };
+        bool moved16 = cap.ProtectFrontierLord(109400, farWestDefenders, gideonSwordsman, new List<Building> { keep, westDoor });
+        CheckCombat(!moved16,
+            "hold keep when the only linked roof path to west door detours closer to melee swordsman (got " +
+            cap.orderName + " " + cap.orderX + "," + cap.orderY + ")");
+
+        // Round 2 Positive dual-door check: keep with BOTH reachable threatened southDoor (657,455) and reachable clear
+        // westDoor (654,451) still withdraws cleanly west to (637,450) when danger is within 6 tiles of the lord,
+        // threatens southDoor (<10), leaves westDoor clear (>=10), and westDoor total route is strictly shorter.
+        cap.siegeTerrain = readTile;
+        cap.nextLordMove = 0;
+        cap.orderName = null;
+        cap.frontierLord = new Soldier { Id = 10, Serial = 10, Owner = 1, Type = LordChimp, X = 659, Y = 450, Elevation = 212, Health = 90000, MaxHealth = 160000 };
+        var southExitThreat = new List<Soldier> {
+            new Soldier { Id = 361, Serial = 361, Owner = 2, Type = Swordsman, X = 665, Y = 454, Health = 1000, MaxHealth = 1000 }
+        };
+        bool moved17 = cap.ProtectFrontierLord(109500, farWestDefenders, southExitThreat, new List<Building> { keep, keepDoor, westDoor });
+        CheckCombat(moved17 && cap.orderName == "Withdraw wounded lord" && cap.orderX < 650,
+            "allow safe western withdrawal when clear linked westDoor is strictly closer than threatened southDoor (got " +
+            cap.orderName + " " + cap.orderX + "," + cap.orderY + ")");
     }
 
     private static void CheckTradeFrontierStoneOrchardThresholds()
@@ -887,12 +1114,26 @@ public sealed unsafe partial class Captain
         set("frontierName", lord);
         set("specialty", FrontierLords.Role(lord));
         set("home", new Building { Id = 1, Owner = 1, Type = 40, X = 655, Y = 448 });
+        set("enemy", new Building { Id = 2, Owner = 2, Type = 40, X = 120, Y = 120 });
         set("counts", new Dictionary<int, int>());
         set("frontierRoster", new Dictionary<int, int>());
         set("supportCounts", new Dictionary<int, int>());
         set("frontierMoat", new List<MoatCell>());
+        set("frontierDiggers", new HashSet<uint>());
         set("frontierHomeGuard", new HashSet<uint>());
         set("frontierColumn", new HashSet<uint>());
+        set("assignedTowerCrew", new Dictionary<uint, uint>());
+        set("assignedSiegeCrew", new Dictionary<uint, uint>());
+        set("reliefParty", new HashSet<uint>());
+        set("batteryScreen", new HashSet<uint>());
+        set("breachParty", new HashSet<uint>());
+        set("resourcePatrol", new HashSet<uint>());
+        set("castleFlank", new HashSet<uint>());
+        set("raidTroops", new HashSet<uint>());
+        set("raidScreen", new HashSet<uint>());
+        set("siegeCoverTroops", new HashSet<uint>());
+        set("gateCompany", new HashSet<uint>());
+        set("riderMoves", new List<RiderMove>());
         set("ownMix", new int[5]);
         set("events", new List<object>());
         set("settlementRequests", new Dictionary<int, SettlementRequest>());

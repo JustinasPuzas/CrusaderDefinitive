@@ -207,6 +207,7 @@ public sealed unsafe partial class Captain
                 ObserveHireGoldDebit(hud->game_time, score.troops_produced[seat], unitCost);
         }
         playerOrders.Recruit(type,1);
+        RecordFrontierHireInCensus((int)type,tick);
         nextFrontierHire=hud->game_time+HireSettlementTicks;
         Log(tick,"Estate seat "+seat+", keep owner "+home.Owner+", native "+hud->game_time+
             ", "+(emergency ? "emergency" : "regular")+" recruit request "+type+
