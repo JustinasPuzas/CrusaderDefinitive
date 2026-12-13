@@ -13,18 +13,29 @@ namespace Crusader.Game
         internal const int QuarryOriginOffset = 3;
         internal const int TetherSize = 2;
         internal const int TetherOriginOffset = 1;
+        internal const int IronMineSize = 4;
+        internal const int IronMineArea = IronMineSize * IronMineSize;
+        internal const int IronMineOriginOffset = 2;
         internal const int StoneFlag = 0x20000;
+        internal const int IronFlag = 0x80000;
         internal const int MinQuarryStoneTiles = 18;
+        internal const int MinIronMineTiles = 4;
+        internal const int IronMineMaxHeight = 200;
+        internal const int IronMineMaxHeightDelta = 12;
 
+        private const int StockpileSize = 5;
         private const int RouteMargin = 16;
         private const int GateRouteRadius = 64;
         private const int GateRouteMargin = 8;
         private const int ArrivalMaxHeightDelta = 16;
         private const int WetOrPlannedMoat = 0x40000000 | 0x4000;
         // Sea, farm plot, slope, cliff, planned moat, river, ford, marsh/shallow water, wet moat.
-        // Fords stay walkable for haul routes via DryLinked, but cannot host quarry/tether footprints.
+        // Fords stay walkable for haul routes via DryLinked, but cannot host quarry/tether/iron footprints.
         private const int UnbuildableLogic =
             0x0001 | 0x0004 | 0x0008 | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
+        // Additional native map-edge/occupied/blocked flags checked by Iron Mine footprint validation.
+        private const int IronMineUnbuildableLogic =
+            UnbuildableLogic | 0x0010 | 0x0020 | 0x0400 | 0x0F000000 | 0x10000000;
         private static readonly int[] StepX = { 1, -1, 0, 0 };
         private static readonly int[] StepY = { 0, 0, 1, -1 };
         private static readonly int[] Link = { 4, 64, 16, 1 };
@@ -33,16 +44,21 @@ namespace Crusader.Game
         private readonly Func<int, int, bool> reserved;
         private readonly IList<Building> stockpiles;
         private readonly IList<Building> openGates;
+        private readonly IList<Building> quarries;
+        private readonly IList<Building> tethers;
         private readonly HashSet<int> openGateIds;
         private readonly Dictionary<int, E.LogicDebugInfo> tiles = new Dictionary<int, E.LogicDebugInfo>();
 
         internal StoneHaulSurvey(Func<int, int, E.LogicDebugInfo> read, Func<int, int, bool> reserved,
-            IList<Building> stockpiles, IList<Building> openGates)
+            IList<Building> stockpiles, IList<Building> openGates,
+            IList<Building> quarries = null, IList<Building> tethers = null)
         {
             this.read = read;
             this.reserved = reserved;
             this.stockpiles = stockpiles ?? new Building[0];
             this.openGates = openGates ?? new Building[0];
+            this.quarries = quarries ?? new Building[0];
+            this.tethers = tethers ?? new Building[0];
             openGateIds = new HashSet<int>(this.openGates.Select(b => b.Id));
         }
 
@@ -78,6 +94,44 @@ namespace Crusader.Game
             return stockpiles.Count > 0 && quarry != null &&
                 Footprint(x - TetherOriginOffset, y - TetherOriginOffset, TetherSize) &&
                 Route(x - TetherOriginOffset, y - TetherOriginOffset, TetherSize, quarry);
+        }
+
+        internal bool IronMineFootprint(int x, int y, out int ironTiles)
+        {
+            int heightSpread;
+            bool cursorOnIron;
+            return IronMineFootprint(x, y, out ironTiles, out heightSpread, out cursorOnIron);
+        }
+
+        internal bool IronMineFootprint(int x, int y, out int ironTiles, out int heightSpread, out bool cursorOnIron)
+        {
+            ironTiles = 0;
+            heightSpread = 0;
+            cursorOnIron = false;
+            if (stockpiles.Count == 0 || !GameWorld.ContainsCoordinate(x, y)) return false;
+            int left = x - IronMineOriginOffset, top = y - IronMineOriginOffset;
+            if (!IronFootprint(left, top, out heightSpread))
+                return false;
+            int count = 0;
+            for (int px = left; px < left + IronMineSize; px++)
+                for (int py = top; py < top + IronMineSize; py++)
+                    if ((Tile(px, py).logic_layer & IronFlag) != 0) count++;
+            ironTiles = count;
+            cursorOnIron = (Tile(x, y).logic_layer & IronFlag) != 0;
+            return count >= MinIronMineTiles;
+        }
+
+        internal bool IronMineRoute(int x, int y)
+        {
+            if (stockpiles.Count == 0 || !GameWorld.ContainsCoordinate(x, y)) return false;
+            int left = x - IronMineOriginOffset, top = y - IronMineOriginOffset;
+            return Route(left, top, IronMineSize, null) && PreservesQuarryOxCorridors(left, top, IronMineSize);
+        }
+
+        internal bool IronMine(int x, int y)
+        {
+            int ironTiles;
+            return IronMineFootprint(x, y, out ironTiles) && IronMineRoute(x, y);
         }
 
         private static int Key(int x, int y) { return x * GameWorld.NativeWidth + y; }
@@ -120,17 +174,55 @@ namespace Crusader.Game
             return true;
         }
 
+        private bool IronFootprint(int left, int top, out int heightSpread)
+        {
+            heightSpread = 0;
+            if (!GameWorld.ContainsCoordinate(left, top) ||
+                !GameWorld.ContainsCoordinate(left + IronMineSize - 1, top + IronMineSize - 1)) return false;
+            int minHeight = int.MaxValue, maxH = int.MinValue;
+            for (int x = left; x < left + IronMineSize; x++)
+                for (int y = top; y < top + IronMineSize; y++) {
+                    var tile = Tile(x, y);
+                    if (reserved(x, y) || !DryLinked(tile) || !Ground(tile) ||
+                        ((tile.logic_layer & 0x2000) != 0 && tile.organism_layer > 0) ||
+                        (tile.logic_layer & IronMineUnbuildableLogic) != 0 ||
+                        tile.height_layer > IronMineMaxHeight || tile.occupancy_layer != 0) return false;
+                    int h = tile.default_height_layer;
+                    if (h < minHeight) minHeight = h;
+                    if (h > maxH) maxH = h;
+                    if (maxH - minHeight > IronMineMaxHeightDelta) return false;
+                }
+            heightSpread = maxH - minHeight;
+            return true;
+        }
+
         private bool Route(int left, int top, int size, Building quarry)
         {
+            return Route(left, top, size, quarry, false, 0, 0, 0);
+        }
+
+        private bool Route(int left, int top, int size, Building quarry, bool existingStructure,
+            int blockLeft, int blockTop, int blockSize)
+        {
             int right = left + size - 1, bottom = top + size - 1;
+            if (!GameWorld.ContainsCoordinate(left, top) || !GameWorld.ContainsCoordinate(right, bottom))
+                return false;
+            int blockRight = blockLeft + blockSize - 1, blockBottom = blockTop + blockSize - 1;
             // Scan a belt around the estate, including room to detour through nearby open gates.
             var targets = quarry == null ? stockpiles : stockpiles.Concat(new[] { quarry }).ToArray();
             int minX = Math.Min(left, targets.Min(b => b.X)) - RouteMargin;
             int minY = Math.Min(top, targets.Min(b => b.Y)) - RouteMargin;
             int maxX = Math.Max(right, targets.Max(b => b.X)) + RouteMargin + 6;
             int maxY = Math.Max(bottom, targets.Max(b => b.Y)) + RouteMargin + 6;
+            if (blockSize > 0) {
+                minX = Math.Min(minX, blockLeft - RouteMargin);
+                minY = Math.Min(minY, blockTop - RouteMargin);
+                maxX = Math.Max(maxX, blockRight + RouteMargin);
+                maxY = Math.Max(maxY, blockBottom + RouteMargin);
+            }
             foreach (var gate in openGates) {
-                if (!stockpiles.Any(s => Math.Max(Math.Abs(gate.X - s.X), Math.Abs(gate.Y - s.Y)) <= GateRouteRadius))
+                if (!stockpiles.Any(s => Math.Max(Math.Abs(gate.X - s.X), Math.Abs(gate.Y - s.Y)) <= GateRouteRadius) &&
+                    Math.Max(Math.Abs(gate.X - left), Math.Abs(gate.Y - top)) > GateRouteRadius)
                     continue;
                 minX = Math.Min(minX, gate.X - GateRouteMargin);
                 minY = Math.Min(minY, gate.Y - GateRouteMargin);
@@ -149,14 +241,21 @@ namespace Crusader.Game
                 for (int y = top - 1; y <= bottom + 1; y++) {
                     if ((x < left || x > right) == (y < top || y > bottom) ||
                         !GameWorld.ContainsCoordinate(x, y)) continue;
+                    if (blockSize > 0 && x >= blockLeft && x <= blockRight && y >= blockTop && y <= blockBottom)
+                        continue;
                     int fx = x < left ? left : x > right ? right : x;
                     int fy = y < top ? top : y > bottom ? bottom : y;
                     int exitStep = x > right ? 0 : x < left ? 1 : y > bottom ? 2 : 3;
                     var edge = Tile(fx, fy);
                     var start = Tile(x, y);
-                    if ((edge.path_linkage_layer & Link[exitStep]) == 0 ||
-                        (start.path_linkage_layer & Link[exitStep ^ 1]) == 0 ||
-                        !Walkable(start) || !visited.Add(Key(x, y))) continue;
+                    if (existingStructure) {
+                        if (Math.Abs(edge.default_height_layer - start.default_height_layer) > ArrivalMaxHeightDelta)
+                            continue;
+                    } else if ((edge.path_linkage_layer & Link[exitStep]) == 0 ||
+                        (start.path_linkage_layer & Link[exitStep ^ 1]) == 0) {
+                        continue;
+                    }
+                    if (!Walkable(start) || !visited.Add(Key(x, y))) continue;
                     // The quarry and receiver need access from the same side
                     // of the proposed footprint, not from disconnected edges.
                     bool reachesStock = false, reachesQuarry = quarry == null;
@@ -169,7 +268,9 @@ namespace Crusader.Game
                         for (int step = 0; step < Link.Length; step++) {
                             int nx = cx + StepX[step], ny = cy + StepY[step];
                             if (nx < minX || nx > maxX || ny < minY || ny > maxY ||
-                                nx >= left && nx <= right && ny >= top && ny <= bottom) continue;
+                                nx >= left && nx <= right && ny >= top && ny <= bottom ||
+                                blockSize > 0 && nx >= blockLeft && nx <= blockRight && ny >= blockTop && ny <= blockBottom)
+                                continue;
                             var next = Tile(nx, ny);
                             // Arrival is on ground beside the observed footprint at a compatible elevation.
                             // The occupied store or quarry tile clears its own links once built.
@@ -184,6 +285,98 @@ namespace Crusader.Game
                     }
                 }
             return false;
+        }
+
+        private static bool BoxTouches(int aLeft, int aTop, int aSize, int bLeft, int bTop, int bSize)
+        {
+            return aLeft <= bLeft + bSize && aLeft + aSize >= bLeft &&
+                aTop <= bTop + bSize && aTop + aSize >= bTop;
+        }
+
+        private bool RimLocallyConnected(int left, int top, int size)
+        {
+            int right = left + size - 1, bottom = top + size - 1;
+            var rim = new List<int>();
+            for (int x = left - 1; x <= right + 1; x++)
+                for (int y = top - 1; y <= bottom + 1; y++) {
+                    if ((x < left || x > right) == (y < top || y > bottom) ||
+                        !GameWorld.ContainsCoordinate(x, y)) continue;
+                    if (Walkable(Tile(x, y))) rim.Add(Key(x, y));
+                }
+            if (rim.Count <= 1) return true;
+            int minX = Math.Max(0, left - 2), maxX = Math.Min(GameWorld.NativeWidth - 1, right + 2);
+            int minY = Math.Max(0, top - 2), maxY = Math.Min(GameWorld.NativeWidth - 1, bottom + 2);
+            var visited = new HashSet<int>();
+            var queue = new Queue<int>();
+            visited.Add(rim[0]);
+            queue.Enqueue(rim[0]);
+            while (queue.Count > 0) {
+                int cell = queue.Dequeue();
+                int cx = cell / GameWorld.NativeWidth, cy = cell % GameWorld.NativeWidth;
+                var current = Tile(cx, cy);
+                int links = current.path_linkage_layer;
+                for (int step = 0; step < Link.Length; step++) {
+                    int nx = cx + StepX[step], ny = cy + StepY[step];
+                    if (nx < minX || nx > maxX || ny < minY || ny > maxY ||
+                        nx >= left && nx <= right && ny >= top && ny <= bottom) continue;
+                    int nextKey = Key(nx, ny);
+                    if (visited.Contains(nextKey)) continue;
+                    var next = Tile(nx, ny);
+                    if ((links & Link[step]) != 0 && (next.path_linkage_layer & Link[step ^ 1]) != 0 &&
+                        Walkable(next)) {
+                        visited.Add(nextKey);
+                        queue.Enqueue(nextKey);
+                    }
+                }
+            }
+            for (int i = 1; i < rim.Count; i++)
+                if (!visited.Contains(rim[i])) return false;
+            return true;
+        }
+
+        private Building NearestQuarry(int originX, int originY)
+        {
+            Building best = null;
+            int bestDist = int.MaxValue;
+            for (int i = 0; i < quarries.Count; i++) {
+                var q = quarries[i];
+                int d = Math.Max(Math.Abs(originX - q.X), Math.Abs(originY - q.Y));
+                if (d > 16) continue;
+                if (best == null || d < bestDist || d == bestDist && q.Id < best.Id) {
+                    best = q;
+                    bestDist = d;
+                }
+            }
+            return best;
+        }
+
+        private bool PreservesQuarryOxCorridors(int left, int top, int size)
+        {
+            if (quarries.Count == 0 && tethers.Count == 0) return true;
+            bool touches = false;
+            for (int i = 0; i < quarries.Count && !touches; i++)
+                touches = BoxTouches(left, top, size, quarries[i].X, quarries[i].Y, QuarrySize);
+            for (int i = 0; i < tethers.Count && !touches; i++)
+                touches = BoxTouches(left, top, size, tethers[i].X, tethers[i].Y, TetherSize);
+            for (int i = 0; i < stockpiles.Count && !touches; i++)
+                touches = BoxTouches(left, top, size, stockpiles[i].X, stockpiles[i].Y, StockpileSize);
+            if (!touches && RimLocallyConnected(left, top, size)) return true;
+
+            for (int i = 0; i < quarries.Count; i++) {
+                var q = quarries[i];
+                if (Route(q.X, q.Y, QuarrySize, null, true, 0, 0, 0) &&
+                    !Route(q.X, q.Y, QuarrySize, null, true, left, top, size))
+                    return false;
+            }
+            for (int i = 0; i < tethers.Count; i++) {
+                var t = tethers[i];
+                var served = NearestQuarry(t.X, t.Y);
+                if (served == null) continue;
+                if (Route(t.X, t.Y, TetherSize, served, true, 0, 0, 0) &&
+                    !Route(t.X, t.Y, TetherSize, served, true, left, top, size))
+                    return false;
+            }
+            return true;
         }
 
         private bool Walkable(E.LogicDebugInfo tile)

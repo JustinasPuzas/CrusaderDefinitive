@@ -235,19 +235,36 @@ public sealed unsafe partial class Captain
         if(!deposits.TryGetValue(p.Type,out cells)) {
             cells=new List<int>();
             int stride=frontierName!=null && (p.Type==IronMine || p.Type==Quarry)?1:2;
-            for(int dx=-p.Radius;dx<=p.Radius;dx+=stride) for(int dy=-p.Radius;dy<=p.Radius;dy+=stride) {
-                if(!GameWorld.ContainsCoordinate(home.X+dx,home.Y+dy))continue;
-                var t=frontierName!=null ? mineralTerrain(home.X+dx,home.Y+dy) : Terrain(home.X+dx,home.Y+dy);
-                bool fits=p.Type==IronMine ? t.town_iron>0 : p.Type==Quarry ? t.town_stone_value>0 : t.town_oasis>0;
-                if(fits) cells.Add((home.X+dx)*800+home.Y+dy);
+            if(frontierName!=null && p.Type==IronMine) {
+                var ironCursors=new HashSet<int>();
+                for(int dx=-p.Radius;dx<=p.Radius;dx++) for(int dy=-p.Radius;dy<=p.Radius;dy++) {
+                    int ox=home.X+dx, oy=home.Y+dy;
+                    if(!GameWorld.ContainsCoordinate(ox,oy))continue;
+                    if((mineralTerrain(ox,oy).logic_layer & StoneHaulSurvey.IronFlag)==0)continue;
+                    // Every legal 4x4 iron mine cursor [cx-2..cx+1, cy-2..cy+1] overlapping (ox,oy)
+                    // lies at (ox + [-1..2], oy + [-1..2]), including across aligned 5x5 town_iron boundaries.
+                    for(int cxOff=-1;cxOff<=2;cxOff++) for(int cyOff=-1;cyOff<=2;cyOff++) {
+                        int cx=ox+cxOff, cy=oy+cyOff;
+                        if(GameWorld.ContainsCoordinate(cx,cy))
+                            ironCursors.Add(cx*GameWorld.NativeWidth+cy);
+                    }
+                }
+                cells.AddRange(ironCursors);
+            } else {
+                for(int dx=-p.Radius;dx<=p.Radius;dx+=stride) for(int dy=-p.Radius;dy<=p.Radius;dy+=stride) {
+                    if(!GameWorld.ContainsCoordinate(home.X+dx,home.Y+dy))continue;
+                    var t=frontierName!=null ? mineralTerrain(home.X+dx,home.Y+dy) : Terrain(home.X+dx,home.Y+dy);
+                    bool fits=p.Type==IronMine ? t.town_iron>0 : p.Type==Quarry ? t.town_stone_value>0 : t.town_oasis>0;
+                    if(fits) cells.Add((home.X+dx)*GameWorld.NativeWidth+home.Y+dy);
+                }
             }
-            cells=cells.OrderBy(c=>Math.Abs(c/800-home.X)+Math.Abs(c%800-home.Y)).ToList();
+            cells=cells.OrderBy(c=>Math.Abs(c/GameWorld.NativeWidth-home.X)+Math.Abs(c%GameWorld.NativeWidth-home.Y)).ToList();
             deposits[p.Type]=cells;
         }
         if(cells.Count==0) return false;
         if(frontierName!=null && (p.Type==Quarry || p.Type==IronMine))return FrontierMineralSite(p,cells,buildings,ref x,ref y);
         int cell=cells[placement.Next(Math.Min(cells.Count,20+attempt*2))];
-        x=cell/800; y=cell%800;
+        x=cell/GameWorld.NativeWidth; y=cell%GameWorld.NativeWidth;
         if(frontierName==null) {
             x+=placement.Next(-1,2);
             y+=placement.Next(-1,2);
@@ -429,7 +446,7 @@ public sealed unsafe partial class Captain
             }
             if(frontierName!=null) {
                 string why;
-                if(p.Type==Quarry || p.Type==OxTether) {
+                if(p.Type==Quarry || p.Type==OxTether || p.Type==IronMine) {
                     if(!StoneHaulPreSubmitValid(p,own,buildings,x,y,ground,out why)) {
                         EstateBuildMiss(p,tick,hud,why);
                         continue;

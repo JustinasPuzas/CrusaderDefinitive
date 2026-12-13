@@ -73,15 +73,18 @@ public sealed unsafe partial class Captain
 
     private bool StoneIndustryAffordable(Plan plan,E.PlayStateReturnData* hud)
     {
-        if(frontierName==null || plan.Type!=Quarry && plan.Type!=OxTether)return true;
+        if(frontierName==null || plan.Type!=Quarry && plan.Type!=OxTether && plan.Type!=IronMine)return true;
         if(frontierThreat>=6)return false;
         // Establish the first export chain before imposing the expansion budget.
         // Workers arrive over time, so a temporarily empty peasant pool cannot
         // prevent the settlement from constructing its first productive industry.
         if(plan.Type==Quarry && hud->resources[GoodWood]<20)return false;
         if(plan.Type==OxTether && hud->resources[GoodWood]<5)return false;
+        if(plan.Type==IronMine && hud->resources[GoodWood]<20)return false;
         if(plan.Type==Quarry && Count(counts,Quarry)<2)return hud->gold>60;
         if(plan.Type==OxTether && Count(counts,OxTether)<2*Count(counts,Quarry))return hud->gold>20;
+        if(plan.Type==IronMine && Count(counts,IronMine)<2)return true;
+        if(plan.Type==IronMine)return hud->total_food>=20 && hud->peasants_available_for_troops>=2;
         return hud->total_food>=20 && hud->gold>(plan.Type==Quarry?300:100) &&
             hud->peasants_available_for_troops>=(plan.Type==Quarry?3:1);
     }
@@ -91,13 +94,18 @@ public sealed unsafe partial class Captain
         public int X, Y, Distance, Score;
     }
 
-    private StoneHaulSurvey SurveyStoneHaul(List<Building> buildings)
+    private StoneHaulSurvey SurveyStoneHaul(List<Building> buildings,HashSet<int> stockpileReserve=null)
     {
         var stores=buildings.Where(b=>b.Owner==seat && b.Type==Stockpile).ToList();
         var gates=buildings.Where(b=>TeamEnclosure.Gate(b.Type) &&
             (b.Owner==seat || alliedLords.Contains(b.Owner)) && !closedWorkerGates.ContainsKey(b.Id)).ToList();
+        var quarries=buildings.Where(b=>b.Owner==seat && b.Type==Quarry).ToList();
+        var tethers=buildings.Where(b=>b.Owner==seat && b.Type==OxTether).ToList();
+        var stockReserve=stockpileReserve ?? StockpileExpansionReserve(buildings,InnerLayer,mineralTerrain);
         return new StoneHaulSurvey(mineralTerrain,
-            (x,y)=>Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y),stores,gates);
+            (x,y)=>Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y) ||
+                stockReserve.Contains(EstateCell(x,y)),
+            stores,gates,quarries,tethers);
     }
 
     private static int StoneSiteKey(int type,int x,int y)
@@ -105,11 +113,12 @@ public sealed unsafe partial class Captain
         return (type*GameWorld.NativeWidth+x)*GameWorld.NativeWidth+y;
     }
 
-    private bool StoneHaulCandidate(Plan plan,List<Building> buildings,int x,int y)
+    private bool StoneHaulCandidate(Plan plan,List<Building> buildings,int x,int y,HashSet<int> stockpileReserve=null)
     {
         return Count(stoneSiteTries,StoneSiteKey(plan.Type,x,y))<2 &&
             WithinKeepEstate(home,buildings,x,y) &&
-            LayerPlacement(plan,buildings,ref x,ref y);
+            !StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve) &&
+            LayerPlacement(plan,buildings,ref x,ref y,null,stockpileReserve);
     }
 
     private bool StoneHaulPreSubmitValid(Plan plan,List<Building> own,List<Building> buildings,
@@ -117,9 +126,11 @@ public sealed unsafe partial class Captain
     {
         why="outside the keep's estate";
         if(!WithinKeepEstate(home,buildings,x,y))return false;
+        var stockpileReserve=StockpileExpansionReserve(buildings,InnerLayer,mineralTerrain);
         why="site outside buildable bounds or reserved";
         if(!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) ||
-            reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
+            reservedOuter!=null && reservedOuter.Reserved(x,y) ||
+            StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve))return false;
         why="site occupied or reserved for minerals";
         if(ground.structure_layer!=0 || TeamEnclosure.Wall(ground) ||
             (ground.logic_layer&(MoatFlag|PlannedMoatFlag))!=0 || FrontierMineralReserved(plan.Type,x,y))return false;
@@ -129,9 +140,16 @@ public sealed unsafe partial class Captain
         why="no owned stockpile for stone haul";
         var store=own.Where(b=>b.Type==Stockpile).OrderBy(b=>SupportDistance(x,y,b.X,b.Y)).FirstOrDefault();
         if(store==null)return false;
+        if(plan.Type==IronMine) {
+            int ironTiles;
+            why="iron mine footprint unbuildable, reserved, or insufficient iron ore";
+            if(!SurveyStoneHaul(buildings,stockpileReserve).IronMineFootprint(x,y,out ironTiles))
+                return false;
+        }
         int distance=SupportDistance(home.X,home.Y,x,y);
         why="keep distance "+distance+", stockpile "+store.Id+" at distance "+SupportDistance(x,y,store.X,store.Y)+
             (plan.Type==Quarry ? ", mineral deposit, surveyed quarry footprint and haul route" :
+             plan.Type==IronMine ? ", mineral deposit, surveyed iron mine footprint and haul route" :
                 ", surveyed ox tether footprint and haul route");
         return true;
     }
@@ -167,14 +185,47 @@ public sealed unsafe partial class Captain
         return false;
     }
 
+    private static bool SelectIronMineSite(Building keep,IEnumerable<int> cells,StoneHaulSurvey survey,
+        Func<int,int,bool> candidateAllowed,out int x,out int y)
+    {
+        x=y=0;
+        var ranked=new List<QuarryCandidate>();
+        foreach(int cell in cells) {
+            int px=cell/GameWorld.NativeWidth,py=cell%GameWorld.NativeWidth,ironTiles,heightSpread;
+            bool cursorOnIron;
+            if(!survey.IronMineFootprint(px,py,out ironTiles,out heightSpread,out cursorOnIron) ||
+                candidateAllowed!=null && !candidateAllowed(px,py))continue;
+            int distance=Math.Abs(px-keep.X)+Math.Abs(py-keep.Y);
+            ranked.Add(new QuarryCandidate {
+                X=px, Y=py, Distance=distance,
+                Score=distance+(StoneHaulSurvey.IronMineArea-ironTiles)*4+(cursorOnIron ? 0 : 8)+heightSpread*2
+            });
+        }
+        ranked.Sort((a,b)=>{
+            int cmp=a.Score.CompareTo(b.Score);
+            if(cmp!=0)return cmp;
+            cmp=a.Distance.CompareTo(b.Distance);
+            if(cmp!=0)return cmp;
+            cmp=a.X.CompareTo(b.X);
+            return cmp!=0 ? cmp : a.Y.CompareTo(b.Y);
+        });
+        foreach(var candidate in ranked) {
+            if(!survey.IronMineRoute(candidate.X,candidate.Y))continue;
+            x=candidate.X;y=candidate.Y;
+            return true;
+        }
+        return false;
+    }
+
     private bool FrontierMineralSite(Plan plan,List<int> cells,List<Building> buildings,ref int x,ref int y)
     {
         int tick=Count(lastTrial,plan.Type);
         if(tick<Count(mineralRetryAfter,plan.Type))return false;
+        var stockpileReserve=StockpileExpansionReserve(buildings,InnerLayer,mineralTerrain);
+        var survey=SurveyStoneHaul(buildings,stockpileReserve);
         if(plan.Type==Quarry) {
-            var survey=SurveyStoneHaul(buildings);
             int qx,qy;
-            if(SelectQuarrySite(home,cells,survey,(px,py)=>StoneHaulCandidate(plan,buildings,px,py),out qx,out qy)) {
+            if(SelectQuarrySite(home,cells,survey,(px,py)=>StoneHaulCandidate(plan,buildings,px,py,stockpileReserve),out qx,out qy)) {
                 quarrySurveyMisses=0;
                 x=qx;y=qy;
                 return true;
@@ -183,27 +234,12 @@ public sealed unsafe partial class Captain
             mineralRetryAfter[plan.Type]=tick+1200;
             return false;
         }
-        int half=plan.Type==IronMine?2:3;
-        foreach(int cell in cells) {
-            int key=plan.Type*640000+cell;
-            if(Count(stoneSiteTries,key)>=2)continue;
-            int px=cell/800,py=cell%800;
-            if(Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py))continue;
-            bool clear=true;
-            for(int dx=-half;dx<half && clear;dx++)for(int dy=-half;dy<half;dy++) {
-                if(!GameWorld.ContainsCoordinate(px+dx,py+dy)) {clear=false;break;}
-                var tile=mineralTerrain(px+dx,py+dy);
-                if(tile.structure_layer!=0 || TeamEnclosure.Wall(tile) || (tile.logic_layer&MoatFlag)!=0) {clear=false;break;}
+        if(plan.Type==IronMine) {
+            int ix,iy;
+            if(SelectIronMineSite(home,cells,survey,(px,py)=>StoneHaulCandidate(plan,buildings,px,py,stockpileReserve),out ix,out iy)) {
+                x=ix;y=iy;
+                return true;
             }
-            if(!clear)continue;
-            bool access=false;
-            foreach(int dx in new[]{-half-1,0,half+1})foreach(int dy in new[]{-half-1,0,half+1}) {
-                var edge=mineralTerrain(px+dx,py+dy);
-                if(edge.path_connection_layer>0 && edge.structure_layer==0 && !TeamEnclosure.Wall(edge) && (edge.logic_layer&MoatFlag)==0)access=true;
-            }
-            if(!access)continue;
-            stoneSiteTries[key]=Count(stoneSiteTries,key)+1;
-            x=px;y=py;return true;
         }
         // Exhausted deposits need a fresh survey after demolition or combat, but
         // rescanning every construction decision stalls every independent helper.
@@ -278,12 +314,14 @@ public sealed unsafe partial class Captain
 
     private bool FrontierOxSite(Plan plan,List<Building> own,List<Building> buildings,ref int x,ref int y)
     {
-        var survey=SurveyStoneHaul(buildings);
+        var stockpileReserve=StockpileExpansionReserve(buildings,InnerLayer,mineralTerrain);
+        var survey=SurveyStoneHaul(buildings,stockpileReserve);
         int ox,oy;
         if(!SelectOxTetherSite(own,survey,
             (px,py)=>FrontierMineralReserved(OxTether,px,py),
-            (px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py),
-            (px,py)=>StoneHaulCandidate(plan,buildings,px,py),
+            (px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py) ||
+                stockpileReserve.Contains(EstateCell(px,py)),
+            (px,py)=>StoneHaulCandidate(plan,buildings,px,py,stockpileReserve),
             q=>QuarryOxNeed(q,own),out ox,out oy))return false;
         x=ox;y=oy;
         return true;
