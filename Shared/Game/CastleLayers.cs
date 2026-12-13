@@ -11,15 +11,21 @@ public sealed partial class TeamEnclosure {
         if(tier<1 || tier>2)return null;
         string priorReason;
         if(previous!=null && !previous.LayerFunctional(buildings,read,null,out priorReason))return null;
+        var baseline=previous!=null ? CaptureOuterBaseline(previous,buildings,read) : null;
         TeamEnclosure fallback=null;
         foreach(int radius in tier==1?new[]{24,28,32,36}:new[]{42,48,54,60}) {
-            var plan=Outer(keeps,enemy,FutureResourceSites(keeps,buildings,read),read,previous,radius,true,true);
-            if(plan==null || plan.Sites.Any(p=>ResourceFootprintNear(read,p.X,p.Y)))continue;
-            plan.LayerTowers(buildings,read);
+            var plan=OuterFiltered(keeps,enemy,FutureResourceSites(keeps,buildings,read),read,previous,radius,true,true,candidate=>{
+                if(candidate.Sites.Any(p=>ResourceFootprintNear(read,p.X,p.Y)))return false;
+                candidate.LayerTowers(buildings,read,previous);
+                if(previous!=null && !ValidateOuterTierPlan(candidate,previous,buildings,read,baseline))return false;
+                if(previous==null && !ValidatePlannedGateOutlets(candidate,buildings,read))return false;
+                return true;
+            });
+            if(plan==null)continue;
             int room=plan.Capacity(buildings,read,tier).Count+(tier==1?buildings.Where(b=>new[]{19,11,9,26,10,24}.Contains(b.Type) && plan.ContainsInterior(b.X,b.Y,6)).Select(b=>b.Type).Distinct().Count():0);
             if(room<1)continue;
             fallback=plan;
-            if(room>=6 && plan.Sites.Count(p=>p.Mapper==113)>=4 && plan.Sites.Count(p=>p.Mapper==110)>=6)return plan;
+            if(room>=(tier==1?7:6) && plan.Sites.Count(p=>p.Mapper==113)>=4 && plan.Sites.Count(p=>p.Mapper==110)>=6)return plan;
         }
         return fallback;
     }
@@ -40,52 +46,285 @@ public sealed partial class TeamEnclosure {
     }
     public TeamEnclosure ManufacturingSection(Building enemy,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read) {
         string reason;if(!LayerFunctional(buildings,read,null,out reason))return null;
+        var baseline=CaptureOuterBaseline(this,buildings,read);
         var surveyBuildings=FutureResourceSites(Keeps,buildings,read);
         for(int distance=12;distance<=36;distance+=6)for(int side=0;side<4;side++) {
             var box=boundary;if(side==0)box.L-=distance;else if(side==1)box.R+=distance;else if(side==2)box.T-=distance;else box.B+=distance;
-            var next=Around(Keeps,enemy,surveyBuildings,read,box,true,true,true);
+            var next=Around(Keeps,enemy,surveyBuildings,read,box,true,true,true,this);
             if(next==null || next.Sites.Any(p=>ResourceFootprintNear(read,p.X,p.Y)))continue;
+            if(next.roadReserved!=null) {next.reserved.Clear();next.reserved.UnionWith(next.roadReserved);}
             next.Sites.RemoveAll(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==27 || p.TowerAccess);
             next.Sites.AddRange(Sites.Where(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==27 || p.TowerAccess));
+            foreach(var site in next.Sites)next.Reserve(site.X,site.Y,3);
+            if(!ValidateOuterTierPlan(next,this,buildings,read,baseline))continue;
             var newSlots=next.Capacity(buildings,read,2).Where(p=>!ContainsInterior(p.X,p.Y)).ToList();
             if(newSlots.Count>=2)return next;
         }
         return null;
     }
-    private void LayerTowers(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read) {
+    private sealed class OuterTierBaseline {
+        internal bool HasObservedIngress;
+        internal List<Tuple<Site,bool,bool>> InnerGateOutlets=new List<Tuple<Site,bool,bool>>();
+        internal Dictionary<int,int> FoodStepsBefore=new Dictionary<int,int>();
+        internal Dictionary<int,int> ResourceStepsBefore=new Dictionary<int,int>();
+    }
+    private static bool WorkplaceGroundWalkable(E.LogicDebugInfo tile,HashSet<int> openGates,HashSet<int> camps) {
+        if(tile.path_connection_layer<=0 || (tile.logic_layer&(River|Sea|Cliff|0x4000|0x40000000))!=0)return false;
+        if(openGates.Contains(tile.structure_layer))return true;
+        return (tile.structure_layer==0 || camps.Contains(tile.structure_layer)) &&
+            tile.height_layer==tile.default_height_layer && !Wall(tile);
+    }
+    private static Dictionary<int,int> MeasureWorkplaceSteps(List<Building> keeps,IList<Building> buildings,
+        Func<int,int,E.LogicDebugInfo> read,int hubType,int[] workplaceTypes,Bounds scope) {
+        var result=new Dictionary<int,int>();
+        var owners=new HashSet<int>(keeps.Select(k=>k.Owner));
+        var hubs=buildings.Where(b=>owners.Contains(b.Owner) && b.Type==hubType).ToList();
+        var workplaces=buildings.Where(b=>owners.Contains(b.Owner) && workplaceTypes.Contains(b.Type) && b.Id>0).ToList();
+        if(hubs.Count==0 || workplaces.Count==0)return result;
+        int minX=Math.Max(1,Math.Min(scope.L,Math.Min(hubs.Min(b=>b.X),workplaces.Min(b=>b.X)))-40);
+        int maxX=Math.Min(Width-2,Math.Max(scope.R,Math.Max(hubs.Max(b=>b.X),workplaces.Max(b=>b.X)))+40);
+        int minY=Math.Max(1,Math.Min(scope.T,Math.Min(hubs.Min(b=>b.Y),workplaces.Min(b=>b.Y)))-40);
+        int maxY=Math.Min(Width-2,Math.Max(scope.B,Math.Max(hubs.Max(b=>b.Y),workplaces.Max(b=>b.Y)))+40);
+        var openGates=new HashSet<int>(buildings.Where(b=>owners.Contains(b.Owner) && Gate(b.Type)).Select(b=>b.Id));
+        var camps=new HashSet<int>(buildings.Where(b=>owners.Contains(b.Owner) && b.Type==55).Select(b=>b.Id));
+        var cache=new Dictionary<int,E.LogicDebugInfo>();
+        Func<int,int,E.LogicDebugInfo> tile=(x,y)=>{
+            int k=Key(x,y);E.LogicDebugInfo v;
+            if(!cache.TryGetValue(k,out v)) {v=read(x,y);cache.Add(k,v);}
+            return v;
+        };
+        var dist=new Dictionary<int,int>();
+        var queue=new Queue<int>();
+        foreach(var hub in hubs) {
+            bool seeded=false;
+            for(int px=Math.Max(minX,hub.X-1);px<=Math.Min(maxX,hub.X+7);px++) {
+                for(int py=Math.Max(minY,hub.Y-1);py<=Math.Min(maxY,hub.Y+7);py++) {
+                    if(tile(px,py).structure_layer!=hub.Id)continue;
+                    foreach(int offset in Neighbours) {
+                        int next=Key(px,py)+offset,nx=next/Width,ny=next%Width;
+                        if(Math.Abs(nx-px)+Math.Abs(ny-py)!=1 || nx<minX || nx>maxX || ny<minY || ny>maxY)continue;
+                        if(!WorkplaceGroundWalkable(tile(nx,ny),openGates,camps))continue;
+                        if(!dist.ContainsKey(next)) {dist.Add(next,0);queue.Enqueue(next);seeded=true;}
+                    }
+                }
+            }
+            if(!seeded) {
+                for(int px=Math.Max(minX,hub.X-1);px<=Math.Min(maxX,hub.X+5);px++) {
+                    for(int py=Math.Max(minY,hub.Y-1);py<=Math.Min(maxY,hub.Y+5);py++) {
+                        int k=Key(px,py);
+                        if(!dist.ContainsKey(k) && WorkplaceGroundWalkable(tile(px,py),openGates,camps)) {dist.Add(k,0);queue.Enqueue(k);}
+                    }
+                }
+            }
+        }
+        while(queue.Count>0 && dist.Count<120000) {
+            int cell=queue.Dequeue(),steps=dist[cell],cx=cell/Width,cy=cell%Width;
+            var cur=tile(cx,cy);
+            foreach(int offset in Neighbours) {
+                int next=cell+offset,nx=next/Width,ny=next%Width;
+                if(Math.Abs(nx-cx)+Math.Abs(ny-cy)!=1 || nx<minX || nx>maxX || ny<minY || ny>maxY || dist.ContainsKey(next))continue;
+                var to=tile(nx,ny);
+                if(!WorkplaceGroundWalkable(to,openGates,camps) || !StepLinked(cx,cy,nx,ny,cur,to))continue;
+                dist.Add(next,steps+1);queue.Enqueue(next);
+            }
+        }
+        foreach(var wp in workplaces) {
+            int best=int.MaxValue;
+            int span=wp.Type==20 ? 6 : 4;
+            for(int px=Math.Max(minX,wp.X-1);px<=Math.Min(maxX,wp.X+span);px++) {
+                for(int py=Math.Max(minY,wp.Y-1);py<=Math.Min(maxY,wp.Y+span);py++) {
+                    int d;
+                    if(dist.TryGetValue(Key(px,py),out d) && d<best)best=d;
+                }
+            }
+            if(best<int.MaxValue)result[wp.Id]=best;
+        }
+        return result;
+    }
+    private static OuterTierBaseline CaptureOuterBaseline(TeamEnclosure previous,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read) {
+        var baseline=new OuterTierBaseline();
+        var preSurvey=previous.SurveyGroundRoutes(buildings,read);
+        baseline.HasObservedIngress=preSurvey.AllKeepsConnected;
+        foreach(var ig in previous.Sites.Where(p=>GateMapper(p.Mapper))) {
+            int dx,dy;previous.GateDirection(ig,out dx,out dy);
+            bool neg=preSurvey.Cells.Contains(Key(ig.X-7*dx,ig.Y-7*dy));
+            bool pos=preSurvey.Cells.Contains(Key(ig.X+7*dx,ig.Y+7*dy));
+            baseline.InnerGateOutlets.Add(Tuple.Create(ig,neg,pos));
+        }
+        baseline.FoodStepsBefore=MeasureWorkplaceSteps(previous.Keeps,buildings,read,19,new[]{30,32,34},previous.boundary);
+        baseline.ResourceStepsBefore=MeasureWorkplaceSteps(previous.Keeps,buildings,read,10,new[]{3,5,20},previous.boundary);
+        return baseline;
+    }
+    private static void BuildVirtualPlanOverlay(TeamEnclosure plan,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,
+        out List<Building> virtualBuildings,out Func<int,int,E.LogicDebugInfo> virtualRead) {
+        virtualBuildings=new List<Building>(buildings);
+        var wallCells=new HashSet<int>();
+        var gateCells=new Dictionary<int,Tuple<int,bool>>();
+        var existingGates=buildings.Where(b=>plan.Keeps.Any(k=>k.Owner==b.Owner) && Gate(b.Type)).ToList();
+        int owner=plan.Keeps[0].Owner;
+        int nextVirtualId=-5000;
+        foreach(var gs in plan.Sites.Where(p=>GateMapper(p.Mapper))) {
+            var standing=existingGates.FirstOrDefault(b=>Distance(b.X+2,b.Y+2,gs.X,gs.Y)<=3 || Distance(b.X,b.Y,gs.X,gs.Y)<=3);
+            if(standing!=null)continue;
+            int id=nextVirtualId--;
+            virtualBuildings.Add(new Building{Id=id,Owner=owner,Type=46,X=gs.X-2,Y=gs.Y-2});
+            bool ew=gs.Mapper==145;
+            for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++) {
+                bool passage=ew ? dy==0 : dx==0;
+                gateCells[Key(gs.X+dx,gs.Y+dy)]=Tuple.Create(id,passage);
+            }
+        }
+        foreach(var ws in plan.Sites.Where(p=>p.Mapper==25 && !p.TowerAccess)) {
+            int k=Key(ws.X,ws.Y);
+            if(!gateCells.ContainsKey(k))wallCells.Add(k);
+        }
+        foreach(var ts in plan.Sites.Where(p=>p.Mapper==110 || p.Mapper==113)) {
+            int r=ts.Mapper==113 ? 3 : 2;
+            for(int dx=-r;dx<=r;dx++)for(int dy=-r;dy<=r;dy++) {
+                int px=ts.X+dx,py=ts.Y+dy;
+                if(!GameWorld.ContainsCoordinate(px,py))continue;
+                int k=Key(px,py);
+                if(!gateCells.ContainsKey(k))wallCells.Add(k);
+            }
+        }
+        var cache=new Dictionary<int,E.LogicDebugInfo>();
+        virtualRead=(x,y)=>{
+            int k=Key(x,y);E.LogicDebugInfo v;
+            if(cache.TryGetValue(k,out v))return v;
+            var raw=read(x,y);
+            Tuple<int,bool> vg;
+            if(gateCells.TryGetValue(k,out vg)) {
+                var t=raw;
+                t.structure_layer=vg.Item1;
+                t.height_layer=raw.default_height_layer+90;
+                t.wall_gfx_layer=1;
+                if(!vg.Item2)t.path_linkage_layer=0;
+                cache[k]=t;return t;
+            }
+            if(wallCells.Contains(k) && raw.structure_layer==0 && !NaturalBarrier(raw)) {
+                var t=raw;
+                t.height_layer=raw.default_height_layer+90;
+                t.wall_gfx_layer=1;
+                t.wall_owner_layer=owner-1;
+                t.path_linkage_layer=0;
+                cache[k]=t;return t;
+            }
+            cache[k]=raw;return raw;
+        };
+    }
+    private static bool ValidatePlannedGateOutlets(TeamEnclosure plan,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read) {
+        var preSurvey=plan.SurveyGroundRoutes(buildings,read);
+        if(!preSurvey.AllKeepsConnected)return true;
+        List<Building> virtualBuildings;Func<int,int,E.LogicDebugInfo> virtualRead;
+        BuildVirtualPlanOverlay(plan,buildings,read,out virtualBuildings,out virtualRead);
+        var postSurvey=plan.SurveyGroundRoutes(virtualBuildings,virtualRead);
+        if(!postSurvey.AllKeepsConnected)return false;
+        foreach(var og in plan.Sites.Where(p=>GateMapper(p.Mapper))) {
+            int dx,dy;plan.GateDirection(og,out dx,out dy);
+            if(!postSurvey.Cells.Contains(Key(og.X-7*dx,og.Y-7*dy)) || !postSurvey.Cells.Contains(Key(og.X+7*dx,og.Y+7*dy)))
+                return false;
+        }
+        return true;
+    }
+    private static bool ValidateOuterTierPlan(TeamEnclosure plan,TeamEnclosure previous,IList<Building> buildings,
+        Func<int,int,E.LogicDebugInfo> read,OuterTierBaseline baseline) {
+        foreach(var site in plan.Sites.Where(p=>p.Mapper==25 || p.Mapper==110 || p.Mapper==113 || p.Mapper==27)) {
+            if(previous.BlocksGateOutlet(site.X,site.Y,false))return false;
+        }
+        List<Building> virtualBuildings;Func<int,int,E.LogicDebugInfo> virtualRead;
+        BuildVirtualPlanOverlay(plan,buildings,read,out virtualBuildings,out virtualRead);
+        if(baseline!=null && baseline.HasObservedIngress) {
+            var postOuter=plan.SurveyGroundRoutes(virtualBuildings,virtualRead);
+            if(!postOuter.AllKeepsConnected)return false;
+            foreach(var og in plan.Sites.Where(p=>GateMapper(p.Mapper))) {
+                int dx,dy;plan.GateDirection(og,out dx,out dy);
+                if(!postOuter.Cells.Contains(Key(og.X-7*dx,og.Y-7*dy)) || !postOuter.Cells.Contains(Key(og.X+7*dx,og.Y+7*dy)))
+                    return false;
+            }
+            var postInner=previous.SurveyGroundRoutes(virtualBuildings,virtualRead);
+            if(!postInner.AllKeepsConnected)return false;
+            foreach(var entry in baseline.InnerGateOutlets) {
+                var ig=entry.Item1;int dx,dy;previous.GateDirection(ig,out dx,out dy);
+                if(entry.Item2 && !postInner.Cells.Contains(Key(ig.X-7*dx,ig.Y-7*dy)))return false;
+                if(entry.Item3 && !postInner.Cells.Contains(Key(ig.X+7*dx,ig.Y+7*dy)))return false;
+            }
+        }
+        if(baseline!=null && baseline.FoodStepsBefore.Count>0) {
+            var afterFood=MeasureWorkplaceSteps(plan.Keeps,virtualBuildings,virtualRead,19,new[]{30,32,34},plan.boundary);
+            foreach(var kv in baseline.FoodStepsBefore) {
+                int after;
+                if(!afterFood.TryGetValue(kv.Key,out after))return false;
+                int before=kv.Value;
+                int maxSteps=before<180 ? Math.Min(240,before+Math.Max(48,before/2)) : before+48;
+                if(after>maxSteps)return false;
+            }
+        }
+        if(baseline!=null && baseline.ResourceStepsBefore.Count>0) {
+            var afterRes=MeasureWorkplaceSteps(plan.Keeps,virtualBuildings,virtualRead,10,new[]{3,5,20},plan.boundary);
+            foreach(var kv in baseline.ResourceStepsBefore) {
+                int after;
+                if(!afterRes.TryGetValue(kv.Key,out after))return false;
+                int before=kv.Value;
+                if(after>before+Math.Max(64,before/2))return false;
+            }
+        }
+        return true;
+    }
+    private void LayerTowers(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,TeamEnclosure previous=null) {
+        if(roadReserved!=null) {reserved.Clear();reserved.UnionWith(roadReserved);}
         Sites.RemoveAll(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==27 || p.TowerAccess);
         var survey=new Survey(read,buildings,Keeps);var b=boundary;
         var walls=Sites.Where(p=>p.Mapper==25).ToList();Sites.RemoveAll(p=>p.Mapper==25);
+        var workplaces=buildings.Where(p=>survey.Owners.Contains(p.Owner) && new[]{3,5,20,30,32,34}.Contains(p.Type)).ToList();
         foreach(var gate in Sites.Where(p=>GateMapper(p.Mapper)).ToArray()) {
             int oldX=gate.X,oldY=gate.Y;
-            int x=gate.Mapper==145?gate.X:(b.L+b.R)/2,y=gate.Mapper==145?(b.T+b.B)/2:gate.Y;
-            if(!survey.Footprint(x,y,3))continue;
-            int nx=x==b.L?-1:x==b.R?1:0,ny=y==b.T?-1:y==b.B?1:0;bool clear=true;
-            for(int n=4;n<=10;n++)if(!survey.Open(x+n*nx,y+n*ny))clear=false;
-            if(!clear)continue;
-            gate.X=x;gate.Y=y;
-            if(oldX!=x || oldY!=y)walls.Add(new Site{X=oldX,Y=oldY,Mapper=25});
-            for(int n=-12;n<=12;n++)Reserve(x+n*nx,y+n*ny,3);
+            int nx=gate.X==b.L?-1:gate.X==b.R?1:0,ny=gate.Y==b.T?-1:gate.Y==b.B?1:0;
+            // Outer-tier gates are positioned for inner-gate pass-through alignment and verified
+            // plateau/orchard routes; never yank them to wall midpoints or valley traps.
+            if(previous==null && !survey.Forts.Values.Any(f=>Gate(f.Type) && Distance(f.X+2,f.Y+2,gate.X,gate.Y)<=3)) {
+                int x=gate.Mapper==145?gate.X:(b.L+b.R)/2,y=gate.Mapper==145?(b.T+b.B)/2:gate.Y;
+                int side=GateSide(b,x,y);
+                bool hasSideWorkplaces=workplaces.Any(p=>side==0?p.X<b.L:side==1?p.X>b.R:side==2?p.Y<b.T:p.Y>b.B);
+                bool clear=!hasSideWorkplaces && Sites.All(g=>g==gate || !GateMapper(g.Mapper) || Distance(g.X,g.Y,x,y)>=16) &&
+                    GateSiteValid(b,survey,x,y,true);
+                for(int n=4;clear && n<=10;n++)if(!survey.Open(x+n*nx,y+n*ny))clear=false;
+                if(clear && Approaches(b,survey,Key(x-3*nx,y-3*ny),new HashSet<int>(),true)) {
+                    gate.X=x;gate.Y=y;
+                    if(oldX!=x || oldY!=y) {
+                        walls.RemoveAll(w=>w.X==x && w.Y==y);
+                        if(!NaturalBarrier(survey.Tile(oldX,oldY)))walls.Add(new Site{X=oldX,Y=oldY,Mapper=25});
+                    }
+                }
+            }
+            for(int n=-12;n<=12;n++) {
+                int rx=gate.X+n*nx,ry=gate.Y+n*ny;
+                if(n<-7) {
+                    if(Keeps.Any(k=>Distance(rx,ry,k.X+3,k.Y+3)<=12))continue;
+                    Reserve(rx,ry,1);
+                    continue;
+                }
+                Reserve(rx,ry,3);
+            }
         }
         // Gate exits remain independent roads; small sites may retain one useful exit.
         foreach(var gate in Sites.Where(p=>GateMapper(p.Mapper)).ToArray()) {
             bool vertical=gate.Mapper==145;
             foreach(int side in new[]{-1,1})foreach(int distance in new[]{10,13,16}) {
                 int x=gate.X+(vertical?0:side*distance),y=gate.Y+(vertical?side*distance:0);
-                if(AddLayerTower(x,y,110,survey))break;
+                if(AddLayerTower(x,y,110,survey,previous))break;
             }
         }
         for(int side=0;side<4;side++) {
             if(Sites.Any(p=>GateMapper(p.Mapper) && GateSide(b,p.X,p.Y)==side))continue;
             int x=side==0?b.L:side==1?b.R:(b.L+b.R)/2;
             int y=side==2?b.T:side==3?b.B:(b.T+b.B)/2;
-            foreach(int offset in new[]{0,-4,4,-8,8})if(AddLayerTower(x+(side<2?0:offset),y+(side<2?offset:0),110,survey))break;
+            foreach(int offset in new[]{0,-4,4,-8,8})if(AddLayerTower(x+(side<2?0:offset),y+(side<2?offset:0),110,survey,previous))break;
         }
         foreach(int sx in new[]{-1,1})foreach(int sy in new[]{-1,1})foreach(int inset in new[]{6,10,14}) {
             int x=sx<0?b.L+inset:b.R-inset,y=sy<0?b.T+inset:b.B-inset;
-            if(AddLayerTower(x,y,113,survey))break;
+            if(AddLayerTower(x,y,113,survey,previous))break;
         }
-        Sites.AddRange(walls.Where(w=>!Sites.Any(p=>p.X==w.X && p.Y==w.Y && p.Mapper==25)));
+        Sites.AddRange(walls.Where(w=>!Sites.Any(p=>p.X==w.X && p.Y==w.Y && (p.Mapper==25 || GateMapper(p.Mapper)))));
         foreach(var site in Sites)Reserve(site.X,site.Y,3);
     }
     public bool AddSurplusLookout(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,IEnumerable<CapacitySite> reservedCapacity=null) {
@@ -102,10 +341,14 @@ public sealed partial class TeamEnclosure {
         return false;
     }
     private static bool GateMapper(int mapper) {return mapper==144 || mapper==145;}
-    private bool AddLayerTower(int x,int y,int mapper,Survey survey) {
+    private bool AddLayerTower(int x,int y,int mapper,Survey survey,TeamEnclosure previous=null) {
         if(mapper==110) {x+=x==boundary.L?-3:x==boundary.R?3:0;y+=y==boundary.T?-3:y==boundary.B?3:0;}
         int radius=mapper==113?3:2;
         if(ResourceFootprintNear(survey.Tile,x,y) || !survey.Footprint(x,y,radius) || Sites.Any(p=>Distance(p.X,p.Y,x,y)<(GateMapper(p.Mapper)?9:8)))return false;
+        if(previous!=null) {
+            for(int dx=-radius;dx<=radius;dx++)for(int dy=-radius;dy<=radius;dy++)
+                if(previous.BlocksGateOutlet(x+dx,y+dy,true))return false;
+        }
         var post=new Site{X=x,Y=y,Mapper=mapper};Sites.Add(post);
         foreach(int direction in Neighbours) {
             int dx=Math.Abs(direction)==Width?Math.Sign(direction):0,dy=dx==0?direction:0;
@@ -113,7 +356,8 @@ public sealed partial class TeamEnclosure {
             bool clear=true;
             for(int i=edge;i<=edge+7;i++) {
                 int px=x+i*dx,py=y+i*dy;
-                if(!ContainsInterior(px,py,-1) || !survey.Open(px,py) || Sites.Any(p=>p!=post && Distance(p.X,p.Y,px,py)<4)) {clear=false;break;}
+                if(!ContainsInterior(px,py,-1) || !survey.Open(px,py) || Sites.Any(p=>p!=post && Distance(p.X,p.Y,px,py)<4) ||
+                    previous!=null && previous.BlocksGateOutlet(px,py,true)) {clear=false;break;}
             }
             if(!clear)continue;
             Sites.Add(new Site{X=x+edge*dx,Y=y+edge*dy,Mapper=25,TowerAccess=true,ForTower=post});
@@ -125,6 +369,9 @@ public sealed partial class TeamEnclosure {
     }
     public List<CapacitySite> Capacity(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,int tier) {
         var result=new List<CapacitySite>();
+        var stockpileReserve=tier==1 ? CastleServicePolicy.ReservedStockpileExpansionTiles(
+            buildings.Where(b=>Keeps.Any(k=>k.Owner==b.Owner) && b.Type==CastleServicePolicy.StockpileType).ToList(),
+            read,(px,py)=>Reserved(px,py),(px,py)=>ContainsInterior(px,py,3)) : null;
         // Six-tile footprints, a full traversable tile between footprints, and
         // an extra aisle between each pair of columns / three rows.
         string[] core={"granary","armoury","barracks","market","stockpile","engineers"};
@@ -134,7 +381,7 @@ public sealed partial class TeamEnclosure {
             bool clear=true;
             for(int dx=-3;dx<=3 && clear;dx++)for(int dy=-3;dy<=3;dy++) {
                 var t=read(x+dx,y+dy);
-                if(Reserved(x+dx,y+dy) || t.path_connection_layer<=0 || t.structure_layer!=0 || Wall(t) || t.town_iron>0 || t.town_stone_value>0 || t.town_oasis>0 || (t.logic_layer&0x1000)!=0) {clear=false;break;}
+                if(Reserved(x+dx,y+dy) || stockpileReserve!=null && stockpileReserve.Contains(Key(x+dx,y+dy)) || t.path_connection_layer<=0 || t.structure_layer!=0 || Wall(t) || t.town_iron>0 || t.town_stone_value>0 || t.town_oasis>0 || (t.logic_layer&0x1000)!=0) {clear=false;break;}
             }
             if(clear && Keeps.All(k=>Distance(x,y,k.X+3,k.Y+3)>9))result.Add(new CapacitySite{X=x,Y=y,Size=6,Purpose=tier==1?(result.Count<core.Length?core[result.Count]:"core reserve"):"manufacturing"});
         }

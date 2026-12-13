@@ -59,26 +59,29 @@ public sealed unsafe partial class Captain
         List<Building> own, List<Building> buildings)
     {
         int radius = Math.Min(24,ordinaryRadius + 8);
-        Func<int,int,bool> reserved = (x,y) => Reserved(x,y) || reservedOuter != null && reservedOuter.Reserved(x,y);
+        var region = LayerServiceRegion(plan.Building.Name);
+        var stockpileReserve = StockpileExpansionReserve(buildings, InnerLayer);
+        Func<int,int,bool> reserved = (x,y) => Reserved(x,y) || reservedOuter != null && reservedOuter.Reserved(x,y) ||
+            stockpileReserve.Contains(RecruitSiteKey(x,y));
         Func<int,int,E.LogicDebugInfo,string> allowed = (x,y,tile) => {
             if (InitialRecruitSiteCoolingDown(recruitSiteRetryAfter,plan.Type,x,y,clock) ||
-                FrontierMineralReserved(plan.Type,x,y))
+                FrontierMineralReserved(plan.Type,x,y) ||
+                StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve))
                 return null;
             string why;
             return EstatePlacement(plan,own,buildings,x,y,tile,out why) ? why : null;
         };
 
-        var region = LayerServiceRegion(plan.Building.Name);
-        if (region == null) return SelectInitialRecruitSite(home,radius,Terrain,reserved,allowed);
+        if (region == null) return SelectInitialRecruitSite(home,radius,layerTerrain,reserved,allowed);
 
-        var routes = region.GroundRoutes(buildings,Terrain,closedWorkerGates.Keys);
+        var routes = region.GroundRoutes(buildings,layerTerrain,closedWorkerGates.Keys);
         if (routes.Count == 0) return null;
         InitialRecruitSite protectedSite = null;
         int targetX = home.X, targetY = home.Y;
         LayerPlacement(plan,buildings,ref targetX,ref targetY,(x,y) => {
-            string why = allowed(x,y,Terrain(x,y));
+            string why = allowed(x,y,layerTerrain(x,y));
             if (why == null || !InitialRecruitTouchesRoute(x,y,routes)) return false;
-            int rim = InitialRecruitRim(x,y,Terrain,reserved);
+            int rim = InitialRecruitRim(x,y,layerTerrain,reserved);
             if (rim < 0) return false;
             protectedSite = new InitialRecruitSite {
                 X = x, Y = y, RimObstructions = rim, Reason = why + ", protected recruiting site"
@@ -87,7 +90,7 @@ public sealed unsafe partial class Captain
         });
 
         return ResolveProtectedRecruitSite(plan.Type,protectedSite,() =>
-            SelectInitialRecruitSite(home,44,Terrain,
+            SelectInitialRecruitSite(home,44,layerTerrain,
                 (x,y) => reserved(x,y) || region.ContainsInterior(x,y,0) ||
                     layerCapacity.Values.SelectMany(slots => slots).Any(p => Math.Abs(p.X-x)<7 && Math.Abs(p.Y-y)<7),
                 (x,y,tile) => {

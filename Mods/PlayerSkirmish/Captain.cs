@@ -363,12 +363,10 @@ public sealed unsafe partial class Captain
                 continue;
             }
             if (p.Type==Stockpile) {
-                var piles=own.Where(z=>z.Type==Stockpile).ToList();
-                if(piles.Count==0) continue;
-                var adjacent=piles[placement.Next(piles.Count)];
-                int offset=placement.Next(2)==0 ? -4 : 4;
-                x=adjacent.X+(attempt%2==0 ? offset : 0);
-                y=adjacent.Y+(attempt%2==0 ? 0 : offset);
+                if (!SelectStockpileExpansionSite(own,buildings,hud->game_time,out x,out y)) {
+                    if (frontierName!=null)EstateBuildMiss(p,tick,hud,"no clear adjacent stockpile expansion site");
+                    break;
+                }
             }
             if(p.Type==OxTether) {
                 if(frontierName!=null) {
@@ -388,7 +386,8 @@ public sealed unsafe partial class Captain
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"no suitable resource or castle service site");
                 continue;
             }
-            if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y)) {
+            if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y) ||
+                StockpileExpansionBlocked(p.Type,x,y,buildings)) {
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site outside buildable bounds or reserved");
                 continue;
             }

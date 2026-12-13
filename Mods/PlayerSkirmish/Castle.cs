@@ -147,7 +147,7 @@ public sealed unsafe partial class Captain
                 wallRequests[member]=request;
                 string[] parts=request.Split('|'); int x,y;
                 if(parts.Length!=4 || parts[0]!=wallRevision || !int.TryParse(parts[1],out x) || !int.TryParse(parts[2],out y)) continue;
-                if(shared.TryBypass(x,y,buildings,Terrain)) {
+                if(shared.TryBypass(x,y,buildings,Terrain,previousPerimeters)) {
                     PublishFrontierWall(); RefreshCurtain();
                     Log(tick,"Updated team wall around obstruction reported by seat "+member+".");
                 }
@@ -159,13 +159,13 @@ public sealed unsafe partial class Captain
     private bool BypassCurtain(int x,int y,List<Building> buildings)
     {
         if(frontierName==null || wallPlanPath==null || shared.Keeps.Count<2)
-            return shared.TryBypass(x,y,buildings,Terrain);
+            return shared.TryBypass(x,y,buildings,Terrain,previousPerimeters);
         try {
             if(seat!=shared.Keeps.Min(k=>k.Owner)) {
                 SendWallUpdate(wallPlanPath+".request-"+seat,wallRevision+"|"+x+"|"+y+"|"+Guid.NewGuid().ToString("N"));
                 return false;
             }
-            if(!shared.TryBypass(x,y,buildings,Terrain)) return false;
+            if(!shared.TryBypass(x,y,buildings,Terrain,previousPerimeters)) return false;
             PublishFrontierWall();
             return true;
         } catch(IOException) {return false;}
@@ -377,6 +377,16 @@ public sealed unsafe partial class Captain
             }
             site.Confirmed=false;
             if(!FrontierAccessReady(site,own))continue;
+            // Never build a new outer wall tile across an existing inner-tier gatehouse outlet.
+            if(shared!=null && wall && !site.TowerAccess && previousPerimeters.Count>0 &&
+                previousPerimeters.Any(p=>p.BlocksGateOutlet(site.X,site.Y,false))) {
+                if(tick>=nextBypass) {
+                    if(BypassCurtain(site.X,site.Y,buildings))RefreshCurtain();
+                    nextBypass=tick+600;
+                }
+                site.Next=tick+600;
+                continue;
+            }
             // Each teammate enforces its own surveyed worker routes, even on
             // a revised shared plan published by another lord.
             if(shared!=null && wall && FrontierResourceReserved(site.X,site.Y)) {

@@ -4,6 +4,7 @@ using System.Linq;
 using Crusader.Game;
 using E=EngineInterface;
 public sealed unsafe partial class Captain {
+    private Func<int,int,E.LogicDebugInfo> layerTerrain=Terrain;
     private readonly HashSet<string> layerObservedSites=new HashSet<string>();
     private static string LayerSiteKey(Site site) {return site.Mapper+":"+site.X+":"+site.Y;}
     private void ObserveLayerSite(Site site) {if(frontierName!=null)layerObservedSites.Add(LayerSiteKey(site));}
@@ -25,7 +26,7 @@ public sealed unsafe partial class Captain {
     private List<TeamEnclosure.CapacitySite> LayerSlots(TeamEnclosure plan,List<Building> buildings,int tier) {
         List<TeamEnclosure.CapacitySite> slots;
         if(!layerCapacity.TryGetValue(plan,out slots)) {
-            slots=plan.Capacity(buildings,Terrain,tier);
+            slots=plan.Capacity(buildings,layerTerrain,tier);
             if(tier==1) {
                 var free=slots.ToList();slots=new List<TeamEnclosure.CapacitySite>();
                 foreach(string purpose in LayerCore) {
@@ -161,6 +162,38 @@ public sealed unsafe partial class Captain {
         if(LayerCore.Contains(name))return InnerLayer;
         return LayerManufacturing(name) || name=="post" ? (ringStage>=2?shared:InnerLayer) : null;
     }
+    private HashSet<int> StockpileExpansionReserve(List<Building> buildings,TeamEnclosure region) {
+        if(buildings==null)return new HashSet<int>();
+        var ownStockpiles=buildings.Where(b=>b.Owner==seat && b.Type==Stockpile).ToList();
+        if(ownStockpiles.Count==0)return new HashSet<int>();
+        Func<int,int,bool> wallReserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py) || FrontierMineralReserved(Stockpile,px,py);
+        Func<int,int,bool> inRegion=region==null ? (Func<int,int,bool>)null : (px,py)=>region.ContainsInterior(px,py,3);
+        var reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,layerTerrain,wallReserved,inRegion);
+        if(reserved.Count==0 && region!=null)
+            reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,layerTerrain,wallReserved,null);
+        return reserved;
+    }
+    private bool StockpileExpansionBlocked(int type,int x,int y,List<Building> buildings,HashSet<int> reserve=null) {
+        if(type==Stockpile)return false;
+        var tiles=reserve ?? StockpileExpansionReserve(buildings,InnerLayer);
+        if(tiles.Count==0)return false;
+        int r=(type==StoneBarracks || type==MercenaryPost || type==BedouinStockade ||
+            type==Armoury || type==EngineersGuild || type==Market || type==Mill) ? 3 : 2;
+        for(int dx=-r;dx<=r;dx++)for(int dy=-r;dy<=r;dy++) {
+            int px=x+dx,py=y+dy;
+            if(GameWorld.ContainsCoordinate(px,py) && tiles.Contains(px*GameWorld.NativeWidth+py))return true;
+        }
+        return false;
+    }
+    private bool UnbuiltCorePadOverlaps(TeamEnclosure region,List<Building> buildings,int px,int py) {
+        foreach(var p in LayerSlots(region,buildings,1)) {
+            if(p.Purpose=="stockpile" || p.Purpose=="core reserve")continue;
+            var opt=BuildOption.Find(p.Purpose);
+            if(opt!=null && buildings.Any(b=>b.Owner==seat && b.Type==(int)opt.Structure))continue;
+            if(Math.Abs(p.X-px)<5 && Math.Abs(p.Y-py)<5)return true;
+        }
+        return false;
+    }
     private bool LayerPlacement(Plan plan,List<Building> buildings,ref int x,ref int y,Func<int,int,bool> candidateAllowed=null) {
         if(frontierName==null || InnerLayer==null)return true;
         bool core=LayerCore.Contains(plan.Building.Name);
@@ -168,14 +201,29 @@ public sealed unsafe partial class Captain {
         int retry;
         if(region!=null && (layerServiceAttempts.Any(a=>a.Name==plan.Building.Name) ||
             candidateAllowed==null && layerPlacementRetryAfter.TryGetValue(plan.Building.Name,out retry) && layerPlacementTick<retry))return false;
+        var stockpileReserve=plan.Type==Stockpile ? null : StockpileExpansionReserve(buildings,InnerLayer);
         if(region==null) {
             var capacity = layerCapacity.Values.SelectMany(s=>s).ToArray();
             int px=x,py=y;
-            bool free = !capacity.Any(s=>Math.Abs(s.X-px)<7 && Math.Abs(s.Y-py)<7);
+            bool free = !capacity.Any(s=>Math.Abs(s.X-px)<7 && Math.Abs(s.Y-py)<7) &&
+                !StockpileExpansionBlocked(plan.Type,px,py,buildings,stockpileReserve);
             if (plan.Type != Hovel || free) return free;
-            return FindLayerHousingSite(capacity,ref x,ref y);
+            return FindLayerHousingSite(capacity,stockpileReserve,ref x,ref y);
         }
-        if(plan.Building.Name=="stockpile") {int px=x,py=y;return region.ContainsInterior(x,y,4) && !LayerSlots(region,buildings,1).Any(p=>p.Purpose!="stockpile" && Math.Abs(p.X-px)<7 && Math.Abs(p.Y-py)<7);}
+        if(plan.Building.Name=="stockpile") {
+            int px=x,py=y;
+            if(region.ContainsInterior(px,py,3) && !UnbuiltCorePadOverlaps(region,buildings,px,py))return true;
+            var ownStockpiles=buildings.Where(b=>b.Owner==seat && b.Type==Stockpile).ToList();
+            Func<int,int,bool> wallReserved=(tx,ty)=>Reserved(tx,ty) || reservedOuter!=null && reservedOuter.Reserved(tx,ty) || FrontierMineralReserved(Stockpile,tx,ty);
+            var inRegion=CastleServicePolicy.StockpileExpansionCandidates(ownStockpiles,layerTerrain,wallReserved,(tx,ty)=>region.ContainsInterior(tx,ty,3));
+            if(region.ContainsInterior(px,py,3))
+                return !inRegion.Any(c=>{
+                    int until;
+                    bool cooling=stockpileSiteRetryAfter.TryGetValue(EstateCell(c.X,c.Y),out until) && stockpilePlacementClock<until;
+                    return !cooling && !UnbuiltCorePadOverlaps(region,buildings,c.X,c.Y);
+                });
+            return inRegion.Count==0;
+        }
         var promises=LayerSlots(InnerLayer,buildings,1);
         var candidates=new List<TeamEnclosure.CapacitySite>();
         if(core)candidates.AddRange(promises.Where(p=>p.Purpose==plan.Building.Name || p.Purpose=="core reserve").OrderBy(p=>p.Purpose==plan.Building.Name?0:1));
@@ -188,7 +236,7 @@ public sealed unsafe partial class Captain {
             if(!region.ContainsInterior(sx,sy,4) || layerRejectedSites.TryGetValue(ServiceSite(plan.Building.Name,sx,sy),out until) && layerPlacementTick<until)continue;
             if(promises.Any(p=>p.Purpose!=plan.Building.Name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
             string reason;
-            if(!CastleServicePolicy.ClearCursor(sx,sy,Terrain,(px,py)=>region.Reserved(px,py) || FrontierMineralReserved(plan.Type,px,py) || FrontierResourceReserved(px,py) || FrontierMoatGroundReserved(px,py),out reason))continue;
+            if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,(px,py)=>region.Reserved(px,py) || FrontierMineralReserved(plan.Type,px,py) || FrontierResourceReserved(px,py) || FrontierMoatGroundReserved(px,py) || stockpileReserve.Contains(px*GameWorld.NativeWidth+py),out reason))continue;
             if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
             x=sx;y=sy;return true;
         }
@@ -197,9 +245,9 @@ public sealed unsafe partial class Captain {
         layerPlacementRetryAfter[plan.Building.Name]=layerPlacementTick+600;
         return false;
     }
-    private bool FindLayerHousingSite(TeamEnclosure.CapacitySite[] protectedPads, ref int x, ref int y) {
+    private bool FindLayerHousingSite(TeamEnclosure.CapacitySite[] protectedPads,HashSet<int> stockpileReserve,ref int x,ref int y) {
         // Housing remains useful before the estate can reinforce the curtain.
-        // Try nearby ordinary land without taking a promised service pad.
+        // Try nearby ordinary land without taking a promised service pad or reserved stockpile pad.
         var available = new List<int[]>();
         for (int radius=8;radius<=36;radius+=4) {
             for (int dx=-radius;dx<=radius;dx+=4) {
@@ -208,8 +256,9 @@ public sealed unsafe partial class Captain {
                     int px=home.X+dx,py=home.Y+dy;
                     if (protectedPads.Any(p=>Math.Abs(p.X-px)<7 && Math.Abs(p.Y-py)<7)) continue;
                     string reason;
-                    if (!CastleServicePolicy.ClearCursor(px,py,Terrain,
-                        (tx,ty)=>Reserved(tx,ty) || reservedOuter!=null && reservedOuter.Reserved(tx,ty),
+                    if (!CastleServicePolicy.ClearCursor(px,py,layerTerrain,
+                        (tx,ty)=>Reserved(tx,ty) || reservedOuter!=null && reservedOuter.Reserved(tx,ty) ||
+                            stockpileReserve!=null && stockpileReserve.Contains(tx*GameWorld.NativeWidth+ty),
                         out reason) || !EstateApproach(px,py,home.X,home.Y)) continue;
                     available.Add(new[]{px,py});
                     if (available.Count==4) {

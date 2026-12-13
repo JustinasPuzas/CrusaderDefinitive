@@ -51,6 +51,8 @@ public sealed unsafe partial class Captain
                     orchardTimeouts[EstateCell(request.X,request.Y)] = hud->game_time;
                 if (request.CopperInn)
                     innTimeouts[EstateCell(request.X,request.Y)] = hud->game_time;
+                if (type == Stockpile)
+                    stockpileSiteRetryAfter[EstateCell(request.X,request.Y)] = hud->game_time + 1200;
                 EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +
                     (request.AcceptsRawFailure ? " after raw status " + request.RawStatus : ""));
             } else {
@@ -131,6 +133,8 @@ public sealed unsafe partial class Captain
             stoneSiteTries[key] = Count(stoneSiteTries, key) + 1;
         }
         if (status < 0 && !initialRecruit && !copperOrchard && !copperInn && !stoneHaul) {
+            if (plan.Type == Stockpile)
+                stockpileSiteRetryAfter[EstateCell(x,y)] = hud->game_time + 1200;
             EstateBuildMiss(plan,tick,hud,"native placement response "+status);
             return true;
         }

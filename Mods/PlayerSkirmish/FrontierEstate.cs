@@ -19,6 +19,7 @@ public sealed unsafe partial class Captain
     private const int InnFootprintRadius = 2, InnLogicAllowed = 0xA000;
     private readonly Dictionary<int,int> orchardTimeouts = new Dictionary<int,int>();
     private readonly Dictionary<int,int> innTimeouts = new Dictionary<int,int>();
+    private readonly Dictionary<int,int> stockpileSiteRetryAfter = new Dictionary<int,int>();
     private static readonly int[][] OrchardSteps = {
         new[]{0,-1,1,16}, new[]{1,0,4,64}, new[]{0,1,16,1}, new[]{-1,0,64,4}
     };
@@ -53,7 +54,9 @@ public sealed unsafe partial class Captain
     {
         x=y=0;
         reason=null;
-        Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py);
+        var stockpileReserve=StockpileExpansionReserve(world,InnerLayer);
+        Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py) ||
+            stockpileReserve.Contains(EstateCell(px,py));
         Func<int,int,bool> allowed=(px,py)=>{
             int lx=px, ly=py, ox=px-OrchardOriginOffset, oy=py-OrchardOriginOffset;
             return !FrontierMineralReserved(plan.Type,px,py) && !FrontierMineralReserved(plan.Type,ox+1,oy+1) &&
@@ -263,7 +266,9 @@ public sealed unsafe partial class Captain
     {
         x=y=0;
         reason=null;
-        Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py);
+        var stockpileReserve=StockpileExpansionReserve(world,InnerLayer);
+        Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py) ||
+            stockpileReserve.Contains(EstateCell(px,py));
         var tiles=new Dictionary<int,E.LogicDebugInfo>();
         Func<int,int,E.LogicDebugInfo> read=(px,py)=>{
             int cell=EstateCell(px,py);
@@ -777,6 +782,13 @@ public sealed unsafe partial class Captain
         if (plan.Type==IronMine && ground.town_iron<=0 || plan.Type==Quarry && ground.town_stone_value<=0) return false;
         if (plan.Type==Woodcutter && !EstateTimberNearby(x,y)) return false;
 
+        if (plan.Type == Stockpile && own.Any(b => b.Type == Stockpile)) {
+            why = "no walkable perimeter access beside stockpile expansion";
+            if (TeamEnclosure.Wall(ground) || (ground.logic_layer & MoatFlag) != 0 ||
+                !CastleServicePolicy.HasStockpilePerimeterAccess(x, y, layerTerrain)) return false;
+            why = "keep distance " + distance + ", adjacent stockpile expansion with walkable perimeter";
+            return true;
+        }
         int serviceType = WorkforceBudget.Food(plan.Type) ? Granary :
             plan.Type==Woodcutter || plan.Type==OxTether || plan.Type==IronMine || plan.Type==Quarry ? Stockpile : 0;
         var store = own.Where(b=>b.Type==serviceType).OrderBy(b=>SupportDistance(x,y,b.X,b.Y)).FirstOrDefault();
@@ -845,10 +857,50 @@ public sealed unsafe partial class Captain
         // Check an exit past the footprint toward the estate. Live worker arrivals
         // and delivery readbacks verify whether it joins a longer native route.
         for (int n=4;n<=6;n++) {
-            var tile=Terrain(x+dx*n,y+dy*n);
+            var tile=layerTerrain(x+dx*n,y+dy*n);
             if (tile.path_connection_layer<=0 || tile.structure_layer!=0 || TeamEnclosure.Wall(tile) ||
                 (tile.logic_layer&MoatFlag)!=0) return false;
         }
+        return true;
+    }
+
+    private int stockpilePlacementClock;
+
+    private bool SelectStockpileExpansionSite(List<Building> own, List<Building> buildings, int clock, out int x, out int y)
+    {
+        x = y = 0;
+        stockpilePlacementClock = clock;
+        var piles = own.Where(z => z.Type == Stockpile).ToList();
+        if (piles.Count == 0) return false;
+        Func<int,int,bool> wallReserved = (px,py) => Reserved(px,py) || reservedOuter != null && reservedOuter.Reserved(px,py) ||
+            FrontierMineralReserved(Stockpile, px, py);
+        var region = frontierName != null ? InnerLayer : null;
+        var candidates = region != null
+            ? CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, (px,py) => region.ContainsInterior(px,py,3))
+            : CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, null);
+        if (candidates.Count == 0 && region != null)
+            candidates = CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, null);
+        if (candidates.Count == 0) return false;
+        // Prefer candidates clear of unbuilt required core pads and not cooling down after an unconfirmed click,
+        // falling back cleanly across all unobstructed adjacent faces before retrying an older cursor.
+        CastleServicePolicy.StockpilePad best = null;
+        int bestTier = int.MaxValue, bestCooldown = int.MaxValue;
+        foreach (var c in candidates) {
+            int until;
+            bool cooling = stockpileSiteRetryAfter.TryGetValue(EstateCell(c.X, c.Y), out until) && clock < until;
+            bool overlapsUnbuilt = region != null && UnbuiltCorePadOverlaps(region, buildings, c.X, c.Y);
+            int tier = (cooling ? 2 : 0) + (overlapsUnbuilt ? 1 : 0);
+            int cooldownKey = cooling ? until : 0;
+            if (best == null || tier < bestTier || tier == bestTier && cooldownKey < bestCooldown) {
+                best = c;
+                bestTier = tier;
+                bestCooldown = cooldownKey;
+                if (tier == 0) break;
+            }
+        }
+        if (best == null) return false;
+        x = best.X;
+        y = best.Y;
         return true;
     }
 
