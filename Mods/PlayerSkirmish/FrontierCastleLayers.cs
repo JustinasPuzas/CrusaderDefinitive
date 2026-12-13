@@ -167,10 +167,11 @@ public sealed unsafe partial class Captain {
         var ownStockpiles=buildings.Where(b=>b.Owner==seat && b.Type==Stockpile).ToList();
         if(ownStockpiles.Count==0)return new HashSet<int>();
         Func<int,int,bool> wallReserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py) || FrontierMineralReserved(Stockpile,px,py);
-        Func<int,int,bool> inRegion=region==null ? (Func<int,int,bool>)null : (px,py)=>region.ContainsInterior(px,py,3);
+        Func<int,int,bool> eligible=(px,py)=>StockpileExpansionSiteEligible(buildings,px,py);
+        Func<int,int,bool> inRegion=region==null ? eligible : (px,py)=>region.ContainsInterior(px,py,3) && eligible(px,py);
         var reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,layerTerrain,wallReserved,inRegion);
         if(reserved.Count==0 && region!=null)
-            reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,layerTerrain,wallReserved,null);
+            reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,layerTerrain,wallReserved,eligible);
         return reserved;
     }
     private bool StockpileExpansionBlocked(int type,int x,int y,List<Building> buildings,HashSet<int> reserve=null) {
@@ -215,7 +216,8 @@ public sealed unsafe partial class Captain {
             if(region.ContainsInterior(px,py,3) && !UnbuiltCorePadOverlaps(region,buildings,px,py))return true;
             var ownStockpiles=buildings.Where(b=>b.Owner==seat && b.Type==Stockpile).ToList();
             Func<int,int,bool> wallReserved=(tx,ty)=>Reserved(tx,ty) || reservedOuter!=null && reservedOuter.Reserved(tx,ty) || FrontierMineralReserved(Stockpile,tx,ty);
-            var inRegion=CastleServicePolicy.StockpileExpansionCandidates(ownStockpiles,layerTerrain,wallReserved,(tx,ty)=>region.ContainsInterior(tx,ty,3));
+            var inRegion=CastleServicePolicy.StockpileExpansionCandidates(ownStockpiles,layerTerrain,wallReserved,
+                (tx,ty)=>region.ContainsInterior(tx,ty,3) && StockpileExpansionSiteEligible(buildings,tx,ty));
             if(region.ContainsInterior(px,py,3))
                 return !inRegion.Any(c=>{
                     int until;
@@ -347,6 +349,6 @@ public sealed unsafe partial class Captain {
         if(seat!=shared.Keeps.Min(k=>k.Owner))return;
         if(shared.Sites.Any(p=>p.Mapper==WallMapper && !p.TowerAccess && !StandingWall(Terrain(p.X,p.Y)) && Terrain(p.X,p.Y).structure_layer==0))return;
         if(hud->resources[GoodStone]<LayerWidthBudget(buildings)+82)return;
-        if(shared.AddSurplusLookout(buildings,Terrain,layerCapacity.Values.SelectMany(p=>p))) {RefreshCurtain();if(wallPlanPath!=null && seat==shared.Keeps.Min(k=>k.Owner))PublishFrontierWall();LayerStatus(tick,"surplus lookout added on an uncovered reachable approach; garrison arrival still pending");}
+        if(shared.AddSurplusLookout(buildings,Terrain,layerCapacity.Values.SelectMany(p=>p),previousPerimeters)) {RefreshCurtain();if(wallPlanPath!=null && seat==shared.Keeps.Min(k=>k.Owner))PublishFrontierWall();LayerStatus(tick,"surplus lookout added on an uncovered reachable approach; garrison arrival still pending");}
     }
 }

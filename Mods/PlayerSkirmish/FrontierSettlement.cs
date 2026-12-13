@@ -18,10 +18,10 @@ public sealed unsafe partial class Captain
     {
         public int X, Y, Expires, RawStatus, GoldCost;
         public string Name;
-        public bool InitialRecruit, CopperOrchard, CopperInn, StoneHaul;
+        public bool InitialRecruit, CopperOrchard, CopperInn, StoneHaul, StockpileExpansion;
         public HashSet<uint> Existing;
 
-        public bool AcceptsRawFailure { get { return InitialRecruit || CopperOrchard || CopperInn || StoneHaul; } }
+        public bool AcceptsRawFailure { get { return InitialRecruit || CopperOrchard || CopperInn || StoneHaul || StockpileExpansion; } }
 
         public bool Matches(Building building, int type)
         {
@@ -128,20 +128,19 @@ public sealed unsafe partial class Captain
         bool copperOrchard = CopperOrchardPlacement(plan.Type);
         bool copperInn = CopperInnPlacement(plan.Type);
         bool stoneHaul = plan.Type == Quarry || plan.Type == OxTether;
+        bool stockpileExpansion = plan.Type == Stockpile;
         if (stoneHaul) {
             int key = StoneSiteKey(plan.Type, x, y);
             stoneSiteTries[key] = Count(stoneSiteTries, key) + 1;
         }
-        if (status < 0 && !initialRecruit && !copperOrchard && !copperInn && !stoneHaul) {
-            if (plan.Type == Stockpile)
-                stockpileSiteRetryAfter[EstateCell(x,y)] = hud->game_time + 1200;
+        if (status < 0 && !initialRecruit && !copperOrchard && !copperInn && !stoneHaul && !stockpileExpansion) {
             EstateBuildMiss(plan,tick,hud,"native placement response "+status);
             return true;
         }
         settlementRequests[plan.Type] = new SettlementRequest {
             X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing, Name = plan.Name,
             InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, StoneHaul = stoneHaul,
-            RawStatus = status, GoldCost = goldCost
+            StockpileExpansion = stockpileExpansion, RawStatus = status, GoldCost = goldCost
         };
         ReserveWorkplace(plan, hud->game_time);
         return true;

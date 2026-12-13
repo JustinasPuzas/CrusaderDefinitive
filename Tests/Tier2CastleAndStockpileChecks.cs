@@ -36,9 +36,13 @@ public sealed unsafe partial class Captain
         CheckTier2RejectsValleyCliffTrapOuterGates();
         CheckTier2PreservesOrchardGranaryRoutes();
         CheckTier2RefusesIsolatingNarrowOrchardPass();
+        CheckAlliedGranaryDoesNotMaskSeveredOrchardAndGateFlankBlocksLateralTravel();
+        CheckCurtainGateFirstHoldbackAndResourceRoadGate();
+        CheckMultiOwnerCapacityReservationAndSurplusLookoutClearance();
         CheckBarracksAndCapacityPreserveStockpile2Pad();
         CheckMilitaryPlacementLeavesStockpile2Unblocked();
         CheckStockpile2MultiFaceFallbackAndBarracksAt670_444();
+        CheckStockpile2EstateEligibilityAndFallback();
     }
 
     private static void RequireT2(bool ok, string reason)
@@ -420,29 +424,37 @@ public sealed unsafe partial class Captain
             "fixture orchard must have a short granary route before Tier 2 (got " + beforeSteps + ")");
 
         var tier2 = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings, read, tier1, 2);
-        if (tier2 != null) {
-            MaterializeEnclosure(tier2, tiles, buildings, read, ref nextId, includeTowers: false);
-            int afterSteps = ShortestGroundSteps(granary.X - 1, granary.Y + 1,
-                (px, py) => Math.Abs(px - (orchard.X + 1)) <= 3 && Math.Abs(py - (orchard.Y + 1)) <= 3,
-                buildings, read, 540, 740, 320, 560);
-            RequireT2(afterSteps > 0 && afterSteps <= beforeSteps + 48,
-                "Tier 2 isolated or inflated orchard-to-granary walk from " + beforeSteps + " to " + afterSteps + " steps");
-        }
+        RequireT2(tier2 != null,
+            "Tier 2 should accept a gated plan across an 11-tile-wide orchard corridor rather than declining");
+        var westGates = tier2.Sites.Where(s => s.Mapper == 145 && s.X < home.X).ToList();
+        RequireT2(westGates.Count > 0, "Tier 2 orchard corridor plan must include a buildable west outer gate");
+        MaterializeEnclosure(tier2, tiles, buildings, read, ref nextId, includeTowers: false);
+        int afterSteps = ShortestGroundSteps(granary.X - 1, granary.Y + 1,
+            (px, py) => Math.Abs(px - (orchard.X + 1)) <= 3 && Math.Abs(py - (orchard.Y + 1)) <= 3,
+            buildings, read, 540, 740, 320, 560);
+        RequireT2(afterSteps > 0 && afterSteps <= beforeSteps + 48,
+            "Tier 2 isolated or inflated orchard-to-granary walk from " + beforeSteps + " to " + afterSteps + " steps");
     }
 
     private static void CheckTier2BypassProtectsInnerGateOutlets()
     {
-        // If an obstruction appears on a Tier 2 outer wall near an inner gate's east outlet,
-        // TryBypass must NOT loop a bypass wall across the inner gate's outlet corridor (along 1..11, across <= 4).
+        // 1. Live TryBypass around a real wall obstruction MUST actually modify the plan,
+        //    keep all inner gate outlets clear, and keep active orchard-to-granary routes intact.
         const int H = 130;
         var tiles = new Dictionary<int, E.LogicDebugInfo>();
         var buildings = new List<Building>();
         var home = new Building { Id = 1, Owner = 1, Type = 41, X = 654, Y = 448 };
         var enemy = new Building { Id = 2, Owner = 2, Type = 41, X = 320, Y = 448 };
+        var granary = new Building { Id = 19, Owner = 1, Type = 19, X = 644, Y = 448 };
+        var orchard = new Building { Id = 32, Owner = 1, Type = 32, X = 730, Y = 468 };
         var quarry = new Building { Id = 20, Owner = 1, Type = 20, X = 735, Y = 448 };
         PaintKeepAndDoors(tiles, buildings, home, H);
         buildings.Add(enemy);
+        buildings.Add(granary);
+        buildings.Add(orchard);
         buildings.Add(quarry);
+        PaintBlock(tiles, granary.Id, granary.X, granary.X + 3, granary.Y, granary.Y + 3, H);
+        PaintBlock(tiles, orchard.Id, orchard.X, orchard.X + 2, orchard.Y, orchard.Y + 2, H);
         Func<int, int, E.LogicDebugInfo> read = (x, y) => {
             E.LogicDebugInfo t;
             return tiles.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
@@ -455,21 +467,82 @@ public sealed unsafe partial class Captain
         RequireT2(eastGate != null, "bypass fixture requires an Inner East Gate");
         var tier2 = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings, read, tier1, 2);
         RequireT2(tier2 != null, "Tier 2 plan failed in bypass fixture");
-        // Block a wall tile on Tier 2's east curtain near the inner gate's Y, and call TryBypass with tier1 as inner ring.
-        var wallNearGate = tier2.Sites
-            .Where(s => s.Mapper == 25 && !s.TowerAccess && s.X > eastGate.X && Math.Abs(s.Y - eastGate.Y) <= 4)
+
+        var gates2 = tier2.Sites.Where(s => s.Mapper == 144 || s.Mapper == 145).ToList();
+        var wallToBypass = tier2.Sites
+            .Where(s => s.Mapper == 25 && !s.TowerAccess && s.X > eastGate.X + 8 &&
+                gates2.All(g => Math.Max(Math.Abs(g.X - s.X), Math.Abs(g.Y - s.Y)) >= 14))
             .OrderBy(s => Math.Abs(s.Y - eastGate.Y)).FirstOrDefault();
-        if (wallNearGate != null) {
-            tiles[T2Key(wallNearGate.X, wallNearGate.Y)] = new E.LogicDebugInfo {
-                structure_layer = 999, path_connection_layer = 0, path_linkage_layer = 0,
-                height_layer = H, default_height_layer = H, logic_layer = 0x8000
+        RequireT2(wallToBypass != null, "bypass fixture requires a clear Tier 2 east wall segment away from gates");
+        int bx = wallToBypass.X, by = wallToBypass.Y;
+        tiles[T2Key(bx, by)] = new E.LogicDebugInfo {
+            structure_layer = 999, path_connection_layer = 0, path_linkage_layer = 0,
+            height_layer = H, default_height_layer = H, logic_layer = 0x8000
+        };
+        string beforeExport = tier2.Export();
+        bool changed = tier2.TryBypass(bx, by, buildings, read, new[] { tier1 });
+        RequireT2(changed, "TryBypass failed to bypass an ordinary obstructed Tier 2 east wall tile (" + bx + "," + by + ")");
+        RequireT2(tier2.Export() != beforeExport && !tier2.Sites.Any(p => p.Mapper == 25 && p.X == bx && p.Y == by),
+            "TryBypass reported success without actually modifying the Tier 2 plan around (" + bx + "," + by + ")");
+        foreach (var s in tier2.Sites.Where(p => p.Mapper == 25 && !p.TowerAccess)) {
+            RequireT2(!tier1.BlocksGateOutlet(s.X, s.Y, false),
+                "TryBypass routed a Tier 2 wall at (" + s.X + "," + s.Y + ") across Inner East Gate (" +
+                eastGate.X + "," + eastGate.Y + ") outlet corridor");
+        }
+
+        // 2. A bypass that would wall across the sole corridor to an orchard MUST be rejected (not approved).
+        var tiles2 = new Dictionary<int, E.LogicDebugInfo>();
+        var buildings2 = new List<Building>();
+        PaintKeepAndDoors(tiles2, buildings2, home, H);
+        buildings2.Add(enemy);
+        buildings2.Add(granary);
+        PaintBlock(tiles2, granary.Id, granary.X, granary.X + 3, granary.Y, granary.Y + 3, H);
+        Func<int, int, E.LogicDebugInfo> read2 = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles2.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
+        };
+        var t1b = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings2, read2, null, 1);
+        RequireT2(t1b != null, "Tier 1 plan failed in route-blocking bypass fixture");
+        int nid2 = 650;
+        MaterializeEnclosure(t1b, tiles2, buildings2, read2, ref nid2, includeTowers: false);
+        var t2b = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings2, read2, t1b, 2);
+        RequireT2(t2b != null, "Tier 2 plan failed in route-blocking bypass fixture");
+        // Place a late orchard right outside the Tier 2 west gate with cliff walls pinching its only exit into
+        // the gate passage, then obstruct a wall tile near that corridor and ensure TryBypass never severs it.
+        var westWall = t2b.Sites.Where(s => s.Mapper == 25 && !s.TowerAccess && s.X < home.X)
+            .OrderBy(s => Math.Abs(s.Y - home.Y)).FirstOrDefault();
+        RequireT2(westWall != null, "route-blocking bypass fixture needs a Tier 2 west wall");
+        var lateOrchard = new Building { Id = 33, Owner = 1, Type = 32, X = westWall.X - 6, Y = westWall.Y - 1 };
+        buildings2.Add(lateOrchard);
+        PaintBlock(tiles2, lateOrchard.Id, lateOrchard.X, lateOrchard.X + 2, lateOrchard.Y, lateOrchard.Y + 2, H);
+        // Box the late orchard with cliffs except a 1-tile door facing east at (lateOrchard.X + 3, westWall.Y)
+        // going through a 1-tile corridor to the keep; walling around (westWall.X, westWall.Y) into that corridor would sever it.
+        for (int py = lateOrchard.Y - 2; py <= lateOrchard.Y + 4; py++) {
+            tiles2[T2Key(lateOrchard.X - 1, py)] = T2Cliff(H);
+            if (py != westWall.Y) tiles2[T2Key(lateOrchard.X + 3, py)] = T2Cliff(H);
+        }
+        for (int px = lateOrchard.X - 1; px <= lateOrchard.X + 3; px++) {
+            tiles2[T2Key(px, lateOrchard.Y - 2)] = T2Cliff(H);
+            tiles2[T2Key(px, lateOrchard.Y + 4)] = T2Cliff(H);
+        }
+        // Obstruct the wall tile and check that any accepted TryBypass preserves orchard-to-granary reachability!
+        tiles2[T2Key(westWall.X, westWall.Y)] = new E.LogicDebugInfo {
+            structure_layer = 998, path_connection_layer = 0, path_linkage_layer = 0,
+            height_layer = H, default_height_layer = H, logic_layer = 0x8000
+        };
+        if (t2b.TryBypass(westWall.X, westWall.Y, buildings2, read2, new[] { t1b })) {
+            var mat2 = new Dictionary<int, E.LogicDebugInfo>(tiles2);
+            var bld2 = new List<Building>(buildings2);
+            MaterializeEnclosure(t2b, mat2, bld2, read2, ref nid2, includeTowers: false);
+            Func<int, int, E.LogicDebugInfo> postRead2 = (x, y) => {
+                E.LogicDebugInfo t;
+                return mat2.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
             };
-            tier2.TryBypass(wallNearGate.X, wallNearGate.Y, buildings, read, new[] { tier1 });
-            foreach (var s in tier2.Sites.Where(p => p.Mapper == 25 && !p.TowerAccess)) {
-                RequireT2(!tier1.BlocksGateOutlet(s.X, s.Y, false),
-                    "TryBypass routed a Tier 2 wall at (" + s.X + "," + s.Y + ") across Inner East Gate (" +
-                    eastGate.X + "," + eastGate.Y + ") outlet corridor");
-            }
+            int stepsAfterBypass = ShortestGroundSteps(granary.X - 1, granary.Y + 1,
+                (px, py) => px == lateOrchard.X + 3 && py == westWall.Y,
+                bld2, postRead2, 540, 740, 320, 560);
+            RequireT2(stepsAfterBypass > 0 && stepsAfterBypass < 240,
+                "TryBypass severed the boxed late orchard route (stepsAfterBypass=" + stepsAfterBypass + ")");
         }
     }
 
@@ -901,5 +974,327 @@ public sealed unsafe partial class Captain
         var westCands = CastleServicePolicy.StockpileExpansionCandidates(new[] { westStock }, westRead, null, null);
         RequireT2(westCands.Count > 0 && westCands[0].X == 658 && westCands[0].Face == 3,
             "expected West Stockpile #2 fallback at x=658 (minX-3) for 4-tile stockpile (661..664,450..453)");
+    }
+
+    private static void CheckStockpile2EstateEligibilityAndFallback()
+    {
+        // QA Finding #1 (Bram & Gideon): own keep at (654,448), another keep at (680,448),
+        // initial four stockpile quadrants at (661,450), (664,450), (661,453), (664,453).
+        // East (668,452) is closer to the other keep (12 < 14) -> MUST be excluded from BOTH
+        // StockpileExpansionReserve AND SelectStockpileExpansionSite / RankedStockpileExpansionSites;
+        // South (663,457) (9 < 17) MUST be reserved and selected across clocks 5000, 5600, 6200!
+        const int H = 130;
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        var buildings = new List<Building>();
+        var home = new Building { Id = 1, Owner = 1, Type = 41, X = 654, Y = 448 };
+        var otherKeep = new Building { Id = 2, Owner = 2, Type = 41, X = 680, Y = 448 };
+        PaintKeepAndDoors(tiles, buildings, home, H);
+        PaintKeepAndDoors(tiles, buildings, otherKeep, H);
+
+        int[][] quads = { new[] { 661, 450 }, new[] { 664, 450 }, new[] { 661, 453 }, new[] { 664, 453 } };
+        for (int q = 0; q < quads.Length; q++) {
+            var sp = new Building { Id = 100 + q, Owner = 1, Type = Stockpile, X = quads[q][0], Y = quads[q][1] };
+            buildings.Add(sp);
+            PaintBlock(tiles, sp.Id, sp.X, sp.X + 1, sp.Y, sp.Y + 1, H);
+        }
+        // Block North so South (663,457) is the clean eligible face (while East (668,452) is closer to otherKeep).
+        PaintBlock(tiles, 710, 661, 665, 445, 449, H);
+
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
+        };
+        var cap = CreateLayoutTestCaptain(home, read, null);
+        var own = buildings.Where(b => b.Owner == 1).ToList();
+        var stockPlan = new Plan("stockpile", 12, 24);
+
+        var reservedTiles = cap.StockpileExpansionReserve(buildings, null);
+        RequireT2(!reservedTiles.Contains(T2Key(668, 452)),
+            "StockpileExpansionReserve wrongly reserved out-of-estate East pad (668,452)");
+        RequireT2(reservedTiles.Contains(T2Key(663, 457)),
+            "StockpileExpansionReserve failed to reserve eligible South pad (663,457)");
+
+        foreach (int clock in new[] { 5000, 5600, 6200 }) {
+            int sx, sy;
+            RequireT2(cap.SelectStockpileExpansionSite(own, buildings, clock, out sx, out sy),
+                "SelectStockpileExpansionSite failed at clock " + clock);
+            RequireT2(sx == 663 && sy == 457,
+                "expected eligible South pad (663,457) at clock " + clock + ", got (" + sx + "," + sy + ")");
+            string why;
+            RequireT2(cap.EstatePlacement(stockPlan, own, buildings, sx, sy, read(sx, sy), out why),
+                "selected South pad (663,457) failed EstatePlacement: " + why);
+        }
+
+        // Standards check: SettlementRequest for StockpileExpansion accepts raw negative status through readback.
+        var req = new SettlementRequest { StockpileExpansion = true };
+        RequireT2(req.AcceptsRawFailure, "StockpileExpansion SettlementRequest must stay pending through readback on raw status < 0");
+
+        // Ordinary Captain path (frontierName == null): verify rotation away from a silently rejected first choice.
+        var ordinaryCap = CreateLayoutTestCaptain(home, read, null);
+        ordinaryCap.frontierName = null;
+        // Unblock North so both East (668,452), South (663,457), and North (663,447) exist in ordinary mode.
+        for (int px = 661; px <= 665; px++)
+            for (int py = 445; py <= 449; py++)
+                tiles.Remove(T2Key(px, py));
+        int ox1, oy1, ox2, oy2;
+        RequireT2(ordinaryCap.SelectStockpileExpansionSite(own, buildings, 5000, out ox1, out oy1),
+            "ordinary Captain should select an initial stockpile expansion pad");
+        ordinaryCap.stockpileSiteRetryAfter[EstateCell(ox1, oy1)] = 5000 + 600;
+        RequireT2(ordinaryCap.SelectStockpileExpansionSite(own, buildings, 5100, out ox2, out oy2) &&
+            (ox2 != ox1 || oy2 != oy1),
+            "ordinary Captain did not rotate away from a rejected first stockpile cursor (" + ox1 + "," + oy1 + ")");
+    }
+
+    private static void CheckAlliedGranaryDoesNotMaskSeveredOrchardAndGateFlankBlocksLateralTravel()
+    {
+        // QA Finding #2 (Bram & Gideon):
+        // (a) Allied 2-keep enclosure: Owner 1's orchard is 38 steps from Owner 1's granary,
+        //     while Ally (Owner 2)'s granary is only 6 tiles away from Owner 1's orchard.
+        //     Cutting Owner 1's orchard off from Owner 1's granary MUST be rejected by ValidateOuterTierPlan!
+        // (b) Virtual gate overlay MUST model solid gate flanks (!passage) as impassable masonry
+        //     (path_connection_layer == 0, structure_layer == 0) so lateral travel cannot leak through flanks!
+        const int H = 130;
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        var buildings = new List<Building>();
+        var keep1 = new Building { Id = 1, Owner = 1, Type = 41, X = 400, Y = 400 };
+        var keep2 = new Building { Id = 2, Owner = 2, Type = 41, X = 445, Y = 400 };
+        var enemy = new Building { Id = 3, Owner = 3, Type = 41, X = 180, Y = 400 };
+        var gran1 = new Building { Id = 19, Owner = 1, Type = 19, X = 392, Y = 400 };
+        var gran2 = new Building { Id = 29, Owner = 2, Type = 19, X = 426, Y = 400 };
+        var orchard1 = new Building { Id = 30, Owner = 1, Type = 30, X = 434, Y = 400 };
+        PaintKeepAndDoors(tiles, buildings, keep1, H);
+        PaintKeepAndDoors(tiles, buildings, keep2, H);
+        buildings.Add(enemy);
+        buildings.Add(gran1);
+        buildings.Add(gran2);
+        buildings.Add(orchard1);
+        PaintBlock(tiles, gran1.Id, gran1.X, gran1.X + 3, gran1.Y, gran1.Y + 3, H);
+        PaintBlock(tiles, gran2.Id, gran2.X, gran2.X + 3, gran2.Y, gran2.Y + 3, H);
+        PaintBlock(tiles, orchard1.Id, orchard1.X, orchard1.X + 2, orchard1.Y, orchard1.Y + 2, H);
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
+        };
+
+        var keeps = new List<Building> { keep1, keep2 };
+        var tier1 = TeamEnclosure.Layered(keeps, enemy, buildings, read, null, 1);
+        RequireT2(tier1 != null, "allied 2-keep Tier 1 failed");
+        int nextId = 900;
+        MaterializeEnclosure(tier1, tiles, buildings, read, ref nextId, includeTowers: false);
+
+        // Build a synthetic candidate outer plan with a vertical wall at x=420 (between gran1 at 392 and
+        // orchard1 at 434, with cliffs above/below so NO route reaches orchard1 from gran1), while Ally gran2
+        // at x=426 sits right beside orchard1 on the SAME side of the wall!
+        for (int py = 320; py <= 480; py++) {
+            if (py < 395 || py > 406) tiles[T2Key(420, py)] = T2Cliff(H);
+        }
+        var captureMethod = typeof(TeamEnclosure).GetMethod("CaptureOuterBaseline", BindingFlags.NonPublic | BindingFlags.Static);
+        var validateMethod = typeof(TeamEnclosure).GetMethod("ValidateOuterTierPlan", BindingFlags.NonPublic | BindingFlags.Static);
+        var overlayMethod = typeof(TeamEnclosure).GetMethod("BuildVirtualPlanOverlay", BindingFlags.NonPublic | BindingFlags.Static);
+        RequireT2(captureMethod != null && validateMethod != null && overlayMethod != null,
+            "missing internal Tier 2 validation methods for QA regression probe");
+
+        object baseline = captureMethod.Invoke(null, new object[] { tier1, buildings, read });
+        var fakeOuter = TeamEnclosure.Import(tier1.Export(), keeps);
+        // Add vertical wall sites across y=395..406 at x=420 severing gran1 from orchard1 (while gran2 stays 6 tiles away).
+        for (int py = 395; py <= 406; py++)
+            fakeOuter.Sites.Add(new TeamEnclosure.Site { X = 420, Y = py, Mapper = 25 });
+        bool accepted = (bool)validateMethod.Invoke(null, new object[] { fakeOuter, tier1, buildings, read, baseline });
+        RequireT2(!accepted,
+            "ValidateOuterTierPlan accepted a wall severing Owner 1's orchard from Owner 1's granary because Ally Owner 2's granary was nearby");
+
+        // Verify fuzzy workplace endpoint guard: wall off orchard1's exact 3x3 observed perimeter at [433..437, 399..403]
+        // (leaving 438 open inside old wp.X+4 span) and verify ValidateOuterTierPlan rejects it!
+        var fakeBox = TeamEnclosure.Import(tier1.Export(), keeps);
+        for (int px = 433; px <= 437; px++) {
+            fakeBox.Sites.Add(new TeamEnclosure.Site { X = px, Y = 399, Mapper = 25 });
+            fakeBox.Sites.Add(new TeamEnclosure.Site { X = px, Y = 403, Mapper = 25 });
+        }
+        for (int py = 400; py <= 402; py++) {
+            fakeBox.Sites.Add(new TeamEnclosure.Site { X = 433, Y = py, Mapper = 25 });
+            fakeBox.Sites.Add(new TeamEnclosure.Site { X = 437, Y = py, Mapper = 25 });
+        }
+        bool acceptedBoxed = (bool)validateMethod.Invoke(null, new object[] { fakeBox, tier1, buildings, read, baseline });
+        RequireT2(!acceptedBoxed,
+            "ValidateOuterTierPlan accepted a wall boxing off orchard1's actual footprint because an unrelated cell within wp.X+4 remained reachable");
+
+        // Verify virtual gate overlay blocks lateral travel through solid gate flanks (!passage).
+        var gatePlan = TeamEnclosure.Import(tier1.Export(), keeps);
+        gatePlan.Sites.Clear();
+        gatePlan.Sites.Add(new TeamEnclosure.Site { X = 420, Y = 400, Mapper = 145 }); // E/W gate: passage is dy==0 (y=400), flanks are y=398,399,401,402
+        object[] overlayArgs = new object[] { gatePlan, buildings, read, null, null };
+        overlayMethod.Invoke(null, overlayArgs);
+        var vRead = (Func<int, int, E.LogicDebugInfo>)overlayArgs[4];
+        var centerTile = vRead(420, 400);
+        var flankTile = vRead(420, 399);
+        RequireT2(centerTile.structure_layer < 0 && centerTile.path_connection_layer > 0 && (centerTile.path_linkage_layer & (1 | 16)) == 0,
+            "virtual E/W gate centerline should carry virtual gate structure ID and pass-through E/W linkage only");
+        RequireT2(flankTile.structure_layer == 0 && flankTile.path_connection_layer == 0 && flankTile.path_linkage_layer == 0,
+            "virtual E/W gate solid flank must be impassable masonry (path_connection_layer=0, structure_layer=0)");
+    }
+
+    private static void CheckCurtainGateFirstHoldbackAndResourceRoadGate()
+    {
+        // QA Finding #3 (Bram & Gideon):
+        // 1. Planned stone gate overlapping a resource road MUST NOT be vetoed by CurtainSiteBlockedByResourceRoad.
+        // 2. While any planned Tier 2 gate is unbuilt (or closed), CurtainWallBlockedByUnbuiltGate MUST hold back:
+        //    - wall sites inside the unbuilt gate's 5x5 footprint (even for repairs), and
+        //    - non-repair curtain wall sites (including surveyed worker crossings) until all planned gates are observed usable.
+        // 3. Once all planned gates are physically observed standing and open, wall construction proceeds cleanly.
+        const int H = 130;
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        var buildings = new List<Building>();
+        var home = new Building { Id = 1, Owner = 1, Type = 41, X = 654, Y = 448 };
+        var enemy = new Building { Id = 2, Owner = 2, Type = 41, X = 320, Y = 448 };
+        PaintKeepAndDoors(tiles, buildings, home, H);
+        buildings.Add(enemy);
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
+        };
+        var tier1 = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings, read, null, 1);
+        RequireT2(tier1 != null, "Tier 1 failed in curtain gate-first fixture");
+        int nextId = 950;
+        MaterializeEnclosure(tier1, tiles, buildings, read, ref nextId, includeTowers: false);
+        var tier2 = TeamEnclosure.Layered(new List<Building> { home }, enemy, buildings, read, tier1, 2);
+        RequireT2(tier2 != null, "Tier 2 failed in curtain gate-first fixture");
+
+        var cap = CreateLayoutTestCaptain(home, read, tier2);
+        cap.previousPerimeters.Add(tier1);
+        cap.ringStage = 2;
+        cap.curtain = tier2.Sites.Select(s => new Site { X = s.X, Y = s.Y, Mapper = s.Mapper, TowerAccess = s.TowerAccess }).ToList();
+
+        var gateSite = cap.curtain.First(s => s.Mapper == GateEastWestMapper || s.Mapper == GateNorthSouthMapper);
+        var footprintWall = cap.curtain.FirstOrDefault(s => s.Mapper == WallMapper && !s.TowerAccess &&
+            SupportDistance(s.X, s.Y, gateSite.X, gateSite.Y) <= 3);
+        var crossingWall = cap.curtain.First(s => s.Mapper == WallMapper && !s.TowerAccess &&
+            SupportDistance(s.X, s.Y, gateSite.X, gateSite.Y) > 10);
+
+        // Resource road overlapping the planned stone gate must NOT veto the gate, while a non-gate tower is vetoed.
+        cap.resourcePerimeter = tier1;
+        cap.resourceRoads.Add(gateSite.X * 800 + gateSite.Y);
+        RequireT2(!cap.CurtainSiteBlockedByResourceRoad(gateSite),
+            "planned stone gate on a reserved resource road was wrongly vetoed");
+        var towerOnRoad = new Site { X = gateSite.X, Y = gateSite.Y, Mapper = LookoutTowerMapper };
+        RequireT2(cap.CurtainSiteBlockedByResourceRoad(towerOnRoad),
+            "non-gate lookout tower on a reserved resource road should still be blocked");
+
+        // Before Tier 2 gates are standing: BOTH gate footprint walls AND worker-crossing walls are held back.
+        if (footprintWall != null) {
+            RequireT2(cap.CurtainWallBlockedByUnbuiltGate(footprintWall, buildings, false),
+                "wall inside unbuilt gate footprint was not held back");
+            RequireT2(cap.CurtainWallBlockedByUnbuiltGate(footprintWall, buildings, true),
+                "wall inside unbuilt gate footprint was not held back even during repair");
+        }
+        RequireT2(cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, false),
+            "Tier 2 worker-crossing wall was not held back while replacement gate was still unbuilt");
+        RequireT2(!cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, true),
+            "observed breach repair outside unbuilt gate footprint should remain permitted");
+
+        // Build all planned Tier 2 gates in buildings, then close one in closedWorkerGates -> STILL held back!
+        var builtGates = new List<Building>();
+        foreach (var g in tier2.Sites.Where(s => s.Mapper == 144 || s.Mapper == 145)) {
+            var gb = new Building { Id = nextId++, Owner = 1, Type = 46, X = g.X - 2, Y = g.Y - 2 };
+            buildings.Add(gb);
+            builtGates.Add(gb);
+        }
+        cap.closedWorkerGates[builtGates[0].Id] = new ClosedWorkerGate { X = builtGates[0].X, Y = builtGates[0].Y, LastDanger = 99999 };
+        RequireT2(cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, false),
+            "Tier 2 crossing wall should remain held back while a planned replacement gate is closed");
+
+        // Reopen all standing planned Tier 2 gates -> curtain walls are now unblocked!
+        cap.closedWorkerGates.Clear();
+        RequireT2(!cap.CurtainWallBlockedByUnbuiltGate(crossingWall, buildings, false),
+            "Tier 2 curtain wall remained blocked after all planned replacement gates were observed standing and open");
+    }
+
+    private static void CheckMultiOwnerCapacityReservationAndSurplusLookoutClearance()
+    {
+        // QA Additional Notes (Bram & Gideon):
+        // 1. Two allied seats with 4 starting stockpile quadrants each (8 total) MUST still reserve
+        //    each owner's Stockpile #2 expansion pad inside shared Tier 1 Capacity!
+        // 2. Late Tier 2 AddSurplusLookout MUST respect inner-ring gate outlets on both tower footprint and stairs!
+        const int H = 130;
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        var buildings = new List<Building>();
+        var keep1 = new Building { Id = 1, Owner = 1, Type = 41, X = 400, Y = 400 };
+        var keep2 = new Building { Id = 2, Owner = 2, Type = 41, X = 444, Y = 400 };
+        var enemy = new Building { Id = 3, Owner = 3, Type = 41, X = 180, Y = 400 };
+        PaintKeepAndDoors(tiles, buildings, keep1, H);
+        PaintKeepAndDoors(tiles, buildings, keep2, H);
+        buildings.Add(enemy);
+
+        // 4 starting stockpile quadrants for Owner 1 AND 4 starting stockpile quadrants for Owner 2 (8 total).
+        int[][] q1 = { new[] { 407, 402 }, new[] { 410, 402 }, new[] { 407, 405 }, new[] { 410, 405 } };
+        int[][] q2 = { new[] { 451, 402 }, new[] { 454, 402 }, new[] { 451, 405 }, new[] { 454, 405 } };
+        for (int i = 0; i < 4; i++) {
+            var s1 = new Building { Id = 110 + i, Owner = 1, Type = Stockpile, X = q1[i][0], Y = q1[i][1] };
+            var s2 = new Building { Id = 120 + i, Owner = 2, Type = Stockpile, X = q2[i][0], Y = q2[i][1] };
+            buildings.Add(s1); buildings.Add(s2);
+            PaintBlock(tiles, s1.Id, s1.X, s1.X + 1, s1.Y, s1.Y + 1, H);
+            PaintBlock(tiles, s2.Id, s2.X, s2.X + 1, s2.Y, s2.Y + 1, H);
+        }
+        // Block North & South of Owner 1's stockpile so East (414,404) [412..416, 402..406] is Owner 1's sole pad.
+        PaintBlock(tiles, 720, 407, 411, 397, 401, H);
+        PaintBlock(tiles, 721, 407, 411, 407, 411, H);
+        // Block North & South of Owner 2's stockpile so East (458,404) [456..460, 402..406] is Owner 2's sole pad.
+        PaintBlock(tiles, 722, 451, 455, 397, 401, H);
+        PaintBlock(tiles, 723, 451, 455, 407, 411, H);
+
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
+        };
+        var alliedTier1 = TeamEnclosure.Layered(new List<Building> { keep1, keep2 }, enemy, buildings, read, null, 1);
+        RequireT2(alliedTier1 != null, "multi-owner Tier 1 plan failed");
+        var pads = alliedTier1.Capacity(buildings, read, 1);
+        foreach (var pad in pads) {
+            bool hitsOwner1 = pad.X + 3 >= 412 && pad.X - 3 <= 416 && pad.Y + 3 >= 402 && pad.Y - 3 <= 406;
+            bool hitsOwner2 = pad.X + 3 >= 456 && pad.X - 3 <= 460 && pad.Y + 3 >= 402 && pad.Y - 3 <= 406;
+            RequireT2(!hitsOwner1 && !hitsOwner2,
+                "multi-owner Tier 1 Capacity pad (" + pad.X + "," + pad.Y + ") overlapped a seat's Stockpile #2 pad when allies pooled >= 8 quadrants");
+        }
+
+        // Late Tier 2 AddSurplusLookout must respect inner-ring gate outlets on tower footprint & stair landing.
+        var soloTiles = new Dictionary<int, E.LogicDebugInfo>();
+        var soloBuildings = new List<Building>();
+        var home = new Building { Id = 1, Owner = 1, Type = 41, X = 654, Y = 448 };
+        var foe = new Building { Id = 2, Owner = 2, Type = 41, X = 320, Y = 448 };
+        PaintKeepAndDoors(soloTiles, soloBuildings, home, H);
+        soloBuildings.Add(foe);
+        Func<int, int, E.LogicDebugInfo> soloRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return soloTiles.TryGetValue(T2Key(x, y), out t) ? t : T2Ground(H);
+        };
+        var t1 = TeamEnclosure.Layered(new List<Building> { home }, foe, soloBuildings, soloRead, null, 1);
+        RequireT2(t1 != null, "surplus lookout fixture Tier 1 failed");
+        int nid = 1200;
+        MaterializeEnclosure(t1, soloTiles, soloBuildings, soloRead, ref nid, includeTowers: false);
+        var t2 = TeamEnclosure.Layered(new List<Building> { home }, foe, soloBuildings, soloRead, t1, 2);
+        RequireT2(t2 != null, "surplus lookout fixture Tier 2 failed");
+        MaterializeEnclosure(t2, soloTiles, soloBuildings, soloRead, ref nid, includeTowers: false);
+        int beforeSites = t2.Sites.Count;
+        // Repeatedly add surplus lookouts and verify NONE (nor their access walls/stairs) encroach on t1 gate outlets!
+        for (int k = 0; k < 4; k++) {
+            if (!t2.AddSurplusLookout(soloBuildings, soloRead, null, new[] { t1 })) break;
+        }
+        foreach (var s in t2.Sites.Skip(beforeSites)) {
+            if (s.Mapper == 110 || s.Mapper == 113) {
+                int r = s.Mapper == 113 ? 3 : 2;
+                for (int dx = -r; dx <= r; dx++)
+                    for (int dy = -r; dy <= r; dy++)
+                        RequireT2(!t1.BlocksGateOutlet(s.X + dx, s.Y + dy, true),
+                            "AddSurplusLookout placed tower overlapping inner gate outlet at (" + (s.X + dx) + "," + (s.Y + dy) + ")");
+            } else if (s.Mapper == 27) {
+                int stepX = Math.Sign(s.EndX - s.X), stepY = Math.Sign(s.EndY - s.Y);
+                int len = Math.Max(Math.Abs(s.EndX - s.X), Math.Abs(s.EndY - s.Y));
+                for (int i = 0; i <= len; i++)
+                    RequireT2(!t1.BlocksGateOutlet(s.X + i * stepX, s.Y + i * stepY, true),
+                        "AddSurplusLookout placed stair overlapping inner gate outlet at (" + (s.X + i * stepX) + "," + (s.Y + i * stepY) + ")");
+            } else {
+                RequireT2(!t1.BlocksGateOutlet(s.X, s.Y, true),
+                    "AddSurplusLookout placed access wall overlapping inner gate outlet at (" + s.X + "," + s.Y + ")");
+            }
+        }
     }
 }

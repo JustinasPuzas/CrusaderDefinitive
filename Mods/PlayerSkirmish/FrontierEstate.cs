@@ -866,41 +866,50 @@ public sealed unsafe partial class Captain
 
     private int stockpilePlacementClock;
 
-    private bool SelectStockpileExpansionSite(List<Building> own, List<Building> buildings, int clock, out int x, out int y)
+    private bool StockpileExpansionSiteEligible(List<Building> buildings, int px, int py)
     {
-        x = y = 0;
+        if (!GameWorld.ContainsCoordinate(px, py)) return false;
+        if (frontierName != null && home != null && !WithinKeepEstate(home, buildings, px, py)) return false;
+        var ground = layerTerrain(px, py);
+        if (ground.structure_layer != 0 || TeamEnclosure.Wall(ground) || (ground.logic_layer & MoatFlag) != 0) return false;
+        return !FrontierMineralReserved(Stockpile, px, py);
+    }
+
+    private List<CastleServicePolicy.StockpilePad> RankedStockpileExpansionSites(List<Building> own, List<Building> buildings, int clock)
+    {
         stockpilePlacementClock = clock;
         var piles = own.Where(z => z.Type == Stockpile).ToList();
-        if (piles.Count == 0) return false;
+        if (piles.Count == 0) return new List<CastleServicePolicy.StockpilePad>();
         Func<int,int,bool> wallReserved = (px,py) => Reserved(px,py) || reservedOuter != null && reservedOuter.Reserved(px,py) ||
             FrontierMineralReserved(Stockpile, px, py);
+        Func<int,int,bool> eligible = (px,py) => StockpileExpansionSiteEligible(buildings, px, py);
         var region = frontierName != null ? InnerLayer : null;
         var candidates = region != null
-            ? CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, (px,py) => region.ContainsInterior(px,py,3))
-            : CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, null);
+            ? CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved,
+                (px,py) => region.ContainsInterior(px,py,3) && eligible(px,py))
+            : CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, eligible);
         if (candidates.Count == 0 && region != null)
-            candidates = CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, null);
-        if (candidates.Count == 0) return false;
+            candidates = CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, eligible);
+        if (candidates.Count == 0) return candidates;
         // Prefer candidates clear of unbuilt required core pads and not cooling down after an unconfirmed click,
-        // falling back cleanly across all unobstructed adjacent faces before retrying an older cursor.
-        CastleServicePolicy.StockpilePad best = null;
-        int bestTier = int.MaxValue, bestCooldown = int.MaxValue;
-        foreach (var c in candidates) {
+        // falling back cleanly across all eligible unobstructed adjacent faces before retrying an older cursor.
+        return candidates.Select((c, idx) => {
             int until;
             bool cooling = stockpileSiteRetryAfter.TryGetValue(EstateCell(c.X, c.Y), out until) && clock < until;
             bool overlapsUnbuilt = region != null && UnbuiltCorePadOverlaps(region, buildings, c.X, c.Y);
             int tier = (cooling ? 2 : 0) + (overlapsUnbuilt ? 1 : 0);
             int cooldownKey = cooling ? until : 0;
-            if (best == null || tier < bestTier || tier == bestTier && cooldownKey < bestCooldown) {
-                best = c;
-                bestTier = tier;
-                bestCooldown = cooldownKey;
-                if (tier == 0) break;
-            }
-        }
-        if (best == null) return false;
-        x = best.X;
-        y = best.Y;
+            return Tuple.Create(c, tier, cooldownKey, idx);
+        }).OrderBy(t => t.Item2).ThenBy(t => t.Item3).ThenBy(t => t.Item4).Select(t => t.Item1).ToList();
+    }
+
+    private bool SelectStockpileExpansionSite(List<Building> own, List<Building> buildings, int clock, out int x, out int y)
+    {
+        x = y = 0;
+        var ranked = RankedStockpileExpansionSites(own, buildings, clock);
+        if (ranked.Count == 0) return false;
+        x = ranked[0].X;
+        y = ranked[0].Y;
         return true;
     }
 
