@@ -62,7 +62,9 @@ public sealed unsafe partial class Captain
         if(frontierName==null || hud->game_time<nextStaffSurvey)return;
         nextStaffSurvey=hud->game_time+40;
         var budget=new WorkforceBudget();
+        int quarries=0;
         foreach(var workplace in own) {
+            if(workplace.Type==Quarry)quarries++;
             int asleep,assigned,required;
             board.ReadWorkplace(workplace,out asleep,out assigned,out required);
             if(required>0)observedWorkplaceSlots[workplace.Type]=required;
@@ -71,9 +73,10 @@ public sealed unsafe partial class Captain
         workforce=budget;
         if(hud->game_time<nextWorkforceLog)return;
         nextWorkforceLog=hud->game_time+600;
-        var score=GameWorld.ReadScore();
+        var score=(readScore ?? GameWorld.ReadScore)();
         timberOutput.Observe(hud->game_time,score.wood_produced[seat],budget.TimberStaffed);
         foodOutput.Observe(hud->game_time,score.food_produced[seat],budget.FoodStaffed);
+        ObserveQuarryStoneOutput(hud->game_time,score.stone_produced[seat],quarries);
         Log(tick,"Workforce at native "+hud->game_time+": awake "+budget.Awake+
             ", assigned "+budget.Assigned+"/"+budget.Required+
             ", essential vacancies "+budget.EssentialVacancies+

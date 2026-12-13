@@ -80,6 +80,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "086647efcb4122f32fe3d074b27fa8d3f589e44c7dbf5d9a3ab17414821caa0b",  # replay-theater/snapshots/player-skirmish release
         "0605ebf692c9ca39b6a1037c71537eaa656d2f3efaf650e2b8e7a603e3672b5c",  # copper post-peace recruit/stone/lord-withdrawal release
         "a35c68dd7fe4c4cbd64c18e08d36d861bdb3f001fa501c4475c24dd351016e40",  # tier2-walls-gates/stockpile2-reservation release
+        "bbf42f78d46f85646461ec73ea0c981eef3472eae8be8c49d749ef878be25f3f",  # quarry-aware pre-quarry stone-import cap release
     }),
 }
 
