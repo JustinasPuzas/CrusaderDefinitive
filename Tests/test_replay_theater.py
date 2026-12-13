@@ -10,6 +10,201 @@ ROOT = Path(__file__).resolve().parents[1] / "Mods" / "PlayerSkirmish"
 HTML = (ROOT / "replay.html").read_text(encoding="utf-8")
 SCRIPT = re.search(r"<script>(.*?)</script>", HTML, re.S)[1]
 MODEL = SCRIPT.split("function mountReplay(")[0]
+VIEWER_SCRIPT = SCRIPT.split("const importInput=")[0]
+
+
+DOM_HARNESS = r"""
+class Path2D { constructor(d) { this.d = d; } }
+const resizeObservers = [];
+class ResizeObserver {
+  constructor(cb) { this.cb = cb; resizeObservers.push(this); }
+  observe() {}
+  disconnect() { this.disconnected = true; }
+}
+const mockCtx = {
+  setTransform() {}, clearRect() {}, fillRect() {}, strokeRect() {},
+  createRadialGradient() { return { addColorStop() {} }; },
+  save() {}, restore() {}, translate() {}, scale() {}, rotate() {},
+  beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+  arc() {}, ellipse() {}, bezierCurveTo() {}, roundRect() {},
+  stroke() {}, fill() {}, setLineDash() {}, fillText() {},
+  measureText(text) { return { width: String(text).length * 7 }; },
+};
+class MockClassList {
+  constructor() { this.set = new Set(); }
+  toggle(name, force) {
+    if (force === undefined) {
+      if (this.set.has(name)) { this.set.delete(name); return false; }
+      this.set.add(name); return true;
+    }
+    if (force) this.set.add(name); else this.set.delete(name);
+    return !!force;
+  }
+  add(name) { this.set.add(name); }
+  remove(name) { this.set.delete(name); }
+  contains(name) { return this.set.has(name); }
+}
+class MockElement {
+  constructor(tag = 'div', id = '') {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = '';
+    this.textContent = '';
+    this.title = '';
+    this.min = '';
+    this.max = '';
+    this.type = '';
+    this.colSpan = 1;
+    this.scrollTop = 0;
+    this.clientWidth = 0;
+    this.clientHeight = 0;
+    this._offsetWidth = 0;
+    this._offsetHeight = 0;
+    this._left = 0;
+    this._top = 0;
+    this.width = 0;
+    this.height = 0;
+    this.style = { setProperty(k, v) { this[k] = v; } };
+    this.dataset = {};
+    this.attributes = {};
+    this.children = [];
+    this.parentNode = { style: {} };
+    this.classList = new MockClassList();
+    this._listeners = new Map();
+  }
+  get offsetWidth() { return this.hidden ? 0 : this._offsetWidth; }
+  get offsetHeight() { return this.hidden ? 0 : this._offsetHeight; }
+  get childElementCount() { return this.children.length; }
+  get options() { return this.children; }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n && typeof n === 'object') {
+        n.parentNode = this;
+        this.children.push(n);
+        if (this.tagName === 'SELECT' && n.tagName === 'OPTION' && this.value === '') this.value = n.value;
+      }
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    if (this.tagName === 'SELECT') this.value = '';
+    this.append(...nodes);
+  }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getBoundingClientRect() {
+    return {
+      left: this._left, top: this._top,
+      width: this.clientWidth, height: this.clientHeight,
+      right: this._left + this.clientWidth, bottom: this._top + this.clientHeight,
+    };
+  }
+  getContext() { return mockCtx; }
+  setPointerCapture(id) { this._capturedPointer = id; }
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+    this._listeners.get(type).add(fn);
+  }
+  removeEventListener(type, fn) { this._listeners.get(type)?.delete(fn); }
+  dispatchEvent(event) {
+    const ev = { target: this, currentTarget: this, preventDefault() {}, ...event };
+    const prop = this['on' + ev.type];
+    if (typeof prop === 'function') prop.call(this, ev);
+    for (const fn of [...(this._listeners.get(ev.type) || [])]) fn.call(this, ev);
+  }
+  click() { this.dispatchEvent({ type: 'click' }); }
+  contains() { return false; }
+  matches() { return false; }
+}
+function createViewerEnv(records) {
+  const byId = new Map();
+  const byTag = new Map();
+  const ensure = (id, tag = 'div') => {
+    if (!byId.has(id)) byId.set(id, new MockElement(tag, id));
+    return byId.get(id);
+  };
+  const canvas = ensure('map', 'canvas');
+  canvas.clientWidth = 800; canvas.clientHeight = 600;
+  canvas._left = 20; canvas._top = 50;
+  const tip = ensure('tip', 'div');
+  tip.hidden = true; tip._offsetWidth = 140; tip._offsetHeight = 40;
+  const mini = ensure('mini', 'canvas');
+  mini.clientWidth = 112; mini.clientHeight = 112;
+  const graph = ensure('economy-graph', 'canvas');
+  graph.clientWidth = 360; graph.clientHeight = 200;
+  graph._left = 860; graph._top = 120;
+  ensure('pins', 'div').clientWidth = 400;
+  for (const id of ['plans', 'built', 'masonry', 'orders', 'workers', 'combat']) ensure('show-' + id, 'input').checked = true;
+  ensure('show-losses', 'input').checked = false;
+  ensure('owner', 'select').value = 'all';
+  ensure('rate', 'select').value = '1';
+  ensure('econ-seat', 'select').value = 'all';
+  ensure('econ-metric', 'select');
+  ensure('ledger-seat', 'select');
+  ensure('decision-seat', 'select').value = 'all';
+  ensure('site-picker', 'select');
+  ensure('entity-picker', 'select');
+  ensure('jumps', 'select');
+  ensure('worker-scope', 'select').value = 'free';
+  ensure('interval-start', 'input').value = '';
+  ensure('worker-search', 'input').value = '';
+  const tabButtons = ['story', 'charts', 'adviser', 'site'].map(panel => {
+    const btn = new MockElement('button');
+    btn.dataset.panel = panel;
+    ensure(panel, 'section').hidden = panel !== 'story';
+    return btn;
+  });
+  const winListeners = new Map();
+  const docListeners = new Map();
+  global.Path2D = Path2D;
+  global.ResizeObserver = ResizeObserver;
+  global.window = {
+    devicePixelRatio: 1,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); },
+    dispatchEvent(event) {
+      const ev = { target: new MockElement('div'), preventDefault() {}, ...event };
+      for (const fn of [...(winListeners.get(ev.type) || [])]) fn(ev);
+    },
+    listenerCount(type) { return winListeners.get(type)?.size || 0; },
+  };
+  global.document = {
+    title: '',
+    querySelector(sel) {
+      if (sel.startsWith('#')) return ensure(sel.slice(1));
+      if (!byTag.has(sel)) byTag.set(sel, new MockElement(sel));
+      return byTag.get(sel);
+    },
+    querySelectorAll(sel) {
+      if (sel === '.tabs button') return tabButtons;
+      return [];
+    },
+    createElement(tag) { return new MockElement(tag); },
+    createElementNS(ns, tag) { return new MockElement(tag); },
+    createTextNode(text) { return { textContent: String(text) }; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+  };
+  const model = prepareReplay(Array.isArray(records) ? records : recordsIn(records));
+  const dispose = mountReplay(model);
+  const scale = Math.min((800 - 26) / 100, (600 - 42) / 100);
+  const tilePoint = (tx, ty) => ({
+    px: 400 + (tx - 49.5) * scale,
+    py: 300 + (ty - 49.5) * scale,
+    clientX: canvas._left + 400 + (tx - 49.5) * scale,
+    clientY: canvas._top + 300 + (ty - 49.5) * scale,
+  });
+  return { model, dispose, canvas, tip, graph, ensure, tabButtons, tilePoint };
+}
+"""
 
 
 @unittest.skipUnless(shutil.which("node"), "Replay script tests require Node.js")
@@ -18,6 +213,13 @@ class ReplayTheaterTests(unittest.TestCase):
         result = subprocess.run(
             ["node", "-"], cwd=ROOT, capture_output=True, encoding="utf-8",
             input=MODEL + "\nconst assert = require('node:assert/strict');\n" + checks,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def run_viewer_js(self, checks):
+        result = subprocess.run(
+            ["node", "-"], cwd=ROOT, capture_output=True, encoding="utf-8",
+            input=VIEWER_SCRIPT + "\nconst assert = require('node:assert/strict');\n" + DOM_HARNESS + "\n" + checks,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -190,4 +392,256 @@ class ReplayTheaterTests(unittest.TestCase):
             for(const tick of [501,1098,1100,1500,1698,1700,1799]){
                 assert.equal(armyObservation(m,rows,tick),null);
             }
+        """)
+
+    def test_hover_tooltip_persists_and_live_updates_across_ticks_without_pointermove(self):
+        self.run_viewer_js("""
+            const worldSeat = {
+                schemaVersion: 3, matchId: 'hover-live', map: 'Valley', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 201, nativeTick: 300,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Widow' }],
+                constructionChanges: [
+                    [1, 1, 'plan', 3, 50, 50],
+                    [101, 1, 'built', 3, 50, 50],
+                    [201, 1, 'lost', 3, 50, 50],
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], troops: [[1, 22, 65, 50, 7]], workerStates: [[1, 3, 50, 50, 101, 0, 0]] },
+                    { tick: 101, nativeTick: 200, worldRecorded: true, buildings: [[1, 3, 50, 50]], troops: [[1, 22, 50, 50, 7]], workerStates: [] },
+                    { tick: 201, nativeTick: 300, worldRecorded: true, buildings: [], troops: [], workerStates: [] },
+                ],
+                economy: { samples: [{ seat: 1, tick: 100, gold: 100 }, { seat: 1, tick: 200, gold: 120 }, { seat: 1, tick: 300, gold: 140 }] },
+            };
+            const longerHelper = {
+                schemaVersion: 3, matchId: 'hover-live', map: 'Valley', recordingSeat: 2,
+                clockMap: [[1, 100]], tick: 301, nativeTick: 400, frames: [],
+                scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Widow' }],
+                economy: { samples: [{ seat: 2, tick: 100, gold: 100 }, { seat: 2, tick: 400, gold: 160 }] },
+            };
+            const { canvas, tip, ensure, tilePoint, dispose } = createViewerEnv({ schemaVersion: 3, recordings: [worldSeat, longerHelper] });
+            const pt = tilePoint(50, 50);
+            canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            assert.equal(tip.hidden, false);
+            assert.match(tip.textContent, /Tile 50, 50/);
+            assert.match(tip.textContent, /Copper · Woodcutter · Plan/);
+            assert.match(tip.textContent, /Woodcutter · Copper/);
+            assert.doesNotMatch(tip.textContent, /Archer #7/);
+            assert.equal(tip.style.left, (pt.px + 14) + 'px');
+            assert.equal(tip.style.top, (pt.py + 14) + 'px');
+
+            // Advance to tick 200 without any pointermove: #tip stays visible and live-updates.
+            const scrub = ensure('scrub');
+            scrub.value = '200';
+            scrub.dispatchEvent({ type: 'input' });
+            assert.equal(tip.hidden, false, 'tooltip must remain visible across playback tick redraws');
+            assert.match(tip.textContent, /Tile 50, 50/);
+            assert.match(tip.textContent, /Copper · Woodcutter · Built/);
+            assert.match(tip.textContent, /Copper · Archer #7/);
+
+            // Advance past worldEnd (tick 400): ended battlefield frame hides #tip cleanly.
+            scrub.value = '400';
+            scrub.dispatchEvent({ type: 'input' });
+            assert.equal(tip.hidden, true, 'ended battlefield frame must hide tooltip');
+
+            // Scrub back into valid battlefield frame without moving mouse: #tip restores cleanly.
+            scrub.value = '200';
+            scrub.dispatchEvent({ type: 'input' });
+            assert.equal(tip.hidden, false, 'returning to valid battlefield frame should restore hover tooltip');
+            assert.match(tip.textContent, /Copper · Woodcutter · Built/);
+            dispose();
+
+            // Helper-only replay (hasWorld === false) must never show a bogus battlefield tooltip.
+            const noWorld = createViewerEnv([longerHelper]);
+            noWorld.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: 420, clientY: 350, offsetX: 400, offsetY: 300 });
+            assert.equal(noWorld.tip.hidden, true);
+            noWorld.dispose();
+        """)
+
+    def test_hover_tooltip_hides_on_leave_cancel_blur_and_stays_hidden_across_ticks(self):
+        self.run_viewer_js("""
+            const rec = {
+                schemaVersion: 3, matchId: 'hover-hide', map: 'Valley', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 101, nativeTick: 200,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 3, 50, 50]], troops: [] },
+                    { tick: 101, nativeTick: 200, worldRecorded: true, buildings: [[1, 3, 50, 50]], troops: [] },
+                ],
+            };
+            const { canvas, tip, ensure, tilePoint, dispose } = createViewerEnv([rec]);
+            const pt = tilePoint(50, 50);
+            const hover = () => canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            const stepTick = tick => { const scrub = ensure('scrub'); scrub.value = String(tick); scrub.dispatchEvent({ type: 'input' }); };
+
+            hover();
+            assert.equal(tip.hidden, false);
+            canvas.dispatchEvent({ type: 'pointerleave', pointerId: 1, pointerType: 'mouse' });
+            assert.equal(tip.hidden, true);
+            stepTick(200);
+            assert.equal(tip.hidden, true, 'pointerleave must stay hidden across subsequent draw() ticks');
+
+            hover();
+            assert.equal(tip.hidden, false);
+            canvas.dispatchEvent({ type: 'pointercancel', pointerId: 1, pointerType: 'mouse' });
+            assert.equal(tip.hidden, true);
+            stepTick(100);
+            assert.equal(tip.hidden, true, 'pointercancel must stay hidden across subsequent draw() ticks');
+
+            hover();
+            assert.equal(tip.hidden, false);
+            assert.ok(window.listenerCount('blur') >= 1);
+            window.dispatchEvent({ type: 'blur' });
+            assert.equal(tip.hidden, true);
+            stepTick(200);
+            assert.equal(tip.hidden, true, 'window blur must stay hidden across subsequent draw() ticks');
+
+            hover();
+            assert.equal(tip.hidden, false);
+            canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: 5, clientY: 5, offsetX: -15, offsetY: -45 });
+            assert.equal(tip.hidden, true);
+            stepTick(100);
+            assert.equal(tip.hidden, true, 'out-of-bounds pointer must stay hidden across ticks');
+
+            dispose();
+            assert.equal(window.listenerCount('blur'), 0, 'stopViewer must remove window blur listener');
+        """)
+
+    def test_hover_tooltip_drag_suppression_release_and_tile_click(self):
+        self.run_viewer_js("""
+            const rec = {
+                schemaVersion: 3, matchId: 'hover-drag', map: 'Valley', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 101, nativeTick: 200,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 3, 50, 50]], troops: [] },
+                    { tick: 101, nativeTick: 200, worldRecorded: true, buildings: [[1, 3, 50, 50]], troops: [] },
+                ],
+            };
+            const { canvas, tip, ensure, tilePoint, dispose } = createViewerEnv([rec]);
+            const pt = tilePoint(50, 50);
+            const scrub = ensure('scrub');
+
+            // Hover -> pointerdown hides #tip and keeps it hidden across ticks and drag pan redraws.
+            canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            assert.equal(tip.hidden, false);
+            canvas.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            assert.equal(tip.hidden, true);
+            scrub.value = '200';
+            scrub.dispatchEvent({ type: 'input' });
+            assert.equal(tip.hidden, true, 'tooltip must not reappear during draw() while dragging');
+            canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX + 24, clientY: pt.clientY + 10, offsetX: pt.px + 24, offsetY: pt.py + 10 });
+            assert.equal(tip.hidden, true, 'tooltip must stay hidden during mapOnly drag redraw');
+
+            // Release after drag inside canvas restores #tip cleanly without requiring extra pointermove,
+            // and trailing browser click + lostpointercapture do not flicker or hide it.
+            canvas.dispatchEvent({ type: 'pointerup', button: 0, pointerId: 1, pointerType: 'mouse', clientX: pt.clientX + 24, clientY: pt.clientY + 10, offsetX: pt.px + 24, offsetY: pt.py + 10 });
+            canvas.dispatchEvent({ type: 'lostpointercapture', pointerId: 1, pointerType: 'mouse' });
+            assert.equal(tip.hidden, false, 'releasing drag inside canvas should restore hover cleanly');
+            canvas.dispatchEvent({ type: 'click', clientX: pt.clientX + 24, clientY: pt.clientY + 10 });
+            assert.equal(tip.hidden, false, 'trailing click after drag must not hide restored hover tooltip');
+
+            // Clicking a tile without dragging: no flicker on pointerup, and click keeps inspected tile unobstructed.
+            canvas.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 2, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            assert.equal(tip.hidden, true);
+            canvas.dispatchEvent({ type: 'pointerup', button: 0, pointerId: 2, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            assert.equal(tip.hidden, true, 'pointerup before click must not flicker tooltip visible');
+            canvas.dispatchEvent({ type: 'click', clientX: pt.clientX, clientY: pt.clientY });
+            assert.equal(tip.hidden, true, 'clicking a tile to inspect should keep tooltip hidden');
+            assert.equal(ensure('tile-inspector').hidden, false);
+
+            // Moving pointer afterward restores hover cleanly; releasing drag outside canvas keeps it hidden.
+            canvas.dispatchEvent({ type: 'pointermove', pointerId: 2, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            assert.equal(tip.hidden, false);
+            canvas.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 3, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            canvas.dispatchEvent({ type: 'pointermove', pointerId: 3, pointerType: 'mouse', clientX: 5, clientY: 5, offsetX: -15, offsetY: -45 });
+            canvas.dispatchEvent({ type: 'pointerup', button: 0, pointerId: 3, pointerType: 'mouse', clientX: 5, clientY: 5, offsetX: -15, offsetY: -45 });
+            assert.equal(tip.hidden, true);
+            scrub.value = '100';
+            scrub.dispatchEvent({ type: 'input' });
+            assert.equal(tip.hidden, true);
+            dispose();
+        """)
+
+    def test_hover_tooltip_refreshes_on_zoom_and_keyboard_pan_map_only(self):
+        self.run_viewer_js("""
+            const rec = {
+                schemaVersion: 3, matchId: 'hover-zoom', map: 'Valley', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 3, 50, 50]], troops: [] },
+                ],
+            };
+            const { canvas, tip, tilePoint, dispose } = createViewerEnv([rec]);
+            const pt = tilePoint(50, 50);
+            canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            assert.equal(tip.hidden, false);
+            assert.match(tip.textContent, /^Tile 50, 50/);
+
+            // Shift+ArrowRight triggers draw(true) (mapOnly pan) while pointer stays still: tile updates live.
+            window.dispatchEvent({ type: 'keydown', key: 'ArrowRight', shiftKey: true });
+            assert.equal(tip.hidden, false);
+            assert.doesNotMatch(tip.textContent, /^Tile 50, 50/, 'keyboard pan mapOnly redraw must update hovered tile');
+
+            // Move to an off-center point and press '+' (zoomAt(2) -> draw(true)): hovered tile updates for new zoom.
+            canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: canvas._left + 650, clientY: canvas._top + 300, offsetX: 650, offsetY: 300 });
+            const beforeZoom = tip.textContent;
+            assert.equal(tip.hidden, false);
+            window.dispatchEvent({ type: 'keydown', key: '+' });
+            assert.equal(tip.hidden, false);
+            assert.notEqual(tip.textContent, beforeZoom, 'zoom mapOnly redraw must refresh tooltip for hovered point');
+
+            // Wheel zoom at cursor updates hover cleanly too.
+            canvas.dispatchEvent({ type: 'wheel', deltaY: -120, clientX: pt.clientX, clientY: pt.clientY });
+            assert.equal(tip.hidden, false);
+            dispose();
+        """)
+
+    def test_economy_graph_hover_tooltip_persists_refreshes_and_clears(self):
+        self.run_viewer_js("""
+            const rec = {
+                schemaVersion: 3, matchId: 'graph-hover', map: 'Valley', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 201, nativeTick: 300,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Widow' }],
+                majorDecisions: [{ tick: 101, seat: 1, name: 'Build bakery', reason: 'Food low' }],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [], troops: [] },
+                    { tick: 201, nativeTick: 300, worldRecorded: true, buildings: [], troops: [] },
+                ],
+                economy: {
+                    samples: [
+                        { seat: 1, tick: 100, gold: 100 }, { seat: 1, tick: 300, gold: 200 },
+                        { seat: 2, tick: 100, gold: 120 }, { seat: 2, tick: 300, gold: 180 },
+                    ],
+                },
+            };
+            const { graph, ensure, tabButtons, dispose } = createViewerEnv([rec]);
+            // Open Charts tab so renderGraph populates graphLayout.
+            tabButtons.find(b => b.dataset.panel === 'charts').click();
+            const markerX = 48 + (200 - 100) * (360 - 12 - 48) / (300 - 100);
+            graph.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: graph._left + markerX, clientY: graph._top + 7 });
+            assert.match(graph.title, /Build bakery/);
+
+            // Advancing playback preserves graph.title while still hovering the marker.
+            const scrub = ensure('scrub');
+            scrub.value = '300';
+            scrub.dispatchEvent({ type: 'input' });
+            assert.match(graph.title, /Build bakery/);
+
+            // Switching seat filter to seat 2 removes seat 1's marker and refreshes graph.title cleanly.
+            const econSeat = ensure('econ-seat');
+            econSeat.value = '2';
+            econSeat.dispatchEvent({ type: 'change' });
+            assert.doesNotMatch(graph.title, /Build bakery/);
+            assert.match(graph.title, /Tick 200/);
+
+            // Leaving the graph clears graph.title.
+            graph.dispatchEvent({ type: 'pointerleave', pointerId: 1, pointerType: 'mouse' });
+            assert.equal(graph.title, '');
+            dispose();
         """)

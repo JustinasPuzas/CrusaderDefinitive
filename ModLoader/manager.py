@@ -55,6 +55,8 @@ VERIFIED_STOCK_CONTROLLER_HASHES = {
         "bca080717cb647e56922de1508054cc0bbd0446dc5fba932d078bc0cbff9426e",  # prior CRLF
         "7aeaae1bb87e24e81dbd068ef7cb830e4a1e275513ac613c84302378d25f3511",  # replay-theater LF
         "e3d9c478764bc964886f1c934a25f5e992ae5cfaf7dc8e49fba5a5405600863d",  # replay-theater CRLF
+        "333ece641f1bffacb5ff82365b4b6c3ea2e0ae36b784881b897dd81abd7b4d9a",  # replay-theater hover tooltip LF
+        "aa4b3b13886bb680612a73d421131cc7f86a2192743ff91b87e48dce7857a8b2",  # replay-theater hover tooltip CRLF
     }),
 }
 # Independently verified immutable PE/CLI normalized release output digests for
