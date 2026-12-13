@@ -19,27 +19,27 @@ public sealed unsafe partial class Captain
     private List<Building> AlliedKeeps(List<Building> buildings, E.PlayStateReturnData* hud)
     {
         if (alliedLords.Count == 0 || hud->lord_alive[seat-1] == 0) return new List<Building>();
-        return buildings.Where(b => b.Type >= 40 && b.Type <= 44 && alliedLords.Contains(b.Owner)
+        return buildings.Where(b => IsKeep(b.Type) && alliedLords.Contains(b.Owner)
             && hud->lord_alive[b.Owner-1] != 0 && hud->teams[seat-1] > 0
             && hud->teams[seat-1] == hud->teams[b.Owner-1]).OrderBy(b => b.Owner).ToList();
     }
 
-    private static bool Food(int good) { return good >= 10 && good <= 13; }
+    private static bool Food(int good) { return good >= GoodBread && good <= GoodFruit; }
 
     private int Spare(E.PlayStateReturnData* hud, int good)
     {
-        if (good < 1 || good > 24 || good == (int)Goods.STORED_GOLD) return 0;
+        if (good <= (int)Goods.STORED_NULL || good >= (int)Goods.Count || good == (int)Goods.STORED_GOLD) return 0;
         int stock = hud->resources[good];
         if (Food(good)) return Math.Max(0, Math.Min(stock - 5, hud->total_food - Math.Max(35,hud->population)));
-        int reserve = good == 2 ? (frontierName==null ? 35 : FrontierWoodReserve) :
-            good==4 ? (frontierName==null ? 30 : frontierStoneTarget) :
-            good==6 && frontierName!=null ? forgeCount*5 : good>=17 ? 10 : 5;
+        int reserve = good == GoodWood ? (frontierName==null ? 35 : FrontierWoodReserve) :
+            good==GoodStone ? (frontierName==null ? 30 : frontierStoneTarget) :
+            good==GoodIron && frontierName!=null ? forgeCount*5 : good>=GoodBows ? 10 : 5;
         return Math.Max(0, stock - reserve);
     }
 
     private void Gift(int tick, int ally, int good, int amount)
     {
-        E.DLL_GameAction((int)Enums.GameActionCommand.Ally_SendGoods, ally, good, amount);
+        playerOrders.SendAllyGoods(ally, (Goods)good, amount);
         RecordReplayGift(ally,good,amount);
         lastGift[ally] = tick;
         Log(tick, "Sent " + amount + " " + ((Goods)good) + " to allied seat " + ally);
@@ -50,11 +50,11 @@ public sealed unsafe partial class Captain
         if (alliedLords.Count == 0 || tick < nextSupply) return;
         nextSupply = tick + 600;
         var allies = AlliedKeeps(buildings,hud);
-        forgingForTeam = allies.Count > 0 && buildings.Any(b => b.Owner == seat && b.Type == 5)
-            && allies.Any(k => buildings.Any(b => b.Owner == k.Owner && b.Type == 9)
-                && !buildings.Any(b => b.Owner == k.Owner && b.Type == 15));
-        allyIronBuffer=allies.Any(k=>buildings.Any(b=>b.Owner==k.Owner && (b.Type==13 || b.Type==15)) &&
-            !buildings.Any(b=>b.Owner==k.Owner && b.Type==5)) ? 15 : 0;
+        forgingForTeam = allies.Count > 0 && buildings.Any(b => b.Owner == seat && b.Type == IronMine)
+            && allies.Any(k => buildings.Any(b => b.Owner == k.Owner && b.Type == StoneBarracks)
+                && !buildings.Any(b => b.Owner == k.Owner && b.Type == Armourer));
+        allyIronBuffer=allies.Any(k=>buildings.Any(b=>b.Owner==k.Owner && (b.Type==Blacksmith || b.Type==Armourer)) &&
+            !buildings.Any(b=>b.Owner==k.Owner && b.Type==IronMine)) ? 15 : 0;
         if (allies.Count == 0) return;
         var score = GameWorld.ReadScore();
         // Eligible allies rotate when needs are equal. A request takes priority over estimates.
@@ -70,11 +70,11 @@ public sealed unsafe partial class Captain
             AllyDefenses defense;
             if(!allyDefenses.TryGetValue(keep.Owner,out defense) || !defense.Helping ||
                 tick-Count(lastGift,keep.Owner)<1200) continue;
-            var food=Enumerable.Range(10,4).OrderByDescending(g=>Spare(hud,g)).First();
-            int[] goods={(int)Goods.STORED_STONE_BLOCKS,(int)Goods.STORED_WOOD_PLANKS,food};
+            var food=Enumerable.Range(GoodBread,GoodFruit-GoodBread+1).OrderByDescending(g=>Spare(hud,g)).First();
+            int[] goods={GoodStone,GoodWood,food};
             for(int i=0;i<goods.Length;i++) {
                 int index=(defense.AidTurn+i)%goods.Length, good=goods[index];
-                if(Food(good) && !buildings.Any(b=>b.Owner==keep.Owner && b.Type==19)) continue;
+                if(Food(good) && !buildings.Any(b=>b.Owner==keep.Owner && b.Type==Granary)) continue;
                 int amount=Math.Min(15,Spare(hud,good));
                 if(amount<5) continue;
                 Gift(tick,keep.Owner,good,amount);
@@ -88,40 +88,40 @@ public sealed unsafe partial class Captain
             if (tick - Count(lastGift,ally) < 2400) continue;
             var local = buildings.Where(b => b.Owner == ally).ToList();
             int good = 0;
-            if (local.Any(b => b.Type == 19) && (hud->skirmish_needs_help[ally-1] != 0 ||
+            if (local.Any(b => b.Type == Granary) && (hud->skirmish_needs_help[ally-1] != 0 ||
                 score.food_produced[ally] < score.food_produced[seat])) {
-                good = Enumerable.Range(10,4).OrderByDescending(g => Spare(hud,g)).First();
+                good = Enumerable.Range(GoodBread,GoodFruit-GoodBread+1).OrderByDescending(g => Spare(hud,g)).First();
                 if (Spare(hud,good) < 5) good = 0;
             }
-            if (local.Any(b => b.Type == 9) && local.Any(b => b.Type == 11)
-                && !local.Any(b => b.Type == 15) && Spare(hud,24) >= 5) good = 24;
-            if (good == 0 && local.Any(b => b.Type == 15 || b.Type == 13) && !local.Any(b => b.Type == 5)
-                && Spare(hud,6) >= 5) good = 6;
+            if (local.Any(b => b.Type == StoneBarracks) && local.Any(b => b.Type == Armoury)
+                && !local.Any(b => b.Type == Armourer) && Spare(hud,GoodMetalArmour) >= 5) good = GoodMetalArmour;
+            if (good == 0 && local.Any(b => b.Type == Armourer || b.Type == Blacksmith) && !local.Any(b => b.Type == IronMine)
+                && Spare(hud,GoodIron) >= 5) good = GoodIron;
             if (good != 0) { Gift(tick,ally,good,Math.Min(15,Spare(hud,good))); return; }
         }
 
         if (tick < nextRequest) return;
-        int wanted = hud->total_food < 22 ? 10 : 0;
-        if (wanted==0 && shared!=null && !enclosed && hud->resources[(int)Goods.STORED_STONE_BLOCKS]<10) {
+        int wanted = hud->total_food < 22 ? GoodBread : 0;
+        if (wanted==0 && shared!=null && !enclosed && hud->resources[GoodStone]<10) {
             // The quarry is observable. Its owner decides whether it has stone to spare.
             var partner=allies.Where(k=>!NeedsRelief(k.Owner) && shared.Keeps.Any(s=>s.Owner==k.Owner) &&
-                buildings.Any(b=>b.Owner==k.Owner && b.Type==(int)Enums.eStructs.STRUCT_QUARRY))
+                buildings.Any(b=>b.Owner==k.Owner && b.Type==Quarry))
                 .OrderBy(k=>Math.Max(Math.Abs(k.X-home.X),Math.Abs(k.Y-home.Y))).ThenBy(k=>k.Owner).FirstOrDefault();
             if(partner!=null) {
-                RequestGoods(tick,partner.Owner,(int)Goods.STORED_STONE_BLOCKS);
+                RequestGoods(tick,partner.Owner,GoodStone);
                 return;
             }
         }
-        if (wanted == 0 && buildings.Any(b => b.Owner == seat && b.Type == 9) &&
-            buildings.Any(b => b.Owner == seat && b.Type == 11) && hud->resources[24] < 5) wanted = 24;
+        if (wanted == 0 && buildings.Any(b => b.Owner == seat && b.Type == StoneBarracks) &&
+            buildings.Any(b => b.Owner == seat && b.Type == Armoury) && hud->resources[GoodMetalArmour] < 5) wanted = GoodMetalArmour;
         if (wanted == 0) return;
         // Use observed workshops and production because the HUD only exposes our own stock.
         int supplier = 0, bestOutput = -1;
         foreach (var keep in allies) {
             int ally = keep.Owner;
             if(NeedsRelief(ally)) continue;
-            if (!buildings.Any(b => b.Owner == ally && b.Type == (wanted == 10 ? 17 : 15))) continue;
-            int output = wanted == 10 ? score.food_produced[ally] : score.iron_produced[ally];
+            if (!buildings.Any(b => b.Owner == ally && b.Type == (wanted == GoodBread ? Bakery : Armourer))) continue;
+            int output = wanted == GoodBread ? score.food_produced[ally] : score.iron_produced[ally];
             if (output > bestOutput) { bestOutput = output; supplier = ally; }
         }
         if (supplier == 0) return;
@@ -130,14 +130,14 @@ public sealed unsafe partial class Captain
 
     private void RequestGoods(int tick,int supplier,int wanted)
     {
-        E.DLL_GameAction((int)Enums.GameActionCommand.Ally_RequestGoods,supplier,wanted,5);
+        playerOrders.RequestAllyGoods(supplier,(Goods)wanted,5);
         nextRequest = tick + 4800;
         Log(tick,"Requested 5 " + ((Goods)wanted) + " from allied seat " + supplier);
     }
 
     private static bool FieldFighter(Soldier u)
     {
-        return u.Type >= 22 && u.Type <= 28 || u.Type >= 70 && u.Type <= 76 || u.Type >= 78 && u.Type <= 85;
+        return u.Type >= Archer && u.Type <= Knight || u.Type >= Bow && u.Type <= SupportFire || u.Type >= CamelLancer && u.Type <= BedouinDemolisher;
     }
 
     private bool TeamRelief(int tick, List<Soldier> ours, List<Soldier> foes, List<Building> keeps)
@@ -155,7 +155,7 @@ public sealed unsafe partial class Captain
                     Math.Max(Math.Abs(k.X-home.X),Math.Abs(k.Y-home.Y))).FirstOrDefault();
                 nextDefend = tick + 1800;
                 if(nearest!=null) {
-                    E.DLL_GameAction((int)Enums.GameActionCommand.Ally_Orders,11,nearest.Owner,0);
+                    playerOrders.RequestAllyDefense(nearest.Owner);
                     Log(tick,"Called allied seat " + nearest.Owner + " to defend the keep");
                 }
             }
@@ -223,7 +223,7 @@ public sealed unsafe partial class Captain
         int index = opponents.Where(s => hud->lord_alive[s-1] != 0).OrderBy(s => s).ToList().IndexOf(target);
         if (index < 0 || index >= 6) return;
         foreach (var keep in keeps)
-            E.DLL_GameAction((int)Enums.GameActionCommand.Ally_Orders,index+1,keep.Owner,target);
+            playerOrders.RequestAllyAttack(keep.Owner,target,index+1);
         nextJointAttack = tick + 3600;
         Log(tick,"Called " + keeps.Count + " allies to join the siege of seat " + target);
     }
