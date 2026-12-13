@@ -486,7 +486,7 @@ x0-=10;x1+=10;y0-=14;y1+=10;
 const mapInfo=match.mapInfo,playableRows=new Map((mapInfo?.playableRows || []).map(([y,left,right])=>[y,[left,right]]));
 if(mapInfo && mapInfo.width>0 && mapInfo.height>0){x0=-.5;y0=-.5;x1=mapInfo.width-.5;y1=mapInfo.height-.5;}
 if(playableRows.size){const rows=mapInfo.playableRows;x0=Math.min(...rows.map(r=>r[1]))-.5;x1=Math.max(...rows.map(r=>r[2]))-.5;y0=Math.min(...playableRows.keys())-.5;y1=Math.max(...playableRows.keys())+.5;}
-let cameraX=(x0+x1)/2,cameraY=(y0+y1)/2,view=null,tile=null,drag=null,dragged=false;
+let cameraX=(x0+x1)/2,cameraY=(y0+y1)/2,view=null,tile=null,drag=null,dragged=false,hoverPointer=null;
 let cursorOverride=null;
 const clockTick=()=>cursorOverride ?? frames[position]?.tick ?? model.firstTick;
 const terrainRows=new Map(),coverageRows=new Map();
@@ -550,9 +550,12 @@ function footprintAt(x,y,tick){
 const unitsAt=tacticalReader(model);
 function displayedFrame(){
   const tick=clockTick(),i=atOrBefore(frames,tick),base=i<0?{}:frames[i];
-  if(model.hasWorld && tick>model.worldEnd)return {tick,troops:[],worldEnded:true};
+  if(model.hasWorld && tick>model.worldEnd)return {tick,troops:[],worldEnded:true,hasBattlefield:false};
   const tactical=unitsAt(tick,base);
-  return {...base,tick,sampledTick:model.hasWorld?base.tick:null,unitTick:tactical.tick ?? (Array.isArray(base.troops)?base.tick:null),
+  const hasWorldFrame=Array.isArray(base.troops) || Array.isArray(base.buildings);
+  const unitTick=tactical.tick ?? (Array.isArray(base.troops)?base.tick:null);
+  return {...base,tick,sampledTick:model.hasWorld && hasWorldFrame?base.tick:null,unitTick,
+    hasBattlefield:model.hasWorld && (hasWorldFrame || Number.isFinite(tactical.tick)),
     troops:tactical.rows || base.troops || [],gap:tactical.gap};
 }
 function backdrop(f,X,Y,scale,w,h){
@@ -672,7 +675,7 @@ function overview(f){
   c.strokeRect(X(cameraX-w/2),Y(cameraY-h/2),224*w/(x1-x0),224*h/(y1-y0));
 }
 function draw(mapOnly=false){
-  if(!frames.length){updateScores(model.firstTick);document.querySelector('#clock').textContent='No sampled frames in this recording.';play.disabled=true;scrub.disabled=true;document.querySelector('#site-scrub').disabled=true;return;}
+  if(!frames.length){$('tip').hidden=true;updateScores(model.firstTick);document.querySelector('#clock').textContent='No sampled frames in this recording.';play.disabled=true;scrub.disabled=true;document.querySelector('#site-scrub').disabled=true;return;}
   const f=displayedFrame(), w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
   if(canvas.width!==Math.round(w*dpr))canvas.width=Math.round(w*dpr);
   if(canvas.height!==Math.round(h*dpr))canvas.height=Math.round(h*dpr);
@@ -693,8 +696,8 @@ function draw(mapOnly=false){
   }
   compass();overview(f);
   if(tile){ctx.strokeStyle='#ffd48e';ctx.lineWidth=2;ctx.strokeRect(X(tile.x-.5),Y(tile.y-.5),scale,scale);}
+  updateHoverTip(f);
   if(mapOnly===true)return;
-  $('tip').hidden=true;
   inspectTile(f);updateEconomy(f.tick);updateDecisions(f.tick);updateHistory(f);
   updateWorkforce(f);
   const layers=new Map();
@@ -1108,13 +1111,63 @@ function zoomAt(factor,px=view?.w/2,py=view?.h/2){
   setCamera(cameraX+(px-view.w/2)*ratio/view.scale,cameraY+(py-view.h/2)*ratio/view.scale);
   draw(true);
 }
-canvas.addEventListener('wheel',event=>{event.preventDefault();const b=canvas.getBoundingClientRect();zoomAt(Math.exp(Math.max(-1,Math.min(1,-event.deltaY*.0025))),event.clientX-b.left,event.clientY-b.top);},{passive:false});
-canvas.addEventListener('pointerdown',event=>{if(!view || event.button!==0)return;$('tip').hidden=true;drag={id:event.pointerId,x:event.clientX,y:event.clientY,cx:cameraX,cy:cameraY};dragged=false;canvas.setPointerCapture(event.pointerId);});
-canvas.addEventListener('pointermove',event=>{if(!drag || event.pointerId!==drag.id)return;
-  const dx=event.clientX-drag.x,dy=event.clientY-drag.y;if(Math.hypot(dx,dy)<3 && !dragged)return;
-  dragged=true;follow=null;setCamera(drag.cx-dx/view.scale,drag.cy-dy/view.scale);draw(true);
+function canvasPointer(event){
+  const bounds=canvas.getBoundingClientRect();
+  const hasBounds=Number.isFinite(bounds.left) && Number.isFinite(bounds.top) && (bounds.width>0 || bounds.height>0);
+  const x=hasBounds && Number.isFinite(event.clientX)?event.clientX-bounds.left:event.offsetX;
+  const y=hasBounds && Number.isFinite(event.clientY)?event.clientY-bounds.top:event.offsetY;
+  const w=view?.w || bounds.width || canvas.clientWidth,h=view?.h || bounds.height || canvas.clientHeight;
+  if(!Number.isFinite(x) || !Number.isFinite(y) || !(w>0 && h>0) || x<0 || y<0 || x>w || y>h)return null;
+  return {x,y};
+}
+function clearHover(){hoverPointer=null;$('tip').hidden=true;}
+function updateHoverTip(f=displayedFrame()){
+  const tip=$('tip');
+  if(!view || drag || !hoverPointer || !f || f.worldEnded || !f.hasBattlefield || !(view.w>0 && view.h>0 && view.scale>0)){
+    tip.hidden=true;return;
+  }
+  const {x:px,y:py}=hoverPointer;
+  if(px<0 || py<0 || px>view.w || py>view.h){hoverPointer=null;tip.hidden=true;return;}
+  const {x,y,site,unit}=mapTarget(px,py,f);
+  const land=terrainAt(terrainRows,x,y,f.tick);
+  const text=['Tile '+x+', '+y+(land?' · '+(model.terrain?.legend?.[land[4]] || 'Terrain '+land[4]):'')];
+  if(site){
+    const state=constructionAt(site,f.tick);
+    text.push(lordName(site.owner)+' · '+siteNameAt(site,f.tick)+' · '+(state.built?'Built':state.planned?'Plan':'Lost'));
+  }
+  if(unit)text.push(lordName(unit[0])+' · '+unitName(unit[1])+(unit[4]!=null?' #'+unit[4]:''));
+  const worker=f.workerStates?.find(r=>r[2]===x && r[3]===y && ownerAllowed(r[0]));
+  if(worker && layer('workers'))text.push(workerRole(worker[1])+' · '+lordName(worker[0]));
+  const next=text.join('\n');
+  if(tip.textContent!==next)tip.textContent=next;
+  tip.hidden=false;
+  tip.style.left=Math.max(0,Math.min(view.w-tip.offsetWidth,px+14))+'px';
+  tip.style.top=Math.max(0,py+tip.offsetHeight+16<view.h?py+14:py-tip.offsetHeight-10)+'px';
+}
+canvas.addEventListener('wheel',event=>{event.preventDefault();const b=canvas.getBoundingClientRect();if(!drag)hoverPointer=canvasPointer(event);zoomAt(Math.exp(Math.max(-1,Math.min(1,-event.deltaY*.0025))),event.clientX-b.left,event.clientY-b.top);},{passive:false});
+canvas.addEventListener('pointerdown',event=>{if(!view || event.button!==0)return;hoverPointer=event.pointerType==='touch'?null:canvasPointer(event);$('tip').hidden=true;drag={id:event.pointerId,x:event.clientX,y:event.clientY,cx:cameraX,cy:cameraY};dragged=false;canvas.setPointerCapture?.(event.pointerId);});
+canvas.addEventListener('pointermove',event=>{
+  const pt=event.pointerType==='touch'?null:canvasPointer(event);
+  if(drag){
+    if(event.pointerId===drag.id){
+      hoverPointer=pt;
+      const dx=event.clientX-drag.x,dy=event.clientY-drag.y;
+      if(Math.hypot(dx,dy)>=3 || dragged){dragged=true;follow=null;setCamera(drag.cx-dx/view.scale,drag.cy-dy/view.scale);draw(true);}
+    }
+    $('tip').hidden=true;return;
+  }
+  hoverPointer=pt;
+  updateHoverTip();
 });
-for(const type of ['pointerup','pointercancel','lostpointercapture'])canvas.addEventListener(type,event=>{if(drag?.id===event.pointerId)drag=null;});
+canvas.addEventListener('pointerup',event=>{
+  if(drag?.id!==event.pointerId)return;
+  const wasDragged=dragged;drag=null;
+  hoverPointer=event.pointerType==='touch'?null:canvasPointer(event);
+  if(wasDragged)updateHoverTip();
+});
+canvas.addEventListener('pointercancel',event=>{if(drag?.id===event.pointerId)drag=null;clearHover();});
+canvas.addEventListener('lostpointercapture',event=>{if(drag?.id===event.pointerId){drag=null;clearHover();}});
+canvas.addEventListener('pointerleave',clearHover);
 function mapTarget(x,y,f){
   const tx=Math.round(cameraX+(x-view.w/2)/view.scale),ty=Math.round(cameraY+(y-view.h/2)/view.scale);
   const hits=hitSites.filter(s=>x>=s.left && x<s.right && y>=s.top && y<s.bottom || Math.hypot(s.x-x,s.y-y)<=s.size*.55);
@@ -1122,7 +1175,7 @@ function mapTarget(x,y,f){
   const occupied=layer('built')?footprintAt(tx,ty,f.tick)?.site:null;
   const site=occupied && ownerAllowed(occupied.owner)?occupied:sites.get(nearest?.key);
   let unit=null,best=Infinity;
-  for(const row of f.troops){
+  for(const row of f.troops || []){
     if(!ownerAllowed(row[0]))continue;
     const distance=Math.hypot(row[2]-tx,row[3]-ty)*view.scale;
     if(distance<=5 && distance<best){unit=row;best=distance;}
@@ -1136,29 +1189,12 @@ $('mini').onclick=e=>{
   setCamera(x0+(e.clientX-b.left)*(x1-x0)/b.width,y0+(e.clientY-b.top)*(y1-y0)/b.height);
   zoom=Math.max(2,zoom);draw(true);
 };
-canvas.onpointerleave=()=>{$('tip').hidden=true;};
-canvas.onpointermove=e=>{
-  const tip=$('tip');if(!view || drag){tip.hidden=true;return;}
-  const px=e.offsetX,py=e.offsetY,f=displayedFrame(),{x,y,site,unit}=mapTarget(px,py,f);
-  const land=terrainAt(terrainRows,x,y,f.tick);
-  const text=['Tile '+x+', '+y+(land?' · '+(model.terrain.legend?.[land[4]] || 'Terrain '+land[4]):'')];
-  if(site){
-    const state=constructionAt(site,f.tick);
-    text.push(lordName(site.owner)+' · '+siteNameAt(site,f.tick)+' · '+(state.built?'Built':state.planned?'Plan':'Lost'));
-  }
-  if(unit)text.push(lordName(unit[0])+' · '+unitName(unit[1])+(unit[4]!=null?' #'+unit[4]:''));
-  const worker=f.workerStates?.find(r=>r[2]===x && r[3]===y && ownerAllowed(r[0]));
-  if(worker && layer('workers'))text.push(workerRole(worker[1])+' · '+lordName(worker[0]));
-  tip.textContent=text.join('\n');tip.hidden=false;
-  tip.style.left=Math.max(0,Math.min(view.w-tip.offsetWidth,px+14))+'px';
-  tip.style.top=Math.max(0,py+tip.offsetHeight+16<view.h?py+14:py-tip.offsetHeight-10)+'px';
-};
 canvas.addEventListener('click',event=>{
   if(!view || dragged){dragged=false;return;}
   const bounds=canvas.getBoundingClientRect(),x=event.clientX-bounds.left,y=event.clientY-bounds.top;
   const target=mapTarget(x,y,displayedFrame());
   tile={x:target.x,y:target.y};selectedSite=target.site?.key || null;
-  $('tip').hidden=true;
+  clearHover();
   stop();follow=null;selectedEntity=selectedSite || '';openPanel('site');draw();
 });
 const observationTicks=[...new Set([model.firstTick,model.lastTick,...frames.map(f=>f.tick),...[...model.samples.values()].flatMap(rows=>rows.map(r=>r.tick)),...(model.tactical?.chunks||[]).flatMap(c=>[c.tick,...(c.samples || []).map(s=>s.tick)])])].sort((a,b)=>a-b);
@@ -1422,7 +1458,7 @@ function currentPoint(rows,tick){
   if(!rows.length || tick<rows[0].tick || tick>rows.at(-1).tick)return null;
   return rows[atOrBefore(rows,tick)];
 }
-let graphLayout=null;
+let graphLayout=null,graphHoverPointer=null;
 const markerY={decision:7,market:15,shortage:23},markerColor={decision:'#f3c174',market:'#6cd7be',shortage:'#f39474'};
 function renderGraph(key,tick){
   const series=chartPlayers().map(p=>({...p,pts:points(p.seat,key)}));
@@ -1474,15 +1510,57 @@ function renderGraph(key,tick){
   if(!recorded){c.textAlign='center';c.fillStyle='#becabf';c.fillText('No observations available',(left+right)/2,(top+bottom)/2);}
   $('graph-caption').textContent=formatTick(tick)+' · Click to seek. Gold marks events, green marks trades and coral marks supply changes. Dashes indicate missing data.';
   graphLayout={left,right,t0,t1,X,markers};
+  updateGraphTip();
 }
-function graphTarget(event){
-  if(!graphLayout)return null;const {left,right,t0,t1,X,markers}=graphLayout,b=graph.getBoundingClientRect(),x=event.clientX-b.left,y=event.clientY-b.top;
+function graphPointer(event){
+  const b=graph.getBoundingClientRect();
+  const hasBounds=Number.isFinite(b.left) && Number.isFinite(b.top) && (b.width>0 || b.height>0);
+  const hasClient=hasBounds && Number.isFinite(event.clientX) && Number.isFinite(event.clientY);
+  const x=hasClient?event.clientX-b.left:event.offsetX;
+  const y=hasClient?event.clientY-b.top:event.offsetY;
+  const w=b.width || graph.clientWidth,h=b.height || graph.clientHeight;
+  if(!Number.isFinite(x) || !Number.isFinite(y) || !(w>0 && h>0) || x<0 || y<0 || x>w || y>h)return null;
+  return hasClient?{clientX:event.clientX,clientY:event.clientY}:{x,y};
+}
+function graphHoverCoords(pointer){
+  if(!pointer)return null;
+  const b=graph.getBoundingClientRect();
+  const hasBounds=Number.isFinite(b.left) && Number.isFinite(b.top) && (b.width>0 || b.height>0);
+  const hasClient=hasBounds && Number.isFinite(pointer.clientX) && Number.isFinite(pointer.clientY);
+  if(hasClient){
+    const panel=$('charts').getBoundingClientRect();
+    if(panel.width>0 && panel.height>0 && (pointer.clientX<panel.left || pointer.clientX>panel.right || pointer.clientY<panel.top || pointer.clientY>panel.bottom))return null;
+  }
+  const x=hasClient?pointer.clientX-b.left:pointer.x;
+  const y=hasClient?pointer.clientY-b.top:pointer.y;
+  const w=b.width || graph.clientWidth,h=b.height || graph.clientHeight;
+  if(!Number.isFinite(x) || !Number.isFinite(y) || !(w>0 && h>0) || x<0 || y<0 || x>w || y>h)return null;
+  return {x,y};
+}
+function graphTargetAt(x,y){
+  if(!graphLayout)return null;const {left,right,t0,t1,X,markers}=graphLayout;
   const distance=d=>Math.hypot(X(d.tick)-x,markerY[d.category]-y);
   const near=y<=28?markers.filter(d=>Math.abs(X(d.tick)-x)<=6).sort((a,b)=>distance(a)-distance(b))[0]:null;
   return {near,tick:Math.max(t0,Math.min(t1,Math.round(t0+(x-left)*(t1-t0)/(right-left))))};
 }
+function graphTarget(event){
+  const pt=graphHoverCoords(graphPointer(event));
+  return pt?graphTargetAt(pt.x,pt.y):null;
+}
+function clearGraphHover(){graphHoverPointer=null;if(graph.title)graph.title='';}
+function updateGraphTip(){
+  if(!graphLayout || !graphHoverPointer || $('charts').hidden){if(graph.title)graph.title='';return;}
+  const pt=graphHoverCoords(graphHoverPointer);
+  if(!pt){if(graph.title)graph.title='';return;}
+  const t=graphTargetAt(pt.x,pt.y);
+  const title=t?.near?dated(t.near.seat,t.near.tick)+' · '+t.near.label:t?formatTick(t.tick):'';
+  if(graph.title!==title)graph.title=title;
+}
 graph.addEventListener('click',e=>{const target=graphTarget(e);if(target){if(target.near)jumpDecision(target.near);else{stop();goTick(target.tick);}}});
-graph.addEventListener('pointermove',e=>{const t=graphTarget(e);graph.title=t?.near?dated(t.near.seat,t.near.tick)+' · '+t.near.label:t?formatTick(t.tick):'';});
+graph.addEventListener('pointermove',e=>{graphHoverPointer=e.pointerType==='touch'?null:graphPointer(e);updateGraphTip();});
+graph.addEventListener('pointerleave',clearGraphHover);
+graph.addEventListener('pointercancel',clearGraphHover);
+$('charts').addEventListener('scroll',updateGraphTip,{passive:true});
 function netFlow(e,seat,good){
   if(e.good!==good || !Number.isFinite(e.quantity))return 0;
   if(e.kind==='transfer'){
@@ -1755,6 +1833,7 @@ function openPanel(id){
     $(button.dataset.panel).hidden=!active;button.setAttribute('aria-pressed',String(active));
   }
   if(id==='charts')updateEconomy(clockTick());
+  else clearGraphHover();
   if(id==='story'){lastStory=-1;syncStory(clockTick());}
   if(id==='site')$('site').scrollTop=0;
 }
@@ -1796,10 +1875,12 @@ goTick(model.firstTick);
 if(!frames.length)draw();
 const resize=new ResizeObserver(()=>{alignPins();draw();});
 resize.observe(canvas);
+function clearPointerState(){drag=null;clearHover();clearGraphHover();}
 window.addEventListener('keydown',shortcuts);
+window.addEventListener('blur',clearPointerState);
 document.addEventListener('click',dismiss);
 return function stopViewer(){
-  stop();resize.disconnect();window.removeEventListener('keydown',shortcuts);document.removeEventListener('click',dismiss);
+  stop();resize.disconnect();window.removeEventListener('keydown',shortcuts);window.removeEventListener('blur',clearPointerState);document.removeEventListener('click',dismiss);
 };
 }
 const importInput=document.querySelector('#import-files'),importStatus=document.querySelector('#import-status');
