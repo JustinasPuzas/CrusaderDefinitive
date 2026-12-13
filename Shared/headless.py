@@ -142,9 +142,143 @@ def hidden_process(command, *, cwd, env, stdout=subprocess.PIPE, stderr=subproce
                     raise errors[0]
 
 
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
+def _windows_component_changes_without_extended_prefix(candidate):
+    cur = candidate
+    while cur.parent != cur:
+        name = cur.name
+        if not name or name[-1] in (" ", ".") or ":" in name:
+            return True
+        if name.split(".", 1)[0].rstrip(" ").casefold() in _WINDOWS_RESERVED_NAMES:
+            return True
+        if os.path.abspath(str(cur)) != str(cur):
+            return True
+        cur = cur.parent
+    return False
+
+
+def _same_windows_destination(ext_path, plain_path):
+    import ntpath
+
+    getfinal = getattr(ntpath, "_getfinalpathname", None)
+    ext_cur = ext_path
+    plain_cur = plain_path
+    while True:
+        try:
+            ext_stat = os.stat(ext_cur)
+        except FileNotFoundError:
+            ext_stat = None
+        except OSError:
+            return False
+
+        if ext_stat is not None:
+            try:
+                plain_stat = os.stat(plain_cur)
+            except OSError:
+                return False
+            if not os.path.samestat(ext_stat, plain_stat):
+                return False
+            if getfinal is not None:
+                try:
+                    if getfinal(str(plain_cur)) != getfinal(str(ext_cur)):
+                        return False
+                except OSError:
+                    return False
+            return True
+
+        try:
+            plain_stat = os.stat(plain_cur)
+        except FileNotFoundError:
+            plain_stat = None
+        except OSError:
+            return False
+
+        if plain_stat is not None:
+            # A sibling slot may have created this exact directory between the two stats.
+            try:
+                ext_retry = os.stat(ext_cur)
+            except OSError:
+                return False
+            if not os.path.samestat(ext_retry, plain_stat):
+                return False
+            if getfinal is not None:
+                try:
+                    if getfinal(str(plain_cur)) != getfinal(str(ext_cur)):
+                        return False
+                except OSError:
+                    return False
+            return True
+
+        try:
+            ext_lstat = os.lstat(ext_cur)
+        except FileNotFoundError:
+            ext_lstat = None
+        except OSError:
+            return False
+        try:
+            plain_lstat = os.lstat(plain_cur)
+        except FileNotFoundError:
+            plain_lstat = None
+        except OSError:
+            return False
+        if plain_lstat is not None and ext_lstat is None:
+            try:
+                ext_lstat = os.lstat(ext_cur)
+            except OSError:
+                return False
+        if (ext_lstat is None) != (plain_lstat is None):
+            return False
+        if ext_lstat is not None and not os.path.samestat(ext_lstat, plain_lstat):
+            return False
+
+        if plain_cur.parent == plain_cur or ext_cur.parent == ext_cur:
+            return False
+        ext_cur = ext_cur.parent
+        plain_cur = plain_cur.parent
+
+
+def strip_extended_prefix(resolved):
+    resolved = Path(resolved)
+    if os.name != "nt":
+        return resolved
+    text = str(resolved)
+    if not text.startswith("\\\\?\\"):
+        return resolved
+    tail = text[4:]
+    if tail[:4].upper() == "UNC\\":
+        return Path("\\\\" + tail[4:])
+    if len(tail) >= 3 and tail[0].isascii() and tail[0].isalpha() and tail[1:3] == ":\\":
+        candidate = Path(tail)
+        if (
+            not _windows_component_changes_without_extended_prefix(candidate)
+            and _same_windows_destination(resolved, candidate)
+        ):
+            return candidate
+    return resolved
+
+
 def on_d(path):
-    resolved = path.resolve()
-    if resolved.drive.upper() != "D:":
+    raw = Path(path)
+    if os.name == "nt":
+        raw_text = str(raw)
+        if raw_text.startswith("\\\\?\\") and ".." in raw.parts:
+            raise ValueError("Headless scratch and output must be on D: " + str(path))
+        for part in raw.parts:
+            if part in ("", ".", "..") or part == raw.anchor or part == raw.drive:
+                continue
+            if part[-1] in (" ", ".") or ":" in part:
+                raise ValueError("Headless scratch and output must be on D: " + str(path))
+    resolved = strip_extended_prefix(raw.resolve())
+    if (
+        resolved.drive.upper() != "D:"
+        or (os.name == "nt" and (resolved.root != "\\" or _windows_component_changes_without_extended_prefix(resolved)))
+    ):
         raise ValueError("Headless scratch and output must be on D: " + str(path))
     return resolved
 

@@ -4,6 +4,7 @@ No live native game process or device reservation is used.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import io
 import json
@@ -495,6 +496,81 @@ class DriveGuardrailAndSlotConcurrencyTests(BenchmarkSuiteTestBase):
 
         clean = bs.validate_work_dir(self.root / "valid-work", game=game_on_d, profile=profile_on_d)
         self.assertEqual(clean, (self.root / "valid-work").resolve())
+
+    @unittest.skipUnless(os.name == "nt" and Path("D:/").is_dir(), "Windows D: extended prefix guardrails")
+    def test_extended_prefix_paths_normalize_d_and_reject_non_d_or_unc(self):
+        ext_work = Path("\\\\?\\" + str(self.root / "ext-work"))
+        validated = bs.validate_work_dir(ext_work)
+        self.assertEqual(validated, (self.root / "ext-work").resolve())
+        self.assertFalse(str(validated).startswith("\\\\?\\"))
+
+        ext_root = Path("\\\\?\\" + str(self.root))
+        contained = bs.resolve_contained_path(ext_root, "scenarios", "crater_lake_1v1", require_d=True)
+        self.assertEqual(contained, (self.root / "scenarios/crater_lake_1v1").resolve())
+        self.assertFalse(str(contained).startswith("\\\\?\\"))
+
+        for bad in (
+            Path(r"\\?\C:\temp\bench"),
+            Path(r"\\?\F:\SteamLibrary\bench"),
+            Path(r"\\?\UNC\server\share\bench"),
+            Path(r"\\?\unc\localhost\d$\CrusaderHeadless"),
+            Path(r"\\?\D:"),
+            Path(r"\\?\D:\\"),
+        ):
+            with self.subTest(bad=str(bad)), self.assertRaises(bs.DriveGuardrailError):
+                bs.validate_work_dir(bad)
+
+        for bad_base in (
+            Path(r"\\?\C:\temp\bench"),
+            Path(r"\\?\UNC\server\share\bench"),
+            Path(r"\\?\D:"),
+        ):
+            with self.subTest(bad_base=str(bad_base)), self.assertRaises(bs.DriveGuardrailError):
+                bs.resolve_contained_path(bad_base, "scenarios", "crater_lake_1v1", require_d=True)
+
+    @unittest.skipUnless(os.name == "nt" and Path("D:/").is_dir(), "Windows D: work-dir path identity guardrails")
+    def test_validate_work_dir_preserves_identity_and_rejects_extended_namespace_aliasing(self):
+        protected_dir = self.root / "GameDir"
+        protected_dir.mkdir()
+        valid_dir = self.root / "ValidWork"
+        valid_dir.mkdir()
+        space_dir = Path("\\\\?\\" + str(self.root) + "\\GameDir ")
+        dot_dir = Path("\\\\?\\" + str(self.root) + "\\GameDir.")
+        os.mkdir(space_dir)
+        os.mkdir(dot_dir)
+        try:
+            self.assertFalse(os.path.samefile(protected_dir, space_dir))
+            self.assertFalse(os.path.samefile(protected_dir, dot_dir))
+
+            # Trailing space/dot extended paths must never silently redirect to protected_dir.
+            for bad_work in (
+                space_dir,
+                Path("\\\\?\\" + str(self.root) + "\\GameDir \\sub"),
+                dot_dir,
+                Path("\\\\?\\" + str(self.root) + "\\GameDir.\\sub"),
+                Path(str(self.root) + "\\MissingWork "),
+            ):
+                with self.subTest(bad_work=str(bad_work)), self.assertRaises(bs.DriveGuardrailError):
+                    bs.validate_work_dir(bad_work, game=protected_dir)
+
+            # _assert_contained_path must also reject extended aliasing instead of stripping via abspath.
+            with self.assertRaises(bs.DriveGuardrailError):
+                bs._assert_contained_path(space_dir, self.root, label="report path", require_d=True)
+
+            # Normal extended work_dir preserves exact samefile identity and detects extended protected overlap.
+            ext_valid = Path("\\\\?\\" + str(valid_dir))
+            ext_protected = Path("\\\\?\\" + str(protected_dir))
+            validated = bs.validate_work_dir(ext_valid, game=ext_protected)
+            self.assertEqual(validated, valid_dir.resolve())
+            self.assertFalse(str(validated).startswith("\\\\?\\"))
+            self.assertTrue(os.path.samefile(ext_valid, validated))
+
+            with self.assertRaises(bs.DriveGuardrailError):
+                bs.validate_work_dir(valid_dir, game=ext_valid)
+        finally:
+            for ext_path in (space_dir, dot_dir):
+                if os.path.exists(ext_path):
+                    os.rmdir(ext_path)
 
     def test_output_containment_and_protected_publish_replays_dir_guardrails(self):
         game, profile, lords = make_fake_environment(self.root)
@@ -1342,6 +1418,114 @@ class WorkerExecutionAndOrchestrationTests(BenchmarkSuiteTestBase):
         self.assertEqual(len(captured["request"]["seats"]), 4)
         self.assertEqual(Path(captured["request"]["reportPath"]), report_path)
         self.assertTrue(log_path.is_file())
+
+    @unittest.skipUnless(os.name == "nt" and Path("D:/").is_dir(), "Windows D: realpath concurrency stress test")
+    def test_four_slot_concurrent_resolve_and_precreated_scenarios_zero_of_thirty(self):
+        # 1. Stress-test concurrent resolve_contained_path() + mkdir(parents=True) across 4 slots x 30 trials
+        #    WITHOUT pre-creating scenarios/, reproducing the f1ac6a08 ntpath.realpath (\\?\D:) race.
+        scenario_ids = (
+            "crater_lake_1v1",
+            "open_desert_rush_1v1",
+            "mountain_chokepoint_1v1",
+            "river_crossing_1v1",
+        )
+        trials = 30
+        failed_trials = 0
+        sample_error = None
+        for trial in range(trials):
+            run_root = self.root / f"stress-run-{trial:02d}"
+            run_root.mkdir(parents=True, exist_ok=False)
+            barrier = threading.Barrier(len(scenario_ids))
+
+            def worker_prelude(sid: str):
+                try:
+                    barrier.wait(timeout=5)
+                    log_p = bs.resolve_contained_path(run_root, "scenarios", sid, "runner.log", require_d=True)
+                    sc_dir = bs.resolve_contained_path(run_root, "scenarios", sid, require_d=True)
+                    sc_dir.mkdir(parents=True, exist_ok=True)
+                    if str(log_p).startswith("\\\\?\\") or str(sc_dir).startswith("\\\\?\\"):
+                        return f"extended prefix leaked: {log_p!r}, {sc_dir!r}"
+                    return None
+                except Exception as exc:
+                    return f"{type(exc).__name__}: {exc}"
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                errs = [err for err in pool.map(worker_prelude, scenario_ids) if err is not None]
+            if errs:
+                failed_trials += 1
+                if sample_error is None:
+                    sample_error = errs[0]
+
+        self.assertEqual(
+            failed_trials,
+            0,
+            f"Expected 0/{trials} 4-slot DriveGuardrailError race failures, got {failed_trials}/{trials} ({sample_error})",
+        )
+
+        # 2. Verify run_suite pre-creates run_root/scenarios BEFORE dispatching ThreadPoolExecutor workers
+        #    and completes 4 concurrent real run_scenario_worker slots cleanly (no live game process).
+        game, profile, lords = make_fake_environment(self.root)
+        work_dir = self.root / "precreate-suite-work"
+        scenarios_existed_on_entry: dict[str, bool] = {}
+        entry_lock = threading.Lock()
+        entry_barrier = threading.Barrier(4)
+
+        def fake_compile(_data, stage, *, slot, lockstep=False):
+            exe = stage / "BenchmarkMatch.exe"
+            exe.write_bytes(b"exe")
+            return exe
+
+        def checked_worker(resolved, *, work_root, data_dir, runner_exe, lockstep, record_replay, timeout):
+            # Must ALREADY exist before any worker starts creating its scenario subdir.
+            existed = (work_root / "scenarios").is_dir()
+            with entry_lock:
+                scenarios_existed_on_entry[resolved.spec.id] = existed
+            entry_barrier.wait(timeout=5)
+            return bs.run_scenario_worker(
+                resolved,
+                work_root=work_root,
+                data_dir=data_dir,
+                runner_exe=runner_exe,
+                lockstep=lockstep,
+                record_replay=record_replay,
+                timeout=timeout,
+            )
+
+        def fake_slot_run(slot, command, *, timeout, cwd=None, stdout=None, stderr=None):
+            req = json.loads(Path(command[2]).read_text(encoding="utf-8"))
+            report_path = Path(req["reportPath"])
+            payload = make_benchmark_report(
+                req["scenarioId"],
+                map_name=req["mapName"],
+                seed=req["seed"],
+            )
+            report_path.write_text(json.dumps(payload), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(headless.Slot, "run", fake_slot_run):
+            summary = bs.run_suite(
+                scenario_filters=list(scenario_ids),
+                requested_slots=4,
+                work_dir=work_dir,
+                game=game,
+                profile=profile,
+                lords_root=lords,
+                lockstep=True,
+                available_ram_fn=lambda: 16 * 1024 ** 3,
+                verify_engine_fn=lambda g: g / (GAME_NAME + "_Data"),
+                compiler_fn=fake_compile,
+                worker_runner_fn=checked_worker,
+                auditor=self._clean_auditor(game, profile),
+            )
+
+        self.assertTrue(summary["passed"], summary)
+        self.assertEqual(summary["aggregate"]["completedScenarios"], 4)
+        self.assertEqual(summary["aggregate"]["failedScenarios"], 0)
+        self.assertEqual(set(scenarios_existed_on_entry.keys()), set(scenario_ids))
+        self.assertTrue(
+            all(scenarios_existed_on_entry.values()),
+            f"Expected run_root/scenarios to exist before worker dispatch: {scenarios_existed_on_entry}",
+        )
 
     def test_cli_exit_codes_for_validation_error_and_clean_dry_run(self):
         game, profile, lords = make_fake_environment(self.root)

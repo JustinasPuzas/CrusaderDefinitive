@@ -1,4 +1,5 @@
 """Headless slot checks. No installed game or native match is needed."""
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
 import io
@@ -725,6 +726,157 @@ class GuardTests(unittest.TestCase):
         for drive in ("C", "F"):
             with self.assertRaises(ValueError):
                 headless.on_d(Path(drive + ":/wrong"))
+
+    @unittest.skipUnless(os.name == "nt" and Path("D:/").is_dir(), "Windows D: extended path guardrails")
+    def test_on_d_normalizes_extended_d_paths_and_rejects_unsafe_prefixes(self):
+        with tempfile.TemporaryDirectory(prefix="on-d-ext-", dir=headless.scratch()) as tmp:
+            existing = Path(tmp).resolve()
+            missing = existing / "nested" / "child"
+            for raw, expected in (
+                (Path("\\\\?\\" + str(existing)), existing),
+                (Path("\\\\?\\" + str(missing)), missing),
+                (Path("\\\\?\\d:" + str(missing)[2:]), missing),
+                (Path("//?/D:/" + str(missing)[3:].replace("\\", "/")), missing),
+            ):
+                with self.subTest(raw=str(raw)):
+                    normalized = headless.on_d(raw)
+                    self.assertEqual(normalized, expected)
+                    self.assertFalse(str(normalized).startswith("\\\\?\\"))
+                    self.assertEqual(normalized.drive.upper(), "D:")
+                    self.assertEqual(normalized.root, "\\")
+
+        for bad in (
+            r"\\?\C:\wrong",
+            r"\\?\F:\wrong",
+            r"\\?\UNC\server\share\dir",
+            r"\\?\unc\localhost\d$\CrusaderHeadless",
+            r"\\?\UNC\D:\wrong",
+            r"\\?\UNC\?\D:\wrong",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\wrong",
+            r"\\?\D:",
+            r"\\?\D:relative",
+            r"\??\D:\wrong",
+            r"\\?\C:\a\..\D:\wrong",
+            r"\\server\share\dir",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                headless.on_d(Path(bad))
+
+    @unittest.skipUnless(os.name == "nt" and Path("D:/").is_dir(), "Windows D: junction escape guardrails")
+    def test_on_d_rejects_junction_escape_even_with_extended_prefix(self):
+        with tempfile.TemporaryDirectory(prefix="on-d-junc-", dir=headless.scratch()) as tmp:
+            junction = Path(tmp) / "escape_to_c"
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), r"C:\Windows"],
+                check=True,
+                capture_output=True,
+                creationflags=headless.NO_WINDOW,
+            )
+            try:
+                for candidate in (
+                    junction,
+                    junction / "nonexistent_child",
+                    Path("\\\\?\\" + str(junction)),
+                    Path("\\\\?\\" + str(junction / "nonexistent_child")),
+                ):
+                    with self.subTest(candidate=str(candidate)), self.assertRaises(ValueError):
+                        headless.on_d(candidate)
+            finally:
+                if os.path.lexists(junction):
+                    os.rmdir(junction)
+
+    @unittest.skipUnless(os.name == "nt" and Path("D:/").is_dir(), "Windows D: extended namespace path identity")
+    def test_on_d_preserves_filesystem_identity_and_rejects_extended_namespace_aliasing(self):
+        with tempfile.TemporaryDirectory(prefix="on-d-identity-", dir=headless.scratch()) as tmp:
+            base = Path(tmp).resolve()
+            plain_dir = base / "slot"
+            plain_dir.mkdir()
+            space_dir = Path("\\\\?\\" + str(base) + "\\slot ")
+            space_child = Path("\\\\?\\" + str(base) + "\\slot \\child")
+            dot_dir = Path("\\\\?\\" + str(base) + "\\slot.")
+            nul_dir = Path("\\\\?\\" + str(base) + "\\NUL")
+            os.mkdir(space_dir)
+            os.mkdir(space_child)
+            os.mkdir(dot_dir)
+            os.mkdir(nul_dir)
+            try:
+                # Confirm the two-directory fixture creates distinct NTFS objects.
+                self.assertFalse(os.path.samefile(plain_dir, space_dir))
+                self.assertFalse(os.path.samefile(plain_dir, dot_dir))
+
+                # Ordinary existing and missing \\?\D:\ paths preserve exact destination identity.
+                ext_plain = Path("\\\\?\\" + str(plain_dir))
+                norm_existing = headless.on_d(ext_plain)
+                self.assertEqual(norm_existing, plain_dir)
+                self.assertFalse(str(norm_existing).startswith("\\\\?\\"))
+                self.assertTrue(os.path.samefile(ext_plain, norm_existing))
+
+                ext_missing = Path("\\\\?\\" + str(plain_dir / "missing" / "child"))
+                norm_missing = headless.on_d(ext_missing)
+                self.assertEqual(norm_missing, plain_dir / "missing" / "child")
+                norm_missing.mkdir(parents=True)
+                self.assertTrue(os.path.samefile(ext_missing, norm_missing))
+
+                # Spellings whose Windows destination changes without \\?\ must be rejected.
+                for bad in (
+                    space_dir,
+                    space_child,
+                    Path("\\\\?\\" + str(base) + "\\slot \\missing"),
+                    dot_dir,
+                    Path("\\\\?\\" + str(base) + "\\slot.\\missing"),
+                    nul_dir,
+                    Path("\\\\?\\" + str(base) + "\\NUL\\missing"),
+                    Path(str(base) + "\\missing "),
+                    Path(str(base) + "\\missing."),
+                    Path(str(base) + "\\NUL"),
+                    Path("\\\\?\\" + str(plain_dir) + "\\..\\slot"),
+                ):
+                    with self.subTest(bad=str(bad)), self.assertRaises(ValueError):
+                        headless.on_d(bad)
+
+                # If opening the prefix-free spelling fails (e.g. MAX_PATH restriction), do not strip \\?\.
+                real_stat = os.stat
+                def reject_plain_stat(target, *args, **kwargs):
+                    if str(target) == str(plain_dir):
+                        raise FileNotFoundError(2, "simulated plain open failure", str(target))
+                    return real_stat(target, *args, **kwargs)
+                with patch.object(os, "stat", side_effect=reject_plain_stat), self.assertRaises(ValueError):
+                    headless.on_d(ext_plain)
+            finally:
+                for ext_path in (space_child, space_dir, dot_dir, nul_dir):
+                    if os.path.exists(ext_path):
+                        os.rmdir(ext_path)
+
+    @unittest.skipUnless(os.name == "nt" and Path("D:/").is_dir(), "Windows D: concurrent realpath race test")
+    def test_on_d_concurrent_resolve_and_mkdir_across_four_threads_zero_of_thirty(self):
+        trials = 30
+        slots = 4
+        failures = []
+        with tempfile.TemporaryDirectory(prefix="on-d-race-", dir=headless.scratch()) as tmp:
+            base = Path(tmp)
+            for trial in range(trials):
+                run_root = base / f"run-{trial:02d}"
+                run_root.mkdir(parents=True, exist_ok=False)
+                barrier = threading.Barrier(slots)
+
+                def worker(idx: int):
+                    sid = f"slot_{idx}"
+                    barrier.wait(timeout=5)
+                    log_path = headless.on_d(run_root / "scenarios" / sid / "runner.log")
+                    scenario_dir = headless.on_d(run_root / "scenarios" / sid)
+                    scenario_dir.mkdir(parents=True, exist_ok=True)
+                    return log_path, scenario_dir
+
+                with ThreadPoolExecutor(max_workers=slots) as pool:
+                    futures = [pool.submit(worker, idx) for idx in range(slots)]
+                    for fut in futures:
+                        try:
+                            log_path, scenario_dir = fut.result()
+                            self.assertFalse(str(log_path).startswith("\\\\?\\"))
+                            self.assertFalse(str(scenario_dir).startswith("\\\\?\\"))
+                        except Exception as exc:
+                            failures.append((trial, f"{type(exc).__name__}: {exc}"))
+        self.assertEqual(failures, [], f"Expected 0/{trials} concurrent on_d() race failures, got: {failures[:5]}")
 
     def test_invalid_lockstep_combinations_fail_before_build_or_launch(self):
         for module, args in [(play, ["--lockstep", option]) for option in
