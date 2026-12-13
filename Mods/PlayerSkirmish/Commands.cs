@@ -13,10 +13,16 @@ public sealed unsafe partial class Captain
     private long nextPrompt = 50;
 
     public Captain(int localSeat = 1, string opponent = "Warden", bool teamMatch=false,int[] enemySeats=null,int[] alliedCpuSeats=null)
+        : this(new PlayerOrders(localSeat), opponent, teamMatch, enemySeats, alliedCpuSeats)
     {
-        playerOrders = new PlayerOrders(localSeat);
-        seat = localSeat;
-        opponents=new HashSet<int>(enemySeats ?? (teamMatch ? new[]{1,3} : new[]{3-localSeat}));
+    }
+
+    internal Captain(PlayerOrders orders, string opponent = "Warden", bool teamMatch=false,int[] enemySeats=null,int[] alliedCpuSeats=null)
+    {
+        if (orders == null) throw new ArgumentNullException("orders");
+        playerOrders = orders;
+        seat = orders.LocalSeat;
+        opponents=new HashSet<int>(enemySeats ?? (teamMatch ? new[]{1,3} : new[]{3-orders.LocalSeat}));
         alliedLords=new HashSet<int>(alliedCpuSeats ?? new int[0]);
         rivalName = opponent;
         Manual = true;
@@ -31,14 +37,14 @@ public sealed unsafe partial class Captain
     {
         var buildings = board.Buildings();
         var own = buildings.Where(b=>b.Owner==seat).ToList();
-        var keep = own.FirstOrDefault(b=>b.Type>=40 && b.Type<=44);
-        var theirKeep = buildings.FirstOrDefault(b=>Opposes(b.Owner) && b.Type>=40 && b.Type<=44);
+        var keep = own.FirstOrDefault(b=>IsKeep(b.Type));
+        var theirKeep = buildings.FirstOrDefault(b=>Opposes(b.Owner) && IsKeep(b.Type));
         var army = board.Army();
         var economy = new PlayerEconomy(hud);
         Console.WriteLine("Tick {0} | gold {1}, wood {2}, food {3}, free peasants {4}, housing {5}/{6}",
             tick,economy.Gold,economy.Stock(Enums.Goods.STORED_WOOD_PLANKS),economy.Food,economy.FreePeasants,economy.Population,economy.Housing);
         if (keep != null && theirKeep != null) Console.WriteLine("Keeps: Captain {0},{1}; {4} {2},{3}", keep.X,keep.Y,theirKeep.X,theirKeep.Y,rivalName);
-        Console.WriteLine("Buildings: " + String.Join(", ",own.Where(b=>b.Type<50).GroupBy(b=>b.Type)
+        Console.WriteLine("Buildings: " + String.Join(", ",own.Where(b=>b.Type<=Drawbridge).GroupBy(b=>b.Type)
             .Select(g=>((Enums.eStructs)g.Key).ToString().Replace("STRUCT_","").ToLowerInvariant()+"="+g.Count())));
         Console.WriteLine("Army: " + String.Join(", ",army.Where(u=>u.Owner==seat).GroupBy(u=>u.Type)
             .Select(g=>((Enums.eChimps)g.Key).ToString().Replace("CHIMP_TYPE_","").ToLowerInvariant()+"="+g.Count()+
@@ -81,7 +87,7 @@ public sealed unsafe partial class Captain
                 count = 1;
                 if (words.Length==3 && (!int.TryParse(words[2],out count) || (count!=1 && count!=5)))
                 { Console.WriteLine("Recruit one or five at a time."); continue; }
-                if (!board.Buildings().Any(b=>b.Owner==seat && b.Type==8))
+                if (!board.Buildings().Any(b=>b.Owner==seat && b.Type==MercenaryPost))
                 { Console.WriteLine("Build a mercenary post first."); continue; }
                 playerOrders.Recruit(type, count);
                 Log(tick,"Player requested " + count + " " + words[1]);

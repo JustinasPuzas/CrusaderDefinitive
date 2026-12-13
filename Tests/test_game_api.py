@@ -19,7 +19,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Shared.catalog import custom_lords, lord_files, map_files
-from Shared import game as shared_game
+from Shared import game as shared_game, headless
 from Shared.game import GAME_NAME, MANAGED, NO_WINDOW, ROOT, api_sources, find_game, framework_dir
 
 
@@ -470,6 +470,10 @@ def _capture_runtime_subprocess_invocations(targets, action, *, popen_stdout="PO
     class FakePopen:
         def __init__(self, args, *pargs, **kwargs):
             argv = [os.fspath(a) if isinstance(a, os.PathLike) else str(a) for a in args]
+            if headless._LAUNCH in argv:
+                # The Windows job gate forwards argv after the timings path.
+                self._handle = 1
+                argv = argv[argv.index(headless._LAUNCH) + 2:]
             record_launch("Popen", argv, kwargs)
             self.pid = 9999
             self.returncode = 0
@@ -520,6 +524,13 @@ def _capture_runtime_subprocess_invocations(targets, action, *, popen_stdout="PO
             return False
 
     with contextlib.ExitStack() as stack:
+        # Never publish a stub assembly to the real slot cache or pass a fake handle to Win32.
+        sandbox = stack.enter_context(tempfile.TemporaryDirectory(dir=headless.scratch()))
+        stack.enter_context(mock.patch.object(headless, "ROOT", Path(sandbox)))
+        stack.enter_context(mock.patch.object(headless, "_windows_job",
+                                              return_value=contextlib.nullcontext((mock.Mock(), None))))
+        stack.enter_context(mock.patch.object(headless, "_stop_members"))
+        stack.enter_context(mock.patch.object(headless, "hidden_stdio", spy_hidden_stdio))
         stack.enter_context(mock.patch.object(subprocess, "run", side_effect=spy_run))
         stack.enter_context(mock.patch.object(subprocess, "Popen", FakePopen))
         for target in targets:
@@ -604,7 +615,8 @@ def _audit_runtime_compile_to_launch(
         if expected_names is not None and exe_name not in expected_names:
             violations.append(f"{label} launch #{idx}: executable {exe_name!r} not in expected {sorted(expected_names)!r}")
 
-        reader_enc = rec["encoding"] or (rec["hidden_stdio"][0] if rec["hidden_stdio"] is not None else None)
+        # A relayed stream is decoded by hidden_stdio, even when Popen uses an encoding for stdin.
+        reader_enc = rec["hidden_stdio"][0] if rec["hidden_stdio"] is not None else rec["encoding"]
         if expected_reader_encoding is not None and reader_enc != expected_reader_encoding:
             violations.append(
                 f"{label} launch #{idx}: reader encoding={reader_enc!r} != expected {expected_reader_encoding!r}"
@@ -1969,7 +1981,8 @@ class GameApiTest(unittest.TestCase):
                 (data / "Plugins/x86_64/CrusaderDE.dll").write_bytes(native_bytes)
             return game_dir
 
-        with tempfile.TemporaryDirectory() as temp:
+        # This fixture also supplies Frontier's --work, which must be on D: even with a C: TEMP.
+        with tempfile.TemporaryDirectory(dir=headless.scratch()) as temp:
             root = Path(temp)
             steam_root = root / "Steam"
             vdf_library = root / "ExtraLibrary"
@@ -4278,7 +4291,7 @@ class GameApiTest(unittest.TestCase):
                     mock.patch.object(shared_game, "_default_steam_root", return_value=default_steam), \
                     mock.patch.object(shared_game, "_LEGACY_FALLBACK", legacy_library), \
                     mock.patch.object(fmp_mod, "get_loader", return_value={}), \
-                    mock.patch.object(fmp_mod, "build", side_effect=lambda data, files, stage: (
+                    mock.patch.object(fmp_mod, "build", side_effect=lambda data, files, stage, **kwargs: (
                         seen_fmp_data.append(data),
                         (stage / "CaptainPeer.exe").write_bytes(b"p"),
                         files.__setitem__(("game", (fmp_mod.PLUGIN / "CaptainPeer.exe").as_posix()), b"p"),

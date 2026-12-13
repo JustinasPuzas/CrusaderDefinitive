@@ -40,7 +40,13 @@ public sealed unsafe partial class Captain
 
     private void ShareFrontierPlan(int tick)
     {
-        if(councilFile==null || tick%250!=0 || frontierBuilders.Length<2) return;
+        // In the regression peer, read after a frame barrier so process
+        // scheduling cannot decide whether a follower sees the new plan.
+        int readOffset=0;
+#if HEADLESS_LOCKSTEP
+        if(!frontierLeader) readOffset=50;
+#endif
+        if(councilFile==null || tick%250!=readOffset || frontierBuilders.Length<2) return;
         try {
             if(frontierLeader) {
                 frontierTarget=enemy==null ? 0 : enemy.Owner;
@@ -60,11 +66,11 @@ public sealed unsafe partial class Captain
     {
         if(growthStage==0) return 0;
         switch(plan.Type) {
-            case 1:return 4*growthStage;
-            case 20:return (specialty==FrontierLords.Specialty.Siege ? 3 : 2)*growthStage;
-            case 3:case 4:case 5:case 30:return 2*growthStage;
-            case 12:case 15:case 34:return growthStage;
-            case 17:case 32:return (specialty==FrontierLords.Specialty.Food?5:3)*growthStage;
+            case Hovel:return 4*growthStage;
+            case Quarry:return (specialty==FrontierLords.Specialty.Siege ? 3 : 2)*growthStage;
+            case Woodcutter:case OxTether:case IronMine:case WheatFarm:return 2*growthStage;
+            case Fletcher:case Armourer:case Mill:return growthStage;
+            case Bakery:case Orchard:return (specialty==FrontierLords.Specialty.Food?5:3)*growthStage;
             default:return 0;
         }
     }
@@ -75,7 +81,7 @@ public sealed unsafe partial class Captain
     {
         if(frontierName==null || shared!=null || reservedOuter!=null || tick<nextOuterReserve || tick>10000) return;
         nextOuterReserve=tick+2000;
-        var allies=buildings.Where(k=>k.Type>=40 && k.Type<=44 && frontierBuilders.Contains(k.Owner));
+        var allies=buildings.Where(k=>IsKeep(k.Type) && frontierBuilders.Contains(k.Owner));
         var cluster=TeamEnclosure.Cluster(home,allies,sharedDistance);
         if(cluster.Count!=1) return;
         for(int margin=outerMargin; margin>=18 && reservedOuter==null; margin-=4)
@@ -87,14 +93,14 @@ public sealed unsafe partial class Captain
     private void StartPeaceCurtain(int tick,E.PlayStateReturnData* hud,List<Building> buildings)
     {
         if(!peaceActive || peaceMinutes<10 || reservedOuter==null || shared!=null || drawing!=null ||
-            tick<peaceMinutes*800 || hud->resources[4]<35 || hud->total_food<45 || hud->gold<1600 ||
-            Count(counts,26)==0 || Count(counts,19)==0)return;
+            tick<peaceMinutes*800 || hud->resources[GoodStone]<35 || hud->total_food<45 || hud->gold<1600 ||
+            Count(counts,Market)==0 || Count(counts,Granary)==0)return;
         firstCurtain=curtain;
         shared=ReservedWorkerRing(buildings);reservedOuter=null;ringStage=1;enclosed=false;
         curtain=CurtainWork().Select(LocalSite).ToList();
-        Log(tick,"Building the surveyed peacetime perimeter with "+curtain.Count(s=>s.Mapper==110 && !s.KeepPost)+
-            " outer lookouts, "+curtain.Count(s=>s.Mapper==113)+" artillery tower sites and "+
-            curtain.Count(s=>s.Mapper==144 || s.Mapper==145)+" gate sites.");
+        Log(tick,"Building the surveyed peacetime perimeter with "+curtain.Count(s=>s.Mapper==LookoutTowerMapper && !s.KeepPost)+
+            " outer lookouts, "+curtain.Count(s=>s.Mapper==SquareTowerMapper)+" artillery tower sites and "+
+            curtain.Count(s=>IsStoneGateMapper(s.Mapper))+" gate sites.");
     }
 
     private TeamEnclosure ReservedWorkerRing(List<Building> buildings)
@@ -119,7 +125,7 @@ public sealed unsafe partial class Captain
         string layerReason=null;
         if(shared==null || !InnerLayerReady(buildings,out layerReason)) {LayerStatus(tick,shared==null?"keep enclosure not planned":layerReason);return;}
         if(ringStage>=2) {
-            if(hud->resources[4]>=100 && hud->gold>=2000 && shared.LayerFunctional(buildings,Terrain,closedWorkerGates.Keys,out layerReason) &&
+            if(hud->resources[GoodStone]>=100 && hud->gold>=2000 && shared.LayerFunctional(buildings,Terrain,closedWorkerGates.Keys,out layerReason) &&
                 LayerSlots(shared,buildings,2).Count(s=>Terrain(s.X,s.Y).structure_layer==0)<2 && seat==shared.Keeps.Min(k=>k.Owner)) {
                 var section=shared.ManufacturingSection(enemy,buildings,Terrain);
                 if(section!=null) {shared=section;curtain=CurtainWork().Select(LocalSite).ToList();LayerSlots(shared,buildings,2);enclosed=false;if(wallPlanPath!=null)PublishFrontierWall();LayerStatus(tick,"manufacturing section expanded; new contour completion pending");}
@@ -128,10 +134,10 @@ public sealed unsafe partial class Captain
             return;
         }
         if(!shared.IsClosed(buildings,Terrain))return;
-        if(hud->resources[4]<8 && hud->gold<320) return;
+        if(hud->resources[GoodStone]<8 && hud->gold<320) return;
         var allied=AlliedKeeps(buildings,hud).Where(k=>frontierBuilders.Contains(k.Owner)).ToList();
         var cluster=TeamEnclosure.Cluster(home,allied,sharedDistance);
-        var enemyKeep=buildings.Where(b=>b.Type>=40 && b.Type<=44 && Opposes(b.Owner))
+        var enemyKeep=buildings.Where(b=>IsKeep(b.Type) && Opposes(b.Owner))
             .OrderBy(b=>cluster.Min(k=>Math.Max(Math.Abs(k.X-b.X),Math.Abs(k.Y-b.Y)))).ThenBy(b=>b.Owner).FirstOrDefault();
         var ring=cluster.Count==1 && shared==null && reservedOuter!=null ? ReservedWorkerRing(buildings) :
             FrontierWallPlan(cluster,enemyKeep,buildings,shared,outerMargin+8*ringStage,ringStage+1);

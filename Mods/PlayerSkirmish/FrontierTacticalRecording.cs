@@ -50,20 +50,20 @@ public sealed unsafe partial class Captain
             replayClockMap.Add(new[] { step, nativeTick });
     }
 
-    internal void ObserveRecordingStep(int step, E.PlayStateReturnData* hud, Battlefield board)
+    internal void ObserveRecordingStep(int step, E.PlayStateReturnData* hud, Battlefield board, bool finalCensus = false)
     {
         SetRecordingClock(step, hud->game_time);
         if (!recordMatch) return;
         try {
             ObserveReplayEconomy(hud);
-            if (replayWorldPublisher && (lastTacticalTick < 0 || replayNativeTick - lastTacticalTick >= 20)) {
+            if (replayWorldPublisher && (finalCensus || lastTacticalTick < 0 || replayNativeTick - lastTacticalTick >= 20)) {
                 for(int owner=1;owner<=8;owner++) {
                     int mask=0;
                     for(int other=1;other<=8;other++)
                         if(owner!=other && (hud->teams[owner-1]==0 || hud->teams[owner-1]!=hud->teams[other-1]))mask|=1<<other;
                     replayEnemyMasks[owner]=mask;
                 }
-                RecordTactical(board);
+                RecordTactical(board, finalCensus);
             }
         } catch (Exception error) {
             // Recording is observational. Bad data or a full managed buffer must
@@ -106,12 +106,12 @@ public sealed unsafe partial class Captain
             unit.Health, unit.MaxHealth, unit.Elevation };
     }
 
-    private void RecordTactical(Battlefield board)
+    private void RecordTactical(Battlefield board, bool finalCensus)
     {
         int tick = replayNativeTick;
-        var observed = board.Army(true).Where(u => u.Owner >= 1 && u.Owner <= 8 && !(OnlineBuildUp && u.Type != 55)).ToList();
+        var observed = board.Army(true).Where(u => u.Owner >= 1 && u.Owner <= 8 && !(OnlineBuildUp && u.Type != LordChimp)).ToList();
         var chunk = tacticalChunks.LastOrDefault();
-        bool keyframe = chunk == null || tick - chunk.tick >= 1200;
+        bool keyframe = finalCensus || chunk == null || tick - chunk.tick >= 1200;
         bool worldSample = keyframe || lastTacticalTick < 0 || tick / 100 != lastTacticalTick / 100;
         // A coarse spatial index keeps this scan linear in the unit count. Teams
         // use the actual HUD allegiance through the controller's opponent set.

@@ -22,10 +22,10 @@ public sealed unsafe partial class Captain
         foreach(var fort in forts.Where(b=>TeamEnclosure.Tower(b.Type))) {
             int distance=SupportDistance(x,y,fort.X+3,fort.Y+3);
             if(distance<48)risk+=(48-distance)*2;
-            if(distance<65 && foes.Any(u=>u.Type==61 && u.Distance(fort.X+3,fort.Y+3)<=5))risk+=(65-distance)*5;
+            if(distance<65 && foes.Any(u=>u.Type==MountedBallista && u.Distance(fort.X+3,fort.Y+3)<=5))risk+=(65-distance)*5;
         }
         foreach(var unit in foes) {
-            int reach=unit.Type==61 ? 65 : Siege(unit.Type) ? 50 : Ranged(unit.Type) || unit.Type==82 ? 32 : 0;
+            int reach=unit.Type==MountedBallista ? 65 : Siege(unit.Type) ? 50 : Ranged(unit.Type) || unit.Type==BedouinSkirmisher ? 32 : 0;
             if(reach>0)risk+=Math.Max(0,reach-unit.Distance(x,y))*2;
         }
         return risk;
@@ -119,7 +119,7 @@ public sealed unsafe partial class Captain
     private bool GateBridgeWalkable(Building gate,List<Building> sites)
     {
         int dx,dy,x,y;GateOutside(gate,out dx,out dy,out x,out y);
-        var bridges=new HashSet<int>(sites.Where(b=>b.Type==49 && b.Owner==gate.Owner &&
+        var bridges=new HashSet<int>(sites.Where(b=>b.Type==Drawbridge && b.Owner==gate.Owner &&
             SupportDistance(b.X,b.Y,gate.X,gate.Y)<=18).Select(b=>b.Id));
         for(int step=4;step<=14;step++) {
             var tile=gateTerrain(gate.X+3+dx*step,gate.Y+3+dy*step);
@@ -216,7 +216,7 @@ public sealed unsafe partial class Captain
             int px=x+(endX-x)*step/4,py=y+(endY-y)*step/4;
             var tile=gateTerrain(px,py);Building site;
             bool friendly=sites.TryGetValue(tile.structure_layer,out site) && (site.Owner==seat || frontierBuilders.Contains(site.Owner)) &&
-                (TeamEnclosure.Gate(site.Type) || site.Type>=40 && site.Type<=44);
+                (TeamEnclosure.Gate(site.Type) || IsKeep(site.Type));
             if(tile.path_connection_layer<=0 || TeamEnclosure.Wall(tile) || (tile.logic_layer&MoatFlag)!=0 || tile.structure_layer!=0 && !friendly)return false;
         }
         return true;

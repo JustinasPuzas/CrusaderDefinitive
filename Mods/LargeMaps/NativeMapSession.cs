@@ -20,11 +20,11 @@ internal unsafe class NativeMapSession
         TickAt(400,400);
     }
 
-    protected void TickAt(int mouseX,int mouseY)
+    protected void TickAt(int mouseX,int mouseY,int cameraX=400,int cameraY=400)
     {
         fixed (short* t = tiles) fixed (byte* r = radar, s = state, c = chores) fixed (int* units = selected)
             E.DLL_RunTick(t,r,false,mouseX,mouseY,false,false,false,s,false,false,false,false,false,false,false,false,
-                0,0,32,32,128,128,1,1,false,false,400,400,c,units,false,-1,-1,0,32,0,32);
+                0,0,32,32,128,128,1,1,false,false,cameraX,cameraY,c,units,false,-1,-1,0,32,0,32);
 #if WIDE_PLAY
         if(Link!=null) {
             fixed(byte* data=state) Link.Exchange(chores,((E.PlayStateReturnData*)data)->game_time);

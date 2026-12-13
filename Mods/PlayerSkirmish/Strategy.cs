@@ -6,21 +6,19 @@ using E = EngineInterface;
 
 public sealed unsafe partial class Captain
 {
-    private const int Bow=70, Sling=72, Assassin=73, Horse=74, Sword=75;
     private static readonly int[] mercTypes = {Sling,Bow,Horse,Assassin,Sword};
     private readonly int[] ownMix = new int[5];
     private int threatCount, rangedEnemies, heavyEnemies, siegeEngines, enemyCount;
     private Soldier enemyLord;
     private int nextGarrison, nextAssault, nextTowerWatch;
     private readonly HashSet<uint> towerWatch=new HashSet<uint>();
-    private const int Sapper=(int)Enums.eChimps.CHIMP_TYPE_BEDOUIN_SAPPER;
     private const int WallFlag=1 << 8, MoatFlag=1 << 30;
     private int assaultSeat, firstBarrierDistance, nextCharge;
     private bool committed;
     private readonly HashSet<uint> charging=new HashSet<uint>();
-    private static bool Siege(int type) { return type==39 || type==40 || type==58 || type==59 || type==61 || type==77; }
-    private static bool Ranged(int type) { return type==22 || type==23 || type==Bow || type==Sling || type==Horse; }
-    private static bool Armored(int type) { return type==25 || type==27 || type==28 || type==75 || type==78; }
+    private static bool Siege(int type) { return type==FieldCatapult || type==FieldTrebuchet || type==SiegeTowerUnit || type==BatteringRam || type==MountedBallista || type==FireBallista; }
+    private static bool Ranged(int type) { return type==Archer || type==Crossbowman || type==Bow || type==Sling || type==Horse; }
+    private static bool Armored(int type) { return type==Pikeman || type==Swordsman || type==Knight || type==Sword || type==CamelLancer; }
     private string Phase(int tick) { return tick<3500 ? "opening" : tick<16000 ? "midgame" : "late"; }
 
     private void ReadArmies(List<Soldier> troops)
@@ -45,21 +43,21 @@ public sealed unsafe partial class Captain
     {
         if(frontierName!=null) { RecruitFrontier(tick,hud); return; }
         if(openStart && shared==null && frontierName==null) {
-            if(Count(counts,8)>0 && hud->peasants_available_for_troops>0 && hud->gold>=60) playerOrders.Recruit((Enums.eChimps)Assassin, 1);
+            if(Count(counts,MercenaryPost)>0 && hud->peasants_available_for_troops>0 && hud->gold>=60) playerOrders.Recruit((Enums.eChimps)Assassin, 1);
             return;
         }
         if(hud->peasants_available_for_troops<(tick<5000 && frontierName==null ? 6 : 1)) return;
         int reserve=tick<6000 ? 450 : hud->total_food<15 ? 75 : 20;
-        if(specialty==FrontierLords.Specialty.Armour && Count(counts,9)>0 && hud->gold>35 &&
-            hud->resources[20]>0 && hud->resources[24]>0 && tick%100==0) {
+        if(specialty==FrontierLords.Specialty.Armour && Count(counts,StoneBarracks)>0 && hud->gold>35 &&
+            hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 && tick%100==0) {
             playerOrders.Recruit(Enums.eChimps.CHIMP_TYPE_PIKEMAN,1);
             return;
         }
-        if(StockCrossbows && Count(counts,9)>0 && hud->resources[18]>0 && hud->resources[23]>0 && hud->gold>30 && tick%40!=0) {
+        if(StockCrossbows && Count(counts,StoneBarracks)>0 && hud->resources[GoodCrossbows]>0 && hud->resources[GoodLeatherArmour]>0 && hud->gold>30 && tick%40!=0) {
             playerOrders.Recruit(Enums.eChimps.CHIMP_TYPE_XBOWMAN, 1);
             return;
         }
-        if(Count(counts,8)==0) return;
+        if(Count(counts,MercenaryPost)==0) return;
         int available=hud->gold-reserve;
         if(available<12) return;
         int guard=peaceMinutes>0 ? Math.Min(48,12+threatCount) : Math.Min(34,8+threatCount);
@@ -78,7 +76,7 @@ public sealed unsafe partial class Captain
             playerOrders.Recruit((Enums.eChimps)Bow,1);
             return;
         }
-        if(available<60 || Count(counts,108)==0) return;
+        if(available<60 || Count(counts,BedouinStockade)==0) return;
         if((focus=="mobile" || specialty==FrontierLords.Specialty.Cavalry || frontierName!=null && siegeEngines>=2) && ownMix[2]<(specialty==FrontierLords.Specialty.Cavalry?14:3) && available>=160 && tick%100==0)
             playerOrders.Recruit((Enums.eChimps)Horse, 1);
         else if(focus=="ranged" && ownMix[1]<4 && available>=150 && tick%100==0)
@@ -92,14 +90,14 @@ public sealed unsafe partial class Captain
         if(shared==null || tick<nextTowerWatch) return false;
         nextTowerWatch=tick+200;
         towerWatch.Clear();
-        var ranged=ours.Where(u=>u.Type==22 || u.Type==23 || u.Type==Bow || u.Type==Sling)
+        var ranged=ours.Where(u=>u.Type==Archer || u.Type==Crossbowman || u.Type==Bow || u.Type==Sling)
             .OrderBy(u=>u.Distance(home.X+3,home.Y+3)).ThenBy(u=>u.Serial).ToList();
         // Four nearest shooters stay with the lord. Only the surplus can be posted.
         var relief=ranged.Skip(4).ToList();
         if(relief.Count==0) return false;
         var posts=from tower in buildings where tower.Owner==seat && TeamEnclosure.Tower(tower.Type)
-            && curtain.Any(s=>s.Mapper==110 && Math.Abs(s.X-tower.X)<=3 && Math.Abs(s.Y-tower.Y)<=3)
-            let pressure=foes.Count(u=>u.Distance(tower.X+1,tower.Y+1)<=28 && u.Type!=30 && u.Type!=31 && u.Type!=32)
+            && curtain.Any(s=>s.Mapper==LookoutTowerMapper && Math.Abs(s.X-tower.X)<=3 && Math.Abs(s.Y-tower.Y)<=3)
+            let pressure=foes.Count(u=>u.Distance(tower.X+1,tower.Y+1)<=28 && u.Type!=Engineer && u.Type!=Miner1 && u.Type!=Miner2)
             orderby pressure descending,tower.Id select new {tower,pressure};
         bool sent=false;
         foreach(var post in posts) {
@@ -169,7 +167,7 @@ public sealed unsafe partial class Captain
         }
         if(enemyLord==null) return;
         if(tick>=nextGarrison) {
-            var guards=ours.Where(u=>(u.Type==Sling || u.Type==Bow || u.Type==22 || u.Type==23) &&
+            var guards=ours.Where(u=>(u.Type==Sling || u.Type==Bow || u.Type==Archer || u.Type==Crossbowman) &&
                 !towerWatch.Contains(u.Serial) && u.Distance(home.X+3,home.Y+3)>5).ToList();
             if(guards.Count>=4) {
                 Order(tick,"Keep garrison",guards,home.X+3,home.Y+3,new int[0]);
@@ -182,14 +180,14 @@ public sealed unsafe partial class Captain
         if(assaultSeat!=enemy.Owner) {
             assaultSeat=enemy.Owner; firstBarrierDistance=0; committed=false; charging.Clear();
         }
-        var force=ours.Where(u=>u.Type==Sapper || u.Type==Assassin || u.Type==24 || u.Type==85 || frontierName!=null && u.Type==25).Take(500).ToList();
+        var force=ours.Where(u=>u.Type==Sapper || u.Type==Assassin || u.Type==Spearman || u.Type==BedouinDemolisher || frontierName!=null && u.Type==Pikeman).Take(500).ToList();
         int threshold=posture=="assault" ? 36 : posture=="fortify" && threatCount>=8 ? 46 : 42;
         if(peaceEndTick>0 && opponents.Count>1) threshold=78;
         if(frontierMilestone=="muster") threshold=Math.Max(96,threshold);
         if(force.Count==0 || (!committed && force.Count<threshold)) { Riders(tick,ours,foes); return; }
         committed=true;
         InviteSiege(tick,enemy.Owner,keeps,hud);
-        var gate=buildings.Where(b=>b.Owner==enemy.Owner && ((b.Type>=45 && b.Type<=48)||(b.Type>=127 && b.Type<=134)))
+        var gate=buildings.Where(b=>b.Owner==enemy.Owner && TeamEnclosure.Gate(b.Type))
             .OrderBy(b=>Math.Abs(b.X-home.X)+Math.Abs(b.Y-home.Y)).FirstOrDefault();
         bool atKeep=peaceMinutes>0 ? force.Count(u=>u.Distance(enemyLord.X,enemyLord.Y)<8)>=4
             : force.Any(u=>u.Distance(enemyLord.X,enemyLord.Y)<12);

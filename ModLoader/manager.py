@@ -51,8 +51,10 @@ VERIFIED_STOCK_CONTROLLER_HASHES = {
         "7b217a273dff092e54ed5c3669d60e744aab06d629b5ef3b8547f1df52e5e753",  # CRLF
     }),
     "replay.html": frozenset({
-        "b00b80fd0a5012d21faa6a805a77c7f444637b48f091e0c40046f86ea349ede3",  # LF
-        "bca080717cb647e56922de1508054cc0bbd0446dc5fba932d078bc0cbff9426e",  # CRLF
+        "b00b80fd0a5012d21faa6a805a77c7f444637b48f091e0c40046f86ea349ede3",  # prior LF
+        "bca080717cb647e56922de1508054cc0bbd0446dc5fba932d078bc0cbff9426e",  # prior CRLF
+        "7aeaae1bb87e24e81dbd068ef7cb830e4a1e275513ac613c84302378d25f3511",  # replay-theater LF
+        "e3d9c478764bc964886f1c934a25f5e992ae5cfaf7dc8e49fba5a5405600863d",  # replay-theater CRLF
     }),
 }
 # Independently verified immutable PE/CLI normalized release output digests for
@@ -64,11 +66,13 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "eb227a944cccdcaeba0325e180551be4d8ca40a2d9b86ea3785251b602f9c28e",  # prior 2.8.2 release
         "53ac8207f66704e78ef93e4544754731f1018b44caa2fa6c115c999a0b7cc345",  # authenticated-lobby release
         "fdd0837e023093b1059fe7bc482b622fbba1370d4e002251fe8acff1383551ae",  # combined copper/adviser release
+        "1b074c41848783af3c93355702b3e7953597c7ef254eb75ea1208d0ea7813410",  # replay-theater/snapshots/player-skirmish release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
         "affb6850e7c909e154df019a8625b37bf9bdaee6f30a747d085a074a04eb3bd6",  # authenticated-lobby release
         "4f728a3d6999fbccdcfd446049bb5e37ae9966f8be87272af534e16659e31700",  # combined copper/adviser release
+        "086647efcb4122f32fe3d074b27fa8d3f589e44c7dbf5d9a3ab17414821caa0b",  # replay-theater/snapshots/player-skirmish release
     }),
 }
 

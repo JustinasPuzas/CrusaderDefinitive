@@ -21,12 +21,12 @@ public sealed unsafe partial class Captain
     // native firing ranges. Elevated shooters receive an additional margin.
     private static int RiderReach(Soldier unit)
     {
-        int reach=unit.Type==61 ? 65 : unit.Type==39 || unit.Type==40 || unit.Type==77 ? 50 :
-            unit.Type==76 ? 12 : unit.Type==81 || unit.Type==82 || Ranged(unit.Type) ? 32 : 0;
+        int reach=unit.Type==MountedBallista ? 65 : unit.Type==FieldCatapult || unit.Type==FieldTrebuchet || unit.Type==FireBallista ? 50 :
+            unit.Type==SupportFire ? 12 : unit.Type==BedouinAmbusher || unit.Type==BedouinSkirmisher || Ranged(unit.Type) ? 32 : 0;
         return reach==0 ? 0 : reach+(unit.Elevation>0 ? 12 : 0);
     }
     private static bool RiderMelee(Soldier unit)
-    {return RiderReach(unit)==0 && (SupportFighter(unit) && unit.Type!=79 || unit.Type==55);}
+    {return RiderReach(unit)==0 && (SupportFighter(unit) && unit.Type!=BedouinHealer || unit.Type==LordChimp);}
     private static double RiderHealth(Soldier unit)
     {return unit.MaxHealth==0 ? 1 : Math.Min(1,(double)unit.Health/unit.MaxHealth);}
 
@@ -87,11 +87,11 @@ public sealed unsafe partial class Captain
         foreach(var foe in threats) {
             int d=foe.Distance(x,y),reach=RiderReach(foe);
             if(RiderMelee(foe)) {
-                int buffer=foe.Type==28 || foe.Type==78 || foe.Type==83 ? 18 : 14;
+                int buffer=foe.Type==Knight || foe.Type==CamelLancer || foe.Type==BedouinHeavyCamel ? 18 : 14;
                 int close=Math.Max(0,buffer-d);
                 risk+=close*close*12;
             } else if(reach>0) {
-                int weight=foe.Type==61 || foe.Type==77 ? 12 : foe.Type==39 || foe.Type==40 ? 2 : 6;
+                int weight=foe.Type==MountedBallista || foe.Type==FireBallista ? 12 : foe.Type==FieldCatapult || foe.Type==FieldTrebuchet ? 2 : 6;
                 risk+=Math.Max(0,reach-d)*weight;
             }
         }
@@ -103,7 +103,7 @@ public sealed unsafe partial class Captain
         // Reserves contribute cover at their actual positions; they receive no
         // cavalry order. Engineers, siege pieces and shields are not a reserve.
         return Math.Min(12,friends.Where(u=>!squad.Contains(u.Serial) && FieldSoldier(u) &&
-            u.Type!=79 && u.Distance(x,y)<=16).Sum(u=>RiderHealth(u)*(u.Type==25 || u.Type==23 ? 2 : 1)));
+            u.Type!=BedouinHealer && u.Distance(x,y)<=16).Sum(u=>RiderHealth(u)*(u.Type==Pikeman || u.Type==Crossbowman ? 2 : 1)));
     }
 
     private E.LogicDebugInfo RiderTile(int x,int y,Dictionary<int,E.LogicDebugInfo> cache)
@@ -154,7 +154,7 @@ public sealed unsafe partial class Captain
         else if(target!=null)score-=Math.Abs(target.Distance(x,y)-20)*12;
         if(home!=null)score-=Math.Max(0,SupportDistance(x,y,home.X,home.Y)-110)*4;
         // Do not pull pursuing melee through the protected train and its crews.
-        if(gap<18 && friends.Any(u=>(u.Type==30 || u.Type==31 || u.Type==32 || u.Type==60 || Siege(u.Type)) &&
+        if(gap<18 && friends.Any(u=>(IsNonCombatSupportUnit(u.Type) || Siege(u.Type)) &&
             u.Distance(x,y)<=8))score-=400;
         return score;
     }
@@ -182,9 +182,9 @@ public sealed unsafe partial class Captain
             surveyed.UnionWith(serials);
             int gap=squad.Min(u=>RiderGap(u.X,u.Y,local));
             bool contact=local.Any(f=>squad.Any(u=>f.Distance(u.X,u.Y)<=
-                (RiderMelee(f) ? f.Type==28 || f.Type==78 || f.Type==83 ? 14 : 10 : SupportFighter(f) ? 5 : 0)));
+                (RiderMelee(f) ? f.Type==Knight || f.Type==CamelLancer || f.Type==BedouinHeavyCamel ? 14 : 10 : SupportFighter(f) ? 5 : 0)));
             double fire=local.Where(u=>RiderReach(u)>0 && u.Distance(lead.X,lead.Y)<RiderReach(u))
-                .Sum(u=>RiderHealth(u)*(u.Type==61 || u.Type==77 ? 3 : 1));
+                .Sum(u=>RiderHealth(u)*(u.Type==MountedBallista || u.Type==FireBallista ? 3 : 1));
             double strength=squad.Sum(u=>RiderHealth(u))+RiderCover(lead.X,lead.Y,friends,serials);
             bool retreat=contact || fire>strength*1.2 || fire>0 && squad.Average(u=>RiderHealth(u))<0.55;
             if(emergencyOnly && !retreat)continue;

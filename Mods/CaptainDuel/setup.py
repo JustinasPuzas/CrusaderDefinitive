@@ -34,7 +34,7 @@ PACKAGE_VERSION = re.search(r'const string PackageVersion = "([0-9]+\.[0-9]+\.[0
 PLUGIN_VERSION = PACKAGE_VERSION + ".0"
 
 
-def build(data, files, stage):
+def build(data, files, stage, *, compile_command=None, lockstep=False):
     fw = framework_dir()
     managed = data / "Managed"
     core = stage / "refs"
@@ -54,11 +54,16 @@ def build(data, files, stage):
     ]:
         output = stage / name
         command = [str(fw / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/optimize+", "/platform:x64", "/out:" + str(output)]
-        with hidden_stdio(encoding="utf-8") as stdio:
-            subprocess.run(command + options + ["/r:" + str(r) for r in refs] +
-                           [str(s) for s in sources + [HERE / "DuelWire.cs", HERE / "DuelState.cs", HERE / "TeamMatch.cs",
-                                                       HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"]],
-                           check=True, creationflags=NO_WINDOW, **stdio)
+        if lockstep and name == "CaptainPeer.exe":
+            command.append("/define:HEADLESS_LOCKSTEP")
+        command += options + ["/r:" + str(r) for r in refs]
+        command.extend(str(s) for s in sources + [HERE / "DuelWire.cs", HERE / "DuelState.cs", HERE / "TeamMatch.cs",
+                                                  HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"])
+        if compile_command is not None:
+            compile_command(command)
+        else:
+            with hidden_stdio(encoding="utf-8") as stdio:
+                subprocess.run(command, check=True, creationflags=NO_WINDOW, **stdio)
         files["game", (PLUGIN / name).as_posix()] = output.read_bytes()
     files["game", (PLUGIN / "adviser.py").as_posix()] = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
     viewer = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()

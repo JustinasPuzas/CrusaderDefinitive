@@ -85,6 +85,7 @@ For this DLL build the packed coordinate builder starts at RVA 0x4bc10, the terr
 ### 1600 native relocation experiment
 
 Run `py -3 -B Mods/LargeMaps/probe.py --relocated` on the supported Windows build.
+The probe requires a writable `D:` drive for temporary files and cached builds.
 This starts a disposable native editor process. It verifies distant grass clicks and
 unchanged neighbors through the game's mapper and tick, places six owned keeps,
 and checks that four archer stamps turn into live units. The in-game F8 plugin

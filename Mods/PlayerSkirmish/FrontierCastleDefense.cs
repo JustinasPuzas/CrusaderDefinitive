@@ -25,19 +25,19 @@ public sealed unsafe partial class Captain
 
     private static double CastleUnitStrength(Soldier unit)
     {
-        double value=unit.Type==23 ? 3.5 : unit.Type==27 || unit.Type==28 || unit.Type==75 || unit.Type==80 || unit.Type==83 ? 4 :
-            unit.Type==25 || unit.Type==74 || unit.Type==78 ? 3 : Siege(unit.Type) ? 4 :
-            unit.Type==70 || unit.Type==73 || unit.Type==82 ? 2 : unit.Type==72 ? 0.6 :
+        double value=unit.Type==Crossbowman ? 3.5 : unit.Type==Swordsman || unit.Type==Knight || unit.Type==Sword || unit.Type==BedouinEunuch || unit.Type==BedouinHeavyCamel ? 4 :
+            unit.Type==Pikeman || unit.Type==Horse || unit.Type==CamelLancer ? 3 : Siege(unit.Type) ? 4 :
+            unit.Type==Bow || unit.Type==Assassin || unit.Type==BedouinSkirmisher ? 2 : unit.Type==Sling ? 0.6 :
             FieldSoldier(unit) ? 1.3 : 0;
         double health=unit.MaxHealth==0 ? 1 : Math.Min(1,(double)unit.Health/unit.MaxHealth);
         return value*(0.25+0.75*health);
     }
 
     private static bool CastleShooter(Soldier unit)
-    {return GuardArcher(unit) || unit.Type==82;}
+    {return GuardArcher(unit) || unit.Type==BedouinSkirmisher;}
 
     private static bool CastleMobile(Soldier unit)
-    {return unit.Type==Horse || unit.Type==78 || unit.Type==28 || unit.Type==83 || unit.Type==82 || unit.Type==Bow;}
+    {return unit.Type==Horse || unit.Type==CamelLancer || unit.Type==Knight || unit.Type==BedouinHeavyCamel || unit.Type==BedouinSkirmisher || unit.Type==Bow;}
 
     private bool CastleOwnFort(Building site)
     {return site.Owner==seat && (TeamEnclosure.Tower(site.Type) || TeamEnclosure.Gate(site.Type));}
@@ -48,7 +48,7 @@ public sealed unsafe partial class Captain
         var access=frontierEarlyPost==null ? curtain : frontierEarlyPost.Concat(curtain);
         if(firstCurtain!=null)access=access.Concat(firstCurtain);
         if(resourceCurtain!=null)access=access.Concat(resourceCurtain);
-        return access.Any(s=>s.Mapper==27 && Math.Abs(s.X-tower.X)<=12 && Math.Abs(s.Y-tower.Y)<=12 &&
+        return access.Any(s=>s.Mapper==StairMapper && Math.Abs(s.X-tower.X)<=12 && Math.Abs(s.Y-tower.Y)<=12 &&
             TeamEnclosure.Stair(castleTerrain(s.X,s.Y)));
     }
 
@@ -146,7 +146,7 @@ public sealed unsafe partial class Captain
     {
         // Stationary archer and crossbow trials hit at 47 tiles along a clear axis.
         // Keep mobile defenders on a shorter leash so a target click does not draw them out.
-        bool tower=posted!=null && posted.Contains(shooter.Serial) && (shooter.Type==22 || shooter.Type==23);
+        bool tower=posted!=null && posted.Contains(shooter.Serial) && (shooter.Type==Archer || shooter.Type==Crossbowman);
         int dx=shooter.X-target.X,dy=shooter.Y-target.Y;
         return tower ? dx*dx+dy*dy<=47*47 : shooter.Distance(target.X,target.Y)<=23;
     }
@@ -154,7 +154,7 @@ public sealed unsafe partial class Captain
     private static Soldier CastleFireTarget(List<Soldier> shooters,List<Soldier> incoming,HashSet<uint> posted=null)
     {
         return incoming.Where(u=>shooters.Count(s=>CastleCanFocus(s,u,posted))>=3)
-            .OrderByDescending(u=>u.Type==39).ThenByDescending(u=>Siege(u.Type))
+            .OrderByDescending(u=>u.Type==FieldCatapult).ThenByDescending(u=>Siege(u.Type))
             .ThenBy(u=>u.Health).ThenBy(u=>u.Serial).FirstOrDefault();
     }
 
@@ -185,7 +185,7 @@ public sealed unsafe partial class Captain
             int arrived=post==null ? 0 : men.Count(u=>castleTerrain(u.X,u.Y).structure_layer==post.Id);
             int distance=post==null ? 9999 : men.Sum(u=>u.Distance(post.X+1,post.Y+1));
             if(arrived>=Math.Max(1,(2*men.Count+2)/3) || men.Count==0) {
-                if(arrived>0)Log(tick,arrived+(arrived==1?" shooter reached ":" shooters reached ")+(post.Type==74?"the lookout":"the firing tower")+" at "+post.X+","+post.Y+".");
+                if(arrived>0)Log(tick,arrived+(arrived==1?" shooter reached ":" shooters reached ")+(post.Type==LookoutTower?"the lookout":"the firing tower")+" at "+post.X+","+post.Y+".");
                 castlePosting.Clear();
             }
             else if(tick-castlePostTick>=1800) {
@@ -201,20 +201,20 @@ public sealed unsafe partial class Captain
         if(castlePosting.Count>0 || tick<castleNextPost)return false;
         castleNextPost=tick+650;
         var shooters=ours.Where(u=>CastleShooter(u) && !castleFlank.Contains(u.Serial))
-            .OrderByDescending(u=>u.Type==23).ThenBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).ToList();
+            .OrderByDescending(u=>u.Type==Crossbowman).ThenBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).ToList();
         int keepReserve=prepareLookouts ? Math.Max(2,shooters.Count/3) : Math.Max(6,shooters.Count/3);
         if(shooters.Count<keepReserve+(prepareLookouts?1:3))return false;
-        var outerPosts=curtain==null ? new List<Site>() : curtain.Where(p=>p.Mapper==110 && !p.KeepPost).ToList();
+        var outerPosts=curtain==null ? new List<Site>() : curtain.Where(p=>p.Mapper==LookoutTowerMapper && !p.KeepPost).ToList();
         var towers=forts.Where(b=>TeamEnclosure.Tower(b.Type) && CastleHasStairs(b))
             .Where(b=>!castleRejectedPosts.ContainsKey(b.Id) || castleRejectedPosts[b.Id]<=tick)
             .OrderByDescending(b=>threats.Count(u=>u.Distance(b.X,b.Y)<35))
-            .ThenByDescending(b=>b.Type==74 && outerPosts.Any(p=>SupportDistance(p.X,p.Y,b.X,b.Y)<=3))
-            .ThenByDescending(b=>b.Type==(int)Enums.eStructs.STRUCT_TOWER1)
+            .ThenByDescending(b=>b.Type==LookoutTower && outerPosts.Any(p=>SupportDistance(p.X,p.Y,b.X,b.Y)<=3))
+            .ThenByDescending(b=>b.Type==LookoutTower)
             .ThenByDescending(b=>castleTerrain(b.X+1,b.Y+1).height_layer).ThenBy(b=>b.Id);
         foreach(var tower in towers) {
             int stationed=shooters.Count(u=>castleTerrain(u.X,u.Y).structure_layer==tower.Id);
             int groupSize=Math.Max(5,(shooters.Count-keepReserve)/Math.Max(1,forts.Count(b=>TeamEnclosure.Tower(b.Type))));
-            int desired=Math.Min(tower.Type==(int)Enums.eStructs.STRUCT_TOWER1 ? 5 : 18,groupSize);
+            int desired=Math.Min(tower.Type==LookoutTower ? 5 : 18,groupSize);
             var onGround=shooters.Where(u=>!CastleOnTower(u,forts)).ToList();
             var men=onGround.Take(Math.Max(0,onGround.Count-keepReserve)).Take(Math.Max(0,desired-stationed)).ToList();
             if(men.Count<(prepareLookouts?1:3))continue;
@@ -289,8 +289,8 @@ public sealed unsafe partial class Captain
 
     private static double CastleScreenStrength(IEnumerable<Soldier> screen,List<Soldier> flank)
     {
-        bool mounted=flank.Count(u=>u.Type==Horse || u.Type==78 || u.Type==28 || u.Type==83)*2>=flank.Count;
-        return screen.Sum(u=>CastleUnitStrength(u)*(mounted && u.Type==25?1.75:1));
+        bool mounted=flank.Count(u=>u.Type==Horse || u.Type==CamelLancer || u.Type==Knight || u.Type==BedouinHeavyCamel)*2>=flank.Count;
+        return screen.Sum(u=>CastleUnitStrength(u)*(mounted && u.Type==Pikeman?1.75:1));
     }
 
     private bool CastleFlankPoint(Soldier target,List<Soldier> foes,out int x,out int y,out int approachX,out int approachY)

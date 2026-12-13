@@ -28,8 +28,8 @@ public sealed unsafe partial class Captain
         new[]{1,5}, new[]{1,9}, new[]{5,1}, new[]{5,5}, new[]{5,9}, new[]{9,1}, new[]{9,5}, new[]{9,9}
     };
 
-    private bool CopperOrchardPlacement(int type) { return frontierName == "The Copper Rider" && type == 32; }
-    private bool CopperInnPlacement(int type) { return frontierName == "The Copper Rider" && type == 22; }
+    private bool CopperOrchardPlacement(int type) { return frontierName == "The Copper Rider" && type == Orchard; }
+    private bool CopperInnPlacement(int type) { return frontierName == "The Copper Rider" && type == Inn; }
 
     private static int EstateCell(int x,int y) { return x * GameWorld.NativeWidth + y; }
 
@@ -119,7 +119,7 @@ public sealed unsafe partial class Captain
     {
         x=y=distance=0;
         if(keep==null)return false;
-        var granaries=own.Where(b=>b.Type==19).ToList();
+        var granaries=own.Where(b=>b.Type==Granary).ToList();
         if(granaries.Count==0)return false;
         var tiles=new Dictionary<int,E.LogicDebugInfo>();
         Func<int,int,E.LogicDebugInfo> read=(px,py)=>{
@@ -191,7 +191,7 @@ public sealed unsafe partial class Captain
         var closed=new HashSet<int>(closedGates ?? Enumerable.Empty<int>());
         openGates=new HashSet<int>(world.Where(b=>b.Owner==keep.Owner && TeamEnclosure.Gate(b.Type) &&
             !closed.Contains(b.Id)).Select(b=>b.Id));
-        camps=new HashSet<int>(world.Where(b=>b.Owner==keep.Owner && b.Type==55 &&
+        camps=new HashSet<int>(world.Where(b=>b.Owner==keep.Owner && b.Type==Campground &&
             SupportDistance(b.X,b.Y,keep.X+3,keep.Y+3)<=12).Select(b=>b.Id));
     }
 
@@ -311,7 +311,7 @@ public sealed unsafe partial class Captain
             for(int py=Math.Max(0,keep.Y-2);py<=Math.Min(GameWorld.NativeWidth-1,keep.Y+12);py++)
                 if(read(px,py).structure_layer==keep.Id)body.Add(EstateCell(px,py));
         if(body.Count==0)return component;
-        var entries=new HashSet<int>(world.Where(b=>b.Owner==keep.Owner && b.Type>=71 && b.Type<=73 &&
+        var entries=new HashSet<int>(world.Where(b=>b.Owner==keep.Owner && IsKeepDoor(b.Type) &&
             SupportDistance(b.X,b.Y,keep.X+3,keep.Y+3)<=10).Select(b=>b.Id));
         var attachedEntries=new HashSet<int>();
         foreach(int cell in body) {
@@ -628,12 +628,12 @@ public sealed unsafe partial class Captain
 
     private bool TryTimberImport(int tick, E.PlayStateReturnData* hud)
     {
-        if (frontierName==null || hud->game_time<2400 || Count(counts,3)>0 || estateTimberTrees==null ||
-            estateTimberTrees.Count>0 || Count(counts,26)==0 || Count(counts,19)==0 ||
+        if (frontierName==null || hud->game_time<2400 || Count(counts,Woodcutter)>0 || estateTimberTrees==null ||
+            estateTimberTrees.Count>0 || Count(counts,Market)==0 || Count(counts,Granary)==0 ||
             hud->total_food<Math.Max(25,hud->population) || FrontierTimberServed(hud)) return false;
 
         var good=Enums.Goods.STORED_WOOD_PLANKS;
-        int stock=hud->resources[(int)good], pads=Count(counts,10);
+        int stock=hud->resources[(int)good], pads=Count(counts,Stockpile);
         int price=hud->trade_buy_costs[(int)good], amount=hud->trade_buy_amounts[(int)good];
         int availableGold = frontierName == "The Copper Rider" ? hud->gold - PendingGoldDebits(hud->game_time) : hud->gold;
         if (!timberImport.MayRequest(hud->game_time,lastWoodBuy,stock,pads,availableGold,
@@ -649,10 +649,10 @@ public sealed unsafe partial class Captain
 
     private void ObserveProvisionPurchase(int good, int clock)
     {
-        if (good == (int)Enums.Goods.STORED_WOOD_PLANKS) {
+        if (good == GoodWood) {
             previousWoodBuy = lastWoodBuy;
             lastWoodBuy = clock;
-        } else if (good >= 10 && good <= 13) {
+        } else if (Food(good)) {
             previousFoodBuy = lastFoodBuy;
             lastFoodBuy = clock;
         }
@@ -691,7 +691,7 @@ public sealed unsafe partial class Captain
     private bool FrontierTimberServed(E.PlayStateReturnData* hud)
     {
         return TimberSupplyServed(workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),
-            Count(counts,26)>0,hud->game_time,previousWoodBuy,lastWoodBuy,hud->gold,hud->resources[2]);
+            Count(counts,Market)>0,hud->game_time,previousWoodBuy,lastWoodBuy,hud->gold,hud->resources[GoodWood]);
     }
 
     private static bool TimberSupplyServed(bool timberStaffed,bool delivered,bool stalled,bool hasMarket,
@@ -705,7 +705,7 @@ public sealed unsafe partial class Captain
     private bool FrontierFoodServed(E.PlayStateReturnData* hud)
     {
         return FoodSupplyServed(frontierName,workforce.FoodStaffed,foodOutput.Delivered,foodOutput.Stalled(hud->game_time),
-            Count(counts,26)>0 && Count(counts,19)>0,hud->game_time,previousFoodBuy,lastFoodBuy,
+            Count(counts,Market)>0 && Count(counts,Granary)>0,hud->game_time,previousFoodBuy,lastFoodBuy,
             hud->gold,hud->total_food,hud->population);
     }
 
@@ -732,11 +732,11 @@ public sealed unsafe partial class Captain
         EstateRetry retry;
         if (settlementRequests.ContainsKey(plan.Type) ||
             estateRetries.TryGetValue(plan.Type,out retry) && !retry.Ready(hud->game_time)) return false;
-        if (plan.Type == Hovel || plan.Type == 19 || plan.Type == 26) return true;
-        if (plan.Type == 10) return Count(counts,10)==0 || FrontierCoreReady(hud);
+        if (plan.Type == Hovel || plan.Type == Granary || plan.Type == Market) return true;
+        if (plan.Type == Stockpile) return Count(counts,Stockpile)==0 || FrontierCoreReady(hud);
         if (workforce.FirstFoodOrTimber(plan.Type))
-            return Count(counts,plan.Type)==0 && (plan.Type == 3 ? Count(counts,10)>0 : Count(counts,19)>0);
-        if (closeWorkforceThreat >= 7 && (plan.Type == 8 || plan.Type == 9 || plan.Type == 108) &&
+            return Count(counts,plan.Type)==0 && (plan.Type == Woodcutter ? Count(counts,Stockpile)>0 : Count(counts,Granary)>0);
+        if (closeWorkforceThreat >= 7 && (plan.Type == MercenaryPost || plan.Type == StoneBarracks || plan.Type == BedouinStockade) &&
             Count(counts,plan.Type) == 0) return true;
         return FrontierCoreReady(hud);
     }
@@ -761,7 +761,7 @@ public sealed unsafe partial class Captain
     private static bool WithinKeepEstate(Building keep,IList<Building> buildings,int x,int y)
     {
         int distance=SupportDistance(keep.X,keep.Y,x,y);
-        return !buildings.Any(b=>b.Owner!=keep.Owner && b.Type>=40 && b.Type<=44 &&
+        return !buildings.Any(b=>b.Owner!=keep.Owner && IsKeep(b.Type) &&
             SupportDistance(b.X,b.Y,x,y)<distance);
     }
 
@@ -773,24 +773,24 @@ public sealed unsafe partial class Captain
         if (!WithinKeepEstate(home,buildings,x,y)) return false;
 
         why = "no matching local resource";
-        if ((plan.Type == 32 || plan.Type == 33 || plan.Type == 30) && ground.town_oasis<=0) return false;
-        if (plan.Type==5 && ground.town_iron<=0 || plan.Type==20 && ground.town_stone_value<=0) return false;
-        if (plan.Type==3 && !EstateTimberNearby(x,y)) return false;
+        if ((plan.Type == Orchard || plan.Type == DairyFarm || plan.Type == WheatFarm) && ground.town_oasis<=0) return false;
+        if (plan.Type==IronMine && ground.town_iron<=0 || plan.Type==Quarry && ground.town_stone_value<=0) return false;
+        if (plan.Type==Woodcutter && !EstateTimberNearby(x,y)) return false;
 
-        int serviceType = WorkforceBudget.Food(plan.Type) ? 19 :
-            plan.Type==3 || plan.Type==4 || plan.Type==5 || plan.Type==20 ? 10 : 0;
+        int serviceType = WorkforceBudget.Food(plan.Type) ? Granary :
+            plan.Type==Woodcutter || plan.Type==OxTether || plan.Type==IronMine || plan.Type==Quarry ? Stockpile : 0;
         var store = own.Where(b=>b.Type==serviceType).OrderBy(b=>SupportDistance(x,y,b.X,b.Y)).FirstOrDefault();
         Building destination = store ?? home;
-        why = "no dry approach toward the "+(store==null ? "keep" : serviceType==19 ? "granary" : "stockpile");
+        why = "no dry approach toward the "+(store==null ? "keep" : serviceType==Granary ? "granary" : "stockpile");
         if (TeamEnclosure.Wall(ground) || (ground.logic_layer&MoatFlag)!=0 ||
             !EstateApproach(x,y,destination.X,destination.Y)) return false;
 
         why = "keep distance "+distance+", "+(store==null ? "keep approach" :
-            (serviceType==19 ? "granary" : "stockpile")+" "+store.Id+" at distance "+
+            (serviceType==Granary ? "granary" : "stockpile")+" "+store.Id+" at distance "+
             SupportDistance(x,y,store.X,store.Y))+
-            (plan.Type==3 ? ", standing timber nearby" : plan.Type==7 ? ", local deer "+localDeer :
-             plan.Type==5 || plan.Type==20 ? ", mineral deposit" :
-             plan.Type==32 || plan.Type==33 || plan.Type==30 ? ", fertile ground" : "");
+            (plan.Type==Woodcutter ? ", standing timber nearby" : plan.Type==Hunter ? ", local deer "+localDeer :
+             plan.Type==IronMine || plan.Type==Quarry ? ", mineral deposit" :
+             plan.Type==Orchard || plan.Type==DairyFarm || plan.Type==WheatFarm ? ", fertile ground" : "");
         return true;
     }
 

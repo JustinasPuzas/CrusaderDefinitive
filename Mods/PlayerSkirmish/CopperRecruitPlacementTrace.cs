@@ -108,7 +108,7 @@ public sealed unsafe partial class Captain
     private static string CopperRecruitStock(E.PlayStateReturnData* hud)
     {
         return String.Format("gold={0} wood={1} stone={2} food={3} available={4}",
-            hud->gold, hud->resources[2], hud->resources[4], hud->total_food, hud->peasants_available_for_troops);
+            hud->gold, hud->resources[GoodWood], hud->resources[GoodStone], hud->total_food, hud->peasants_available_for_troops);
     }
 
     private static string CopperRecruitStructure(Building building)
