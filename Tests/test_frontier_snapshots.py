@@ -536,7 +536,7 @@ class LinuxWineRunTest(unittest.TestCase):
         self.assertEqual(env["DISPLAY"], "")
         self.assertEqual(env["WAYLAND_DISPLAY"], "")
         self.assertEqual(env["WINEDEBUG"], "-all")
-        self.assertEqual(env["WINEDLLOVERRIDES"], "zlib1=n;mshtml=;winemenubuilder.exe=d")
+        self.assertEqual(env["WINEDLLOVERRIDES"], "zlib1=n,b;mshtml=;winemenubuilder.exe=d")
         self.assertEqual(env["WINELOADER"], "/usr/lib/wine/wine64")
         self.assertEqual(env["WINEPREFIX"], str(self.prefix))
         self.assertEqual(env["FRONTIER_TEAM_RULES"], "default=local")
@@ -635,12 +635,13 @@ class LinuxWineRunTest(unittest.TestCase):
             raise subprocess.TimeoutExpired(["/usr/lib/wine/wine64"], timeout)
 
         proc, factory = self._fake_proc(pid=43210, wait_side_effect=stubborn_wait, log_bytes=b"hung in wine\n")
-        exec_paths = {"/usr/lib/wine/wine64", "/usr/lib/wine/wineserver64"}
+        exec_paths = {"/usr/lib/wine/wine64", "/usr/lib/x86_64-linux-gnu/wine/wineserver"}
         with patch.object(snapshot.os, "name", "posix"), \
                 patch.dict(os.environ, {"WINEPREFIX": str(self.prefix), "PATH": "/usr/bin"}, clear=True), \
                 patch.object(snapshot.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
                 patch.object(snapshot.os.path, "isfile", side_effect=lambda p: p in exec_paths), \
                 patch.object(snapshot.os, "access", side_effect=lambda p, mode: p in exec_paths), \
+                patch.object(snapshot.shutil, "which", return_value=None), \
                 patch.object(snapshot.os, "killpg", create=True) as killpg, \
                 patch.object(snapshot.signal, "SIGKILL", sigkill, create=True), \
                 patch.object(snapshot.subprocess, "Popen", side_effect=factory), \
@@ -654,7 +655,7 @@ class LinuxWineRunTest(unittest.TestCase):
         self.assertLess(signals_sent.index((43210, sigterm)), signals_sent.index((43210, sigkill)))
         proc.kill.assert_called_once()
         ws_run.assert_called_once()
-        self.assertEqual(ws_run.call_args.args[0], ["/usr/lib/wine/wineserver64", "-k"])
+        self.assertEqual(ws_run.call_args.args[0], ["/usr/lib/x86_64-linux-gnu/wine/wineserver", "-k"])
         ws_env = ws_run.call_args.kwargs["env"]
         self.assertEqual(ws_env["WINEPREFIX"], str(self.prefix))
         self.assertEqual(ws_env["DISPLAY"], "")
@@ -692,6 +693,79 @@ class LinuxWineRunTest(unittest.TestCase):
         ws_run.assert_called_once()
         self.assertEqual(ws_run.call_args.args[0], ["/opt/wine/bin/wineserver64", "-k"])
         self.assertEqual(ws_run.call_args.kwargs["env"]["WINEPREFIX"], str(self.prefix))
+
+    def test_linux_run_wineserver_resolution_order_for_ubuntu_2604_and_2404(self):
+        cases = [
+            (
+                "env_override",
+                {"WINEPREFIX": str(self.prefix), "WINESERVER": "/custom/wineserver"},
+                {"wineserver64": "/usr/bin/wineserver64", "wineserver": "/usr/bin/wineserver"},
+                {"/usr/lib/x86_64-linux-gnu/wine/wineserver", "/usr/lib/wine/wineserver64", "/usr/lib/wine/wineserver"},
+                "/custom/wineserver",
+            ),
+            (
+                "which_wineserver64",
+                {"WINEPREFIX": str(self.prefix)},
+                {"wineserver64": "/usr/bin/wineserver64", "wineserver": "/usr/bin/wineserver"},
+                {"/usr/lib/x86_64-linux-gnu/wine/wineserver", "/usr/lib/wine/wineserver64", "/usr/lib/wine/wineserver"},
+                "/usr/bin/wineserver64",
+            ),
+            (
+                "which_wineserver",
+                {"WINEPREFIX": str(self.prefix)},
+                {"wineserver64": None, "wineserver": "/usr/bin/wineserver"},
+                {"/usr/lib/x86_64-linux-gnu/wine/wineserver", "/usr/lib/wine/wineserver64", "/usr/lib/wine/wineserver"},
+                "/usr/bin/wineserver",
+            ),
+            (
+                "ubuntu_2604_ge72_wine10",
+                {"WINEPREFIX": str(self.prefix)},
+                {"wine64": "/usr/bin/wine64", "wineserver64": None, "wineserver": None},
+                {"/usr/lib/x86_64-linux-gnu/wine/wineserver", "/usr/lib/wine/wineserver64", "/usr/lib/wine/wineserver"},
+                "/usr/lib/x86_64-linux-gnu/wine/wineserver",
+            ),
+            (
+                "ubuntu_2404_wineserver64",
+                {"WINEPREFIX": str(self.prefix)},
+                {"wineserver64": None, "wineserver": None},
+                {"/usr/lib/wine/wine64", "/usr/lib/wine/wineserver64", "/usr/lib/wine/wineserver"},
+                "/usr/lib/wine/wineserver64",
+            ),
+            (
+                "ubuntu_2404_wineserver",
+                {"WINEPREFIX": str(self.prefix)},
+                {"wineserver64": None, "wineserver": None},
+                {"/usr/lib/wine/wine64", "/usr/lib/wine/wineserver"},
+                "/usr/lib/wine/wineserver",
+            ),
+            (
+                "none_available",
+                {"WINEPREFIX": str(self.prefix)},
+                {"wine64": "/usr/bin/wine64", "wineserver64": None, "wineserver": None},
+                set(),
+                None,
+            ),
+        ]
+        for label, base_env, which_map, exec_paths, expected_ws in cases:
+            with self.subTest(case=label):
+                _, factory = self._fake_proc(pid=65432, returncode=1, log_bytes=b"fail\n")
+                with patch.object(snapshot.os, "name", "posix"), \
+                        patch.dict(os.environ, base_env, clear=True), \
+                        patch.object(snapshot.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
+                        patch.object(snapshot.os.path, "isfile", side_effect=lambda p: p in exec_paths), \
+                        patch.object(snapshot.os, "access", side_effect=lambda p, mode: p in exec_paths), \
+                        patch.object(snapshot.shutil, "which", side_effect=lambda name: which_map.get(name)), \
+                        patch.object(snapshot.os, "killpg", side_effect=ProcessLookupError, create=True), \
+                        patch.object(snapshot.subprocess, "Popen", side_effect=factory), \
+                        patch.object(snapshot.subprocess, "run") as ws_run:
+                    with self.assertRaisesRegex(ValueError, "Failed native resume"):
+                        snapshot.run(self.work, self.args, self.request, self.lease)
+                if expected_ws is None:
+                    ws_run.assert_not_called()
+                else:
+                    ws_run.assert_called_once()
+                    self.assertEqual(ws_run.call_args.args[0], [expected_ws, "-k"])
+                    self.assertEqual(ws_run.call_args.kwargs["env"]["WINEPREFIX"], str(self.prefix))
 
     def test_linux_ge72_capture_and_sweep_stamp_device_and_slot_in_outputs(self):
         for name in ["Plugins/x86_64/CrusaderDE.dll", "StreamingAssets/Maps/Crater Lake.map",

@@ -28,7 +28,7 @@ FRONTIER = ("The Copper Rider", "The Salt Widow", "The Bellfounder", "The Orchar
 WINDOWS_SLOTS = (("MSI PC", "live-match"),)
 LINUX_SLOTS = (("MSI GE72", "simulation"), ("HPS", "verification"))
 DEFAULT_WINELOADER = "/usr/lib/wine/wine64"
-WINE_DLL_OVERRIDES = "zlib1=n;mshtml=;winemenubuilder.exe=d"
+WINE_DLL_OVERRIDES = "zlib1=n,b;mshtml=;winemenubuilder.exe=d"
 if os.name == "nt":
     DEVICE, SLOT = WINDOWS_SLOTS[0]
     LOCK = Path(r"D:\CrusaderHeadless\native-slot.lock")
@@ -190,21 +190,25 @@ def _resolve_wineloader(env):
     return shutil.which("wine64") or shutil.which("wine") or "wine"
 
 
-def _resolve_wineserver(env, wineloader):
+def _resolve_wineserver(env, wineloader=None):
     override = env.get("WINESERVER", "").strip()
     if override:
         return override
-    candidates = []
-    loader_dir = posixpath.dirname(wineloader.replace("\\", "/"))
-    if loader_dir:
-        candidates.extend([
-            posixpath.join(loader_dir, "wineserver64"),
-            posixpath.join(loader_dir, "wineserver"),
-        ])
-    candidates.extend([
+    found = shutil.which("wineserver64") or shutil.which("wineserver")
+    if found:
+        return found
+    candidates = [
+        "/usr/lib/x86_64-linux-gnu/wine/wineserver",
         "/usr/lib/wine/wineserver64",
         "/usr/lib/wine/wineserver",
-    ])
+    ]
+    if wineloader:
+        loader_dir = posixpath.dirname(wineloader.replace("\\", "/"))
+        if loader_dir:
+            candidates.extend([
+                posixpath.join(loader_dir, "wineserver64"),
+                posixpath.join(loader_dir, "wineserver"),
+            ])
     seen = set()
     for candidate in candidates:
         if candidate in seen:
@@ -212,7 +216,7 @@ def _resolve_wineserver(env, wineloader):
         seen.add(candidate)
         if _is_executable(candidate):
             return candidate
-    return shutil.which("wineserver64") or shutil.which("wineserver")
+    return None
 
 
 def _wine_z_path(path):
