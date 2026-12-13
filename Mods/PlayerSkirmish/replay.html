@@ -577,7 +577,9 @@ function aggregateHotspotRecords(records,tick,{ownerAllowed=()=>true,mergeRadius
   for(const r of records || []){
     if(!r || r.tick>tick || !ownerAllowed(r.owner))continue;
     if(!Number.isFinite(r.x) || !Number.isFinite(r.y))continue;
-    const weight=Number.isFinite(r.count) && r.count>0?Math.round(r.count):1;
+    const supplemental=!!r.supplemental;
+    const weight=supplemental?0:(Number.isFinite(r.count) && r.count>0?Math.round(r.count):1);
+    const reasonWeight=Number.isFinite(r.count) && r.count>0?Math.round(r.count):1;
     const endTick=Number.isFinite(r.lastTick)?Math.min(tick,r.lastTick):r.tick;
     let target=null,bestDist=Infinity;
     for(const h of clusters){
@@ -586,6 +588,7 @@ function aggregateHotspotRecords(records,tick,{ownerAllowed=()=>true,mergeRadius
       if(dist<=mergeRadius && dist<bestDist){target=h;bestDist=dist;}
     }
     if(!target){
+      if(supplemental)continue;
       target={
         id:r.owner+'/'+r.buildingKey+'/'+(r.anchoredToKeep?'keep:':'')+Math.round(r.x)+','+Math.round(r.y),
         owner:r.owner,kind:r.kind ?? null,buildingKey:r.buildingKey,buildingName:r.buildingName,
@@ -597,32 +600,35 @@ function aggregateHotspotRecords(records,tick,{ownerAllowed=()=>true,mergeRadius
       };
       clusters.push(target);
     }
-    target.count+=weight;
-    target.sumX+=r.x*weight;target.sumY+=r.y*weight;
-    target.x=target.sumX/target.count;target.y=target.sumY/target.count;
+    if(weight>0){
+      target.count+=weight;
+      target.sumX+=r.x*weight;target.sumY+=r.y*weight;
+      target.x=target.sumX/target.count;target.y=target.sumY/target.count;
+    }
     if(r.tick<target.firstTick)target.firstTick=r.tick;
     if(endTick>target.lastTick)target.lastTick=endTick;
     if(!r.anchoredToKeep){target.anchoredToKeep=false;target.locationNote='';}
     else if(r.locationNote && !target.locationNote)target.locationNote=r.locationNote;
     if(r.siteKey && !target.siteKey)target.siteKey=r.siteKey;
     const st=r.state || 'failed';
-    target.stateCounts.set(st,(target.stateCounts.get(st)||0)+weight);
+    target.stateCounts.set(st,(target.stateCounts.get(st)||0)+reasonWeight);
     const sev=HOTSPOT_SEVERITY[st] || 2;
     if(sev>target.severity || (sev===target.severity && target.stateCounts.get(st)>(target.stateCounts.get(target.primaryState)||0))){
       target.severity=sev;target.primaryState=st;
     }
     const reason=(r.reason || st).trim();
     if(reason){
-      target.reasonCounts.set(reason,(target.reasonCounts.get(reason)||0)+weight);
+      target.reasonCounts.set(reason,(target.reasonCounts.get(reason)||0)+reasonWeight);
       if(endTick>=target.latestReasonTick){target.latestReasonTick=endTick;target.latestReason=reason;}
     }
   }
-  for(const h of clusters){
+  const active=clusters.filter(h=>h.count>0);
+  for(const h of active){
     h.reasons=[...h.reasonCounts.entries()].sort((a,b)=>b[1]-a[1]);
     h.topReason=h.reasons[0]?.[0] || h.latestReason || h.primaryState;
     h.danger=h.primaryState==='failed' || h.primaryState==='refused' || h.primaryState==='blocked';
   }
-  return clusters.sort((a,b)=>b.count-a.count || b.lastTick-a.lastTick);
+  return active.sort((a,b)=>b.count-a.count || b.lastTick-a.lastTick);
 }
 function mountReplay(model){
 const match=model.match;
@@ -1231,6 +1237,11 @@ function serviceBuildingInfo(name,kindHint=null){
 function collectHotspotSources(){
   if(hotspotSources)return hotspotSources;
   const staticRecords=[],dedup=new Set(),towerRefusalDedup=new Set(),plannedStructureSites=[],cancelPool=[];
+  const serviceRequests=new Map(),orderTicksByKey=new Map(),serviceRefusals=[],estateDeferrals=[];
+  const recordOrderTick=(key,t)=>{
+    let list=orderTicksByKey.get(key);if(!list){list=[];orderTicksByKey.set(key,list);}
+    list.push(t);
+  };
   const keepAnchorFor=(owner,tick)=>{
     const keep=keeps.get(owner);
     if(keep){const kc=siteCenter(keep,tick);return {x:kc.x,y:kc.y,note:'keep anchor · exact location unrecorded'};}
@@ -1238,18 +1249,38 @@ function collectHotspotSources(){
   };
   for(const s of match.castleServiceChanges || []){
     if(!s || typeof s!=='object')continue;
+    const owner=s.seat ?? recordingSeat;
+    const info=serviceBuildingInfo(s.name,s.kind);
+    const key=owner+'/'+info.key;
+    const hasCoords=Number.isFinite(s.x) && Number.isFinite(s.y) && (s.x>0 || s.y>0);
+    if(String(s.state || '').trim().toLowerCase()==='requested'){
+      let list=serviceRequests.get(key);if(!list){list=[];serviceRequests.set(key,list);}
+      list.push({tick:s.tick,x:hasCoords?s.x:null,y:hasCoords?s.y:null});
+      recordOrderTick(key,s.tick);
+      continue;
+    }
     const st=classifyHotspotState(s.state,s.reason);
     if(!st)continue;
-    const owner=s.seat ?? recordingSeat;
     let x=s.x,y=s.y,anchoredToKeep=false,locationNote='';
-    if(!(Number.isFinite(x) && Number.isFinite(y) && (x>0 || y>0))){
+    if(!hasCoords){
       const anchor=keepAnchorFor(owner,s.tick);
       x=anchor.x;y=anchor.y;anchoredToKeep=true;locationNote=anchor.note;
     }
-    const info=serviceBuildingInfo(s.name,s.kind);
+    let requestTick=null;
+    if(st==='refused'){
+      const reqs=serviceRequests.get(key) || [];
+      for(let i=reqs.length-1;i>=0;i--){
+        const rq=reqs[i];
+        if(rq.tick>s.tick)continue;
+        if(s.tick-rq.tick>120)break;
+        if(!hasCoords || rq.x===null || Math.max(Math.abs(rq.x-s.x),Math.abs(rq.y-s.y))<=1){requestTick=rq.tick;break;}
+      }
+    }
     const reason=(s.reason || s.state || 'service diagnostic failure').trim();
     const count=Number.isFinite(s.count) && s.count>0?Math.round(s.count):1;
-    staticRecords.push({tick:s.tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x,y,tileX:Math.round(x),tileY:Math.round(y),state:st,reason,count,anchoredToKeep,locationNote,source:'service'});
+    const rec={tick:s.tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x,y,tileX:Math.round(x),tileY:Math.round(y),state:st,reason,count,anchoredToKeep,locationNote,source:'service',requestTick};
+    staticRecords.push(rec);
+    if(st==='refused')serviceRefusals.push(rec);
     dedup.add([s.tick,owner,Math.round(x),Math.round(y),info.key].join('/'));
   }
   for(const row of match.constructionChanges || []){
@@ -1308,12 +1339,14 @@ function collectHotspotSources(){
     const info=serviceBuildingInfo('tower',61);
     staticRecords.push({tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:rx,y:ry,tileX:rx,tileY:ry,state:'refused',reason,count,anchoredToKeep:false,source:'event'});
   };
-  const addRefusalEvent=(tick,owner,kindHint,nameHint,rx,ry,state,reason,count=1,anchoredToKeep=false,locationNote='')=>{
+  const addRefusalEvent=(tick,owner,kindHint,nameHint,rx,ry,state,reason,count=1,anchoredToKeep=false,locationNote='',source='event',requestTick=null)=>{
     const info=serviceBuildingInfo(nameHint,kindHint);
     const sig=[tick,owner,Math.round(rx),Math.round(ry),info.key,reason].join('/');
-    if(dedup.has(sig))return;
+    if(dedup.has(sig))return null;
     dedup.add(sig);
-    staticRecords.push({tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:rx,y:ry,tileX:Math.round(rx),tileY:Math.round(ry),state,reason,count,anchoredToKeep,locationNote,source:'event'});
+    const rec={tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:rx,y:ry,tileX:Math.round(rx),tileY:Math.round(ry),state,reason,count,anchoredToKeep,locationNote,source,requestTick};
+    staticRecords.push(rec);
+    return rec;
   };
   const pendingEstateOrders=new Map(),moatRefusals=[];
   for(const e of events){
@@ -1321,8 +1354,9 @@ function collectHotspotSources(){
     if(!msg || /^Castle service /i.test(msg))continue;
     let m=/^Estate seat (\d+),\s*keep owner \d+,\s*native (\d+),\s*([a-z][a-z0-9 _-]*?)\s+mapper\s+-?\d+\s+at\s+(\d+)\s*,\s*(\d+)/i.exec(msg);
     if(m){
-      const owner=e.seat ?? +m[1],info=serviceBuildingInfo(m[3]);
-      pendingEstateOrders.set(owner+'/'+info.key,{tick:e.tick,nativeTime:+m[2],x:+m[4],y:+m[5]});
+      const owner=e.seat ?? +m[1],info=serviceBuildingInfo(m[3]),orderKey=owner+'/'+info.key;
+      pendingEstateOrders.set(orderKey,{tick:e.tick,nativeTime:+m[2],x:+m[4],y:+m[5]});
+      recordOrderTick(orderKey,e.tick);
       continue;
     }
     m=/^Estate seat (\d+)\s+observed\s+([a-z][a-z0-9 _-]*?)\s+at\s+native\s+\d+/i.exec(msg);
@@ -1337,14 +1371,27 @@ function collectHotspotSources(){
       const reason=m[4].replace(/,\s*next native review\s+\d+\.?\s*$/i,'').replace(/\.\s*$/,'').trim() || 'deferred';
       const st=/block|obstruct|no\s+(?:walkable|clear|dry)|overlap|reserved/i.test(reason)?'blocked':/unconfirmed|refus|reject|response\s+-|unavailable/i.test(reason)?'failed':'deferred';
       const orderKey=owner+'/'+info.key,ord=pendingEstateOrders.get(orderKey);
-      let rx,ry,anchored=false,locNote='';
+      let rx,ry,anchored=false,locNote='',requestTick=null;
       if(ord && nativeTime>=ord.nativeTime && nativeTime-ord.nativeTime<=160){
-        rx=ord.x;ry=ord.y;pendingEstateOrders.delete(orderKey);
+        rx=ord.x;ry=ord.y;requestTick=ord.tick;pendingEstateOrders.delete(orderKey);
       }else{
-        const anchor=keepAnchorFor(owner,e.tick);
-        rx=anchor.x;ry=anchor.y;anchored=true;locNote=anchor.note;
+        const reqs=serviceRequests.get(orderKey) || [];
+        let matchedReq=null;
+        for(let i=reqs.length-1;i>=0;i--){
+          const rq=reqs[i];
+          if(rq.tick>e.tick)continue;
+          if(e.tick-rq.tick>160)break;
+          if(rq.x!==null){matchedReq=rq;break;}
+        }
+        if(matchedReq){
+          rx=matchedReq.x;ry=matchedReq.y;requestTick=matchedReq.tick;
+        }else{
+          const anchor=keepAnchorFor(owner,e.tick);
+          rx=anchor.x;ry=anchor.y;anchored=true;locNote=anchor.note;
+        }
       }
-      addRefusalEvent(e.tick,owner,info.kind,m[2],rx,ry,st,reason,1,anchored,locNote);
+      const rec=addRefusalEvent(e.tick,owner,info.kind,m[2],rx,ry,st,reason,1,anchored,locNote,'estate-defer',requestTick);
+      if(rec)estateDeferrals.push(rec);
       continue;
     }
     m=/^Native moat plan refused at (\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
@@ -1396,7 +1443,7 @@ function collectHotspotSources(){
         }
       }
       const first=comp[0];
-      if(first.kind===-1 && moatRefusals.some(r=>r.owner===first.owner && first.tick>=r.tick-150 && first.tick<=r.tick+3000 && comp.some(t=>Math.max(Math.abs(t.tileX-r.x),Math.abs(t.tileY-r.y))<=2))){
+      if(first.kind===-1 && moatRefusals.some(r=>r.owner===first.owner && first.tick>=r.tick && first.tick<=r.tick+3000 && comp.some(t=>Math.max(Math.abs(t.tileX-r.x),Math.abs(t.tileY-r.y))<=2))){
         continue;
       }
       let sx=0,sy=0;
@@ -1405,7 +1452,52 @@ function collectHotspotSources(){
       staticRecords.push({...first,x:cx,y:cy,tileX:Math.round(cx),tileY:Math.round(cy),count:1});
     }
   }
-  staticRecords.sort(byTick);
+  // Correlate paired castle-service refusals (FrontierCastleLayers.cs:103-109,154-155) and settlement
+  // deferrals (FrontierSettlement.cs:38-57,123-143) emitted for the SAME build submission: count the
+  // submission once while keeping the second diagnostic as a supplemental record so both reasons survive.
+  if(serviceRefusals.length && estateDeferrals.length){
+    for(const list of orderTicksByKey.values())list.sort((a,b)=>a-b);
+    const hasOrderBetween=(key,t1,t2)=>{
+      const lo=Math.min(t1,t2),hi=Math.max(t1,t2);
+      const list=orderTicksByKey.get(key);
+      if(!list)return false;
+      for(const ot of list){if(ot>lo && ot<hi)return true;}
+      return false;
+    };
+    serviceRefusals.sort(byTick);
+    estateDeferrals.sort(byTick);
+    for(const s of serviceRefusals){
+      const key=s.owner+'/'+s.buildingKey;
+      let best=null,bestDelta=Infinity;
+      for(const e of estateDeferrals){
+        if(e.paired || e.owner!==s.owner || e.buildingKey!==s.buildingKey)continue;
+        const coordMatch=!s.anchoredToKeep && !e.anchoredToKeep && Math.max(Math.abs(s.tileX-e.tileX),Math.abs(s.tileY-e.tileY))<=1;
+        const placementDefer=/native placement (?:unconfirmed|response\s+-)/i.test(e.reason);
+        if(!coordMatch && !(e.anchoredToKeep && !s.anchoredToKeep && placementDefer))continue;
+        if(s.requestTick!=null && e.requestTick!=null){
+          if(Math.abs(s.requestTick-e.requestTick)>10)continue;
+        }else{
+          if(e.requestTick!=null && e.requestTick>s.tick+5)continue;
+          if(s.requestTick!=null && s.requestTick>e.tick+5)continue;
+        }
+        const okAfter=e.tick>=s.tick && e.tick-s.tick<=140;
+        const okBefore=s.tick>e.tick && s.tick-e.tick<=60;
+        if(!okAfter && !okBefore)continue;
+        if(hasOrderBetween(key,s.tick,e.tick))continue;
+        const delta=Math.abs(e.tick-s.tick);
+        if(delta<bestDelta){best=e;bestDelta=delta;}
+      }
+      if(best){
+        best.paired=true;s.paired=true;
+        if(best.anchoredToKeep && !s.anchoredToKeep){
+          best.x=s.x;best.y=s.y;best.tileX=s.tileX;best.tileY=s.tileY;best.anchoredToKeep=false;best.locationNote='';
+        }
+        if(best.tick>=s.tick)best.supplemental=true;
+        else s.supplemental=true;
+      }
+    }
+  }
+  staticRecords.sort((a,b)=>a.tick-b.tick || (a.supplemental?1:0)-(b.supplemental?1:0));
   hotspotSources={staticRecords,plannedStructureSites};
   return hotspotSources;
 }

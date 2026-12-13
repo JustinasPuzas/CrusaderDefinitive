@@ -2772,5 +2772,148 @@ class ReplayTheaterTests(unittest.TestCase):
             scrubTo(2500);
             assert.deepEqual(moatPills().map(o => o.text), ['1× Dug moat', '1× Dug moat', '1× Dug moat'],
                 'delayed 1500-tick moat patch retirement must remain 1×');
+
+            // A future moat refusal (at native 950) must NOT hide an earlier cancellation (at native 900) when scrubbed to 900!
+            const futureRec = {
+                schemaVersion: 3, matchId: 'moat-no-future-hide', map: 'Moatfield', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 901, nativeTick: 1000,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                constructionChanges: [
+                    [1, 1, 'built', 41, 12, 12],
+                    ...[[-1,-1],[-1,0],[-1,1],[0,-1],[0,0],[0,1],[1,-1],[1,0],[1,1]].flatMap(([dx, dy]) => [
+                        [1, 1, 'plan', -1, 40 + dx, 40 + dy],
+                        [801, 1, 'cancel', -1, 40 + dx, 40 + dy], // native 900
+                    ]),
+                ],
+                events: [
+                    { tick: 851, seat: 1, message: 'Native moat plan refused at 40,40; steep slope.' }, // native 950 (50 ticks AFTER cancel!)
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 12, 12]], troops: [] },
+                    { tick: 801, nativeTick: 900, worldRecorded: true, buildings: [[1, 41, 12, 12]], troops: [] },
+                    { tick: 901, nativeTick: 1000, worldRecorded: true, buildings: [[1, 41, 12, 12]], troops: [] },
+                ],
+            };
+            const envFuture = createViewerEnv([futureRec]);
+            const sF = envFuture.ensure('scrub'); sF.value = '900'; sF.dispatchEvent({ type: 'input' });
+            const pillsF900 = envFuture.ctx.ops.filter(o => o.op === 'fillText' && /moat/i.test(o.text));
+            assert.deepEqual(pillsF900.map(o => o.text), ['1× Dug moat'],
+                'future refusal at tick 950 must NOT hide an earlier 3x3 moat cancellation at tick 900');
+            envFuture.dispose();
+            env.dispose();
+        """)
+
+    def test_castle_service_refusal_and_estate_deferral_correlate_per_submission_and_preserve_both_reasons(self):
+        self.run_viewer_js(r"""
+            // FrontierCastleLayers.cs:103-109,154-155 and FrontierSettlement.cs:38-57,123-143 both log diagnostics
+            // for the SAME castle-service placement submission (Granary, Market, Barracks):
+            //   - Variant B (missing building / 80-tick timeout): requested@100 -> service refused@120 -> estate deferred@180
+            //   - Variant A (immediate negative response -1): LogEstateOrder@100 + estate deferred@100 + requested@100 -> service refused@120
+            // Each submission must count as 1× (and 2× after a later independent retry, NEVER 4×) while retaining BOTH recorded reasons!
+            const rec = {
+                schemaVersion: 3, matchId: 'paired-service-estate', map: 'Citadel', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 3301, nativeTick: 3400,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                constructionChanges: [[1, 1, 'built', 41, 14, 14]],
+                castleServiceChanges: [
+                    // Granary (40,40) Variant B — Submission 1 at native 100 (raw 1), refused at 120 (raw 21)
+                    { tick: 1, seat: 1, name: 'granary', state: 'requested', reason: 'native build tool requested', x: 40, y: 40 },
+                    { tick: 21, seat: 1, name: 'granary', state: 'refused', reason: 'no native building after build-tool request; cool down cursor and try another', x: 40, y: 40 },
+                    // Granary (40,40) Variant B — Independent retry Submission 2 at native 3200 (raw 3101), refused at 3220 (raw 3121)
+                    { tick: 3101, seat: 1, name: 'granary', state: 'requested', reason: 'native build tool requested', x: 40, y: 40 },
+                    { tick: 3121, seat: 1, name: 'granary', state: 'refused', reason: 'no native building after build-tool request; cool down cursor and try another', x: 40, y: 40 },
+                    // Market (64,40) Variant A (immediate -1) — Submission 1 at native 100 (raw 1), refused at 120 (raw 21)
+                    { tick: 1, seat: 1, name: 'market', state: 'requested', reason: 'native build tool requested', x: 64, y: 40 },
+                    { tick: 21, seat: 1, name: 'market', state: 'refused', reason: 'no native building after build-tool request; cool down cursor and try another', x: 64, y: 40 },
+                    // Market (64,40) Variant A — Independent retry Submission 2 at native 3200 (raw 3101), refused at 3220 (raw 3121)
+                    { tick: 3101, seat: 1, name: 'market', state: 'requested', reason: 'native build tool requested', x: 64, y: 40 },
+                    { tick: 3121, seat: 1, name: 'market', state: 'refused', reason: 'no native building after build-tool request; cool down cursor and try another', x: 64, y: 40 },
+                    // Barracks (40,70) partial log (no LogEstateOrder in events, only requested+refused+estate timeout)
+                    { tick: 1, seat: 1, name: 'barracks', state: 'requested', reason: 'native build tool requested', x: 40, y: 70 },
+                    { tick: 21, seat: 1, name: 'barracks', state: 'refused', reason: 'no native building after build-tool request; cool down cursor and try another', x: 40, y: 70 },
+                ],
+                events: [
+                    // Granary Submission 1: order at 100 + 80-tick timeout deferral at 180 (raw 81)
+                    { tick: 1, seat: 1, message: 'Estate seat 1, keep owner 1, native 100, granary mapper 19 at 40,40, keep core, native mapper allowed, raw status 0, population 8/8.' },
+                    { tick: 81, seat: 1, message: 'Estate seat 1 deferred granary at native 180, native placement unconfirmed, next native review 480.' },
+                    // Granary Submission 2 (retry): order at 3200 + 80-tick timeout deferral at 3280 (raw 3181)
+                    { tick: 3101, seat: 1, message: 'Estate seat 1, keep owner 1, native 3200, granary mapper 19 at 40,40, keep core, native mapper allowed, raw status 0, population 8/8.' },
+                    { tick: 3181, seat: 1, message: 'Estate seat 1 deferred granary at native 3280, native placement unconfirmed, next native review 3580.' },
+                    // Market Submission 1: order at 100 + immediate negative response -1 at 100 (raw 1)
+                    { tick: 1, seat: 1, message: 'Estate seat 1, keep owner 1, native 100, market mapper 26 at 64,40, keep core, native mapper allowed, raw status -1, population 8/8.' },
+                    { tick: 1, seat: 1, message: 'Estate seat 1 deferred market at native 100, native placement response -1, next native review 400.' },
+                    // Market Submission 2 (retry): order at 3200 + immediate negative response -1 at 3200 (raw 3101)
+                    { tick: 3101, seat: 1, message: 'Estate seat 1, keep owner 1, native 3200, market mapper 26 at 64,40, keep core, native mapper allowed, raw status -1, population 8/8.' },
+                    { tick: 3101, seat: 1, message: 'Estate seat 1 deferred market at native 3200, native placement response -1, next native review 3500.' },
+                    // Barracks partial log (no LogEstateOrder): timeout at 180 (raw 81)
+                    { tick: 81, seat: 1, message: 'Estate seat 1 deferred barracks at native 180, native placement unconfirmed, next native review 480.' },
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                    { tick: 21, nativeTick: 120, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                    { tick: 81, nativeTick: 180, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                    { tick: 3101, nativeTick: 3200, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                    { tick: 3121, nativeTick: 3220, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                    { tick: 3181, nativeTick: 3280, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                ],
+            };
+            const env = createViewerEnv([rec]);
+            const scrubTo = tick => { const s = env.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+            const pills = () => env.ctx.ops.filter(o => o.op === 'fillText' && /^\d+× /.test(o.text));
+            const pillFor = re => pills().filter(o => re.test(o.text));
+            const inspectPill = op => {
+                env.canvas.dispatchEvent({ type: 'click', clientX: env.canvas._left + op.x, clientY: env.canvas._top + op.y });
+                return env.ensure('entity-detail').textContent;
+            };
+
+            // Tick 100: Market has immediate -1 (1×); Granary & Barracks have only requested (0×).
+            scrubTo(100);
+            assert.deepEqual(pillFor(/Market/).map(o => o.text), ['1× Market']);
+            assert.equal(pillFor(/Granary/).length, 0);
+            assert.equal(pillFor(/Barracks/).length, 0);
+
+            // Tick 120: Granary gets service refusal (1×); Market gets service refusal for SAME submission -> MUST stay 1× (NOT 2×!) with BOTH reasons!
+            scrubTo(120);
+            assert.deepEqual(pillFor(/Granary/).map(o => o.text), ['1× Granary']);
+            assert.deepEqual(pillFor(/Market/).map(o => o.text), ['1× Market'], 'Market immediate -1 + 20t service refusal must stay 1×');
+            assert.deepEqual(pillFor(/Barracks/).map(o => o.text), ['1× Barracks']);
+            const market120 = inspectPill(pillFor(/Market/)[0]);
+            assert.match(market120, /1× Market/);
+            assert.match(market120, /native placement response -1/);
+            assert.match(market120, /no native building after build-tool request/);
+
+            // Tick 180: Granary & Barracks receive 80-tick estate timeout -> BOTH must stay 1× (NOT 2×!) and retain BOTH reasons!
+            scrubTo(180);
+            assert.deepEqual(pillFor(/Granary/).map(o => o.text), ['1× Granary'], 'Granary 20t refusal + 80t timeout must stay 1×');
+            assert.deepEqual(pillFor(/Barracks/).map(o => o.text), ['1× Barracks'], 'Barracks partial log must correlate to 1× at (40,70) without keep duplicate');
+            const granary180 = inspectPill(pillFor(/Granary/)[0]);
+            assert.match(granary180, /1× Granary refused/);
+            assert.match(granary180, /no native building after build-tool request/);
+            assert.match(granary180, /native placement unconfirmed/);
+            const barracks180 = inspectPill(pillFor(/Barracks/)[0]);
+            assert.match(barracks180, /tile 40, 70/);
+            assert.match(barracks180, /no native building after build-tool request/);
+            assert.match(barracks180, /native placement unconfirmed/);
+
+            // Tick 3200: Market retry gets immediate -1 -> rises to 2×; Granary still 1× until 3220.
+            scrubTo(3200);
+            assert.deepEqual(pillFor(/Market/).map(o => o.text), ['2× Market']);
+            assert.deepEqual(pillFor(/Granary/).map(o => o.text), ['1× Granary']);
+
+            // Tick 3220: Granary retry gets service refusal -> 2×; Market retry gets service refusal -> stays 2× (NEVER 4×!).
+            scrubTo(3220);
+            assert.deepEqual(pillFor(/Granary/).map(o => o.text), ['2× Granary']);
+            assert.deepEqual(pillFor(/Market/).map(o => o.text), ['2× Market'], 'two Market submissions must total 2×, never 4×');
+
+            // Tick 3280: Granary retry gets 80-tick timeout -> stays 2× (NEVER 4×!) with both reasons preserved!
+            scrubTo(3280);
+            assert.deepEqual(pillFor(/Granary/).map(o => o.text), ['2× Granary'], 'two Granary submissions must total 2×, never 4×');
+            assert.deepEqual(pillFor(/Market/).map(o => o.text), ['2× Market']);
+            const granary3280 = inspectPill(pillFor(/Granary/)[0]);
+            assert.match(granary3280, /2× Granary refused/);
+            assert.match(granary3280, /no native building after build-tool request.*\(2×\)/);
+            assert.match(granary3280, /native placement unconfirmed \(2×\)/);
             env.dispose();
         """)
