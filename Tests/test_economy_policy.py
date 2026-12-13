@@ -1,4 +1,4 @@
-"""O(1) EconomyPolicy, FrontierEconomy wiring, deer hunting, Inns/variety, GoodBuyQuote, and food-mix checks."""
+"""O(1) EconomyPolicy, Policy 4A weapon sourcing, iron-for-gold, leather supply, ranged adaptation, and FrontierEconomy wiring checks."""
 from pathlib import Path
 import subprocess
 import sys
@@ -37,6 +37,7 @@ class EconomyPolicyTest(unittest.TestCase):
                   "/out:" + str(dll), str(ROOT / "Shared/Game/EconomyPolicy.cs")])
 
     def test_economy_policy_checks(self):
+        """Runs EconomyPolicyChecks covering Policy 4A EvaluateWeaponOrder, Iron Cash Crop, Leather Supply, Low-Grass Ranged, and FrontierEconomy wiring."""
         data = find_game() / (GAME_NAME + "_Data")
         if not (data / "Managed/Assembly-CSharp.dll").is_file():
             self.skipTest("Crusader DE game assemblies are unavailable")
@@ -51,7 +52,8 @@ class EconomyPolicyTest(unittest.TestCase):
             sources.append(Path(__file__).with_name("EconomyPolicyChecks.cs"))
             _run([str(framework / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64",
                   "/out:" + str(exe), *["/r:" + str(path) for path in refs], *map(str, sources)])
-            _run([str(exe), str(data / "Managed")], cwd=folder, timeout=30)
+            result = _run([str(exe), str(data / "Managed")], cwd=folder, timeout=30)
+            self.assertIn("weapon/leather/iron/ranged gates", result.stdout)
 
 
 if __name__ == "__main__":

@@ -80,6 +80,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "9562de88b03089f0d8fd39ee57df8e66f8421d436ffe583d495fe50af9324aae",  # inner-layer service fallback/opening freeze/early quarry release
         "dbc6865b4fb2c232dffb7e4d486541ba901ada6938b74b3a8334d470ede4f878",  # cliff-ramp iron margin/wood deadband/pre-survey stone/tier2 orchard wall exclusion release
         "419dcedfcef29cfb279cbc42ae9a82377af707be58bd6c81b30a39c97b50ae31",  # O(1) EconomyPolicy/hunting/Inns/variety/GoodBuyQuote/Bread-backbone release
+        "dd2c339c0c6a96b1190838b8ed8c17d0268519bc4eda0b92785ee6e629491a92",  # Policy 4A EvaluateWeaponOrder/iron-cash-crop/Dairy+Tanner-leather/low-grass-archers release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -94,6 +95,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "c0681da0b681b026e7dba52bcb48a1338bb3f41fd78236bcad744e899e19b432",  # farm refusal blacklist, widened fertile search, woodcutter/curtain stall release
         "e97a154becb6eb41a4aa90be5adef019db36d8e8b7d88c77fb2b832d558dfec1",  # cliff-ramp iron margin/wood deadband/pre-survey stone/tier2 orchard wall exclusion release
         "ad4fe8f020fe056c21092ab31240be5d6277e25425ed4edd43a3f864b12b0825",  # O(1) EconomyPolicy/hunting/Inns/variety/GoodBuyQuote/Bread-backbone release
+        "22870ae76cc2f730b0328a182530b6378c2671e71a94bf90afc8b45127adc435",  # Policy 4A EvaluateWeaponOrder/iron-cash-crop/Dairy+Tanner-leather/low-grass-archers release
     }),
 }
 

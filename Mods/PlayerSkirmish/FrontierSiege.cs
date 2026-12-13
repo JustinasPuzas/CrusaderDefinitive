@@ -340,6 +340,8 @@ public sealed unsafe partial class Captain
             return;
         }
         bool crossbows=Count(counts,StoneBarracks)>0 && hud->resources[GoodCrossbows]>0 && hud->resources[GoodLeatherArmour]>0;
+        bool bows=Count(counts,StoneBarracks)>0 && hud->resources[GoodBows]>0;
+        frontierRangedComp=EvaluateFrontierRangedComposition(hud);
         // Staff a minimum heavy-melee keep screen (for Castle screen lord) interleaved
         // with shooters so a productive fletcher cannot starve melee protection.
         if(NeedHeavyMeleeScreen(guard,shooters,melee,false) && TryRecruitHeavyMeleeScreen(tick,hud,funds))return;
@@ -351,6 +353,12 @@ public sealed unsafe partial class Captain
         if(crossbows && EffectiveFrontierCount(Crossbowman,tick)<guard &&
             (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_XBOWMAN);return;
+        }
+        // On low-grass / zero-oasis maps (MajorityArchers), turn stocked Bows directly into
+        // zero-leather European Archers (12g) even when a Mercenary Post is present.
+        if(bows && (frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers || !crossbows) &&
+            shooters<guard && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud)) {
+            RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER);return;
         }
         if(Count(counts,BedouinStockade)>0 && frontierLord!=null && frontierLord.Health<frontierLord.MaxHealth &&
             Count(frontierRoster,BedouinHealer)<2 && funds>110) {
@@ -388,8 +396,9 @@ public sealed unsafe partial class Captain
         if(heavyEnemies>=6 && melee<
                 Math.Max(5,Math.Min(heavyEnemies,fighters/3)) && funds>=100 && tick%30!=0)
             type=Sword;
-        else if(shooters<guard && (tick%30!=0 || frontierThreat>=5))
-            type=funds>=85 ? Bow : Sling;
+        else if(shooters<guard && (frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers || tick%30!=0 || frontierThreat>=5))
+            type=bows && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud) ? Archer
+                : funds>=(frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers ? UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW,hud) : 85) ? Bow : Sling;
         else if(Count(counts,EngineersGuild)>0 && funds>420 && Count(frontierRoster,Engineer)<(specialty==FrontierLords.Specialty.Siege?12:8))
             type=Engineer;
         else if(tick%40==0) type=FrontierSupportRecruitType(hud);
@@ -407,6 +416,7 @@ public sealed unsafe partial class Captain
             if(funds<65) {
                 // A stockade skirmisher carries a shield, the camel lancer can engage armoured troops.
                 if(crossbows && (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) type=Crossbowman;
+                else if(bows && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud)) type=Archer;
                 else if(Count(counts,BedouinStockade)>0 && funds>=40 && Count(frontierRoster,CamelLancer)<Math.Max(8,frontierFoes/3)) type=CamelLancer;
                 else if(Count(counts,BedouinStockade)>0 && funds>=25) type=BedouinSkirmisher;
                 else if(shooters<guard || frontierThreat>=5) type=Sling;
