@@ -37,9 +37,13 @@ def build(data, files, stage):
     ]:
         output = stage / name
         command = [str(fw / "csc.exe"), "/nologo", "/unsafe", "/optimize+", "/platform:x64", "/out:" + str(output)]
-        subprocess.run(command + options + ["/r:" + str(r) for r in refs] +
+        registration = ["ControllerRegistry.cs"]
+        if name == "CaptainPeer.exe":
+            registration.append("LiveController.cs")
+        subprocess.run(command + ["/define:LIVE_CONTROLLERS"] + options + ["/r:" + str(r) for r in refs] +
                        [str(s) for s in sources + [HERE / "DuelWire.cs", HERE / "DuelState.cs", HERE / "TeamMatch.cs",
-                                                   HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"]], check=True)
+                                                   HERE / "SkirmishRoster.cs", HERE / "LobbyFrames.cs"] +
+                        [HERE / source for source in registration]], check=True)
         files["game", (PLUGIN / name).as_posix()] = output.read_bytes()
     files["game", (PLUGIN / "adviser.py").as_posix()] = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
     viewer = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()

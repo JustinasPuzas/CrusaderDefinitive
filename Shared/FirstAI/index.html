@@ -76,7 +76,7 @@ Confirmed seat 1 granary at (253, 394), clock 160.</code></pre>
   </section>
   <section id="integration">
     <h2>Connect your C# strategy to a live seat</h2>
-    <p>A live strategy needs a plugin that registers the selected lord as a player seat, runs its controller on the owning simulation, and relays its orders to the other match replicas. The bundled Frontier plugin has an explicit roster. Importing a profile adds it to the game's picker, while adding a new controller to Frontier requires a source integration and rebuild.</p>
+    <p>A live strategy runs on the simulation that owns the selected seat and sends its native orders to the other replicas. The isolated Frontier candidate can bind a picker entry to a locally approved controller DLL. Try <a href="LiveGranary.cs">the Rush Keeper sample</a> with <a href="../../Mods/CaptainDuel/LIVE-CONTROLLERS.md">the candidate registration instructions</a>.</p>
     <p>A profile ZIP needs no separate manifest. For a separately built in-game plugin, BepInEx discovers a <code>BaseUnityPlugin</code> class through its <code>[BepInPlugin("your.unique.id", "Your Mod", "0.1.0")]</code> metadata. Package the compiled plugin and any helper executable as a separate plugin ZIP. The sample executable in this guide hosts its own offline match.</p>
     <p>Use the supported build fingerprint, bind orders to the assigned seat, and let only that replica make decisions. Verify that all replicas agree on the observed building or unit after the frame exchange. <a href="../../Mods/CaptainDuel/README.md#adding-a-future-frontier-lord">Frontier registration example</a> · <a href="../README.md#steam-and-private-play">Shared order exchange</a></p>
   </section>

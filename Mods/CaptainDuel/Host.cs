@@ -42,6 +42,23 @@ internal static class CaptainDuelPlugin
     internal static int Speed;
     internal static Dictionary<int,DuelWire> Wires=new Dictionary<int,DuelWire>();
     internal static SkirmishRoster Roster;
+#if LIVE_CONTROLLERS
+    internal const string LiveHelperVersion=CaptainRelease.FileVersion+"+live-LAI1";
+    internal static ControllerRegistry Registry=ControllerRegistry.Empty;
+    internal static IEnumerable<string> ReservedControllerNames
+    {
+        get {return Crusader.Game.FrontierLords.Names.Concat(new[]{MarshalName,Marker,"The Captain"});}
+    }
+    internal static void RequireLiveHelper(string path)
+    {
+        CaptainRelease.RequireMatchingHelper(path);
+        var file=FileVersionInfo.GetVersionInfo(path);
+        if(!String.Equals(file.ProductVersion,LiveHelperVersion,StringComparison.Ordinal))
+            throw ControllerRegistry.Incompatible("helper",
+                "CaptainPeer.exe does not support live controller protocol LAI1 (found "+
+                (String.IsNullOrEmpty(file.ProductVersion)?"none":file.ProductVersion)+")");
+    }
+#endif
     private static readonly List<Process> processes=new List<Process>();
 
 #if !MARSHAL_PICKER
@@ -62,6 +79,16 @@ internal static class CaptainDuelPlugin
             if (!String.Equals(BitConverter.ToString(sha.ComputeHash(stream)).Replace("-",""),Crusader.Game.GameBuild.NativeSha256,StringComparison.OrdinalIgnoreCase))
             { Notice="Frontier Lords requires Crusader DE 2.8.2."; logger.LogWarning(Notice); return; }
         }
+#if LIVE_CONTROLLERS
+        try {
+            Registry=ControllerRegistry.Read(peerPath,ReservedControllerNames);
+            foreach(string problem in Registry.Problems) logger.LogWarning(problem);
+        } catch(Exception e) {
+            if(!(e is IOException || e is InvalidDataException || e is UnauthorizedAccessException ||
+                 e is System.Text.DecoderFallbackException)) throw;
+            logger.LogWarning("[controller-incompatible] Could not read local controller allowlist: "+e.Message);
+        }
+#endif
         var patches=new Harmony("local.captain.duel");
         foreach(var type in typeof(CaptainDuelPlugin).Assembly.GetTypes())
             if(type.Namespace!= "MarchMarshal" && Attribute.IsDefined(type,typeof(HarmonyPatch)))
@@ -73,7 +100,13 @@ internal static class CaptainDuelPlugin
     {
         string session=steam && !String.IsNullOrEmpty(SteamCaptain.RecordingMatchId) ? SteamCaptain.RecordingMatchId : Guid.NewGuid().ToString("N");
         string rules=Crusader.Game.FrontierLords.ReadRules();
-        if(!steam && Roster.Controllers.Count()>1) CaptainRelease.RequireMatchingHelper(PeerPath);
+#if LIVE_CONTROLLERS
+        if(Roster.Live.Count!=0) {
+            Registry.RequireManifest(Registry.Manifest);
+            RequireLiveHelper(PeerPath);
+        }
+#endif
+        if(!steam && Roster.UsesBatch) CaptainRelease.RequireMatchingHelper(PeerPath);
         foreach(int seat in Roster.Controllers) StartSeat(seed,seat,steam,session,rules);
         if(!steam) E.DLL_StartMultiplayerGameSynced();
         Running=!steam; Starting=false; SeedPending=false; DuelFrame.Reset();
@@ -87,9 +120,14 @@ internal static class CaptainDuelPlugin
         {
             string key=Guid.NewGuid().ToString("N");
             int port=((IPEndPoint)listener.LocalEndpoint).Port;
-            bool batch=onlineMatch || Roster.Controllers.Count()>1;
+            bool batch=onlineMatch || Roster.UsesBatch;
+            string mode=batch?"steam":"duel";
+#if LIVE_CONTROLLERS
+            bool live=Roster.Live.Count!=0;
+            if(live) mode="live-batch";
+#endif
             var launch=new ProcessStartInfo {
-                FileName=PeerPath,Arguments="\""+Data+"\" "+port+" "+key+(batch?" steam":" duel"),
+                FileName=PeerPath,Arguments="\""+Data+"\" "+port+" "+key+" "+mode,
                 UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(PeerPath)
             };
             launch.EnvironmentVariables["FRONTIER_SESSION"]=session;
@@ -107,6 +145,16 @@ internal static class CaptainDuelPlugin
             Wires.Add(seat,Wire);
             Wire.Timeout(12000);
             if(Wire.Input.ReadString()!=key) throw new InvalidDataException("Unexpected local peer.");
+#if LIVE_CONTROLLERS
+            if(live) {
+                int protocol;
+                try {protocol=Wire.Input.ReadInt32();}
+                catch(IOException) {throw ControllerRegistry.Incompatible("helper","missing live controller protocol");}
+                if(protocol!=ControllerRegistry.Protocol)
+                    throw ControllerRegistry.Incompatible("helper","different live controller protocol");
+                ControllerSelection.Write(Wire.Output,Registry.Manifest,Roster.Live);
+            }
+#endif
             Wire.Output.Write(Map);
             Wire.Output.Write(seed);
             Wire.Output.Write(HumanName);
@@ -116,7 +164,12 @@ internal static class CaptainDuelPlugin
             Wire.WriteBlock(Restart);
             Roster.Write(Wire,seat,MarshalInstalled && Roster.NameOf(seat)==MarshalName);
             Wire.Output.Flush();
-            if(Wire.Input.ReadInt32()<=0) throw new InvalidDataException("Captain could not load the selected map.");
+            if(Wire.Input.ReadInt32()<=0) {
+#if LIVE_CONTROLLERS
+                if(live) throw new InvalidDataException(Wire.Input.ReadString());
+#endif
+                throw new InvalidDataException("Captain could not load the selected map.");
+            }
             DuelLog.LogInfo(Roster.NameOf(seat)+" connected on AI seat "+seat+": "+Map);
         }
         finally { listener.Stop(); }
@@ -140,12 +193,18 @@ internal static class CaptainDuelPlugin
     internal static void Fail(Exception e)
     {
         Notice="AI seat disconnected. Return to the main menu and start a new skirmish.";
+#if LIVE_CONTROLLERS
+        if(e.Message.StartsWith("[controller-",StringComparison.Ordinal)) Notice=e.Message;
+#endif
         DuelLog.LogError(e);
         Stop();
     }
     internal static void FailStartup(Exception e)
     {
         Notice="Frontier Lords could not start. "+e.Message;
+#if LIVE_CONTROLLERS
+        if(e.Message.StartsWith("[controller-",StringComparison.Ordinal)) Notice=e.Message;
+#endif
         DuelLog.LogError("Frontier Lords startup failed before the match began: "+e);
         Stop();
     }
@@ -238,7 +297,7 @@ internal static class DuelSettings
         if(!CaptainDuelPlugin.Starting)return;
         CaptainDuelPlugin.Speed=setupData.starting_gamespeed;
         var transfer=E.setMPSetup(setupData);
-        if(!SteamCaptain.Configured && CaptainDuelPlugin.Roster!=null && CaptainDuelPlugin.Roster.Controllers.Count()>1 &&
+        if(!SteamCaptain.Configured && CaptainDuelPlugin.Roster!=null && CaptainDuelPlugin.Roster.UsesBatch &&
            LocalAutosave.Configure(setupData.autosave,ConfigSettings.GetMpAutoSavePath())) {
             transfer.autosave=0;
             // Clone the native settings, leaving the lobby's selected interval intact.
@@ -402,7 +461,7 @@ internal static class DuelFrame
         try {
             Updates++;
             bool audit=Updates==200 || Updates%600==0 || LocalAutosave.NeedsAudit;
-            if(wires.Count>1) {
+            if(roster.UsesBatch) {
                 byte flags=(byte)((DuelTick.NativePause?1:0)|(CaptainDuelPlugin.Skip?2:0)|(audit?4:0));
                 int scoreClock=checked((int)Crusader.Game.GameWorld.ReadScore().game_time);
                 if(Updates<=20 || scoreClock!=buf.gameState.game_time)

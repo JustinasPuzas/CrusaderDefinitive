@@ -13,6 +13,18 @@ internal sealed class SkirmishRoster
     internal readonly string LeaderName;
     internal readonly bool AdaptiveMarshal;
     private readonly SortedDictionary<int,string> controllers = new SortedDictionary<int,string>();
+#if LIVE_CONTROLLERS
+    internal readonly Dictionary<int,ControllerRegistry.Entry> Live = new Dictionary<int,ControllerRegistry.Entry>();
+#endif
+    internal bool UsesBatch
+    {
+        get {
+#if LIVE_CONTROLLERS
+            if(Live.Count!=0) return true;
+#endif
+            return controllers.Count>1;
+        }
+    }
     internal bool HasMarshal { get { return controllers.ContainsValue("The March Marshal"); } }
     internal IEnumerable<int> Controllers { get { return controllers.Keys; } }
     internal bool Controls(int seat) { return controllers.ContainsKey(seat); }

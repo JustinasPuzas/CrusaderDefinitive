@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -10,6 +11,9 @@ using Crusader.Game;
 using E=EngineInterface;
 
 [assembly: AssemblyFileVersion(CaptainRelease.FileVersion)]
+#if LIVE_CONTROLLERS
+[assembly: AssemblyInformationalVersion(CaptainRelease.FileVersion+"+live-LAI1")]
+#endif
 
 #if !MARSHAL_PICKER
 internal static class PeerMain
@@ -41,6 +45,13 @@ internal static class PeerMain
                 wire.Output.Write(token);
                 wire.Output.Flush();
                 if(mode=="team") PeerMatch.Team(data,wire);
+#if LIVE_CONTROLLERS
+                else if(mode=="live-batch") {
+                    wire.Output.Write(ControllerRegistry.Protocol);
+                    wire.Output.Flush();
+                    PeerMatch.Run(data,wire,true,true);
+                }
+#endif
                 else PeerMatch.Run(data,wire,mode=="steam");
             }
         }
@@ -66,24 +77,57 @@ internal static unsafe class PeerMatch
         } finally {dir.Delete(true);}
     }
 #endif
-    internal static void Run(string data,DuelWire wire,bool steam)
+    internal static void Run(string data,DuelWire wire,bool steam,bool live=false)
     {
-        string map = wire.Input.ReadString();
-        int seed = wire.Input.ReadInt32();
-        string humanName=wire.Input.ReadString(), mapTitle=wire.Input.ReadString();
-        int speed=wire.Input.ReadInt32();
-        byte[] setup = wire.ReadBlock(), restart = wire.ReadBlock();
-        if (setup.Length != Marshal.SizeOf(typeof(E.MultiplayerSetupTransferData)))
-            throw new InvalidDataException("Different match settings layout.");
         string work = Path.Combine(Path.GetTempPath(),"captain-duel-"+Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(work);
+        bool started=false;
         try {
+#if LIVE_CONTROLLERS
+            var liveSeats=new Dictionary<int,ControllerRegistry.Entry>();
+            if(live) {
+                var registry=ControllerRegistry.Read(typeof(PeerMatch).Assembly.Location,
+                    FrontierLords.Names.Concat(new[]{"The March Marshal","The Captain - Local Duel","The Captain"}));
+                liveSeats=ControllerSelection.Read(wire.Input,registry);
+            }
+#endif
+            string map = wire.Input.ReadString();
+            int seed = wire.Input.ReadInt32();
+            string humanName=wire.Input.ReadString(), mapTitle=wire.Input.ReadString();
+            int speed=wire.Input.ReadInt32();
+            byte[] setup = wire.ReadBlock(), restart = wire.ReadBlock();
+            if (setup.Length != Marshal.SizeOf(typeof(E.MultiplayerSetupTransferData)))
+                throw new InvalidDataException("Different match settings layout.");
+            Directory.CreateDirectory(work);
             E.sendPath(Path.Combine(data,"StreamingAssets"),Path.Combine(work,"auto.sav"),work);
             E.initMultiplayerGame(false,restart);
             fixed(byte* ptr=setup) E.DLL_ApplyMultiplayerSetupData(ptr);
             E.DLL_GameAction((int)Enums.GameActionCommand.MPConfig,speed,0,0);
             E.InitAIVLoading();
             var roster=SkirmishRoster.ReadAndApply(wire,humanName);
+#if LIVE_CONTROLLERS
+            foreach(int seat in roster.Controllers) {
+                ControllerRegistry.Entry entry;
+                if(liveSeats.TryGetValue(seat,out entry)) {
+                    if(entry.Name!=roster.NameOf(seat) || seat==roster.Captain && roster.AdaptiveMarshal)
+                        throw ControllerRegistry.Incompatible(entry.Id,"picker profile does not match the registered seat");
+                    roster.Live.Add(seat,entry);
+                } else if(live && !FrontierLords.Names.Contains(roster.NameOf(seat))) {
+                    throw ControllerRegistry.Incompatible("roster","missing live binding for seat "+seat);
+                }
+            }
+            if(roster.Live.Count!=liveSeats.Count)
+                throw ControllerRegistry.Incompatible("roster","live binding does not identify a controller seat");
+            ControllerRegistry.Entry owner=null;
+            bool hasLiveOwner=roster.Live.TryGetValue(roster.Captain,out owner);
+#endif
+            if(FrontierLords.Names.Contains(roster.LeaderName)
+#if LIVE_CONTROLLERS
+                || hasLiveOwner
+#endif
+            ) roster.CheckControllerAuthority();
+#if LIVE_CONTROLLERS
+            var strategy=hasLiveOwner ? LiveController.Load(owner) : null;
+#endif
             E.DLL_SetMPRandSeed(1234);
             var loaded=GameWorld.LoadSkirmishMap(map);
             if(loaded.mapSize<=0 || loaded.playerID!=roster.Captain)
@@ -93,8 +137,12 @@ internal static unsafe class PeerMatch
             E.SetUTF8MapName(mapTitle);
             E.DLL_SetMPRandSeed(seed);
             E.DLL_StartMultiplayerGameSynced();
+#if LIVE_CONTROLLERS
+            var extension=strategy==null ? null : new LiveController(strategy,roster.Captain,loaded.mapSize);
+#endif
             wire.Output.Write(loaded.mapSize);
             wire.Output.Flush();
+            started=true;
             int peaceMinutes;
             bool prebuilt;
             fixed(byte* ptr=setup) {
@@ -102,7 +150,19 @@ internal static unsafe class PeerMatch
                 peaceMinutes=options->peacetime;
                 prebuilt=options->advanced_skirmish_options!=0 && options->advopt_pre_build!=0;
             }
-            Play(wire,false,roster,steam,peaceMinutes,mapTitle,prebuilt,data,loaded.mapSize);
+            Play(wire,false,roster,steam,peaceMinutes,mapTitle,prebuilt,data,loaded.mapSize
+#if LIVE_CONTROLLERS
+                ,extension
+#endif
+            );
+        }
+        catch(Exception error) {
+            if(live && !started) {
+                wire.Output.Write(0);
+                wire.Output.Write(error.Message);
+                wire.Output.Flush();
+            }
+            throw;
         }
         finally {
             if (Directory.Exists(work)) Directory.Delete(work,true);
@@ -115,9 +175,17 @@ internal static unsafe class PeerMatch
             0,0,32,32,128,128,1,1,false,false,400,400,orders,selection,skip,prebuilt?24000:-32767,prebuilt?-32767:32000,
             Math.Max(0,mx-10),Math.Max(32,mx+10),Math.Max(0,my-10),Math.Max(32,my+10));
     }
-    private static void Play(DuelWire wire,bool team=false,SkirmishRoster roster=null,bool steam=false,int peaceMinutes=0,string mapTitle="Border Patrol",bool prebuilt=true,string gameData=null,int mapSize=800)
+    private static void Play(DuelWire wire,bool team=false,SkirmishRoster roster=null,bool steam=false,int peaceMinutes=0,string mapTitle="Border Patrol",bool prebuilt=true,string gameData=null,int mapSize=800
+#if LIVE_CONTROLLERS
+        ,LiveController extension=null
+#endif
+    )
     {
-        if(!team && FrontierLords.Names.Contains(roster.LeaderName))roster.CheckControllerAuthority();
+        if(!team && (FrontierLords.Names.Contains(roster.LeaderName)
+#if LIVE_CONTROLLERS
+            || extension!=null
+#endif
+        )) roster.CheckControllerAuthority();
         bool marshal=!team && roster.AdaptiveMarshal;
         var adaptive=marshal ? new MarchMarshal.Marshal(roster.Captain,roster.AlliedCpuSeats()) : null;
         var timer=new MarchMarshal.PeaceClock(peaceMinutes>0);
@@ -128,11 +196,19 @@ internal static unsafe class PeerMatch
         string replayOutcome="Recording";
         SteamReplay replay=null;
         int[] replayOpponents=team || marshal ? new int[0] : roster.Opponents();
-        var bot=marshal ? null : team ? new Captain(2,"player",true) :
+        bool nativeController=marshal;
+#if LIVE_CONTROLLERS
+        nativeController|=extension!=null;
+#endif
+        var bot=nativeController ? null : team ? new Captain(2,"player",true) :
             new Captain(roster.Captain,"opponent",false,roster.Opponents(),roster.AlliedCpuSeats());
         if(bot!=null) {
             if(!team && FrontierLords.Names.Contains(roster.LeaderName))
-                bot.SetFrontier(roster.LeaderName,roster.FrontierParty(),roster.TeamOf(roster.Captain));
+                bot.SetFrontier(roster.LeaderName,roster.FrontierParty()
+#if LIVE_CONTROLLERS
+                    .Where(seat=>!roster.Live.ContainsKey(seat)).ToArray()
+#endif
+                    ,roster.TeamOf(roster.Captain));
             if(!team && FrontierLords.Names.Contains(roster.LeaderName))
                 Console.WriteLine("Frontier authority: autonomous AI seat {0}, native local registration {0}, human seats {1}, build {2}.",
                     roster.Captain, roster.HumanSeats(), typeof(DuelWire).Assembly.GetName().Version);
@@ -178,7 +254,7 @@ internal static unsafe class PeerMatch
                     int mx=-1,my=-1;
                     if(marshal) {mx=adaptive.MouseX;my=adaptive.MouseY;}
 #if !MARSHAL_PICKER
-                    else {mx=bot.MouseX;my=bot.MouseY;}
+                    else if(bot!=null) {mx=bot.MouseX;my=bot.MouseY;}
 #endif
                     int renderCount=0;
                     bool nativeAdvanced=true;
@@ -237,6 +313,9 @@ internal static unsafe class PeerMatch
                                 hud->peasants_available_for_troops,hud->popularity,hud->tax_rate,stocks,teams,timer.Active,board);
                         }
 #if !MARSHAL_PICKER
+#if LIVE_CONTROLLERS
+                        else if(extension!=null) extension.Step(hud,board);
+#endif
                         else {
                             ++steps;
                             if(replay!=null)bot.ObserveRecordingStep(steps,hud,board);

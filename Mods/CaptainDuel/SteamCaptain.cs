@@ -20,6 +20,9 @@ internal static class SteamCaptain
 {
     // Peers must agree on the Frontier-only picker and roster rules.
     internal const string Version=CaptainRelease.FileVersion, Capability="frontier_lords_v2", MatchKey="frontier_match_v2";
+#if LIVE_CONTROLLERS
+    private const string ControllerManifestKey="frontier_live_manifest_v1";
+#endif
     internal static bool Configured {get {return session!=null;}}
     internal static string Mode {get {var m=session; return m==null ? "Steam match" : m.Mode;}}
     internal static volatile bool Active;
@@ -68,7 +71,15 @@ internal static class SteamCaptain
         if(!SteamManager.Initialized) return;
         if(lobby.identifier!=announced) {
             SteamMatchmaking.SetLobbyMemberData(lobby.id,Capability,Profile);
-            if(SteamMatchmaking.GetLobbyMemberData(lobby.id,SteamUser.GetSteamID(),Capability)==Profile)
+#if LIVE_CONTROLLERS
+            string manifest=CaptainDuelPlugin.Registry.Manifest;
+            if(manifest.Length!=0) SteamMatchmaking.SetLobbyMemberData(lobby.id,ControllerManifestKey,manifest);
+#endif
+            if(SteamMatchmaking.GetLobbyMemberData(lobby.id,SteamUser.GetSteamID(),Capability)==Profile
+#if LIVE_CONTROLLERS
+                && (manifest.Length==0 || SteamMatchmaking.GetLobbyMemberData(lobby.id,SteamUser.GetSteamID(),ControllerManifestKey)==manifest)
+#endif
+            )
                 announced=lobby.identifier;
         }
     }
@@ -103,8 +114,22 @@ internal static class SteamCaptain
         var missing=lobby.members.FirstOrDefault(m=>!m.SkirmishMember && !m.IsSelf() &&
             !Supports(SteamMatchmaking.GetLobbyMemberData(lobby.id,m.id,Capability),needsMarshal,needsCaptain));
         if(missing!=null) {Notice(missing.Name+" needs the matching adaptive lord package before starting.");return false;}
-        var seats=selected.Select(pair=>pair.Key+","+lobby.getTeam(lobby.GetLobbyMemberFromThis_PlayerID(pair.Key))+","+
-            Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(pair.Value)));
+#if LIVE_CONTROLLERS
+        var live=PickerSeats.Roster(lobby.getThisPlayerFromSteamID(SteamUser.GetSteamID().m_SteamID),selected).Live;
+        if(live.Count!=0) {
+            string issue=ControllerManifestMismatch(lobby);
+            if(issue!=null) {Notice(issue);return false;}
+        }
+#endif
+        var seats=selected.Select(pair=>{
+            string row=pair.Key+","+lobby.getTeam(lobby.GetLobbyMemberFromThis_PlayerID(pair.Key))+","+
+                Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(pair.Value));
+#if LIVE_CONTROLLERS
+            ControllerRegistry.Entry controller;
+            if(live.TryGetValue(pair.Key,out controller)) row+=","+controller.Id+","+controller.Hash;
+#endif
+            return row;
+        });
         string decision=SteamUser.GetSteamID().m_SteamID+"/"+Guid.NewGuid().ToString("N")+"/"+String.Join(";",seats);
         if(!SteamMatchmaking.SetLobbyData(lobby.id,MatchKey,decision)) {
             Notice("Steam could not publish the adaptive lord settings. Start again.");return false;
@@ -112,6 +137,19 @@ internal static class SteamCaptain
         CaptainDuelPlugin.Notice="";
         return true;
     }
+#if LIVE_CONTROLLERS
+    private static string ControllerManifestMismatch(Platform_Multiplayer.MPLobby lobby)
+    {
+        string manifest=CaptainDuelPlugin.Registry.Manifest;
+        if(manifest.Length==0) return "[controller-incompatible] Fix the local controller allowlist before starting.";
+        foreach(var member in lobby.members.Where(m=>!m.SkirmishMember)) {
+            string theirs=SteamMatchmaking.GetLobbyMemberData(lobby.id,member.id,ControllerManifestKey);
+            if(String.IsNullOrEmpty(theirs)) return "[controller-unavailable] "+member.Name+" needs the matching locally enabled controller manifest.";
+            if(theirs!=manifest) return "[controller-incompatible] "+member.Name+" has a different locally enabled controller manifest.";
+        }
+        return null;
+    }
+#endif
     internal static void Configure(Platform_Multiplayer mp,FileHeader map,int coopTrailID,E.MultiplayerSetupData settings)
     {
         CaptainDuelPlugin.Stop();
@@ -136,16 +174,39 @@ internal static class SteamCaptain
             throw new InvalidDataException("Invalid adaptive lord match settings.");
         RecordingMatchId=id.ToString("N");
         var selected=new SortedDictionary<int,string>();
+#if LIVE_CONTROLLERS
+        var live=new Dictionary<int,ControllerRegistry.Entry>();
+#endif
         foreach(var entry in fields[2].Split(';')) {
             var parts=entry.Split(',');
             int seat,team;
-            if(parts.Length!=3 || !int.TryParse(parts[0],out seat) || !int.TryParse(parts[1],out team) ||
+            if((parts.Length!=3
+#if LIVE_CONTROLLERS
+                && parts.Length!=5
+#endif
+                ) || !int.TryParse(parts[0],out seat) || !int.TryParse(parts[1],out team) ||
                 !snapshot.Members.Any(m=>m.IsComputer && m.Seat==seat && m.Team==team))
                 throw new InvalidDataException("The AI seat assignments changed. Start the match again.");
             string name=System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(parts[2]));
+#if LIVE_CONTROLLERS
+            if(parts.Length==5) {
+                var controller=CaptainDuelPlugin.Registry.Require(parts[3],parts[4]);
+                var member=lobby.GetLobbyMemberFromThis_PlayerID(seat);
+                if(name!=controller.Name || !SteamLobby.Member.HasCustomProfile(lobby,member,seat) ||
+                    !SteamLobby.Member.MatchesCustomLord(lobby,member,seat,controller.Name))
+                    throw ControllerRegistry.Incompatible(controller.Id,"native picker profile does not match the match seat");
+                live.Add(seat,controller);
+            } else
+#endif
             if(!Crusader.Game.FrontierLords.Names.Contains(name)) throw new InvalidDataException("Unknown Frontier lord.");
             selected.Add(seat,name);
         }
+#if LIVE_CONTROLLERS
+        if(live.Count!=0) {
+            string issue=ControllerManifestMismatch(lobby);
+            if(issue!=null) throw new InvalidDataException(issue);
+        }
+#endif
         var members=snapshot.Members.Where(m=>m.IsSteamPeer).ToDictionary(m=>m.Seat,m=>m.Id);
         int host=snapshot.HostSeat, local=snapshot.LocalSeat;
         if(!members.ContainsKey(host) || !members.ContainsKey(local) || members.Keys.Any(k=>k<=0 || k>8) || selected.Keys.Any(members.ContainsKey))
