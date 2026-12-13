@@ -438,8 +438,10 @@ public sealed unsafe partial class Captain
         RequireIL(cap.LayerDefenseSiteFunded(new Site { Mapper = SquareTowerMapper, X = 636, Y = 430 }, &hud, buildings),
             "SquareTower artillery defense must unblock once fallback StoneBarracks stands");
 
-        // Verify FindInitialRecruitSite + SurveyFrontierSettlement refusal path also blacklists (645,439)
-        // and falls back cleanly without breaking ResolveProtectedRecruitSite!
+        // Verify FindInitialRecruitSite + SurveyFrontierSettlement ACTUAL retry sequence:
+        // attempt #1 picks (645,439) -> refusal #1 cools down (tick 2160 returns null, NO premature
+        // 1-refusal exterior fallback!) -> after cooldown expires at tick 3300, attempt #2 retries
+        // (645,439) -> refusal #2 blacklists (645,439) -> tick 3400 cleanly falls back outside InnerLayer!
         OpeningOrderSink initSink;
         var initCap = CreateILCaptain(home, enemy, read, tier1, out initSink);
         initCap.layerCapacity[tier1] = new List<TeamEnclosure.CapacitySite> {
@@ -452,15 +454,30 @@ public sealed unsafe partial class Captain
         var initSite1 = initCap.FindInitialRecruitSite(barracksPlan, 2000, 22, own, buildings);
         RequireIL(initSite1 != null && initSite1.X == 645 && initSite1.Y == 439,
             "initial FindInitialRecruitSite should try sole inner pad (645,439) first");
-        // Simulate 2 unconfirmed InitialRecruit settlement expirations via SurveyFrontierSettlement.
+        // Refusal #1 at native 2080 via SurveyFrontierSettlement.
         initCap.settlementRequests[StoneBarracks] = new SettlementRequest {
             X = 645, Y = 439, Expires = 2080, InitialRecruit = true, Name = barracksPlan.Name,
             ServiceName = barracksPlan.Building.Name, Existing = new HashSet<uint>()
         };
         var initHud = new E.PlayStateReturnData { game_time = 2080, gold = 1600, total_food = 80, population = 48 };
         initCap.SurveyFrontierSettlement(2080, &initHud, null, own);
+        RequireIL(!initCap.IsLayerSiteBlacklisted("barracks", 645, 439),
+            "single InitialRecruit refusal must not blacklist (645,439) prematurely");
+        // Tick 2160 (still cooling down after 1st refusal): must wait instead of early exterior fallback!
+        initCap.layerPlacementTick = 2160;
+        var initCooling = initCap.FindInitialRecruitSite(barracksPlan, 2160, 22, own, buildings);
+        RequireIL(initCooling == null,
+            "FindInitialRecruitSite must wait through 1st-refusal cooldown instead of falling back early (got " +
+            (initCooling == null ? "null" : initCooling.X + "," + initCooling.Y) + ")");
+        // Tick 3300 (cooldown expired): actual retry #2 MUST re-select (645,439)!
+        initCap.layerPlacementTick = 3300;
+        var initSite2 = initCap.FindInitialRecruitSite(barracksPlan, 3300, 22, own, buildings);
+        RequireIL(initSite2 != null && initSite2.X == 645 && initSite2.Y == 439,
+            "FindInitialRecruitSite retry #2 after cooldown must retry (645,439), got " +
+            (initSite2 == null ? "null" : initSite2.X + "," + initSite2.Y));
+        // Refusal #2 at native 3380 -> permanently blacklists (645,439).
         initCap.settlementRequests[StoneBarracks] = new SettlementRequest {
-            X = 645, Y = 439, Expires = 3380, InitialRecruit = true, Name = barracksPlan.Name,
+            X = initSite2.X, Y = initSite2.Y, Expires = 3380, InitialRecruit = true, Name = barracksPlan.Name,
             ServiceName = barracksPlan.Building.Name, Existing = new HashSet<uint>()
         };
         initHud.game_time = 3380;
@@ -472,6 +489,57 @@ public sealed unsafe partial class Captain
         RequireIL(initFallback != null && !(initFallback.X == 645 && initFallback.Y == 439) &&
             !tier1.ContainsInterior(initFallback.X, initFallback.Y, 4),
             "FindInitialRecruitSite must fall back outside InnerLayer once (645,439) is blacklisted");
+
+        // Verify QA Finding #1: if sole inner pad (645,439) clears the 4-tile ClearCursor envelope but
+        // fails EstatePlacement at offsets 5-6 (blocking (650,439), (645,444), (650,444)), LayerPlacement
+        // must screen EstatePlacement during enumeration and advance immediately to a valid exterior pad
+        // instead of looping on (645,439) forever without submitting an order!
+        var approachTiles = new Dictionary<int, E.LogicDebugInfo>(tiles);
+        foreach (var blocker in new[] { new[] { 650, 439 }, new[] { 645, 444 }, new[] { 650, 444 } }) {
+            approachTiles[ILKey(blocker[0], blocker[1])] = new E.LogicDebugInfo {
+                structure_layer = 778, path_connection_layer = 1, path_linkage_layer = 0,
+                height_layer = H, default_height_layer = H, logic_layer = 0x8000
+            };
+        }
+        Func<int, int, E.LogicDebugInfo> approachRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return approachTiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(H);
+        };
+        OpeningOrderSink approachSink;
+        var approachCap = CreateILCaptain(home, enemy, approachRead, tier1, out approachSink);
+        approachCap.layerCapacity[tier1] = new List<TeamEnclosure.CapacitySite> {
+            new TeamEnclosure.CapacitySite { Purpose = "stockpile", X = 661, Y = 450, Size = 6 },
+            new TeamEnclosure.CapacitySite { Purpose = "barracks", X = 645, Y = 439, Size = 6 }
+        };
+        approachCap.layerPlacementTick = 1000;
+        int ax = home.X, ay = home.Y;
+        RequireIL(approachCap.LayerPlacement(barracksPlan, buildings, ref ax, ref ay),
+            "LayerPlacement must not stall when sole inner pad fails EstatePlacement approach checks");
+        RequireIL(!(ax == 645 && ay == 439) && !tier1.ContainsInterior(ax, ay, 4),
+            "when sole inner pad (645,439) fails EstateApproach at offsets 5-6, must advance to exterior fallback, got (" + ax + "," + ay + ")");
+        string approachWhy;
+        RequireIL(approachCap.EstatePlacement(barracksPlan, own, buildings, ax, ay, approachRead(ax, ay), out approachWhy),
+            "selected fallback (" + ax + "," + ay + ") must satisfy EstatePlacement: " + approachWhy);
+
+        // Verify Standards readback alignment: ObserveLayerServiceAttempts waits while settlementRequests
+        // is still awaiting its 80-native-tick serial window, and recognizes a reused slot Id with a new Serial.
+        OpeningOrderSink rbSink;
+        var rbCap = CreateILCaptain(home, enemy, read, tier1, out rbSink);
+        var rbBuildings = new List<Building>(buildings);
+        rbCap.TrackLayerServiceRequest(1000, barracksPlan, rbBuildings, &hud, 645, 439);
+        rbCap.settlementRequests[StoneBarracks] = new SettlementRequest {
+            X = 645, Y = 439, Expires = 1080, Name = barracksPlan.Name,
+            ServiceName = barracksPlan.Building.Name, Existing = new HashSet<uint>()
+        };
+        rbCap.ObserveLayerServiceAttempts(1025, rbBuildings, &hud);
+        RequireIL(rbCap.LayerServiceRefusalCount("barracks") == 0 && rbCap.layerServiceAttempts.Count == 1,
+            "ObserveLayerServiceAttempts must wait while settlementRequests is still awaiting native confirmation");
+        // New building arrives reusing an existing slot Id (home.Id = 1) with a fresh Serial -> must count as seen!
+        rbCap.settlementRequests.Remove(StoneBarracks);
+        rbBuildings.Add(new Building { Id = 1, Serial = 99999u, Owner = 1, Type = StoneBarracks, X = 645, Y = 439 });
+        rbCap.ObserveLayerServiceAttempts(1050, rbBuildings, &hud);
+        RequireIL(rbCap.LayerServiceRefusalCount("barracks") == 0 && rbCap.layerServiceAttempts.Count == 0,
+            "ObserveLayerServiceAttempts must recognize a newly built structure with a reused slot Id and fresh Serial");
 
         // Also verify Tier 2 preference: when Tier 2 (ringStage == 2) exists and (645,439) is blacklisted,
         // StoneBarracks falls back INSIDE Tier 2 (shared) first!
@@ -497,6 +565,41 @@ public sealed unsafe partial class Captain
         RequireIL(!cap.StockpileExpansionBlocked(StoneBarracks, t2x, t2y, buildings) &&
             !tier1.BlocksGateOutlet(t2x, t2y, true) && !tier2.BlocksGateOutlet(t2x, t2y, true),
             "Tier-2 StoneBarracks fallback must honor Stockpile #2 and all Tier 1/Tier 2 gate outlets");
+
+        // Also verify Tier 2 fallback rejects a disconnected Tier 2 shelf (Finding #2: both fallback tiers
+        // must require a verified footprint-to-keep ground route!).
+        var t2DiscTiles = new Dictionary<int, E.LogicDebugInfo>(tiles);
+        var t2DiscBuildings = new List<Building>(buildings);
+        var t2DiscRing = TeamEnclosure.Layered(new List<Building> { home }, enemy, t2DiscBuildings, read, tier1, 2);
+        RequireIL(t2DiscRing != null, "Tier 2 plan should succeed for disconnected Tier-2 route check");
+        // Seal every InnerLayer gate with an impassable terrain barrier so Tier 2 interior is
+        // completely cut off from the keep's ground component!
+        var t2Impassable = new E.LogicDebugInfo {
+            path_connection_layer = 0, path_linkage_layer = 0, height_layer = H, default_height_layer = H, logic_layer = 0x0080
+        };
+        foreach (var g in tier1.Sites.Where(s => IsStoneGateMapper(s.Mapper))) {
+            for (int dx = -4; dx <= 4; dx++)
+                for (int dy = -4; dy <= 4; dy++)
+                    t2DiscTiles[ILKey(g.X + dx, g.Y + dy)] = t2Impassable;
+        }
+        Func<int, int, E.LogicDebugInfo> t2DiscRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return t2DiscTiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(H);
+        };
+        OpeningOrderSink t2DiscSink;
+        var t2DiscCap = CreateILCaptain(home, enemy, t2DiscRead, tier2, out t2DiscSink);
+        t2DiscCap.previousPerimeters.Add(tier1);
+        t2DiscCap.ringStage = 2;
+        t2DiscCap.layerCapacity[tier1] = new List<TeamEnclosure.CapacitySite> {
+            new TeamEnclosure.CapacitySite { Purpose = "stockpile", X = 661, Y = 450, Size = 6 },
+            new TeamEnclosure.CapacitySite { Purpose = "barracks", X = 645, Y = 439, Size = 6 }
+        };
+        t2DiscCap.RecordLayerServiceRefusal("barracks", 645, 439, 1000);
+        t2DiscCap.RecordLayerServiceRefusal("barracks", 645, 439, 1620);
+        t2DiscCap.layerPlacementTick = 3000;
+        int td2x = home.X, td2y = home.Y;
+        RequireIL(!t2DiscCap.LayerPlacement(barracksPlan, t2DiscBuildings, ref td2x, ref td2y),
+            "Tier-2 fallback must REJECT disconnected Tier-2 pads when gates to Tier 2 are impassable (got " + td2x + "," + td2y + ")");
     }
 
     private static void CheckCompactRadius13InnerLayerGranaryMarketAndCoreFallback()
@@ -589,6 +692,85 @@ public sealed unsafe partial class Captain
         }
         RequireIL(placedCoords.Select(c => ILKey(c.Item2, c.Item3)).Distinct().Count() == 5,
             "all five core/service fallback placements must occupy distinct clear exterior pads");
+
+        // Verify QA Finding #2 (Disconnected shelf rejection + wide keep-connected exterior route):
+        // Separate an exterior shelf at (324, 284)/(324, 288) from the compact ring's keep component
+        // with an impassable terrain barrier (path_connection_layer == 0).
+        var discTiles = new Dictionary<int, E.LogicDebugInfo>();
+        var discBuildings = new List<Building>();
+        PaintILKeepAndDoors(discTiles, discBuildings, home, H);
+        discBuildings.Add(enemy);
+        discBuildings.Add(campground);
+        PaintILBlock(discTiles, campground.Id, 300, 306, 308, 312, H);
+        discTiles[ILKey(295, 295)] = new E.LogicDebugInfo {
+            structure_layer = 0, path_connection_layer = 1, path_linkage_layer = 255,
+            height_layer = H, default_height_layer = H, logic_layer = 0x1000, organism_layer = 1
+        };
+        for (int q = 0; q < quads.Length; q++) {
+            var sp = new Building { Id = 100 + q, Owner = 1, Type = Stockpile, X = quads[q][0], Y = quads[q][1] };
+            discBuildings.Add(sp);
+            PaintILBlock(discTiles, sp.Id, sp.X, sp.X + 1, sp.Y, sp.Y + 1, H);
+        }
+        // Paint impassable ring surrounding compactInner [286..314, 286..314] so ONLY the inner
+        // component is reachable from the keep, while the exterior shelf around (324,284)-(324,288) is dry
+        // and flat but completely disconnected from the keep!
+        var impassable = new E.LogicDebugInfo {
+            path_connection_layer = 0, path_linkage_layer = 0, height_layer = H, default_height_layer = H, logic_layer = 0x0080
+        };
+        for (int px = 284; px <= 316; px++) {
+            for (int py = 284; py <= 316; py++) {
+                if (px >= 287 && px <= 313 && py >= 287 && py <= 313) continue;
+                discTiles[ILKey(px, py)] = impassable;
+            }
+        }
+        Func<int, int, E.LogicDebugInfo> discRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return discTiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(H);
+        };
+        var discInner = BuildCompactRadius13Enclosure(home, enemy, discBuildings, discRead);
+        OpeningOrderSink discSink;
+        var discCap = CreateILCaptain(home, enemy, discRead, discInner, out discSink);
+        discCap.layerPlacementTick = 400;
+        var granPlan = new Plan("granary", 1, 24);
+        int dx0 = home.X, dy0 = home.Y;
+        RequireIL(!discCap.LayerPlacement(granPlan, discBuildings, ref dx0, ref dy0),
+            "exterior fallback must REJECT disconnected exterior shelf (got " + dx0 + "," + dy0 + ")");
+
+        // Now carve a narrow connected dry land bridge heading north past boundary+12 (y <= 274)
+        // to a connected exterior meadow around (303, 254), while keeping the closer East shelf
+        // around (324, 284) disconnected behind impassable terrain!
+        for (int py = 262; py <= 286; py++) {
+            for (int px = 301; px <= 305; px++) discTiles.Remove(ILKey(px, py));
+        }
+        // Keep the rest of the perimeter disconnected between y=262..286 except the northern bridge,
+        // and isolate the east shelf (x >= 314) completely past the entire wide-route BFS window (y=180..420)!
+        for (int py = 180; py <= 420; py++)
+            for (int px = 314; px <= 316; px++)
+                discTiles[ILKey(px, py)] = impassable;
+        // Also seal the west/south exterior outside the bridge (y >= 262, x <= 300 or x >= 306) so the
+        // ONLY connected exterior pad lies beyond compactInner.boundary + 12 (y < 274, requiring wide route search)!
+        for (int px = 180; px <= 313; px++) {
+            for (int py = 262; py <= 286; py++) {
+                if (px >= 301 && px <= 305) continue;
+                discTiles[ILKey(px, py)] = impassable;
+            }
+        }
+        for (int px = 180; px <= 313; px++)
+            for (int py = 287; py <= 420; py++)
+                if (!(px >= 287 && px <= 313 && py >= 287 && py <= 313))
+                    discTiles[ILKey(px, py)] = impassable;
+
+        OpeningOrderSink wideSink;
+        var wideCap = CreateILCaptain(home, enemy, discRead, discInner, out wideSink);
+        wideCap.layerPlacementTick = 500;
+        int wx = home.X, wy = home.Y;
+        RequireIL(wideCap.LayerPlacement(granPlan, discBuildings, ref wx, ref wy),
+            "wider keep-route search must reach a connected exterior pad beyond boundary+12");
+        RequireIL(wx < 314 && wy <= 261,
+            "connected wide exterior fallback must land on the connected northern meadow (x<314, y<=261), not disconnected east shelf (" + wx + "," + wy + ")");
+        var wideRoutes = discInner.SurveyGroundRoutes(discBuildings, discRead, null, 68).Cells;
+        RequireIL(ServiceFootprintTouchesRoute(wx, wy, wideRoutes),
+            "selected wide exterior pad (" + wx + "," + wy + ") must touch the verified keep route component");
     }
 
     private static void CheckWoodcutter1StallDoesNotFreezeOpeningEconomy()
@@ -654,6 +836,48 @@ public sealed unsafe partial class Captain
                 "staffed-but-undelivered Woodcutter #1 with 63 wood froze " + p.Name);
         }
 
+        // Case C (QA Finding #3): Woodcutter #1 exists and is ASLEEP (WorkforceBudget omits sleeping huts ->
+        // FirstFoodOrTimber(Woodcutter) == true while Count(Woodcutter) == 1!). Recovery MUST pass Estate,
+        // Workforce, and BuildLoopWoodAffordable!
+        cap.workforce = new WorkforceBudget();
+        cap.workforce.Observe(Woodcutter, 1, 0, 1); // sleep == 1 -> omitted by WorkforceBudget
+        cap.workforce.Observe(Orchard, 0, 1, 1);
+        cap.timberOutput.Observe(7000, 0, false);
+        RequireIL(cap.workforce.FirstFoodOrTimber(Woodcutter),
+            "precondition: asleep Woodcutter #1 leaves FirstFoodOrTimber(Woodcutter) == true");
+        RequireIL(cap.EstateBuildReady(woodPlan, &hud) && cap.WorkforceMayBuild(woodPlan, &hud) &&
+            BuildLoopWoodAffordable(true, Woodcutter, MapperWoodCost(woodPlan.Building.Mapper), hud.resources[GoodWood]),
+            "asleep Woodcutter #1 with 63 wood and 24 idle peasants must not block Woodcutter #2 recovery");
+
+        // Case D (QA Finding #3): Awake undelivered Woodcutter #1 with exact native cost (3 wood) MUST pass
+        // EstateBuildReady, WorkforceMayBuild, AND BuildLoopWoodAffordable; < 3 wood (2 or 0) MUST stay gated!
+        cap.workforce = new WorkforceBudget();
+        cap.workforce.Observe(Woodcutter, 0, 1, 1);
+        cap.workforce.Observe(Orchard, 0, 1, 1);
+        cap.timberOutput.Observe(7200, 0, true);
+        hud.resources[GoodWood] = 3;
+        RequireIL(cap.EstateBuildReady(woodPlan, &hud) && cap.WorkforceMayBuild(woodPlan, &hud) &&
+            BuildLoopWoodAffordable(true, Woodcutter, MapperWoodCost(woodPlan.Building.Mapper), hud.resources[GoodWood]),
+            "awake undelivered Woodcutter #1 must allow Woodcutter #2 recovery at its native 3-wood cost across all gates");
+        hud.resources[GoodWood] = 2;
+        RequireIL(!cap.EstateBuildReady(woodPlan, &hud) &&
+            !BuildLoopWoodAffordable(true, Woodcutter, MapperWoodCost(woodPlan.Building.Mapper), hud.resources[GoodWood]),
+            "2 wood (< 3 native cost) must keep Woodcutter #2 gated");
+
+        // Case E (QA Finding #4): Quarry #1 combined opening gates at exact 20 wood while timber delivery is stalled!
+        cap.frontierStone = true;
+        hud.resources[GoodWood] = 20;
+        RequireIL(cap.EstateBuildReady(quarryPlan, &hud) &&
+            cap.WorkforceMayBuild(quarryPlan, &hud) &&
+            cap.FrontierBuildAllowed(quarryPlan, &hud) &&
+            cap.StoneIndustryAffordable(quarryPlan, &hud) &&
+            BuildLoopWoodAffordable(true, Quarry, MapperWoodCost(quarryPlan.Building.Mapper), hud.resources[GoodWood]) &&
+            EarlyQuarryBuildPriority(true, true, Quarry, 1, 1, 4, 1, 1, 0, 0, hud.resources[GoodWood], hud.peasants_available_for_troops, 6000, 0) == 0,
+            "Quarry #1 must pass ALL combined opening gates (estate/workforce/frontier/industry/build-loop/priority) at exact 20 wood during stalled timber startup");
+        hud.resources[GoodWood] = 19;
+        RequireIL(!cap.EstateBuildReady(quarryPlan, &hud) && !cap.StoneIndustryAffordable(quarryPlan, &hud),
+            "19 wood (< 20 native quarry cost) must keep Quarry #1 gated");
+
         // Negative 1: Genuinely wood-starved (0 wood, !Delivered) MUST remain gated cleanly!
         hud.resources[GoodWood] = 0;
         foreach (var p in new[] { woodPlan, stockPlan, quarryPlan, oxPlan, engPlan, orchardPlan, barracksPlan }) {
@@ -671,14 +895,17 @@ public sealed unsafe partial class Captain
                 "low wood (15 < 20) must keep non-woodcutter opening build " + p.Name + " gated");
         }
 
-        // Negative 3: Empty stockpile (counts[Stockpile] == 0) allows Stockpile #1 ONLY and gates all else!
+        // Negative 3: Empty stockpile (counts[Stockpile] == 0) allows Stockpile #1 ONLY and gates all else
+        // (including when Woodcutter #1 is asleep)!
         hud.resources[GoodWood] = 63;
         cap.counts[Stockpile] = 0;
+        cap.workforce = new WorkforceBudget();
+        cap.workforce.Observe(Woodcutter, 1, 0, 1);
         RequireIL(cap.EstateBuildReady(stockPlan, &hud),
             "empty stockpile must still allow building Stockpile #1");
         foreach (var p in new[] { woodPlan, quarryPlan, engPlan, barracksPlan }) {
             RequireIL(!cap.EstateBuildReady(p, &hud),
-                "empty stockpile protection must gate " + p.Name);
+                "empty stockpile protection must gate " + p.Name + " even with asleep Woodcutter #1");
         }
         cap.counts[Stockpile] = 4;
 
@@ -763,6 +990,69 @@ public sealed unsafe partial class Captain
         cap.curtain.Add(new Site { Mapper = WallMapper, X = 630, Y = 448, Confirmed = true });
         RequireIL(!cap.TradeFrontierStone(11600, &tradeHud) && sink.Sold.Count == 0,
             "must stop pre-wall stone exports once curtain wall sealing has started");
+        cap.curtain.Clear();
+
+        // QA Finding #5 + Standards: (a) Pre-ring peace with standing Inn, Orchard, Quarry, Barracks must NOT
+        // sell at 40s/600g and then rebuy at 35s/635g on successive 300-tick trade windows; (b) stale quarry
+        // output (>= QuarryHaulStallTicks = 6000 ticks since last delivery) must NOT export; (c) standing wall
+        // observed via layerTerrain (even with Confirmed == false) must stop pre-wall stone export!
+        OpeningOrderSink pingSink;
+        var pingTiles = new Dictionary<int, E.LogicDebugInfo>();
+        Func<int, int, E.LogicDebugInfo> pingRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return pingTiles.TryGetValue(ILKey(x, y), out t) ? t : ILGround(130);
+        };
+        var pingCap = CreateILCaptain(home, enemy, pingRead, null, out pingSink); // pre-ring: shared == null, ringStage == 0
+        pingCap.SetPeaceMinutes(30); // peaceEndClock = 72001
+        pingCap.frontierStone = true;
+        pingCap.counts[Market] = 1;
+        pingCap.counts[Granary] = 1;
+        pingCap.counts[Inn] = 1;
+        pingCap.counts[Orchard] = 5;
+        pingCap.counts[Quarry] = 1;
+        pingCap.counts[StoneBarracks] = 1;
+        pingCap.frontierStoneTarget = 100;
+        pingCap.workforce.Observe(Woodcutter, 0, 1, 1);
+        pingCap.workforce.Observe(Orchard, 0, 1, 1);
+        pingCap.timberOutput.Observe(8000, 100, true);
+        pingCap.timberOutput.Observe(9000, 110, true);
+        pingCap.foodOutput.Observe(8000, 80, true);
+        pingCap.foodOutput.Observe(9000, 96, true);
+        pingCap.ObserveQuarryStoneOutput(9000, 24, 1);
+        var pingHud = new E.PlayStateReturnData {
+            game_time = 10000, gold = 600, total_food = 60, population = 32, popularity = 80
+        };
+        pingHud.resources[GoodStone] = 40;
+        pingHud.trade_sell_amounts[GoodStone] = 5;
+        pingHud.trade_buy_costs[GoodStone] = 70;
+        pingHud.trade_buy_amounts[GoodStone] = 5;
+        RequireIL(pingCap.TradeFrontierStone(10000, &pingHud) && pingSink.Sold.Count == 1 && pingSink.Bought.Count == 0,
+            "pre-ring active quarry with 40s/600g should export 5 surplus stone");
+        pingSink.Sold.Clear(); pingSink.Bought.Clear();
+        pingHud.game_time = 10300;
+        pingHud.resources[GoodStone] = 35;
+        pingHud.gold = 635;
+        RequireIL(!pingCap.TradeFrontierStone(10300, &pingHud) && pingSink.Bought.Count == 0 && pingSink.Sold.Count == 0,
+            "must NOT rebuy stone at 35s/635g on the next 300-tick window (sell-buy-sell ping-pong)");
+        // 10,000 ticks after last quarry delivery (19,000 - 9,000 >= 6,000): stale quarry must NOT export!
+        pingSink.Sold.Clear(); pingSink.Bought.Clear();
+        pingHud.game_time = 19000;
+        pingHud.resources[GoodStone] = 45;
+        pingHud.gold = 600;
+        pingCap.TradeFrontierStone(19000, &pingHud);
+        RequireIL(pingSink.Sold.Count == 0,
+            "must NOT export pre-wall stone 10,000 ticks after last quarry delivery");
+        // Fresh delivery again, but an unconfirmed curtain wall tile is standing on layerTerrain -> must NOT export!
+        pingSink.Sold.Clear(); pingSink.Bought.Clear();
+        pingCap.ObserveQuarryStoneOutput(19200, 48, 1);
+        pingCap.curtain.Add(new Site { Mapper = WallMapper, X = 630, Y = 448, Confirmed = false });
+        pingTiles[ILKey(630, 448)] = ILWall(130);
+        pingHud.game_time = 19600;
+        pingHud.resources[GoodStone] = 50;
+        pingHud.gold = 600;
+        pingCap.TradeFrontierStone(19600, &pingHud);
+        RequireIL(pingSink.Sold.Count == 0,
+            "must observe standing curtain wall via layerTerrain and stop pre-wall stone export");
 
         // 3. Initial stone -> priority defensive tower (with climbable access) FIRST instead of half-built
         //    unsealed curtain wall fragment!

@@ -63,14 +63,18 @@ public sealed unsafe partial class Captain
         var stockpileReserve = StockpileExpansionReserve(buildings, InnerLayer);
         Func<int,int,bool> reserved = (x,y) => Reserved(x,y) || reservedOuter != null && reservedOuter.Reserved(x,y) ||
             stockpileReserve.Contains(RecruitSiteKey(x,y));
-        Func<int,int,E.LogicDebugInfo,string> allowed = (x,y,tile) => {
-            if (InitialRecruitSiteCoolingDown(recruitSiteRetryAfter,plan.Type,x,y,clock) ||
-                IsLayerSiteRejected(plan.Building.Name,x,y) ||
-                FrontierMineralReserved(plan.Type,x,y) ||
+        Func<int,int,E.LogicDebugInfo,string> geometricAllowed = (x,y,tile) => {
+            if (FrontierMineralReserved(plan.Type,x,y) ||
                 StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve))
                 return null;
             string why;
             return EstatePlacement(plan,own,buildings,x,y,tile,out why) ? why : null;
+        };
+        Func<int,int,E.LogicDebugInfo,string> allowed = (x,y,tile) => {
+            if (InitialRecruitSiteCoolingDown(recruitSiteRetryAfter,plan.Type,x,y,clock) ||
+                IsLayerSiteRejected(plan.Building.Name,x,y))
+                return null;
+            return geometricAllowed(x,y,tile);
         };
 
         if (region == null) return SelectInitialRecruitSite(home,radius,layerTerrain,reserved,allowed);
@@ -78,23 +82,47 @@ public sealed unsafe partial class Captain
         var routePlan = shared != null && ringStage >= 2 ? shared : region;
         var routes = routePlan.GroundRoutes(buildings,layerTerrain,closedWorkerGates.Keys);
         if (routes.Count == 0) return null;
-        InitialRecruitSite protectedSite = null;
+        HashSet<int> wideRoutes = null;
+        bool wideRouteChecked = false;
+        Func<HashSet<int>> getWideRoutes = () => {
+            if (!wideRouteChecked) {
+                wideRouteChecked = true;
+                var wideSurvey = routePlan.SurveyGroundRoutes(buildings,layerTerrain,closedWorkerGates.Keys,68);
+                if (wideSurvey.Cells.Count > 0 && (wideSurvey.AllKeepsConnected ||
+                    home != null && wideSurvey.Seeds.Any(s => s.KeepId == home.Id && s.Reached)))
+                    wideRoutes = wideSurvey.Cells;
+            }
+            return wideRoutes;
+        };
+        Func<int,int,int> recruitCooldown = (x,y) => {
+            int after;
+            return recruitSiteRetryAfter.TryGetValue(RecruitSiteRetryKey(plan.Type,x,y), out after) && clock < after
+                ? layerPlacementTick + (after - clock) : 0;
+        };
+        InitialRecruitSite candidateSite = null;
         int targetX = home.X, targetY = home.Y;
-        LayerPlacement(plan,buildings,ref targetX,ref targetY,(x,y) => {
-            string why = allowed(x,y,layerTerrain(x,y));
+        bool placed = LayerPlacement(plan,buildings,ref targetX,ref targetY,(x,y) => {
+            // Keep transient cooldown screening out of candidateAllowed so LayerPlacement counts
+            // geometrically valid inner pads accurately and waits through 1st-refusal cooldown
+            // instead of falling back prematurely before the 2nd refusal blacklists the site.
+            string why = geometricAllowed(x,y,layerTerrain(x,y));
             if (why == null) return false;
-            bool reaches = InitialRecruitTouchesRoute(x,y,routes) ||
-                (!routePlan.ContainsInterior(x,y,-10) &&
-                    InitialRecruitReachesKeep(new InitialRecruitSite { X = x, Y = y }, home, 52, layerTerrain));
+            bool reaches = InitialRecruitTouchesRoute(x,y,routes);
+            if (!reaches && !routePlan.ContainsInterior(x,y,-10)) {
+                var wider = getWideRoutes();
+                reaches = wider != null && InitialRecruitTouchesRoute(x,y,wider);
+            }
             if (!reaches) return false;
             int rim = InitialRecruitRim(x,y,layerTerrain,reserved);
             if (rim < 0) return false;
-            protectedSite = new InitialRecruitSite {
+            candidateSite = new InitialRecruitSite {
                 X = x, Y = y, RimObstructions = rim,
                 Reason = why + (region.ContainsInterior(x,y,4) ? ", protected recruiting site" : ", exterior/Tier-2 recruiting fallback")
             };
             return true;
-        });
+        }, stockpileReserve, respectRetryAfter: false, externalCooldownUntil: recruitCooldown);
+        InitialRecruitSite protectedSite = placed && candidateSite != null &&
+            candidateSite.X == targetX && candidateSite.Y == targetY ? candidateSite : null;
 
         return ResolveProtectedRecruitSite(plan.Type,protectedSite,() =>
             SelectInitialRecruitSite(home,44,layerTerrain,

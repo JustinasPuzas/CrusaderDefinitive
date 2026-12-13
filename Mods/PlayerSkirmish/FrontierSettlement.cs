@@ -40,6 +40,7 @@ public sealed unsafe partial class Captain
     private void SurveyFrontierSettlement(int tick, E.PlayStateReturnData* hud, Battlefield board, List<Building> own)
     {
         if (frontierName == null) return;
+        if (tick > layerPlacementTick) layerPlacementTick = tick;
         foreach (int type in settlementRequests.Keys.ToArray()) {
             SettlementRequest request;
             if (!settlementRequests.TryGetValue(type, out request)) continue;

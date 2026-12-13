@@ -98,7 +98,7 @@ public sealed unsafe partial class Captain {
     private Dictionary<string,int> layerServiceRefusalCounts=new Dictionary<string,int>();
     private HashSet<string> layerBlacklistedSites=new HashSet<string>();
     private HashSet<string> layerExteriorFallbackServices=new HashSet<string>();
-    private sealed class LayerServiceAttempt {public string Name;public int Type,X,Y,Tick;public HashSet<int> PriorIds;}
+    private sealed class LayerServiceAttempt {public string Name;public int Type,X,Y,Tick;public HashSet<int> PriorIds;public HashSet<uint> PriorSerials;}
     private readonly Dictionary<string,int> layerPlacementRetryAfter=new Dictionary<string,int>();
     private readonly List<LayerServiceAttempt> layerServiceAttempts=new List<LayerServiceAttempt>();
     private readonly List<object> castleServiceChanges=new List<object>();
@@ -155,7 +155,12 @@ public sealed unsafe partial class Captain {
     private void ObserveLayerServiceAttempts(int tick,List<Building> buildings,E.PlayStateReturnData* hud) {
         layerPlacementTick=tick;
         foreach(var attempt in layerServiceAttempts.Where(a=>tick-a.Tick>=20).ToArray()) {
-            bool seen=buildings.Any(b=>!attempt.PriorIds.Contains(b.Id) && b.Owner==seat && b.Type==attempt.Type && SupportDistance(b.X,b.Y,attempt.X,attempt.Y)<=4);
+            bool seen=buildings.Any(b=>b.Owner==seat && b.Type==attempt.Type &&
+                SupportDistance(b.X,b.Y,attempt.X,attempt.Y)<=4 &&
+                (!attempt.PriorIds.Contains(b.Id) || attempt.PriorSerials!=null && !attempt.PriorSerials.Contains(b.Serial)));
+            // Keep waiting while settlement readback is still awaiting native confirmation across
+            // its 80-native-tick serial window instead of recording a premature refusal at 20 ticks.
+            if(!seen && settlementRequests!=null && settlementRequests.ContainsKey(attempt.Type))continue;
             if(!seen)RecordLayerServiceRefusal(attempt.Name,attempt.X,attempt.Y,tick);
             else ClearLayerServiceRefusals(attempt.Name);
             ServiceDiagnostic(tick,attempt.Name,seen?"observed":"refused",seen?"native building observed":
@@ -171,7 +176,9 @@ public sealed unsafe partial class Captain {
     private void TrackLayerServiceRequest(int tick,Plan plan,List<Building> buildings,E.PlayStateReturnData* hud,int x,int y) {
         string name=plan.Building.Name;
         if(frontierName==null || !LayerCore.Contains(name) && !LayerManufacturing(name) && name!="post")return;
-        layerServiceAttempts.Add(new LayerServiceAttempt{Name=name,Type=plan.Type,X=x,Y=y,Tick=tick,PriorIds=new HashSet<int>(buildings.Select(b=>b.Id))});
+        layerServiceAttempts.Add(new LayerServiceAttempt{Name=name,Type=plan.Type,X=x,Y=y,Tick=tick,
+            PriorIds=new HashSet<int>(buildings.Select(b=>b.Id)),
+            PriorSerials=new HashSet<uint>(buildings.Select(b=>b.Serial))});
         ServiceDiagnostic(tick,name,"requested","native build tool requested; awaiting a new matching structure identity",hud,x,y);
     }
     private bool layerBreachObserved;
@@ -262,13 +269,26 @@ public sealed unsafe partial class Captain {
         }
         return false;
     }
-    private bool LayerPlacement(Plan plan,List<Building> buildings,ref int x,ref int y,Func<int,int,bool> candidateAllowed=null,HashSet<int> existingStockpileReserve=null) {
+    private static bool ServiceFootprintTouchesRoute(int sx,int sy,HashSet<int> routes) {
+        if(routes==null || routes.Count==0)return false;
+        int width=GameWorld.NativeWidth;
+        if(!routes.Contains(sx*width+sy))return false;
+        for(int offset=-2;offset<=2;offset++) {
+            if(GameWorld.ContainsCoordinate(sx+offset,sy-3) && routes.Contains((sx+offset)*width+(sy-3)) ||
+                GameWorld.ContainsCoordinate(sx+offset,sy+3) && routes.Contains((sx+offset)*width+(sy+3)) ||
+                GameWorld.ContainsCoordinate(sx-3,sy+offset) && routes.Contains((sx-3)*width+(sy+offset)) ||
+                GameWorld.ContainsCoordinate(sx+3,sy+offset) && routes.Contains((sx+3)*width+(sy+offset)))
+                return true;
+        }
+        return false;
+    }
+    private bool LayerPlacement(Plan plan,List<Building> buildings,ref int x,ref int y,Func<int,int,bool> candidateAllowed=null,HashSet<int> existingStockpileReserve=null,bool respectRetryAfter=true,Func<int,int,int> externalCooldownUntil=null) {
         if(frontierName==null || InnerLayer==null)return true;
         bool core=LayerCore.Contains(plan.Building.Name);
         var region=LayerServiceRegion(plan.Building.Name);
         int retry;
         if(region!=null && (layerServiceAttempts.Any(a=>a.Name==plan.Building.Name) ||
-            candidateAllowed==null && layerPlacementRetryAfter.TryGetValue(plan.Building.Name,out retry) && layerPlacementTick<retry))return false;
+            respectRetryAfter && layerPlacementRetryAfter.TryGetValue(plan.Building.Name,out retry) && layerPlacementTick<retry))return false;
         var stockpileReserve=plan.Type==Stockpile ? null : (existingStockpileReserve ?? StockpileExpansionReserve(buildings,InnerLayer));
         if(region==null) {
             var capacity = layerCapacity.Values.SelectMany(s=>s).ToArray();
@@ -294,6 +314,7 @@ public sealed unsafe partial class Captain {
             return inRegion.Count==0;
         }
         string name=plan.Building.Name;
+        var own=buildings.Where(b=>b.Owner==seat).ToList();
         var promises=LayerSlots(InnerLayer,buildings,1);
         var candidates=new List<TeamEnclosure.CapacitySite>();
         var seenInner=new HashSet<int>();
@@ -323,14 +344,24 @@ public sealed unsafe partial class Captain {
             if(!region.ContainsInterior(sx,sy,4))continue;
             if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
             if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
+            if(Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy) || FrontierMineralReserved(plan.Type,sx,sy))continue;
             if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
             string reason;
             if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,reserveRadius,out reason))continue;
+            string estateWhy;
+            if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,layerTerrain(sx,sy),out estateWhy))continue;
             if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
             innerGeometric++;
             if(IsLayerSiteBlacklisted(name,sx,sy)) {innerBlacklisted++;continue;}
-            if(layerRejectedSites!=null && layerRejectedSites.TryGetValue(ServiceSite(name,sx,sy),out until) && layerPlacementTick<until) {
-                if(until<earliestRetry)earliestRetry=until;
+            int coolUntil=0;
+            if(layerRejectedSites!=null && layerRejectedSites.TryGetValue(ServiceSite(name,sx,sy),out until) && layerPlacementTick<until)
+                coolUntil=until;
+            if(externalCooldownUntil!=null) {
+                int extUntil=externalCooldownUntil(sx,sy);
+                if(extUntil>coolUntil)coolUntil=extUntil;
+            }
+            if(coolUntil>0) {
+                if(coolUntil<earliestRetry)earliestRetry=coolUntil;
                 continue;
             }
             x=sx;y=sy;return true;
@@ -340,7 +371,7 @@ public sealed unsafe partial class Captain {
             innerBlacklisted>=innerGeometric ||
             LayerServiceRefusalCount(name)>=LayerSiteBlacklistThreshold ||
             (layerPlacementTick>=300 && earliestRetry==int.MaxValue);
-        if(allowFallback && TryLayerServiceExteriorFallback(plan,region,buildings,promises,stockpileReserve,baseReserved,candidateAllowed,ref x,ref y)) {
+        if(allowFallback && TryLayerServiceExteriorFallback(plan,region,own,buildings,promises,stockpileReserve,baseReserved,candidateAllowed,externalCooldownUntil,ref x,ref y)) {
             ExteriorFallbackServices.Add(name);
             return true;
         }
@@ -351,39 +382,59 @@ public sealed unsafe partial class Captain {
             : layerPlacementTick+600;
         return false;
     }
-    private bool TryLayerServiceExteriorFallback(Plan plan,TeamEnclosure region,List<Building> buildings,
+    private bool TryLayerServiceExteriorFallback(Plan plan,TeamEnclosure region,List<Building> own,List<Building> buildings,
         List<TeamEnclosure.CapacitySite> promises,HashSet<int> stockpileReserve,Func<int,int,bool> baseReserved,
-        Func<int,int,bool> candidateAllowed,ref int x,ref int y) {
+        Func<int,int,bool> candidateAllowed,Func<int,int,int> externalCooldownUntil,ref int x,ref int y) {
         string name=plan.Building.Name;
         Func<int,int,bool> exteriorReserved=(px,py)=>
             baseReserved(px,py) ||
             InnerLayer.BlocksGateOutlet(px,py,true) ||
             shared!=null && shared.BlocksGateOutlet(px,py,true) ||
             previousPerimeters!=null && previousPerimeters.Any(p=>p.BlocksGateOutlet(px,py,true));
-        Building approachDest=home;
-        if(WorkforceBudget.Food(plan.Type) && buildings!=null && home!=null) {
-            var gran=buildings.Where(b=>b.Owner==seat && b.Type==Granary)
-                .OrderBy(b=>SupportDistance(home.X,home.Y,b.X,b.Y)).FirstOrDefault();
-            if(gran!=null)approachDest=gran;
-        }
-        int keepHeight=home!=null ? layerTerrain(home.X,home.Y).default_height_layer : 0;
+        var tileCache=new Dictionary<int,E.LogicDebugInfo>();
+        Func<int,int,E.LogicDebugInfo> cachedRead=(px,py)=>{
+            if(!GameWorld.ContainsCoordinate(px,py))return new E.LogicDebugInfo();
+            int key=px*GameWorld.NativeWidth+py;
+            E.LogicDebugInfo cached;
+            if(!tileCache.TryGetValue(key,out cached))tileCache[key]=cached=layerTerrain(px,py);
+            return cached;
+        };
+        int keepHeight=home!=null ? cachedRead(home.X,home.Y).default_height_layer : 0;
         var routePlan=shared!=null && ringStage>=2 ? shared : InnerLayer;
-        var routeSurvey=routePlan.SurveyGroundRoutes(buildings,layerTerrain,closedWorkerGates!=null?(IEnumerable<int>)closedWorkerGates.Keys:null);
-        var connectedRoutes=routeSurvey.AllKeepsConnected && routeSurvey.Cells.Count>0 ? routeSurvey.Cells : null;
+        var closed=closedWorkerGates!=null?(IEnumerable<int>)closedWorkerGates.Keys:null;
+        Func<TeamEnclosure.GroundRouteSurvey,HashSet<int>> validRoutes=survey=>
+            survey!=null && survey.Cells!=null && survey.Cells.Count>0 &&
+            (survey.AllKeepsConnected || home!=null && survey.Seeds.Any(s=>s.KeepId==home.Id && s.Reached))
+                ? survey.Cells : null;
+        var localRoutes=validRoutes(routePlan.SurveyGroundRoutes(buildings,cachedRead,closed,12));
+        if(localRoutes==null)return false;
+        HashSet<int> wideRoutes=null;
+        bool wideComputed=false;
+        Func<HashSet<int>> getWideRoutes=()=>{
+            if(!wideComputed) {
+                wideComputed=true;
+                wideRoutes=validRoutes(routePlan.SurveyGroundRoutes(buildings,cachedRead,closed,68));
+            }
+            return wideRoutes;
+        };
         Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,bool,int,int[],bool> pick=(pool,routesFilter,checkElevation,resRadius,chosen)=>{
+            if(routesFilter==null || routesFilter.Count==0)return false;
             foreach(var slot in pool) {
                 int sx=slot.X,sy=slot.Y;
                 if(!GameWorld.ContainsCoordinate(sx,sy) || IsLayerSiteRejected(name,sx,sy))continue;
+                if(externalCooldownUntil!=null && externalCooldownUntil(sx,sy)>0)continue;
                 if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
                 if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
+                if(Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy) || FrontierMineralReserved(plan.Type,sx,sy))continue;
                 if(home!=null && !WithinKeepEstate(home,buildings,sx,sy))continue;
                 if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
-                if(routesFilter!=null && !routesFilter.Contains(sx*GameWorld.NativeWidth+sy))continue;
-                if(checkElevation && home!=null && Math.Abs(layerTerrain(sx,sy).default_height_layer-keepHeight)>16)continue;
+                if(!ServiceFootprintTouchesRoute(sx,sy,routesFilter))continue;
+                if(checkElevation && home!=null && Math.Abs(cachedRead(sx,sy).default_height_layer-keepHeight)>16)continue;
                 string reason;
-                if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,exteriorReserved,resRadius,out reason))continue;
-                if(!CastleServicePolicy.FlatServiceFootprint(sx,sy,layerTerrain))continue;
-                if(approachDest!=null && !EstateApproach(sx,sy,approachDest.X,approachDest.Y))continue;
+                if(!CastleServicePolicy.ClearCursor(sx,sy,cachedRead,exteriorReserved,resRadius,out reason))continue;
+                if(!CastleServicePolicy.FlatServiceFootprint(sx,sy,cachedRead))continue;
+                string estateWhy;
+                if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,cachedRead(sx,sy),out estateWhy))continue;
                 if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
                 chosen[0]=sx;chosen[1]=sy;
                 return true;
@@ -411,13 +462,13 @@ public sealed unsafe partial class Captain {
             for(int d=12;d<=64;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
                 if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)
                     addT2(new TeamEnclosure.CapacitySite{X=home.X+dx,Y=home.Y+dy,Purpose="tier2 service fallback",Size=6});
-            if(connectedRoutes!=null && pick(tier2Pool,connectedRoutes,true,3,chosenOut) ||
-                pick(tier2Pool,null,true,3,chosenOut)) {
+            if(pick(tier2Pool,localRoutes,true,3,chosenOut) ||
+                pick(tier2Pool,getWideRoutes(),true,3,chosenOut)) {
                 x=chosenOut[0];y=chosenOut[1];
                 return true;
             }
         }
-        // Priority 2: validated keep-approach exterior site honoring wall/gate/stockpile/road clearances.
+        // Priority 2: validated keep-approach exterior site with a verified keep ground route.
         var exteriorPool=new List<TeamEnclosure.CapacitySite>();
         var seenExt=new HashSet<int>();
         Action<int,int> addExt=(px,py)=>{
@@ -429,8 +480,8 @@ public sealed unsafe partial class Captain {
             if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addExt(home.X+dx,home.Y+dy);
         for(int d=10;d<=34;d+=4)for(int dx=-d;dx<=d;dx+=4)for(int dy=-d;dy<=d;dy+=4)
             if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addExt(home.X+dx,home.Y+dy);
-        if(connectedRoutes!=null && pick(exteriorPool,connectedRoutes,true,4,chosenOut) ||
-            pick(exteriorPool,null,true,4,chosenOut)) {
+        if(pick(exteriorPool,localRoutes,true,4,chosenOut) ||
+            pick(exteriorPool,getWideRoutes(),true,4,chosenOut)) {
             x=chosenOut[0];y=chosenOut[1];
             return true;
         }

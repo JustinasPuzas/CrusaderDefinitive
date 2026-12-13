@@ -346,7 +346,7 @@ public sealed unsafe partial class Captain
             if(frontierName!=null && p.Type==StoneBarracks) {
                 // The barracks costs 15 stone and takes no timber.
                 if(hud->resources[GoodStone]<15 || HasObservedLayerBreach(buildings))continue;
-            } else if (hud->resources[GoodWood] < 5 && p.Type != Granary && (frontierName==null || p.Type!=Stockpile)) continue;
+            } else if (!BuildLoopWoodAffordable(frontierName!=null, p.Type, MapperWoodCost(p.Building.Mapper), hud->resources[GoodWood])) continue;
             int attempt = Count(trials,p.Type);
             int radius = Math.Min(p.Radius + growthStage*10, 12 + attempt / 3);
             // Find room for a first barracks even after housing fills the keep approaches.
@@ -443,7 +443,7 @@ public sealed unsafe partial class Captain
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site outside buildable bounds or reserved");
                 continue;
             }
-            var ground=Terrain(x,y);
+            var ground=(layerTerrain ?? Terrain)(x,y);
             if (ground.structure_layer!=0 || ((p.Type==Orchard || p.Type==DairyFarm) && ground.town_oasis==0) ||
                 FrontierMineralReserved(p.Type,x,y)) {
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site occupied, unfertile or reserved for minerals");

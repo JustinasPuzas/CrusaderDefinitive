@@ -482,12 +482,20 @@ public sealed unsafe partial class Captain
         return reserve;
     }
 
+    private static bool RecentQuarryStoneDelivery(int quarries,bool quarryStoneDelivered,
+        int lastQuarryStoneClock,int clock)
+    {
+        return quarries>0 && quarryStoneDelivered &&
+            clock>=lastQuarryStoneClock && clock-lastQuarryStoneClock<QuarryHaulStallTicks;
+    }
+
     private static int PreWallStoneExportReserve(bool peaceful,int peaceEndClock,int clock,
         int threat,bool hasBreach,bool curtainWallStarted,int quarries,bool quarryStoneDelivered,
-        bool hasBarracks,int gold,int marketRequest)
+        int lastQuarryStoneClock,bool hasBarracks,int gold,int marketRequest)
     {
         if(!peaceful || threat>0 || hasBreach || curtainWallStarted ||
-            quarries<=0 || !quarryStoneDelivered || gold>=1000)
+            !RecentQuarryStoneDelivery(quarries,quarryStoneDelivered,lastQuarryStoneClock,clock) ||
+            gold>=1000)
             return int.MaxValue;
         if(peaceEndClock>0 && peaceEndClock-clock<=24000)
             return int.MaxValue;
@@ -504,10 +512,13 @@ public sealed unsafe partial class Captain
         bool foodEmergency=hud->total_food<25 && hud->gold<160;
         int liquidReserve=target+marketRequests[GoodStone];
         int exportReserve=liquidReserve+(foodEmergency ? 0 : 10);
-        bool curtainWallStarted=CurtainWallStarted();
+        bool curtainWallStarted=CurtainWallStarted(layerTerrain);
+        bool recentPreWallQuarry=peaceActive && frontierThreat==0 && !layerBreachObserved &&
+            !curtainWallStarted && RecentQuarryStoneDelivery(quarries,quarryStoneDelivered,lastQuarryStoneClock,hud->game_time) &&
+            (peaceEndClock<=0 || peaceEndClock-hud->game_time>24000);
         int preWallReserve=PreWallStoneExportReserve(peaceActive,peaceEndClock,hud->game_time,
             frontierThreat,layerBreachObserved,curtainWallStarted,quarries,quarryStoneDelivered,
-            Count(counts,StoneBarracks)>0,hud->gold,marketRequests[GoodStone]);
+            lastQuarryStoneClock,Count(counts,StoneBarracks)>0,hud->gold,marketRequests[GoodStone]);
         if(preWallReserve<exportReserve)exportReserve=preWallReserve;
         if(CanExport(hud,GoodStone,exportReserve)) {
             playerOrders.Sell(Goods.STORED_STONE_BLOCKS);nextStoneTrade=tick+300;return true;
@@ -544,6 +555,9 @@ public sealed unsafe partial class Captain
             Count(counts,Inn),Count(counts,Bakery),Count(counts,Orchard),shared!=null,ringStage,enclosed,
             previousPerimeters.Count,postPaid,peaceEndClock,hud->game_time,resourceDemand,resourceReserve,
             quarrySupplyViable);
+        // Keep pre-wall stone exports (gold < 1000) and stone imports strictly disjoint while
+        // quarries are actively delivering pre-wall stone, preventing sell-buy-sell ping-pong.
+        if(recentPreWallQuarry)reserve=Math.Max(reserve,1200);
         int stoneQuote=GoodBuyQuote(hud,Goods.STORED_STONE_BLOCKS);
         int availableGold=hud->gold-PendingGoldDebits(hud->game_time);
         if(availableGold>reserve+Math.Max(100,stoneQuote) &&

@@ -749,18 +749,28 @@ public sealed unsafe partial class Captain
         }
     }
 
+    private static bool BuildLoopWoodAffordable(bool isFrontier, int type, int woodCost, int wood)
+    {
+        if (type == Granary || isFrontier && type == Stockpile) return true;
+        int floor = isFrontier && type == Woodcutter ? Math.Max(3, woodCost) : 5;
+        return wood >= floor;
+    }
+
     private static bool OpeningTimberStartupBuildAllowed(int type, int existingCount, int stockpiles, int quarries,
-        int woodCost, int workplaceSlots, bool timberDelivered, bool foodServed,
+        int woodCost, int workplaceSlots, bool localTimberFlowing, bool foodServed,
         int wood, int totalFood, int idlePeasants)
     {
-        if (timberDelivered || stockpiles <= 0) return false;
+        if (localTimberFlowing || stockpiles <= 0) return false;
         if (type == Woodcutter) {
-            // Never let an undelivered Woodcutter #1 block Woodcutter #2/#3 recovery while
+            // Never let an undelivered or asleep Woodcutter #1 block Woodcutter #2/#3 recovery while
             // on-hand wood can pay for another hut and an idle peasant is available.
             return existingCount < 3 && wood >= Math.Max(3, woodCost) && idlePeasants >= 1;
         }
         if (!IsOpeningInfrastructureDuringTimberStartup(type, existingCount, quarries)) return false;
-        int minWood = Math.Max(20, woodCost + 5);
+        // Align Quarry #1 with the 20-wood opening priority threshold; retain the +5 margin for other builds.
+        int minWood = type == Quarry && existingCount == 0
+            ? Math.Max(20, woodCost)
+            : Math.Max(20, woodCost + 5);
         if (wood < minWood) return false;
         bool foodSafe = foodServed || totalFood >= 20 || type == Orchard;
         if (!foodSafe) return false;
@@ -775,15 +785,17 @@ public sealed unsafe partial class Captain
         if (settlementRequests.ContainsKey(plan.Type) ||
             estateRetries.TryGetValue(plan.Type,out retry) && !retry.Ready(hud->game_time)) return false;
         if (plan.Type == Hovel || plan.Type == Granary || plan.Type == Market) return true;
-        if (workforce.FirstFoodOrTimber(plan.Type))
-            return Count(counts,plan.Type)==0 && (plan.Type == Woodcutter ? Count(counts,Stockpile)>0 : Count(counts,Granary)>0);
+        if (plan.Type == Woodcutter && Count(counts,Stockpile)==0) return false;
+        if (workforce.FirstFoodOrTimber(plan.Type) && Count(counts,plan.Type)==0)
+            return plan.Type == Woodcutter ? Count(counts,Stockpile)>0 : Count(counts,Granary)>0;
         if (closeWorkforceThreat >= 7 && (plan.Type == MercenaryPost || plan.Type == StoneBarracks || plan.Type == BedouinStockade) &&
             Count(counts,plan.Type) == 0) return true;
         if (plan.Type == Stockpile && Count(counts,Stockpile)==0) return true;
         if (FrontierCoreReady(hud)) return true;
+        bool localTimberFlowing = workforce.TimberStaffed && timberOutput.Delivered;
         return OpeningTimberStartupBuildAllowed(plan.Type, Count(counts,plan.Type), Count(counts,Stockpile),
             Count(counts,Quarry), MapperWoodCost(plan.Building.Mapper), WorkplaceSlots(plan.Type),
-            timberOutput.Delivered, FrontierFoodServed(hud), hud->resources[GoodWood],
+            localTimberFlowing, FrontierFoodServed(hud), hud->resources[GoodWood],
             hud->total_food, hud->peasants_available_for_troops);
     }
 
@@ -898,7 +910,9 @@ public sealed unsafe partial class Captain
         // Check an exit past the footprint toward the estate. Live worker arrivals
         // and delivery readbacks verify whether it joins a longer native route.
         for (int n=4;n<=6;n++) {
-            var tile=layerTerrain(x+dx*n,y+dy*n);
+            int px = x+dx*n, py = y+dy*n;
+            if (!GameWorld.ContainsCoordinate(px, py)) return false;
+            var tile=layerTerrain(px,py);
             if (tile.path_connection_layer<=0 || tile.structure_layer!=0 || TeamEnclosure.Wall(tile) ||
                 (tile.logic_layer&MoatFlag)!=0) return false;
         }

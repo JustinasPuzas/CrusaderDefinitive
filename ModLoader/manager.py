@@ -75,7 +75,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "1b074c41848783af3c93355702b3e7953597c7ef254eb75ea1208d0ea7813410",  # replay-theater/snapshots/player-skirmish release
         "0eaf143c10d4a981201890cbcbb0d52ab94a616673b13b76c85079b7ad9a377d",  # tier2-walls-gates/stockpile2-reservation release
         "50197bc258b8309e49a075527fce5ab29493338ca04ccf229c5d78c6cf66333c",  # iron-mine mineral survey/corridor release
-        "c63f0e10d4de01fa54143f18cf8b26a74910e180c5ad654a8ff39ab5bac17097",  # inner-layer service fallback/opening freeze/early quarry release
+        "9c8c4bb5a7a2403eadba6229a74fb6329ddb9dc518e9bf8b2fe1c307a20f79cb",  # inner-layer service fallback/opening freeze/early quarry release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -86,7 +86,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "a35c68dd7fe4c4cbd64c18e08d36d861bdb3f001fa501c4475c24dd351016e40",  # tier2-walls-gates/stockpile2-reservation release
         "bbf42f78d46f85646461ec73ea0c981eef3472eae8be8c49d749ef878be25f3f",  # quarry-aware pre-quarry stone-import cap release
         "68e96ac87fad0e0af43569a9ef790c6ef4a396fbe977bed76697c736e163420a",  # iron-mine mineral survey/corridor release
-        "e739e1996987d65498424a2c6184546acbbeaed675f6ac1b9439263d1fe0a591",  # inner-layer service fallback/opening freeze/early quarry release
+        "22f54c82e525a91113c9946c938fbedabe16ec05355c2c81b36c9413da0570c1",  # inner-layer service fallback/opening freeze/early quarry release
     }),
 }
 
