@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import uuid
 import zipfile
 
 import manager
@@ -24,7 +25,7 @@ class LoaderTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="crusader-loader-test-")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.game = self.root / "game"
         managed = self.game / DATA / "Managed"
         managed.mkdir(parents=True)
@@ -368,8 +369,24 @@ class LoaderTest(unittest.TestCase):
             }
         return cls._STOCK_CONTROLLER_CACHE
 
+    def _alternating_stock_builder(self, stock_a, stock_b):
+        runtime, disabled = self.install.paths(self.captain, self.captain.units[-1])
+
+        def build(_data, files, _stage):
+            existing = None
+            for folder in (runtime, disabled):
+                candidate = folder / "CaptainDuel.dll"
+                if candidate.is_file():
+                    existing = candidate.read_bytes()
+                    break
+            chosen = stock_b if existing == stock_a["CaptainDuel.dll"] else stock_a
+            for name, payload in chosen.items():
+                files["game", "BepInEx/plugins/CaptainDuel/" + name] = payload
+
+        return build
+
     @staticmethod
-    def _copy_frontier_sources(dest_root, *, lf=False):
+    def _copy_frontier_sources(dest_root, *, lf=False, crlf=False):
         for rel_dir in ("Mods/CaptainDuel", "Mods/PlayerSkirmish", "Mods/MarchMarshal", "Shared", "Shared/Game", "Shared/Online"):
             src_dir = ROOT / rel_dir
             for src in src_dir.iterdir():
@@ -377,7 +394,11 @@ class LoaderTest(unittest.TestCase):
                     dest = dest_root / rel_dir / src.name
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     raw = src.read_bytes()
-                    dest.write_bytes(raw.replace(b"\r\n", b"\n") if lf else raw)
+                    if lf:
+                        raw = raw.replace(b"\r\n", b"\n")
+                    elif crlf:
+                        raw = raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+                    dest.write_bytes(raw)
 
     def test_prune_frontier_migrations_bounds_backups_and_preserves_user_edits(self):
         stock_ctrl = self._stock_controller_bytes()
@@ -406,10 +427,12 @@ class LoaderTest(unittest.TestCase):
             manager._normalized_cli_assembly_sha256(verified_exe_bytes),
             manager.VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES["captainpeer.exe"],
         )
-        stock_adviser_crlf = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
-        stock_replay_crlf = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()
-        stock_adviser_lf = stock_adviser_crlf.replace(b"\r\n", b"\n")
-        stock_replay_lf = stock_replay_crlf.replace(b"\r\n", b"\n")
+        stock_adviser_raw = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
+        stock_replay_raw = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()
+        stock_adviser_lf = stock_adviser_raw.replace(b"\r\n", b"\n")
+        stock_replay_lf = stock_replay_raw.replace(b"\r\n", b"\n")
+        stock_adviser_crlf = stock_adviser_lf.replace(b"\n", b"\r\n")
+        stock_replay_crlf = stock_replay_lf.replace(b"\n", b"\r\n")
 
         for index, tx_id in enumerate(ids):
             stamp = 1_700_000_000 + index * 100
@@ -561,21 +584,28 @@ class LoaderTest(unittest.TestCase):
 
     def test_frontier_shipped_workflow_prunes_verified_game_backups_and_preserves_edited_checkouts(self):
         self._copy_managed_refs()
+        stock_a = self._stock_controller_bytes()
+        if stock_a is None:
+            self.skipTest("Crusader DE game assemblies are unavailable")
 
         stock_adviser = (ROOT / "Mods/PlayerSkirmish/adviser.py").read_bytes()
-        stock_replay = (ROOT / "Mods/PlayerSkirmish/replay.html").read_bytes()
         game_migrations = self.game / ".crusader-mod-loader/frontier-migrations"
         runtime, _ = self.install.paths(self.captain, self.captain.units[-1])
 
         # 1. Real shipped workflow (unmocked captain.build + real csc.exe + real Managed refs):
-        # alternating active & parked upgrades write .completed and bound backups purely from
-        # independently verified immutable PE/CLI release output hashes (no build-time provenance file).
+        # initial build compiles live, then alternating active & parked upgrades using two real-compiled
+        # stock outputs write .completed and bound backups purely from independently verified immutable
+        # PE/CLI release output hashes (no build-time provenance file).
         self.install.change(self.captain, True)
+        stock_b = {name: (runtime / name).read_bytes() for name in captain.PLUGIN_FILES}
+        self.assertNotEqual(stock_a["CaptainDuel.dll"], stock_b["CaptainDuel.dll"])
+        stock_builder = self._alternating_stock_builder(stock_a, stock_b)
         for step in range(1, manager.MAX_MIGRATION_BACKUPS + 2):
             if step % 2 == 1:
                 self.install.change(self.captain, False)
                 self.assertEqual(self.install.status(self.captain), "Disabled")
-            with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+            with mock.patch.object(captain, "build", side_effect=stock_builder), \
+                    mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
                 self.install.change(self.captain, True)
             self.assertEqual(self.install.status(self.captain), "Enabled")
 
@@ -602,7 +632,8 @@ class LoaderTest(unittest.TestCase):
                 raise PermissionError("blocked reverse rename")
             return real_rename(src, dst)
 
-        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)), \
+        with mock.patch.object(captain, "build", side_effect=stock_builder), \
+                mock.patch("manager.file_version", return_value=(1, 0, 0, 0)), \
                 mock.patch.object(Path, "rename", fail_forward_and_rollback), \
                 self.assertRaises(PermissionError):
             self.install.change(self.captain, True)
@@ -613,8 +644,9 @@ class LoaderTest(unittest.TestCase):
         self.assertFalse((aborted_dir / manager.MIGRATION_COMPLETED).exists())
         self.assertEqual((aborted_dir / "BepInEx/plugins/CaptainDuel/CaptainDuel.dll").read_bytes(), prev_dll)
 
-        # Subsequent successful real Frontier upgrade + aggressive prune MUST keep the unmarked recovery copy.
-        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+        # Subsequent successful Frontier upgrade + aggressive prune MUST keep the unmarked recovery copy.
+        with mock.patch.object(captain, "build", side_effect=stock_builder), \
+                mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
             self.install.change(self.captain, True)
         self.install.prune_frontier_migrations(max_backups=0)
         self.assertEqual({p.name for p in game_migrations.iterdir()}, {aborted_dir.name})
@@ -634,7 +666,8 @@ class LoaderTest(unittest.TestCase):
         stale_dll = (runtime / "CaptainDuel.dll").read_bytes()
         self.assertFalse(manager._is_verified_controller_file("captainduel.dll", stale_dll))
         self.install.change(self.captain, False)
-        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+        with mock.patch.object(captain, "build", side_effect=stock_builder), \
+                mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
             self.install.change(self.captain, True)
         self.install.prune_frontier_migrations(max_backups=0)
         stale_archived = [p for p in game_migrations.rglob("CaptainDuel.dll") if p.read_bytes() == stale_dll]
@@ -643,10 +676,8 @@ class LoaderTest(unittest.TestCase):
 
         # 4. Tampered staged build output (e.g. concurrent modification inside temp build dir before read-back)
         # fails independent PE/CLI release output hash verification and its archived backup survives max_backups=0.
-        real_captain_build = captain.build
-
         def tampered_stage_build(data, files, stage):
-            real_captain_build(data, files, stage)
+            stock_builder(data, files, stage)
             key = ("game", "BepInEx/plugins/CaptainDuel/CaptainDuel.dll")
             files[key] = files[key] + b"\x00"
 
@@ -657,7 +688,8 @@ class LoaderTest(unittest.TestCase):
         tampered_dll = (runtime / "CaptainDuel.dll").read_bytes()
         self.assertFalse(manager._is_verified_controller_file("captainduel.dll", tampered_dll))
         self.install.change(self.captain, False)
-        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+        with mock.patch.object(captain, "build", side_effect=stock_builder), \
+                mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
             self.install.change(self.captain, True)
         self.install.prune_frontier_migrations(max_backups=0)
         self.assertEqual(len([p for p in game_migrations.rglob("CaptainDuel.dll") if p.read_bytes() == tampered_dll]), 1)
@@ -694,6 +726,7 @@ class LoaderTest(unittest.TestCase):
         subprocess.run(
             [str(real_fw / "csc.exe"), "/nologo", "/out:" + str(fake_fw / "csc.exe"), str(wrapper_src)],
             check=True,
+            creationflags=manager.NO_WINDOW,
         )
         self.install.change(self.captain, False)
         with mock.patch.dict(os.environ, {"WINDIR": str(fake_win)}), \
@@ -702,7 +735,8 @@ class LoaderTest(unittest.TestCase):
         custom_toolchain_dll = (runtime / "CaptainDuel.dll").read_bytes()
         self.assertFalse(manager._is_verified_controller_file("captainduel.dll", custom_toolchain_dll))
         self.install.change(self.captain, False)
-        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+        with mock.patch.object(captain, "build", side_effect=stock_builder), \
+                mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
             self.install.change(self.captain, True)
         self.install.prune_frontier_migrations(max_backups=0)
         self.assertEqual(len([p for p in game_migrations.rglob("CaptainDuel.dll") if p.read_bytes() == custom_toolchain_dll]), 1)
@@ -726,7 +760,8 @@ class LoaderTest(unittest.TestCase):
         edited_host_dll = (runtime / "CaptainDuel.dll").read_bytes()
         self.assertFalse(manager._is_verified_controller_file("captainduel.dll", edited_host_dll))
         self.install.change(self.captain, False)
-        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+        with mock.patch.object(captain, "build", side_effect=stock_builder), \
+                mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
             self.install.change(self.captain, True)
         self.install.prune_frontier_migrations(max_backups=0)
         self.assertEqual(len([p for p in game_migrations.rglob("CaptainDuel.dll") if p.read_bytes() == edited_host_dll]), 1)
@@ -743,7 +778,8 @@ class LoaderTest(unittest.TestCase):
             self.install.change(self.captain, True)
         edited_adviser_dll = (runtime / "CaptainDuel.dll").read_bytes()
         self.install.change(self.captain, False)
-        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+        with mock.patch.object(captain, "build", side_effect=stock_builder), \
+                mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
             self.install.change(self.captain, True)
         self.install.prune_frontier_migrations(max_backups=0)
         self.assertEqual(len([p for p in game_migrations.rglob("CaptainDuel.dll") if p.read_bytes() == edited_adviser_dll]), 1)
@@ -826,6 +862,7 @@ class LoaderTest(unittest.TestCase):
         self.install.change(self.captain, False)
         with mock.patch.object(steam_scenarios, "BUNDLE", array_bundle), \
                 mock.patch.object(steam_scenarios, "RELEASE", array_sha), \
+                mock.patch.object(captain, "build", side_effect=stock_builder), \
                 mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
             self.install.change(self.captain, True)
             self.assertEqual(self.install.prune_frontier_migrations(max_backups=0), 1)
@@ -843,6 +880,7 @@ class LoaderTest(unittest.TestCase):
             return real_iterdir(path)
 
         with mock.patch.object(Path, "iterdir", deny_migrations), \
+                mock.patch.object(captain, "build", side_effect=stock_builder), \
                 mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
             self.install.change(self.captain, True)
         self.assertEqual(self.install.status(self.captain), "Enabled")
@@ -873,7 +911,9 @@ class LoaderTest(unittest.TestCase):
         # immutable digests pinned in VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES (same as CRLF builds),
         # and LF static assets match VERIFIED_STOCK_CONTROLLER_HASHES.
         lf_root = (self.root / "lf-checkout").resolve()
+        crlf_root = (self.root / "crlf-checkout").resolve()
         self._copy_frontier_sources(lf_root, lf=True)
+        self._copy_frontier_sources(crlf_root, crlf=True)
 
         with mock.patch.object(shared_game, "ROOT", lf_root), \
                 mock.patch.object(captain, "ROOT", lf_root), \
@@ -892,17 +932,28 @@ class LoaderTest(unittest.TestCase):
                 manager._normalized_cli_assembly_sha256(lf_exe),
                 manager.VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES["captainpeer.exe"],
             )
-            # Park the LF install, then upgrade from the CRLF checkout so ALL 4 LF files are archived.
+            # Park the LF install, then upgrade from an explicit CRLF checkout so ALL 4 LF files are archived
+            # regardless of whether the host worktree was checked out with LF or CRLF line endings.
             self.install.change(self.captain, False)
 
-        with mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
+        with mock.patch.object(shared_game, "ROOT", crlf_root), \
+                mock.patch.object(captain, "ROOT", crlf_root), \
+                mock.patch.object(captain, "HERE", crlf_root / "Mods/CaptainDuel"), \
+                mock.patch("manager.file_version", return_value=(1, 0, 0, 0)):
             self.install.change(self.captain, True)
         crlf_dll = (runtime / "CaptainDuel.dll").read_bytes()
+        crlf_exe = (runtime / "CaptainPeer.exe").read_bytes()
+        self.assertIn(b"\r\n", (runtime / "adviser.py").read_bytes())
+        self.assertIn(b"\r\n", (runtime / "replay.html").read_bytes())
         # Two real compiles have distinct raw bytes/MVIDs yet identical normalized release hashes.
         self.assertNotEqual(lf_dll, crlf_dll)
         self.assertEqual(
             manager._normalized_cli_assembly_sha256(lf_dll),
             manager._normalized_cli_assembly_sha256(crlf_dll),
+        )
+        self.assertEqual(
+            manager._normalized_cli_assembly_sha256(lf_exe),
+            manager._normalized_cli_assembly_sha256(crlf_exe),
         )
 
         migrations = list((self.game / ".crusader-mod-loader/frontier-migrations").iterdir())
@@ -1068,6 +1119,7 @@ class LoaderTest(unittest.TestCase):
         proc = subprocess.Popen(
             [sys.executable, "-B", "-c", kill_script, str(kill_dir), str(kill_file)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            creationflags=manager.NO_WINDOW,
         )
         try:
             self.assertEqual(proc.stdout.readline().strip(), "ARMED")
@@ -1232,27 +1284,78 @@ class Win32ProcessProbeTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="crusader-win32-probe-")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
+
+    def _spawn_probe_executable(self, install_dir):
+        install_dir.mkdir(parents=True, exist_ok=True)
+        src = self.root / f"probe_{uuid.uuid4().hex[:8]}.cs"
+        exe = install_dir / f"crusader-probe-{uuid.uuid4().hex[:12]}.exe"
+        src.write_text(
+            "using System;\n"
+            "using System.Threading;\n"
+            "public static class Probe {\n"
+            "    public static void Main() {\n"
+            '        Console.WriteLine("READY");\n'
+            "        Console.Out.Flush();\n"
+            "        Thread.Sleep(60000);\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [str(shared_game.framework_dir() / "csc.exe"), "/nologo", "/out:" + str(exe), str(src)],
+            check=True,
+            capture_output=True,
+            text=True,
+            creationflags=manager.NO_WINDOW,
+        )
+        proc = subprocess.Popen(
+            [str(exe)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=manager.NO_WINDOW,
+        )
+
+        def _stop():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        self.addCleanup(_stop)
+        self.assertEqual(proc.stdout.readline().strip(), "READY")
+        return exe, proc
 
     def test_live_win32_probe_matches_running_install_and_ignores_other_installs(self):
         current_exe = Path(sys.executable).resolve()
-        paths = running_process_paths(current_exe.name)
-        self.assertTrue(any(p is not None and p.resolve() == current_exe for p in paths))
+        self.assertTrue(any(p is not None and p.resolve() == current_exe for p in running_process_paths(current_exe.name)))
 
+        running_install = self.root / "running-install"
         other_install = self.root / "other-install"
         other_install.mkdir()
-        with mock.patch.object(manager, "GAME_EXE", current_exe.name), \
+        probe_exe, proc = self._spawn_probe_executable(running_install)
+        self.assertEqual([p.resolve() for p in running_process_paths(probe_exe.name) if p is not None], [probe_exe])
+
+        with mock.patch.object(manager, "GAME_EXE", probe_exe.name), \
                 mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("subprocess must not run")):
             with self.assertRaisesRegex(ValueError, "Close Crusader"):
-                manager.require_closed(current_exe.parent)
+                manager.require_closed(running_install)
             # Shared default profile (game=None) blocks when ANY matching executable is running.
             with self.assertRaisesRegex(ValueError, "Close Crusader"):
                 manager.require_closed(None)
             # Isolated install ignores processes running from another directory.
             manager.require_closed(other_install)
-        with mock.patch.object(manager, "GAME_EXE", "nonexistent-crusader-probe-exe-9f31.exe"), \
+
+        proc.kill()
+        proc.wait(timeout=10)
+        with mock.patch.object(manager, "GAME_EXE", probe_exe.name), \
                 mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("subprocess must not run")):
             manager.require_closed(None)
+            manager.require_closed(running_install)
             manager.require_closed(other_install)
 
     def test_win32_probe_handles_access_denied_exited_pid_and_buffer_growth(self):

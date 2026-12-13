@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
+import uuid
 import zipfile
 
 import lobby_helper
@@ -31,7 +32,7 @@ class LobbySyncTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="lobby-peers-")
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.host = self.peer("host")
         self.guest = self.peer("guest")
         self.file = self.root / "lobby.zip"
@@ -1567,21 +1568,65 @@ public class FatControler : UnityEngine.MonoBehaviour { public static FatControl
         self.assertEqual(trusted_hosts(self.guest), [guest_v2])
 
     def test_transaction_preflight_enforces_shared_profile_and_isolated_win32_process_probe(self):
-        current_exe = Path(sys.executable).resolve()
         isolated_profile = self.root / "isolated-profile"
         shared_profile = self.root / "shared-default-profile"
+        running_game = self.root / "running-game"
         isolated_profile.mkdir(parents=True, exist_ok=True)
         shared_profile.mkdir(parents=True, exist_ok=True)
+        running_game.mkdir(parents=True, exist_ok=True)
+
+        # Spawn a uniquely named probe executable so live Win32 enumeration never races
+        # unrelated python.exe processes on the host.
+        probe_src = self.root / f"preflight_probe_{uuid.uuid4().hex[:8]}.cs"
+        probe_exe = running_game / f"crusader-preflight-{uuid.uuid4().hex[:12]}.exe"
+        probe_src.write_text(
+            "using System;\n"
+            "using System.Threading;\n"
+            "public static class PreflightProbe {\n"
+            "    public static void Main() {\n"
+            '        Console.WriteLine("READY");\n'
+            "        Console.Out.Flush();\n"
+            "        Thread.Sleep(60000);\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [str(framework_dir() / "csc.exe"), "/nologo", "/out:" + str(probe_exe), str(probe_src)],
+            check=True,
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+        )
+        proc = subprocess.Popen(
+            [str(probe_exe)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=NO_WINDOW,
+        )
+
+        def _stop_probe():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        self.addCleanup(_stop_probe)
+        self.assertEqual(proc.stdout.readline().strip(), "READY")
 
         isolated_other = Installation(self.guest.game, isolated_profile)
-        isolated_running = Installation(current_exe.parent, isolated_profile)
+        isolated_running = Installation(running_game, isolated_profile)
         shared_other = Installation(self.guest.game, shared_profile)
 
         with mock.patch.object(lobby_sync, "require_closed", _REAL_REQUIRE_CLOSED), \
                 mock.patch.object(manager, "require_closed", _REAL_REQUIRE_CLOSED), \
                 mock.patch.object(lobby_sync, "default_profile", return_value=shared_profile), \
                 mock.patch.object(lobby_sync, "find_all_games", return_value=[self.guest.game]), \
-                mock.patch.object(manager, "GAME_EXE", current_exe.name), \
+                mock.patch.object(manager, "GAME_EXE", probe_exe.name), \
                 mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("subprocess must not run")):
             # 1. Isolated profile: exact executable path match ignores a process running from another folder,
             #    but blocks when the matching executable runs from install.game.
@@ -1596,12 +1641,14 @@ public class FatControler : UnityEngine.MonoBehaviour { public static FatControl
             with self.assertRaisesRegex(ValueError, "Close Crusader"):
                 lobby_sync.require_profile_closed(shared_other)
 
-        # 3. Shared default profile passes cleanly once no matching Crusader process is running.
+        # 3. Shared default profile passes cleanly once the matching process exits.
+        proc.kill()
+        proc.wait(timeout=10)
         with mock.patch.object(lobby_sync, "require_closed", _REAL_REQUIRE_CLOSED), \
                 mock.patch.object(manager, "require_closed", _REAL_REQUIRE_CLOSED), \
                 mock.patch.object(lobby_sync, "default_profile", return_value=shared_profile), \
                 mock.patch.object(lobby_sync, "find_all_games", return_value=[self.guest.game]), \
-                mock.patch.object(manager, "GAME_EXE", "nonexistent-crusader-preflight-probe-9f31.exe"), \
+                mock.patch.object(manager, "GAME_EXE", probe_exe.name), \
                 mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("subprocess must not run")):
             lobby_sync.require_profile_transaction_ready(shared_other)
             lobby_sync.require_profile_transaction_ready(isolated_other)
