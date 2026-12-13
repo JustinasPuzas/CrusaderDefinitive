@@ -506,6 +506,93 @@ for(const [y,list] of terrainRows){
   }
   terrainStarts.set(list,versions);
 }
+const terrainTicks=Array.from(new Set([...(model.terrain?.runs || []),...(model.terrain?.coverage || [])].map(row=>row[0]))).sort((a,b)=>a-b);
+let footprintRunCache=null;
+function coverageTickForSpan(y,x0,x1,tick){
+  const rows=coverageRows.get(y);
+  if(!rows)return -1;
+  for(let i=atOrBefore(rows,tick,r=>r[0]);i>=0;i--){
+    const r=rows[i];
+    if(r[2]<=x0 && r[3]>x1)return r[0];
+  }
+  return -1;
+}
+function activeFootprintRunsAt(tick){
+  if(!terrainTicks.length)return null;
+  const idx=atOrBefore(terrainTicks,tick,n=>n);
+  if(idx<0)return null;
+  const versionTick=terrainTicks[idx];
+  if(footprintRunCache && footprintRunCache.tick===versionTick)return footprintRunCache.byId;
+  const byId=new Map();
+  for(const [y,rows] of terrainRows){
+    const versions=terrainStarts.get(rows),v=versions[atOrBefore(versions,versionTick)];
+    if(!v)continue;
+    if(rows[v.base][0]===v.tick){
+      for(let i=v.base;i<v.end;i++){
+        const r=rows[i];
+        if(r[4]>=0 && r[6]>0 && r[3]>r[2]){
+          let list=byId.get(r[6]);if(!list){list=[];byId.set(r[6],list);}
+          list.push([y,r[2],r[3]-1,Math.max(r[0],coverageTickForSpan(y,r[2],r[3]-1,versionTick))]);
+        }
+      }
+      continue;
+    }
+    const covered=[];
+    for(let i=v.end-1;i>=v.base;i--){
+      const r=rows[i],l=r[2],h=r[3];
+      if(!(h>l))continue;
+      let cur=l;
+      if(r[4]>=0 && r[6]>0){
+        let list=null;
+        for(const [cl,ch] of covered){
+          if(ch<=cur)continue;
+          if(cl>=h)break;
+          if(cur<cl){
+            if(!list){list=byId.get(r[6]);if(!list){list=[];byId.set(r[6],list);}}
+            list.push([y,cur,cl-1,Math.max(r[0],coverageTickForSpan(y,cur,cl-1,versionTick))]);
+          }
+          cur=Math.max(cur,ch);
+          if(cur>=h)break;
+        }
+        if(cur<h){
+          if(!list){list=byId.get(r[6]);if(!list){list=[];byId.set(r[6],list);}}
+          list.push([y,cur,h-1,Math.max(r[0],coverageTickForSpan(y,cur,h-1,versionTick))]);
+        }
+      }
+      let pos=0;
+      while(pos<covered.length && covered[pos][1]<l)pos++;
+      let ml=l,mh=h,end=pos;
+      while(end<covered.length && covered[end][0]<=mh){
+        ml=Math.min(ml,covered[end][0]);mh=Math.max(mh,covered[end][1]);end++;
+      }
+      covered.splice(pos,end-pos,[ml,mh]);
+    }
+  }
+  footprintRunCache={tick:versionTick,byId};
+  return byId;
+}
+function observedBoundsForId(byId,id,anchorX,anchorY,sinceTick=-Infinity){
+  const runs=byId?.get(id);
+  if(!runs || !runs.length)return null;
+  const seen=new Uint8Array(runs.length),queue=[];
+  for(let i=0;i<runs.length;i++){
+    const [y,x0,x1,surveyTick]=runs[i];
+    if(surveyTick<sinceTick){seen[i]=1;continue;}
+    if(Math.abs(y-anchorY)<=1 && anchorX>=x0-1 && anchorX<=x1+1){seen[i]=1;queue.push(i);}
+  }
+  if(!queue.length)return null;
+  let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity;
+  for(let qi=0;qi<queue.length;qi++){
+    const [y,x0,x1]=runs[queue[qi]];
+    if(x0<minX)minX=x0;if(x1>maxX)maxX=x1;if(y<minY)minY=y;if(y>maxY)maxY=y;
+    for(let i=0;i<runs.length;i++){
+      if(seen[i])continue;
+      const [y2,a2,b2]=runs[i];
+      if(Math.abs(y2-y)<=1 && a2<=x1+1 && b2>=x0-1){seen[i]=1;queue.push(i);}
+    }
+  }
+  return {minX,maxX,minY,maxY,source:'observed'};
+}
 const terrainColors=['#33483a','#61584c','#445c3d','#6c716a','#655751','#554953','#4d5245','#777563','#376475'];
 function terrainAt(index,x,y,tick){
   const rows=index.get(y) || [];
@@ -545,7 +632,28 @@ function footprintAt(x,y,tick){
   const site=row?sites.get(siteKey({owner:row[0],kind:row[1],x:row[2],y:row[3],sx:row[2],sy:row[3]})):null;
   // Loss/replacement at the same origin breaks the link even if the native slot is reused.
   const changed=site?.changes.some(c=>c.tick>prior.tick && c.tick<=survey && (c.what==='lost' || c.what==='built'));
-  return {id,survey,site:changed?null:site,exact:!!(exact||consistent),identityTick:prior?.tick};
+  const linked=changed?null:site;
+  let current=false;
+  if(linked){
+    const st=constructionAt(linked,tick);
+    const lifetimeChanged=linked.changes.some(c=>c.tick>survey && c.tick<=tick && (c.what==='lost' || c.what==='built'));
+    let sameInstance=true;
+    if(linked.buildingSamples?.length){
+      const si=atOrBefore(linked.buildingSamples,tick);
+      if(si>=0){
+        const latest=linked.buildingSamples[si];
+        if(latest.tick>survey){
+          const lr=latest.row;
+          if(workplaceId(lr?.[4]) && lr[4]!==id)sameInstance=false;
+          if(workplaceId(row?.[10]) && workplaceId(lr?.[10]) && lr[10]!==row[10])sameInstance=false;
+        }
+      }
+    }
+    const fi=atOrBefore(frames,tick),latestSlot=fi>=0 && frames[fi].tick>survey?buildingAt(frames[fi],id):null;
+    if(latestSlot && (latestSlot[0]!==linked.owner || latestSlot[1]!==linked.kind || latestSlot[2]!==linked.x || latestSlot[3]!==linked.y || (workplaceId(row?.[10]) && workplaceId(latestSlot[10]) && latestSlot[10]!==row[10])))sameInstance=false;
+    current=st.built && !lifetimeChanged && sameInstance;
+  }
+  return {id,survey,site:linked,current,exact:!!(exact||consistent),identityTick:prior?.tick};
 }
 const unitsAt=tacticalReader(model);
 function displayedFrame(){
@@ -580,7 +688,7 @@ function backdrop(f,X,Y,scale,w,h){
   }
   for(const s of keeps.values()){
     if(!ownerAllowed(s.owner) || !constructionAt(s,f.tick).built || f.worldEnded)continue;
-    const px=X(s.x),py=Y(s.y),color=sides[s.owner] || '#ddddee',radius=Math.min(170,Math.max(86,scale*55));
+    const center=siteCenter(s,f.tick),px=X(center.x),py=Y(center.y),color=sides[s.owner] || '#ddddee',radius=Math.min(170,Math.max(86,scale*55));
     const glow=ctx.createRadialGradient(px,py,0,px,py,radius);
     glow.addColorStop(0,color+'36');glow.addColorStop(1,color+'00');ctx.fillStyle=glow;
     ctx.fillRect(px-radius,py-radius,radius*2,radius*2);
@@ -612,7 +720,7 @@ function icon(path,px,py,size,color,planned=false){
 function labelKeeps(f,X,Y){
   for(const s of keeps.values()){
     if(!ownerAllowed(s.owner) || !constructionAt(s,f.tick).built)continue;
-    const x=X(s.x),y=Y(s.y),color=sides[s.owner] || '#dce4df';
+    const center=siteCenter(s,f.tick),x=X(center.x),y=Y(center.y),color=sides[s.owner] || '#dce4df';
     if(x<0 || y<0 || x>view.w || y>view.h)continue;
     icon(castlePath,x,y,1.1,color);
     ctx.save();ctx.font='600 13px Segoe UI';ctx.textAlign='center';
@@ -655,7 +763,8 @@ function highlightCombat(f,X,Y){
   ctx.strokeStyle='#ff826b';
   for(let i=atOrBefore(changes,f.tick);i>=0 && changes[i].tick>=f.tick-800;i--){
     const e=changes[i];if(e.what!=='lost' || e.kind<0 || !ownerAllowed(e.owner))continue;
-    const x=X(e.x),y=Y(e.y);ctx.beginPath();ctx.moveTo(x-4,y-4);ctx.lineTo(x+4,y+4);ctx.moveTo(x-4,y+4);ctx.lineTo(x+4,y-4);ctx.stroke();
+    const center=siteCenter(sites.get(e.key) || e,f.tick),x=X(center.x),y=Y(center.y);
+    ctx.beginPath();ctx.moveTo(x-4,y-4);ctx.lineTo(x+4,y+4);ctx.moveTo(x-4,y+4);ctx.lineTo(x+4,y-4);ctx.stroke();
   }
   ctx.restore();
 }
@@ -668,7 +777,8 @@ function overview(f){
     if(ownerAllowed(seat)){c.fillStyle=sides[seat];c.fillRect(X(x),Y(y),3,3);}
   }
   for(const s of keeps.values())if(ownerAllowed(s.owner) && constructionAt(s,f.tick).built && !f.worldEnded){
-    c.fillStyle=sides[s.owner];c.fillRect(X(s.x)-6,Y(s.y)-6,12,12);
+    const center=siteCenter(s,f.tick);
+    c.fillStyle=sides[s.owner];c.fillRect(X(center.x)-6,Y(center.y)-6,12,12);
   }
   c.strokeStyle='#ffdb90';c.lineWidth=3;
   const w=view.w/view.scale,h=view.h/view.scale;
@@ -770,7 +880,22 @@ const formatTick=tick=>'Tick '+Number(tick).toLocaleString();
 const typeNames=new Map([[7,'Hunter'],[13,'Blacksmith'],[14,'Poleturner'],[49,'Drawbridge'],[50,'Tunnel entrance'],[54,'Siege tent'],[55,'Campground'],[60,'Gatehouse'],[61,'Tower'],[62,'Gallows'],[63,'Stocks'],[64,'Witch hoist'],[65,'Maypole'],[66,'Garden'],[67,'Killing pit'],[68,'Pitch ditch'],[69,'Siege tower'],[70,'Water pot'],[71,'Keep doorway'],[72,'Keep doorway'],[73,'Keep doorway'],[1,'Hovel'],[3,'Woodcutter'],[4,'Ox tether'],[5,'Iron mine'],[8,'Mercenary post'],[9,'Barracks'],[10,'Stockpile'],[11,'Armoury'],[12,'Fletcher'],[15,'Armourer'],[16,'Tanner'],[17,'Bakery'],[19,'Granary'],[20,'Quarry'],[22,'Inn'],[24,'Engineers guild'],[26,'Market'],[30,'Wheat farm'],[32,'Orchard'],[33,'Dairy farm'],[34,'Mill'],[45,'Gatehouse'],[46,'Gatehouse'],[74,'Lookout tower'],[75,'Perimeter tower'],[76,'Defence tower'],[77,'Square tower'],[78,'Round tower'],[79,'Destroyed round tower'],[80,'Catapult tent'],[81,'Trebuchet tent'],[82,'Siege tower tent'],[83,'Ram tent'],[84,'Shield tent'],[85,'Tunnel construction'],[86,'Destroyed lookout'],[87,'Destroyed perimeter tower'],[88,'Destroyed defence tower'],[89,'Destroyed square tower'],[90,'Wall ruins'],[108,'Bedouin stockade'],[-25,'Wall'],[-27,'Stairs'],[-1,'Moat']]);
 const masonryNames=new Map([[-25,'High stone wall'],[-26,'Crenellated wall'],[-27,'Stairs'],[-28,'Low stone wall'],[-1,'Dug moat']]);
 for(const [kind,name] of [[74,'Lookout Tower'],[75,'Perimeter Turret'],[76,'Defense Turret'],[77,'Square Tower'],[78,'Round Tower']])typeNames.set(kind,name);
-const towerFootprints=new Map([[74,3],[75,4],[76,5],[77,6],[78,6]]);
+// Verified Stronghold Crusader DE structure dimensions [width, height] anchored at native top-left (x, y).
+// Observed terrainRows footprints take precedence for built sites; this table serves planned, lost,
+// unlinked, or legacy sites without terrainRows.
+const structureFootprints=new Map([
+  [1,[4,4]],[3,[3,3]],[4,[2,2]],[5,[4,4]],[6,[4,4]],[7,[3,3]],[8,[5,5]],[9,[5,5]],
+  [10,[2,2]],[11,[4,4]],[12,[4,4]],[13,[4,4]],[14,[4,4]],[15,[4,4]],[16,[4,4]],[17,[4,4]],
+  [18,[4,4]],[19,[4,4]],[20,[6,6]],[21,[2,2]],[22,[5,5]],[23,[6,6]],[24,[5,5]],[25,[5,5]],
+  [26,[5,5]],[27,[3,3]],[28,[4,4]],[29,[3,3]],[30,[3,3]],[31,[3,3]],[32,[3,3]],[33,[3,3]],
+  [34,[3,3]],[35,[6,6]],[36,[6,6]],[37,[9,9]],[38,[13,13]],
+  [40,[7,7]],[41,[7,7]],[42,[7,7]],[43,[11,11]],[44,[11,11]],
+  [45,[7,7]],[46,[5,5]],[47,[3,3]],[48,[2,2]],[49,[5,5]],[54,[3,3]],[55,[7,6]],[60,[5,5]],
+  [66,[2,2]],[70,[3,3]],[71,[1,1]],[72,[1,1]],[73,[1,1]],
+  [74,[3,3]],[75,[4,4]],[76,[5,5]],[77,[6,6]],[78,[6,6]],[79,[6,6]],
+  [80,[3,3]],[81,[3,3]],[82,[3,3]],[83,[3,3]],[84,[3,3]],
+  [86,[3,3]],[87,[4,4]],[88,[5,5]],[89,[6,6]],[108,[5,5]]
+]);
 const kindName=kind=>kind>=40 && kind<=44 ? 'Keep' : kind===-25 ? 'Stone wall · subtype unrecorded' : masonryNames.get(kind) || typeNames.get(kind) || (kind<0?'Unknown masonry kind ':'Structure ')+kind;
 // Stable native IDs from eChimps and eStructs; never substitute the HUD troop-count index.
 const nativeUnits=('|Peasant|Burning man|Woodcutter|Fletcher|Tunneler|Hunter|Quarry mason|Quarry grunt|Quarry ox|Pitchman|Farmer wheat|Farmer hops|Farmer apple|Farmer cattle|Miller|Baker|Brewer|Poleturner|Blacksmith|Armourer|Tanner|Archer|Crossbowman|Spearman|Pikeman|Maceman|Swordsman|Knight|Ladderman|Engineer|Miner1|Miner2|Priest|Healer|Drunkard|Innkeeper|Monk|Archer debug|Catapult|Trebuchet|Mangonel|Trader|Trader horse|Deer|Lion|Rabbit|Camel|Crow|Seagull|Siege tent|Cow|Dog|Fireman|Ghost|Lord|Lady|Jester|Siege tower|Battering ram|Portable shield|Ballista|Chicken|Mother|Child|Juggler|Fireeater|War dog|Burning animal big|Burning animal small|Arab bow|Arab slave|Arab slinger|Arab assassin|Arab horseman|Arab swordsman|Arab grenadier|Arab ballista|Bedouin camel lancer|Bedouin healer|Bedouin eunuch|Bedouin ambusher|Bedouin skirmisher|Bedouin heavy camel|Bedouin sapper|Bedouin demolisher|Goat|Hyena|Crocodile').split('|');
@@ -912,15 +1037,101 @@ function siteKindAt(site,tick){return masonryAt(site,tick)?.kind ?? lastMasonryA
 function siteNameAt(site,tick){const data=masonryAt(site,tick) || lastMasonryAt(site,tick),kind=siteKindAt(site,tick);return kind===-25 && (!data?.typed || data.height===null) ? 'Stone wall · subtype unrecorded' : masonryNames.get(kind) || kindName(kind);}
 function constructionAt(site,tick){
   const history=site.changes.filter(entry=>entry.tick<=tick);
-  let planned=false,built=false,last=null;
+  let planned=false,built=false,last=null,builtTick=null;
   for(const entry of history){
     if(entry.what==='plan')planned=true;
     if(entry.what==='cancel')planned=false;
-    if(entry.what==='built')built=true;
-    if(entry.what==='lost')built=false;
+    if(entry.what==='built'){built=true;builtTick=entry.tick;}
+    if(entry.what==='lost'){built=false;builtTick=null;}
     last=entry;
   }
-  return {planned,built,last,history};
+  return {planned,built,last,history,builtTick};
+}
+function siteInstanceTick(site,tick,state){
+  let since=state.builtTick ?? -Infinity;
+  const samples=site.buildingSamples;
+  if(samples?.length){
+    const idx=atOrBefore(samples,tick);
+    if(idx>=0){
+      const cur=samples[idx].row,curId=cur?.[4],curSerial=cur?.[10];
+      for(let i=idx-1;i>=0;i--){
+        const prev=samples[i];
+        if(prev.tick<since)break;
+        const pr=prev.row;
+        if((workplaceId(curId) && workplaceId(pr?.[4]) && pr[4]!==curId) ||
+           (workplaceId(curSerial) && workplaceId(pr?.[10]) && pr[10]!==curSerial)){
+          since=Math.max(since,prev.tick+1);
+          break;
+        }
+      }
+    }
+  }
+  return since;
+}
+function siteBuildingIdAt(site,tick,state,sinceTick=state.builtTick ?? -Infinity){
+  if(!state.built || site.kind<0)return 0;
+  const samples=site.buildingSamples;
+  if(samples?.length){
+    const idx=atOrBefore(samples,tick);
+    if(idx>=0){
+      const sample=samples[idx],id=sample.row?.[4];
+      if(workplaceId(id) && !site.changes.some(c=>c.tick>sample.tick && c.tick<=tick && (c.what==='lost' || c.what==='built')))return id;
+    }
+  }
+  const run=terrainAt(terrainRows,site.x,site.y,tick);
+  if(run && run[4]>=0 && run[6]>0){
+    const survey=Math.max(run[0],terrainAt(coverageRows,site.x,site.y,tick)?.[0]??-1);
+    if(survey>=sinceTick && !site.changes.some(c=>c.tick>survey && c.tick<=tick && (c.what==='lost' || c.what==='built'))){
+      const fi=atOrBefore(frames,tick),ownerRow=fi>=0?buildingAt(frames[fi],run[6]):null;
+      if(!ownerRow || (ownerRow[0]===site.owner && ownerRow[1]===site.kind && ownerRow[2]===site.x && ownerRow[3]===site.y))return run[6];
+    }
+  }
+  return 0;
+}
+function tileSurveyedClear(x,y,tick,sinceTick,id){
+  const run=terrainAt(terrainRows,x,y,tick);
+  if(!run || run[4]<0)return false;
+  const survey=Math.max(run[0],terrainAt(coverageRows,x,y,tick)?.[0]??-1);
+  return survey>=sinceTick && run[6]!==id;
+}
+function siteBounds(site,tick,state=null){
+  const kind=site.changes?siteKindAt(site,tick):site.kind;
+  if(kind<0 || (site.sx!=null && site.sy!=null && (site.x!==site.sx || site.y!==site.sy))){
+    return {minX:site.x,maxX:site.x,minY:site.y,maxY:site.y,source:'masonry'};
+  }
+  const st=state || (site.changes?constructionAt(site,tick):{built:false,planned:false,history:[],builtTick:null});
+  const dims=structureFootprints.get(kind);
+  if(st.built && terrainTicks.length){
+    const sinceTick=siteInstanceTick(site,tick,st);
+    const id=siteBuildingIdAt(site,tick,st,sinceTick);
+    if(id>0){
+      const observed=observedBoundsForId(activeFootprintRunsAt(tick),id,site.x,site.y,sinceTick);
+      if(observed){
+        if(dims){
+          let {minX,maxX,minY,maxY}=observed;
+          const expMaxX=site.x+dims[0]-1,expMaxY=site.y+dims[1]-1;
+          if(minX>site.x || maxX<expMaxX || minY>site.y || maxY<expMaxY){
+            for(let ty=site.y;ty<=expMaxY;ty++){
+              for(let tx=site.x;tx<=expMaxX;tx++){
+                if(tx>=minX && tx<=maxX && ty>=minY && ty<=maxY)continue;
+                if(!tileSurveyedClear(tx,ty,tick,sinceTick,id)){
+                  if(tx<minX)minX=tx;if(tx>maxX)maxX=tx;if(ty<minY)minY=ty;if(ty>maxY)maxY=ty;
+                }
+              }
+            }
+          }
+          return {minX,maxX,minY,maxY,source:'observed'};
+        }
+        return observed;
+      }
+    }
+  }
+  if(dims)return {minX:site.x,maxX:site.x+dims[0]-1,minY:site.y,maxY:site.y+dims[1]-1,source:'known'};
+  return {minX:site.x,maxX:site.x,minY:site.y,maxY:site.y,source:'default'};
+}
+function siteCenter(site,tick,state=null){
+  const b=siteBounds(site,tick,state);
+  return {x:(b.minX+b.maxX)/2,y:(b.minY+b.maxY)/2,bounds:b};
 }
 const formationOrders=(match.formationOrders || []).filter(order=>Array.isArray(order.units)).sort((a,b)=>a.tick-b.tick);
 const productionGoals=match.productionGoals || [];
@@ -937,15 +1148,15 @@ function drawConstruction(frame,X,Y,scale){
   hitSites=[];
   for(const site of sites.values()){
     if(!ownerAllowed(site.owner) || site.kind<0 && !layer('masonry'))continue;
-    if(X(Math.max(site.x,site.sx)+7)<0 || X(Math.min(site.x,site.sx)-7)>view.w || Y(Math.max(site.y,site.sy)+7)<0 || Y(Math.min(site.y,site.sy)-7)>view.h)continue;
+    if(X(Math.max(site.x,site.sx)+16)<0 || X(Math.min(site.x,site.sx)-16)>view.w || Y(Math.max(site.y,site.sy)+16)<0 || Y(Math.min(site.y,site.sy)-16)>view.h)continue;
     const state=constructionAt(site,frame.tick),lost=!state.built && state.history.some(entry=>entry.what==='lost');
     const planned=state.planned && !state.built && layer('plans');
     if(state.built && !layer('built') || !state.built && !planned && !(lost && layer('losses')))continue;
     const kind=siteKindAt(site,frame.tick),masonry=masonryAt(site,frame.tick);
     const size=kind<0?Math.max(2,Math.min(24,scale*1.4)):kind>=74 && kind<=78?Math.max(12,Math.min(30,scale*5)):
       kind>=40 && kind<=44?26:Math.max(5,Math.min(19,scale*2.7));
-    const footprint=towerFootprints.get(kind) || 1;
-    const px=X(site.x+(footprint-1)/2),py=Y(site.y+(footprint-1)/2),ex=X(site.sx),ey=Y(site.sy);
+    const bounds=siteBounds(site,frame.tick,state);
+    const px=X((bounds.minX+bounds.maxX)/2),py=Y((bounds.minY+bounds.maxY)/2),ex=X(site.sx),ey=Y(site.sy);
     ctx.strokeStyle=site.kind===-1 && state.built?'#65b6d6':sides[site.owner] || '#e4ddd0';ctx.fillStyle=ctx.strokeStyle;
     ctx.globalAlpha=lost?.55:1;ctx.lineWidth=selectedSite===site.key?2.4:1;
     ctx.setLineDash(planned?[3,3]:[]);
@@ -958,7 +1169,7 @@ function drawConstruction(frame,X,Y,scale){
     }
     if(selectedSite===site.key){ctx.strokeStyle='#ffdc87';ctx.strokeRect(px-size/2-3,py-size/2-3,size+6,size+6);}
     if(lost){ctx.beginPath();ctx.moveTo(px-3,py-3);ctx.lineTo(px+3,py+3);ctx.moveTo(px+3,py-3);ctx.lineTo(px-3,py+3);ctx.stroke();}
-    hitSites.push({key:site.key,x:px,y:py,size:Math.max(7,size),left:X(site.x-.5),right:X(site.x+footprint-.5),top:Y(site.y-.5),bottom:Y(site.y+footprint-.5)});
+    hitSites.push({key:site.key,x:px,y:py,size:Math.max(7,size),rank:state.built?2:planned?1:0,minX:bounds.minX,maxX:bounds.maxX,minY:bounds.minY,maxY:bounds.maxY,left:X(bounds.minX-.5),right:X(bounds.maxX+.5),top:Y(bounds.minY-.5),bottom:Y(bounds.maxY+.5)});
   }
   ctx.setLineDash([]);ctx.globalAlpha=1;
 }
@@ -1170,17 +1381,19 @@ canvas.addEventListener('lostpointercapture',event=>{if(drag?.id===event.pointer
 canvas.addEventListener('pointerleave',clearHover);
 function mapTarget(x,y,f){
   const tx=Math.round(cameraX+(x-view.w/2)/view.scale),ty=Math.round(cameraY+(y-view.h/2)/view.scale);
-  const hits=hitSites.filter(s=>x>=s.left && x<s.right && y>=s.top && y<s.bottom || Math.hypot(s.x-x,s.y-y)<=s.size*.55);
-  const nearest=hits.sort((a,b)=>Math.hypot(a.x-x,a.y-y)-Math.hypot(b.x-x,b.y-y))[0];
-  const occupied=layer('built')?footprintAt(tx,ty,f.tick)?.site:null;
-  const site=occupied && ownerAllowed(occupied.owner)?occupied:sites.get(nearest?.key);
+  const inBox=s=>x>=s.left && x<s.right && y>=s.top && y<s.bottom;
+  const hits=hitSites.filter(s=>inBox(s) || Math.hypot(s.x-x,s.y-y)<=s.size*.55);
+  const nearest=hits.sort((a,b)=>(inBox(b)-inBox(a)) || (b.rank-a.rank) || Math.hypot(a.x-x,a.y-y)-Math.hypot(b.x-x,b.y-y))[0];
+  const fp=layer('built')?footprintAt(tx,ty,f.tick):null;
+  const occupied=fp?.current && fp.site && ownerAllowed(fp.site.owner)?fp.site:null;
+  const site=occupied || sites.get(nearest?.key);
   let unit=null,best=Infinity;
   for(const row of f.troops || []){
     if(!ownerAllowed(row[0]))continue;
     const distance=Math.hypot(row[2]-tx,row[3]-ty)*view.scale;
     if(distance<=5 && distance<best){unit=row;best=distance;}
   }
-  const exactSite=site && (occupied || site.x===tx && site.y===ty);
+  const exactSite=site && (occupied || (nearest?.key===site.key && tx>=nearest.minX && tx<=nearest.maxX && ty>=nearest.minY && ty<=nearest.maxY));
   if(unit && !exactSite)return {x:unit[2],y:unit[3],unit};
   return {x:exactSite || !site?tx:site.x,y:exactSite || !site?ty:site.y,site,unit:best===0?unit:null};
 }
@@ -1230,21 +1443,34 @@ function inspectTile(f){
   else if(coverage || wall?.kind===0)state='Observed wall-free at '+formatTick(Math.max(coverage?.[0]??0,wall?.tick??0))+' · passage unverified';
   $('tile-state').textContent=state+(land && land[4]>=0?' · '+(model.terrain.legend?.[land[4]] || 'terrain '+land[4])+(Number.isFinite(land[5])?' · height '+land[5]:'')+' at '+formatTick(land[0]):'');
   entityChoices=[];
-  if(occupied && (!occupied.site || ownerAllowed(occupied.site.owner))){
+  if(occupied?.current && ownerAllowed(occupied.site.owner)){
     const s=occupied.site;
-    entityChoices.push({key:s?.key || 'footprint/'+occupied.id,label:s?siteNameAt(s,f.tick)+' · '+lordName(s.owner):'Building footprint #'+occupied.id,
-      site:s,text:'Native structure #'+occupied.id+' observed on this tile at '+formatTick(occupied.survey)+(s?' · '+kindName(s.kind)+' type '+s.kind+' at '+s.x+', '+s.y+(occupied.exact?' · identity verified':' · identity last sampled at '+formatTick(occupied.identityTick)):' · building identity at this survey unavailable')});
+    entityChoices.push({key:s.key,label:siteNameAt(s,f.tick)+' · '+lordName(s.owner),
+      site:s,text:'Native structure #'+occupied.id+' observed on this tile at '+formatTick(occupied.survey)+' · '+kindName(s.kind)+' type '+s.kind+' at '+s.x+', '+s.y+(occupied.exact?' · identity verified':' · identity last sampled at '+formatTick(occupied.identityTick))});
   }
   for(const row of f.troops || [])if(row[2]===x && row[3]===y && ownerAllowed(row[0])){
     const ord=formationOrders.filter(o=>o.seat===row[0] && o.tick<=f.tick && row[4]!=null && o.units.some(u=>u[0]===row[4])).at(-1);
     entityChoices.push({key:'unit/'+row[0]+'/'+(row[4]??entityChoices.length),unit:row,label:unitName(row[1])+' · '+lordName(row[0]),text:'Native type '+row[1]+(row[4]!=null?' · serial #'+row[4]:' · serial unavailable')+' · '+formatTick(f.unitTick)+(Number.isFinite(row[5])?' · health '+row[5]+(Number.isFinite(row[6])?' / '+row[6]:''):'')+(Number.isFinite(row[7])?' · elevation '+row[7]:'')+(ord?' · '+ord.name+' ordered to '+ord.x+', '+ord.y+' at '+formatTick(ord.tick):'')});
   }
   for(const row of f.workerStates || [])if(row[2]===x && row[3]===y && ownerAllowed(row[0]))entityChoices.push({key:'worker/'+row[4],label:workerRole(row[1])+' · '+lordName(row[0]),text:describeWorker(row)+' · '+formatTick(f.sampledTick)});
+  const siteMatches=[];
   for(const s of sites.values()){
-    const width=towerFootprints.get(s.kind) || 1;if(x<s.x || y<s.y || x>=s.x+width || y>=s.y+width || !ownerAllowed(s.owner))continue;
-    if(occupied?.site?.key===s.key)continue;
+    if(!ownerAllowed(s.owner))continue;
     const st=constructionAt(s,f.tick);if(!st.built && !st.planned && !layer('losses'))continue;
-    entityChoices.push({key:s.key,label:siteNameAt(s,f.tick)+' · '+lordName(s.owner),text:'Native type '+s.kind+' · '+(st.built?'observed built':st.planned?'planned':'historical site')+' · origin '+s.x+', '+s.y+(s.kind>0 && !towerFootprints.has(s.kind) && !occupied?' · footprint extent unrecorded':''),site:s});
+    const bounds=siteBounds(s,f.tick,st);
+    if(x<bounds.minX || x>bounds.maxX || y<bounds.minY || y>bounds.maxY)continue;
+    if(occupied?.current && occupied.site?.key===s.key)continue;
+    siteMatches.push({s,st,bounds,rank:st.built?2:st.planned?1:0});
+  }
+  siteMatches.sort((a,b)=>b.rank-a.rank);
+  for(const {s,st,bounds} of siteMatches){
+    entityChoices.push({key:s.key,label:siteNameAt(s,f.tick)+' · '+lordName(s.owner),text:'Native type '+s.kind+' · '+(st.built?'observed built':st.planned?'planned':'historical site')+' · origin '+s.x+', '+s.y+(s.kind>0 && bounds.source==='default' && !occupied?.current?' · footprint extent unrecorded':''),site:s});
+  }
+  if(occupied && !occupied.current && (!occupied.site || ownerAllowed(occupied.site.owner))){
+    const s=occupied.site,standing=s?constructionAt(s,f.tick).built:false;
+    const status=s?(standing?'prior instance superseded before '+formatTick(f.tick):'no longer standing at '+formatTick(f.tick)):'building identity at this survey unavailable';
+    entityChoices.push({key:'footprint/'+occupied.id+'/'+occupied.survey,label:s?siteNameAt(s,occupied.survey)+' · '+lordName(s.owner)+' (prior survey)':'Building footprint #'+occupied.id,
+      site:s && layer('losses')?s:null,text:'Native structure #'+occupied.id+' observed on this tile at '+formatTick(occupied.survey)+(s?' · '+kindName(s.kind)+' type '+s.kind+' at '+s.x+', '+s.y+' · '+status:' · '+status)});
   }
   for(const order of ordersAt(f.tick)){
     if(order.x!==x || order.y!==y)continue;
@@ -1797,7 +2023,8 @@ $('story-intro').textContent='Select a turning point to replay it. Click a lord�
 function locate(spot){
   follow=null;
   if(spot && Number.isFinite(spot.x) && Number.isFinite(spot.y)){
-    setCamera(spot.x,spot.y);zoom=Math.min(128,Math.max(2,Math.max(x1-x0,y1-y0)/105));
+    const target=spot.key && sites.has(spot.key)?siteCenter(sites.get(spot.key),clockTick()):spot;
+    setCamera(target.x,target.y);zoom=Math.min(128,Math.max(2,Math.max(x1-x0,y1-y0)/105));
   }else{zoom=1;setCamera((x0+x1)/2,(y0+y1)/2);}
 }
 function jumpStory(point){
