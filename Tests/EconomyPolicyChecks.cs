@@ -17,7 +17,7 @@ internal static class EconomyPolicyChecks
             return File.Exists(path) ? Assembly.LoadFrom(path) : null;
         };
         Run();
-        Console.WriteLine("PASS: EconomyPolicy, FrontierEconomy, hunting, variety, GoodBuyQuote, and food-mix checks.");
+        Console.WriteLine("PASS: EconomyPolicy, FrontierEconomy, weapon/leather/iron/ranged gates, hunting, variety, GoodBuyQuote, and food-mix checks.");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -33,6 +33,8 @@ public sealed unsafe partial class Captain
         public readonly List<Enums.Goods> Sold = new List<Enums.Goods>();
         public readonly List<int> Rations = new List<int>();
         public readonly List<int> Taxes = new List<int>();
+        public readonly List<Enums.eChimps> Recruited = new List<Enums.eChimps>();
+        public readonly List<Enums.Goods> WeaponsSet = new List<Enums.Goods>();
 
         public int GameAction(int action, int structureId, int value, int value2)
         {
@@ -56,6 +58,16 @@ public sealed unsafe partial class Captain
             {
                 Taxes.Add(value);
                 Actions.Add("tax:" + value);
+            }
+            else if (cmd == Enums.GameActionCommand.MakeTroop)
+            {
+                Recruited.Add((Enums.eChimps)value);
+                Actions.Add("recruit:" + value);
+            }
+            else if (cmd == Enums.GameActionCommand.SetNextWeaponMade)
+            {
+                WeaponsSet.Add((Enums.Goods)value);
+                Actions.Add("weapon:" + value);
             }
             return 1;
         }
@@ -100,8 +112,14 @@ public sealed unsafe partial class Captain
         set("previousPerimeters", new List<TeamEnclosure>());
         set("allyDefenses", new Dictionary<int, AllyDefenses>());
         set("frontierRoster", new Dictionary<int, int>());
+        set("frontierHireFloor", new Dictionary<int, int>());
+        set("frontierHireTick", new Dictionary<int, int>());
+        set("frontierHomeGuard", new HashSet<uint>());
+        set("frontierMoat", new List<MoatCell>());
+        set("ownMix", new int[5]);
         set("closedWorkerGates", new Dictionary<int, ClosedWorkerGate>());
         set("ownFletchers", new HashSet<int>());
+        set("ownPoleturners", new HashSet<int>());
         set("playerOrders", new PlayerOrders(1, sink));
         set("readScore", (Func<E.multiplayer_stats_export>)(() => default(E.multiplayer_stats_export)));
         set("mapperAvailable", (Func<int, bool>)(m => true));
@@ -131,6 +149,10 @@ public sealed unsafe partial class Captain
         CheckRunFrontierEconomyOrderingAndEwma();
         CheckDeerAwareHuntingAndVarietySynergy();
         CheckBreadBackboneWheatImportAndRoundRobinMix();
+        CheckWeaponOrderPolicy4AAndSharedGoodWood();
+        CheckIronCashCropWoodAndForgeReserves();
+        CheckLeatherSupplyDairyTannerAndStrandedCrossbows();
+        CheckLowGrassMajorityArchersVsOasisRichCrossbows();
     }
 
     private static void CheckFoodTicksTableAndZeroAlloc()
@@ -160,7 +182,14 @@ public sealed unsafe partial class Captain
         var warm = EconomyPolicy.EvaluateRationAndTax(100, 100, 0, 120, 1500, 2, 28.0, false, 80);
         var warmVar = EconomyPolicy.EvaluateVarietyBuy(warm, 100, 80, 120, 100, 0, 0, 0, 0, 1000, 250, 40);
         var warmMix = EconomyPolicy.EvaluateFoodMix(100, 2, 2800, 12);
-        RequireEcon(warm.Ration >= 2 && warmMix.TargetVarieties == 4 && !warmVar.ShouldBuy, "warmup sanity");
+        var warmWep = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, 30000, false, 20, 0, 4, 1500, 200);
+        var warmIron = EconomyPolicy.EvaluateIronCashCrop(true, 1, 8, 50, false, false, false, false, false, 15, 1, 0, 50, 6, 0);
+        var warmRanged = EconomyPolicy.EvaluateRangedComposition(1200, 3, 20, 2, 0, 1200);
+        var warmLeather = EconomyPolicy.EvaluateLeatherSupply(1200, 3, true, 30000, 2, 3, 0, 10, 0, 15, 800, 200, 50, 25);
+        RequireEcon(warm.Ration >= 2 && warmMix.TargetVarieties == 4 && !warmVar.ShouldBuy &&
+            warmWep.Action == WeaponSourceAction.Forge && warmIron.ShouldBuildIronMine &&
+            warmRanged.Mode == RangedCompositionMode.CrossbowPrimary && warmLeather.ShouldBuyLeather,
+            "warmup sanity");
 
         GC.Collect();
         GC.WaitForPendingFinalizers();
@@ -172,7 +201,12 @@ public sealed unsafe partial class Captain
             var d = EconomyPolicy.EvaluateRationAndTax(100, 90, (i & 3) * 25, 120, 1500, 2, 22.0 + (i & 15), false, 80);
             var v = EconomyPolicy.EvaluateVarietyBuy(d, 100, 80, 120, 100, 0, 0, 0, 0, 1000, 250, 40);
             var m = EconomyPolicy.EvaluateFoodMix(100, 2, (i & 7) * 400, i & 15);
-            checksum += d.Ration + d.TaxRate + (v.ShouldBuy ? 1 : 0) + m.Bakeries;
+            var w = EconomyPolicy.EvaluateWeaponOrder((WeaponWorkshopKind)(i % 3), 10 + (i % 3) * 5, 1, 25, true, 30000, false, i & 31, 0, 4, 2000, 200);
+            var ir = EconomyPolicy.EvaluateIronCashCrop(true, i & 3, 8, 20 + (i & 31), false, (i & 1) == 0, false, false, false, i & 31, i & 1, 0, 50, 6, 0);
+            var rg = EconomyPolicy.EvaluateRangedComposition((i & 7) * 200, 3, 20, i & 3, i & 7, 600 + (i & 1) * 800);
+            var le = EconomyPolicy.EvaluateLeatherSupply((i & 7) * 200, 3, true, 30000, 2, i & 3, i & 1, 10, i & 7, 15, 700, 200, 50, 25);
+            checksum += d.Ration + d.TaxRate + (v.ShouldBuy ? 1 : 0) + m.Bakeries
+                + w.UpfrontGold + (ir.ShouldSellIron ? 1 : 0) + rg.ArcherTargetPercent + (le.ShouldBuyLeather ? 1 : 0);
         }
         int gen0After = GC.CollectionCount(0);
         RequireEcon(gen0After == gen0Before && checksum > 0,
@@ -667,5 +701,498 @@ public sealed unsafe partial class Captain
         // Dry-ground Bakery build allowance on zero-grass map (WheatFarm=0, Mill=1, ImportWheat=true) must allow up to 8 bakeries!
         RequireEcon(cap.FrontierBuildAllowed(new Plan("bakery", 8, 34), &hud),
             "zero-grass Wheat Import must allow expanding Bakeries past 2 even with 0 Wheat Farms");
+    }
+
+    private static void CheckWeaponOrderPolicy4AAndSharedGoodWood()
+    {
+        // 1. Arm Q=10 (BUY) vs Q=15 (FORGE) on no-iron map during peace (!buyingWood):
+        //    Buy(10)=580g vs Full(aw=0)=630g / Full(aw=20)=590g -> BUY.
+        //    Buy(15)=870g vs Full(aw=0)=855g / Full(aw=20)=815g -> FORGE.
+        int peaceLong = 15 * EconomyPolicy.TicksPerPeaceMinute; // 36,000 ticks (15m)
+        var arm10Empty = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Armourer, 10, 1, 25, true, peaceLong, false, 0, 0, 4, 2000, 200);
+        var arm10Stock = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Armourer, 10, 1, 25, true, peaceLong, false, 20, 0, 4, 2000, 200);
+        RequireEcon(arm10Empty.Action == WeaponSourceAction.Buy && arm10Empty.DirectBuyCost == 580 && arm10Empty.FullForgeCost == 630 &&
+            arm10Stock.Action == WeaponSourceAction.Buy && arm10Stock.FullForgeCost == 590,
+            "Arm Q=10 must choose BUY (Full=630/590 > Buy=580)");
+
+        var arm15Empty = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Armourer, 15, 1, 25, true, peaceLong, false, 0, 0, 4, 2000, 200);
+        var arm15Stock = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Armourer, 15, 1, 25, true, peaceLong, false, 20, 0, 4, 2000, 200);
+        RequireEcon(arm15Empty.Action == WeaponSourceAction.Forge && arm15Empty.DirectBuyCost == 870 &&
+            arm15Empty.UpfrontGold == 855 && arm15Empty.FullForgeCost == 855 &&
+            arm15Stock.Action == WeaponSourceAction.Forge && arm15Stock.UpfrontGold == 775 && arm15Stock.FullForgeCost == 815,
+            "Arm Q=15 must choose FORGE (Full=855/815 < Buy=870)");
+
+        // Armourer delivery horizons: >= 10.3m @ 25t (24,720t >= 24,700t) and >= 5.8m @ 10t (13,920t >= 13,900t).
+        var arm15At25Pass = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Armourer, 15, 1, 25, true, (int)(10.3 * 2400), false, 20, 0, 4, 2000, 200);
+        var arm15At25Fail = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Armourer, 15, 1, 25, true, (int)(10.2 * 2400), false, 20, 0, 4, 2000, 200);
+        var arm15At10Pass = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Armourer, 15, 1, 10, true, (int)(5.8 * 2400), false, 20, 0, 4, 2000, 200);
+        var arm15At10Fail = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Armourer, 15, 1, 10, true, (int)(5.7 * 2400), false, 20, 0, 4, 2000, 200);
+        RequireEcon(arm15At25Pass.Action == WeaponSourceAction.Forge && arm15At25Pass.DeliveryTicks == 24700 &&
+            arm15At25Fail.Action == WeaponSourceAction.MercenaryOrBuy && !arm15At25Fail.MeetsDelivery &&
+            arm15At10Pass.Action == WeaponSourceAction.Forge && arm15At10Pass.DeliveryTicks == 13900 &&
+            arm15At10Fail.Action == WeaponSourceAction.MercenaryOrBuy && !arm15At10Fail.MeetsDelivery,
+            "Arm Q=15 delivery horizon must hold at >= 10.3m @ 25t and >= 5.8m @ 10t");
+
+        // 2. Swd Q=20 (BUY / skip Blacksmith on no-iron maps in favor of 80g Arab Swordsmen):
+        var swd20Empty = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Blacksmith, 20, 1, 25, true, 60000, false, 0, 0, 4, 3000, 200, false);
+        var swd20Stock = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Blacksmith, 20, 1, 25, true, 60000, false, 20, 0, 4, 3000, 200, false);
+        RequireEcon(swd20Empty.Action == WeaponSourceAction.MercenaryOrBuy && swd20Empty.SkippedForArabSwordsman &&
+            swd20Empty.DirectBuyCost == 1160 && swd20Empty.FullForgeCost == 1180 && !swd20Empty.FullCheaperThanBuy &&
+            swd20Stock.Action == WeaponSourceAction.MercenaryOrBuy && swd20Stock.SkippedForArabSwordsman,
+            "Swd Q=20 on no-iron map must skip Blacksmith in favor of 80g Arab Swordsmen / direct buy");
+
+        // 3. Pike Q=10 single shared GoodWood pool: aw=0 -> 200g, aw=20 -> 120g, aw=24 -> 100g, monotonic Full(aw).
+        var pikeAw0 = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, peaceLong, false, 0, 0, 4, 1000, 200);
+        var pikeAw20 = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, peaceLong, false, 20, 0, 4, 1000, 200);
+        var pikeAw23 = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, peaceLong, false, 23, 0, 4, 1000, 200);
+        var pikeAw24 = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, peaceLong, false, 24, 0, 4, 1000, 200);
+        RequireEcon(pikeAw0.Action == WeaponSourceAction.Forge && pikeAw0.WoodNeed == 24 && pikeAw0.WoodLots == 5 &&
+            pikeAw0.WoodExcess == 1 && pikeAw0.UpfrontGold == 200 && pikeAw0.FullForgeCost == 198 && pikeAw0.DirectBuyCost == 360,
+            "Pike Q=10 @ aw=0 must require 200g upfront (5 lots, excess=1, Full=198 < 360)");
+        RequireEcon(pikeAw20.Action == WeaponSourceAction.Forge && pikeAw20.WoodLots == 1 &&
+            pikeAw20.WoodExcess == 1 && pikeAw20.UpfrontGold == 120 && pikeAw20.FullForgeCost == 158,
+            "Pike Q=10 @ aw=20 must require 120g upfront (1 lot, excess=1, Full=158)");
+        RequireEcon(pikeAw23.UpfrontGold == 120 && pikeAw24.Action == WeaponSourceAction.Forge &&
+            pikeAw24.WoodLots == 0 && pikeAw24.WoodExcess == 0 && pikeAw24.UpfrontGold == 100 && pikeAw24.FullForgeCost == 148,
+            "Pike Q=10 @ aw>=24 must require 100g upfront (0 lots, Full=148)");
+
+        // Monotonicity sweep across aw=0..40 AND single shared pool with hovelW (freeHousing=0 adds +6w once).
+        int prevFull = int.MaxValue;
+        int prevUpf = int.MaxValue;
+        for (int aw = 0; aw <= 40; aw++)
+        {
+            var p = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, peaceLong, false, aw, 0, 4, 1000, 200);
+            RequireEcon(p.FullForgeCost <= prevFull && p.UpfrontGold <= prevUpf,
+                "single-GoodWood FullForgeCost and UpfrontGold must be monotonically non-increasing at aw=" + aw);
+            prevFull = p.FullForgeCost;
+            prevUpf = p.UpfrontGold;
+        }
+        var pikeNeedHovel = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, peaceLong, false, 20, 0, 0, 1000, 200);
+        RequireEcon(pikeNeedHovel.WoodNeed == 30 && pikeNeedHovel.WoodLots == 2 && pikeNeedHovel.WoodExcess == 0 && pikeNeedHovel.UpfrontGold == 140,
+            "missing housing must debit hovelW=6 into the same single GoodWood pool (woodNeed=30, aw=20 -> 2 lots, 140g)");
+
+        // Poleturner delivery horizons: >= 9.8m @ 25t (23,520t >= 23,470t) and >= 5.1m @ 10t (12,240t >= 12,220t).
+        var pike25Pass = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, (int)(9.8 * 2400), false, 24, 0, 4, 1000, 200);
+        var pike25Fail = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, (int)(9.7 * 2400), false, 24, 0, 4, 1000, 200);
+        var pike10Pass = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 10, true, (int)(5.1 * 2400), false, 24, 0, 4, 1000, 200);
+        var pike10Fail = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 10, true, (int)(5.0 * 2400), false, 24, 0, 4, 1000, 200);
+        RequireEcon(pike25Pass.Action == WeaponSourceAction.Forge && pike25Pass.DeliveryTicks == 23470 &&
+            pike25Fail.Action == WeaponSourceAction.MercenaryOrBuy &&
+            pike10Pass.Action == WeaponSourceAction.Forge && pike10Pass.DeliveryTicks == 12220 &&
+            pike10Fail.Action == WeaponSourceAction.MercenaryOrBuy,
+            "Pike Q=10 delivery horizon must hold at >= 9.8m @ 25t and >= 5.1m @ 10t");
+
+        // 4. !buyingWood block, upfront cash gate, and War / Short Peace Merc+buy fallback:
+        var pikeBuyingWood = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, peaceLong, true, 24, 0, 4, 2000, 200);
+        var armBuyingWood = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Armourer, 15, 1, 25, true, peaceLong, true, 20, 0, 4, 2000, 200);
+        RequireEcon(pikeBuyingWood.Action == WeaponSourceAction.Buy && armBuyingWood.Action == WeaponSourceAction.Buy,
+            "buyingWood=true must block both Poleturner and Armourer forging");
+
+        var pikeCashShort = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, peaceLong, false, 0, 0, 4, 399, 200);
+        var pikeCashExact = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 25, true, peaceLong, false, 0, 0, 4, 400, 200);
+        RequireEcon(pikeCashShort.Action == WeaponSourceAction.Buy && !pikeCashShort.MeetsUpfront &&
+            pikeCashExact.Action == WeaponSourceAction.Forge && pikeCashExact.MeetsUpfront,
+            "gold - res >= upf must gate forging at exact upfront threshold (399-200 < 200 <= 400-200)");
+
+        var pikeWar = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Poleturner, 10, 1, 10, false, 0, false, 30, 0, 4, 3000, 200);
+        var armShortPeace = EconomyPolicy.EvaluateWeaponOrder(WeaponWorkshopKind.Armourer, 15, 1, 10, true, 5 * 2400, false, 30, 0, 4, 3000, 200);
+        RequireEcon(pikeWar.Action == WeaponSourceAction.MercenaryOrBuy && armShortPeace.Action == WeaponSourceAction.MercenaryOrBuy,
+            "War and Short Peace (5m) must fall back to Mercenary/Bedouin + direct market purchases");
+
+        // 5. End-to-end FrontierEconomy wiring (FrontierBuildAllowed + RunFrontierEconomy):
+        EconRecordingOrderSink sink;
+        var cap = CreateEconomyCaptain("The Salt Widow", out sink);
+        cap.frontierIron = false; // no-iron map
+        cap.frontierBuyingWood = false;
+        cap.counts[Market] = 1; cap.counts[Granary] = 1; cap.counts[Stockpile] = 2;
+        cap.counts[Armoury] = 1; cap.counts[StoneBarracks] = 1;
+        cap.counts[Woodcutter] = 4; cap.counts[Bakery] = 2;
+        cap.workforce.Observe(Woodcutter, 0, 1, 1);
+        cap.workforce.Observe(Bakery, 0, 1, 1);
+        cap.timberOutput.Observe(500, 40, true);
+        cap.foodOutput.Observe(500, 40, true);
+        cap.nextTax = int.MaxValue;
+        cap.nextVarietyBuy = int.MaxValue;
+
+        var hud = default(E.PlayStateReturnData);
+        hud.game_time = 2000; // 29m peace remaining out of 30m
+        hud.population = 50;
+        hud.housing_cap = 56;
+        hud.popularity = 100;
+        hud.gold = 1400;
+        hud.total_food = 60;
+        hud.resources[GoodWood] = 24;
+        hud.resources[GoodBread] = 60;
+        hud.rationing = 2;
+        hud.tax_rate = 3;
+
+        var polePlan = new Plan("poleturner", 1, 33);
+        var armPlan = new Plan("armourer", 2, 33);
+        var bsPlan = new Plan("blacksmith", 1, 33);
+
+        RequireEcon(cap.FrontierBuildAllowed(polePlan, &hud) &&
+            cap.FrontierBuildAllowed(armPlan, &hud) &&
+            !cap.FrontierBuildAllowed(bsPlan, &hud),
+            "FrontierBuildAllowed on no-iron long peace must allow Poleturner & Armourer and skip Blacksmith");
+
+        cap.frontierBuyingWood = true;
+        RequireEcon(!cap.FrontierBuildAllowed(polePlan, &hud) && !cap.FrontierBuildAllowed(armPlan, &hud),
+            "FrontierBuildAllowed must block Poleturner & Armourer while buyingWood is true");
+
+        cap.frontierBuyingWood = false;
+        cap.peaceActive = false;
+        RequireEcon(!cap.FrontierBuildAllowed(polePlan, &hud) && !cap.FrontierBuildAllowed(armPlan, &hud),
+            "FrontierBuildAllowed must block no-iron Poleturner & Armourer during War");
+
+        // During Peace with a forged Armourer standing on a no-iron map and 0 iron, RunFrontierEconomy buys Raw Iron (225g/5).
+        sink.Bought.Clear();
+        cap.peaceActive = true;
+        cap.counts[Armourer] = 1;
+        hud.resources[GoodIron] = 0;
+        hud.resources[GoodMetalArmour] = 0;
+        hud.resources[GoodCrossbows] = 15;
+        hud.resources[GoodLeatherArmour] = 15;
+        hud.gold = 1500;
+        cap.RunFrontierEconomy(2150, &hud);
+        RequireEcon(sink.Bought.Contains(Enums.Goods.STORED_IRON_INGOTS),
+            "Peace no-iron Armourer with 0 iron in RunFrontierEconomy must buy Raw Iron (225g/5) to keep forging");
+
+        // Workshop audit switches Poleturner to STORED_PIKES.
+        cap.ownPoleturners = new HashSet<int> { 91 };
+        cap.workshopAuditType = Poleturner;
+        cap.workshopOpened = 2200;
+        hud.in_structure = 91;
+        hud.in_structure_type = Poleturner;
+        hud.weapon_being_made_next = GoodSpears;
+        cap.RunWorkshopOrder(2203, &hud);
+        RequireEcon(sink.WeaponsSet.Contains(Enums.Goods.STORED_PIKES),
+            "RunWorkshopOrder must switch Poleturner to STORED_PIKES");
+
+        cap.counts[Armourer] = 0;
+        cap.peaceActive = false;
+        sink.Bought.Clear();
+        // During War on no-iron Armour lord with surplus gold and leather>=crossbows, RunFrontierEconomy buys Metal Armour directly.
+        hud.resources[GoodCrossbows] = 10;
+        hud.resources[GoodLeatherArmour] = 10;
+        hud.resources[GoodMetalArmour] = 0;
+        hud.gold = 1200;
+        cap.RunFrontierEconomy(2300, &hud);
+        RequireEcon(sink.Bought.Contains(Enums.Goods.STORED_METAL_ARMOUR),
+            "War no-iron fallback in RunFrontierEconomy must buy finished Metal Armour directly when stock is 0");
+    }
+
+    private static void CheckIronCashCropWoodAndForgeReserves()
+    {
+        // (a) Wood scarce (wood < core wood reserve or buyingWood=true): BOTH Iron Mine build AND surplus iron export gated off!
+        int coreReserve = EconomyPolicy.ComputeIronMineWoodReserve(true, true, true, false); // 6 + 15 + 20 = 41w
+        RequireEcon(coreReserve == 41, "core wood reserve for housing(6)+food(15)+quarry(20) must equal 41w, got " + coreReserve);
+
+        var scarceWood = EconomyPolicy.EvaluateIronCashCrop(
+            true, 0, 8, 30, false, true, true, true, false, 20, 0, 0, 50, 6, 0);
+        RequireEcon(!scarceWood.ShouldBuildIronMine && !scarceWood.ShouldSellIron &&
+            !scarceWood.WoodSufficientForBuild && !scarceWood.WoodSufficientForExport &&
+            scarceWood.RequiredWoodReserve == 41 && scarceWood.RequiredWoodToBuild == 61,
+            "wood < core reserve (30 < 41) must gate off BOTH proactive Iron Mine build and iron-for-gold export");
+
+        var buyingWoodGate = EconomyPolicy.EvaluateIronCashCrop(
+            true, 0, 8, 80, true, false, false, false, false, 20, 0, 0, 50, 6, 0);
+        RequireEcon(!buyingWoodGate.ShouldBuildIronMine && !buyingWoodGate.ShouldSellIron,
+            "buyingWood=true must gate off iron cash-crop building and export");
+
+        // Wood meets export reserve (15 >= 10) but below build reserve+20 (15 < 30): exports surplus iron but waits to build mine.
+        var exportOnly = EconomyPolicy.EvaluateIronCashCrop(
+            true, 1, 8, 15, false, false, false, false, false, 10, 0, 0, 50, 6, 0);
+        RequireEcon(!exportOnly.ShouldBuildIronMine && exportOnly.ShouldSellIron &&
+            exportOnly.SellableIronUnits == 10 && exportOnly.ExpectedGoldPerBatch == 115,
+            "when wood meets export reserve (15>=10) but not build reserve (30), sell surplus iron (+115g/5) without spending wood on a new mine");
+
+        // (b) Wood & forging reserves met with 0 active Armourers/Blacksmiths (proactive cash-crop lord):
+        //     builds Iron Mines proactively AND exports raw iron freely (+115g / 5 iron) down to < 5.
+        var cashCropOpen = EconomyPolicy.EvaluateIronCashCrop(
+            true, 0, 8, 45, false, false, false, false, false, 5, 0, 0, 50, 6, 0);
+        RequireEcon(cashCropOpen.ShouldBuildIronMine && cashCropOpen.TargetIronMines >= 2 &&
+            cashCropOpen.ForgingIronReserve == 0 && cashCropOpen.ShouldSellIron &&
+            cashCropOpen.ExpectedGoldPerBatch == 115,
+            "proactive iron-for-gold lord with sufficient wood (45 >= 30) must build Iron Mines and sell 5-iron batches (+115g)");
+
+        // (c) Preserves iron needed by active Armourers & Blacksmiths (5 iron per active forge):
+        var forgeProtected = EconomyPolicy.EvaluateIronCashCrop(
+            true, 2, 8, 60, false, false, false, false, false, 19, 2, 1, 50, 6, 0); // 3 forges -> 15 iron reserve; 19 < 15+5 -> hold!
+        var forgeSurplus = EconomyPolicy.EvaluateIronCashCrop(
+            true, 2, 8, 60, false, false, false, false, false, 20, 2, 1, 50, 6, 0);   // 20 >= 15+5 -> sell 5!
+        RequireEcon(forgeProtected.ForgingIronReserve == 15 && !forgeProtected.ShouldSellIron &&
+            forgeSurplus.ForgingIronReserve == 15 && forgeSurplus.ShouldSellIron && forgeSurplus.SellableIronUnits == 5,
+            "active Armourers(2)+Blacksmith(1) must reserve 15 iron (hold at 19, sell surplus batch at 20)");
+
+        // End-to-end FrontierEconomy wiring (non-Armour lord builds proactive Iron Mine & exports surplus iron cleanly).
+        EconRecordingOrderSink sink;
+        var cap = CreateEconomyCaptain("The Copper Rider", out sink);
+        cap.frontierIron = true;
+        cap.frontierStone = true;
+        cap.counts[Market] = 1; cap.counts[Granary] = 1; cap.counts[Stockpile] = 2;
+        cap.counts[Quarry] = 1; cap.counts[OxTether] = 1;
+        cap.counts[Woodcutter] = 4; cap.counts[WheatFarm] = 2;
+        cap.workforce.Observe(Woodcutter, 0, 1, 1);
+        cap.workforce.Observe(WheatFarm, 0, 1, 1);
+        cap.timberOutput.Observe(500, 40, true);
+        cap.foodOutput.Observe(500, 40, true);
+
+        var hud = default(E.PlayStateReturnData);
+        hud.game_time = 2000;
+        hud.population = 40;
+        hud.housing_cap = 48;
+        hud.total_food = 50;
+        hud.peasants_available_for_troops = 6;
+        hud.resources[GoodWood] = 8; // below MinIronCashCropWoodReserve=10
+        hud.resources[GoodIron] = 10;
+
+        var ironPlan = new Plan("iron", 8, 100);
+        RequireEcon(!cap.FrontierBuildAllowed(ironPlan, &hud), "FrontierBuildAllowed must block IronMine when wood=8 < reserve+20");
+        cap.ExportFrontierSurplus(&hud);
+        RequireEcon(!sink.Sold.Contains(Enums.Goods.STORED_IRON_INGOTS),
+            "ExportFrontierSurplus must not export iron when wood=8 < reserve");
+
+        // Raise wood to 40 (above 10+20=30) with 0 forges -> proactive IronMine allowed AND 10 iron exports cleanly.
+        hud.resources[GoodWood] = 40;
+        RequireEcon(cap.FrontierBuildAllowed(ironPlan, &hud),
+            "FrontierBuildAllowed must proactively allow IronMine for non-Armour lord when wood=40 >= 30");
+        cap.ExportFrontierSurplus(&hud);
+        RequireEcon(sink.Sold.Contains(Enums.Goods.STORED_IRON_INGOTS),
+            "ExportFrontierSurplus must export surplus iron when wood & forge reserves are met");
+
+        // Add 2 active Armourers -> 10 iron must be preserved (10 < 10+5 -> no export; 15 >= 10+5 -> export).
+        sink.Sold.Clear();
+        cap.counts[Armourer] = 2;
+        cap.ExportFrontierSurplus(&hud);
+        RequireEcon(!sink.Sold.Contains(Enums.Goods.STORED_IRON_INGOTS),
+            "ExportFrontierSurplus must preserve 10 iron for 2 active Armourers");
+        hud.resources[GoodIron] = 15;
+        cap.ExportFrontierSurplus(&hud);
+        RequireEcon(sink.Sold.Contains(Enums.Goods.STORED_IRON_INGOTS),
+            "ExportFrontierSurplus must export surplus iron batch at 15 iron with 2 active Armourers");
+    }
+
+    private static void CheckLeatherSupplyDairyTannerAndStrandedCrossbows()
+    {
+        int peaceLong = 15 * EconomyPolicy.TicksPerPeaceMinute;
+
+        // (a) Dairy-to-Tanner ratio gating: NEVER build a Tanner with 0 or 1 Dairy Farms!
+        var zeroDairy = EconomyPolicy.EvaluateLeatherSupply(1200, 3, true, peaceLong, 2, 0, 0, 0, 0, 15, 800, 200, 50, 25);
+        var oneDairy = EconomyPolicy.EvaluateLeatherSupply(1200, 3, true, peaceLong, 2, 1, 0, 0, 0, 15, 800, 200, 50, 25);
+        var twoDairy = EconomyPolicy.EvaluateLeatherSupply(1200, 3, true, peaceLong, 2, 2, 0, 0, 0, 15, 800, 200, 50, 25);
+        var secondTannerBlocked = EconomyPolicy.EvaluateLeatherSupply(1200, 3, true, peaceLong, 4, 3, 1, 0, 0, 15, 800, 200, 50, 25);
+        var secondTannerReady = EconomyPolicy.EvaluateLeatherSupply(1200, 3, true, peaceLong, 4, 4, 1, 0, 0, 15, 800, 200, 50, 25);
+        RequireEcon(zeroDairy.TargetDairies == 3 && zeroDairy.TargetTanners == 1 && zeroDairy.AllowBuildDairy && !zeroDairy.AllowBuildTanner,
+            "must NEVER allow building Tanner with 0 Dairy Farms (target 3 Dairies per Tanner)");
+        RequireEcon(oneDairy.AllowBuildDairy && !oneDairy.AllowBuildTanner,
+            "must NEVER allow building Tanner with only 1 Dairy Farm");
+        RequireEcon(twoDairy.AllowBuildDairy && twoDairy.AllowBuildTanner,
+            "must allow 1st Tanner once >= 2 Dairy Farms exist while scaling to 3 Dairies for cheese variety");
+        RequireEcon(!secondTannerBlocked.AllowBuildTanner && secondTannerReady.AllowBuildTanner && secondTannerReady.TargetTanners == 2,
+            "2nd Tanner (for 4 Fletchers) must stay blocked at 3 Dairies and unlock at >= 4 Dairies");
+
+        // (b) Stranded crossbows fix (Crater Lake: 10 crossbows in Armoury at 0 leather -> automatic 125g / 5 Leather buy!).
+        var stranded = EconomyPolicy.EvaluateLeatherSupply(1200, 3, true, peaceLong, 2, 2, 1, 10, 0, 15, 450, 200, 50, 25);
+        RequireEcon(stranded.StrandedCrossbows == 10 && stranded.ShouldBuyLeather && stranded.Mode == LeatherSupplyMode.ProduceAndBuy,
+            "10 stranded crossbows at 0 leather must trigger automatic 125g/5 Leather purchase even when Tanner exists");
+
+        // War / short peace or scarce oasis with stranded crossbows also triggers direct Leather buy.
+        var warStranded = EconomyPolicy.EvaluateLeatherSupply(200, 3, false, 0, 2, 0, 0, 7, 0, 10, 400, 200, 45, 25);
+        RequireEcon(warStranded.ShouldBuyLeather && warStranded.Mode == LeatherSupplyMode.BuyDirect && warStranded.TargetTanners == 0,
+            "war/scarce-oasis with 7 stranded crossbows must buy Leather directly (125g/5)");
+
+        // (c) Cash and food reserve protection:
+        var lowGold = EconomyPolicy.EvaluateLeatherSupply(1200, 3, true, peaceLong, 2, 2, 1, 12, 0, 15, 324, 200, 50, 25); // 324 < 200+125
+        var exactGold = EconomyPolicy.EvaluateLeatherSupply(1200, 3, true, peaceLong, 2, 2, 1, 12, 0, 15, 325, 200, 50, 25);
+        var lowFood = EconomyPolicy.EvaluateLeatherSupply(1200, 3, true, peaceLong, 2, 2, 1, 12, 0, 15, 800, 200, 24, 25);
+        RequireEcon(!lowGold.ShouldBuyLeather && exactGold.ShouldBuyLeather && !lowFood.ShouldBuyLeather,
+            "EvaluateLeatherSupply must strictly respect cashReserve+125 and foodReserve");
+
+        // End-to-end FrontierEconomy: Dairy-to-Tanner ratio gate + Crater Lake 12-crossbow/0-leather buy at 450g!
+        EconRecordingOrderSink sink;
+        var cap = CreateEconomyCaptain("The Bellfounder", out sink);
+        cap.frontierFarmland = 80; // 1,280 oasis tiles (oasis-rich)
+        cap.counts[Market] = 1; cap.counts[Granary] = 1; cap.counts[Stockpile] = 2;
+        cap.counts[Armoury] = 1; cap.counts[StoneBarracks] = 1; cap.counts[Fletcher] = 2;
+        cap.counts[Woodcutter] = 4; cap.counts[WheatFarm] = 3; cap.counts[Mill] = 1; cap.counts[Bakery] = 4;
+        cap.workforce.Observe(Woodcutter, 0, 1, 1);
+        cap.workforce.Observe(Bakery, 0, 1, 1);
+        cap.timberOutput.Observe(500, 40, true);
+        cap.foodOutput.Observe(500, 40, true);
+        cap.nextTax = int.MaxValue;
+        cap.nextVarietyBuy = int.MaxValue;
+
+        var hud = default(E.PlayStateReturnData);
+        hud.game_time = 2500;
+        hud.population = 60;
+        hud.housing_cap = 64;
+        hud.popularity = 100;
+        hud.gold = 500;
+        hud.total_food = 50;
+        hud.resources[GoodBread] = 50;
+        hud.resources[GoodWood] = 60;
+        hud.resources[GoodCrossbows] = 12;
+        hud.resources[GoodLeatherArmour] = 0; // Crater Lake 0-leather stall!
+        hud.rationing = 2;
+        hud.tax_rate = 3;
+        hud.trade_buy_costs[GoodLeatherArmour] = 125;
+
+        var tannerPlan = new Plan("tanner", 2, 34);
+        var dairyPlan = new Plan("dairy", 6, 80);
+        cap.counts[DairyFarm] = 0;
+        RequireEcon(!cap.FrontierBuildAllowed(tannerPlan, &hud) && cap.FrontierBuildAllowed(dairyPlan, &hud),
+            "FrontierBuildAllowed must block Tanner with 0 Dairy Farms while allowing Dairy Farm");
+        cap.counts[DairyFarm] = 1;
+        RequireEcon(!cap.FrontierBuildAllowed(tannerPlan, &hud),
+            "FrontierBuildAllowed must still block Tanner with only 1 Dairy Farm");
+        cap.counts[DairyFarm] = 2;
+        RequireEcon(cap.FrontierBuildAllowed(tannerPlan, &hud),
+            "FrontierBuildAllowed must unlock Tanner once >= 2 Dairy Farms exist");
+
+        // RunFrontierEconomy at gold=450 (below old 650g peace wall!) MUST buy Leather Armor (125g / 5) to unstick 12 crossbows!
+        hud.gold = 450;
+        cap.RunFrontierEconomy(2500, &hud);
+        RequireEcon(sink.Bought.Contains(Enums.Goods.STORED_LEATHER_ARMOUR),
+            "RunFrontierEconomy must buy 125g/5 Leather Armor when 12 crossbows are stranded at 0 leather");
+
+        // Verify food reserve stops leather buying during famine (food=15 < equipmentFood).
+        sink.Bought.Clear();
+        hud.total_food = 15;
+        hud.resources[GoodBread] = 15;
+        cap.RunFrontierEconomy(2550, &hud);
+        RequireEcon(!sink.Bought.Contains(Enums.Goods.STORED_LEATHER_ARMOUR),
+            "RunFrontierEconomy must not buy Leather Armor when total_food is below equipment food reserve");
+    }
+
+    private static void CheckLowGrassMajorityArchersVsOasisRichCrossbows()
+    {
+        // 1. Zero-oasis and low-grass maps shift to Majority Archers (zero leather dependency, Fletcher makes Bows, no Dairy+Tanner):
+        var zeroOasisPoor = EconomyPolicy.EvaluateRangedComposition(0, 3, 20, 2, 0, 500);
+        var lowGrassPoor = EconomyPolicy.EvaluateRangedComposition(300, 3, 20, 2, 0, 500);
+        RequireEcon(zeroOasisPoor.Mode == RangedCompositionMode.MajorityArchers && zeroOasisPoor.GrassScarce &&
+            zeroOasisPoor.FletcherMakesBows && !zeroOasisPoor.ScaleDairyTanner &&
+            zeroOasisPoor.ArcherTargetPercent == 100 && zeroOasisPoor.CrossbowTargetPercent == 0 &&
+            !zeroOasisPoor.AllowGoldRichTowerCrossbows && zeroOasisPoor.BowStockReserve >= 15,
+            "zero-oasis map must shift 100% to Archers (zero leather dependency, Fletcher makes Bows, BowStockReserve>=15)");
+        RequireEcon(lowGrassPoor.Mode == RangedCompositionMode.MajorityArchers && lowGrassPoor.GrassScarce &&
+            lowGrassPoor.FletcherMakesBows && !lowGrassPoor.ScaleDairyTanner,
+            "low-grass (300 tiles, 3 WheatFarms) must also shift to Majority Archers");
+
+        // 2. Gold-rich low-grass map with priority towers reserves Crossbowmen ONLY for priority tower slots while keeping Majority Archers:
+        var lowGrassRich = EconomyPolicy.EvaluateRangedComposition(160, 2, 24, 2, 0, 1400);
+        RequireEcon(lowGrassRich.Mode == RangedCompositionMode.MajorityArchers && lowGrassRich.AllowGoldRichTowerCrossbows &&
+            lowGrassRich.PriorityTowerCrossbowSlots == 8 && lowGrassRich.ArcherTargetPercent >= 75 && lowGrassRich.CrossbowTargetPercent > 0,
+            "gold-rich low-grass map with 2 towers must reserve 8 priority tower crossbow slots while keeping >=75% Majority Archers");
+
+        // 3. Oasis-rich map smoothly scales Dairy + Tanner -> Crossbowmen (Fletcher makes Crossbows):
+        var oasisRich = EconomyPolicy.EvaluateRangedComposition(1200, 3, 24, 2, 0, 500);
+        RequireEcon(oasisRich.Mode == RangedCompositionMode.CrossbowPrimary && !oasisRich.GrassScarce &&
+            oasisRich.ScaleDairyTanner && !oasisRich.FletcherMakesBows && oasisRich.CrossbowTargetPercent == 75,
+            "oasis-rich map must select CrossbowPrimary and scale Dairy+Tanner -> Crossbowmen");
+
+        // 4. End-to-end low-grass test: preserves GoodBows, switches Fletcher to STORED_BOWS, and recruits ARCHER / ARAB_BOW with 0 leather!
+        EconRecordingOrderSink sink;
+        var lowCap = CreateEconomyCaptain("The Bellfounder", out sink);
+        lowCap.frontierFarmland = 0; // zero oasis!
+        lowCap.peaceActive = false;
+        lowCap.counts[Market] = 1; lowCap.counts[Granary] = 1; lowCap.counts[Stockpile] = 2;
+        lowCap.counts[Armoury] = 1; lowCap.counts[StoneBarracks] = 1; lowCap.counts[MercenaryPost] = 1;
+        lowCap.counts[Fletcher] = 2; lowCap.counts[Woodcutter] = 4; lowCap.counts[Mill] = 1; lowCap.counts[Bakery] = 4;
+        lowCap.workforce.Observe(Woodcutter, 0, 1, 1);
+        lowCap.workforce.Observe(Bakery, 0, 1, 1);
+        lowCap.timberOutput.Observe(500, 0, true);
+        lowCap.timberOutput.Observe(2400, 40, true);
+        lowCap.foodOutput.Observe(500, 0, true);
+        lowCap.foodOutput.Observe(2400, 40, true);
+        lowCap.nextTax = int.MaxValue;
+        lowCap.nextVarietyBuy = int.MaxValue;
+
+        var hud = default(E.PlayStateReturnData);
+        hud.game_time = 2500;
+        hud.population = 60;
+        hud.housing_cap = 68;
+        hud.popularity = 100;
+        hud.gold = 500;
+        hud.total_food = 50;
+        hud.peasants_available_for_troops = 16;
+        hud.resources[GoodBread] = 50;
+        hud.resources[GoodWood] = 60;
+        hud.resources[GoodBows] = 15;
+        hud.resources[GoodCrossbows] = 0;
+        hud.resources[GoodLeatherArmour] = 0;
+        hud.rationing = 2;
+        hud.tax_rate = 3;
+
+        lowCap.RunFrontierEconomy(2500, &hud);
+        RequireEcon(lowCap.frontierRangedComp.Mode == RangedCompositionMode.MajorityArchers &&
+            !sink.Sold.Contains(Enums.Goods.STORED_BOWS) &&
+            !sink.Bought.Contains(Enums.Goods.STORED_LEATHER_ARMOUR),
+            "low-grass RunFrontierEconomy must preserve GoodBows instead of selling them and skip unnecessary Leather purchases");
+
+        // Workshop order on zero-grass map must switch Fletcher from Crossbows to STORED_BOWS!
+        lowCap.ownFletchers = new HashSet<int> { 77 };
+        lowCap.workshopAuditType = Fletcher;
+        lowCap.workshopOpened = 2500;
+        hud.in_structure = 77;
+        hud.in_structure_type = Fletcher;
+        hud.weapon_being_made_next = GoodCrossbows;
+        lowCap.RunWorkshopOrder(2503, &hud);
+        RequireEcon(sink.WeaponsSet.Contains(Enums.Goods.STORED_BOWS),
+            "low-grass RunWorkshopOrder must switch Fletcher to STORED_BOWS (zero leather dependency)");
+
+        // RecruitFrontier on zero-grass map with 15 Bows and 0 Leather (even WITH MercenaryPost=1!) recruits European ARCHER (12g)!
+        lowCap.RecruitFrontier(2510, &hud);
+        RequireEcon(sink.Recruited.Count == 1 && sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_ARCHER,
+            "low-grass RecruitFrontier with stocked Bows and 0 Leather must recruit European ARCHER even when MercenaryPost exists");
+
+        // When Bows run out (0 Bows, 0 Crossbows, 0 Leather), recruits ARAB_BOW cleanly without stalling!
+        sink.Recruited.Clear();
+        hud.resources[GoodBows] = 0;
+        hud.game_time = 2600;
+        lowCap.nextFrontierHire = 0;
+        lowCap.RecruitFrontier(2600, &hud);
+        RequireEcon(sink.Recruited.Count == 1 && sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_ARAB_BOW,
+            "low-grass RecruitFrontier with 0 Bows and 0 Leather must recruit ARAB_BOW without stalling");
+
+        // Gold-rich low-grass lord with priority towers unlocks 125g/5 Leather for tower Crossbowman slots!
+        sink.Bought.Clear();
+        lowCap.counts[SquareTower] = 2;
+        hud.gold = 1400;
+        hud.resources[GoodCrossbows] = 0;
+        hud.resources[GoodLeatherArmour] = 0;
+        hud.game_time = 2650;
+        lowCap.RunFrontierEconomy(2650, &hud);
+        RequireEcon(lowCap.frontierRangedComp.AllowGoldRichTowerCrossbows &&
+            sink.Bought.Contains(Enums.Goods.STORED_LEATHER_ARMOUR),
+            "gold-rich low-grass lord with priority towers must unlock 125g/5 Leather purchase for tower Crossbowmen");
+
+        // 5. End-to-end oasis-rich map: FrontierSupplyGoal scales Dairy>=3 & Tanner>=1 and switches Fletcher to STORED_CROSSBOWS!
+        EconRecordingOrderSink richSink;
+        var richCap = CreateEconomyCaptain("The Bellfounder", out richSink);
+        richCap.frontierFarmland = 80; // 1,280 oasis tiles -> V=1 Bread in FoodMix, yet oasis-rich for Dairy+Tanner -> Crossbowmen!
+        richCap.counts[Market] = 1; richCap.counts[Granary] = 1; richCap.counts[Stockpile] = 2;
+        richCap.counts[Armoury] = 1; richCap.counts[StoneBarracks] = 1; richCap.counts[Fletcher] = 2;
+        richCap.counts[Woodcutter] = 4; richCap.counts[WheatFarm] = 3; richCap.counts[Mill] = 1; richCap.counts[Bakery] = 4;
+        richCap.workforce.Observe(Woodcutter, 0, 1, 1);
+        richCap.workforce.Observe(Bakery, 0, 1, 1);
+        richCap.timberOutput.Observe(500, 40, true);
+        richCap.foodOutput.Observe(500, 40, true);
+        hud.game_time = 2500;
+        hud.resources[GoodBows] = 0;
+        richCap.RefreshFrontierFoodMix(&hud);
+        RequireEcon(richCap.frontierRangedComp.Mode == RangedCompositionMode.CrossbowPrimary &&
+            richCap.FrontierSupplyGoal(new Plan("dairy", 12, 80), 12) >= 3 &&
+            richCap.FrontierSupplyGoal(new Plan("tanner", 3, 34), 3) >= 1,
+            "oasis-rich FrontierSupplyGoal must smoothly scale Dairy (>=3) + Tanner (>=1) -> Crossbowmen");
+
+        richCap.ownFletchers = new HashSet<int> { 88 };
+        richCap.workshopAuditType = Fletcher;
+        richCap.workshopOpened = 2500;
+        hud.in_structure = 88;
+        hud.in_structure_type = Fletcher;
+        hud.weapon_being_made_next = GoodBows;
+        richCap.RunWorkshopOrder(2503, &hud);
+        RequireEcon(richSink.WeaponsSet.Contains(Enums.Goods.STORED_CROSSBOWS),
+            "oasis-rich RunWorkshopOrder must switch Fletcher to STORED_CROSSBOWS");
     }
 }

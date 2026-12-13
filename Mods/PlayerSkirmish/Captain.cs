@@ -340,6 +340,9 @@ public sealed unsafe partial class Captain
             .ThenBy(p => FrontierEconomyActive && peaceActive && p.Type==Inn && Count(counts,Inn)==0 &&
                 tick-Count(lastTrial,p.Type)>=150 && hud->resources[GoodWood]>=20 ? 0 : 1)
             .ThenBy(p => FrontierFoodBuildPriority(p.Type, hud))
+            .ThenBy(p => FrontierEconomyActive && frontierIron && p.Type==IronMine &&
+                frontierIronCrop.ShouldBuildIronMine && Count(counts,IronMine)<Math.Min(2,frontierIronCrop.TargetIronMines) &&
+                tick-Count(lastTrial,p.Type)>=150 ? 0 : 1)
             .ThenBy(p => Count(lastTrial,p.Type) + Count(counts,p.Type) * 32);
         foreach (var p in priorities)
         {

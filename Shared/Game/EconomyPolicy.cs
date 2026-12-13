@@ -42,13 +42,104 @@ namespace Crusader.Game
         public double TotalDemandMo;
     }
 
-    // Verified Crusader DE 2.8.2 O(1) food/ration/tax/sell, variety, hunting, and food-chain sizing policy.
+    public enum WeaponWorkshopKind
+    {
+        Poleturner = 0,
+        Armourer = 1,
+        Blacksmith = 2
+    }
+
+    public enum WeaponSourceAction
+    {
+        Buy = 0,
+        Forge = 1,
+        MercenaryOrBuy = 2
+    }
+
+    public struct WeaponOrderDecision
+    {
+        public WeaponSourceAction Action;
+        public int WorkshopCount;
+        public int DeliveryTicks;
+        public int WoodNeed;
+        public int WoodLots;
+        public int WoodExcess;
+        public int IronNeed;
+        public int IronLots;
+        public int IronExcess;
+        public int UpfrontGold;
+        public int StockOpportunityCost;
+        public int ExcessSellCredit;
+        public int FullForgeCost;
+        public int DirectBuyCost;
+        public bool MeetsDelivery;
+        public bool MeetsUpfront;
+        public bool FullCheaperThanBuy;
+        public bool SkippedForArabSwordsman;
+    }
+
+    public struct IronCashCropDecision
+    {
+        public bool ShouldBuildIronMine;
+        public bool ShouldSellIron;
+        public bool WoodSufficientForBuild;
+        public bool WoodSufficientForExport;
+        public int TargetIronMines;
+        public int RequiredWoodReserve;
+        public int RequiredWoodToBuild;
+        public int ForgingIronReserve;
+        public int SellableIronUnits;
+        public int ExpectedGoldPerBatch;
+    }
+
+    public enum LeatherSupplyMode
+    {
+        None = 0,
+        Produce = 1,
+        BuyDirect = 2,
+        ProduceAndBuy = 3
+    }
+
+    public struct LeatherSupplyDecision
+    {
+        public LeatherSupplyMode Mode;
+        public int TargetDairies;
+        public int TargetTanners;
+        public bool AllowBuildDairy;
+        public bool AllowBuildTanner;
+        public bool ShouldBuyLeather;
+        public int BuyCashReserve;
+        public int StrandedCrossbows;
+    }
+
+    public enum RangedCompositionMode
+    {
+        MajorityArchers = 0,
+        CrossbowPrimary = 1
+    }
+
+    public struct RangedCompositionDecision
+    {
+        public RangedCompositionMode Mode;
+        public bool GrassScarce;
+        public bool FletcherMakesBows;
+        public int ArcherTargetPercent;
+        public int CrossbowTargetPercent;
+        public int PriorityTowerCrossbowSlots;
+        public bool AllowGoldRichTowerCrossbows;
+        public bool ScaleDairyTanner;
+        public int BowStockReserve;
+    }
+
+    // Verified Crusader DE 2.8.2 O(1) food/ration/tax/sell, variety, hunting, weapon/leather sourcing,
+    // iron-for-gold cash crop, and grass-aware ranged composition policy.
     // Pure C# 5 / .NET 4.x with zero per-call heap allocations.
     public static class EconomyPolicy
     {
         public const int MaxPopulation = 300;
         public const int RationLevels = 5;
         public const int TicksPerMonth = 800;
+        public const int TicksPerPeaceMinute = 2400; // 40 TPS * 60s
         public const double PeaceReserveMonths = 2.5;
         public const double WarReserveMonthsNE = 6.0;
         public const int BribeMaxPopularity = 55;
@@ -56,6 +147,48 @@ namespace Crusader.Game
         public const int DeerEnemySafeRadius = 18;
         public const int MaxHunters = 6;
         public const int MaxInns = 10;
+
+        // Verified DE 2.8.2 structure/market costs and Policy 4A weapon sourcing constants.
+        public const int HovelWoodCost = 6;
+        public const int HovelHousingSlots = 8;
+        public const int QuarryWoodCost = 20;
+        public const int OxTetherWoodCost = 5;
+        public const int IronMineWoodCost = 20;
+        public const int CoreFoodBuildWoodReserve = 15;
+        public const int MinIronCashCropWoodReserve = 10;
+        public const int ForgingIronPerWorkshop = 5;
+        public const int IronSellLotSize = 5;
+        public const int IronSellLotGold = 115; // 23g/unit (3.3x Stone's 7g/unit sell value)
+        public const int DefaultWoodBuyLot = 20;
+        public const int DefaultWoodSellUnit = 2;
+        public const int DefaultIronBuyLot = 225;
+        public const int DefaultIronSellUnit = 23;
+        public const int WeaponOrderSetupTicks = 1000;
+        // Policy 4A Poleturner baseline wood budget: 10w native MAPPER_POLETURNER build debit + 4w timber margin
+        // so single-GoodWood Pike Q=10 (free housing) needs 24w -> 200g empty / 120g @ 20w / 100g @ >= 24w.
+        public const int PoleturnerPolicyWoodCost = 14;
+        public const int PoleturnerGoldCost = 100;
+        public const int ArmourerWoodCost = 20;
+        public const int ArmourerGoldCost = 100;
+        public const int BlacksmithWoodCost = 20;
+        public const int BlacksmithGoldCost = 200;
+        public const int Policy4APoleturnerMinOrder = 10;
+        public const int Policy4AArmourerMinOrder = 15;
+
+        // Verified DE 2.8.2 Leather Armor supply and grass-scarce ranged composition constants.
+        public const int TannerWoodCost = 10;
+        public const int TannerGoldCost = 100;
+        public const int DairyFarmWoodCost = 10;
+        public const int LeatherBuyLotSize = 5;
+        public const int LeatherBuyLotGold = 125; // 25g/unit
+        public const int MinDairiesPerTanner = 2;
+        public const int RecommendedDairiesPerTanner = 3;
+        public const int MaxLeatherTanners = 3;
+        public const int MinOasisForDairyTannerChain = 450;
+        public const int MinPeaceTicksForLeatherChain = 12000; // 5.0m peace horizon
+        public const int DefaultTowerCrossbowGoldRichFloor = 1000;
+        public const int DefaultTowerCrossbowsPerTower = 4;
+        public const int MaxPriorityTowerCrossbows = 12;
 
         // Verified DE 2.8.2 Goods enum IDs for pure data-only access without Assembly-CSharp references.
         public const int GoodIdWood = 2;
@@ -681,6 +814,421 @@ namespace Crusader.Game
             result.ImportWheat = fbImportWheat;
             result.WheatImportMo = fbWheatImportMo;
             return result;
+        }
+
+        // Verified DE 2.8.2 weapon craft cycle ticks per weapon at round-trip walk distance d (tiles).
+        // Poleturner Pike: 372 + 75*d -> Q=10, K=1: 12,220t (5.09m <= 5.1m) @ 10t; 23,470t (9.78m <= 9.8m) @ 25t.
+        // Armourer/Blacksmith: 380 + 48*d -> Arm Q=15, K=1: 13,900t (5.79m <= 5.8m) @ 10t; 24,700t (10.29m <= 10.3m) @ 25t.
+        public static int WeaponCycleTicks(WeaponWorkshopKind kind, int walkDistanceTiles)
+        {
+            int d = walkDistanceTiles > 0 ? walkDistanceTiles : 0;
+            return kind == WeaponWorkshopKind.Poleturner
+                ? 372 + 75 * d
+                : 380 + 48 * d;
+        }
+
+        // T_del(Q, K) = 1000 + ceil(Q / K) * cycT.
+        public static int WeaponDeliveryTicks(WeaponWorkshopKind kind, int orderQuantity, int workshops, int walkDistanceTiles)
+        {
+            if (orderQuantity <= 0) return WeaponOrderSetupTicks;
+            int k = workshops > 0 ? workshops : 1;
+            int cyclesMax = (orderQuantity + k - 1) / k;
+            return WeaponOrderSetupTicks + cyclesMax * WeaponCycleTicks(kind, walkDistanceTiles);
+        }
+
+        // Verified DE 2.8.2 Policy 4A no-iron weapon sourcing gate with single shared GoodWood pool:
+        //   woodNeed = K*cw + hovelW + (craftW if Wood), debited and rounded ONCE,
+        //   upf = K*cg + wLots*woodBuyLot + iLots*ironBuyLot,
+        //   excess = max(0, bought - need) credited ONCE -> Full = upf + WSt - SellCr (monotonically non-increasing in availWood).
+        // Approved Policy 4A:
+        //   - Peace (!buyingWood): allow Poleturner (Q >= 10) and Armourer (Q >= 15); skip Blacksmith on no-iron maps for 80g Arab Swordsmen.
+        //   - War or Short Peace (deadlineTicks < T_del): prefer Mercenary/Bedouin units + direct market purchases.
+        public static WeaponOrderDecision EvaluateWeaponOrder(
+            WeaponWorkshopKind kind,
+            int orderQuantity,
+            int workshops,
+            int walkDistanceTiles,
+            bool peaceActive,
+            int deadlineTicks,
+            bool buyingWood,
+            int availWood,
+            int availIron,
+            int freeHousing,
+            int gold,
+            int reserveGold,
+            bool hasLocalIron = false,
+            int woodBuyLot = DefaultWoodBuyLot,
+            int woodSellUnit = DefaultWoodSellUnit,
+            int ironBuyLot = DefaultIronBuyLot,
+            int ironSellUnit = DefaultIronSellUnit,
+            int weaponBuyLot = 0)
+        {
+            WeaponOrderDecision dec = default(WeaponOrderDecision);
+            int q = orderQuantity > 0 ? orderQuantity : 0;
+            int k = workshops > 0 ? workshops : 1;
+            int aw = availWood > 0 ? availWood : 0;
+            int ai = availIron > 0 ? availIron : 0;
+            int fh = freeHousing > 0 ? freeHousing : 0;
+            int wBuyLot = woodBuyLot > 0 ? woodBuyLot : DefaultWoodBuyLot;
+            int wSellUnit = woodSellUnit > 0 ? woodSellUnit : DefaultWoodSellUnit;
+            int iBuyLot = ironBuyLot > 0 ? ironBuyLot : DefaultIronBuyLot;
+            int iSellUnit = ironSellUnit > 0 ? ironSellUnit : DefaultIronSellUnit;
+
+            int cw;
+            int cg;
+            bool craftUsesWood;
+            bool craftUsesIron;
+            int minOrderQ;
+            int weaponGoodId;
+            if (kind == WeaponWorkshopKind.Poleturner)
+            {
+                cw = PoleturnerPolicyWoodCost;
+                cg = PoleturnerGoldCost;
+                craftUsesWood = true;
+                craftUsesIron = false;
+                minOrderQ = Policy4APoleturnerMinOrder;
+                weaponGoodId = GoodIdPikes;
+            }
+            else if (kind == WeaponWorkshopKind.Armourer)
+            {
+                cw = ArmourerWoodCost;
+                cg = ArmourerGoldCost;
+                craftUsesWood = false;
+                craftUsesIron = true;
+                minOrderQ = Policy4AArmourerMinOrder;
+                weaponGoodId = GoodIdMetalArmour;
+            }
+            else
+            {
+                cw = BlacksmithWoodCost;
+                cg = BlacksmithGoldCost;
+                craftUsesWood = false;
+                craftUsesIron = true;
+                minOrderQ = 20;
+                weaponGoodId = GoodIdSwords;
+            }
+
+            int effWeaponBuyLot = weaponBuyLot > 0 ? weaponBuyLot : DefaultBuyQuote(weaponGoodId);
+            int hovelsNeeded = fh < k ? (k - fh + HovelHousingSlots - 1) / HovelHousingSlots : 0;
+            int hovelW = hovelsNeeded * HovelWoodCost;
+            int craftW = craftUsesWood ? q : 0;
+            int woodNeed = k * cw + hovelW + craftW;
+            int shortW = woodNeed > aw ? woodNeed - aw : 0;
+            int wLots = shortW > 0 ? (shortW + 4) / 5 : 0;
+            int wBought = wLots * 5;
+            int wExcess = wBought > shortW ? wBought - shortW : 0;
+            int wUsedStock = aw < woodNeed ? aw : woodNeed;
+
+            int ironNeed = craftUsesIron ? q : 0;
+            int shortI = ironNeed > ai ? ironNeed - ai : 0;
+            int iLots = shortI > 0 ? (shortI + 4) / 5 : 0;
+            int iBought = iLots * 5;
+            int iExcess = iBought > shortI ? iBought - shortI : 0;
+            int iUsedStock = ai < ironNeed ? ai : ironNeed;
+
+            int upf = k * cg + wLots * wBuyLot + iLots * iBuyLot;
+            int wSt = wUsedStock * wSellUnit + iUsedStock * iSellUnit;
+            int sellCr = wExcess * wSellUnit + iExcess * iSellUnit;
+            int fullCost = upf + wSt - sellCr;
+            int directBuy = q > 0 ? (q * effWeaponBuyLot + 2) / 5 : 0;
+            int deliveryTicks = WeaponDeliveryTicks(kind, q, k, walkDistanceTiles);
+
+            bool meetsDelivery = peaceActive && deadlineTicks >= deliveryTicks;
+            bool meetsUpfront = (gold - reserveGold) >= upf;
+            bool fullCheaper = q > 0 && fullCost < directBuy;
+            bool skipNoIronBs = !hasLocalIron && kind == WeaponWorkshopKind.Blacksmith;
+
+            dec.WorkshopCount = k;
+            dec.DeliveryTicks = deliveryTicks;
+            dec.WoodNeed = woodNeed;
+            dec.WoodLots = wLots;
+            dec.WoodExcess = wExcess;
+            dec.IronNeed = ironNeed;
+            dec.IronLots = iLots;
+            dec.IronExcess = iExcess;
+            dec.UpfrontGold = upf;
+            dec.StockOpportunityCost = wSt;
+            dec.ExcessSellCredit = sellCr;
+            dec.FullForgeCost = fullCost;
+            dec.DirectBuyCost = directBuy;
+            dec.MeetsDelivery = meetsDelivery;
+            dec.MeetsUpfront = meetsUpfront;
+            dec.FullCheaperThanBuy = fullCheaper;
+            dec.SkippedForArabSwordsman = skipNoIronBs;
+
+            if (!meetsDelivery || skipNoIronBs)
+            {
+                dec.Action = WeaponSourceAction.MercenaryOrBuy;
+                return dec;
+            }
+            if (!buyingWood && q >= minOrderQ && meetsUpfront && fullCheaper)
+            {
+                dec.Action = WeaponSourceAction.Forge;
+                return dec;
+            }
+            dec.Action = WeaponSourceAction.Buy;
+            return dec;
+        }
+
+        // Core wood reserve that must remain protected before spending 20w on a proactive Iron Mine
+        // or treating wood stock as sufficient for iron-for-gold cash-crop operation.
+        public static int ComputeIronMineWoodReserve(
+            bool needsHousing,
+            bool needsCoreFood,
+            bool needsQuarry,
+            bool needsOxTether,
+            int extraWoodFloor = 0)
+        {
+            int core = (needsHousing ? HovelWoodCost : 0)
+                + (needsCoreFood ? CoreFoodBuildWoodReserve : 0)
+                + (needsQuarry ? QuarryWoodCost : 0)
+                + (needsOxTether ? OxTetherWoodCost : 0);
+            int reserve = (extraWoodFloor > 0 ? extraWoodFloor : 0) + core;
+            return reserve < MinIronCashCropWoodReserve ? MinIronCashCropWoodReserve : reserve;
+        }
+
+        // Proactive Iron Mining & Surplus Raw-Iron Export (+115g / 5 iron = 23g/unit, 3.3x Stone's 7g/unit):
+        //   - Builds Iron Mines proactively when iron deposits exist and wood covers core housing/food/quarry/ox reserves + 20w.
+        //   - Exports raw iron batches (5 units -> +115g) above active Armourer/Blacksmith forging reserve when wood is sufficient.
+        public static IronCashCropDecision EvaluateIronCashCrop(
+            bool hasIronDeposits,
+            int existingIronMines,
+            int maxMineSites,
+            int availWood,
+            bool buyingWood,
+            bool needsHousing,
+            bool needsCoreFood,
+            bool needsQuarry,
+            bool needsOxTether,
+            int ironStock,
+            int activeArmourers,
+            int activeBlacksmiths,
+            int totalFood,
+            int idlePeasants,
+            int frontierThreat,
+            int extraWoodFloor = 0,
+            int extraIronReserve = 0,
+            int sellBatchSize = IronSellLotSize)
+        {
+            IronCashCropDecision dec = default(IronCashCropDecision);
+            int aw = availWood > 0 ? availWood : 0;
+            int mines = existingIronMines > 0 ? existingIronMines : 0;
+            int sites = maxMineSites > 0 ? maxMineSites : 0;
+            int stock = ironStock > 0 ? ironStock : 0;
+            int activeForges = (activeArmourers > 0 ? activeArmourers : 0) + (activeBlacksmiths > 0 ? activeBlacksmiths : 0);
+            int batch = sellBatchSize > 0 ? sellBatchSize : IronSellLotSize;
+
+            int woodReserve = ComputeIronMineWoodReserve(needsHousing, needsCoreFood, needsQuarry, needsOxTether, extraWoodFloor);
+            int woodToBuild = woodReserve + IronMineWoodCost;
+            int forgeReserve = activeForges * ForgingIronPerWorkshop + (extraIronReserve > 0 ? extraIronReserve : 0);
+
+            bool woodForExport = !buyingWood && aw >= woodReserve;
+            bool woodForBuild = !buyingWood && aw >= woodToBuild;
+            int targetMines = 0;
+            if (hasIronDeposits)
+            {
+                int desired = activeForges + 2;
+                if (desired < 2) desired = 2;
+                int cap = sites > 0 ? sites : 4;
+                targetMines = desired < cap ? desired : cap;
+            }
+
+            bool buildOk = hasIronDeposits
+                && mines < targetMines
+                && woodForBuild
+                && frontierThreat < 6
+                && totalFood >= 20
+                && (mines < 2 || idlePeasants >= 2);
+
+            int sellable = woodForExport && stock > forgeReserve ? stock - forgeReserve : 0;
+            bool sellOk = woodForExport && sellable >= batch;
+
+            dec.ShouldBuildIronMine = buildOk;
+            dec.ShouldSellIron = sellOk;
+            dec.WoodSufficientForBuild = woodForBuild;
+            dec.WoodSufficientForExport = woodForExport;
+            dec.TargetIronMines = targetMines;
+            dec.RequiredWoodReserve = woodReserve;
+            dec.RequiredWoodToBuild = woodToBuild;
+            dec.ForgingIronReserve = forgeReserve;
+            dec.SellableIronUnits = sellable;
+            dec.ExpectedGoldPerBatch = batch == IronSellLotSize ? IronSellLotGold : batch * DefaultIronSellUnit;
+            return dec;
+        }
+
+        // Low-grass / zero-oasis ranged composition adaptation:
+        //   - When usable oasis grass after Wheat/Bread cannot support a Dairy Farm + Tanner chain, shift to Majority Archers
+        //     (ARCHER / ARAB_BOW, zero leather dependency; Fletchers craft Bows, GoodBows preserved).
+        //   - Reserve Crossbowmen (buying 125g / 5 Leather only when gold-rich) for priority tower slots once economy has surplus gold.
+        //   - On oasis-rich maps, smoothly scale Dairy + Tanner -> Crossbowmen.
+        public static RangedCompositionDecision EvaluateRangedComposition(
+            int oasisTiles,
+            int wheatFarmsNeeded,
+            int totalRangedTarget,
+            int priorityTowerCount,
+            int currentCrossbows,
+            int availableGold,
+            int goldRichThreshold = DefaultTowerCrossbowGoldRichFloor,
+            bool hasDairyTannerRunning = false)
+        {
+            RangedCompositionDecision dec = default(RangedCompositionDecision);
+            int safeOasis = oasisTiles > 0 ? oasisTiles : 0;
+            int wheatTiles = (wheatFarmsNeeded > 0 ? wheatFarmsNeeded : 0) * WheatFarmOasisTiles;
+            int freeOasis = safeOasis - wheatTiles;
+            if (freeOasis < 0) freeOasis = 0;
+
+            int targetRanged = totalRangedTarget > 0 ? totalRangedTarget : 12;
+            int towers = priorityTowerCount > 0 ? priorityTowerCount : 0;
+            int curXbows = currentCrossbows > 0 ? currentCrossbows : 0;
+            int goldFloor = goldRichThreshold > 0 ? goldRichThreshold : DefaultTowerCrossbowGoldRichFloor;
+
+            bool grassScarce = !hasDairyTannerRunning
+                && (safeOasis < MinOasisForDairyTannerChain || freeOasis < MinDairiesPerTanner * DairyFarmOasisTiles);
+
+            dec.GrassScarce = grassScarce;
+            if (grassScarce)
+            {
+                int towerSlots = towers * DefaultTowerCrossbowsPerTower;
+                if (towerSlots > MaxPriorityTowerCrossbows) towerSlots = MaxPriorityTowerCrossbows;
+                bool goldRichTower = towerSlots > 0 && curXbows < towerSlots && availableGold >= goldFloor;
+                int xbowPct = 0;
+                if (goldRichTower)
+                {
+                    xbowPct = (towerSlots * 100) / targetRanged;
+                    if (xbowPct < 10) xbowPct = 10;
+                    if (xbowPct > 25) xbowPct = 25;
+                }
+                int bowReserve = targetRanged < 15 ? 15 : (targetRanged > 30 ? 30 : targetRanged);
+
+                dec.Mode = RangedCompositionMode.MajorityArchers;
+                dec.FletcherMakesBows = true;
+                dec.ArcherTargetPercent = 100 - xbowPct;
+                dec.CrossbowTargetPercent = xbowPct;
+                dec.PriorityTowerCrossbowSlots = towerSlots;
+                dec.AllowGoldRichTowerCrossbows = goldRichTower;
+                dec.ScaleDairyTanner = false;
+                dec.BowStockReserve = bowReserve;
+                return dec;
+            }
+
+            int richTowerSlots = towers * DefaultTowerCrossbowsPerTower;
+            int threeQuarterTarget = (targetRanged * 3) / 4;
+            if (threeQuarterTarget > richTowerSlots) richTowerSlots = threeQuarterTarget;
+
+            dec.Mode = RangedCompositionMode.CrossbowPrimary;
+            dec.FletcherMakesBows = false;
+            dec.ArcherTargetPercent = 25;
+            dec.CrossbowTargetPercent = 75;
+            dec.PriorityTowerCrossbowSlots = richTowerSlots;
+            dec.AllowGoldRichTowerCrossbows = true;
+            dec.ScaleDairyTanner = true;
+            dec.BowStockReserve = 0;
+            return dec;
+        }
+
+        // Crossbowman Leather Armor supply gate (Dairy Farm + Tanner vs Direct 125g / 5 Leather Purchase):
+        //   - Produce: on oasis-rich maps with sufficient peace horizon, pair 2-3 Dairy Farms per Tanner (never building
+        //     a Tanner with 0 or 1 Dairy Farms so cheese cows & +1 food-variety popularity stay healthy) matched to Fletchers.
+        //   - Buy Direct (125g / 5): whenever stocked crossbows exceed leather (crossbows > leather, fixing 0-leather stalls!),
+        //     or oasis/Tanner capacity lags or during war/short peace, while strictly respecting cash & food reserves.
+        public static LeatherSupplyDecision EvaluateLeatherSupply(
+            int oasisTiles,
+            int wheatFarmsNeeded,
+            bool peaceActive,
+            int peaceRemainingTicks,
+            int fletcherCount,
+            int existingDairies,
+            int existingTanners,
+            int crossbowsStock,
+            int leatherStock,
+            int leatherGoal,
+            int availableGold,
+            int cashReserve,
+            int totalFood,
+            int foodReserve,
+            int leatherBuyQuote = LeatherBuyLotGold,
+            bool hasArmoury = true,
+            bool hasBarracks = true,
+            bool preferCrossbows = true)
+        {
+            LeatherSupplyDecision dec = default(LeatherSupplyDecision);
+            int safeOasis = oasisTiles > 0 ? oasisTiles : 0;
+            int wheatTiles = (wheatFarmsNeeded > 0 ? wheatFarmsNeeded : 0) * WheatFarmOasisTiles;
+            int freeOasis = safeOasis - wheatTiles;
+            if (freeOasis < 0) freeOasis = 0;
+
+            int dairies = existingDairies > 0 ? existingDairies : 0;
+            int tanners = existingTanners > 0 ? existingTanners : 0;
+            int xbows = crossbowsStock > 0 ? crossbowsStock : 0;
+            int leather = leatherStock > 0 ? leatherStock : 0;
+            int goal = leatherGoal > 0 ? leatherGoal : 0;
+            int reserveCash = cashReserve > 0 ? cashReserve : 0;
+            int reserveFood = foodReserve > 0 ? foodReserve : 0;
+            int quote = leatherBuyQuote > 0 ? leatherBuyQuote : LeatherBuyLotGold;
+
+            int stranded = xbows > leather ? xbows - leather : 0;
+            dec.StrandedCrossbows = stranded;
+            dec.BuyCashReserve = reserveCash;
+
+            bool oasisRich = safeOasis >= MinOasisForDairyTannerChain
+                && freeOasis >= MinDairiesPerTanner * DairyFarmOasisTiles;
+            bool horizonOk = peaceActive && peaceRemainingTicks >= MinPeaceTicksForLeatherChain;
+            bool canProduce = preferCrossbows && oasisRich && horizonOk;
+
+            if (canProduce)
+            {
+                int maxDairiesByOasis = freeOasis / DairyFarmOasisTiles;
+                int maxTannersByOasis = maxDairiesByOasis / MinDairiesPerTanner;
+                int desiredTanners = fletcherCount > 0 ? (fletcherCount + 1) / 2 : 1;
+                if (desiredTanners < 1) desiredTanners = 1;
+                if (desiredTanners > MaxLeatherTanners) desiredTanners = MaxLeatherTanners;
+                int targetTanners = desiredTanners < maxTannersByOasis ? desiredTanners : maxTannersByOasis;
+
+                int idealDairies = targetTanners * RecommendedDairiesPerTanner;
+                int minDairies = targetTanners * MinDairiesPerTanner;
+                int targetDairies = idealDairies <= maxDairiesByOasis ? idealDairies : maxDairiesByOasis;
+                if (targetDairies < minDairies) targetDairies = minDairies;
+
+                int requiredDairiesForNextTanner = (tanners + 1) * MinDairiesPerTanner;
+                bool allowDairy = dairies < targetDairies;
+                bool allowTanner = targetTanners > 0
+                    && tanners < targetTanners
+                    && dairies >= MinDairiesPerTanner
+                    && dairies >= requiredDairiesForNextTanner
+                    && hasArmoury
+                    && totalFood >= (reserveFood > 30 ? reserveFood : 30)
+                    && availableGold >= reserveCash + TannerGoldCost;
+
+                dec.TargetTanners = targetTanners;
+                dec.TargetDairies = targetDairies;
+                dec.AllowBuildDairy = allowDairy;
+                dec.AllowBuildTanner = allowTanner;
+            }
+
+            bool canAffordBuy = hasArmoury
+                && hasBarracks
+                && totalFood >= reserveFood
+                && availableGold >= reserveCash + quote;
+
+            // Stranded crossbows (crossbows > leather) ALWAYS unlock immediate 125g / 5 Leather purchase when reserves permit.
+            bool strandedNeed = stranded > 0;
+            bool topUpNeed = preferCrossbows
+                && leather < goal
+                && leather <= xbows
+                && (!canProduce || tanners == 0 || !peaceActive || peaceRemainingTicks < MinPeaceTicksForLeatherChain);
+
+            dec.ShouldBuyLeather = canAffordBuy && (strandedNeed || topUpNeed);
+
+            if (dec.TargetTanners > 0 && dec.ShouldBuyLeather)
+                dec.Mode = LeatherSupplyMode.ProduceAndBuy;
+            else if (dec.TargetTanners > 0)
+                dec.Mode = LeatherSupplyMode.Produce;
+            else if (dec.ShouldBuyLeather)
+                dec.Mode = LeatherSupplyMode.BuyDirect;
+            else
+                dec.Mode = LeatherSupplyMode.None;
+
+            return dec;
         }
     }
 }
