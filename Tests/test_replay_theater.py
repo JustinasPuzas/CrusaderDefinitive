@@ -1949,7 +1949,7 @@ class ReplayTheaterTests(unittest.TestCase):
     def test_build_hotspots_aggregation_tick_bounds_toggle_and_inspection(self):
         self.run_viewer_js(r"""
             // Build 39 refused Iron Mine service attempts (ticks 200..4000, with 1-tile jitter) + 2 positive entries (must be ignored)
-            // + 89 blocked Stockpile construction rows (ticks 300..4700) + an unfulfilled planned Bakery + a moat refusal event.
+            // + 89 native FrontierEstate/FrontierSettlement Stockpile deferrals (ticks 300..4700) + an unfulfilled planned Bakery + a moat refusal event.
             const serviceChanges = [];
             for (let i = 0; i < 39; i++) {
                 serviceChanges.push({
@@ -1974,9 +1974,25 @@ class ReplayTheaterTests(unittest.TestCase):
                 [1, 2, 'plan', 20, 55, 22],      // Seat 2 planned Quarry -> cancelled at native 400 (never built)
                 [301, 2, 'cancel', 20, 55, 22],
             ];
+            const events = [
+                // Castle service echo in events must NOT double-count serviceChanges.
+                { tick: 101, seat: 1, message: 'Castle service iron refused: no native building after build-tool request at 24,26;' },
+                // Explicit moat refusal event at (30, 55) MUST show up cleanly.
+                { tick: 501, seat: 1, message: 'Native moat plan refused at 30,55; steep slope' },
+            ];
             for (let i = 0; i < 89; i++) {
-                constructionChanges.push([201 + i * 50, 1, 'blocked', 10, 52, 48, 52, 48, 'stockpile expansion blocked']);
+                const deferTick = 201 + i * 50; // native 300..4700
+                const orderTick = deferTick - 40;
+                events.push({
+                    tick: orderTick, seat: 1,
+                    message: 'Estate seat 1, keep owner 1, native ' + (orderTick + 99) + ', stockpile mapper 10 at 52,48, stockpile expansion, native mapper allowed, raw status -1, population 8/8.',
+                });
+                events.push({
+                    tick: deferTick, seat: 1,
+                    message: 'Estate seat 1 deferred stockpile at native ' + (deferTick + 99) + ', stockpile expansion blocked, next native review ' + (deferTick + 399) + '.',
+                });
             }
+            events.sort((a, b) => a.tick - b.tick);
             const rec = {
                 schemaVersion: 3, matchId: 'hotspots', map: 'Valley', recordingSeat: 1, battlefieldSeat: 1,
                 clockMap: [[1, 100]], tick: 4901, nativeTick: 5000,
@@ -1984,12 +2000,7 @@ class ReplayTheaterTests(unittest.TestCase):
                 scores: [{ seat: 1, name: 'Copper' }, { seat: 2, name: 'Widow' }],
                 castleServiceChanges: serviceChanges,
                 constructionChanges,
-                events: [
-                    // Castle service echo in events must NOT double-count serviceChanges.
-                    { tick: 101, seat: 1, message: 'Castle service iron refused: no native building after build-tool request at 24,26;' },
-                    // Explicit moat refusal event at (30, 55) MUST show up cleanly.
-                    { tick: 501, seat: 1, message: 'Native moat plan refused at 30,55; steep slope' },
-                ],
+                events,
                 frames: [
                     { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 70, 70], [2, 41, 75, 20]], troops: [] },
                     { tick: 901, nativeTick: 1000, worldRecorded: true, buildings: [[1, 41, 70, 70], [2, 41, 75, 20]], troops: [] },
@@ -2225,7 +2236,7 @@ class ReplayTheaterTests(unittest.TestCase):
             // 1. Hover Lookout Tower (74): draws 52t ring centered on (16, 21) and shows Range line in #tip.
             hoverTile(16, 21);
             assert.ok(hasRingAt(16, 21, 52), 'hovering Lookout Tower must draw 52-tile firing range ring');
-            assert.match(env.tip.textContent, /Range · Garrison 52t/);
+            assert.match(env.tip.textContent, /Range · Garrison ~52t \(est\.\)/);
 
             // Leaving canvas clears the hovered range ring cleanly.
             env.canvas.dispatchEvent({ type: 'pointerleave', pointerId: 1, pointerType: 'mouse' });
@@ -2235,7 +2246,7 @@ class ReplayTheaterTests(unittest.TestCase):
             hoverTile(18, 58);
             assert.ok(hasRingAt(17.5, 57.5, 47), 'Square Tower must draw 47t garrison range ring');
             assert.ok(hasRingAt(17.5, 57.5, 65), 'Square Tower with Mounted Ballista must draw 65t mounted ballista range ring');
-            assert.match(env.tip.textContent, /Mounted Tower Ballista 65t/);
+            assert.match(env.tip.textContent, /Mounted Tower Ballista 65t \(AI ref\)/);
 
             // 3. Hover Round Tower (78) without artillery: draws 47t garrison + 65t ballista capability preview ring!
             hoverTile(47, 57);
@@ -2251,7 +2262,7 @@ class ReplayTheaterTests(unittest.TestCase):
             clickTile(75, 58);
             assert.ok(hasRingAt(75, 58, 38), 'selecting Gatehouse must draw 38t parapet range ring');
             const factsText = env.ensure('site-facts').children.map(div => div.children.map(c => c.textContent).join(': ')).join(' | ');
-            assert.match(factsText, /Tactical range: Parapet 38t/);
+            assert.match(factsText, /Tactical range: Parapet ~38t \(est\.\)/);
 
             // 6. Clicking Catapult Tent (80) draws 58t artillery site range ring!
             clickTile(73, 21);
@@ -2330,13 +2341,303 @@ class ReplayTheaterTests(unittest.TestCase):
             const seat1ArchersZoomed = zoomedIn.filter(c => c.owner === 1 && c.type === 22).map(c => c.units.length).sort();
             assert.deepEqual(seat1ArchersZoomed, [1, 2], 'at scale >= 12 adjacent tiles split while exact same-tile units stay stacked');
 
-            // unitMatchesFilter dual-role classification checks.
+            // unitMatchesFilter dual-role classification checks (including Bedouin Ambusher 81 in Ranged).
             assert.equal(unitMatchesFilter(28, 'heavy'), true);
             assert.equal(unitMatchesFilter(28, 'cavalry'), true);
             assert.equal(unitMatchesFilter(28, 'ranged'), false);
             assert.equal(unitMatchesFilter(74, 'ranged'), true);
             assert.equal(unitMatchesFilter(74, 'cavalry'), true);
+            assert.equal(unitMatchesFilter(81, 'ranged'), true);
             assert.equal(unitMatchesFilter(61, 'siege'), true);
             assert.equal(unitMatchesFilter(55, 'all'), true);
             assert.equal(unitMatchesFilter(55, 'siege'), false);
+
+            // parseAttemptCount handles word and numeric native refusal counts.
+            assert.equal(parseAttemptCount('six'), 6);
+            assert.equal(parseAttemptCount('twelve'), 12);
+            assert.equal(parseAttemptCount('14'), 14);
+            assert.equal(parseAttemptCount(''), 1);
+
+            // Keep-anchored (unlocated) records never merge into coordinate-located hotspots even within <=3 tiles.
+            const mixedAnchor = aggregateHotspotRecords([
+                { tick: 100, owner: 1, kind: 10, buildingKey: 'kind:10', buildingName: 'Stockpile', x: 23, y: 23, state: 'failed', reason: 'unlocated', count: 2, anchoredToKeep: true, locationNote: 'keep anchor · exact location unrecorded' },
+                { tick: 150, owner: 1, kind: 10, buildingKey: 'kind:10', buildingName: 'Stockpile', x: 24, y: 23, state: 'failed', reason: 'exact tile', count: 1, anchoredToKeep: false },
+            ], 200);
+            assert.equal(mixedAnchor.length, 2, 'keep-anchored unlocated hotspot must stay separate from exact-tile hotspot');
+            assert.equal(mixedAnchor.find(h => h.anchoredToKeep).locationNote, 'keep anchor · exact location unrecorded');
+            assert.equal(mixedAnchor.find(h => !h.anchoredToKeep).anchoredToKeep, false);
+        """)
+
+    def test_native_estate_deferrals_tower_refusals_and_same_tick_build_completion(self):
+        self.run_viewer_js(r"""
+            const rec = {
+                schemaVersion: 3, matchId: 'native-hotspots', map: 'Crag', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 901, nativeTick: 1000,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                constructionChanges: [
+                    [1, 1, 'built', 41, 18, 18],      // Keep 7x7 -> center (21, 21)
+                    // Real FrontierCastleLayers tower plan + cancellation paired with six-attempt refusal report:
+                    [1, 1, 'plan', 74, 70, 26],       // Lookout Tower planned at (70, 26)
+                    [401, 1, 'cancel', 74, 70, 26],   // Cancelled at native 500 when refused 6 times
+                    // Same-tick cancel + built checkpoint (FrontierRecording retiring a fulfilled plan on build):
+                    [1, 1, 'plan', 74, 76, 74],
+                    [301, 1, 'cancel', 74, 76, 74],
+                    [301, 1, 'built', 74, 76, 74],
+                    // Single cancelled stone wall masonry plan:
+                    [1, 1, 'plan', -25, 48, 76],
+                    [201, 1, 'cancel', -25, 48, 76],
+                ],
+                castleLayerChanges: [
+                    // Duplicate echo of the tower refusal in castleLayerChanges must NOT double-count 6 -> 12!
+                    { tick: 401, seat: 1, reason: 'constrained tower site refused six funded attempts at 70,26; retaining seal/access priority without a fixed tower-count lock' },
+                ],
+                events: [
+                    // 1. Standalone FrontierEstate/FrontierSettlement Stockpile deferral (no prior coordinates -> keep anchor!)
+                    { tick: 321, seat: 1, message: 'Estate seat 1 deferred stockpile at native 420, native placement unconfirmed after raw status -1, next native review 720.' },
+                    { tick: 481, seat: 1, message: 'Estate seat 1 deferred stockpile at native 580, native placement unconfirmed after raw status -1, next native review 880.' },
+                    // 2. Preceding LogEstateOrder + timeout deferral -> uses recorded (38, 44) coordinates!
+                    { tick: 401, seat: 1, message: 'Estate seat 1, keep owner 1, native 500, granary mapper 19 at 38,44, keep core, native mapper allowed, raw status -1, population 8/8.' },
+                    { tick: 481, seat: 1, message: 'Estate seat 1 deferred granary at native 580, native placement unconfirmed after raw status -1, next native review 880.' },
+                    // 3. Observed market clears prior order at (60, 44), so later deferral falls back to keep anchor (not stale 60, 44)!
+                    { tick: 501, seat: 1, message: 'Estate seat 1, keep owner 1, native 600, market mapper 26 at 60,44, keep core, native mapper allowed, raw status 0, population 8/8.' },
+                    { tick: 541, seat: 1, message: 'Estate seat 1 observed market at native 640 for 60,44 as structure 91 serial 91.' },
+                    { tick: 601, seat: 1, message: 'Estate seat 1 deferred market at native 700, no walkable perimeter access, next native review 1000.' },
+                    // 4. Native six-attempt constrained tower refusal (subsumes cancelled Lookout Tower plan at 70,26).
+                    { tick: 401, seat: 1, message: 'constrained tower site refused six funded attempts at 70,26; retaining seal/access priority without a fixed tower-count lock' },
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 18, 18]], troops: [] },
+                    { tick: 901, nativeTick: 1000, worldRecorded: true, buildings: [[1, 41, 18, 18], [1, 74, 76, 74]], troops: [] },
+                ],
+            };
+            const env = createViewerEnv([rec]);
+            const scrubTo = tick => { const s = env.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+            scrubTo(1000);
+
+            const texts = () => env.ctx.ops.filter(o => o.op === 'fillText').map(o => o.text);
+            const t1000 = texts();
+
+            // 1. Native Stockpile deferrals render as 2× Stockpile at the keep anchor with explicit location fallback note.
+            const stockPill = env.ctx.ops.find(o => o.op === 'fillText' && /^2× Stockpile/.test(o.text));
+            assert.ok(stockPill, 'expected 2× Stockpile hotspot from native Estate deferrals, got: ' + JSON.stringify(t1000));
+            env.canvas.dispatchEvent({ type: 'click', clientX: env.canvas._left + stockPill.x, clientY: env.canvas._top + stockPill.y });
+            const stockDetail = env.ensure('entity-detail').textContent;
+            assert.match(stockDetail, /2× Stockpile failed/);
+            assert.match(stockDetail, /keep anchor · exact location unrecorded/);
+            assert.match(stockDetail, /native placement unconfirmed after raw status -1/);
+            assert.ok(!/next native review/.test(stockDetail), 'next native review suffix should be stripped from reason');
+
+            // 2. Correlated Granary deferral anchors to recorded tile (38, 44), NOT keep anchor!
+            const granaryPill = env.ctx.ops.find(o => o.op === 'fillText' && /^1× Granary/.test(o.text));
+            assert.ok(granaryPill, 'expected 1× Granary hotspot, got: ' + JSON.stringify(t1000));
+            env.canvas.dispatchEvent({ type: 'click', clientX: env.canvas._left + granaryPill.x, clientY: env.canvas._top + granaryPill.y });
+            const granaryDetail = env.ensure('entity-detail').textContent;
+            assert.match(granaryDetail, /tile 38, 44/);
+            assert.ok(!/exact location unrecorded/.test(granaryDetail));
+
+            // 3. Observed market cleared pending (60, 44) order, so later Market deferral falls back to keep anchor as blocked.
+            const marketPill = env.ctx.ops.find(o => o.op === 'fillText' && /^1× Market/.test(o.text));
+            assert.ok(marketPill, 'expected 1× Market hotspot, got: ' + JSON.stringify(t1000));
+            env.canvas.dispatchEvent({ type: 'click', clientX: env.canvas._left + marketPill.x, clientY: env.canvas._top + marketPill.y });
+            const marketDetail = env.ensure('entity-detail').textContent;
+            assert.match(marketDetail, /1× Market blocked/);
+            assert.match(marketDetail, /keep anchor · exact location unrecorded/);
+            assert.match(marketDetail, /no walkable perimeter access/);
+
+            // 4. Funded tower refusal renders ONE unified 6× Lookout Tower (never 1× Tower + separate 1× Lookout Tower, never 12×).
+            const towerPills = t1000.filter(t => /Tower/.test(t));
+            assert.deepEqual(towerPills, ['6× Lookout Tower'],
+                'expected single unified 6× Lookout Tower hotspot (and zero same-tick built Lookout hotspot), got: ' + JSON.stringify(towerPills));
+            const towerPill = env.ctx.ops.find(o => o.op === 'fillText' && o.text === '6× Lookout Tower');
+            env.canvas.dispatchEvent({ type: 'click', clientX: env.canvas._left + towerPill.x, clientY: env.canvas._top + towerPill.y });
+            const towerDetail = env.ensure('entity-detail').textContent;
+            assert.match(towerDetail, /6× Lookout Tower refused/);
+            assert.match(towerDetail, /constrained tower site refused six funded attempts; retaining seal\/access priority/);
+
+            // 5. Single cancelled masonry plan surfaces cleanly.
+            assert.ok(t1000.some(t => /^1× Stone wall/.test(t)), 'single cancelled stone wall plan should render as hotspot, got: ' + JSON.stringify(t1000));
+            env.dispose();
+        """)
+
+    def test_mounted_artillery_strict_footprint_single_owner_and_serial_less_range_keys(self):
+        self.run_viewer_js(r"""
+            const near = (a, b, tol = 0.25) => Math.abs(a - b) <= tol;
+            const rec = {
+                schemaVersion: 3, matchId: 'strict-mount', map: 'Rampart', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 1, nativeTick: 100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                constructionChanges: [
+                    [1, 1, 'built', 77, 40, 40], // Square Tower A covering tiles 40..45, 40..45 -> center (42.5, 42.5)
+                    [1, 1, 'built', 77, 46, 40], // Adjacent Square Tower B covering tiles 46..51, 40..45 -> center (48.5, 42.5)
+                    [1, 1, 'built', 78, 70, 40], // Round Tower C covering tiles 70..75, 40..45 -> center (72.5, 42.5)
+                ],
+                terrain: {
+                    legend: { '0': 'Open ground', '6': 'Building footprint' },
+                    runs: [
+                        // Terrain survey explicitly proves tile (72, 42) inside Round Tower C default box has structureId=0 (clear)!
+                        [1, 42, 70, 76, 0, 8, 0],
+                    ],
+                },
+                frames: [{
+                    tick: 1, nativeTick: 100, worldRecorded: true,
+                    buildings: [[1, 77, 40, 40], [1, 77, 46, 40], [1, 78, 70, 40]],
+                    troops: [
+                        [1, 61, 45, 42, 601, 100, 100], // Ballista strictly inside Tower A (40..45), 1 tile outside Tower B (46..51)
+                        [1, 41, 46, 42, 602, 100, 100], // Mangonel strictly inside Tower B (46..51), 1 tile outside Tower A (40..45)
+                        [1, 41, 39, 42, 603, 100, 100], // Off-tower Mangonel 1 tile outside Tower A's west edge (39 < 40)!
+                        [1, 61, 72, 42, 604, 100, 100], // Ballista on terrain-proved structure_layer=0 tile inside Round Tower C's default box!
+                        [1, 39, 18, 76, null, 150, 150], // Serial-less Catapult at (18, 76)
+                        [1, 40, 18, 76, null, 150, 150], // Serial-less Trebuchet co-located at (18, 76)
+                    ],
+                    workerStates: [
+                        [1, 2, 18, 76, 901, 0], // Co-located worker on (18, 76)
+                    ],
+                }],
+            };
+            const env = createViewerEnv([rec]);
+            const scale = Math.min((800 - 26) / 100, (600 - 42) / 100);
+            const rangeArcs = () => env.ctx.ops.filter(o => o.op === 'strokeArc' && o.r >= 20 * scale && o.lineDash.length > 0);
+            const hasRingAt = (tx, ty, radiusTiles) => {
+                const pt = env.tilePoint(tx, ty);
+                return rangeArcs().some(a => near(a.x, pt.px, 0.8) && near(a.y, pt.py, 0.8) && near(a.r, radiusTiles * scale, 0.8));
+            };
+            const hoverTile = (tx, ty) => {
+                const pt = env.tilePoint(tx, ty);
+                env.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            };
+            const clickTile = (tx, ty) => {
+                const pt = env.tilePoint(tx, ty);
+                env.canvas.dispatchEvent({ type: 'click', clientX: pt.clientX, clientY: pt.clientY });
+            };
+
+            // 1. Hovering Tower A (40..45): claims ONLY Ballista (45,42) — NEVER claims Mangonel at (39,42) or (46,42)!
+            hoverTile(42, 42);
+            assert.match(env.tip.textContent, /Mounted Tower Ballista 65t \(AI ref\)/);
+            assert.ok(!/Mounted Mangonel/.test(env.tip.textContent), 'Tower A must NOT claim outside Mangonels at (39,42) or (46,42): ' + env.tip.textContent);
+            assert.ok(hasRingAt(42.5, 42.5, 47) && hasRingAt(42.5, 42.5, 65));
+            assert.ok(!hasRingAt(42.5, 42.5, 55), 'Tower A must not draw 55t Mangonel ring');
+
+            // 2. Hovering Tower B (46..51): claims ONLY Mangonel (46,42) — NEVER double-claims Tower A's Ballista at (45,42)!
+            hoverTile(49, 42);
+            assert.match(env.tip.textContent, /Mounted Mangonel ~55t \(est\.\)/);
+            assert.ok(!/Mounted Tower Ballista/.test(env.tip.textContent), 'Tower B must NOT double-claim Tower A ballista: ' + env.tip.textContent);
+            assert.ok(hasRingAt(48.5, 42.5, 47) && hasRingAt(48.5, 42.5, 55));
+
+            // 3. Hovering off-tower Mangonel at (39, 42): keeps its 55t ring centered on its recorded position (39, 42)!
+            hoverTile(39, 42);
+            assert.ok(hasRingAt(39, 42, 55), 'unmounted Mangonel at (39,42) must draw 55t centered on its recorded tile');
+
+            // 4. Round Tower C at (70..75): terrain survey says (72,42) has structure_layer=0, so Ballista (604) is NOT mounted on Tower C!
+            hoverTile(74, 42);
+            assert.ok(!/Mounted Tower Ballista/.test(env.tip.textContent), 'clear terrain tile must prevent false tower mount claim');
+            env.canvas.dispatchEvent({ type: 'pointerleave', pointerId: 1, pointerType: 'mouse' });
+
+            // 5. Clicking mounted Ballista tile (45, 42) inside Tower A draws ONLY ONE 65t ring (no tower+unit duplicate).
+            clickTile(45, 42);
+            const selected65 = rangeArcs().filter(a => near(a.r, 65 * scale, 0.8));
+            assert.equal(selected65.length, 1, 'clicking mounted ballista inside its tower must draw exactly one 65t ring');
+
+            // 6. Global #show-ranges ON: Tower A gets 65t, Tower B gets 55t, unmounted (39,42) gets 55t at (39,42),
+            //    and terrain-rejected Ballista (72,42) stays centered on (72,42) — zero double-mounted rings!
+            clickTile(5, 5);
+            const rangeToggle = env.ensure('show-ranges');
+            rangeToggle.checked = true;
+            rangeToggle.dispatchEvent({ type: 'change' });
+            assert.ok(hasRingAt(42.5, 42.5, 65), 'Tower A should render its mounted 65t ballista');
+            assert.ok(hasRingAt(48.5, 42.5, 55), 'Tower B should render its mounted 55t mangonel');
+            assert.ok(hasRingAt(39, 42, 55), 'off-tower Mangonel must stay centered on (39,42)');
+            assert.ok(hasRingAt(72, 42, 65), 'terrain-unmounted Ballista must stay centered on (72,42)');
+            assert.ok(!hasRingAt(72.5, 42.5, 65), 'Round Tower C must NOT mount Ballista on clear terrain tile');
+            rangeToggle.checked = false;
+            rangeToggle.dispatchEvent({ type: 'change' });
+
+            // 7. Serial-less co-located Catapult (39) and Trebuchet (40) at (18, 76) have distinct range keys,
+            //    and selecting a co-located worker in #entity-picker clears any stale range ring!
+            clickTile(18, 76);
+            const picker = env.ensure('entity-picker');
+            const catOpt = [...picker.options].find(o => /Catapult/.test(o.textContent));
+            const trebOpt = [...picker.options].find(o => /Trebuchet/.test(o.textContent));
+            const workerOpt = [...picker.options].find(o => o.value.startsWith('worker/'));
+            assert.ok(catOpt && trebOpt && workerOpt, 'expected co-located Catapult, Trebuchet, and worker options');
+            assert.notEqual(catOpt.value, trebOpt.value, 'serial-less unlike artillery must have distinct entity keys');
+
+            picker.value = catOpt.value;
+            picker.dispatchEvent({ type: 'change' });
+            assert.ok(hasRingAt(18, 76, 58) && !hasRingAt(18, 76, 78), 'selecting serial-less Catapult must draw only 58t ring');
+
+            picker.value = trebOpt.value;
+            picker.dispatchEvent({ type: 'change' });
+            assert.ok(hasRingAt(18, 76, 78) && !hasRingAt(18, 76, 58), 'selecting serial-less Trebuchet must draw only 78t ring');
+
+            picker.value = workerOpt.value;
+            picker.dispatchEvent({ type: 'change' });
+            assert.equal(rangeArcs().length, 0, 'selecting co-located worker must clear any stale artillery range ring');
+            env.dispose();
+        """)
+
+    def test_hotspot_and_fortification_overlap_preserves_range_discovery_and_site_picker(self):
+        self.run_viewer_js(r"""
+            const near = (a, b, tol = 0.25) => Math.abs(a - b) <= tol;
+            const rec = {
+                schemaVersion: 3, matchId: 'overlap-coexist', map: 'Watch', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 901, nativeTick: 1000,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper' }],
+                constructionChanges: [
+                    [1, 1, 'built', 41, 14, 14], // Keep
+                    [1, 1, 'plan', 75, 42, 42],  // Planned Perimeter Turret 4x4 -> center (43.5, 43.5), unfulfilled >=600t at tick 1000!
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                    { tick: 901, nativeTick: 1000, worldRecorded: true, buildings: [[1, 41, 14, 14]], troops: [] },
+                ],
+            };
+            const env = createViewerEnv([rec]);
+            const scale = Math.min((800 - 26) / 100, (600 - 42) / 100);
+            const scrubTo = tick => { const s = env.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+            scrubTo(1000);
+
+            assert.equal(env.ensure('show-hotspots').checked, true, 'hotspots layer should be enabled by default');
+            const rangeArcs = () => env.ctx.ops.filter(o => o.op === 'strokeArc' && o.r >= 20 * scale && o.lineDash.length > 0);
+            const hasRingAt = (tx, ty, radiusTiles) => {
+                const pt = env.tilePoint(tx, ty);
+                return rangeArcs().some(a => near(a.x, pt.px, 0.8) && near(a.y, pt.py, 0.8) && near(a.r, radiusTiles * scale, 0.8));
+            };
+
+            // Verify unfulfilled Perimeter Turret hotspot is rendered right on the planned turret.
+            const pillOp = env.ctx.ops.find(o => o.op === 'fillText' && /1× Perimeter Turret/.test(o.text));
+            assert.ok(pillOp, 'expected unfulfilled 1× Perimeter Turret hotspot pill');
+
+            // 1. Hovering the planned turret icon center with hotspots ON still draws the 42t ring AND shows BOTH site + hotspot in #tip!
+            const pt = env.tilePoint(43.5, 43.5);
+            env.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: pt.clientX, clientY: pt.clientY, offsetX: pt.px, offsetY: pt.py });
+            assert.ok(hasRingAt(43.5, 43.5, 42), 'default hotspot layer must NOT suppress Perimeter Turret 42t hover ring');
+            assert.match(env.tip.textContent, /Perimeter Turret · Plan/);
+            assert.match(env.tip.textContent, /Range · Garrison ~42t \(est\.\)/);
+            assert.match(env.tip.textContent, /Hotspot · 1× Perimeter Turret unfulfilled/);
+
+            // 2. Clicking the turret center selects the Perimeter Turret in #site-picker, persists 42t ring, AND lists hotspot in #entity-picker!
+            env.canvas.dispatchEvent({ type: 'click', clientX: pt.clientX, clientY: pt.clientY });
+            assert.ok(env.ensure('site-picker').value, 'clicking turret under hotspot must NOT leave #site-picker blank');
+            assert.ok(hasRingAt(43.5, 43.5, 42), 'clicking turret under hotspot must persist its 42t range ring');
+            const picker = env.ensure('entity-picker');
+            assert.ok([...picker.options].some(o => /Hotspot · 1× Perimeter Turret/.test(o.textContent)), 'hotspot must stay reachable in #entity-picker');
+            assert.ok([...picker.options].some(o => /Perimeter Turret · Copper/.test(o.textContent)), 'site must stay reachable in #entity-picker');
+
+            // 3. Clearing selection, then hovering and clicking the floating hotspot pill STILL preserves the 42t ring & site picker!
+            const clearPt = env.tilePoint(5, 5);
+            env.canvas.dispatchEvent({ type: 'click', clientX: clearPt.clientX, clientY: clearPt.clientY });
+            assert.equal(rangeArcs().length, 0);
+
+            env.canvas.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: env.canvas._left + pillOp.x, clientY: env.canvas._top + pillOp.y, offsetX: pillOp.x, offsetY: pillOp.y });
+            assert.ok(hasRingAt(43.5, 43.5, 42), 'hovering hotspot pill linked to Perimeter Turret must also show its 42t ring');
+            assert.match(env.tip.textContent, /Range · Garrison ~42t \(est\.\)/);
+
+            env.canvas.dispatchEvent({ type: 'click', clientX: env.canvas._left + pillOp.x, clientY: env.canvas._top + pillOp.y });
+            assert.ok(env.ensure('site-picker').value, 'clicking hotspot pill linked to Perimeter Turret must keep #site-picker populated');
+            assert.ok(hasRingAt(43.5, 43.5, 42), 'clicking hotspot pill linked to Perimeter Turret must persist its 42t ring');
+            assert.match(env.ensure('entity-detail').textContent, /Planned site unfulfilled/);
+            env.dispose();
         """)

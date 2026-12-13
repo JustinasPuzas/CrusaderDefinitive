@@ -153,7 +153,7 @@ canvas{display:block;width:100%}#map{position:absolute;inset:0;height:100%;touch
       <label><input id="show-orders" type="checkbox" checked>Order arrows</label>
       <label><input id="show-workers" type="checkbox" checked>Workers</label>
       <label><input id="show-combat" type="checkbox" checked>Proximity and site losses</label>
-      <p>Drag to pan. Scroll to zoom. Hover or select towers, gatehouses, or artillery for range rings. Select a tile or badge to inspect.</p>
+      <p>Drag to pan. Scroll to zoom. Range rings show measured tower trial (47t), AI targeting envelopes (50–78t), and elevation estimates; engine resolves actual line of fire.</p>
     </div></details>
     <button id="active-event">Locate event</button>
     <button id="toggle-terrain-key" type="button" aria-pressed="true" title="Show or hide terrain and resource key">Map key</button>
@@ -452,7 +452,7 @@ function contactAt(rows,players){
   return null;
 }
 const UNIT_ROLES={
-  ranged:new Set([22,23,38,70,72,74,76,82]),
+  ranged:new Set([22,23,38,70,72,74,76,81,82]),
   heavy:new Set([25,26,27,28,75,80,83,85]),
   cavalry:new Set([28,74,78,83]),
   siege:new Set([39,40,41,58,59,60,61,77]),
@@ -501,31 +501,45 @@ function clusterTroops(rows,scale,{ownerAllowed=()=>true,filter='all',screenRadi
   }
   return clusters;
 }
-// Grounded Stronghold Crusader DE tactical firing ranges (in native tiles).
+// Tactical range reference rings (in native tiles).
+// Distinguishes verified trials/AI envelopes in Mods/PlayerSkirmish from elevation-scaled estimates;
+// actual weapon reach and line of fire are resolved by the native engine.
+// - 47t tower garrison: stationary archer/crossbow trial (FrontierCastleDefense.cs:147-151)
+// - 65t mounted ballista: AI targeting cutoff (FrontierTowerBattery.cs:31, FrontierCavalry.cs:24)
+// - 58t catapult / 78t trebuchet: AI BombardRange (FrontierSiege.cs:60)
+// - 50t fire ballista: AI RiderReach (FrontierCavalry.cs:24)
+// - Lookout (~52t), Perimeter (~42t), Gatehouse (~38t/~28t), Mangonel (~55t): elevation-scaled estimates
 const FORTIFICATION_RANGES=new Map([
-  [74,{label:'Lookout Tower',rings:[{radius:52,role:'garrison',label:'Garrison 52t'}]}],
-  [75,{label:'Perimeter Turret',rings:[{radius:42,role:'garrison',label:'Garrison 42t'}]}],
-  [76,{label:'Defense Turret',rings:[{radius:47,role:'garrison',label:'Garrison 47t'}]}],
-  [77,{label:'Square Tower',artilleryCap:65,rings:[{radius:47,role:'garrison',label:'Garrison 47t'}]}],
-  [78,{label:'Round Tower',artilleryCap:65,rings:[{radius:47,role:'garrison',label:'Garrison 47t'}]}],
-  [61,{label:'Tower',rings:[{radius:47,role:'garrison',label:'Garrison 47t'}]}],
-  [45,{label:'Gatehouse',rings:[{radius:38,role:'garrison',label:'Parapet 38t'}]}],
-  [46,{label:'Gatehouse',rings:[{radius:38,role:'garrison',label:'Parapet 38t'}]}],
-  [60,{label:'Gatehouse',rings:[{radius:38,role:'garrison',label:'Parapet 38t'}]}],
-  [47,{label:'Wood Gatehouse',rings:[{radius:28,role:'garrison',label:'Parapet 28t'}]}],
-  [48,{label:'Postern Gate',rings:[{radius:28,role:'garrison',label:'Parapet 28t'}]}],
-  [54,{label:'Fire Ballista Site',rings:[{radius:50,role:'artillery',label:'Fire Ballista 50t'}]}],
-  [80,{label:'Catapult Site',rings:[{radius:58,role:'artillery',label:'Catapult 58t'}]}],
-  [81,{label:'Trebuchet Site',rings:[{radius:78,role:'artillery',label:'Trebuchet 78t'}]}],
-  [29,{label:'Siege Tent',rings:[{radius:58,role:'artillery',label:'Siege 58t'}]}]
+  [74,{label:'Lookout Tower',rings:[{radius:52,role:'garrison',basis:'est',label:'Garrison ~52t (est.)'}]}],
+  [75,{label:'Perimeter Turret',rings:[{radius:42,role:'garrison',basis:'est',label:'Garrison ~42t (est.)'}]}],
+  [76,{label:'Defense Turret',rings:[{radius:47,role:'garrison',basis:'trial',label:'Garrison 47t (trial)'}]}],
+  [77,{label:'Square Tower',artilleryCap:65,rings:[{radius:47,role:'garrison',basis:'trial',label:'Garrison 47t (trial)'}]}],
+  [78,{label:'Round Tower',artilleryCap:65,rings:[{radius:47,role:'garrison',basis:'trial',label:'Garrison 47t (trial)'}]}],
+  [61,{label:'Tower',rings:[{radius:47,role:'garrison',basis:'trial',label:'Garrison 47t (trial)'}]}],
+  [45,{label:'Gatehouse',rings:[{radius:38,role:'garrison',basis:'est',label:'Parapet ~38t (est.)'}]}],
+  [46,{label:'Gatehouse',rings:[{radius:38,role:'garrison',basis:'est',label:'Parapet ~38t (est.)'}]}],
+  [60,{label:'Gatehouse',rings:[{radius:38,role:'garrison',basis:'est',label:'Parapet ~38t (est.)'}]}],
+  [47,{label:'Wood Gatehouse',rings:[{radius:28,role:'garrison',basis:'est',label:'Parapet ~28t (est.)'}]}],
+  [48,{label:'Postern Gate',rings:[{radius:28,role:'garrison',basis:'est',label:'Parapet ~28t (est.)'}]}],
+  [54,{label:'Fire Ballista Site',rings:[{radius:50,role:'artillery',basis:'ai-envelope',label:'Fire Ballista 50t (AI ref)'}]}],
+  [80,{label:'Catapult Site',rings:[{radius:58,role:'artillery',basis:'ai-envelope',label:'Catapult 58t (AI ref)'}]}],
+  [81,{label:'Trebuchet Site',rings:[{radius:78,role:'artillery',basis:'ai-envelope',label:'Trebuchet 78t (AI ref)'}]}],
+  [29,{label:'Siege Tent',rings:[{radius:58,role:'artillery',basis:'ai-envelope',label:'Siege 58t (AI ref)'}]}]
 ]);
 const UNIT_ARTILLERY_RANGES=new Map([
-  [61,{radius:65,role:'artillery',label:'Tower Ballista 65t'}],
-  [41,{radius:55,role:'artillery',label:'Mangonel 55t'}],
-  [77,{radius:50,role:'artillery',label:'Fire Ballista 50t'}],
-  [39,{radius:58,role:'artillery',label:'Catapult 58t'}],
-  [40,{radius:78,role:'artillery',label:'Trebuchet 78t'}]
+  [61,{radius:65,role:'artillery',basis:'ai-envelope',label:'Tower Ballista 65t (AI ref)'}],
+  [41,{radius:55,role:'artillery',basis:'est',label:'Mangonel ~55t (est.)'}],
+  [77,{radius:50,role:'artillery',basis:'ai-envelope',label:'Fire Ballista 50t (AI ref)'}],
+  [39,{radius:58,role:'artillery',basis:'ai-envelope',label:'Catapult 58t (AI ref)'}],
+  [40,{radius:78,role:'artillery',basis:'ai-envelope',label:'Trebuchet 78t (AI ref)'}]
 ]);
+const WORD_COUNTS=new Map([['one',1],['two',2],['three',3],['four',4],['five',5],['six',6],['seven',7],['eight',8],['nine',9],['ten',10],['eleven',11],['twelve',12]]);
+function parseAttemptCount(token){
+  const s=String(token || '').trim().toLowerCase();
+  if(WORD_COUNTS.has(s))return WORD_COUNTS.get(s);
+  const n=Number.parseInt(s,10);
+  return Number.isFinite(n) && n>0?n:1;
+}
 const SERVICE_KIND_BY_NAME=new Map([
   ['hovel',1],['woodcutter',3],['ox',4],['ox_tether',4],['ox tether',4],['iron',5],['iron_mine',5],['iron mine',5],
   ['pitch',6],['pitch_digger',6],['pitch digger',6],['hunter',7],['post',8],['mercenary',8],['mercenary_post',8],['mercenary post',8],
@@ -567,16 +581,17 @@ function aggregateHotspotRecords(records,tick,{ownerAllowed=()=>true,mergeRadius
     const endTick=Number.isFinite(r.lastTick)?Math.min(tick,r.lastTick):r.tick;
     let target=null,bestDist=Infinity;
     for(const h of clusters){
-      if(h.owner!==r.owner || h.buildingKey!==r.buildingKey)continue;
+      if(h.owner!==r.owner || h.buildingKey!==r.buildingKey || h.anchoredToKeep!==!!r.anchoredToKeep)continue;
       const dist=Math.max(Math.abs(h.seedX-r.x),Math.abs(h.seedY-r.y));
       if(dist<=mergeRadius && dist<bestDist){target=h;bestDist=dist;}
     }
     if(!target){
       target={
-        id:r.owner+'/'+r.buildingKey+'/'+Math.round(r.x)+','+Math.round(r.y),
+        id:r.owner+'/'+r.buildingKey+'/'+(r.anchoredToKeep?'keep:':'')+Math.round(r.x)+','+Math.round(r.y),
         owner:r.owner,kind:r.kind ?? null,buildingKey:r.buildingKey,buildingName:r.buildingName,
+        siteKey:r.siteKey || null,locationNote:r.locationNote || '',
         seedX:r.x,seedY:r.y,sumX:0,sumY:0,x:r.x,y:r.y,tileX:r.tileX ?? Math.round(r.x),tileY:r.tileY ?? Math.round(r.y),
-        count:0,firstTick:r.tick,lastTick:endTick,anchoredToKeep:true,
+        count:0,firstTick:r.tick,lastTick:endTick,anchoredToKeep:!!r.anchoredToKeep,
         stateCounts:new Map(),reasonCounts:new Map(),latestReason:'',latestReasonTick:-Infinity,
         primaryState:r.state || 'failed',severity:HOTSPOT_SEVERITY[r.state] || 2
       };
@@ -587,7 +602,9 @@ function aggregateHotspotRecords(records,tick,{ownerAllowed=()=>true,mergeRadius
     target.x=target.sumX/target.count;target.y=target.sumY/target.count;
     if(r.tick<target.firstTick)target.firstTick=r.tick;
     if(endTick>target.lastTick)target.lastTick=endTick;
-    if(!r.anchoredToKeep)target.anchoredToKeep=false;
+    if(!r.anchoredToKeep){target.anchoredToKeep=false;target.locationNote='';}
+    else if(r.locationNote && !target.locationNote)target.locationNote=r.locationNote;
+    if(r.siteKey && !target.siteKey)target.siteKey=r.siteKey;
     const st=r.state || 'failed';
     target.stateCounts.set(st,(target.stateCounts.get(st)||0)+weight);
     const sev=HOTSPOT_SEVERITY[st] || 2;
@@ -1153,7 +1170,7 @@ function drawUnitShape(c,type,px,py,r,color){
   c.fillStyle=color;c.beginPath();
   if(UNIT_ROLES.siege.has(type)){
     c.moveTo(px,py-r*1.6);c.lineTo(px+r*1.5,py+r);c.lineTo(px-r*1.5,py+r);c.closePath();
-  }else if([22,23,38,70,72,74,76,82].includes(type))c.arc(px,py,r,0,2*Math.PI);
+  }else if(UNIT_ROLES.ranged.has(type))c.arc(px,py,r,0,2*Math.PI);
   else if(type===55){c.arc(px,py,r+2,0,2*Math.PI);c.fillStyle='#ffdf86';}
   else{c.moveTo(px,py-r*1.3);c.lineTo(px+r*1.3,py);c.lineTo(px,py+r*1.3);c.lineTo(px-r*1.3,py);c.closePath();}
   c.fill();c.stroke();
@@ -1213,22 +1230,26 @@ function serviceBuildingInfo(name,kindHint=null){
 }
 function collectHotspotSources(){
   if(hotspotSources)return hotspotSources;
-  const staticRecords=[],dedup=new Set(),plannedStructureSites=[];
+  const staticRecords=[],dedup=new Set(),towerRefusalDedup=new Set(),plannedStructureSites=[],cancelPool=[];
+  const keepAnchorFor=(owner,tick)=>{
+    const keep=keeps.get(owner);
+    if(keep){const kc=siteCenter(keep,tick);return {x:kc.x,y:kc.y,note:'keep anchor · exact location unrecorded'};}
+    return {x:Math.round((x0+x1)/2),y:Math.round((y0+y1)/2),note:'map center fallback · exact location unrecorded'};
+  };
   for(const s of match.castleServiceChanges || []){
     if(!s || typeof s!=='object')continue;
     const st=classifyHotspotState(s.state,s.reason);
     if(!st)continue;
     const owner=s.seat ?? recordingSeat;
-    let x=s.x,y=s.y,anchoredToKeep=false;
+    let x=s.x,y=s.y,anchoredToKeep=false,locationNote='';
     if(!(Number.isFinite(x) && Number.isFinite(y) && (x>0 || y>0))){
-      const keep=keeps.get(owner);
-      if(keep){const kc=siteCenter(keep,s.tick);x=kc.x;y=kc.y;anchoredToKeep=true;}
-      else if(!(Number.isFinite(x) && Number.isFinite(y)))continue;
+      const anchor=keepAnchorFor(owner,s.tick);
+      x=anchor.x;y=anchor.y;anchoredToKeep=true;locationNote=anchor.note;
     }
     const info=serviceBuildingInfo(s.name,s.kind);
     const reason=(s.reason || s.state || 'service diagnostic failure').trim();
     const count=Number.isFinite(s.count) && s.count>0?Math.round(s.count):1;
-    staticRecords.push({tick:s.tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x,y,tileX:Math.round(x),tileY:Math.round(y),state:st,reason,count,anchoredToKeep,source:'service'});
+    staticRecords.push({tick:s.tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x,y,tileX:Math.round(x),tileY:Math.round(y),state:st,reason,count,anchoredToKeep,locationNote,source:'service'});
     dedup.add([s.tick,owner,Math.round(x),Math.round(y),info.key].join('/'));
   }
   for(const row of match.constructionChanges || []){
@@ -1245,46 +1266,100 @@ function collectHotspotSources(){
     dedup.add([tick,owner,rx,ry,info.key].join('/'));
   }
   for(const site of sites.values()){
+    // Same-tick cancel+built checkpoints (RecordConstruction retiring a fulfilled plan when the
+    // building is observed standing) represent completion, not an unfulfilled cancellation.
+    const builtTicks=new Set();
+    for(const entry of site.changes)if(entry.what==='built')builtTicks.add(entry.tick);
     let plannedSince=null,built=false;
     const cancels=[];
     for(const entry of site.changes){
-      if(entry.what==='plan'){if(!built && plannedSince===null)plannedSince=entry.tick;}
+      if(entry.what==='plan'){if(!built && !builtTicks.has(entry.tick) && plannedSince===null)plannedSince=entry.tick;}
       else if(entry.what==='built'){built=true;plannedSince=null;}
       else if(entry.what==='lost'){built=false;}
-      else if(entry.what==='cancel'){if(!built && plannedSince!==null){cancels.push({tick:entry.tick,planTick:plannedSince});plannedSince=null;}}
+      else if(entry.what==='cancel'){
+        if(!built && !builtTicks.has(entry.tick) && plannedSince!==null)cancels.push({tick:entry.tick,planTick:plannedSince});
+        plannedSince=null;
+      }
     }
     if(site.kind>0 && site.changes.some(e=>e.what==='plan'))plannedStructureSites.push(site);
-    if(cancels.length && (site.kind>0 || cancels.length>=2)){
+    if(cancels.length){
       const dims=site.kind>0?structureFootprints.get(site.kind):null;
       const cx=dims?site.x+(dims[0]-1)/2:site.x,cy=dims?site.y+(dims[1]-1)/2:site.y;
+      const minX=site.x,maxX=dims?site.x+dims[0]-1:site.x,minY=site.y,maxY=dims?site.y+dims[1]-1:site.y;
       const info=serviceBuildingInfo('',site.kind);
       for(const c of cancels){
-        staticRecords.push({tick:c.tick,owner:site.owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:cx,y:cy,tileX:site.x,tileY:site.y,state:'unfulfilled',reason:'Plan cancelled before construction',count:1,anchoredToKeep:false,source:'cancel'});
+        cancelPool.push({tick:c.tick,owner:site.owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,siteKey:site.key,x:cx,y:cy,tileX:site.x,tileY:site.y,minX,maxX,minY,maxY,state:'unfulfilled',reason:'Plan cancelled before construction',count:1,anchoredToKeep:false,source:'cancel',subsumed:false});
       }
     }
   }
-  const addRefusalEvent=(tick,owner,kindHint,nameHint,rx,ry,state,reason)=>{
+  const addTowerRefusal=(tick,owner,countToken,rx,ry,tail)=>{
+    const sig=[tick,owner,rx,ry].join('/');
+    if(towerRefusalDedup.has(sig))return;
+    towerRefusalDedup.add(sig);
+    const count=parseAttemptCount(countToken);
+    const reason='constrained tower site refused '+String(countToken).trim()+' funded attempts'+(tail?'; '+tail:'');
+    const matched=cancelPool.find(c=>!c.subsumed && c.owner===owner && ((c.kind>=74 && c.kind<=78) || c.kind===61) && Math.abs(c.tick-tick)<=150 &&
+      ((rx>=c.minX-1 && rx<=c.maxX+1 && ry>=c.minY-1 && ry<=c.maxY+1) || Math.max(Math.abs(c.x-rx),Math.abs(c.y-ry))<=3));
+    if(matched){
+      matched.subsumed=true;
+      staticRecords.push({tick,owner,kind:matched.kind,buildingKey:matched.buildingKey,buildingName:matched.buildingName,siteKey:matched.siteKey,x:matched.x,y:matched.y,tileX:rx,tileY:ry,state:'refused',reason,count,anchoredToKeep:false,source:'event'});
+      return;
+    }
+    const info=serviceBuildingInfo('tower',61);
+    staticRecords.push({tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:rx,y:ry,tileX:rx,tileY:ry,state:'refused',reason,count,anchoredToKeep:false,source:'event'});
+  };
+  const addRefusalEvent=(tick,owner,kindHint,nameHint,rx,ry,state,reason,count=1,anchoredToKeep=false,locationNote='')=>{
     const info=serviceBuildingInfo(nameHint,kindHint);
-    const sig=[tick,owner,rx,ry,info.key].join('/');
+    const sig=[tick,owner,Math.round(rx),Math.round(ry),info.key,reason].join('/');
     if(dedup.has(sig))return;
     dedup.add(sig);
-    staticRecords.push({tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:rx,y:ry,tileX:rx,tileY:ry,state,reason,count:1,anchoredToKeep:false,source:'event'});
+    staticRecords.push({tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:rx,y:ry,tileX:Math.round(rx),tileY:Math.round(ry),state,reason,count,anchoredToKeep,locationNote,source:'event'});
   };
+  const pendingEstateOrders=new Map();
   for(const e of events){
     const msg=e.message || '';
     if(!msg || /^Castle service /i.test(msg))continue;
-    let m=/^Native moat plan refused at (\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
+    let m=/^Estate seat (\d+),\s*keep owner \d+,\s*native (\d+),\s*([a-z][a-z0-9 _-]*?)\s+mapper\s+-?\d+\s+at\s+(\d+)\s*,\s*(\d+)/i.exec(msg);
+    if(m){
+      const owner=e.seat ?? +m[1],info=serviceBuildingInfo(m[3]);
+      pendingEstateOrders.set(owner+'/'+info.key,{tick:e.tick,nativeTime:+m[2],x:+m[4],y:+m[5]});
+      continue;
+    }
+    m=/^Estate seat (\d+)\s+observed\s+([a-z][a-z0-9 _-]*?)\s+at\s+native\s+\d+/i.exec(msg);
+    if(m){
+      const owner=e.seat ?? +m[1],info=serviceBuildingInfo(m[2]);
+      pendingEstateOrders.delete(owner+'/'+info.key);
+      continue;
+    }
+    m=/^Estate seat (\d+)\s+deferred\s+([a-z][a-z0-9 _-]*?)\s+at\s+native\s+(\d+)\s*,\s*(.+)$/i.exec(msg);
+    if(m){
+      const owner=e.seat ?? +m[1],nativeTime=+m[3],info=serviceBuildingInfo(m[2]);
+      const reason=m[4].replace(/,\s*next native review\s+\d+\.?\s*$/i,'').replace(/\.\s*$/,'').trim() || 'deferred';
+      const st=/block|obstruct|no\s+(?:walkable|clear|dry)|overlap|reserved/i.test(reason)?'blocked':/unconfirmed|refus|reject|response\s+-|unavailable/i.test(reason)?'failed':'deferred';
+      const orderKey=owner+'/'+info.key,ord=pendingEstateOrders.get(orderKey);
+      let rx,ry,anchored=false,locNote='';
+      if(ord && nativeTime>=ord.nativeTime && nativeTime-ord.nativeTime<=160){
+        rx=ord.x;ry=ord.y;pendingEstateOrders.delete(orderKey);
+      }else{
+        const anchor=keepAnchorFor(owner,e.tick);
+        rx=anchor.x;ry=anchor.y;anchored=true;locNote=anchor.note;
+      }
+      addRefusalEvent(e.tick,owner,info.kind,m[2],rx,ry,st,reason,1,anchored,locNote);
+      continue;
+    }
+    m=/^Native moat plan refused at (\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
     if(m){addRefusalEvent(e.tick,e.seat ?? recordingSeat,-1,'moat',+m[1],+m[2],'refused',m[3] || 'Native moat plan refused');continue;}
-    m=/constrained tower site refused .*? at (\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
-    if(m){addRefusalEvent(e.tick,e.seat ?? recordingSeat,61,'tower',+m[1],+m[2],'refused',m[3] || 'Constrained tower site refused');continue;}
-    m=/^Estate seat \d+ deferred ([a-z][a-z0-9 _-]*?) at (\d+)\s*,\s*(\d+)[,:;]\s*(.+)/i.exec(msg);
-    if(m){addRefusalEvent(e.tick,e.seat ?? recordingSeat,null,m[1],+m[2],+m[3],'deferred',m[4]);continue;}
+    m=/constrained tower site refused\s+([a-z]+|\d+)\s+funded\s+attempts?\s+at\s+(\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
+    if(m){addTowerRefusal(e.tick,e.seat ?? recordingSeat,m[1],+m[2],+m[3],(m[4] || '').trim());continue;}
+    m=/^Estate seat (\d+)\s+deferred\s+([a-z][a-z0-9 _-]*?)\s+at\s+(\d+)\s*,\s*(\d+)[,:;]\s*(.+)/i.exec(msg);
+    if(m){addRefusalEvent(e.tick,e.seat ?? +m[1],null,m[2],+m[3],+m[4],'deferred',m[5].replace(/\.\s*$/,'').trim());continue;}
   }
   for(const lc of match.castleLayerChanges || []){
     const msg=lc.reason || '';
-    const m=/constrained tower site refused .*? at (\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
-    if(m)addRefusalEvent(lc.tick,lc.seat ?? recordingSeat,61,'tower',+m[1],+m[2],'refused',m[3] || 'Constrained tower site refused');
+    const m=/constrained tower site refused\s+([a-z]+|\d+)\s+funded\s+attempts?\s+at\s+(\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
+    if(m)addTowerRefusal(lc.tick,lc.seat ?? recordingSeat,m[1],+m[2],+m[3],(m[4] || '').trim());
   }
+  for(const c of cancelPool)if(!c.subsumed)staticRecords.push(c);
   staticRecords.sort(byTick);
   hotspotSources={staticRecords,plannedStructureSites};
   return hotspotSources;
@@ -1307,7 +1382,7 @@ function hotspotsAt(tick){
     if(planTick===null || tick-planTick<600)continue;
     const center=siteCenter(site,tick,st);
     const info=serviceBuildingInfo('',site.kind);
-    combined.push({tick:planTick,lastTick:tick,owner:site.owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:center.x,y:center.y,tileX:site.x,tileY:site.y,state:'unfulfilled',reason:'Planned site unfulfilled ('+(tick-planTick).toLocaleString()+' ticks)',count:1,anchoredToKeep:false,source:'unfulfilled'});
+    combined.push({tick:planTick,lastTick:tick,owner:site.owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,siteKey:site.key,x:center.x,y:center.y,tileX:site.x,tileY:site.y,state:'unfulfilled',reason:'Planned site unfulfilled ('+(tick-planTick).toLocaleString()+' ticks)',count:1,anchoredToKeep:false,source:'unfulfilled'});
   }
   const items=aggregateHotspotRecords(combined,tick,{ownerAllowed});
   hotspotCache={key:cacheKey,items};
@@ -1366,53 +1441,104 @@ function paintHotspots(plan){
   }
   ctx.restore();
 }
-function siteRangeInfo(site,tick,frame,focused=false){
+function unitRangeKey(unit){
+  return 'unit:'+unit[0]+'/'+(unit[4]!=null?unit[4]:unit[1]+'@'+unit[2]+','+unit[3]);
+}
+function resolveMountedArtillery(frame){
+  const bySite=new Map(),byUnit=new Map();
+  if(!Array.isArray(frame?.troops) || !frame.troops.length)return {bySite,byUnit};
+  const towers=[];
+  for(const site of sites.values()){
+    const kind=siteKindAt(site,frame.tick);
+    if((kind!==77 && kind!==78) || !ownerAllowed(site.owner))continue;
+    const st=constructionAt(site,frame.tick);
+    if(!st.built)continue;
+    const c=siteCenter(site,frame.tick,st);
+    towers.push({site,b:c.bounds,cx:c.x,cy:c.y});
+  }
+  if(!towers.length)return {bySite,byUnit};
+  towers.sort((a,b)=>a.site.key<b.site.key?-1:a.site.key>b.site.key?1:0);
+  for(const u of frame.troops){
+    if(!ownerAllowed(u[0]) || (u[1]!==61 && u[1]!==41))continue;
+    const ux=u[2],uy=u[3];
+    const fp=terrainTicks.length?footprintAt(ux,uy,frame.tick):null;
+    if(fp?.current && fp.site){
+      const matched=towers.find(t=>t.site.key===fp.site.key && t.site.owner===u[0]);
+      if(matched){
+        let list=bySite.get(matched.site.key);if(!list){list=[];bySite.set(matched.site.key,list);}
+        list.push(u);byUnit.set(u,matched.site.key);
+      }
+      continue;
+    }
+    if(terrainTicks.length){
+      const land=terrainAt(terrainRows,ux,uy,frame.tick);
+      if(land && land[4]>=0 && land[6]===0)continue;
+    }
+    let best=null,bestDist=Infinity;
+    for(const t of towers){
+      if(t.site.owner!==u[0])continue;
+      if(ux<t.b.minX || ux>t.b.maxX || uy<t.b.minY || uy>t.b.maxY)continue;
+      const d=Math.hypot(ux-t.cx,uy-t.cy);
+      if(d<bestDist){best=t;bestDist=d;}
+    }
+    if(best){
+      let list=bySite.get(best.site.key);if(!list){list=[];bySite.set(best.site.key,list);}
+      list.push(u);byUnit.set(u,best.site.key);
+    }
+  }
+  return {bySite,byUnit};
+}
+function siteRangeInfo(site,tick,frame,focused=false,mounted=null){
   if(!site)return null;
   const kind=siteKindAt(site,tick),spec=FORTIFICATION_RANGES.get(kind);
   if(!spec)return null;
   const state=constructionAt(site,tick);
   if(!state.built && !state.planned)return null;
-  const center=siteCenter(site,tick,state),b=center.bounds;
+  const center=siteCenter(site,tick,state);
   const rings=spec.rings.map(r=>({...r}));
-  let mountedUnit=null;
-  if(spec.artilleryCap && state.built && Array.isArray(frame?.troops)){
-    mountedUnit=frame.troops.find(u=>u[0]===site.owner && (u[1]===61 || u[1]===41) && u[2]>=b.minX-1 && u[2]<=b.maxX+1 && u[3]>=b.minY-1 && u[3]<=b.maxY+1) || null;
-    if(mountedUnit){
-      const uSpec=UNIT_ARTILLERY_RANGES.get(mountedUnit[1]);
-      rings.push({radius:uSpec.radius,role:'artillery',mounted:true,label:'Mounted '+uSpec.label});
+  const mountedUnits=spec.artilleryCap && state.built?((mounted || resolveMountedArtillery(frame)).bySite.get(site.key) || []):[];
+  if(spec.artilleryCap && state.built){
+    if(mountedUnits.length){
+      const seenTypes=new Set();
+      for(const mu of mountedUnits){
+        if(seenTypes.has(mu[1]))continue;seenTypes.add(mu[1]);
+        const uSpec=UNIT_ARTILLERY_RANGES.get(mu[1]);
+        if(uSpec)rings.push({radius:uSpec.radius,role:'artillery',basis:uSpec.basis,mounted:true,label:'Mounted '+uSpec.label});
+      }
     }else if(focused){
-      rings.push({radius:spec.artilleryCap,role:'artillery',capability:true,label:'Ballista cap '+spec.artilleryCap+'t'});
+      rings.push({radius:spec.artilleryCap,role:'artillery',basis:'ai-envelope',capability:true,label:'Ballista cap '+spec.artilleryCap+'t (AI ref)'});
     }
   }
-  return {key:'site:'+site.key,owner:site.owner,x:center.x,y:center.y,planned:!state.built,name:siteNameAt(site,tick),rings,mountedUnit};
+  return {key:'site:'+site.key,owner:site.owner,x:center.x,y:center.y,planned:!state.built,name:siteNameAt(site,tick),rings,mountedUnits};
 }
 function unitRangeInfo(unit){
   if(!unit)return null;
   const spec=UNIT_ARTILLERY_RANGES.get(unit[1]);
   if(!spec)return null;
-  return {key:'unit:'+unit[0]+'/'+(unit[4] ?? (unit[2]+','+unit[3])),owner:unit[0],x:unit[2],y:unit[3],planned:false,name:unitName(unit[1]),rings:[{...spec}]};
+  return {key:unitRangeKey(unit),owner:unit[0],x:unit[2],y:unit[3],planned:false,name:unitName(unit[1]),rings:[{...spec}]};
 }
-function rangeKeyForTarget(target,f){
-  if(!target || target.hotspotHit)return null;
-  const siteInfo=target.site?siteRangeInfo(target.site,f.tick,f,true):null;
-  if(siteInfo && target.unit && siteInfo.mountedUnit===target.unit)return siteInfo.key;
-  if(target.unit && UNIT_ARTILLERY_RANGES.has(target.unit[1]))return 'unit:'+target.unit[0]+'/'+(target.unit[4] ?? (target.unit[2]+','+target.unit[3]));
+function rangeKeyForTarget(target,f,mounted=null){
+  if(!target)return null;
+  const m=mounted || resolveMountedArtillery(f);
+  const siteInfo=target.site?siteRangeInfo(target.site,f.tick,f,true,m):null;
+  if(siteInfo && target.unit && m.byUnit.get(target.unit)===target.site.key)return siteInfo.key;
+  if(target.unit && UNIT_ARTILLERY_RANGES.has(target.unit[1]))return unitRangeKey(target.unit);
   if(siteInfo)return siteInfo.key;
   return null;
 }
 function drawRangeRings(f,X,Y,scale){
-  const focusedKeys=new Set(),entries=new Map();
+  const focusedKeys=new Set(),entries=new Map(),mounted=resolveMountedArtillery(f);
   let hoveredTarget=null;
   if(hoverPointer && !drag && hoverPointer.x>=0 && hoverPointer.y>=0 && hoverPointer.x<=view.w && hoverPointer.y<=view.h){
     hoveredTarget=mapTarget(hoverPointer.x,hoverPointer.y,f);
-    hoveredRangeKey=rangeKeyForTarget(hoveredTarget,f);
+    hoveredRangeKey=rangeKeyForTarget(hoveredTarget,f,mounted);
   }else if(!hoverPointer || drag){
     hoveredRangeKey=null;
   }
   if(hoveredRangeKey){
     focusedKeys.add(hoveredRangeKey);
     if(hoveredRangeKey.startsWith('site:') && hoveredTarget?.site){
-      const info=siteRangeInfo(hoveredTarget.site,f.tick,f,true);
+      const info=siteRangeInfo(hoveredTarget.site,f.tick,f,true,mounted);
       if(info)entries.set(info.key,info);
     }else if(hoveredRangeKey.startsWith('unit:') && hoveredTarget?.unit){
       const info=unitRangeInfo(hoveredTarget.unit);
@@ -1422,35 +1548,35 @@ function drawRangeRings(f,X,Y,scale){
   if(selectedSite){
     const ss=sites.get(selectedSite);
     if(ss && ownerAllowed(ss.owner)){
-      const info=siteRangeInfo(ss,f.tick,f,true);
+      const info=siteRangeInfo(ss,f.tick,f,true,mounted);
       if(info){focusedKeys.add(info.key);entries.set(info.key,info);}
     }
   }
   if(selectedUnitRef){
     const live=(f.troops || []).find(u=>u[0]===selectedUnitRef.owner && (selectedUnitRef.id!=null?u[4]===selectedUnitRef.id:u[1]===selectedUnitRef.type && u[2]===selectedUnitRef.x && u[3]===selectedUnitRef.y));
     if(live && ownerAllowed(live[0]) && unitAllowed(live[1])){
-      const info=unitRangeInfo(live);
-      if(info){focusedKeys.add(info.key);entries.set(info.key,info);}
+      const mountKey=mounted.byUnit.get(live);
+      if(!(mountKey && entries.has('site:'+mountKey))){
+        const info=unitRangeInfo(live);
+        if(info){focusedKeys.add(info.key);entries.set(info.key,info);}
+      }
     }
   }
-  const mountedUnitIds=new Set();
   if(layer('ranges')){
     for(const site of sites.values()){
       if(!ownerAllowed(site.owner))continue;
       const st=constructionAt(site,f.tick);
       if(!st.built)continue;
       const key='site:'+site.key;
-      const info=entries.get(key) || siteRangeInfo(site,f.tick,f,focusedKeys.has(key));
+      const info=entries.get(key) || siteRangeInfo(site,f.tick,f,focusedKeys.has(key),mounted);
       if(!info)continue;
-      if(info.mountedUnit)mountedUnitIds.add(info.mountedUnit[0]+'/'+(info.mountedUnit[4] ?? (info.mountedUnit[2]+','+info.mountedUnit[3])));
       if(!entries.has(info.key))entries.set(info.key,info);
     }
     for(const u of f.troops || []){
       if(!ownerAllowed(u[0]) || !unitAllowed(u[1]))continue;
       const info=unitRangeInfo(u);
       if(!info)continue;
-      const uid=u[0]+'/'+(u[4] ?? (u[2]+','+u[3]));
-      if(mountedUnitIds.has(uid) && !focusedKeys.has(info.key))continue;
+      if(mounted.byUnit.has(u) && !focusedKeys.has(info.key))continue;
       if(!entries.has(info.key))entries.set(info.key,info);
     }
   }
@@ -2141,7 +2267,8 @@ function updateHoverTip(f=displayedFrame(),fromDraw=false){
   const {x:px,y:py}=hoverPointer;
   if(px<0 || py<0 || px>view.w || py>view.h){clearHover(!fromDraw);return;}
   const target=mapTarget(px,py,f);
-  const nextRangeKey=target.hotspotHit?null:rangeKeyForTarget(target,f);
+  const mounted=resolveMountedArtillery(f);
+  const nextRangeKey=rangeKeyForTarget(target,f,mounted);
   if(!fromDraw && nextRangeKey!==hoveredRangeKey){hoveredRangeKey=nextRangeKey;draw(true);return;}
   hoveredRangeKey=nextRangeKey;
   const {x,y,site,unit,cluster,hotspot}=target;
@@ -2150,13 +2277,13 @@ function updateHoverTip(f=displayedFrame(),fromDraw=false){
   if(site){
     const state=constructionAt(site,f.tick);
     text.push(lordName(site.owner)+' · '+siteNameAt(site,f.tick)+' · '+(state.built?'Built':state.planned?'Plan':'Lost'));
-    const rInfo=siteRangeInfo(site,f.tick,f,true);
+    const rInfo=siteRangeInfo(site,f.tick,f,true,mounted);
     if(rInfo)text.push('Range · '+rInfo.rings.map(r=>r.label).join(' · '));
   }
   if(hotspot){
     const span=hotspot.firstTick===hotspot.lastTick?formatTick(hotspot.firstTick):formatTick(hotspot.firstTick)+'–'+hotspot.lastTick.toLocaleString();
     text.push('Hotspot · '+hotspot.count+'× '+hotspot.buildingName+' '+hotspot.primaryState+' ('+lordName(hotspot.owner)+')');
-    text.push('Span · '+span+(hotspot.anchoredToKeep?' · keep courtyard':''));
+    text.push('Span · '+span+(hotspot.anchoredToKeep?' · '+(hotspot.locationNote || 'keep anchor · exact location unrecorded'):''));
     text.push('Reason · '+formatHotspotReasons(hotspot,2));
   }
   if(cluster && cluster.units.length>1){
@@ -2203,11 +2330,13 @@ canvas.addEventListener('pointerleave',clearHover);
 function mapTarget(x,y,f){
   const tx=Math.round(cameraX+(x-view.w/2)/view.scale),ty=Math.round(cameraY+(y-view.h/2)/view.scale);
   const inRect=(r)=>x>=r.left && x<=r.right && y>=r.top && y<=r.bottom;
-  let hotspotHit=null;
+  let pillHit=null,anchorHit=null;
   if(layer('hotspots')){
     for(let i=hitHotspots.length-1;i>=0;i--){
       const h=hitHotspots[i];
-      if(inRect(h) || Math.hypot(h.x-x,h.y-y)<=Math.max(8,h.ringR*.75)){hotspotHit=h;break;}
+      if(!pillHit && inRect(h))pillHit=h;
+      if(!anchorHit && Math.hypot(h.x-x,h.y-y)<=Math.max(8,h.ringR*.75))anchorHit=h;
+      if(pillHit && anchorHit)break;
     }
   }
   const inBox=s=>x>=s.left && x<s.right && y>=s.top && y<s.bottom;
@@ -2235,8 +2364,19 @@ function mapTarget(x,y,f){
       if(found)cluster=found.cluster;
     }
   }
-  const tileHotspot=hotspotHit?.hotspot || (layer('hotspots')?hitHotspots.find(h=>Math.max(Math.abs(h.hotspot.tileX-tx),Math.abs(h.hotspot.tileY-ty))<=1)?.hotspot:null) || null;
-  if(hotspotHit)return {x:hotspotHit.hotspot.tileX,y:hotspotHit.hotspot.tileY,site,unit:best===0?unit:null,cluster:best===0?cluster:null,hotspot:hotspotHit.hotspot,hotspotHit:true};
+  const tileHotspot=pillHit?.hotspot || anchorHit?.hotspot || (layer('hotspots')?hitHotspots.find(h=>Math.max(Math.abs(h.hotspot.tileX-tx),Math.abs(h.hotspot.tileY-ty))<=1)?.hotspot:null) || null;
+  if(pillHit){
+    let pillSite=site;
+    if(!pillSite && !pillHit.hotspot.anchoredToKeep){
+      if(pillHit.hotspot.siteKey)pillSite=sites.get(pillHit.hotspot.siteKey) || null;
+      if(!pillSite){
+        const under=hitSites.find(s=>pillHit.x>=s.left && pillHit.x<s.right && pillHit.y>=s.top && pillHit.y<s.bottom);
+        if(under)pillSite=sites.get(under.key) || null;
+      }
+    }
+    return {x:pillHit.hotspot.tileX,y:pillHit.hotspot.tileY,site:pillSite,unit:best===0?unit:null,cluster:best===0?cluster:null,hotspot:pillHit.hotspot,hotspotHit:true};
+  }
+  if(anchorHit && !site)return {x:anchorHit.hotspot.tileX,y:anchorHit.hotspot.tileY,site:null,unit:best===0?unit:null,cluster:best===0?cluster:null,hotspot:anchorHit.hotspot,hotspotHit:true};
   if(badgeHit)return {x:Math.round(badgeHit.cluster.x),y:Math.round(badgeHit.cluster.y),site,unit,cluster:badgeHit.cluster,hotspot:tileHotspot,badgeHit:true};
   const exactSite=site && (occupied || (nearest?.key===site.key && tx>=nearest.minX && tx<=nearest.maxX && ty>=nearest.minY && ty<=nearest.maxY));
   if(unit && !exactSite)return {x:unit[2],y:unit[3],unit,cluster,hotspot:tileHotspot};
@@ -2252,9 +2392,9 @@ canvas.addEventListener('click',event=>{
   const bounds=canvas.getBoundingClientRect(),x=event.clientX-bounds.left,y=event.clientY-bounds.top;
   const target=mapTarget(x,y,displayedFrame());
   tile={x:target.x,y:target.y};
-  selectedHotspotId=target.hotspotHit?target.hotspot.id:(target.hotspot?.id || null);
+  selectedHotspotId=target.hotspot?.id || null;
   selectedCluster=target.cluster && target.cluster.units.length>1?target.cluster:null;
-  selectedSite=target.hotspotHit?null:(target.site?.key || null);
+  selectedSite=target.site?.key || null;
   selectedUnitRef=!target.hotspotHit && target.unit?{owner:target.unit[0],type:target.unit[1],id:target.unit[4] ?? null,x:target.unit[2],y:target.unit[3]}:null;
   clearHover(false);
   stop();follow=null;
@@ -2303,7 +2443,7 @@ function inspectTile(f){
     for(const h of nearHotspots){
       const span=h.firstTick===h.lastTick?formatTick(h.firstTick):formatTick(h.firstTick)+'–'+h.lastTick.toLocaleString();
       entityChoices.push({key:'hotspot/'+h.id,hotspot:h,label:'Hotspot · '+h.count+'× '+h.buildingName+' ('+h.primaryState+')',
-        text:lordName(h.owner)+' · '+h.count+'× '+h.buildingName+' '+h.primaryState+' · '+span+(h.anchoredToKeep?' · keep courtyard (exact tile unrecorded)':' · tile '+h.tileX+', '+h.tileY)+' · Reasons: '+formatHotspotReasons(h,5)});
+        text:lordName(h.owner)+' · '+h.count+'× '+h.buildingName+' '+h.primaryState+' · '+span+(h.anchoredToKeep?' · '+(h.locationNote || 'keep anchor · exact location unrecorded'):' · tile '+h.tileX+', '+h.tileY)+' · Reasons: '+formatHotspotReasons(h,5)});
     }
   }
   if(occupied?.current && ownerAllowed(occupied.site.owner)){
@@ -2372,7 +2512,8 @@ $('entity-picker').onchange=e=>{
   selectedEntity=e.target.value;const item=entityChoices.find(c=>c.key===selectedEntity);follow=null;
   if(item?.site){selectedSite=item.site.key;selectedUnitRef=null;selectedHotspotId=null;}
   else if(item?.unit){selectedUnitRef={owner:item.unit[0],type:item.unit[1],id:item.unit[4] ?? null,x:item.unit[2],y:item.unit[3]};selectedSite=null;selectedHotspotId=null;}
-  else if(item?.hotspot){selectedHotspotId=item.hotspot.id;selectedSite=null;selectedUnitRef=null;}
+  else if(item?.hotspot){selectedHotspotId=item.hotspot.id;selectedSite=item.hotspot.siteKey || null;selectedUnitRef=null;}
+  else{selectedSite=null;selectedUnitRef=null;selectedHotspotId=null;}
   if(item?.order)selectedOrder=item.order;
   draw();
 };

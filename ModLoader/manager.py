@@ -61,8 +61,8 @@ VERIFIED_STOCK_CONTROLLER_HASHES = {
         "5fe995bf858e0ff246b8186f29fcf99f1d333cf6ec32f218e468156794eb54f6",  # replay-theater footprint centering CRLF
         "b53f71749ffb9e83abf8a14ea0cd4f19819042ee1e956a3a89a5a1ba2248831f",  # replay-theater rich terrain & building icons LF
         "f1b982dff0cf55dd3301105b28c3f215c0d5c864d5131e5d28db392376cb47dc",  # replay-theater rich terrain & building icons CRLF
-        "17cf6014aaca7d2c65527ea9dd0fb928a403aa7ee9eff5915391640d2f838b7d",  # replay-theater visual debugger overlays LF
-        "830b42b7663cd079eb7ccd09dfb45b557faf703a080148461f7c5442cd2b3f52",  # replay-theater visual debugger overlays CRLF
+        "5af6c52ede6f10e048f54c134a06dd872c253a7da3258f46e9422710c43ee708",  # replay-theater visual debugger overlays LF
+        "037294c70d7425268039039ef97d8046d1c46ea6abd76008244417bdc781d55a",  # replay-theater visual debugger overlays CRLF
     }),
 }
 # Independently verified immutable PE/CLI normalized release output digests for
