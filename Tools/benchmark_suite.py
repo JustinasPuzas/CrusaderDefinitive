@@ -11,24 +11,33 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
-from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import hmac
+import io
 import json
 import math
 import os
-from pathlib import Path
+if os.name == "nt":
+    from ctypes import wintypes
+else:
+    wintypes = None  # type: ignore[assignment]
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
+import shlex
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-SCRIPT = Path(__file__).resolve()
+_HOST_PATH = type(Path())
+SCRIPT = _HOST_PATH(__file__).resolve()
 ROOT = SCRIPT.parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -38,21 +47,30 @@ from Shared.game import (
     GAME_NAME,
     MANAGED,
     NATIVE_SHA256,
+    NO_WINDOW,
     api_sources,
     default_profile,
     emit_output,
     find_game,
     framework_dir,
+    game_data_dir,
     write_utf8_bootstrap,
 )
 
 
 SUITE_SCHEMA_VERSION = 2
 MAX_SLOTS = 4
+POSIX_MAX_SLOTS_1V1 = 3
+POSIX_MAX_SLOTS_2V2 = 2
 DEFAULT_SEED = 1234
 DEFAULT_TIMEOUT_SECONDS = 1200
+DEFAULT_REMOTE_DATA = "~/.local/share/crushader-verification/Data"
+DEFAULT_REMOTE_WORK_ROOT = "~/.local/share/crushader-verification/headless"
+DEFAULT_REMOTE_PYTHON = "python3"
 HKCU_FIREFLY_SUBKEY = r"Software\Firefly Studios"
 NATIVE_DLL_REL = Path("Plugins/x86_64/CrusaderDE.dll")
+PROC_ROOT = Path("/proc")
+PROC_CPUINFO = Path("/proc/cpuinfo")
 
 FRONTIER_LORDS: tuple[str, ...] = (
     "The Salt Widow",
@@ -125,6 +143,18 @@ OUTCOME_RANK: dict[str, int] = {
 
 _SAFE_FILE_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SCENARIO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_REMOTE_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+(?:@[A-Za-z0-9._:-]+)?$")
+_REMOTE_PYTHON_RE = re.compile(r"^[A-Za-z0-9._/+~-]+$")
+_POSIX_TEMP_WATCH_PREFIXES: tuple[str, ...] = (
+    ".wine-",
+    "wine",
+    "bench-peer-",
+    "match-",
+    "crusader",
+    "warden-skirmish-",
+    "benchmark-suite-",
+)
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset({
     "con", "prn", "aux", "nul",
     *(f"com{i}" for i in range(1, 10)),
@@ -171,7 +201,7 @@ def _check_unique_scenario_ids(scenarios: Sequence[ScenarioSpec]) -> list[str]:
 def validate_castle_file(castle_path: Path) -> None:
     """Validate that a custom lord .aivjson castle file parses cleanly into AIVLoader.SaveData shape."""
     try:
-        raw = Path(castle_path).read_text(encoding="utf-8-sig")
+        raw = _HOST_PATH(castle_path).read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise ValueError(f"Could not read castle file {castle_path}: {exc}") from exc
     try:
@@ -238,6 +268,14 @@ class InsufficientMemoryError(BenchmarkSuiteError, RuntimeError):
 
 class HostAuditError(BenchmarkSuiteError, RuntimeError):
     """Raised when pre/post host auditing fails to inspect a required target."""
+
+
+class PrebuiltRunnerError(BenchmarkSuiteError, ValueError):
+    """Raised when --prebuilt-runner or --runner-sha256 fails verification."""
+
+
+class RemoteOffloadError(BenchmarkSuiteError, RuntimeError):
+    """Raised when remote SSH/SCP offload fails validation, execution, or verification."""
 
 
 # ---------------------------------------------------------------------------
@@ -308,13 +346,15 @@ class SlotPlan:
     ram_floor_bytes: int
     max_slots: int
     scenario_count: int
+    cpu_cores: Optional[int] = None
+    cpu_cap: Optional[int] = None
 
     @property
     def sufficient_ram(self) -> bool:
         return self.available_ram_bytes >= self.ram_floor_bytes
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "requestedSlots": self.requested,
             "ramCapSlots": self.ram_cap,
             "effectiveSlots": self.effective,
@@ -325,6 +365,10 @@ class SlotPlan:
             "ramFloorBytes": self.ram_floor_bytes,
             "sufficientRam": self.sufficient_ram,
         }
+        if self.cpu_cap is not None:
+            payload["cpuCores"] = self.cpu_cores
+            payload["cpuCapSlots"] = self.cpu_cap
+        return payload
 
 
 CANONICAL_SCENARIOS: tuple[ScenarioSpec, ...] = (
@@ -441,7 +485,7 @@ def parse_map_header(path: Path) -> MapHeaderInfo:
     max player keep slots, balanced flag, and radar keep coordinates.
     """
     try:
-        raw = Path(path).read_bytes()
+        raw = _HOST_PATH(path).read_bytes()
     except OSError as exc:
         raise ValueError(f"Could not read map file {path}: {exc}") from exc
 
@@ -664,17 +708,79 @@ def filter_scenarios(
     return tuple(chosen)
 
 
+def _expand_path(path: Path | str) -> Path:
+    text = os.fspath(path).strip()
+    if not text:
+        raise ValueError("Path argument must not be empty.")
+    if os.name != "nt" and (text == "~" or text.startswith("~/")):
+        home = os.environ.get("HOME", "").strip()
+        if home:
+            return _HOST_PATH(home if text == "~" else posixpath.join(home, text[2:]))
+    return _HOST_PATH(text).expanduser()
+
+
+def _resolve_data_dir(game: Path) -> Path:
+    """Resolve the Crusader _Data directory for both Windows Steam installs and direct Linux Data dirs."""
+    base = _expand_path(game).resolve()
+    nested = base / (GAME_NAME + "_Data")
+    if nested.is_dir():
+        return nested
+    if (
+        game_data_dir(base) == base
+        or (base / NATIVE_DLL_REL).is_file()
+        or ((base / "Managed").is_dir() and (base / "StreamingAssets").is_dir())
+    ):
+        return base
+    return nested
+
+
 def _discover_map_index(game: Path, profile: Optional[Path]) -> dict[str, catalog.MapFile]:
     """Index installed .map files by stem (case-insensitive), preferring stock > user > workshop."""
     priority = {"stock": 0, "user": 1, "workshop": 2}
     found: dict[str, catalog.MapFile] = {}
-    for entry in catalog.map_files(game=game, profile=profile):
+    if os.name == "nt":
+        entries = list(catalog.map_files(game=game, profile=profile))
+    else:
+        entries = []
+        resolved_profile = _HOST_PATH(profile) if profile is not None else default_profile()
+        for source, root in (
+            ("stock", _resolve_data_dir(game) / "StreamingAssets/Maps"),
+            ("user", resolved_profile / "Maps"),
+            ("workshop", resolved_profile / "UserWorkshopMaps"),
+        ):
+            if root.is_dir():
+                for map_path in sorted(root.rglob("*.map")):
+                    if map_path.is_file():
+                        entries.append(catalog.MapFile(source, map_path))
+    resolved_data = _resolve_data_dir(game)
+    nested_data = _HOST_PATH(game).resolve() / (GAME_NAME + "_Data")
+    if os.name == "nt" and resolved_data != nested_data:
+        direct_maps = resolved_data / "StreamingAssets/Maps"
+        if direct_maps.is_dir():
+            for map_path in sorted(direct_maps.rglob("*.map")):
+                if map_path.is_file():
+                    entries.append(catalog.MapFile("stock", map_path))
+    for entry in entries:
         keys = (entry.path.stem.casefold(), entry.path.name.casefold())
         for key in keys:
             existing = found.get(key)
             if existing is None or priority.get(entry.source, 9) < priority.get(existing.source, 9):
                 found[key] = entry
     return found
+
+
+def _load_lord_files(folder: Path) -> catalog.LordFiles:
+    if os.name == "nt":
+        return catalog.lord_files(folder)
+    files = sorted(p for p in _HOST_PATH(folder).iterdir() if p.is_file())
+    profiles = [p for p in files if p.suffix.lower() == ".lordjson"]
+    if len(profiles) != 1:
+        raise ValueError("Expected one .lordjson in " + str(folder))
+    return catalog.LordFiles(
+        profiles[0],
+        tuple(p for p in files if p.suffix.lower() == ".aivjson"),
+        tuple(p for p in files if p.suffix.lower() == ".png"),
+    )
 
 
 def _discover_lord_index(lords_roots: Sequence[Path]) -> tuple[dict[str, catalog.LordFiles], list[str]]:
@@ -687,7 +793,7 @@ def _discover_lord_index(lords_roots: Sequence[Path]) -> tuple[dict[str, catalog
         folders = sorted({p.parent for p in root.rglob("*.lordjson") if p.is_file()})
         for folder in folders:
             try:
-                lord = catalog.lord_files(folder)
+                lord = _load_lord_files(folder)
                 raw_root = _loads_strict_json(lord.profile.read_text(encoding="utf-8-sig"))
                 if not isinstance(raw_root, dict) or not isinstance(raw_root.get("lord"), dict):
                     errors.append(f"Lord profile {lord.profile} must contain an object 'lord' payload.")
@@ -723,15 +829,15 @@ def validate_manifest(
     if not scenarios:
         raise ManifestValidationError(["At least one scenario must be configured."])
 
-    game = Path(game).resolve()
-    data_dir = game / (GAME_NAME + "_Data")
+    game = _expand_path(game).resolve()
+    data_dir = _resolve_data_dir(game)
     if not data_dir.is_dir():
         errors.append(f"Game data directory not found: {data_dir}. Pass --game with a valid DE installation.")
 
-    primary_lords = Path(lords_root) if lords_root is not None else (ROOT / "CustomLords")
+    primary_lords = _HOST_PATH(lords_root) if lords_root is not None else (ROOT / "CustomLords")
     lord_roots = [primary_lords]
     if profile is not None:
-        profile_lords = Path(profile) / "CustomLords"
+        profile_lords = _HOST_PATH(profile) / "CustomLords"
         if profile_lords.is_dir() and profile_lords.resolve() != primary_lords.resolve():
             lord_roots.append(profile_lords)
 
@@ -815,7 +921,7 @@ def validate_manifest(
         # Resolve and validate .map file
         map_entry = map_index.get(effective_spec.map_name.casefold())
         if map_entry is None:
-            candidate_path = Path(effective_spec.map_name)
+            candidate_path = _HOST_PATH(effective_spec.map_name)
             if candidate_path.is_file() and candidate_path.suffix.lower() == ".map":
                 map_entry = catalog.MapFile("explicit", candidate_path.resolve())
         map_header: Optional[MapHeaderInfo] = None
@@ -980,6 +1086,8 @@ def _is_within(child: Path, parent: Path) -> bool:
 
 
 def _is_reparse_node(node: Path) -> bool:
+    if not isinstance(node, Path):
+        return False
     if node.is_symlink():
         return True
     if os.name == "nt":
@@ -991,7 +1099,7 @@ def _is_reparse_node(node: Path) -> bool:
 
 def _check_ancestors_not_reparse(target: Path, *, context_label: str) -> None:
     text = str(target)
-    abs_target = Path(text) if (os.name == "nt" and text.startswith("\\\\?\\")) else Path(os.path.abspath(text))
+    abs_target = _HOST_PATH(text) if (os.name == "nt" and text.startswith("\\\\?\\")) else _HOST_PATH(os.path.abspath(text))
     chain: list[Path] = []
     cur = abs_target
     while True:
@@ -1007,13 +1115,13 @@ def _check_ancestors_not_reparse(target: Path, *, context_label: str) -> None:
 
 
 def _resolve_protected_root(path: Path) -> Path:
-    return headless.strip_extended_prefix(Path(path).resolve())
+    return headless.strip_extended_prefix(_HOST_PATH(path).resolve())
 
 
 def resolve_contained_path(base_dir: Path, *parts: str, require_d: bool = True) -> Path:
     """Resolve a descendant path strictly contained within base_dir (and on D: when require_d)."""
     try:
-        resolved_base = headless.on_d(Path(base_dir)) if require_d else Path(base_dir).resolve()
+        resolved_base = headless.on_d(_HOST_PATH(base_dir)) if require_d else _HOST_PATH(base_dir).resolve()
     except ValueError as exc:
         raise DriveGuardrailError(str(exc)) from exc
     for part in parts:
@@ -1087,7 +1195,7 @@ def validate_work_dir(
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         candidate = headless.scratch() / f"benchmark-suite-{stamp}-{uuid.uuid4().hex[:8]}"
     else:
-        candidate = Path(work_dir)
+        candidate = _HOST_PATH(work_dir)
 
     _check_ancestors_not_reparse(candidate, context_label="benchmark work directory")
     try:
@@ -1097,7 +1205,9 @@ def validate_work_dir(
     _check_ancestors_not_reparse(resolved, context_label="benchmark work directory")
 
     if resolved.parent == resolved:
-        raise DriveGuardrailError(f"Benchmark work directory must be a subdirectory on D:, not drive root {resolved}.")
+        if os.name == "nt":
+            raise DriveGuardrailError(f"Benchmark work directory must be a subdirectory on D:, not drive root {resolved}.")
+        raise DriveGuardrailError(f"Benchmark work directory must be a subdirectory inside headless root, not root {resolved}.")
 
     protected: list[tuple[str, Path]] = []
     if game is not None:
@@ -1111,7 +1221,7 @@ def validate_work_dir(
 
     for label, root in protected:
         same_target = False
-        if resolved.exists() and root.exists():
+        if isinstance(resolved, Path) and isinstance(root, Path) and resolved.exists() and root.exists():
             try:
                 same_target = os.path.samefile(resolved, root)
             except OSError:
@@ -1125,11 +1235,11 @@ def validate_work_dir(
 
 def _assert_contained_path(path: Path, root: Path, *, label: str, require_d: bool = True) -> Path:
     """Verify an externally returned output path stays strictly inside root (and on D: when required)."""
-    raw_path = Path(path)
+    raw_path = _HOST_PATH(path)
     _check_ancestors_not_reparse(raw_path, context_label=label)
     try:
         resolved_path = headless.on_d(raw_path) if require_d else raw_path.resolve()
-        resolved_root = headless.on_d(Path(root)) if require_d else Path(root).resolve()
+        resolved_root = headless.on_d(_HOST_PATH(root)) if require_d else _HOST_PATH(root).resolve()
     except ValueError as exc:
         raise DriveGuardrailError(f"Invalid {label} {path}: {exc}") from exc
     _check_ancestors_not_reparse(resolved_path, context_label=label)
@@ -1140,6 +1250,67 @@ def _assert_contained_path(path: Path, root: Path, *, label: str, require_d: boo
     return resolved_path
 
 
+def detect_posix_cpu_cores(cpuinfo_path: Path = PROC_CPUINFO) -> int:
+    """Detect physical CPU core count from /proc/cpuinfo (falling back to os.cpu_count())."""
+    try:
+        text = Path(cpuinfo_path).read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return max(1, os.cpu_count() or 1)
+
+    physical_cores: set[tuple[str, str]] = set()
+    processor_count = 0
+    phys_id: Optional[str] = None
+    core_id: Optional[str] = None
+    saw_stanza = False
+
+    def _flush() -> None:
+        nonlocal phys_id, core_id, saw_stanza
+        if not saw_stanza:
+            return
+        if core_id is not None:
+            physical_cores.add((phys_id or "0", core_id))
+        phys_id = None
+        core_id = None
+        saw_stanza = False
+
+    for line in text.splitlines():
+        if not line.strip():
+            _flush()
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip().lower()
+        val = value.strip()
+        if key == "processor":
+            if saw_stanza:
+                _flush()
+            processor_count += 1
+            saw_stanza = True
+        elif key == "physical id":
+            phys_id = val
+            saw_stanza = True
+        elif key == "core id":
+            core_id = val
+            saw_stanza = True
+    _flush()
+
+    if physical_cores:
+        return len(physical_cores)
+    if processor_count > 0:
+        return processor_count
+    return max(1, os.cpu_count() or 1)
+
+
+def posix_slot_cap(cpu_cores: int, *, has_multi_frontier: bool = False) -> int:
+    """Enforce safe Linux/Wine concurrency caps (1v1 <= min(cores, 3); 2v2 <= 2 on 4C, 1 on 2C)."""
+    if type(cpu_cores) is not int or cpu_cores < 1:
+        raise ValueError(f"cpu_cores must be a positive integer, got {cpu_cores!r}.")
+    if has_multi_frontier:
+        return max(1, min(cpu_cores // 2, POSIX_MAX_SLOTS_2V2))
+    return max(1, min(cpu_cores, POSIX_MAX_SLOTS_1V1))
+
+
 def compute_slot_plan(
     requested_slots: Optional[int],
     available_ram_bytes: int,
@@ -1148,8 +1319,11 @@ def compute_slot_plan(
     ram_floor_bytes: int = headless.RAM_FLOOR,
     max_slots: int = MAX_SLOTS,
     enforce_ram_floor: bool = True,
+    cpu_cores: Optional[int] = None,
+    has_multi_frontier: bool = False,
+    posix_mode: Optional[bool] = None,
 ) -> SlotPlan:
-    """Compute adaptive concurrency capped at 4 slots while respecting the 2.5 GiB RAM floor."""
+    """Compute adaptive concurrency capped at 4 slots (or safe POSIX CPU caps) respecting 2.5 GiB RAM floor."""
     if requested_slots is not None:
         if type(requested_slots) is not int or not 1 <= requested_slots <= max_slots:
             raise ValueError(f"--slots must be an integer between 1 and {max_slots}, got {requested_slots!r}.")
@@ -1157,6 +1331,13 @@ def compute_slot_plan(
         raise ValueError(f"available_ram_bytes cannot be negative: {available_ram_bytes}.")
     if scenario_count < 0:
         raise ValueError(f"scenario_count cannot be negative: {scenario_count}.")
+
+    is_posix = (os.name != "nt") if posix_mode is None else bool(posix_mode)
+    resolved_cores: Optional[int] = None
+    cpu_cap: Optional[int] = None
+    if is_posix:
+        resolved_cores = detect_posix_cpu_cores() if cpu_cores is None else cpu_cores
+        cpu_cap = posix_slot_cap(resolved_cores, has_multi_frontier=has_multi_frontier)
 
     ram_cap = min(max_slots, available_ram_bytes // ram_floor_bytes) if ram_floor_bytes > 0 else max_slots
     if enforce_ram_floor and scenario_count > 0 and ram_cap < 1:
@@ -1173,7 +1354,8 @@ def compute_slot_plan(
         effective = 0
     else:
         target = max_slots if requested_slots is None else requested_slots
-        effective = max(1, min(target, ram_cap, max_slots, scenario_count))
+        slot_cap = min(max_slots, cpu_cap) if cpu_cap is not None else max_slots
+        effective = max(1, min(target, ram_cap, slot_cap, scenario_count))
 
     return SlotPlan(
         requested=requested_slots,
@@ -1183,6 +1365,8 @@ def compute_slot_plan(
         ram_floor_bytes=int(ram_floor_bytes),
         max_slots=max_slots,
         scenario_count=scenario_count,
+        cpu_cores=resolved_cores,
+        cpu_cap=cpu_cap,
     )
 
 
@@ -1194,7 +1378,7 @@ def snapshot_directory(root: Optional[Path]) -> dict[str, tuple[int, int]]:
     """Capture relative paths -> (st_size, st_mtime_ns) without opening any file."""
     if root is None:
         return {}
-    root_path = Path(root)
+    root_path = _HOST_PATH(root)
     if not root_path.exists():
         return {}
 
@@ -1203,7 +1387,7 @@ def snapshot_directory(root: Optional[Path]) -> dict[str, tuple[int, int]]:
 
     entries: dict[str, tuple[int, int]] = {}
     for directory, folders, files in os.walk(root_path, onerror=_on_error):
-        dir_path = Path(directory)
+        dir_path = _HOST_PATH(directory)
         for name in folders + files:
             full = dir_path / name
             try:
@@ -1254,39 +1438,188 @@ def snapshot_hkcu_tree(subkey: str = HKCU_FIREFLY_SUBKEY) -> dict[str, dict[str,
     return tree
 
 
+_WIN_DRIVE_EXE_RE = re.compile(r"^[A-Za-z]:[\\/][^\x00]*?\.exe(?=$|\s)", re.IGNORECASE)
+
+
+def _proc_basename(token: str) -> str:
+    cleaned = token.replace("\\", "/").rstrip("/")
+    if not cleaned:
+        return ""
+    return cleaned.rsplit("/", 1)[-1]
+
+
+def _first_cmdline_executable(raw_cmdline: str) -> str:
+    """Extract the executable basename from a Wine single-string space-separated /proc cmdline."""
+    text = raw_cmdline.lstrip()
+    if not text:
+        return ""
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        token = text[1:end] if end > 1 else text[1:]
+        return _proc_basename(token)
+    drive_match = _WIN_DRIVE_EXE_RE.match(text)
+    if drive_match is not None:
+        return _proc_basename(drive_match.group(0))
+    return _proc_basename(text.split(None, 1)[0])
+
+
+def snapshot_posix_watched_processes(
+    proc_root: Path = PROC_ROOT,
+    watched_names: frozenset[str] = WATCHED_PROCESS_NAMES,
+    *,
+    ignore_pids: frozenset[int] = frozenset(),
+) -> tuple[tuple[int, str], ...]:
+    """Scan Linux /proc for stray wine* or Crusader .exe processes without false-matching host shells."""
+    proc_path = _HOST_PATH(proc_root)
+    try:
+        entries = list(os.scandir(proc_path))
+    except OSError as exc:
+        raise HostAuditError(f"Failed scanning POSIX process table {proc_path}: {exc}") from exc
+
+    self_pid = os.getpid()
+    skipped_pids = ignore_pids | {self_pid}
+    truncated_watched = frozenset(name[:15] for name in watched_names)
+    matches: list[tuple[int, str]] = []
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in skipped_pids:
+            continue
+        pid_dir = _HOST_PATH(entry.path)
+        comm = ""
+        try:
+            comm = (pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+        argv: list[str] = []
+        try:
+            raw_cmd = (pid_dir / "cmdline").read_bytes()
+            if raw_cmd:
+                argv = [part.decode("utf-8", errors="replace") for part in raw_cmd.split(b"\x00") if part]
+        except OSError:
+            pass
+
+        if not comm and not argv:
+            continue
+
+        comm_cf = comm.casefold()
+        if len(argv) == 1:
+            argv0_base = _first_cmdline_executable(argv[0])
+        elif argv:
+            argv0_base = _proc_basename(argv[0])
+        else:
+            argv0_base = ""
+        argv0_cf = argv0_base.casefold()
+        is_wine = argv0_cf.startswith("wine") or comm_cf.startswith("wine")
+
+        if is_wine:
+            matched_exe: Optional[str] = None
+            for arg in argv[1:]:
+                base = _proc_basename(arg)
+                if base.casefold() in watched_names:
+                    matched_exe = base
+                    break
+            label = matched_exe or argv0_base or comm
+            matches.append((pid, label))
+        elif argv0_cf in watched_names:
+            matches.append((pid, argv0_base))
+        elif comm_cf in watched_names or comm_cf in truncated_watched:
+            matches.append((pid, comm))
+
+    return tuple(sorted(matches))
+
+
+def snapshot_posix_temp_dir(root: Optional[Path]) -> dict[str, tuple[int, int]]:
+    """Snapshot a POSIX temp directory cleanly (scoping shared /tmp to Wine/Crusader artifacts)."""
+    if root is None:
+        return {}
+    root_path = _HOST_PATH(root)
+    if not root_path.exists():
+        return {}
+
+    norm_root = str(root_path).replace("\\", "/").rstrip("/")
+    is_shared_tmp = norm_root in ("/tmp", "/var/tmp")
+
+    try:
+        top_entries = list(os.scandir(root_path))
+    except OSError as exc:
+        raise HostAuditError(f"Failed scanning audited temp directory {root_path}: {exc}") from exc
+
+    entries: dict[str, tuple[int, int]] = {}
+
+    def _record_tree(base_entry: os.DirEntry[str], *, skip_root_dir: bool = False) -> None:
+        entry_path = _HOST_PATH(base_entry.path)
+        try:
+            info = entry_path.lstat()
+            is_dir = base_entry.is_dir(follow_symlinks=False)
+        except OSError:
+            return
+        if not (skip_root_dir and is_dir):
+            rel = entry_path.relative_to(root_path).as_posix()
+            entries[rel] = (info.st_size, info.st_mtime_ns)
+        if not is_dir:
+            return
+        for directory, folders, files in os.walk(entry_path, followlinks=False):
+            dir_path = _HOST_PATH(directory)
+            for child_name in folders + files:
+                full = dir_path / child_name
+                try:
+                    cinfo = full.lstat()
+                except OSError:
+                    continue
+                crel = full.relative_to(root_path).as_posix()
+                entries[crel] = (cinfo.st_size, cinfo.st_mtime_ns)
+
+    for entry in top_entries:
+        lowered = entry.name.casefold()
+        if is_shared_tmp:
+            if not any(lowered.startswith(prefix) for prefix in _POSIX_TEMP_WATCH_PREFIXES):
+                continue
+        try:
+            is_wine_container = lowered.startswith(".wine-") and entry.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        _record_tree(entry, skip_root_dir=is_wine_container)
+    return entries
+
+
 def snapshot_watched_processes(
     watched_names: frozenset[str] = WATCHED_PROCESS_NAMES,
 ) -> tuple[tuple[int, str], ...]:
-    """List running processes matching watched_names using Win32 Toolhelp32 (zero console flash)."""
+    """List running processes matching watched_names using Win32 Toolhelp32 on Windows or /proc on POSIX."""
     if os.name != "nt":
-        return ()
+        return snapshot_posix_watched_processes(watched_names=watched_names)
+
+    from ctypes import wintypes as _wintypes
 
     TH32CS_SNAPPROCESS = 0x00000002
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
     class PROCESSENTRY32W(ctypes.Structure):
         _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
+            ("dwSize", _wintypes.DWORD),
+            ("cntUsage", _wintypes.DWORD),
+            ("th32ProcessID", _wintypes.DWORD),
             ("th32DefaultHeapID", ctypes.c_void_p),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", wintypes.LONG),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
+            ("th32ModuleID", _wintypes.DWORD),
+            ("cntThreads", _wintypes.DWORD),
+            ("th32ParentProcessID", _wintypes.DWORD),
+            ("pcPriClassBase", _wintypes.LONG),
+            ("dwFlags", _wintypes.DWORD),
+            ("szExeFile", _wintypes.WCHAR * 260),
         ]
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    kernel.Process32FirstW.restype = wintypes.BOOL
-    kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    kernel.Process32NextW.restype = wintypes.BOOL
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.CreateToolhelp32Snapshot.argtypes = [_wintypes.DWORD, _wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = _wintypes.HANDLE
+    kernel.Process32FirstW.argtypes = [_wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel.Process32FirstW.restype = _wintypes.BOOL
+    kernel.Process32NextW.argtypes = [_wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel.Process32NextW.restype = _wintypes.BOOL
+    kernel.CloseHandle.argtypes = [_wintypes.HANDLE]
+    kernel.CloseHandle.restype = _wintypes.BOOL
 
     snap = kernel.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snap or snap == INVALID_HANDLE_VALUE:
@@ -1316,6 +1649,7 @@ class HostAuditSnapshot:
     captain_files: Mapping[str, tuple[int, int]]
     hkcu_tree: Mapping[str, Mapping[str, tuple[int, str]]]
     watched_processes: tuple[tuple[int, str], ...]
+    temp_files: Mapping[str, tuple[int, int]] = field(default_factory=dict)
 
 
 def _diff_file_maps(
@@ -1374,7 +1708,7 @@ def _diff_hkcu(
 
 
 class HostAuditor:
-    """Captures pre/post host state across F: install, LocalLow, HKCU, and processes."""
+    """Captures pre/post host state across install, LocalLow/profile, HKCU (Windows) or temp + /proc (linux-wine)."""
 
     def __init__(
         self,
@@ -1382,30 +1716,57 @@ class HostAuditor:
         install_root: Optional[Path] = None,
         local_low_root: Optional[Path] = None,
         captain_root: Optional[Path] = None,
+        temp_root: Optional[Path] = None,
         hkcu_subkey: str = HKCU_FIREFLY_SUBKEY,
+        platform: Optional[str] = None,
+        proc_root: Optional[Path] = None,
         dir_snapshot_fn: Callable[[Optional[Path]], dict[str, tuple[int, int]]] = snapshot_directory,
-        hkcu_snapshot_fn: Callable[[str], dict[str, dict[str, tuple[int, str]]]] = snapshot_hkcu_tree,
-        process_snapshot_fn: Callable[[], tuple[tuple[int, str], ...]] = snapshot_watched_processes,
+        temp_snapshot_fn: Optional[Callable[[Optional[Path]], dict[str, tuple[int, int]]]] = None,
+        hkcu_snapshot_fn: Optional[Callable[[str], dict[str, dict[str, tuple[int, str]]]]] = None,
+        process_snapshot_fn: Optional[Callable[[], tuple[tuple[int, str], ...]]] = None,
     ):
-        self.install_root = Path(install_root) if install_root is not None else None
+        self.is_linux_wine = (platform == "linux-wine") if platform is not None else (os.name != "nt")
+        self.platform = "linux-wine" if self.is_linux_wine else platform
+        self.proc_root = _HOST_PATH(proc_root) if proc_root is not None else PROC_ROOT
+
+        self.install_root = _HOST_PATH(install_root) if install_root is not None else None
         if local_low_root is not None:
-            self.local_low_root: Optional[Path] = Path(local_low_root)
-        elif os.environ.get("USERPROFILE"):
-            self.local_low_root = Path(os.environ["USERPROFILE"]) / "AppData/LocalLow"
+            self.local_low_root: Optional[Path] = _HOST_PATH(local_low_root)
+        elif not self.is_linux_wine and os.environ.get("USERPROFILE"):
+            self.local_low_root = _HOST_PATH(os.environ["USERPROFILE"]) / "AppData/LocalLow"
         else:
             self.local_low_root = None
 
         if captain_root is not None:
-            self.captain_root: Optional[Path] = Path(captain_root)
-        elif os.environ.get("LOCALAPPDATA"):
-            self.captain_root = Path(os.environ["LOCALAPPDATA"]) / "CrusaderCaptain"
+            self.captain_root: Optional[Path] = _HOST_PATH(captain_root)
+        elif not self.is_linux_wine and os.environ.get("LOCALAPPDATA"):
+            self.captain_root = _HOST_PATH(os.environ["LOCALAPPDATA"]) / "CrusaderCaptain"
         else:
             self.captain_root = None
 
+        if temp_root is not None:
+            self.temp_root: Optional[Path] = _HOST_PATH(temp_root)
+        elif self.is_linux_wine:
+            self.temp_root = _HOST_PATH(os.environ.get("TMPDIR") or tempfile.gettempdir())
+        else:
+            self.temp_root = None
+
         self.hkcu_subkey = hkcu_subkey
         self._dir_snapshot_fn = dir_snapshot_fn
-        self._hkcu_snapshot_fn = hkcu_snapshot_fn
-        self._process_snapshot_fn = process_snapshot_fn
+        self._temp_snapshot_fn = temp_snapshot_fn or snapshot_posix_temp_dir
+        if hkcu_snapshot_fn is not None:
+            self._hkcu_snapshot_fn = hkcu_snapshot_fn
+        elif self.is_linux_wine:
+            self._hkcu_snapshot_fn = lambda _sub: {}
+        else:
+            self._hkcu_snapshot_fn = snapshot_hkcu_tree
+
+        if process_snapshot_fn is not None:
+            self._process_snapshot_fn = process_snapshot_fn
+        elif self.is_linux_wine:
+            self._process_snapshot_fn = lambda: snapshot_posix_watched_processes(proc_root=self.proc_root)
+        else:
+            self._process_snapshot_fn = snapshot_watched_processes
 
     def capture(self) -> HostAuditSnapshot:
         return HostAuditSnapshot(
@@ -1413,8 +1774,9 @@ class HostAuditor:
             install_files=self._dir_snapshot_fn(self.install_root),
             local_low_files=self._dir_snapshot_fn(self.local_low_root),
             captain_files=self._dir_snapshot_fn(self.captain_root),
-            hkcu_tree=self._hkcu_snapshot_fn(self.hkcu_subkey),
+            hkcu_tree={} if self.is_linux_wine else self._hkcu_snapshot_fn(self.hkcu_subkey),
             watched_processes=self._process_snapshot_fn(),
+            temp_files=self._temp_snapshot_fn(self.temp_root) if self.temp_root is not None else {},
         )
 
     def compare(
@@ -1446,7 +1808,6 @@ class HostAuditor:
             after.captain_files,
             ignore_paths=frozenset(allowed_captain_rel),
         )
-        hkcu_diff = _diff_hkcu(before.hkcu_tree, after.hkcu_tree)
 
         before_procs = {(pid, name.casefold()) for pid, name in before.watched_processes}
         residual = [
@@ -1454,6 +1815,57 @@ class HostAuditor:
             for pid, name in after.watched_processes
             if (pid, name.casefold()) not in before_procs
         ]
+
+        if self.is_linux_wine:
+            hkcu_diff: dict[str, Any] = {
+                "clean": True,
+                "skipped": True,
+                "reason": "Windows HKCU registry probe skipped on linux-wine host.",
+                "changeCount": 0,
+                "added": [],
+                "removed": [],
+                "modified": [],
+            }
+            temp_diff = _diff_file_maps(before.temp_files, after.temp_files)
+            stray_after = [{"pid": pid, "name": name} for pid, name in after.watched_processes]
+            procs_report: dict[str, Any] = {
+                "clean": len(residual) == 0 and len(stray_after) == 0,
+                "probe": "procfs",
+                "preExistingCount": len(before.watched_processes),
+                "residualCount": len(residual),
+                "residual": residual,
+                "strayCount": len(stray_after),
+                "stray": stray_after,
+            }
+            passed = (
+                install_diff["clean"]
+                and local_low_diff["clean"]
+                and captain_diff["clean"]
+                and temp_diff["clean"]
+                and hkcu_diff["clean"]
+                and procs_report["clean"]
+            )
+            return {
+                "platform": "linux-wine",
+                "passed": passed,
+                "capturedBefore": before.captured_at,
+                "capturedAfter": after.captured_at,
+                "targets": {
+                    "gameInstall": str(self.install_root) if self.install_root else None,
+                    "localLow": str(self.local_low_root) if self.local_low_root else None,
+                    "crusaderCaptain": str(self.captain_root) if self.captain_root else None,
+                    "tempDir": str(self.temp_root) if self.temp_root else None,
+                    "hkcu": None,
+                },
+                "gameInstall": install_diff,
+                "localLow": local_low_diff,
+                "crusaderCaptain": captain_diff,
+                "tempDir": temp_diff,
+                "hkcu": hkcu_diff,
+                "processes": procs_report,
+            }
+
+        hkcu_diff = _diff_hkcu(before.hkcu_tree, after.hkcu_tree)
         procs_report = {
             "clean": len(residual) == 0,
             "preExistingCount": len(before.watched_processes),
@@ -1500,9 +1912,89 @@ def benchmark_cs_sources() -> list[Path]:
     ]
 
 
+def compute_file_sha256(path: Path) -> str:
+    """Return the lowercase 64-character SHA-256 hex digest of a file."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def normalize_sha256(hex_digest: Any, *, label: str = "--runner-sha256") -> str:
+    """Validate and normalize a 64-character SHA-256 hex digest."""
+    if not isinstance(hex_digest, str):
+        raise PrebuiltRunnerError(f"{label} must be a 64-character hex string.")
+    normalized = hex_digest.strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(normalized):
+        raise PrebuiltRunnerError(
+            f"Invalid {label} digest {hex_digest!r}; expected exactly 64 hexadecimal characters."
+        )
+    return normalized
+
+
+def _read_verified_prebuilt_runner(
+    runner_path: Path,
+    expected_sha256: Optional[str] = None,
+) -> tuple[Path, bytes, str]:
+    expected = normalize_sha256(expected_sha256) if expected_sha256 is not None else None
+    try:
+        resolved = _expand_path(runner_path)
+    except ValueError as exc:
+        raise PrebuiltRunnerError(f"Invalid --prebuilt-runner path: {exc}") from exc
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Prebuilt runner executable not found: {runner_path}")
+    raw_bytes = resolved.read_bytes()
+    actual = hashlib.sha256(raw_bytes).hexdigest()
+    if expected is not None and not hmac.compare_digest(actual, expected):
+        raise PrebuiltRunnerError(
+            f"SHA-256 mismatch for prebuilt runner {resolved}: expected {expected}, got {actual}."
+        )
+    return resolved.resolve(), raw_bytes, actual
+
+
+def verify_prebuilt_runner(
+    runner_path: Path,
+    expected_sha256: Optional[str] = None,
+) -> tuple[Path, str]:
+    """Verify a prebuilt BenchmarkMatch.exe exists and matches expected_sha256 (fail closed)."""
+    resolved, _raw_bytes, actual = _read_verified_prebuilt_runner(runner_path, expected_sha256)
+    return resolved, actual
+
+
+def stage_prebuilt_runner(
+    runner_path: Path,
+    stage: Path,
+    *,
+    expected_sha256: Optional[str] = None,
+    verified_payload: Optional[tuple[Path, bytes, str]] = None,
+) -> tuple[Path, str]:
+    """Stage SHA-256 verified prebuilt runner bytes into stage/BenchmarkMatch.exe without TOCTOU."""
+    _src, raw_bytes, actual = (
+        verified_payload
+        if verified_payload is not None
+        else _read_verified_prebuilt_runner(runner_path, expected_sha256)
+    )
+    exe = resolve_contained_path(stage, "BenchmarkMatch.exe", require_d=True)
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="BenchmarkMatch.", suffix=".tmp", dir=str(exe.parent))
+    tmp_path = _HOST_PATH(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw_bytes)
+        os.replace(tmp_path, exe)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return exe, actual
+
+
 def verify_native_engine(game: Path) -> Path:
     """Validate that the game installation contains the supported DE 2.8.2 native DLL."""
-    data = Path(game).resolve() / (GAME_NAME + "_Data")
+    data = _resolve_data_dir(game)
     native = data / NATIVE_DLL_REL
     if not native.is_file():
         raise ManifestValidationError([f"Native simulation DLL not found: {native}."])
@@ -1550,8 +2042,12 @@ def build_scenario_request_payload(
     report_path: Path,
     lockstep: bool,
     record_replay: bool,
+    wine_paths: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Serialize a resolved scenario into the JSON payload consumed by BenchmarkMatch.exe."""
+    use_wine = (os.name != "nt") if wine_paths is None else bool(wine_paths)
+    fmt_path: Callable[[Any], str] = headless.to_wine_path if use_wine else str
+
     seats_payload: list[dict[str, Any]] = []
     for seat in resolved.seats:
         entry: dict[str, Any] = {
@@ -1562,14 +2058,14 @@ def build_scenario_request_payload(
             "lordType": seat.lord_type,
         }
         if seat.profile_path is not None:
-            entry["profilePath"] = str(seat.profile_path)
+            entry["profilePath"] = fmt_path(seat.profile_path)
         if seat.castle_path is not None:
-            entry["castlePath"] = str(seat.castle_path)
+            entry["castlePath"] = fmt_path(seat.castle_path)
         seats_payload.append(entry)
 
     return {
         "scenarioId": resolved.spec.id,
-        "mapPath": str(resolved.map_path),
+        "mapPath": fmt_path(resolved.map_path),
         "mapName": resolved.map_path.stem,
         "ticks": resolved.spec.ticks,
         "seed": resolved.spec.seed,
@@ -1578,7 +2074,7 @@ def build_scenario_request_payload(
         "warChest": resolved.spec.war_chest,
         "lockstep": lockstep,
         "recordReplay": record_replay,
-        "reportPath": str(report_path),
+        "reportPath": fmt_path(report_path),
         "seats": seats_payload,
     }
 
@@ -1589,8 +2085,10 @@ def _safe_filename_stem(value: str) -> str:
 
 
 def default_publish_replays_dir() -> Path:
+    if os.name != "nt":
+        return _HOST_PATH(headless.headless_root()) / "replays"
     local_app_data = os.environ.get("LOCALAPPDATA")
-    base = Path(local_app_data) if local_app_data else (Path.home() / "AppData/Local")
+    base = _HOST_PATH(local_app_data) if local_app_data else (_HOST_PATH.home() / "AppData/Local")
     return base / "CrusaderCaptain/Replays"
 
 
@@ -1698,13 +2196,34 @@ def run_scenario_worker(
     lockstep: bool,
     record_replay: bool,
     timeout: int,
+    wineprefix_template: Optional[Path] = None,
 ) -> tuple[int, Path, Path, float]:
-    """Execute one scenario inside its own isolated D: Shared/headless.py Slot."""
+    """Execute one scenario inside its own isolated Shared/headless.py Slot (with private WINEPREFIX on POSIX)."""
     scenarios_root = resolve_contained_path(work_root, "scenarios", require_d=True)
     scenarios_root.mkdir(parents=True, exist_ok=True)
     scenario_dir = resolve_contained_path(scenarios_root, resolved.spec.id, require_d=True)
     scenario_dir.mkdir(parents=True, exist_ok=True)
-    slot = headless.Slot(scenario_dir, replays=False)
+
+    is_posix = os.name != "nt"
+    if is_posix:
+        slot = headless.Slot(
+            scenario_dir,
+            replays=False,
+            wineprefix_template=wineprefix_template,
+            isolate_wineprefix=True,
+        )
+        slot.env["LC_ALL"] = "C.UTF-8"
+        has_template_source = bool(
+            (wineprefix_template is not None and str(wineprefix_template).strip())
+            or slot.env.get("CRUSADER_WINEPREFIX_TEMPLATE", "").strip()
+            or slot.env.get("WINEPREFIX", "").strip()
+        )
+        slot_prefix = resolve_contained_path(scenario_dir, "wineprefix", require_d=True)
+        if not has_template_source and not slot_prefix.is_dir():
+            headless.prepare_wine_prefix(slot_prefix, env=slot.env)
+    else:
+        slot = headless.Slot(scenario_dir, replays=False)
+
     slot.env["FRONTIER_TEAM_RULES"] = resolved.spec.team_rules
     slot.env["CRUSADER_SLOT_TIMINGS"] = "1"
 
@@ -1716,10 +2235,19 @@ def run_scenario_worker(
         report_path=report_path,
         lockstep=lockstep,
         record_replay=record_replay,
+        wine_paths=is_posix,
     )
     _atomic_write_json(request_path, request_payload)
 
-    command = [str(runner_exe), str(data_dir), str(request_path)]
+    if is_posix:
+        command = [
+            str(runner_exe),
+            headless.to_wine_path(data_dir),
+            headless.to_wine_path(request_path),
+        ]
+    else:
+        command = [str(runner_exe), str(data_dir), str(request_path)]
+
     start = time.monotonic()
     with log_path.open("wb") as log_handle:
         completed = slot.run(
@@ -1891,6 +2419,7 @@ def aggregate_suite_summary(
     comparison: Optional[Mapping[str, Any]] = None,
     run_dir: Optional[Path] = None,
     setup_error: Optional[str] = None,
+    prebuilt_runner_sha256: Optional[str] = None,
 ) -> dict[str, Any]:
     """Assemble the unified machine-readable suite-summary.json structure."""
     completed = [r for r in scenario_results if r.get("status") == "completed"]
@@ -1964,6 +2493,8 @@ def aggregate_suite_summary(
     }
     if run_dir is not None:
         summary["runDir"] = str(run_dir)
+    if prebuilt_runner_sha256 is not None:
+        summary["prebuiltRunnerSha256"] = prebuilt_runner_sha256
     if setup_error is not None:
         summary["setupError"] = setup_error
     if comparison is not None:
@@ -2425,6 +2956,16 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
     audit = summary.get("hostAudit", {})
     scenarios = summary.get("scenarios", [])
 
+    slots_detail = (
+        f"- **Slots:** `{slots.get('effectiveSlots', 0)}` effective "
+        f"(requested `{slots.get('requestedSlots')}`, RAM cap `{slots.get('ramCapSlots', 0)}`"
+        + (
+            f", CPU cap `{slots.get('cpuCapSlots')}` on `{slots.get('cpuCores')}` cores"
+            if slots.get("cpuCapSlots") is not None
+            else ""
+        )
+        + f", free RAM `{slots.get('availableRamGiB', 0)} GiB`)"
+    )
     lines: list[str] = [
         "# Frontier Lords Multi-Map Benchmark Suite Report",
         "",
@@ -2432,13 +2973,18 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
         f"- **Status:** `{'PASS' if summary.get('passed') else 'FAIL'}`"
         + (" (`DRY RUN`)" if summary.get("dryRun") else ""),
         f"- **Lockstep:** `{summary.get('lockstep')}` | **Publish Replays:** `{summary.get('publishReplays')}`",
-        f"- **Slots:** `{slots.get('effectiveSlots', 0)}` effective "
-        f"(requested `{slots.get('requestedSlots')}`, RAM cap `{slots.get('ramCapSlots', 0)}`, "
-        f"free RAM `{slots.get('availableRamGiB', 0)} GiB`)",
+        slots_detail,
         f"- **Work Dir:** `{summary.get('workDir', '')}`",
     ]
     if summary.get("runDir"):
         lines.append(f"- **Run Dir:** `{summary.get('runDir')}`")
+    if summary.get("prebuiltRunnerSha256"):
+        lines.append(f"- **Prebuilt Runner SHA-256:** `{summary.get('prebuiltRunnerSha256')}`")
+    if isinstance(summary.get("remoteOffload"), dict):
+        ro = summary["remoteOffload"]
+        lines.append(
+            f"- **Remote Offload:** `{ro.get('host', '')}` (`{ro.get('remoteRunDir', '')}`)"
+        )
     if summary.get("setupError"):
         lines.extend([
             "",
@@ -2515,11 +3061,22 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
                 f"| {m.get('teamReliefEvents', 0)} | {m.get('allyGiftEvents', 0)} |"
             )
 
+    is_linux_wine_audit = audit.get("platform") == "linux-wine"
+    hkcu_section = audit.get("hkcu", {})
+    hkcu_clean_cell = (
+        "skipped (linux-wine)"
+        if hkcu_section.get("skipped")
+        else ("yes" if hkcu_section.get("clean") else "no")
+    )
+    audit_header = (
+        f"Overall host audit: **`{'PASS' if audit.get('passed') else 'FAIL'}`**"
+        + (" (`platform: linux-wine`)" if is_linux_wine_audit else "")
+    )
     lines.extend([
         "",
         "## Pre/Post Host Cleanliness Audit",
         "",
-        f"Overall host audit: **`{'PASS' if audit.get('passed') else 'FAIL'}`**",
+        audit_header,
         "",
         "| Surface | Clean | Changes / Residuals |",
         "| --- | --- | ---: |",
@@ -2529,28 +3086,42 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
         f"| {audit.get('localLow', {}).get('changeCount', 0)} |",
         f"| `CrusaderCaptain` | {'yes' if audit.get('crusaderCaptain', {}).get('clean') else 'no'} "
         f"| {audit.get('crusaderCaptain', {}).get('changeCount', 0)} |",
-        f"| `HKCU` (`Software\\Firefly Studios`) | {'yes' if audit.get('hkcu', {}).get('clean') else 'no'} "
-        f"| {audit.get('hkcu', {}).get('changeCount', 0)} |",
-        f"| Residual Processes | {'yes' if audit.get('processes', {}).get('clean') else 'no'} "
-        f"| {audit.get('processes', {}).get('residualCount', 0)} |",
     ])
-    for surface_key, surface_label in (
+    if "tempDir" in audit:
+        lines.append(
+            f"| Temp Dir | {'yes' if audit.get('tempDir', {}).get('clean') else 'no'} "
+            f"| {audit.get('tempDir', {}).get('changeCount', 0)} |"
+        )
+    proc_section = audit.get("processes", {})
+    proc_issue_count = proc_section.get("strayCount", proc_section.get("residualCount", 0))
+    lines.extend([
+        f"| `HKCU` (`Software\\Firefly Studios`) | {hkcu_clean_cell} "
+        f"| {hkcu_section.get('changeCount', 0)} |",
+        f"| Residual Processes | {'yes' if proc_section.get('clean') else 'no'} "
+        f"| {proc_issue_count} |",
+    ])
+    audit_surfaces = [
         ("gameInstall", "Game Install (`F:`)"),
         ("localLow", "`LocalLow`"),
         ("crusaderCaptain", "`CrusaderCaptain`"),
-        ("hkcu", "`HKCU`"),
-    ):
+    ]
+    if "tempDir" in audit:
+        audit_surfaces.append(("tempDir", "Temp Dir"))
+    audit_surfaces.append(("hkcu", "`HKCU`"))
+    for surface_key, surface_label in audit_surfaces:
         section = audit.get(surface_key, {})
         if not section.get("clean", True):
             for change_kind in ("added", "modified", "removed"):
                 items = section.get(change_kind) or []
                 if items:
                     lines.append(f"- {surface_label} {change_kind}: " + ", ".join(f"`{item}`" for item in items[:5]))
-    residual_procs = audit.get("processes", {}).get("residual") or []
-    if residual_procs:
+    residual_procs = proc_section.get("residual") or []
+    stray_procs = proc_section.get("stray") or []
+    reported_procs = stray_procs if (is_linux_wine_audit and stray_procs) else residual_procs
+    if reported_procs:
         lines.append(
             "- Residual processes: "
-            + ", ".join(f"`{p.get('name')}` (PID {p.get('pid')})" for p in residual_procs[:10])
+            + ", ".join(f"`{p.get('name')}` (PID {p.get('pid')})" for p in reported_procs[:10])
         )
 
     comparison = summary.get("comparison")
@@ -2615,10 +3186,10 @@ def _loads_strict_json(raw_text: str) -> Any:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    target = Path(path)
+    target = _HOST_PATH(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
+    tmp_path = _HOST_PATH(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
@@ -2640,7 +3211,7 @@ def _file_sha256_short(path: Optional[Path]) -> Optional[str]:
     if path is None:
         return None
     try:
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+        return hashlib.sha256(_HOST_PATH(path).read_bytes()).hexdigest()[:16]
     except OSError:
         return None
 
@@ -2703,6 +3274,10 @@ def run_suite(
     lords_root: Optional[Path] = None,
     lockstep: bool = False,
     dry_run: bool = False,
+    build_only: bool = False,
+    prebuilt_runner: Optional[Path] = None,
+    runner_sha256: Optional[str] = None,
+    wineprefix_template: Optional[Path] = None,
     publish_replays: bool = False,
     publish_replays_dir: Optional[Path] = None,
     compare_path: Optional[Path] = None,
@@ -2716,13 +3291,67 @@ def run_suite(
     auditor: Optional[HostAuditor] = None,
     replay_html_fn: Callable[..., Path] = write_replay_html,
     replay_publish_fn: Callable[..., Path] = publish_replay_file,
+    cpu_cores: Optional[int] = None,
 ) -> dict[str, Any]:
     """Validate, schedule, execute, audit, and score a multi-scenario benchmark suite."""
     if timeout < 1:
         raise ValueError(f"--timeout must be positive, got {timeout}.")
+    if runner_sha256 is not None and prebuilt_runner is None:
+        raise PrebuiltRunnerError("--runner-sha256 requires --prebuilt-runner.")
+    if build_only and dry_run:
+        raise ValueError("--build-only cannot be combined with --dry-run.")
+    if build_only and prebuilt_runner is not None:
+        raise ValueError("--build-only cannot be combined with --prebuilt-runner.")
 
-    resolved_game = Path(game).resolve() if game is not None else find_game().resolve()
-    resolved_profile = Path(profile).resolve() if profile is not None else default_profile().resolve()
+    prebuilt_verified = (
+        _read_verified_prebuilt_runner(prebuilt_runner, runner_sha256)
+        if prebuilt_runner is not None
+        else None
+    )
+    prebuilt_sha256 = prebuilt_verified[2] if prebuilt_verified is not None else None
+
+    if (
+        os.name != "nt"
+        and not dry_run
+        and not build_only
+        and prebuilt_verified is None
+        and compiler_fn is None
+    ):
+        raise PrebuiltRunnerError(
+            "POSIX/Wine execution requires --prebuilt-runner <BenchmarkMatch.exe> compiled on Windows."
+        )
+
+    resolved_game = _expand_path(game).resolve() if game is not None else find_game().resolve()
+    resolved_profile = _expand_path(profile).resolve() if profile is not None else default_profile().resolve()
+
+    if build_only:
+        resolved_work = validate_work_dir(
+            work_dir,
+            game=resolved_game,
+            profile=resolved_profile,
+        )
+        data_dir = verify_engine_fn(resolved_game)
+        resolved_work.mkdir(parents=True, exist_ok=True)
+        build_stage = resolve_contained_path(resolved_work, "build", require_d=True)
+        build_stage.mkdir(parents=True, exist_ok=True)
+        build_slot = headless.Slot(build_stage, replays=False)
+        compile_impl = compiler_fn or compile_benchmark_runner
+        runner_exe = headless.on_d(compile_impl(data_dir, build_stage, slot=build_slot, lockstep=lockstep))
+        built_sha256 = compute_file_sha256(runner_exe)
+        build_summary: dict[str, Any] = {
+            "schemaVersion": SUITE_SCHEMA_VERSION,
+            "generatedAt": _utc_now_iso(),
+            "passed": True,
+            "buildOnly": True,
+            "lockstep": lockstep,
+            "workDir": str(resolved_work),
+            "gameDir": str(resolved_game),
+            "runnerPath": str(runner_exe),
+            "runnerSha256": built_sha256,
+        }
+        manifest_out = resolve_contained_path(resolved_work, "build-manifest.json", require_d=True)
+        _atomic_write_json(manifest_out, build_summary)
+        return build_summary
 
     all_scenarios = tuple(scenarios) if scenarios is not None else CANONICAL_SCENARIOS
     selected = filter_scenarios(all_scenarios, scenario_filters)
@@ -2771,7 +3400,7 @@ def run_suite(
 
     replay_target_dir: Optional[Path] = None
     if publish_replays or publish_replays_dir is not None:
-        raw_replay_dir = Path(publish_replays_dir) if publish_replays_dir is not None else default_publish_replays_dir()
+        raw_replay_dir = _expand_path(publish_replays_dir) if publish_replays_dir is not None else default_publish_replays_dir()
         replay_target_dir = validate_publish_replays_dir(
             raw_replay_dir,
             game=resolved_game,
@@ -2780,12 +3409,18 @@ def run_suite(
             extra_protected=extra_protected,
         )
 
+    has_multi_frontier = any(
+        sum(1 for seat in res.seats if seat.kind == "frontier") >= 2 or res.spec.mode == "2v2"
+        for res in resolved_scenarios
+    )
     avail_ram = int(available_ram_fn())
     slot_plan = compute_slot_plan(
         requested_slots,
         avail_ram,
         len(resolved_scenarios),
         enforce_ram_floor=not dry_run,
+        cpu_cores=cpu_cores,
+        has_multi_frontier=has_multi_frontier,
     )
 
     pre_audit = host_auditor.capture()
@@ -2827,9 +3462,16 @@ def run_suite(
 
             build_stage = resolve_contained_path(run_root, "build", require_d=True)
             build_stage.mkdir(parents=True, exist_ok=False)
-            build_slot = headless.Slot(build_stage, replays=False)
-            compile_impl = compiler_fn or compile_benchmark_runner
-            runner_exe = headless.on_d(compile_impl(data_dir, build_stage, slot=build_slot, lockstep=lockstep))
+            if prebuilt_verified is not None:
+                runner_exe, _staged_sha = stage_prebuilt_runner(
+                    prebuilt_verified[0],
+                    build_stage,
+                    verified_payload=prebuilt_verified,
+                )
+            else:
+                build_slot = headless.Slot(build_stage, replays=False)
+                compile_impl = compiler_fn or compile_benchmark_runner
+                runner_exe = headless.on_d(compile_impl(data_dir, build_stage, slot=build_slot, lockstep=lockstep))
 
             if publish_replays:
                 assert replay_target_dir is not None
@@ -2838,6 +3480,22 @@ def run_suite(
 
             worker_impl = worker_runner_fn or run_scenario_worker
 
+            effective_wineprefix_template: Optional[Path] = None
+            if os.name != "nt" and worker_impl is run_scenario_worker:
+                raw_template = (
+                    os.fspath(wineprefix_template).strip()
+                    if wineprefix_template is not None
+                    else (
+                        os.environ.get("CRUSADER_WINEPREFIX_TEMPLATE", "").strip()
+                        or os.environ.get("WINEPREFIX", "").strip()
+                    )
+                )
+                if raw_template:
+                    effective_wineprefix_template = _HOST_PATH(headless.verify_wine_prefix(raw_template))
+                else:
+                    boot_template = resolve_contained_path(run_root, "wineprefix-template", require_d=True)
+                    effective_wineprefix_template = headless.prepare_wine_prefix(boot_template)
+
             def _execute_one(res: ResolvedScenario) -> tuple[str, dict[str, Any], Optional[Path]]:
                 rec = _scenario_base_record(res, lockstep=lockstep)
                 pub_path: Optional[Path] = None
@@ -2845,15 +3503,27 @@ def run_suite(
                 default_log = scenarios_root / res.spec.id / "runner.log"
                 try:
                     default_log = resolve_contained_path(scenarios_root, res.spec.id, "runner.log", require_d=True)
-                    exit_code, raw_report_path, raw_log_path, elapsed = worker_impl(
-                        res,
-                        work_root=run_root,
-                        data_dir=data_dir,
-                        runner_exe=runner_exe,
-                        lockstep=lockstep,
-                        record_replay=publish_replays,
-                        timeout=timeout,
-                    )
+                    if worker_impl is run_scenario_worker:
+                        exit_code, raw_report_path, raw_log_path, elapsed = run_scenario_worker(
+                            res,
+                            work_root=run_root,
+                            data_dir=data_dir,
+                            runner_exe=runner_exe,
+                            lockstep=lockstep,
+                            record_replay=publish_replays,
+                            timeout=timeout,
+                            wineprefix_template=effective_wineprefix_template,
+                        )
+                    else:
+                        exit_code, raw_report_path, raw_log_path, elapsed = worker_impl(
+                            res,
+                            work_root=run_root,
+                            data_dir=data_dir,
+                            runner_exe=runner_exe,
+                            lockstep=lockstep,
+                            record_replay=publish_replays,
+                            timeout=timeout,
+                        )
                     report_path = _assert_contained_path(raw_report_path, run_root, label="report path", require_d=True)
                     log_path = _assert_contained_path(raw_log_path, run_root, label="log path", require_d=True)
                     rec["exitCode"] = exit_code
@@ -2975,6 +3645,7 @@ def run_suite(
         host_audit=audit_report,
         run_dir=run_root,
         setup_error=setup_error,
+        prebuilt_runner_sha256=prebuilt_sha256,
     )
 
     comparison = (
@@ -2996,6 +3667,7 @@ def run_suite(
             comparison=comparison,
             run_dir=run_root,
             setup_error=setup_error,
+            prebuilt_runner_sha256=prebuilt_sha256,
         )
         if comparison is not None
         else preliminary
@@ -3013,6 +3685,692 @@ def run_suite(
 
 
 # ---------------------------------------------------------------------------
+# Remote Linux/Wine SSH Offload (MSI PC -> MSI GE72 / msip)
+# ---------------------------------------------------------------------------
+
+def validate_remote_host(host: str) -> str:
+    """Validate an SSH host alias or user@host without option injection or whitespace."""
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("--remote-host must be a non-empty SSH host alias or user@host.")
+    cleaned = host.strip()
+    if cleaned != host or cleaned.startswith("-") or not _REMOTE_HOST_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Unsafe --remote-host value {host!r}; use an SSH host alias or user@host without leading '-' or whitespace."
+        )
+    return cleaned
+
+
+def validate_remote_posix_path(path_text: str, *, label: str) -> str:
+    """Validate a remote POSIX path (~, ~/..., or /...) with no NUL, control chars, or '..' segments."""
+    if not isinstance(path_text, str) or not path_text.strip():
+        raise ValueError(f"{label} must be a non-empty remote POSIX path.")
+    cleaned = path_text.strip()
+    if cleaned != path_text or any(ord(ch) < 32 or ch == "\x7f" for ch in cleaned) or "\\" in cleaned:
+        raise ValueError(f"Invalid {label} {path_text!r}: must be a clean POSIX path.")
+    if not (cleaned == "~" or cleaned.startswith("~/") or cleaned.startswith("/")):
+        raise ValueError(f"{label} {path_text!r} must be an absolute POSIX path ('/...') or start with '~/'.")
+    tail = cleaned[2:] if cleaned.startswith("~/") else cleaned
+    parts = [p for p in tail.split("/") if p]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"{label} {path_text!r} must not contain '..' traversal segments.")
+    if cleaned == "~":
+        return "~"
+    if cleaned.startswith("~/"):
+        norm_tail = posixpath.normpath(tail).lstrip("/")
+        if norm_tail in ("", "."):
+            return "~"
+        return "~/" + norm_tail
+    return posixpath.normpath(cleaned)
+
+
+def validate_remote_python(python_cmd: str) -> str:
+    """Validate a remote Python interpreter executable name or POSIX path."""
+    if not isinstance(python_cmd, str) or not python_cmd.strip():
+        raise ValueError("--remote-python must be a non-empty executable name or path.")
+    cleaned = python_cmd.strip()
+    if cleaned != python_cmd or cleaned.startswith("-") or not _REMOTE_PYTHON_RE.fullmatch(cleaned):
+        raise ValueError(f"Unsafe --remote-python value {python_cmd!r}.")
+    return cleaned
+
+
+def _remote_shell_path_expr(path_text: str) -> str:
+    """Return a POSIX shell expression expanding leading ~/ safely while single-quoting the remainder."""
+    if path_text == "~":
+        return '"$HOME"'
+    if path_text.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(path_text[2:])
+    return shlex.quote(path_text)
+
+
+def _remote_scp_target(host: str, path_text: str) -> str:
+    """Format an scp remote target (mapping ~/rel to host:rel for OpenSSH SFTP and legacy scp compatibility)."""
+    if path_text == "~":
+        return f"{host}:."
+    if path_text.startswith("~/"):
+        return f"{host}:{path_text[2:]}"
+    return f"{host}:{path_text}"
+
+
+def scenario_spec_to_manifest_dict(
+    spec: ScenarioSpec,
+    *,
+    seed_override: Optional[int] = None,
+    ticks_override: Optional[int] = None,
+) -> dict[str, Any]:
+    """Serialize a ScenarioSpec to a load_manifest()-compatible JSON dictionary."""
+    seats_rows: list[dict[str, Any]] = []
+    for seat in spec.seats:
+        row: dict[str, Any] = {
+            "seat": seat.seat,
+            "team": seat.team,
+            "kind": seat.kind,
+            "name": seat.name,
+        }
+        if seat.castle_name is not None:
+            row["castle"] = seat.castle_name
+        if seat.lord_type is not None:
+            row["lord_type"] = seat.lord_type
+        seats_rows.append(row)
+    return {
+        "id": spec.id,
+        "title": spec.title,
+        "topology": spec.topology,
+        "mode": spec.mode,
+        "map": spec.map_name,
+        "seats": seats_rows,
+        "peace_minutes": spec.peace_minutes,
+        "ticks": spec.ticks if ticks_override is None else ticks_override,
+        "prebuilt": spec.prebuilt,
+        "war_chest": spec.war_chest,
+        "seed": spec.seed if seed_override is None else seed_override,
+        "team_rules": spec.team_rules,
+        "description": spec.description,
+    }
+
+
+def collect_offload_bundle_entries(
+    scenarios: Sequence[ScenarioSpec],
+    *,
+    lords_root: Optional[Path] = None,
+    include_replay_template: bool = True,
+) -> list[tuple[str, Path]]:
+    """Collect the minimal Python suite bundle and CustomLords assets needed by remote scenarios."""
+    code_root = ROOT if (ROOT / "Tools/benchmark_suite.py").is_file() else SCRIPT.parents[1]
+    core_rel_paths = [
+        "Tools/benchmark_suite.py",
+        "Shared/game.py",
+        "Shared/headless.py",
+        "Shared/catalog.py",
+    ]
+    if include_replay_template:
+        core_rel_paths.append("Mods/PlayerSkirmish/replay.html")
+
+    entries: dict[str, Path] = {}
+    for rel in core_rel_paths:
+        src = (code_root / rel).resolve()
+        if not src.is_file():
+            raise RemoteOffloadError(f"Required offload bundle file missing: {src}")
+        entries[rel] = src
+
+    primary_lords = (
+        _expand_path(lords_root).resolve()
+        if lords_root is not None
+        else ((ROOT / "CustomLords").resolve() if (ROOT / "CustomLords").is_dir() else (code_root / "CustomLords").resolve())
+    )
+    lord_index, lord_errors = _discover_lord_index([primary_lords])
+    if lord_errors:
+        raise ManifestValidationError(lord_errors)
+
+    missing_errors: list[str] = []
+    for spec in scenarios:
+        for seat in spec.seats:
+            if seat.kind not in ("frontier", "custom"):
+                continue
+            lord_files = lord_index.get(seat.name.casefold())
+            if lord_files is None:
+                missing_errors.append(
+                    f"{spec.id} seat {seat.seat}: missing lord asset '{seat.name}' under {primary_lords} for offload bundle."
+                )
+                continue
+            asset_paths = [lord_files.profile, *lord_files.castles]
+            for asset in asset_paths:
+                resolved_asset = asset.resolve()
+                try:
+                    rel_asset = resolved_asset.relative_to(primary_lords).as_posix()
+                except ValueError as exc:
+                    raise RemoteOffloadError(
+                        f"Lord asset {resolved_asset} is outside CustomLords root {primary_lords}."
+                    ) from exc
+                entries["CustomLords/" + rel_asset] = resolved_asset
+
+    if missing_errors:
+        raise ManifestValidationError(missing_errors)
+
+    return sorted(entries.items(), key=lambda item: item[0])
+
+
+def create_offload_bundle_archive(
+    dest_tar: Path,
+    scenarios: Sequence[ScenarioSpec],
+    *,
+    lords_root: Optional[Path] = None,
+    include_replay_template: bool = True,
+    seed_override: Optional[int] = None,
+    ticks_override: Optional[int] = None,
+) -> list[str]:
+    """Create a deterministic tar.gz containing the minimal Python suite, lord inputs, and manifest.json."""
+    entries = collect_offload_bundle_entries(
+        scenarios,
+        lords_root=lords_root,
+        include_replay_template=include_replay_template,
+    )
+    manifest_payload = {
+        "scenarios": [
+            scenario_spec_to_manifest_dict(
+                spec,
+                seed_override=seed_override,
+                ticks_override=ticks_override,
+            )
+            for spec in scenarios
+        ]
+    }
+    manifest_bytes = (json.dumps(manifest_payload, indent=2, sort_keys=False, allow_nan=False) + "\n").encode("utf-8")
+
+    target = Path(dest_tar)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    members: list[str] = []
+    try:
+        os.close(fd)
+        with tarfile.open(tmp_path, "w:gz") as archive:
+            manifest_info = tarfile.TarInfo(name="manifest.json")
+            manifest_info.size = len(manifest_bytes)
+            manifest_info.mode = 0o644
+            manifest_info.mtime = 0
+            archive.addfile(manifest_info, fileobj=io.BytesIO(manifest_bytes))
+            members.append("manifest.json")
+
+            for arcname, src_path in entries:
+                raw_bytes = src_path.read_bytes()
+                info = tarfile.TarInfo(name=arcname)
+                info.size = len(raw_bytes)
+                info.mode = 0o644
+                info.mtime = 0
+                archive.addfile(info, fileobj=io.BytesIO(raw_bytes))
+                members.append(arcname)
+
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return members
+
+
+def build_remote_offload_commands(
+    *,
+    remote_host: str,
+    remote_data: str,
+    remote_work_root: str,
+    remote_run_dir: str,
+    local_runner: Path,
+    local_bundle: Path,
+    local_work_dir: Path,
+    runner_sha256: str,
+    requested_slots: Optional[int] = None,
+    lockstep: bool = False,
+    publish_replays: bool = False,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    remote_python: str = DEFAULT_REMOTE_PYTHON,
+    remote_wineprefix: Optional[str] = None,
+    ssh_bin: str = "ssh",
+    scp_bin: str = "scp",
+) -> dict[str, list[str]]:
+    """Construct strict, non-interactive ssh/scp argv commands for Linux/Wine benchmark offload."""
+    host = validate_remote_host(remote_host)
+    data_path = validate_remote_posix_path(remote_data, label="--remote-data")
+    work_root = validate_remote_posix_path(remote_work_root, label="--remote-work-root")
+    run_dir = validate_remote_posix_path(remote_run_dir, label="remote_run_dir")
+    py_cmd = validate_remote_python(remote_python)
+    wineprefix_path = (
+        validate_remote_posix_path(remote_wineprefix, label="--remote-wineprefix")
+        if remote_wineprefix is not None
+        else None
+    )
+
+    ssh_opts = [
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=15",
+    ]
+    remote_bundle_dir = posixpath.join(run_dir, "bundle")
+    remote_work_dir = posixpath.join(run_dir, "work")
+    remote_replays_dir = posixpath.join(run_dir, "replays")
+    remote_runner = posixpath.join(run_dir, "BenchmarkMatch.exe")
+    remote_bundle_tar = posixpath.join(run_dir, "offload-bundle.tar.gz")
+    remote_script = posixpath.join(remote_bundle_dir, "Tools/benchmark_suite.py")
+    remote_manifest = posixpath.join(remote_bundle_dir, "manifest.json")
+
+    mkdir_targets = [
+        _remote_shell_path_expr(remote_bundle_dir),
+        _remote_shell_path_expr(remote_work_dir),
+    ]
+    if publish_replays:
+        mkdir_targets.append(_remote_shell_path_expr(remote_replays_dir))
+    mkdir_shell = "mkdir -p " + " ".join(mkdir_targets)
+
+    env_prefix = [
+        f"CRUSADER_HEADLESS_ROOT={_remote_shell_path_expr(work_root)}",
+        "LC_ALL=C.UTF-8",
+    ]
+    if wineprefix_path is not None:
+        env_prefix.append(f"CRUSADER_WINEPREFIX_TEMPLATE={_remote_shell_path_expr(wineprefix_path)}")
+
+    remote_py_args = [
+        _remote_shell_path_expr(py_cmd),
+        "-B",
+        _remote_shell_path_expr(remote_script),
+        "--prebuilt-runner",
+        _remote_shell_path_expr(remote_runner),
+        "--runner-sha256",
+        shlex.quote(runner_sha256),
+        "--game",
+        _remote_shell_path_expr(data_path),
+        "--manifest",
+        _remote_shell_path_expr(remote_manifest),
+        "--work-dir",
+        _remote_shell_path_expr(remote_work_dir),
+        "--timeout",
+        str(int(timeout)),
+    ]
+    if requested_slots is not None:
+        remote_py_args.extend(["--slots", str(int(requested_slots))])
+    if lockstep:
+        remote_py_args.append("--lockstep")
+    if publish_replays:
+        remote_py_args.extend([
+            "--publish-replays",
+            "--publish-replays-dir",
+            _remote_shell_path_expr(remote_replays_dir),
+        ])
+
+    exec_shell = (
+        f"tar -xzf {_remote_shell_path_expr(remote_bundle_tar)} -C {_remote_shell_path_expr(remote_bundle_dir)}"
+        f" && {' '.join(env_prefix)} {' '.join(remote_py_args)}"
+    )
+
+    local_summary = Path(local_work_dir) / "suite-summary.json"
+    local_report = Path(local_work_dir) / "SuiteReport.md"
+
+    commands: dict[str, list[str]] = {
+        "mkdir": [ssh_bin, *ssh_opts, "--", host, mkdir_shell],
+        "upload": [
+            scp_bin, *ssh_opts, "--",
+            str(local_runner),
+            str(local_bundle),
+            _remote_scp_target(host, run_dir) + "/",
+        ],
+        "execute": [ssh_bin, *ssh_opts, "--", host, exec_shell],
+        "downloadSummary": [
+            scp_bin, *ssh_opts, "--",
+            _remote_scp_target(host, posixpath.join(remote_work_dir, "suite-summary.json")),
+            str(local_summary),
+        ],
+        "downloadReport": [
+            scp_bin, *ssh_opts, "--",
+            _remote_scp_target(host, posixpath.join(remote_work_dir, "SuiteReport.md")),
+            str(local_report),
+        ],
+    }
+    if publish_replays:
+        commands["downloadReplays"] = [
+            scp_bin, "-r", *ssh_opts, "--",
+            _remote_scp_target(host, remote_replays_dir),
+            str(Path(local_work_dir)),
+        ]
+    return commands
+
+
+def verify_remote_summary(
+    summary: Mapping[str, Any],
+    *,
+    expected_scenario_ids: Sequence[str],
+) -> list[str]:
+    """Verify a pulled remote suite-summary.json passed with seedVerified=True on all scenarios."""
+    violations: list[str] = []
+    if not isinstance(summary, Mapping):
+        return ["Remote suite-summary.json is not a JSON object."]
+    if summary.get("dryRun") is True:
+        violations.append("Remote summary reports dryRun=True instead of an executed suite.")
+    if summary.get("passed") is not True:
+        violations.append(f"Remote summary passed={summary.get('passed')!r} (expected True).")
+    host_audit = summary.get("hostAudit")
+    if not isinstance(host_audit, Mapping) or host_audit.get("passed") is not True:
+        violations.append("Remote hostAudit did not pass.")
+
+    raw_scenarios = summary.get("scenarios")
+    if not isinstance(raw_scenarios, list):
+        violations.append("Remote summary is missing 'scenarios' list.")
+        return violations
+
+    by_id = {
+        str(row["id"]): row
+        for row in raw_scenarios
+        if isinstance(row, Mapping) and isinstance(row.get("id"), str)
+    }
+    for sid in expected_scenario_ids:
+        row = by_id.get(sid)
+        if row is None:
+            violations.append(f"Scenario '{sid}' missing from remote suite-summary.json.")
+            continue
+        if row.get("status") != "completed":
+            violations.append(f"Scenario '{sid}' status={row.get('status')!r} (expected 'completed').")
+        if row.get("seedVerified") is not True:
+            violations.append(f"Scenario '{sid}' seedVerified={row.get('seedVerified')!r} (expected True).")
+    return violations
+
+
+def _default_offload_command_runner(
+    argv: Sequence[str],
+    *,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(argv),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=NO_WINDOW,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _default_offload_work_dir(stamp: str, nonce: str) -> Path:
+    if os.name == "nt" and Path("D:/").is_dir():
+        return Path(r"D:\tmp") / f"benchmark-offload-{stamp}-{nonce}"
+    return Path(headless.scratch()) / f"benchmark-offload-{stamp}-{nonce}"
+
+
+def render_remote_offload_dry_run_markdown(plan: Mapping[str, Any]) -> str:
+    """Render a concise Markdown plan for --remote-host --dry-run."""
+    lines = [
+        "# Frontier Lords Remote SSH Offload Plan (`DRY RUN`)",
+        "",
+        f"- **Generated (UTC):** `{plan.get('generatedAt', '')}`",
+        f"- **Status:** `{'PASS' if plan.get('passed') else 'FAIL'}` (`DRY RUN`)",
+        f"- **Remote Host:** `{plan.get('remoteHost', '')}`",
+        f"- **Remote Data:** `{plan.get('remoteData', '')}`",
+        f"- **Remote Run Dir:** `{plan.get('remoteRunDir', '')}`",
+        f"- **Local Work Dir:** `{plan.get('localWorkDir', '')}`",
+        f"- **Runner SHA-256:** `{plan.get('runnerSha256', '')}`",
+        f"- **Scenarios:** {', '.join(f'`{s}`' for s in plan.get('scenarioIds', []))}",
+        f"- **Bundle Files:** `{len(plan.get('bundleFiles', []))}` files",
+        "",
+        "## Planned SSH / SCP Commands",
+        "",
+    ]
+    for step_name, argv in (plan.get("commands") or {}).items():
+        lines.append(f"- **`{step_name}`:** `{subprocess.list2cmdline(argv) if os.name == 'nt' else ' '.join(shlex.quote(a) for a in argv)}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_remote_offload(
+    *,
+    remote_host: str,
+    remote_data: str = DEFAULT_REMOTE_DATA,
+    remote_work_root: str = DEFAULT_REMOTE_WORK_ROOT,
+    remote_python: str = DEFAULT_REMOTE_PYTHON,
+    remote_wineprefix: Optional[str] = None,
+    ssh_bin: str = "ssh",
+    scp_bin: str = "scp",
+    scenarios: Optional[Sequence[ScenarioSpec]] = None,
+    scenario_filters: Optional[Sequence[str]] = None,
+    requested_slots: Optional[int] = None,
+    work_dir: Optional[Path] = None,
+    game: Optional[Path] = None,
+    lords_root: Optional[Path] = None,
+    lockstep: bool = False,
+    dry_run: bool = False,
+    prebuilt_runner: Optional[Path] = None,
+    runner_sha256: Optional[str] = None,
+    publish_replays: bool = False,
+    compare_path: Optional[Path] = None,
+    seed_override: Optional[int] = None,
+    ticks_override: Optional[int] = None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    verify_engine_fn: Callable[[Path], Path] = verify_native_engine,
+    compiler_fn: Optional[Callable[..., Path]] = None,
+    command_runner_fn: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
+) -> dict[str, Any]:
+    """Build locally, scp runner + minimal suite bundle to Linux/Wine host, execute via ssh, and pull back results."""
+    if timeout < 1:
+        raise ValueError(f"--timeout must be positive, got {timeout}.")
+    if requested_slots is not None and (type(requested_slots) is not int or not 1 <= requested_slots <= MAX_SLOTS):
+        raise ValueError(f"--slots must be an integer between 1 and {MAX_SLOTS}, got {requested_slots!r}.")
+    if runner_sha256 is not None and prebuilt_runner is None:
+        raise PrebuiltRunnerError("--runner-sha256 requires --prebuilt-runner.")
+
+    host = validate_remote_host(remote_host)
+    norm_remote_data = validate_remote_posix_path(remote_data, label="--remote-data")
+    norm_remote_root = validate_remote_posix_path(remote_work_root, label="--remote-work-root")
+    norm_remote_py = validate_remote_python(remote_python)
+    norm_remote_prefix = (
+        validate_remote_posix_path(remote_wineprefix, label="--remote-wineprefix")
+        if remote_wineprefix is not None
+        else None
+    )
+
+    prebuilt_verified = (
+        _read_verified_prebuilt_runner(prebuilt_runner, runner_sha256)
+        if prebuilt_runner is not None
+        else None
+    )
+    baseline_summary = load_baseline_summary(compare_path) if compare_path is not None else None
+
+    all_scenarios = tuple(scenarios) if scenarios is not None else CANONICAL_SCENARIOS
+    selected = filter_scenarios(all_scenarios, scenario_filters)
+    if not selected:
+        raise ManifestValidationError(["At least one scenario must be selected for remote offload."])
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    nonce = uuid.uuid4().hex[:8]
+    raw_local_work = work_dir if work_dir is not None else _default_offload_work_dir(stamp, nonce)
+    resolved_game = _expand_path(game).resolve() if game is not None else (find_game().resolve() if prebuilt_verified is None and not dry_run else None)
+    local_work = validate_work_dir(raw_local_work, game=resolved_game)
+
+    offload_id = f"offload-{stamp}-{nonce}"
+    remote_run_dir = posixpath.join(norm_remote_root.rstrip("/"), offload_id)
+
+    bundle_entries = collect_offload_bundle_entries(
+        selected,
+        lords_root=lords_root,
+        include_replay_template=publish_replays,
+    )
+    bundle_members = ["manifest.json", *(arcname for arcname, _src in bundle_entries)]
+
+    if dry_run:
+        stage_preview = resolve_contained_path(local_work, "stage", require_d=True)
+        preview_runner = (
+            prebuilt_verified[0]
+            if prebuilt_verified is not None
+            else resolve_contained_path(stage_preview, "BenchmarkMatch.exe", require_d=True)
+        )
+        preview_bundle = resolve_contained_path(stage_preview, "offload-bundle.tar.gz", require_d=True)
+        preview_sha = prebuilt_verified[2] if prebuilt_verified is not None else "<computed-after-local-build>"
+        commands = build_remote_offload_commands(
+            remote_host=host,
+            remote_data=norm_remote_data,
+            remote_work_root=norm_remote_root,
+            remote_run_dir=remote_run_dir,
+            local_runner=preview_runner,
+            local_bundle=preview_bundle,
+            local_work_dir=local_work,
+            runner_sha256=preview_sha,
+            requested_slots=requested_slots,
+            lockstep=lockstep,
+            publish_replays=publish_replays,
+            timeout=timeout,
+            remote_python=norm_remote_py,
+            remote_wineprefix=norm_remote_prefix,
+            ssh_bin=ssh_bin,
+            scp_bin=scp_bin,
+        )
+        plan: dict[str, Any] = {
+            "schemaVersion": SUITE_SCHEMA_VERSION,
+            "generatedAt": _utc_now_iso(),
+            "passed": True,
+            "dryRun": True,
+            "mode": "remote-offload",
+            "remoteHost": host,
+            "remoteData": norm_remote_data,
+            "remoteWorkRoot": norm_remote_root,
+            "remoteRunDir": remote_run_dir,
+            "localWorkDir": str(local_work),
+            "runnerSource": "prebuilt" if prebuilt_verified is not None else "local-compile",
+            "runnerPath": str(preview_runner),
+            "runnerSha256": preview_sha,
+            "lockstep": lockstep,
+            "publishReplays": publish_replays,
+            "requestedSlots": requested_slots,
+            "scenarioIds": [s.id for s in selected],
+            "bundleFiles": bundle_members,
+            "commands": commands,
+        }
+        if work_dir is not None:
+            local_work.mkdir(parents=True, exist_ok=True)
+            plan_out = resolve_contained_path(local_work, "offload-plan.json", require_d=True)
+            _atomic_write_json(plan_out, plan)
+        return plan
+
+    local_work.mkdir(parents=True, exist_ok=True)
+    local_stage = resolve_contained_path(local_work, "stage", require_d=True)
+    local_stage.mkdir(parents=True, exist_ok=True)
+
+    if prebuilt_verified is not None:
+        local_runner, actual_sha256 = stage_prebuilt_runner(
+            prebuilt_verified[0],
+            local_stage,
+            verified_payload=prebuilt_verified,
+        )
+    else:
+        assert resolved_game is not None
+        data_dir = verify_engine_fn(resolved_game)
+        build_slot = headless.Slot(local_stage, replays=False)
+        compile_impl = compiler_fn or compile_benchmark_runner
+        local_runner = headless.on_d(compile_impl(data_dir, local_stage, slot=build_slot, lockstep=lockstep))
+        actual_sha256 = compute_file_sha256(local_runner)
+
+    local_bundle = resolve_contained_path(local_stage, "offload-bundle.tar.gz", require_d=True)
+    create_offload_bundle_archive(
+        local_bundle,
+        selected,
+        lords_root=lords_root,
+        include_replay_template=publish_replays,
+        seed_override=seed_override,
+        ticks_override=ticks_override,
+    )
+
+    commands = build_remote_offload_commands(
+        remote_host=host,
+        remote_data=norm_remote_data,
+        remote_work_root=norm_remote_root,
+        remote_run_dir=remote_run_dir,
+        local_runner=local_runner,
+        local_bundle=local_bundle,
+        local_work_dir=local_work,
+        runner_sha256=actual_sha256,
+        requested_slots=requested_slots,
+        lockstep=lockstep,
+        publish_replays=publish_replays,
+        timeout=timeout,
+        remote_python=norm_remote_py,
+        remote_wineprefix=norm_remote_prefix,
+        ssh_bin=ssh_bin,
+        scp_bin=scp_bin,
+    )
+
+    runner = command_runner_fn or _default_offload_command_runner
+
+    def _run_step(step_key: str, step_timeout: int, *, required: bool = True) -> subprocess.CompletedProcess[str]:
+        res = runner(commands[step_key], timeout=step_timeout)
+        if required and res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RemoteOffloadError(
+                f"Remote offload step '{step_key}' on {host} failed (exit {res.returncode})"
+                + (f": {detail}" if detail else ".")
+            )
+        return res
+
+    _run_step("mkdir", 60)
+    _run_step("upload", 180)
+    exec_timeout = max(timeout * len(selected) + 180, timeout + 180)
+    exec_res = _run_step("execute", exec_timeout, required=False)
+    if exec_res.returncode != 0:
+        # Best-effort diagnostic retrieval before failing closed.
+        try:
+            _run_step("downloadSummary", 60, required=False)
+            _run_step("downloadReport", 60, required=False)
+        except Exception:
+            pass
+        detail = (exec_res.stderr or exec_res.stdout or "").strip()
+        raise RemoteOffloadError(
+            f"Remote benchmark offload on {host} exited with code {exec_res.returncode}"
+            + (f": {detail}" if detail else ".")
+        )
+
+    _run_step("downloadSummary", 120)
+    _run_step("downloadReport", 120, required=False)
+
+    pulled_replays_dir: Optional[Path] = None
+    if publish_replays:
+        _run_step("downloadReplays", 300)
+        pulled_replays_dir = resolve_contained_path(local_work, "replays", require_d=True)
+
+    local_summary_path = resolve_contained_path(local_work, "suite-summary.json", require_d=True)
+    if not local_summary_path.is_file():
+        raise RemoteOffloadError(f"Expected pulled suite-summary.json missing at {local_summary_path}.")
+
+    try:
+        summary = _loads_strict_json(local_summary_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise RemoteOffloadError(f"Failed reading pulled remote suite-summary.json: {exc}") from exc
+
+    violations = verify_remote_summary(summary, expected_scenario_ids=[s.id for s in selected])
+    if violations:
+        raise RemoteOffloadError(
+            f"Remote benchmark offload on {host} failed verification: " + "; ".join(violations)
+        )
+
+    if baseline_summary is not None:
+        summary["comparison"] = compare_suite_summaries(
+            summary,
+            baseline_summary,
+            baseline_label=str(compare_path),
+        )
+
+    summary["remoteOffload"] = {
+        "host": host,
+        "remoteData": norm_remote_data,
+        "remoteWorkRoot": norm_remote_root,
+        "remoteRunDir": remote_run_dir,
+        "runnerSha256": actual_sha256,
+        "localWorkDir": str(local_work),
+        "replaysDir": str(pulled_replays_dir) if pulled_replays_dir is not None else None,
+    }
+
+    local_report_path = resolve_contained_path(local_work, "SuiteReport.md", require_d=True)
+    _atomic_write_json(local_summary_path, summary)
+    _atomic_write_text(local_report_path, render_suite_report_markdown(summary))
+    return summary
+
+
+# ---------------------------------------------------------------------------
 # CLI Entry Point
 # ---------------------------------------------------------------------------
 
@@ -3022,7 +4380,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--slots",
         type=int,
         default=None,
-        help="Concurrent headless slots (1..4; defaults to adaptive up to 4 respecting 2.5 GiB RAM floor).",
+        help="Concurrent headless slots (1..4; defaults to adaptive up to 4 on Windows or safe CPU/RAM caps on Linux).",
     )
     parser.add_argument(
         "--scenarios",
@@ -3032,21 +4390,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--work-dir",
-        type=Path,
+        type=_HOST_PATH,
         default=None,
-        help="Scratch and scorecard output directory (must be on D:).",
+        help="Scratch and scorecard output directory (must be on D: on Windows or inside headless root on POSIX).",
     )
     parser.add_argument(
         "--manifest",
-        type=Path,
+        type=_HOST_PATH,
         default=None,
         help="Optional custom scenario manifest JSON overriding the canonical 6-scenario suite.",
     )
     parser.add_argument(
         "--game",
-        type=Path,
+        type=_HOST_PATH,
         default=None,
-        help="Stronghold Crusader DE installation directory (auto-detected by default).",
+        help="Stronghold Crusader DE installation or Linux Data directory (auto-detected by default).",
     )
     parser.add_argument(
         "--lockstep",
@@ -3056,7 +4414,30 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate manifest, assets, D: guardrails, RAM slots, and pre/post host audit without running matches.",
+        help="Validate manifest, assets, guardrails, RAM/CPU slots, and host audit (or remote offload plan) without running matches.",
+    )
+    parser.add_argument(
+        "--build-only",
+        action="store_true",
+        help="Compile BenchmarkMatch.exe locally on Windows, record its SHA-256, and exit without running scenarios.",
+    )
+    parser.add_argument(
+        "--prebuilt-runner",
+        type=_HOST_PATH,
+        default=None,
+        help="Path to a prebuilt BenchmarkMatch.exe (skips Windows csc.exe; required on POSIX/Wine hosts).",
+    )
+    parser.add_argument(
+        "--runner-sha256",
+        type=str,
+        default=None,
+        help="Expected 64-character SHA-256 hex digest for --prebuilt-runner (fails closed on mismatch).",
+    )
+    parser.add_argument(
+        "--wineprefix-template",
+        type=_HOST_PATH,
+        default=None,
+        help="POSIX template WINEPREFIX cloned per concurrent slot so Wine slots never share a wineserver.",
     )
     parser.add_argument(
         "--publish-replays",
@@ -3065,13 +4446,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--publish-replays-dir",
-        type=Path,
+        type=_HOST_PATH,
         default=None,
         help="Override target directory for --publish-replays (defaults to %%LOCALAPPDATA%%\\CrusaderCaptain\\Replays).",
     )
     parser.add_argument(
         "--compare",
-        type=Path,
+        type=_HOST_PATH,
         default=None,
         help="Prior suite-summary.json file to diff against in suite-summary.json and SuiteReport.md.",
     )
@@ -3093,6 +4474,36 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TIMEOUT_SECONDS,
         help=f"Per-scenario worker timeout in seconds (default {DEFAULT_TIMEOUT_SECONDS}).",
     )
+    parser.add_argument(
+        "--remote-host",
+        type=str,
+        default=None,
+        help="Offload execution to a Linux/Wine host over SSH (e.g. msip).",
+    )
+    parser.add_argument(
+        "--remote-data",
+        type=str,
+        default=DEFAULT_REMOTE_DATA,
+        help=f"Remote POSIX path to the Crusader DE Data directory (default {DEFAULT_REMOTE_DATA}).",
+    )
+    parser.add_argument(
+        "--remote-work-root",
+        type=str,
+        default=DEFAULT_REMOTE_WORK_ROOT,
+        help=f"Remote POSIX CRUSADER_HEADLESS_ROOT base directory (default {DEFAULT_REMOTE_WORK_ROOT}).",
+    )
+    parser.add_argument(
+        "--remote-python",
+        type=str,
+        default=DEFAULT_REMOTE_PYTHON,
+        help=f"Remote Python 3 interpreter command (default {DEFAULT_REMOTE_PYTHON}).",
+    )
+    parser.add_argument(
+        "--remote-wineprefix",
+        type=str,
+        default=None,
+        help="Optional remote POSIX template WINEPREFIX path passed to remote Linux/Wine slots.",
+    )
     return parser
 
 
@@ -3100,23 +4511,58 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.remote_host is not None and args.build_only:
+            raise ValueError("--build-only cannot be combined with --remote-host.")
         scenarios = load_manifest(args.manifest)
-        summary = run_suite(
-            scenarios=scenarios,
-            scenario_filters=args.scenarios,
-            requested_slots=args.slots,
-            work_dir=args.work_dir,
-            game=args.game,
-            lockstep=args.lockstep,
-            dry_run=args.dry_run,
-            publish_replays=args.publish_replays,
-            publish_replays_dir=args.publish_replays_dir,
-            compare_path=args.compare,
-            seed_override=args.seed,
-            ticks_override=args.ticks,
-            timeout=args.timeout,
-        )
-    except (BenchmarkSuiteError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        if args.remote_host is not None:
+            summary = run_remote_offload(
+                remote_host=args.remote_host,
+                remote_data=args.remote_data,
+                remote_work_root=args.remote_work_root,
+                remote_python=args.remote_python,
+                remote_wineprefix=args.remote_wineprefix,
+                scenarios=scenarios,
+                scenario_filters=args.scenarios,
+                requested_slots=args.slots,
+                work_dir=args.work_dir,
+                game=args.game,
+                lockstep=args.lockstep,
+                dry_run=args.dry_run,
+                prebuilt_runner=args.prebuilt_runner,
+                runner_sha256=args.runner_sha256,
+                publish_replays=args.publish_replays,
+                compare_path=args.compare,
+                seed_override=args.seed,
+                ticks_override=args.ticks,
+                timeout=args.timeout,
+            )
+            if args.dry_run:
+                emit_output(render_remote_offload_dry_run_markdown(summary), sys.stdout, flush=True)
+                return 0
+        else:
+            summary = run_suite(
+                scenarios=scenarios,
+                scenario_filters=args.scenarios,
+                requested_slots=args.slots,
+                work_dir=args.work_dir,
+                game=args.game,
+                lockstep=args.lockstep,
+                dry_run=args.dry_run,
+                build_only=args.build_only,
+                prebuilt_runner=args.prebuilt_runner,
+                runner_sha256=args.runner_sha256,
+                wineprefix_template=args.wineprefix_template,
+                publish_replays=args.publish_replays,
+                publish_replays_dir=args.publish_replays_dir,
+                compare_path=args.compare,
+                seed_override=args.seed,
+                ticks_override=args.ticks,
+                timeout=args.timeout,
+            )
+            if args.build_only:
+                emit_output(json.dumps(summary, indent=2) + "\n", sys.stdout, flush=True)
+                return 0
+    except (BenchmarkSuiteError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         emit_output(f"Benchmark suite error: {exc}", sys.stderr, end="\n", flush=True)
         return 2
 

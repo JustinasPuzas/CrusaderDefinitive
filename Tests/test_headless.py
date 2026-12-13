@@ -1532,3 +1532,158 @@ class PosixWineHeadlessTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "dosdevices/z:"):
                         slot.run(["/opt/Captain.exe"], timeout=5)
             popen.assert_not_called()
+
+    def test_play_prebuilt_exe_sha256_verification_pass_and_tamper_reject(self):
+        prebuilt = self.root / "Captain.exe"
+        prebuilt.write_bytes(b"MZ-prebuilt-captain-v1")
+        good_sha = hashlib.sha256(b"MZ-prebuilt-captain-v1").hexdigest()
+        wrong_sha = hashlib.sha256(b"MZ-tampered").hexdigest()
+
+        # Direct helper verification: pass (lowercase, uppercase+whitespace, and optional None).
+        self.assertEqual(play.verify_prebuilt_exe(prebuilt, good_sha), prebuilt.resolve())
+        self.assertEqual(play.verify_prebuilt_exe(prebuilt, "  " + good_sha.upper() + "\n"), prebuilt.resolve())
+        self.assertEqual(play.verify_prebuilt_exe(prebuilt), prebuilt.resolve())
+
+        # Tampered hash, malformed hash, and missing file fail closed.
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            play.verify_prebuilt_exe(prebuilt, wrong_sha)
+        for bad_hash in ("", "   ", "deadbeef", "g" * 64, good_sha + "0"):
+            with self.subTest(bad_hash=bad_hash), self.assertRaisesRegex(ValueError, "Invalid SHA-256"):
+                play.verify_prebuilt_exe(prebuilt, bad_hash)
+        with self.assertRaises(FileNotFoundError):
+            play.verify_prebuilt_exe(self.root / "missing-Captain.exe", good_sha)
+
+        # CLI --exe-sha256 without --prebuilt-exe fails closed with argparse error (exit 2).
+        with patch.object(sys, "argv", ["play", "--headless", "--exe-sha256", good_sha]), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as sys_err:
+            play.main()
+        self.assertEqual(sys_err.exception.code, 2)
+
+        # Set up fake direct Linux Data directory (no nested <GAME_NAME>_Data).
+        linux_data = self.root / "Data"
+        native = linux_data / "Plugins/x86_64/CrusaderDE.dll"
+        native.parent.mkdir(parents=True)
+        native.write_bytes(b"native-de-282")
+        (linux_data / "Managed").mkdir()
+        native_sha = hashlib.sha256(b"native-de-282").hexdigest()
+
+        # Tampered SHA-256 via CLI fails closed BEFORE touching Slot.run or temporary_slot.
+        with patch.object(play, "NATIVE_SHA256", native_sha), \
+                patch.object(headless, "temporary_slot") as temp_slot, \
+                patch.object(sys, "argv", [
+                    "play", "--headless", "--game", str(linux_data),
+                    "--prebuilt-exe", str(prebuilt), "--exe-sha256", wrong_sha,
+                ]):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                play.main()
+            temp_slot.assert_not_called()
+
+        # Valid --prebuilt-exe + --exe-sha256 on POSIX skips csc.exe/compile_captain completely.
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {
+                    "CRUSADER_HEADLESS_ROOT": str(self.headless_root),
+                    "WINEPREFIX": str(self.prefix),
+                }, clear=True), \
+                patch.object(play, "NATIVE_SHA256", native_sha), \
+                patch.object(play, "compile_captain", side_effect=AssertionError("must not compile")) as comp, \
+                patch.object(headless.Slot, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as slot_run, \
+                patch.object(sys, "argv", [
+                    "play", "--headless", "--build-only", "--game", str(linux_data),
+                    "--prebuilt-exe", str(prebuilt), "--exe-sha256", good_sha,
+                ]):
+            self.assertEqual(play.main(), 0)
+            comp.assert_not_called()
+            slot_run.assert_not_called()
+
+    def test_play_posix_wine_path_args_translation_and_windows_parity(self):
+        sample = dict(
+            data="/home/ubuntu/.local/share/crushader-verification/Data",
+            work="/home/ubuntu/.local/share/crushader-verification/headless/slot-1",
+            log="/home/ubuntu/.local/share/crushader-verification/headless/slot-1/match.json",
+            castle="/home/ubuntu/CustomLords/Iron Gate.aivjson",
+            lord="/home/ubuntu/CustomLords/The Iron Warden.lordjson",
+        )
+        with patch.object(play.os, "name", "posix"):
+            wine_args = play.translate_wine_path_args(**sample)
+            self.assertEqual(wine_args["data"], r"Z:\home\ubuntu\.local\share\crushader-verification\Data")
+            self.assertEqual(wine_args["work"], r"Z:\home\ubuntu\.local\share\crushader-verification\headless\slot-1")
+            self.assertEqual(wine_args["log"], r"Z:\home\ubuntu\.local\share\crushader-verification\headless\slot-1\match.json")
+            self.assertEqual(wine_args["castle"], r"Z:\home\ubuntu\CustomLords\Iron Gate.aivjson")
+            self.assertEqual(wine_args["lord"], r"Z:\home\ubuntu\CustomLords\The Iron Warden.lordjson")
+            self.assertEqual(play.translate_wine_path_args(data=None, log="")["log"], "")
+
+        win_sample = dict(
+            data=r"F:\SteamLibrary\Data",
+            work=r"D:\CrusaderHeadless\slot-1",
+            log=r"D:\CrusaderHeadless\slot-1\match.json",
+            castle=r"D:\CustomLords\Iron Gate.aivjson",
+            lord=r"D:\CustomLords\The Iron Warden.lordjson",
+        )
+        with patch.object(play.os, "name", "nt"):
+            nt_args = play.translate_wine_path_args(**win_sample)
+            self.assertEqual(nt_args, win_sample)
+
+        # Full play.main() flow under POSIX/Wine: verifies Z:\... command args, LC_ALL=C.UTF-8, and report output.
+        linux_data = self.root / "Data"
+        native = linux_data / "Plugins/x86_64/CrusaderDE.dll"
+        native.parent.mkdir(parents=True)
+        native.write_bytes(b"native-de-282")
+        (linux_data / "Managed").mkdir()
+        native_sha = hashlib.sha256(b"native-de-282").hexdigest()
+
+        prebuilt = self.root / "FrontierMatch.exe"
+        prebuilt.write_bytes(b"MZ-frontier-prebuilt")
+        prebuilt_sha = hashlib.sha256(b"MZ-frontier-prebuilt").hexdigest()
+        report_out = self.headless_root / "posix-report.json"
+
+        captured = {}
+        def fake_slot_run(slot, command, *, timeout, cwd=None, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
+            captured["command"] = list(command)
+            captured["env"] = dict(slot.env)
+            captured["work"] = slot.work
+            (slot.work / "match.json").write_text('{"tick": 100}\n', encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "ok\n", "")
+
+        with patch.object(headless.os, "name", "posix"), \
+                patch.dict(os.environ, {
+                    "CRUSADER_HEADLESS_ROOT": str(self.headless_root),
+                    "WINEPREFIX": str(self.prefix),
+                }, clear=True), \
+                patch.object(play, "NATIVE_SHA256", native_sha), \
+                patch.object(play, "compile_captain", side_effect=AssertionError("must not compile")), \
+                patch.object(headless.Slot, "run", fake_slot_run), \
+                patch.object(sys, "argv", [
+                    "play", "--lockstep", "--seed", "4321", "--game", str(linux_data),
+                    "--prebuilt-exe", str(prebuilt), "--exe-sha256", prebuilt_sha,
+                    "--report", str(report_out),
+                ]):
+            self.assertEqual(play.main(), 0)
+
+        self.assertTrue(captured["command"][0].endswith("FrontierMatch.exe"))
+        self.assertTrue(captured["command"][1].startswith("Z:\\") and "/" not in captured["command"][1])
+        self.assertTrue(captured["command"][2].startswith("Z:\\") and "/" not in captured["command"][2])
+        self.assertEqual(captured["command"][4], "4321")
+        self.assertTrue(captured["command"][5].startswith("Z:\\") and captured["command"][5].endswith(r"\match.json"))
+        self.assertEqual(captured["command"][-1], "True")
+        self.assertEqual(captured["env"]["LC_ALL"], "C.UTF-8")
+        self.assertEqual(report_out.read_text(encoding="utf-8"), '{"tick": 100}\n')
+
+        # Non-isolated run_match on POSIX wraps .exe with wineloader, WINEPREFIX, and LC_ALL=C.UTF-8.
+        fake_proc = self._fake_popen(pid=8888, returncode=0)
+        with patch.object(headless.os, "name", "posix"), \
+                patch.object(headless.os.path, "realpath", side_effect=self._realpath_for_prefix("/")), \
+                patch.object(headless.os.path, "isfile", return_value=False), \
+                patch.object(headless.os, "access", return_value=False), \
+                patch.object(headless.shutil, "which", side_effect=lambda n: "/usr/bin/wine64" if n == "wine64" else None), \
+                patch.object(headless.subprocess, "Popen", return_value=fake_proc) as popen:
+            rc = play.run_match(
+                [str(prebuilt), r"Z:\data", r"Z:\work"],
+                cwd=self.root,
+                env={"WINEPREFIX": str(self.prefix), "PATH": "/usr/bin"},
+                interactive=False,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(popen.call_args.args[0][:2], ["/usr/bin/wine64", str(prebuilt)])
+        self.assertEqual(popen.call_args.kwargs["env"]["LC_ALL"], "C.UTF-8")
+        self.assertEqual(popen.call_args.kwargs["env"]["WINEPREFIX"], str(self.prefix))
+        self.assertEqual(popen.call_args.kwargs["env"]["DISPLAY"], "")
