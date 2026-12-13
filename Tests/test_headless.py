@@ -293,6 +293,432 @@ sys.exit(3)
             self.assertTrue(build.call_args.kwargs["lockstep"])
         self.assertEqual(phases, ["match-1600-write", "match-1600-march", "match-1600-resume"])
 
+    @unittest.skipUnless(os.name == "nt", "Windows .NET Framework required")
+    def test_offline_begin_setup_and_match_forward_lockstep_init_mode(self):
+        fw = play.framework_dir()
+        if not (fw / "csc.exe").is_file():
+            self.skipTest("Missing compiler")
+        harness = self.root / "OfflineLockstepHarness.cs"
+        exe = self.root / "OfflineLockstepHarness.exe"
+        harness.write_text(r'''
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Crusader.Offline;
+
+public static unsafe class EngineInterface
+{
+    public struct PlayStateReturnData { public int game_time; }
+    public struct MultiplayerSetupData
+    {
+        public int advanced_skirmish_options, advopt_pre_build, advopt_enemy_hps;
+        public int starting_goods_level, fairness, peacetime, autosave, starting_gamespeed;
+        public int[] start_keep_location_order;
+    }
+    public struct LoadMapReturnData
+    {
+        public int mapSize, computer_register0, computer_register1, computer_register2, computer_register3;
+    }
+
+    public static readonly List<bool> InitSkirmishCalls = new List<bool>();
+    public static int PreInitEditorCalls;
+    public static int StartMultiplayerCalls;
+    public static int StartSyncedCalls;
+    public static int LastSeed;
+
+    public static void Reset()
+    {
+        InitSkirmishCalls.Clear();
+        PreInitEditorCalls = 0;
+        StartMultiplayerCalls = 0;
+        StartSyncedCalls = 0;
+        LastSeed = 0;
+    }
+
+    public static void sendPath(string assets, string autoSave, string work) {}
+    public static void DLL_PreInitMap_Editor(int size, int a, bool b, bool c, byte* info) { PreInitEditorCalls++; }
+    public static MultiplayerSetupData initMultiplayerGame(bool skirmish, byte[] restart)
+    {
+        if (restart == null || restart.Length != 0) throw new InvalidOperationException("Expected empty restart payload.");
+        InitSkirmishCalls.Add(skirmish);
+        return new MultiplayerSetupData { start_keep_location_order = new int[8] };
+    }
+    public static void setMultiplayerStartingData(MultiplayerSetupData setup) {}
+    public static void InitAIVLoading() {}
+    public static void RegisterMPPlayer(int seat, string name, int team, bool local, int steamId) {}
+    public static void DLL_SetMPRandSeed(int seed) { LastSeed = seed; }
+    public static void StartMultiplayerGame(bool b) { StartMultiplayerCalls++; }
+    public static void DLL_StartMultiplayerGameSynced() { StartSyncedCalls++; }
+    public static int DLL_LoadSaveGame(byte* p, int len, byte* info, bool map) { return 1; }
+    public static int DLL_RunTick(short* t, byte* r, bool a, int mx, int my, bool b, bool c, bool d, byte* s,
+        bool e, bool f, bool g, bool h, bool i, bool j, bool k, bool l, int m, int n, int o, int p, int q, int u,
+        int v, int w, bool x, bool y, int z, int aa, byte* chores, int* sel, bool ab, int px, int py,
+        int minX, int maxX, int minY, int maxY)
+    { return 0; }
+}
+
+public static class Enums
+{
+    public enum eStructs { STRUCT_KEEP_ONE = 40, STRUCT_KEEP_FIVE = 44 }
+}
+
+public class Building { public int Owner, Type; }
+public class Battlefield { public Building[] Buildings() { return new Building[0]; } }
+
+public unsafe class Captain
+{
+    public int MouseX, MouseY;
+    public bool SawPeaceTimer, Manual;
+    public Captain(int seat, string rival, bool online, int[] rivals) {}
+    public void SetFrontier(string name, int[] seats, int team) {}
+    public void ConfigureRecording(string id, int seat, int mapSize) {}
+    public void StartRecording(string[] names, string data) {}
+    public void SetMapBounds(int size) {}
+    public void SetPeaceMinutes(int minutes) {}
+    public void ConfigureArena(string map, bool prebuilt) {}
+    public void EnableCheckpoints() {}
+    public void ObservePeaceTimer(int clock, int remaining) {}
+    public void ObserveRecordingStep(int tick, EngineInterface.PlayStateReturnData* hud, Battlefield board) {}
+    public void RecordReplayCheckpoint(int tick, EngineInterface.PlayStateReturnData* hud, Battlefield board, bool force) {}
+    public bool ObserveResult(int tick, EngineInterface.PlayStateReturnData* hud, int* score, string[] names, int rivals) { return false; }
+    public void ObserveArmy(EngineInterface.PlayStateReturnData* hud) {}
+    public bool ManualTurn(int tick, EngineInterface.PlayStateReturnData* hud, Battlefield board, int* selected) { return false; }
+    public void Step(int tick, EngineInterface.PlayStateReturnData* hud, Battlefield board, int* selected) {}
+    public void WaitForAdvice(int tick, EngineInterface.PlayStateReturnData* hud, Battlefield board) {}
+    public void Finish(int tick, int seed, EngineInterface.PlayStateReturnData* hud, int* score, string report, bool stopped, int gold) {}
+}
+
+namespace Crusader.Game
+{
+    public static class GameBuild
+    {
+        public static void RequireSupportedModule() {}
+        public static void EnsureSupported() {}
+    }
+
+    public static class GameWorld
+    {
+        public static bool TryReadPeaceTimer(short[] tiles, int count, out int remaining) { remaining = 0; return false; }
+        public static EngineInterface.LoadMapReturnData LoadSkirmishMap(string path)
+        {
+            return new EngineInterface.LoadMapReturnData {
+                mapSize = 400, computer_register0 = 0, computer_register1 = 31, computer_register2 = 32, computer_register3 = 33
+            };
+        }
+        public static int ReadScore() { return 0; }
+    }
+
+    public static class FrontierLords
+    {
+        public static readonly string[] Names = { "The Salt Widow", "The Copper Rider" };
+    }
+}
+
+namespace Crusader.Offline
+{
+    public static class CustomLord
+    {
+        public static void Register(int seat, int lord, int team, string profile, string castle) {}
+    }
+}
+
+public static class LockstepContractHarness
+{
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    public static int Main(string[] args)
+    {
+        string data = args[0];
+        string assets = Path.Combine(data, "StreamingAssets");
+        string work = args[1];
+
+        // 1. Default 2-arg public BeginSetup preserves skirmish mode (lockstep=false).
+        EngineInterface.Reset();
+        OfflineSimulation.BeginSetup(assets, work);
+        Require(EngineInterface.PreInitEditorCalls == 0, "Default BeginSetup must not pre-init editor.");
+        Require(EngineInterface.InitSkirmishCalls.Count == 1 && EngineInterface.InitSkirmishCalls[0],
+            "Default BeginSetup must call initMultiplayerGame(true, ...).");
+
+        // 2. Snapshot 3-arg BeginSetup(assets, work, resume) preserves restoring and lockstep=false.
+        EngineInterface.Reset();
+        OfflineSimulation.BeginSetup(assets, work, false);
+        Require(EngineInterface.PreInitEditorCalls == 0, "BeginSetup(..., false) must not pre-init editor.");
+        Require(EngineInterface.InitSkirmishCalls.Count == 1 && EngineInterface.InitSkirmishCalls[0],
+            "BeginSetup(..., false) must call initMultiplayerGame(true, ...).");
+
+        EngineInterface.Reset();
+        OfflineSimulation.BeginSetup(assets, work, true);
+        Require(EngineInterface.PreInitEditorCalls == 1, "Snapshot restore BeginSetup(..., true) must pre-init editor.");
+        Require(EngineInterface.InitSkirmishCalls.Count == 1 && EngineInterface.InitSkirmishCalls[0],
+            "Snapshot restore BeginSetup(..., true) must keep default lockstep=false.");
+
+        // 3. Explicit lockstep parameter toggles initMultiplayerGame(!lockstep, ...).
+        EngineInterface.Reset();
+        OfflineSimulation.BeginSetup(assets, work, lockstep: false);
+        Require(EngineInterface.PreInitEditorCalls == 0, "BeginSetup(lockstep: false) must not pre-init editor.");
+        Require(EngineInterface.InitSkirmishCalls.Count == 1 && EngineInterface.InitSkirmishCalls[0],
+            "BeginSetup(lockstep: false) must call initMultiplayerGame(true, ...).");
+
+        EngineInterface.Reset();
+        OfflineSimulation.BeginSetup(assets, work, lockstep: true);
+        Require(EngineInterface.PreInitEditorCalls == 0, "BeginSetup(lockstep: true) must not pre-init editor.");
+        Require(EngineInterface.InitSkirmishCalls.Count == 1 && !EngineInterface.InitSkirmishCalls[0],
+            "BeginSetup(lockstep: true) must call initMultiplayerGame(false, ...).");
+
+        EngineInterface.Reset();
+        OfflineSimulation.BeginSetup(assets, work, false, true);
+        Require(EngineInterface.PreInitEditorCalls == 0, "BeginSetup(..., false, true) must not pre-init editor.");
+        Require(EngineInterface.InitSkirmishCalls.Count == 1 && !EngineInterface.InitSkirmishCalls[0],
+            "BeginSetup(..., false, true) must call initMultiplayerGame(false, ...).");
+
+        // 4. Match.Run forwards lockstep=false -> skirmish init + StartMultiplayerGame.
+        EngineInterface.Reset();
+        Match.Run(data, work, 1, 1234, "", false, false, 1, false, false, 0, "Border Patrol", true, null, false);
+        Require(EngineInterface.PreInitEditorCalls == 0, "Non-lockstep Match.Run must not pre-init editor.");
+        Require(EngineInterface.InitSkirmishCalls.Count == 1 && EngineInterface.InitSkirmishCalls[0],
+            "Non-lockstep Match.Run must call initMultiplayerGame(true, ...).");
+        Require(EngineInterface.StartMultiplayerCalls == 1 && EngineInterface.StartSyncedCalls == 0,
+            "Non-lockstep Match.Run must take StartMultiplayerGame path.");
+
+        // 5. Match.Run forwards lockstep=true -> multiplayer init + DLL_StartMultiplayerGameSynced.
+        EngineInterface.Reset();
+        Match.Run(data, work, 1, 4321, "", false, false, 1, false, false, 0, "Border Patrol", true, null, true);
+        Require(EngineInterface.PreInitEditorCalls == 0, "Lockstep Match.Run must not pre-init editor.");
+        Require(EngineInterface.InitSkirmishCalls.Count == 1 && !EngineInterface.InitSkirmishCalls[0],
+            "Lockstep Match.Run must call initMultiplayerGame(false, ...).");
+        Require(EngineInterface.StartMultiplayerCalls == 0 && EngineInterface.StartSyncedCalls == 1,
+            "Lockstep Match.Run must take DLL_StartMultiplayerGameSynced path.");
+        Require(EngineInterface.LastSeed == 4321, "Lockstep Match.Run must seed the native RNG.");
+
+        // 6. Lockstep rejects interactive or terra before native setup.
+        EngineInterface.Reset();
+        foreach (bool interactive in new[] { true, false })
+        {
+            bool rejected = false;
+            try { Match.Run(data, work, 1, 1234, "", false, interactive, 1, !interactive, false, 0, "Border Patrol", true, null, true); }
+            catch (ArgumentException) { rejected = true; }
+            Require(rejected, "Lockstep must reject interactive and terra runs.");
+        }
+        Require(EngineInterface.InitSkirmishCalls.Count == 0, "Rejected lockstep run must fail before BeginSetup.");
+        return 0;
+    }
+}
+''', encoding="utf-8")
+        data = self.root / "fake-data"
+        (data / "StreamingAssets/Maps").mkdir(parents=True)
+        (data / "StreamingAssets/Maps/Border Patrol.map").write_bytes(b"map")
+        work = self.root / "match-work"
+        headless.compile_hidden([
+            str(fw / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64",
+            "/main:LockstepContractHarness", "/out:" + str(exe),
+            str(play.ROOT / "Shared/Offline/OfflineSimulation.cs"),
+            str(play.ROOT / "Mods/PlayerSkirmish/Match.cs"),
+            str(harness),
+        ])
+        result = subprocess.run(
+            [str(exe), str(data), str(work)],
+            cwd=self.root, capture_output=True, text=True, timeout=15, creationflags=headless.NO_WINDOW,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows .NET Framework required")
+    def test_wide_match_probe_init_mode_respects_headless_lockstep_and_cooperative(self):
+        fw = probe.framework_dir()
+        if not (fw / "csc.exe").is_file():
+            self.skipTest("Missing compiler")
+        harness = self.root / "WideLockstepHarness.cs"
+        harness.write_text(r'''
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+
+public static unsafe class EngineInterface
+{
+    public struct LogicDebugInfo
+    {
+        public int mapOfset, structure_layer, wall_gfx_layer, logic_layer, logic2_layer;
+        public int height_layer, default_height_layer, path_linkage_layer, path_connection_layer, organism_layer;
+        public byte wall_owner_layer;
+    }
+    public struct LoadMapReturnData
+    {
+        public int errorCode, mapSize, multiplayerMap, playerID;
+        public int computer_register0, computer_register1, computer_register2, computer_register3, computer_register4, computer_register5;
+    }
+    public struct MultiplayerSetupData
+    {
+        public int advanced_skirmish_options, starting_goods_level, fairness, autosave, advopt_pre_build, starting_gamespeed;
+        public int[] start_keep_location_order;
+    }
+    public struct PlayStateReturnData { public int game_time, numSelectedChimps; }
+
+    public static readonly List<bool> InitSkirmishCalls = new List<bool>();
+    public static int StartMultiplayerCalls;
+    public static int StartSyncedCalls;
+
+    public static void Reset()
+    {
+        InitSkirmishCalls.Clear();
+        StartMultiplayerCalls = 0;
+        StartSyncedCalls = 0;
+    }
+
+    public static void DLL_GetLayerDebug(int x, int y, byte* info) {}
+    public static void DLL_SetEditorPlayer(int seat) {}
+    public static void DLL_StartMapAction(int tool) {}
+    public static void DLL_MapAction(int tool, int x, int y, int size, int seat, bool a, bool b, int phase) {}
+    public static void DLL_PreInitMap_Editor(int size, int a, bool b, bool c, byte* info)
+    {
+        var loaded = (LoadMapReturnData*)info;
+        loaded->errorCode = 1;
+        loaded->mapSize = size;
+    }
+    public static void DLL_LoadMapToPlay(int a, byte* p, int plen, byte* d, bool b, byte* n, int nlen, bool c, int e, int f, bool g)
+    {
+        var loaded = (LoadMapReturnData*)d;
+        loaded->errorCode = 1;
+        loaded->mapSize = 800;
+        loaded->multiplayerMap = 1;
+        loaded->playerID = 1;
+    }
+    public static int DLL_SaveSaveGame(byte* p, int len, int a, int b, int c, int d, bool e, bool f, bool g) { return 1; }
+    public static int DLL_LoadSaveGame(byte* p, int len, byte* d, bool map)
+    {
+        var loaded = (LoadMapReturnData*)d;
+        loaded->errorCode = 1;
+        loaded->mapSize = 800;
+        return 1;
+    }
+    public static void DLL_SetMPRandSeed(int seed) {}
+    public static MultiplayerSetupData initMultiplayerGame(bool skirmish, byte[] restart)
+    {
+        if (restart == null || restart.Length != 0) throw new InvalidOperationException("Expected empty restart payload.");
+        InitSkirmishCalls.Add(skirmish);
+        return new MultiplayerSetupData { start_keep_location_order = new int[8] };
+    }
+    public static void setMultiplayerStartingData(MultiplayerSetupData setup) {}
+    public static void GameAction(Enums.GameActionCommand cmd, int a, int b) {}
+    public static void DLL_GameAction(int cmd, int a, int b, int c) {}
+    public static void InitAIVLoading() {}
+    public static void RegisterMPPlayer(int seat, string name, int team, bool local, int steamId) {}
+    public static void RegisterSkirmishUser(int seat, int a, int b, int team) {}
+    public static void StartMultiplayerGame(bool b) { StartMultiplayerCalls++; }
+    public static void DLL_StartMultiplayerGameSynced() { StartSyncedCalls++; }
+    public static void DLL_TroopSelection(int a, bool b, bool c, int d, int* e, bool f, bool g, int h, int* i, int j, int k, bool l, int m, int* n) {}
+    public static int DLL_RunTick(short* t, byte* r, bool a, int mx, int my, bool b, bool c, bool d, byte* s,
+        bool e, bool f, bool g, bool h, bool i, bool j, bool k, bool l, int m, int n, int o, int p, int q, int u,
+        int v, int w, bool x, bool y, int z, int aa, byte* chores, int* sel, bool ab, int px, int py,
+        int minX, int maxX, int minY, int maxY)
+    { return 0; }
+}
+
+public static class Enums
+{
+    public enum eChimps { CHIMP_TYPE_ARCHER = 22 }
+    public enum eMappers { MAPPER_PEOPLE_ARCHERS = 1 }
+    public enum GameActionCommand { MPConfig = 1, CloseTroopsPanel = 2 }
+}
+
+public static class AIVLoader { public static void UploadDefaultAIV(int a, int seat, bool b, bool c) {} }
+
+public class Building { public int Id, Owner, Type, X, Y; }
+public class Soldier
+{
+    public int Id, Owner, Type, X, Y;
+    public uint Serial;
+    public int Distance(int x, int y) { return Math.Max(Math.Abs(X - x), Math.Abs(Y - y)); }
+}
+public class Battlefield
+{
+    public Building[] Buildings() { return new Building[0]; }
+    public Soldier[] Army(bool all = false) { return new Soldier[0]; }
+}
+
+namespace Crusader.Game
+{
+    public static class TeamEnclosure
+    {
+        public static bool Wall(EngineInterface.LogicDebugInfo tile) { return false; }
+        public static bool Gate(int type) { return false; }
+        public static bool Tower(int type) { return false; }
+    }
+    public static class GameBuild { public static IntPtr RequireSupportedModule() { return IntPtr.Zero; } }
+    public unsafe class PlayerEconomy { public PlayerEconomy(EngineInterface.PlayStateReturnData* hud) {} }
+}
+
+internal sealed unsafe partial class WideMatchProbe
+{
+    private static bool IsPlacementPhase(string phase) { return false; }
+    private static void WritePlacementConstructorFailure(string dir, int width, string phase, string message) {}
+    private bool TryRunPlacementPhase(string phase) { return false; }
+}
+
+public static class WideLockstepHarness
+{
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    public static int Main(string[] args)
+    {
+        string dir = args[0];
+        bool expectLockstep = bool.Parse(args[1]);
+        var ctor = typeof(WideMatchProbe).GetConstructor(
+            BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(string), typeof(int) }, null);
+        var start = typeof(WideMatchProbe).GetMethod("Start", BindingFlags.Instance | BindingFlags.NonPublic);
+        var register = typeof(WideMatchProbe).GetMethod("Register", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        foreach (bool cooperative in new[] { false, true })
+        {
+            bool expectedSkirmish = !cooperative && !expectLockstep;
+            int expectedStartMp = expectLockstep ? 0 : 1;
+            int expectedSynced = (cooperative || expectLockstep) ? 1 : 0;
+
+            var match = (WideMatchProbe)ctor.Invoke(new object[] { dir, 800 });
+            match.Cooperative = cooperative;
+
+            EngineInterface.Reset();
+            register.Invoke(match, null);
+            Require(EngineInterface.InitSkirmishCalls.Count == 1 && EngineInterface.InitSkirmishCalls[0] == expectedSkirmish,
+                "Register(lockstep=" + expectLockstep + ", coop=" + cooperative + ") expected skirmish=" + expectedSkirmish);
+
+            EngineInterface.Reset();
+            start.Invoke(match, new object[] { false, false });
+            Require(EngineInterface.InitSkirmishCalls.Count == 1 && EngineInterface.InitSkirmishCalls[0] == expectedSkirmish,
+                "Start(lockstep=" + expectLockstep + ", coop=" + cooperative + ") expected skirmish=" + expectedSkirmish);
+            Require(EngineInterface.StartMultiplayerCalls == expectedStartMp,
+                "Start(lockstep=" + expectLockstep + ", coop=" + cooperative + ") unexpected StartMultiplayerGame count=" + EngineInterface.StartMultiplayerCalls);
+            Require(EngineInterface.StartSyncedCalls == expectedSynced,
+                "Start(lockstep=" + expectLockstep + ", coop=" + cooperative + ") unexpected StartSynced count=" + EngineInterface.StartSyncedCalls);
+        }
+        return 0;
+    }
+}
+''', encoding="utf-8")
+        work = self.root / "wide-work"
+        work.mkdir()
+        for lockstep in (False, True):
+            with self.subTest(lockstep=lockstep):
+                exe = self.root / f"WideLockstepHarness-{int(lockstep)}.exe"
+                cmd = [
+                    str(fw / "csc.exe"), "/nologo", "/utf8output", "/unsafe", "/platform:x64",
+                    "/main:WideLockstepHarness", "/out:" + str(exe),
+                    *(["/define:HEADLESS_LOCKSTEP"] if lockstep else []),
+                    str(probe.HERE / "NativeMapSession.cs"),
+                    str(probe.HERE / "WideMatchProbe.cs"),
+                    str(harness),
+                ]
+                headless.compile_hidden(cmd)
+                result = subprocess.run(
+                    [str(exe), str(work), str(lockstep)],
+                    cwd=self.root, capture_output=True, text=True, timeout=15, creationflags=headless.NO_WINDOW,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 class GuardTests(unittest.TestCase):
     def test_rejects_non_scratch_drives_before_writing(self):

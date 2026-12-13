@@ -384,9 +384,20 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
         E.DLL_StartMapAction(tool); E.DLL_MapAction(tool,x,y,0,seat,false,false,1);
         E.DLL_MapAction(tool,x,y,0,seat,false,false,3); Tick();
     }
+    private bool SynchronizedStart
+    {
+        get
+        {
+#if HEADLESS_LOCKSTEP
+            return true;
+#else
+            return Cooperative;
+#endif
+        }
+    }
     private void Register()
     {
-        var setup=E.initMultiplayerGame(!Cooperative,new byte[0]);
+        var setup=E.initMultiplayerGame(!SynchronizedStart,new byte[0]);
         for(int i=0;i<8;i++) setup.start_keep_location_order[i]=i<6?i:-10;
         setup.advanced_skirmish_options=1; setup.starting_goods_level=3;
         setup.fairness=3; setup.autosave=0; setup.advopt_pre_build=0;
@@ -521,11 +532,7 @@ internal sealed unsafe partial class WideMatchProbe : NativeMapSession
         Init(160); Load("six-keeps.map",true);
         if(verifyResources) CheckResources();
         Register();
-#if HEADLESS_LOCKSTEP
-        const bool synchronizedStart=true;
-#else
-        bool synchronizedStart=Cooperative;
-#endif
+        bool synchronizedStart=SynchronizedStart;
         if(synchronizedStart) E.DLL_SetMPRandSeed(Seed());
         var d=LoadMultiplayer("six-keeps.map");
         if(d.multiplayerMap!=1) throw new IOException("Skirmish launch failed.");

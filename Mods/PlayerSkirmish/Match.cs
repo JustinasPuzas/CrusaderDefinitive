@@ -86,7 +86,7 @@ public static unsafe class Match
         string assets = Path.Combine(data, "StreamingAssets");
         string map = Path.Combine(assets, "Maps", mapName+".map");
         if (!File.Exists(map)) throw new FileNotFoundException(map);
-        var setup = OfflineSimulation.BeginSetup(assets, work);
+        var setup = OfflineSimulation.BeginSetup(assets, work, lockstep: lockstep);
         var names = Register(setup, work, rivals, warChest, peaceMinutes, prebuilt, frontier);
         var loaded = LoadFresh(map, seed, rivals);
         var simulation = OfflineSimulation.Start(seed, lockstep);
