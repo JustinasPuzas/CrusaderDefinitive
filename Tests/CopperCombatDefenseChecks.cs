@@ -411,6 +411,104 @@ public sealed unsafe partial class Captain
         CheckCombat(breadFloorSink.Recruited.Count == 1 && breadFloorSink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_XBOWMAN,
             "RecruitWorkforceEmergency allows 20g crossbow at 17 food and 60g leaving 40g for emergency bread");
 
+        // Round 3 QA Finding (Bram & Gideon): Preserve the next emergency bread purchase as food approaches 20
+        // during close assault (21 -> 19 food at 160g and 20 -> 19 food at 55g vs 60g).
+        RecordingOrderSink transSink;
+        var capTrans = CreateCombatCaptain("The Copper Rider", out transSink);
+        capTrans.SetPeaceMinutes(30); capTrans.peaceActive = false; capTrans.firstRegularHireObserved = true;
+        capTrans.counts[Granary] = 1; capTrans.counts[Market] = 1; capTrans.counts[Stockpile] = 1;
+        capTrans.counts[MercenaryPost] = 1; capTrans.counts[StoneBarracks] = 1; capTrans.counts[Armoury] = 1;
+        capTrans.workforce.Observe(Woodcutter, 0, 1, 1); capTrans.workforce.Observe(Orchard, 0, 1, 1);
+        capTrans.timberOutput.Observe(80000, 100, true); capTrans.timberOutput.Observe(86000, 110, true);
+        capTrans.foodOutput.Observe(80000, 80, true); capTrans.foodOutput.Observe(84000, 84, true); // stalled food delivery
+        capTrans.frontierRoster[Crossbowman] = 12;
+        capTrans.frontierRoster[Sword] = 4;
+        capTrans.closeWorkforceThreat = 4; capTrans.frontierThreat = 4;
+        var trHud = default(E.PlayStateReturnData);
+        trHud.gold = 160; trHud.population = 56; trHud.total_food = 21; trHud.resources[GoodWood] = 60;
+        trHud.resources[GoodCrossbows] = 20; trHud.resources[GoodLeatherArmour] = 20;
+        trHud.peasants_available_for_troops = 20; trHud.trade_buy_costs[GoodBread] = 40; trHud.rationing = 2;
+        int trProd = 0;
+        for (int t = 88000; t <= 88200; t += 10) {
+            trHud.game_time = t;
+            if (t % 50 == 0) capTrans.RunFrontierEconomy(t, &trHud);
+            int before = transSink.Recruited.Count;
+            capTrans.RecruitFrontier(t, &trHud);
+            if (transSink.Recruited.Count > before) {
+                var hired = transSink.Recruited[transSink.Recruited.Count - 1];
+                int hType = (int)hired;
+                trHud.gold -= UnitGoldCost(hired, &trHud);
+                trHud.peasants_available_for_troops--;
+                if (hType == Crossbowman) { trHud.resources[GoodCrossbows]--; trHud.resources[GoodLeatherArmour]--; }
+                capTrans.frontierRoster[hType] = Count(capTrans.frontierRoster, hType) + 1;
+                capTrans.ObserveRegularHireCompletion(t + 2, ++trProd);
+            }
+        }
+        CheckCombat(transSink.Recruited.Count >= 4 && trHud.gold >= 40,
+            "hire stocked defenders from funds above 40g bread floor at 21 food while preserving >=40g for famine transition (hired=" +
+            transSink.Recruited.Count + ", gold=" + trHud.gold + ")");
+        // On the next economy turn, food crosses below 20 -> emergency bread order MUST succeed.
+        transSink.Bought.Clear();
+        trHud.total_food = 19;
+        trHud.game_time = 88250;
+        capTrans.RunFrontierEconomy(88250, &trHud);
+        CheckCombat(transSink.Bought.Contains(Enums.Goods.STORED_FOOD_BREAD),
+            "issue emergency bread purchase at 19 food after close-assault recruitment at 21 food (gold=" + trHud.gold + ")");
+
+        // Boundary at 20 food: 55g must refuse 20g hire so 19-food bread succeeds; 60g allows 1 hire leaving 40g for 19-food bread.
+        RecordingOrderSink b20Sink;
+        var capB20 = CreateCombatCaptain("The Copper Rider", out b20Sink);
+        capB20.SetPeaceMinutes(30); capB20.peaceActive = false; capB20.firstRegularHireObserved = true;
+        capB20.counts[Granary] = 1; capB20.counts[Market] = 1; capB20.counts[Stockpile] = 1;
+        capB20.counts[MercenaryPost] = 1; capB20.counts[StoneBarracks] = 1; capB20.counts[Armoury] = 1;
+        capB20.workforce.Observe(Woodcutter, 0, 1, 1); capB20.workforce.Observe(Orchard, 0, 1, 1);
+        capB20.timberOutput.Observe(80000, 100, true); capB20.timberOutput.Observe(86000, 110, true);
+        capB20.foodOutput.Observe(80000, 80, true); capB20.foodOutput.Observe(84000, 84, true);
+        capB20.frontierRoster[Crossbowman] = 12; capB20.frontierRoster[Sword] = 4;
+        capB20.closeWorkforceThreat = 4; capB20.frontierThreat = 4;
+        var b20Hud = default(E.PlayStateReturnData);
+        b20Hud.game_time = 88300; b20Hud.gold = 55; b20Hud.population = 56; b20Hud.total_food = 20;
+        b20Hud.resources[GoodWood] = 60; b20Hud.resources[GoodCrossbows] = 20; b20Hud.resources[GoodLeatherArmour] = 20;
+        b20Hud.peasants_available_for_troops = 20; b20Hud.trade_buy_costs[GoodBread] = 40; b20Hud.rationing = 2;
+        capB20.RecruitFrontier(88300, &b20Hud);
+        CheckCombat(b20Sink.Recruited.Count == 0,
+            "refuse 20g hire at 20 food and 55g under close assault so 19-food bread remains affordable");
+        // Live 50g quote at 20 food and 65g must also block.
+        b20Hud.gold = 65; b20Hud.trade_buy_costs[GoodBread] = 50; b20Hud.game_time = 88310;
+        capB20.RecruitFrontier(88310, &b20Hud);
+        CheckCombat(b20Sink.Recruited.Count == 0,
+            "honor live 50g bread quote at 20 food and 65g under close assault");
+        // Pending 10g debit at 20 food and 65g (40g quote) must also block.
+        b20Hud.trade_buy_costs[GoodBread] = 40; b20Hud.game_time = 88320;
+        capB20.pendingTrades.Add(new ReplayTrade { Kind = "buy", Issued = 88320, Good = GoodWood, Quantity = 5, QuotedGold = -10 });
+        capB20.RecruitFrontier(88320, &b20Hud);
+        CheckCombat(b20Sink.Recruited.Count == 0,
+            "include pending debits in close-assault bread floor at 20 food");
+        capB20.pendingTrades.Clear();
+        // Exact 60g at 20 food allows 1 crossbow hire leaving 40g, and 19-food emergency bread still triggers.
+        b20Hud.gold = 60; b20Hud.game_time = 88330;
+        capB20.RecruitFrontier(88330, &b20Hud);
+        CheckCombat(b20Sink.Recruited.Count == 1 && b20Sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_XBOWMAN,
+            "allow 20g stocked crossbow at 20 food and 60g leaving 40g for 19-food bread");
+        b20Hud.gold -= 20;
+        capB20.ObserveRegularHireCompletion(88332, 1);
+        b20Hud.total_food = 19; b20Hud.game_time = 88350;
+        capB20.RunFrontierEconomy(88350, &b20Hud);
+        CheckCombat(b20Sink.Bought.Contains(Enums.Goods.STORED_FOOD_BREAD),
+            "buy emergency bread at 19 food with the 40g preserved after the 60g close-assault hire");
+        // Direct RecruitWorkforceEmergency at 20 food: refuse 55g, allow 60g.
+        b20Sink.Recruited.Clear();
+        capB20.closeWorkforceThreat = 7; capB20.defendersAtKeep = 0;
+        capB20.emergencyWorkforceHires = 0; capB20.nextEmergencyHire = 0; capB20.nextFrontierHire = 0;
+        b20Hud.total_food = 20; b20Hud.peasants_available_for_troops = 2; b20Hud.gold = 55; b20Hud.game_time = 88360;
+        capB20.RecruitWorkforceEmergency(88360, &b20Hud);
+        CheckCombat(b20Sink.Recruited.Count == 0,
+            "RecruitWorkforceEmergency must refuse 20g hire at 20 food and 55g to protect 40g emergency bread");
+        b20Hud.gold = 60; b20Hud.game_time = 88370;
+        capB20.RecruitWorkforceEmergency(88370, &b20Hud);
+        CheckCombat(b20Sink.Recruited.Count == 1 && b20Sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_XBOWMAN,
+            "RecruitWorkforceEmergency allows 20g hire at 20 food and 60g leaving 40g for emergency bread");
+
         // Negative guardrail 1: preserve famine bread cash when food < 20 and gold is too low (85g) with no close assault.
         sink.Recruited.Clear();
         cap.previousFoodBuy = -1;
@@ -996,6 +1094,52 @@ public sealed unsafe partial class Captain
         bool moved17 = cap.ProtectFrontierLord(109500, farWestDefenders, southExitThreat, new List<Building> { keep, keepDoor, westDoor });
         CheckCombat(moved17 && cap.orderName == "Withdraw wounded lord" && cap.orderX < 650,
             "allow safe western withdrawal when clear linked westDoor is strictly closer than threatened southDoor (got " +
+            cap.orderName + " " + cap.orderX + "," + cap.orderY + ")");
+
+        // Round 3 follow-up (Bram same-door shortest-approach variant): westDoor (654,451) has BOTH an 8-step linked
+        // approach that steps closer to swordsman (665,454) AND a 12-step safe north loop to the same westDoor ->
+        // because native move orders carry no waypoint and will prefer the shorter unsafe 8-step route, MUST hold keep.
+        var dualApproachTiles = new Dictionary<int, E.LogicDebugInfo>(detourTiles);
+        Action<int, int, int, int> linkDual = (ax, ay, bx, by) => {
+            int dx = Math.Sign(bx - ax), dy = Math.Sign(by - ay);
+            int bit = dx > 0 ? (dy < 0 ? 2 : dy > 0 ? 8 : 4) : dx < 0 ? (dy < 0 ? 128 : dy > 0 ? 32 : 64) : (dy < 0 ? 1 : 16);
+            int rev = ((bit << 4) | (bit >> 4)) & 255;
+            var ta = dualApproachTiles.ContainsKey(EstateCell(ax, ay)) ? dualApproachTiles[EstateCell(ax, ay)] : open;
+            var tb = dualApproachTiles.ContainsKey(EstateCell(bx, by)) ? dualApproachTiles[EstateCell(bx, by)] : open;
+            ta.path_linkage_layer |= bit;
+            tb.path_linkage_layer |= rev;
+            dualApproachTiles[EstateCell(ax, ay)] = ta;
+            dualApproachTiles[EstateCell(bx, by)] = tb;
+        };
+        // Short 8-step unsafe south route: (660,451)->(660,452)->(659,452)->(658,452)->(657,452)->(656,452)->(655,452)->(655,451)->(654,451).
+        for (int kx = 655; kx <= 661; kx++)
+            for (int ky = 448; ky <= 454; ky++)
+                dualApproachTiles[EstateCell(kx, ky)] = new E.LogicDebugInfo {
+                    structure_layer = 1, height_layer = 220, default_height_layer = 8,
+                    path_connection_layer = 1, path_linkage_layer = 0
+                };
+        dualApproachTiles[EstateCell(654, 451)] = new E.LogicDebugInfo {
+            structure_layer = 6, height_layer = 8, default_height_layer = 8,
+            path_connection_layer = 1, path_linkage_layer = 64
+        };
+        linkDual(660, 451, 660, 452);
+        for (int x = 660; x > 655; x--) linkDual(x, 452, x - 1, 452);
+        linkDual(655, 452, 655, 451);
+        linkDual(655, 451, 654, 451);
+        // Longer 12-step safe north loop: (660,451)->(660,448)->(655,448)->(655,451)->(654,451).
+        for (int y = 451; y > 448; y--) linkDual(660, y, 660, y - 1);
+        for (int x = 660; x > 655; x--) linkDual(x, 448, x - 1, 448);
+        for (int y = 448; y < 451; y++) linkDual(655, y, 655, y + 1);
+        cap.siegeTerrain = (x, y) => {
+            E.LogicDebugInfo cell;
+            return dualApproachTiles.TryGetValue(EstateCell(x, y), out cell) ? cell : open;
+        };
+        cap.nextLordMove = 0;
+        cap.orderName = null;
+        cap.frontierLord = new Soldier { Id = 10, Serial = 10, Owner = 1, Type = LordChimp, X = 660, Y = 451, Elevation = 212, Health = 90044, MaxHealth = 160000 };
+        bool moved18 = cap.ProtectFrontierLord(109600, farWestDefenders, gideonSwordsman, new List<Building> { keep, westDoor });
+        CheckCombat(!moved18,
+            "hold keep when west door has a shorter unsafe 8-step roof approach alongside a longer 12-step safe detour (got " +
             cap.orderName + " " + cap.orderX + "," + cap.orderY + ")");
     }
 

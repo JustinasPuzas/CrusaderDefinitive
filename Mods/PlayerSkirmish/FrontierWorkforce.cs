@@ -217,12 +217,11 @@ public sealed unsafe partial class Captain
 
     private static int EmergencyBreadCashFloor(E.PlayStateReturnData* hud, bool closeAssault)
     {
-        // Match FrontierEconomy.ShouldBuyFrontierBread: below 20 food, emergency bread requires
-        // at least Math.Max(40, live bread quote) remaining after pending debits.
+        // Match FrontierEconomy.ShouldBuyFrontierBread: always preserve at least one emergency
+        // bread purchase at Math.Max(40, live bread quote) under close assault (including as food
+        // approaches 20 from above), and two bread purchases outside close assault.
         int breadQuote = Math.Max(40, GoodBuyQuote(hud, Enums.Goods.STORED_FOOD_BREAD));
-        if (closeAssault)
-            return hud->total_food < 20 ? breadQuote : 20;
-        return breadQuote * 2;
+        return closeAssault ? breadQuote : breadQuote * 2;
     }
 
     private void RecruitWorkforceEmergency(int tick,E.PlayStateReturnData* hud)

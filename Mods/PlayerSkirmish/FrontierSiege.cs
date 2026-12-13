@@ -667,7 +667,7 @@ public sealed unsafe partial class Captain
                     u.Distance(gx,gy)>=10 &&
                     u.Distance(x,y)>=lord.Distance(u.X,u.Y) &&
                     u.Distance(gx,gy)>=lord.Distance(u.X,u.Y));
-                if(doorClear && safeDist.TryGetValue(doorKey,out safeSteps) &&
+                if(doorClear && safeDist.TryGetValue(doorKey,out safeSteps) && safeSteps<=reachSteps &&
                     LordSegmentMeleeSafe(lord.X,lord.Y,x,y,meleeFoes,out segClearance)) {
                     safeExits.Add(new KeepExit {
                         DoorX=x, DoorY=y, GroundX=gx, GroundY=gy,
