@@ -53,9 +53,9 @@ details{margin:12px 0}summary{color:var(--gold)}.coverage{position:relative;marg
 .field{position:relative;min-height:220px;flex:1;background:#13272c}
 canvas{display:block;width:100%}#map{position:absolute;inset:0;height:100%;touch-action:none;cursor:grab}#map:active{cursor:grabbing}
 #mini{position:absolute;bottom:12px;right:12px;width:112px;height:112px;background:#10232bde;border:1px solid #839495;cursor:crosshair}
-#tip{position:absolute;pointer-events:none;max-width:235px;white-space:pre-line;background:#09151df5;border:1px solid #7d999d;border-radius:4px;font-size:13px;padding:7px 10px}
+#tip{position:absolute;pointer-events:none;max-width:295px;white-space:pre-line;background:#09151df5;border:1px solid #7d999d;border-radius:4px;font-size:13px;padding:7px 10px}
 .key{color:var(--muted);justify-content:center;flex-wrap:wrap;font-size:12px;gap:3px 14px;padding:6px 10px;border-bottom:1px solid var(--line)}
-.key b{color:var(--gold);padding-right:3px}
+.key b{color:var(--gold);padding-right:3px}.key .key-hot{color:#ff7b6b}.key .key-rng{color:#80d4ff}
 .key-link{border:1px solid #49636e;background:#1a2d36;color:var(--gold);font-size:11px;line-height:1.2;padding:2px 8px;border-radius:11px}
 .key-link:hover{background:#29414d;border-color:var(--gold)}
 .terrain-key{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px 12px;padding:5px 10px;background:#111f26;border-bottom:1px solid var(--line);font-size:12px;color:var(--paper)}
@@ -142,15 +142,18 @@ canvas{display:block;width:100%}#map{position:absolute;inset:0;height:100%;touch
 <section class="stage" aria-label="Battlefield and timeline">
   <div class="toolbar">
     <select id="owner" aria-label="Map lord"><option value="all">All lords</option></select>
+    <select id="unit-filter" aria-label="Unit role filter" title="Filter battlefield units by tactical role"><option value="all">All units</option><option value="ranged">Ranged</option><option value="heavy">Heavy</option><option value="cavalry">Cavalry</option><option value="siege">Siege</option><option value="infantry">Infantry</option></select>
     <details class="menu"><summary>Layers</summary><div class="layers">
       <label><input id="show-plans" type="checkbox" checked>Plans · dashed</label>
       <label><input id="show-built" type="checkbox" checked>Built sites</label>
       <label><input id="show-masonry" type="checkbox" checked>Walls and moat</label>
       <label><input id="show-losses" type="checkbox">Lost sites · crosses</label>
+      <label><input id="show-hotspots" type="checkbox" checked>Build hotspots · failures</label>
+      <label><input id="show-ranges" type="checkbox">Fortification ranges</label>
       <label><input id="show-orders" type="checkbox" checked>Order arrows</label>
       <label><input id="show-workers" type="checkbox" checked>Workers</label>
       <label><input id="show-combat" type="checkbox" checked>Proximity and site losses</label>
-      <p>Drag to pan. Scroll to zoom. Select a tile to inspect or follow a unit with a recorded ID.</p>
+      <p>Drag to pan. Scroll to zoom. Range rings show measured tower trial (47t), AI targeting envelopes (50–78t), and elevation estimates; engine resolves actual line of fire.</p>
     </div></details>
     <button id="active-event">Locate event</button>
     <button id="toggle-terrain-key" type="button" aria-pressed="true" title="Show or hide terrain and resource key">Map key</button>
@@ -162,7 +165,7 @@ canvas{display:block;width:100%}#map{position:absolute;inset:0;height:100%;touch
     <canvas id="mini" width="224" height="224" aria-label="Overview map" title="Click to move camera"></canvas>
     <div id="tip" hidden></div>
   </div>
-  <div class="key"><span><b>●</b>Ranged</span><span><b>◆</b>Infantry</span><span><b>▲</b>Siege</span><span><b>+</b>Worker</span><span><b>◎</b>Proximity</span><span><b>×</b>Site loss</span><button id="open-building-key" class="key-link" type="button">Building icons</button></div>
+  <div class="key"><span><b>●</b>Ranged</span><span><b>◆</b>Infantry</span><span><b>▲</b>Siege</span><span><b>+</b>Worker</span><span><b>12×</b>Stack</span><span><b class="key-hot">!</b>Hotspot</span><span><b class="key-rng">◌</b>Range</span><span><b>◎</b>Proximity</span><span><b>×</b>Site loss</span><button id="open-building-key" class="key-link" type="button">Building icons</button></div>
   <div id="terrain-key" class="terrain-key" aria-label="Terrain and resource key"></div>
   <div class="controls">
     <button id="play" title="Play or pause (Space)">▶ Play</button>
@@ -448,6 +451,185 @@ function contactAt(rows,players){
   }
   return null;
 }
+const UNIT_ROLES={
+  ranged:new Set([22,23,38,70,72,74,76,81,82]),
+  heavy:new Set([25,26,27,28,75,80,83,85]),
+  cavalry:new Set([28,74,78,83]),
+  siege:new Set([39,40,41,58,59,60,61,77]),
+  infantry:new Set([24,25,26,27,29,30,31,32,71,73,75,79,80,81,84,85])
+};
+function unitMatchesFilter(type,filter){
+  if(!filter || filter==='all')return true;
+  return !!UNIT_ROLES[filter]?.has(type);
+}
+function clusterTroops(rows,scale,{ownerAllowed=()=>true,filter='all',screenRadius=12,maxTileRadius=6}={}){
+  const tileRadius=scale>=screenRadius?0:Math.min(maxTileRadius,screenRadius/Math.max(.05,scale));
+  const cellSize=Math.max(1,Math.ceil(tileRadius || 1));
+  const buckets=new Map(),clusters=[];
+  for(const row of rows || []){
+    if(!Array.isArray(row) || row.length<4)continue;
+    const owner=row[0],type=row[1],x=row[2],y=row[3];
+    if(!ownerAllowed(owner) || !unitMatchesFilter(type,filter))continue;
+    if(type===55){
+      clusters.push({owner,type,seedX:x,seedY:y,sumX:x,sumY:y,x,y,units:[row],tiles:new Set([x+','+y])});
+      continue;
+    }
+    const gx=Math.floor(x/cellSize),gy=Math.floor(y/cellSize);
+    let best=null,bestDist=Infinity;
+    const span=tileRadius>0?1:0;
+    for(let dx=-span;dx<=span;dx++){
+      for(let dy=-span;dy<=span;dy++){
+        const list=buckets.get(owner+'/'+type+'/'+(gx+dx)+'/'+(gy+dy));
+        if(!list)continue;
+        for(const c of list){
+          const d=tileRadius===0?(c.seedX===x && c.seedY===y?0:Infinity):Math.hypot(x-c.seedX,y-c.seedY);
+          if(d<=tileRadius && d<bestDist){best=c;bestDist=d;}
+        }
+      }
+    }
+    if(best){
+      best.units.push(row);best.sumX+=x;best.sumY+=y;
+      best.x=best.sumX/best.units.length;best.y=best.sumY/best.units.length;
+      best.tiles.add(x+','+y);
+    }else{
+      const c={owner,type,seedX:x,seedY:y,sumX:x,sumY:y,x,y,units:[row],tiles:new Set([x+','+y])};
+      clusters.push(c);
+      const key=owner+'/'+type+'/'+gx+'/'+gy;
+      let list=buckets.get(key);if(!list){list=[];buckets.set(key,list);}
+      list.push(c);
+    }
+  }
+  return clusters;
+}
+// Tactical range reference rings (in native tiles).
+// Distinguishes verified trials/AI envelopes in Mods/PlayerSkirmish from elevation-scaled estimates;
+// actual weapon reach and line of fire are resolved by the native engine.
+// - 47t tower garrison: stationary archer/crossbow trial (FrontierCastleDefense.cs:147-151)
+// - 65t mounted ballista: AI targeting cutoff (FrontierTowerBattery.cs:31, FrontierCavalry.cs:24)
+// - 58t catapult / 78t trebuchet: AI BombardRange (FrontierSiege.cs:60)
+// - 50t fire ballista: AI RiderReach (FrontierCavalry.cs:24)
+// - Lookout (~52t), Perimeter (~42t), Gatehouse (~38t/~28t), Mangonel (~55t): elevation-scaled estimates
+const FORTIFICATION_RANGES=new Map([
+  [74,{label:'Lookout Tower',rings:[{radius:52,role:'garrison',basis:'est',label:'Garrison ~52t (est.)'}]}],
+  [75,{label:'Perimeter Turret',rings:[{radius:42,role:'garrison',basis:'est',label:'Garrison ~42t (est.)'}]}],
+  [76,{label:'Defense Turret',rings:[{radius:47,role:'garrison',basis:'trial',label:'Garrison 47t (trial)'}]}],
+  [77,{label:'Square Tower',artilleryCap:65,rings:[{radius:47,role:'garrison',basis:'trial',label:'Garrison 47t (trial)'}]}],
+  [78,{label:'Round Tower',artilleryCap:65,rings:[{radius:47,role:'garrison',basis:'trial',label:'Garrison 47t (trial)'}]}],
+  [61,{label:'Tower',rings:[{radius:47,role:'garrison',basis:'trial',label:'Garrison 47t (trial)'}]}],
+  [45,{label:'Gatehouse',rings:[{radius:38,role:'garrison',basis:'est',label:'Parapet ~38t (est.)'}]}],
+  [46,{label:'Gatehouse',rings:[{radius:38,role:'garrison',basis:'est',label:'Parapet ~38t (est.)'}]}],
+  [60,{label:'Gatehouse',rings:[{radius:38,role:'garrison',basis:'est',label:'Parapet ~38t (est.)'}]}],
+  [47,{label:'Wood Gatehouse',rings:[{radius:28,role:'garrison',basis:'est',label:'Parapet ~28t (est.)'}]}],
+  [48,{label:'Postern Gate',rings:[{radius:28,role:'garrison',basis:'est',label:'Parapet ~28t (est.)'}]}],
+  [54,{label:'Fire Ballista Site',rings:[{radius:50,role:'artillery',basis:'ai-envelope',label:'Fire Ballista 50t (AI ref)'}]}],
+  [80,{label:'Catapult Site',rings:[{radius:58,role:'artillery',basis:'ai-envelope',label:'Catapult 58t (AI ref)'}]}],
+  [81,{label:'Trebuchet Site',rings:[{radius:78,role:'artillery',basis:'ai-envelope',label:'Trebuchet 78t (AI ref)'}]}],
+  [29,{label:'Siege Tent',rings:[{radius:58,role:'artillery',basis:'ai-envelope',label:'Siege 58t (AI ref)'}]}]
+]);
+const UNIT_ARTILLERY_RANGES=new Map([
+  [61,{radius:65,role:'artillery',basis:'ai-envelope',label:'Tower Ballista 65t (AI ref)'}],
+  [41,{radius:55,role:'artillery',basis:'est',label:'Mangonel ~55t (est.)'}],
+  [77,{radius:50,role:'artillery',basis:'ai-envelope',label:'Fire Ballista 50t (AI ref)'}],
+  [39,{radius:58,role:'artillery',basis:'ai-envelope',label:'Catapult 58t (AI ref)'}],
+  [40,{radius:78,role:'artillery',basis:'ai-envelope',label:'Trebuchet 78t (AI ref)'}]
+]);
+const WORD_COUNTS=new Map([['one',1],['two',2],['three',3],['four',4],['five',5],['six',6],['seven',7],['eight',8],['nine',9],['ten',10],['eleven',11],['twelve',12]]);
+function parseAttemptCount(token){
+  const s=String(token || '').trim().toLowerCase();
+  if(WORD_COUNTS.has(s))return WORD_COUNTS.get(s);
+  const n=Number.parseInt(s,10);
+  return Number.isFinite(n) && n>0?n:1;
+}
+const SERVICE_KIND_BY_NAME=new Map([
+  ['hovel',1],['woodcutter',3],['ox',4],['ox_tether',4],['ox tether',4],['iron',5],['iron_mine',5],['iron mine',5],
+  ['pitch',6],['pitch_digger',6],['pitch digger',6],['hunter',7],['post',8],['mercenary',8],['mercenary_post',8],['mercenary post',8],
+  ['barracks',9],['stone_barracks',9],['stone barracks',9],['stockpile',10],['armoury',11],['armory',11],['fletcher',12],['blacksmith',13],
+  ['poleturner',14],['armourer',15],['armorer',15],['tanner',16],['bakery',17],['brewer',18],['granary',19],
+  ['quarry',20],['inn',22],['healer',23],['engineers',24],['engineers_guild',24],['engineers guild',24],
+  ['tunnellers',25],['tunnellers_guild',25],['tunnellers guild',25],['market',26],['well',27],['oil',28],['oil_smelter',28],['oil smelter',28],
+  ['wheat',30],['wheat_farm',30],['wheat farm',30],['hops',31],['hops_farm',31],['hops farm',31],['orchard',32],['apple',32],['apple_farm',32],
+  ['dairy',33],['dairy_farm',33],['dairy farm',33],['mill',34],['stables',35],['church',36],['keep',41],
+  ['gate',45],['gatehouse',45],['drawbridge',49],['garden',66],
+  ['lookout',74],['lookout_tower',74],['lookout tower',74],['perimeter_tower',75],['perimeter_turret',75],['perimeter tower',75],
+  ['defence_tower',76],['defense_tower',76],['defense_turret',76],['defence tower',76],['defense tower',76],
+  ['square_tower',77],['square tower',77],['round_tower',78],['round tower',78],['tower',61],
+  ['stockade',108],['bedouin_stockade',108],['bedouin stockade',108],['wall',-25],['stairs',-27],['moat',-1]
+]);
+const HOTSPOT_POSITIVE_STATES=/^(?:observed|built|completed?|ok|ready|resolved|requested|funding|active|placed|succeeded|success)$/i;
+const HOTSPOT_FAILURE_ACTION=/^(?:fail(?:ed)?|defer(?:red)?|block(?:ed)?|refus(?:ed)?|reject(?:ed)?|stall(?:ed)?|timeout|unconfirmed|denied)$/i;
+const HOTSPOT_SEVERITY={blocked:5,refused:4,failed:4,deferred:2,waiting:2,unfulfilled:1};
+function classifyHotspotState(state,reason=''){
+  const s=String(state || '').trim(),r=String(reason || '').trim();
+  if(HOTSPOT_POSITIVE_STATES.test(s))return null;
+  if(/block/i.test(s))return 'blocked';
+  if(/refus|reject|deni|unconfirm/i.test(s))return 'refused';
+  if(/fail|error|timeout|stall/i.test(s))return 'failed';
+  if(/defer/i.test(s))return 'deferred';
+  if(/unfulfill|cancel/i.test(s))return 'unfulfilled';
+  if(/wait|cool/i.test(s)){
+    if(/block|obstruct|no\s+(?:walkable|clear|dry)|overlap|reserved/i.test(r))return 'blocked';
+    return 'deferred';
+  }
+  return null;
+}
+function aggregateHotspotRecords(records,tick,{ownerAllowed=()=>true,mergeRadius=3}={}){
+  const clusters=[];
+  for(const r of records || []){
+    if(!r || r.tick>tick || !ownerAllowed(r.owner))continue;
+    if(!Number.isFinite(r.x) || !Number.isFinite(r.y))continue;
+    const supplemental=!!r.supplemental;
+    const weight=supplemental?0:(Number.isFinite(r.count) && r.count>0?Math.round(r.count):1);
+    const reasonWeight=Number.isFinite(r.count) && r.count>0?Math.round(r.count):1;
+    const endTick=Number.isFinite(r.lastTick)?Math.min(tick,r.lastTick):r.tick;
+    let target=null,bestDist=Infinity;
+    for(const h of clusters){
+      if(h.owner!==r.owner || h.buildingKey!==r.buildingKey || h.anchoredToKeep!==!!r.anchoredToKeep)continue;
+      const dist=Math.max(Math.abs(h.seedX-r.x),Math.abs(h.seedY-r.y));
+      if(dist<=mergeRadius && dist<bestDist){target=h;bestDist=dist;}
+    }
+    if(!target){
+      if(supplemental)continue;
+      target={
+        id:r.owner+'/'+r.buildingKey+'/'+(r.anchoredToKeep?'keep:':'')+Math.round(r.x)+','+Math.round(r.y),
+        owner:r.owner,kind:r.kind ?? null,buildingKey:r.buildingKey,buildingName:r.buildingName,
+        siteKey:r.siteKey || null,locationNote:r.locationNote || '',
+        seedX:r.x,seedY:r.y,sumX:0,sumY:0,x:r.x,y:r.y,tileX:r.tileX ?? Math.round(r.x),tileY:r.tileY ?? Math.round(r.y),
+        count:0,firstTick:r.tick,lastTick:endTick,anchoredToKeep:!!r.anchoredToKeep,
+        stateCounts:new Map(),reasonCounts:new Map(),latestReason:'',latestReasonTick:-Infinity,
+        primaryState:r.state || 'failed',severity:HOTSPOT_SEVERITY[r.state] || 2
+      };
+      clusters.push(target);
+    }
+    if(weight>0){
+      target.count+=weight;
+      target.sumX+=r.x*weight;target.sumY+=r.y*weight;
+      target.x=target.sumX/target.count;target.y=target.sumY/target.count;
+    }
+    if(r.tick<target.firstTick)target.firstTick=r.tick;
+    if(endTick>target.lastTick)target.lastTick=endTick;
+    if(!r.anchoredToKeep){target.anchoredToKeep=false;target.locationNote='';}
+    else if(r.locationNote && !target.locationNote)target.locationNote=r.locationNote;
+    if(r.siteKey && !target.siteKey)target.siteKey=r.siteKey;
+    const st=r.state || 'failed';
+    target.stateCounts.set(st,(target.stateCounts.get(st)||0)+reasonWeight);
+    const sev=HOTSPOT_SEVERITY[st] || 2;
+    if(sev>target.severity || (sev===target.severity && target.stateCounts.get(st)>(target.stateCounts.get(target.primaryState)||0))){
+      target.severity=sev;target.primaryState=st;
+    }
+    const reason=(r.reason || st).trim();
+    if(reason){
+      target.reasonCounts.set(reason,(target.reasonCounts.get(reason)||0)+reasonWeight);
+      if(endTick>=target.latestReasonTick){target.latestReasonTick=endTick;target.latestReason=reason;}
+    }
+  }
+  const active=clusters.filter(h=>h.count>0);
+  for(const h of active){
+    h.reasons=[...h.reasonCounts.entries()].sort((a,b)=>b[1]-a[1]);
+    h.topReason=h.reasons[0]?.[0] || h.latestReason || h.primaryState;
+    h.danger=h.primaryState==='failed' || h.primaryState==='refused' || h.primaryState==='blocked';
+  }
+  return active.sort((a,b)=>b.count-a.count || b.lastTick-a.lastTick);
+}
 function mountReplay(model){
 const match=model.match;
 const frames=match.frames || [], events=match.events || [], canvas=document.querySelector('#map'), ctx=canvas.getContext('2d');
@@ -489,7 +671,7 @@ let x0=Infinity,x1=-Infinity,y0=Infinity,y1=-Infinity;
 for(const f of frames) for(const group of [f.buildings || [],f.troops || [],f.buildingStates || [],f.masonry || []]) for(const [, ,x,y] of group){
   x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);
 }
-for(const row of match.constructionChanges || []){x0=Math.min(x0,row[4],row[6] ?? row[4]);x1=Math.max(x1,row[4],row[6] ?? row[4]);y0=Math.min(y0,row[5],row[7] ?? row[5]);y1=Math.max(y1,row[5],row[7] ?? row[5]);}
+for(const row of match.constructionChanges || []){const rx=row[4],ry=row[5],sx=Number.isFinite(row[6])?row[6]:rx,sy=Number.isFinite(row[7])?row[7]:ry;if(Number.isFinite(rx) && Number.isFinite(ry)){x0=Math.min(x0,rx,sx);x1=Math.max(x1,rx,sx);y0=Math.min(y0,ry,sy);y1=Math.max(y1,ry,sy);}}
 for(const row of match.masonryChanges || []){x0=Math.min(x0,row[3]);x1=Math.max(x1,row[3]);y0=Math.min(y0,row[4]);y1=Math.max(y1,row[4]);}
 if(!Number.isFinite(x0)){x0=0;x1=100;y0=0;y1=100;}
 x0-=10;x1+=10;y0-=14;y1+=10;
@@ -884,7 +1066,7 @@ function compass(){
   }
   ctx.restore();
 }
-const emptyDash=[],sitePlanDash=[3,3];
+const emptyDash=[],sitePlanDash=[3,3],hotspotRingDash=[3,2],rangeGarrisonDash=[6,4],rangeArtilleryDash=[9,5],rangeCapDash=[3,5];
 const makeIcon=(path,detail='',unit=16)=>({
   path:typeof path==='string'?new Path2D(path):path,
   detail:detail?(typeof detail==='string'?new Path2D(detail):detail):null,
@@ -990,25 +1172,625 @@ function labelKeeps(f,X,Y){
     ctx.fillStyle=color;ctx.fillText(label,cx,cy+4,width-10);ctx.restore();
   }
 }
+function drawUnitShape(c,type,px,py,r,color){
+  c.fillStyle=color;c.beginPath();
+  if(UNIT_ROLES.siege.has(type)){
+    c.moveTo(px,py-r*1.6);c.lineTo(px+r*1.5,py+r);c.lineTo(px-r*1.5,py+r);c.closePath();
+  }else if(UNIT_ROLES.ranged.has(type))c.arc(px,py,r,0,2*Math.PI);
+  else if(type===55){c.arc(px,py,r+2,0,2*Math.PI);c.fillStyle='#ffdf86';}
+  else{c.moveTo(px,py-r*1.3);c.lineTo(px+r*1.3,py);c.lineTo(px,py+r*1.3);c.lineTo(px-r*1.3,py);c.closePath();}
+  c.fill();c.stroke();
+}
 function drawForces(f,X,Y,scale){
-  ctx.save();ctx.lineWidth=scale<2?.55:1;ctx.strokeStyle='#091a23';ctx.setLineDash([]);
+  hitClusters=[];
+  ctx.save();ctx.lineWidth=scale<2?.55:1;ctx.strokeStyle='#091a23';ctx.setLineDash(emptyDash);
   if(layer('workers'))for(const [owner,,x,y] of f.workerStates || []){
     if(!ownerAllowed(owner))continue;
     ctx.fillStyle=sides[owner];ctx.fillRect(X(x)-2.5,Y(y)-.8,5,1.6);ctx.fillRect(X(x)-.8,Y(y)-2.5,1.6,5);
   }
   const r=Math.min(5,Math.max(2.6,scale*.42));
-  for(const [owner,type,x,y] of f.troops){
-    if(!ownerAllowed(owner))continue;
-    const px=X(x),py=Y(y);if(px<-8 || px>view.w+8 || py<-8 || py>view.h+8)continue;
-    ctx.fillStyle=sides[owner];ctx.beginPath();
-    if([39,40,41,58,59,60,61,77].includes(type)){
-      ctx.moveTo(px,py-r*1.6);ctx.lineTo(px+r*1.5,py+r);ctx.lineTo(px-r*1.5,py+r);ctx.closePath();
-    }else if([22,23,70,72,74,76,82,85].includes(type))ctx.arc(px,py,r,0,2*Math.PI);
-    else if(type===55){ctx.arc(px,py,r+2,0,2*Math.PI);ctx.fillStyle='#ffdf86';}
-    else{ctx.moveTo(px,py-r*1.3);ctx.lineTo(px+r*1.3,py);ctx.lineTo(px,py+r*1.3);ctx.lineTo(px-r*1.3,py);ctx.closePath();}
-    ctx.fill();ctx.stroke();
+  const clusters=clusterTroops(f.troops,scale,{ownerAllowed,filter:unitFilterValue()});
+  const stacked=[];
+  for(const c of clusters){
+    const px=X(c.x),py=Y(c.y);if(px<-28 || px>view.w+28 || py<-28 || py>view.h+28)continue;
+    const count=c.units.length,mr=count>1?r*1.18:r,color=sides[c.owner] || '#dce4df';
+    drawUnitShape(ctx,c.type,px,py,mr,color);
+    if(count>1)stacked.push({cluster:c,px,py,mr,color});
+    else hitClusters.push({cluster:c,x:px,y:py,r:mr,badgeLeft:px-mr-2,badgeRight:px+mr+2,badgeTop:py-mr-2,badgeBottom:py+mr+2});
+  }
+  if(stacked.length){
+    ctx.font='700 11px "Segoe UI", sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+    const placed=[];
+    for(const item of stacked){
+      const {cluster:c,px,py,mr,color}=item,label=c.units.length.toLocaleString()+'×';
+      const bw=Math.max(22,ctx.measureText(label).width+10),bh=15;
+      let bx=Math.max(bw/2+2,Math.min(view.w-bw/2-2,px));
+      let by=py-mr-10;
+      if(by<bh/2+4)by=py+mr+10;
+      for(let tries=0;tries<4;tries++){
+        const hit=placed.some(p=>Math.abs(bx-p.x)<(bw+p.w)/2+2 && Math.abs(by-p.y)<bh+1);
+        if(!hit)break;
+        by=by-bh-2>=bh/2+4?by-bh-2:by+bh+2;
+      }
+      placed.push({x:bx,y:by,w:bw,h:bh});
+      ctx.fillStyle='#0b1820f0';ctx.strokeStyle=color;ctx.lineWidth=1.4;
+      ctx.beginPath();ctx.roundRect(bx-bw/2,by-bh/2,bw,bh,4);ctx.fill();ctx.stroke();
+      ctx.fillStyle='#f7f3e8';ctx.fillText(label,bx,by+.5);
+      hitClusters.push({cluster:c,x:px,y:py,r:mr,badgeLeft:bx-bw/2,badgeRight:bx+bw/2,badgeTop:by-bh/2,badgeBottom:by+bh/2});
+    }
   }
   ctx.restore();
+}
+function formatHotspotReasons(h,limit=3){
+  if(!h.reasons?.length)return h.topReason || h.primaryState;
+  const shown=h.reasons.slice(0,limit).map(([reason,count])=>h.reasons.length>1 || count>1?reason+' ('+count+'×)':reason);
+  if(h.reasons.length>limit)shown.push('+'+(h.reasons.length-limit)+' more');
+  return shown.join('; ');
+}
+function serviceBuildingInfo(name,kindHint=null){
+  if(Number.isFinite(kindHint) && kindHint!==0)return {kind:kindHint,key:'kind:'+kindHint,label:kindName(kindHint)};
+  const raw=String(name || '').trim(),norm=raw.toLowerCase().replace(/[\s_-]+/g,' ').trim();
+  const mapped=SERVICE_KIND_BY_NAME.get(norm) ?? SERVICE_KIND_BY_NAME.get(norm.replace(/ /g,'_'));
+  if(mapped!=null)return {kind:mapped,key:'kind:'+mapped,label:kindName(mapped)};
+  return {kind:null,key:'name:'+(norm || 'site'),label:raw?raw[0].toUpperCase()+raw.slice(1):'Build site'};
+}
+function collectHotspotSources(){
+  if(hotspotSources)return hotspotSources;
+  const staticRecords=[],dedup=new Set(),towerRefusalDedup=new Set(),plannedStructureSites=[],cancelPool=[];
+  const serviceRequests=new Map(),orderTicksByKey=new Map(),observedTicksByKey=new Map(),serviceRefusals=[],estateDeferrals=[];
+  const NATIVE_PLACEMENT_OUTCOME=/^native placement (?:unconfirmed|response\s+-?\d+)/i;
+  const recordKeyTick=(map,key,t)=>{
+    let list=map.get(key);if(!list){list=[];map.set(key,list);}
+    list.push(t);
+  };
+  const closeRequestsAt=(key,t)=>{
+    const reqs=serviceRequests.get(key);
+    if(!reqs)return;
+    for(const rq of reqs)if(rq.tick<=t && t<rq.closedAt)rq.closedAt=t;
+  };
+  const keepAnchorFor=(owner,tick)=>{
+    const keep=keeps.get(owner);
+    if(keep){const kc=siteCenter(keep,tick);return {x:kc.x,y:kc.y,note:'keep anchor · exact location unrecorded'};}
+    return {x:Math.round((x0+x1)/2),y:Math.round((y0+y1)/2),note:'map center fallback · exact location unrecorded'};
+  };
+  for(const s of match.castleServiceChanges || []){
+    if(!s || typeof s!=='object')continue;
+    const owner=s.seat ?? recordingSeat;
+    const info=serviceBuildingInfo(s.name,s.kind);
+    const key=owner+'/'+info.key;
+    const rawState=String(s.state || '').trim().toLowerCase();
+    const hasCoords=Number.isFinite(s.x) && Number.isFinite(s.y) && (s.x>0 || s.y>0);
+    if(rawState==='requested'){
+      let list=serviceRequests.get(key);if(!list){list=[];serviceRequests.set(key,list);}
+      list.push({tick:s.tick,x:hasCoords?s.x:null,y:hasCoords?s.y:null,closedAt:Infinity,consumed:false});
+      recordKeyTick(orderTicksByKey,key,s.tick);
+      continue;
+    }
+    if(rawState==='observed'){
+      closeRequestsAt(key,s.tick);
+      recordKeyTick(observedTicksByKey,key,s.tick);
+      continue;
+    }
+    const st=classifyHotspotState(s.state,s.reason);
+    if(!st)continue;
+    let x=s.x,y=s.y,anchoredToKeep=false,locationNote='';
+    if(!hasCoords){
+      const anchor=keepAnchorFor(owner,s.tick);
+      x=anchor.x;y=anchor.y;anchoredToKeep=true;locationNote=anchor.note;
+    }
+    let requestTick=null;
+    if(st==='refused'){
+      const reqs=serviceRequests.get(key) || [];
+      for(let i=reqs.length-1;i>=0;i--){
+        const rq=reqs[i];
+        if(rq.tick>s.tick || rq.closedAt<=s.tick)continue;
+        if(s.tick-rq.tick>120)break;
+        if(!hasCoords || rq.x===null || Math.max(Math.abs(rq.x-s.x),Math.abs(rq.y-s.y))<=1){requestTick=rq.tick;break;}
+      }
+    }
+    const reason=(s.reason || s.state || 'service diagnostic failure').trim();
+    const count=Number.isFinite(s.count) && s.count>0?Math.round(s.count):1;
+    const rec={tick:s.tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x,y,tileX:Math.round(x),tileY:Math.round(y),state:st,reason,count,anchoredToKeep,locationNote,source:'service',requestTick};
+    staticRecords.push(rec);
+    if(st==='refused')serviceRefusals.push(rec);
+    dedup.add([s.tick,owner,Math.round(x),Math.round(y),info.key].join('/'));
+  }
+  for(const row of match.constructionChanges || []){
+    if(!Array.isArray(row) || row.length<6)continue;
+    const [tick,owner,what,kind,rx,ry]=row;
+    if(!HOTSPOT_FAILURE_ACTION.test(String(what || '')))continue;
+    const reason=(typeof row[8]==='string' && row[8].trim())?row[8].trim():(typeof row[6]==='string' && row[6].trim())?row[6].trim():String(what);
+    const st=classifyHotspotState(what,reason) || 'failed';
+    const count=Number.isFinite(row[9]) && row[9]>0?Math.round(row[9]):1;
+    const info=serviceBuildingInfo('',kind);
+    const dims=kind>0?structureFootprints.get(kind):null;
+    const cx=dims?rx+(dims[0]-1)/2:rx,cy=dims?ry+(dims[1]-1)/2:ry;
+    staticRecords.push({tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:cx,y:cy,tileX:rx,tileY:ry,state:st,reason,count,anchoredToKeep:false,source:'construction'});
+    dedup.add([tick,owner,rx,ry,info.key].join('/'));
+  }
+  for(const site of sites.values()){
+    // Same-tick cancel+built checkpoints (RecordConstruction retiring a fulfilled plan when the
+    // building is observed standing) represent completion, not an unfulfilled cancellation.
+    const builtTicks=new Set();
+    for(const entry of site.changes)if(entry.what==='built')builtTicks.add(entry.tick);
+    let plannedSince=null,built=false;
+    const cancels=[];
+    for(const entry of site.changes){
+      if(entry.what==='plan'){if(!built && !builtTicks.has(entry.tick) && plannedSince===null)plannedSince=entry.tick;}
+      else if(entry.what==='built'){built=true;plannedSince=null;}
+      else if(entry.what==='lost'){built=false;}
+      else if(entry.what==='cancel'){
+        if(!built && !builtTicks.has(entry.tick) && plannedSince!==null)cancels.push({tick:entry.tick,planTick:plannedSince});
+        plannedSince=null;
+      }
+    }
+    if(site.kind>0 && site.changes.some(e=>e.what==='plan'))plannedStructureSites.push(site);
+    if(cancels.length){
+      const dims=site.kind>0?structureFootprints.get(site.kind):null;
+      const cx=dims?site.x+(dims[0]-1)/2:site.x,cy=dims?site.y+(dims[1]-1)/2:site.y;
+      const minX=site.x,maxX=dims?site.x+dims[0]-1:site.x,minY=site.y,maxY=dims?site.y+dims[1]-1:site.y;
+      const info=serviceBuildingInfo('',site.kind);
+      for(const c of cancels){
+        cancelPool.push({tick:c.tick,owner:site.owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,siteKey:site.key,x:cx,y:cy,tileX:site.x,tileY:site.y,minX,maxX,minY,maxY,state:'unfulfilled',reason:'Plan cancelled before construction',count:1,anchoredToKeep:false,source:'cancel',subsumed:false});
+      }
+    }
+  }
+  const addTowerRefusal=(tick,owner,countToken,rx,ry,tail)=>{
+    const sig=[tick,owner,rx,ry].join('/');
+    if(towerRefusalDedup.has(sig))return;
+    towerRefusalDedup.add(sig);
+    const count=parseAttemptCount(countToken);
+    const reason='constrained tower site refused '+String(countToken).trim()+' funded attempts'+(tail?'; '+tail:'');
+    const matched=cancelPool.find(c=>!c.subsumed && c.owner===owner && ((c.kind>=74 && c.kind<=78) || c.kind===61) && Math.abs(c.tick-tick)<=150 &&
+      ((rx>=c.minX-1 && rx<=c.maxX+1 && ry>=c.minY-1 && ry<=c.maxY+1) || Math.max(Math.abs(c.x-rx),Math.abs(c.y-ry))<=3));
+    if(matched){
+      matched.subsumed=true;
+      staticRecords.push({tick,owner,kind:matched.kind,buildingKey:matched.buildingKey,buildingName:matched.buildingName,siteKey:matched.siteKey,x:matched.x,y:matched.y,tileX:rx,tileY:ry,state:'refused',reason,count,anchoredToKeep:false,source:'event'});
+      return;
+    }
+    const info=serviceBuildingInfo('tower',61);
+    staticRecords.push({tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:rx,y:ry,tileX:rx,tileY:ry,state:'refused',reason,count,anchoredToKeep:false,source:'event'});
+  };
+  const addRefusalEvent=(tick,owner,kindHint,nameHint,rx,ry,state,reason,count=1,anchoredToKeep=false,locationNote='',source='event',requestTick=null)=>{
+    const info=serviceBuildingInfo(nameHint,kindHint);
+    const sig=[tick,owner,Math.round(rx),Math.round(ry),info.key,reason].join('/');
+    if(dedup.has(sig))return null;
+    dedup.add(sig);
+    const rec={tick,owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,x:rx,y:ry,tileX:Math.round(rx),tileY:Math.round(ry),state,reason,count,anchoredToKeep,locationNote,source,requestTick};
+    staticRecords.push(rec);
+    return rec;
+  };
+  const pendingEstateOrders=new Map(),moatRefusals=[];
+  for(const e of events){
+    const msg=e.message || '';
+    if(!msg || /^Castle service /i.test(msg))continue;
+    let m=/^Estate seat (\d+),\s*keep owner \d+,\s*native (\d+),\s*([a-z][a-z0-9 _-]*?)\s+mapper\s+-?\d+\s+at\s+(\d+)\s*,\s*(\d+)/i.exec(msg);
+    if(m){
+      const owner=e.seat ?? +m[1],info=serviceBuildingInfo(m[3]),orderKey=owner+'/'+info.key;
+      pendingEstateOrders.set(orderKey,{tick:e.tick,nativeTime:+m[2],x:+m[4],y:+m[5]});
+      recordKeyTick(orderTicksByKey,orderKey,e.tick);
+      continue;
+    }
+    m=/^Estate seat (\d+)\s+observed\s+([a-z][a-z0-9 _-]*?)\s+at\s+native\s+\d+/i.exec(msg);
+    if(m){
+      const owner=e.seat ?? +m[1],info=serviceBuildingInfo(m[2]),orderKey=owner+'/'+info.key;
+      pendingEstateOrders.delete(orderKey);
+      closeRequestsAt(orderKey,e.tick);
+      recordKeyTick(observedTicksByKey,orderKey,e.tick);
+      continue;
+    }
+    m=/^Estate seat (\d+)\s+deferred\s+([a-z][a-z0-9 _-]*?)\s+at\s+native\s+(\d+)\s*,\s*(.+)$/i.exec(msg);
+    if(m){
+      const owner=e.seat ?? +m[1],nativeTime=+m[3],info=serviceBuildingInfo(m[2]);
+      const reason=m[4].replace(/,\s*next native review\s+\d+\.?\s*$/i,'').replace(/\.\s*$/,'').trim() || 'deferred';
+      const st=/block|obstruct|no\s+(?:walkable|clear|dry)|overlap|reserved/i.test(reason)?'blocked':/unconfirmed|refus|reject|response\s+-|unavailable/i.test(reason)?'failed':'deferred';
+      const orderKey=owner+'/'+info.key,placementOutcome=NATIVE_PLACEMENT_OUTCOME.test(reason);
+      const ord=placementOutcome?pendingEstateOrders.get(orderKey):null;
+      let rx,ry,anchored=false,locNote='',requestTick=null;
+      if(ord && nativeTime>=ord.nativeTime && nativeTime-ord.nativeTime<=160){
+        rx=ord.x;ry=ord.y;requestTick=ord.tick;pendingEstateOrders.delete(orderKey);
+        const reqs=serviceRequests.get(orderKey) || [];
+        for(let i=reqs.length-1;i>=0;i--){
+          const rq=reqs[i];
+          if(!rq.consumed && rq.closedAt>e.tick && Math.abs(rq.tick-ord.tick)<=10){rq.consumed=true;break;}
+        }
+      }else if(placementOutcome){
+        const reqs=serviceRequests.get(orderKey) || [];
+        let matchedReq=null;
+        for(let i=reqs.length-1;i>=0;i--){
+          const rq=reqs[i];
+          if(rq.tick>e.tick || rq.consumed || rq.closedAt<=e.tick)continue;
+          if(e.tick-rq.tick>160)break;
+          if(rq.x!==null){matchedReq=rq;break;}
+        }
+        if(matchedReq){
+          rx=matchedReq.x;ry=matchedReq.y;requestTick=matchedReq.tick;matchedReq.consumed=true;
+        }else{
+          const anchor=keepAnchorFor(owner,e.tick);
+          rx=anchor.x;ry=anchor.y;anchored=true;locNote=anchor.note;
+        }
+      }else{
+        const anchor=keepAnchorFor(owner,e.tick);
+        rx=anchor.x;ry=anchor.y;anchored=true;locNote=anchor.note;
+      }
+      const rec=addRefusalEvent(e.tick,owner,info.kind,m[2],rx,ry,st,reason,1,anchored,locNote,'estate-defer',requestTick);
+      if(rec && placementOutcome)estateDeferrals.push(rec);
+      continue;
+    }
+    m=/^Native moat plan refused at (\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
+    if(m){
+      const owner=e.seat ?? recordingSeat,rx=+m[1],ry=+m[2];
+      addRefusalEvent(e.tick,owner,-1,'moat',rx,ry,'refused',m[3] || 'Native moat plan refused');
+      moatRefusals.push({tick:e.tick,owner,x:rx,y:ry});
+      continue;
+    }
+    m=/constrained tower site refused\s+([a-z]+|\d+)\s+funded\s+attempts?\s+at\s+(\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
+    if(m){addTowerRefusal(e.tick,e.seat ?? recordingSeat,m[1],+m[2],+m[3],(m[4] || '').trim());continue;}
+    m=/^Estate seat (\d+)\s+deferred\s+([a-z][a-z0-9 _-]*?)\s+at\s+(\d+)\s*,\s*(\d+)[,:;]\s*(.+)/i.exec(msg);
+    if(m){addRefusalEvent(e.tick,e.seat ?? +m[1],null,m[2],+m[3],+m[4],'deferred',m[5].replace(/\.\s*$/,'').trim());continue;}
+  }
+  for(const lc of match.castleLayerChanges || []){
+    const msg=lc.reason || '';
+    const m=/constrained tower site refused\s+([a-z]+|\d+)\s+funded\s+attempts?\s+at\s+(\d+)\s*,\s*(\d+)(?:;\s*(.+))?/i.exec(msg);
+    if(m)addTowerRefusal(lc.tick,lc.seat ?? recordingSeat,m[1],+m[2],+m[3],(m[4] || '').trim());
+  }
+  const tileCancelBuckets=new Map();
+  for(const c of cancelPool){
+    if(c.subsumed)continue;
+    if(c.kind<0){
+      const bk=c.owner+'|'+c.kind+'|'+c.tick;
+      let list=tileCancelBuckets.get(bk);if(!list){list=[];tileCancelBuckets.set(bk,list);}
+      list.push(c);
+    }else{
+      staticRecords.push(c);
+    }
+  }
+  // Same-tick connected tile plans (3x3 moat patches, stair runs, wall segments) retire as one patch,
+  // and moat patches retiring after a recorded Native moat plan refused event are subsumed by that refusal.
+  for(const list of tileCancelBuckets.values()){
+    const byPos=new Map();
+    for(const item of list)byPos.set(item.tileX+','+item.tileY,item);
+    const seen=new Set();
+    for(const start of list){
+      const sk=start.tileX+','+start.tileY;
+      if(seen.has(sk))continue;
+      const comp=[],q=[start];seen.add(sk);
+      for(let qi=0;qi<q.length;qi++){
+        const cur=q[qi];comp.push(cur);
+        for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){
+          if(!dx && !dy)continue;
+          const nk=(cur.tileX+dx)+','+(cur.tileY+dy);
+          if(seen.has(nk))continue;
+          const nb=byPos.get(nk);
+          if(nb){seen.add(nk);q.push(nb);}
+        }
+      }
+      const first=comp[0];
+      if(first.kind===-1 && moatRefusals.some(r=>r.owner===first.owner && first.tick>=r.tick && first.tick<=r.tick+3000 && comp.some(t=>Math.max(Math.abs(t.tileX-r.x),Math.abs(t.tileY-r.y))<=2))){
+        continue;
+      }
+      let sx=0,sy=0;
+      for(const t of comp){sx+=t.x;sy+=t.y;}
+      const cx=sx/comp.length,cy=sy/comp.length;
+      staticRecords.push({...first,x:cx,y:cy,tileX:Math.round(cx),tileY:Math.round(cy),count:1});
+    }
+  }
+  // Correlate paired castle-service refusals (FrontierCastleLayers.cs:103-109,154-155) and settlement
+  // placement outcomes (FrontierSettlement.cs:38-57,123-143) emitted for the SAME build submission:
+  // count the submission once while keeping the second diagnostic as a supplemental record so both reasons survive.
+  if(serviceRefusals.length && estateDeferrals.length){
+    for(const list of orderTicksByKey.values())list.sort((a,b)=>a-b);
+    for(const list of observedTicksByKey.values())list.sort((a,b)=>a-b);
+    const hasTickBetween=(map,key,t1,t2)=>{
+      const lo=Math.min(t1,t2),hi=Math.max(t1,t2);
+      const list=map.get(key);
+      if(!list)return false;
+      for(const ot of list){if(ot>lo && ot<hi)return true;}
+      return false;
+    };
+    serviceRefusals.sort(byTick);
+    estateDeferrals.sort(byTick);
+    for(const s of serviceRefusals){
+      const key=s.owner+'/'+s.buildingKey;
+      let best=null,bestDelta=Infinity;
+      for(const e of estateDeferrals){
+        if(e.paired || e.owner!==s.owner || e.buildingKey!==s.buildingKey)continue;
+        const coordMatch=!s.anchoredToKeep && !e.anchoredToKeep && Math.max(Math.abs(s.tileX-e.tileX),Math.abs(s.tileY-e.tileY))<=1;
+        // Only inherit cursor coordinates for a timeout outcome after an already-recorded refusal (zero future lookahead).
+        const timeoutAnchorFallback=e.anchoredToKeep && !s.anchoredToKeep && e.tick>=s.tick;
+        if(!coordMatch && !timeoutAnchorFallback)continue;
+        if(s.requestTick!=null && e.requestTick!=null){
+          if(Math.abs(s.requestTick-e.requestTick)>10)continue;
+        }else{
+          if(e.requestTick!=null && e.requestTick>s.tick+5)continue;
+          if(s.requestTick!=null && s.requestTick>e.tick+5)continue;
+        }
+        const okAfter=e.tick>=s.tick && e.tick-s.tick<=140;
+        const okBefore=s.tick>e.tick && s.tick-e.tick<=60;
+        if(!okAfter && !okBefore)continue;
+        if(hasTickBetween(orderTicksByKey,key,s.tick,e.tick))continue;
+        if(hasTickBetween(observedTicksByKey,key,s.tick,e.tick))continue;
+        const delta=Math.abs(e.tick-s.tick);
+        if(delta<bestDelta){best=e;bestDelta=delta;}
+      }
+      if(best){
+        best.paired=true;s.paired=true;
+        if(best.anchoredToKeep && !s.anchoredToKeep){
+          best.x=s.x;best.y=s.y;best.tileX=s.tileX;best.tileY=s.tileY;best.anchoredToKeep=false;best.locationNote='';
+        }
+        if(best.tick>=s.tick)best.supplemental=true;
+        else s.supplemental=true;
+      }
+    }
+  }
+  staticRecords.sort((a,b)=>a.tick-b.tick || (a.supplemental?1:0)-(b.supplemental?1:0));
+  hotspotSources={staticRecords,plannedStructureSites};
+  return hotspotSources;
+}
+function hotspotsAt(tick){
+  const cacheKey=tick+'|'+ownerFilter.value;
+  if(hotspotCache?.key===cacheKey)return hotspotCache.items;
+  const {staticRecords,plannedStructureSites}=collectHotspotSources();
+  const combined=staticRecords.slice();
+  for(const site of plannedStructureSites){
+    if(!ownerAllowed(site.owner))continue;
+    const st=constructionAt(site,tick);
+    if(!st.planned || st.built)continue;
+    let planTick=null;
+    for(let i=st.history.length-1;i>=0;i--){
+      const e=st.history[i];
+      if(e.what==='built' || e.what==='cancel')break;
+      if(e.what==='plan')planTick=e.tick;
+    }
+    if(planTick===null || tick-planTick<600)continue;
+    const center=siteCenter(site,tick,st);
+    const info=serviceBuildingInfo('',site.kind);
+    combined.push({tick:planTick,lastTick:tick,owner:site.owner,kind:info.kind,buildingKey:info.key,buildingName:info.label,siteKey:site.key,x:center.x,y:center.y,tileX:site.x,tileY:site.y,state:'unfulfilled',reason:'Planned site unfulfilled ('+(tick-planTick).toLocaleString()+' ticks)',count:1,anchoredToKeep:false,source:'unfulfilled'});
+  }
+  const items=aggregateHotspotRecords(combined,tick,{ownerAllowed});
+  hotspotCache={key:cacheKey,items};
+  return items;
+}
+function prepareHotspots(f,X,Y,scale){
+  hitHotspots=[];
+  if(!layer('hotspots'))return [];
+  const items=hotspotsAt(f.tick);
+  if(!items.length)return [];
+  ctx.save();ctx.font='700 11px "Segoe UI", sans-serif';
+  const placed=[],plan=[];
+  for(const h of items){
+    const px=X(h.x),py=Y(h.y);
+    if(px<-80 || px>view.w+80 || py<-50 || py>view.h+50)continue;
+    const selected=selectedHotspotId===h.id;
+    const ringR=Math.max(7,Math.min(18,scale*1.6));
+    const countLabel=h.count.toLocaleString()+'×';
+    const text=scale>=5.5 || selected?countLabel+' '+h.buildingName:countLabel;
+    const pillW=Math.min(180,Math.max(32,ctx.measureText(text).width+20)),pillH=18;
+    let bx=Math.max(pillW/2+4,Math.min(view.w-pillW/2-4,px));
+    let by=h.anchoredToKeep?(py<64?py-ringR-12:py+ringR+14):py-ringR-11;
+    if(by<pillH/2+4)by=py+ringR+11;
+    if(by>view.h-pillH/2-4)by=py-ringR-11;
+    for(let tries=0;tries<5;tries++){
+      const hit=placed.some(p=>Math.abs(bx-p.x)<(pillW+p.w)/2+3 && Math.abs(by-p.y)<pillH+2);
+      if(!hit)break;
+      by=by-pillH-3>=pillH/2+4?by-pillH-3:by+pillH+3;
+    }
+    placed.push({x:bx,y:by,w:pillW,h:pillH});
+    const entry={hotspot:h,px,py,bx,by,pillW,pillH,ringR,text,selected};
+    plan.push(entry);
+    hitHotspots.push({hotspot:h,x:px,y:py,ringR,left:bx-pillW/2,right:bx+pillW/2,top:by-pillH/2,bottom:by+pillH/2});
+  }
+  ctx.restore();
+  return plan;
+}
+function paintHotspots(plan){
+  if(!plan.length)return;
+  ctx.save();ctx.font='700 11px "Segoe UI", sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+  for(const {hotspot:h,px,py,bx,by,pillW,pillH,ringR,text,selected} of plan){
+    const border=h.danger?'#ff6b5c':'#f5a623';
+    const bg=h.danger?'#47151bf2':'#3d270ef2';
+    const wash=h.danger?'rgba(255,95,82,0.16)':'rgba(245,166,35,0.15)';
+    const fg=h.danger?'#fff2ee':'#fff7e6';
+    ctx.fillStyle=wash;ctx.strokeStyle=selected?'#ffdc87':border;ctx.lineWidth=selected?2:1.4;ctx.setLineDash(hotspotRingDash);
+    ctx.beginPath();ctx.arc(px,py,ringR,0,2*Math.PI);ctx.fill();ctx.stroke();
+    ctx.setLineDash(emptyDash);
+    ctx.fillStyle=border;ctx.beginPath();ctx.moveTo(px,py-3);ctx.lineTo(px+3,py);ctx.lineTo(px,py+3);ctx.lineTo(px-3,py);ctx.closePath();ctx.fill();
+    ctx.strokeStyle=selected?'#ffdc87':border;ctx.lineWidth=1;
+    ctx.beginPath();ctx.moveTo(px,py+(by<py?-ringR:ringR));ctx.lineTo(bx,by+(by<py?pillH/2:-pillH/2));ctx.stroke();
+    ctx.fillStyle=bg;ctx.strokeStyle=selected?'#ffdc87':border;ctx.lineWidth=selected?2:1.5;
+    ctx.beginPath();ctx.roundRect(bx-pillW/2,by-pillH/2,pillW,pillH,9);ctx.fill();ctx.stroke();
+    ctx.fillStyle=sides[h.owner] || '#dce4df';ctx.beginPath();ctx.arc(bx-pillW/2+7.5,by,3,0,2*Math.PI);ctx.fill();
+    ctx.fillStyle=fg;ctx.fillText(text,bx+3.5,by+.5,pillW-16);
+  }
+  ctx.restore();
+}
+function unitRangeKey(unit){
+  return 'unit:'+unit[0]+'/'+(unit[4]!=null?unit[4]:unit[1]+'@'+unit[2]+','+unit[3]);
+}
+function resolveMountedArtillery(frame){
+  const bySite=new Map(),byUnit=new Map();
+  if(!Array.isArray(frame?.troops) || !frame.troops.length)return {bySite,byUnit};
+  const towers=[];
+  for(const site of sites.values()){
+    const kind=siteKindAt(site,frame.tick);
+    if((kind!==77 && kind!==78) || !ownerAllowed(site.owner))continue;
+    const st=constructionAt(site,frame.tick);
+    if(!st.built)continue;
+    const c=siteCenter(site,frame.tick,st);
+    const sinceTick=siteInstanceTick(site,frame.tick,st);
+    const id=terrainTicks.length?siteBuildingIdAt(site,frame.tick,st,sinceTick):0;
+    towers.push({site,b:c.bounds,cx:c.x,cy:c.y,sinceTick,id});
+  }
+  if(!towers.length)return {bySite,byUnit};
+  towers.sort((a,b)=>a.site.key<b.site.key?-1:a.site.key>b.site.key?1:0);
+  for(const u of frame.troops){
+    if(!ownerAllowed(u[0]) || (u[1]!==61 && u[1]!==41))continue;
+    const ux=u[2],uy=u[3];
+    const fp=terrainTicks.length?footprintAt(ux,uy,frame.tick):null;
+    if(fp?.current && fp.site){
+      const matched=towers.find(t=>t.site.key===fp.site.key && t.site.owner===u[0]);
+      if(matched){
+        let list=bySite.get(matched.site.key);if(!list){list=[];bySite.set(matched.site.key,list);}
+        list.push(u);byUnit.set(u,matched.site.key);
+      }
+      continue;
+    }
+    const land=terrainTicks.length?terrainAt(terrainRows,ux,uy,frame.tick):null;
+    const survey=land && land[4]>=0?Math.max(land[0],terrainAt(coverageRows,ux,uy,frame.tick)?.[0]??-1):-1;
+    let best=null,bestDist=Infinity;
+    for(const t of towers){
+      if(t.site.owner!==u[0])continue;
+      if(ux<t.b.minX || ux>t.b.maxX || uy<t.b.minY || uy>t.b.maxY)continue;
+      if(survey>=t.sinceTick && (land[6]===0 || (t.id>0 && land[6]!==t.id)))continue;
+      const d=Math.hypot(ux-t.cx,uy-t.cy);
+      if(d<bestDist){best=t;bestDist=d;}
+    }
+    if(best){
+      let list=bySite.get(best.site.key);if(!list){list=[];bySite.set(best.site.key,list);}
+      list.push(u);byUnit.set(u,best.site.key);
+    }
+  }
+  return {bySite,byUnit};
+}
+function siteRangeInfo(site,tick,frame,focused=false,mounted=null){
+  if(!site)return null;
+  const kind=siteKindAt(site,tick),spec=FORTIFICATION_RANGES.get(kind);
+  if(!spec)return null;
+  const state=constructionAt(site,tick);
+  if(!state.built && !state.planned)return null;
+  const center=siteCenter(site,tick,state);
+  const rings=spec.rings.map(r=>({...r}));
+  const mountedUnits=spec.artilleryCap && state.built?((mounted || resolveMountedArtillery(frame)).bySite.get(site.key) || []):[];
+  if(spec.artilleryCap && state.built){
+    if(mountedUnits.length){
+      const seenTypes=new Set();
+      for(const mu of mountedUnits){
+        if(seenTypes.has(mu[1]))continue;seenTypes.add(mu[1]);
+        const uSpec=UNIT_ARTILLERY_RANGES.get(mu[1]);
+        if(uSpec)rings.push({radius:uSpec.radius,role:'artillery',basis:uSpec.basis,mounted:true,label:'Mounted '+uSpec.label});
+      }
+    }else if(focused){
+      rings.push({radius:spec.artilleryCap,role:'artillery',basis:'ai-envelope',capability:true,label:'Ballista cap '+spec.artilleryCap+'t (AI ref)'});
+    }
+  }
+  return {key:'site:'+site.key,owner:site.owner,x:center.x,y:center.y,planned:!state.built,name:siteNameAt(site,tick),rings,mountedUnits};
+}
+function unitRangeInfo(unit){
+  if(!unit)return null;
+  const spec=UNIT_ARTILLERY_RANGES.get(unit[1]);
+  if(!spec)return null;
+  return {key:unitRangeKey(unit),owner:unit[0],x:unit[2],y:unit[3],planned:false,name:unitName(unit[1]),rings:[{...spec}]};
+}
+function rangeKeyForTarget(target,f,mounted=null){
+  if(!target)return null;
+  const m=mounted || resolveMountedArtillery(f);
+  if(target.unit){
+    const mountKey=m.byUnit.get(target.unit);
+    if(mountKey)return 'site:'+mountKey;
+    if(UNIT_ARTILLERY_RANGES.has(target.unit[1]))return unitRangeKey(target.unit);
+  }
+  const siteInfo=target.site?siteRangeInfo(target.site,f.tick,f,true,m):null;
+  if(siteInfo)return siteInfo.key;
+  return null;
+}
+function drawRangeRings(f,X,Y,scale){
+  const focusedKeys=new Set(),entries=new Map(),mounted=resolveMountedArtillery(f);
+  let hoveredTarget=null;
+  if(hoverPointer && !drag && hoverPointer.x>=0 && hoverPointer.y>=0 && hoverPointer.x<=view.w && hoverPointer.y<=view.h){
+    hoveredTarget=mapTarget(hoverPointer.x,hoverPointer.y,f);
+    hoveredRangeKey=rangeKeyForTarget(hoveredTarget,f,mounted);
+  }else if(!hoverPointer || drag){
+    hoveredRangeKey=null;
+  }
+  if(hoveredRangeKey){
+    focusedKeys.add(hoveredRangeKey);
+    if(hoveredRangeKey.startsWith('site:')){
+      const hs=sites.get(hoveredRangeKey.slice(5)) || hoveredTarget?.site;
+      const info=hs?siteRangeInfo(hs,f.tick,f,true,mounted):null;
+      if(info)entries.set(info.key,info);
+    }else if(hoveredRangeKey.startsWith('unit:') && hoveredTarget?.unit){
+      const info=unitRangeInfo(hoveredTarget.unit);
+      if(info)entries.set(info.key,info);
+    }
+  }
+  if(selectedSite){
+    const ss=sites.get(selectedSite);
+    if(ss && ownerAllowed(ss.owner)){
+      const info=siteRangeInfo(ss,f.tick,f,true,mounted);
+      if(info){focusedKeys.add(info.key);entries.set(info.key,info);}
+    }
+  }
+  if(selectedUnitRef){
+    const live=(f.troops || []).find(u=>u[0]===selectedUnitRef.owner && (selectedUnitRef.id!=null?u[4]===selectedUnitRef.id:u[1]===selectedUnitRef.type && u[2]===selectedUnitRef.x && u[3]===selectedUnitRef.y));
+    if(live && ownerAllowed(live[0]) && unitAllowed(live[1])){
+      const mountKey=mounted.byUnit.get(live);
+      if(mountKey){
+        const ms=sites.get(mountKey);
+        const info=ms?siteRangeInfo(ms,f.tick,f,true,mounted):null;
+        if(info){focusedKeys.add(info.key);entries.set(info.key,info);}
+      }else{
+        const info=unitRangeInfo(live);
+        if(info){focusedKeys.add(info.key);entries.set(info.key,info);}
+      }
+    }
+  }
+  if(layer('ranges')){
+    for(const site of sites.values()){
+      if(!ownerAllowed(site.owner))continue;
+      const st=constructionAt(site,f.tick);
+      if(!st.built)continue;
+      const key='site:'+site.key;
+      const info=entries.get(key) || siteRangeInfo(site,f.tick,f,focusedKeys.has(key),mounted);
+      if(!info)continue;
+      if(!entries.has(info.key))entries.set(info.key,info);
+    }
+    for(const u of f.troops || []){
+      if(!ownerAllowed(u[0]) || !unitAllowed(u[1]))continue;
+      const info=unitRangeInfo(u);
+      if(!info)continue;
+      if(mounted.byUnit.has(u) && !focusedKeys.has(info.key))continue;
+      if(!entries.has(info.key))entries.set(info.key,info);
+    }
+  }
+  if(!entries.size)return;
+  const ordered=[...entries.values()].sort((a,b)=>(focusedKeys.has(a.key)?1:0)-(focusedKeys.has(b.key)?1:0));
+  const placedLabels=[];
+  ctx.save();
+  for(const entry of ordered){
+    const focused=focusedKeys.has(entry.key),px=X(entry.x),py=Y(entry.y),color=sides[entry.owner] || '#dce4df';
+    for(let ri=0;ri<entry.rings.length;ri++){
+      const ring=entry.rings[ri],radPx=ring.radius*scale;
+      if(px+radPx<-20 || px-radPx>view.w+20 || py+radPx<-20 || py-radPx>view.h+20)continue;
+      const isArtillery=ring.role==='artillery',strokeColor=isArtillery?'#f5b954':color;
+      ctx.globalAlpha=focused?(ring.capability?.035:entry.planned?.05:.085):.035;
+      ctx.fillStyle=strokeColor;ctx.beginPath();ctx.arc(px,py,radPx,0,2*Math.PI);ctx.fill();
+      ctx.globalAlpha=focused?(ring.capability?.58:entry.planned?.68:.9):.44;
+      ctx.strokeStyle=strokeColor;ctx.lineWidth=focused?(ring.capability?1.3:1.9):1.15;
+      ctx.setLineDash(ring.capability?rangeCapDash:isArtillery?rangeArtilleryDash:rangeGarrisonDash);
+      ctx.beginPath();ctx.arc(px,py,radPx,0,2*Math.PI);ctx.stroke();
+      if(focused){
+        ctx.setLineDash(emptyDash);ctx.globalAlpha=1;ctx.font='600 11px "Segoe UI", sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+        const label=ring.label+(entry.planned?' (plan)':'');
+        const lw=ctx.measureText(label).width+12,lh=17;
+        const lx=Math.max(lw/2+4,Math.min(view.w-lw/2-4,px));
+        const topEdge=py-radPx-10,botEdge=py+radPx+10;
+        let ly=topEdge>=lh/2+4 && topEdge<=view.h-lh/2-4?topEdge:botEdge>=lh/2+4 && botEdge<=view.h-lh/2-4?botEdge:lh/2+6+ri*(lh+4);
+        for(let tries=0;tries<4;tries++){
+          if(!placedLabels.some(p=>Math.abs(lx-p.x)<(lw+p.w)/2+4 && Math.abs(ly-p.y)<lh+3))break;
+          ly=ly+lh+4<=view.h-lh/2-4?ly+lh+4:Math.max(lh/2+4,ly-lh-4);
+        }
+        placedLabels.push({x:lx,y:ly,w:lw});
+        ctx.fillStyle='#09151df0';ctx.strokeStyle=strokeColor;ctx.lineWidth=1.1;
+        ctx.beginPath();ctx.roundRect(lx-lw/2,ly-lh/2,lw,lh,4);ctx.fill();ctx.stroke();
+        ctx.fillStyle=strokeColor;ctx.fillText(label,lx,ly+.5);
+      }
+    }
+    if(focused){
+      ctx.setLineDash(emptyDash);ctx.globalAlpha=.85;ctx.strokeStyle=color;ctx.lineWidth=1.2;
+      ctx.beginPath();ctx.moveTo(px-5,py);ctx.lineTo(px+5,py);ctx.moveTo(px,py-5);ctx.lineTo(px,py+5);ctx.stroke();
+    }
+  }
+  ctx.setLineDash(emptyDash);ctx.globalAlpha=1;ctx.restore();
 }
 function highlightCombat(f,X,Y){
   if(!layer('combat'))return;
@@ -1030,8 +1812,11 @@ function overview(f){
   if(mini.hidden)return;
   const c=mini.getContext('2d'),X=x=>224*(x-x0)/(x1-x0),Y=y=>224*(y-y0)/(y1-y0);
   c.clearRect(0,0,224,224);
-  for(const [seat,,x,y] of [...(f.buildings || []),...f.troops]){
+  for(const [seat,,x,y] of f.buildings || []){
     if(ownerAllowed(seat)){c.fillStyle=sides[seat];c.fillRect(X(x),Y(y),3,3);}
+  }
+  for(const [seat,type,x,y] of f.troops){
+    if(ownerAllowed(seat) && unitAllowed(type)){c.fillStyle=sides[seat];c.fillRect(X(x),Y(y),3,3);}
   }
   for(const s of keeps.values())if(ownerAllowed(s.owner) && constructionAt(s,f.tick).built && !f.worldEnded){
     const center=siteCenter(s,f.tick);
@@ -1054,16 +1839,20 @@ function draw(mapOnly=false){
   $('zoom-level').textContent=Number(zoom.toFixed(1))+'×';
   backdrop(f,X,Y,scale,w,h);
   if(!f.worldEnded && model.hasWorld){
-    drawConstruction(f,X,Y,scale);drawForces(f,X,Y,scale);drawFormationOrders(f,X,Y);
+    drawConstruction(f,X,Y,scale);drawForces(f,X,Y,scale);
+    const hotspotPlan=prepareHotspots(f,X,Y,scale);
+    drawFormationOrders(f,X,Y);
     if(layer('built'))labelKeeps(f,X,Y);
     highlightCombat(f,X,Y);
+    drawRangeRings(f,X,Y,scale);
+    paintHotspots(hotspotPlan);
   }else{
-    hitSites=[];ctx.fillStyle='#d3e2e0';ctx.font='16px Segoe UI';ctx.textAlign='center';
+    hitSites=[];hitClusters=[];hitHotspots=[];hoveredRangeKey=null;ctx.fillStyle='#d3e2e0';ctx.font='16px Segoe UI';ctx.textAlign='center';
     ctx.fillText(f.worldEnded?'Battlefield recording ended':'No battlefield on this seat',w/2,h/2);
   }
   compass();overview(f);
   if(tile){ctx.strokeStyle='#ffd48e';ctx.lineWidth=2;ctx.strokeRect(X(tile.x-.5),Y(tile.y-.5),scale,scale);}
-  updateHoverTip(f);
+  updateHoverTip(f,true);
   if(mapOnly===true)return;
   inspectTile(f);updateEconomy(f.tick);updateDecisions(f.tick);updateHistory(f);
   updateWorkforce(f);
@@ -1128,10 +1917,12 @@ milestones.sort((a,b)=>a.tick-b.tick);
 milestones.push({tick:match.tick ?? frames[frames.length-1]?.tick ?? 1,message:'Result · '+(match.outcome || 'Recording ended')});
 jumps.onchange=()=>{stop();goTick(Number(jumps.value))};
 
-const ownerFilter=document.querySelector('#owner');
+const ownerFilter=document.querySelector('#owner'),unitFilter=document.querySelector('#unit-filter');
 for(const player of players){const option=document.createElement('option');option.value=player.seat;option.textContent=player.name || 'Seat '+player.seat;ownerFilter.append(option);}
-const layer=id=>document.querySelector('#show-'+id).checked;
+const layer=id=>!!document.querySelector('#show-'+id)?.checked;
 const ownerAllowed=owner=>ownerFilter.value==='all' || Number(ownerFilter.value)===owner;
+const unitFilterValue=()=>unitFilter?.value || 'all';
+const unitAllowed=type=>unitMatchesFilter(type,unitFilterValue());
 const lordName=owner=>names.get(owner) || 'Seat '+owner;
 const formatTick=tick=>'Tick '+Number(tick).toLocaleString();
 const typeNames=new Map([[7,'Hunter'],[13,'Blacksmith'],[14,'Poleturner'],[49,'Drawbridge'],[50,'Tunnel entrance'],[54,'Siege tent'],[55,'Campground'],[60,'Gatehouse'],[61,'Tower'],[62,'Gallows'],[63,'Stocks'],[64,'Witch hoist'],[65,'Maypole'],[66,'Garden'],[67,'Killing pit'],[68,'Pitch ditch'],[69,'Siege tower'],[70,'Water pot'],[71,'Keep doorway'],[72,'Keep doorway'],[73,'Keep doorway'],[1,'Hovel'],[3,'Woodcutter'],[4,'Ox tether'],[5,'Iron mine'],[8,'Mercenary post'],[9,'Barracks'],[10,'Stockpile'],[11,'Armoury'],[12,'Fletcher'],[15,'Armourer'],[16,'Tanner'],[17,'Bakery'],[19,'Granary'],[20,'Quarry'],[22,'Inn'],[24,'Engineers guild'],[26,'Market'],[30,'Wheat farm'],[32,'Orchard'],[33,'Dairy farm'],[34,'Mill'],[45,'Gatehouse'],[46,'Gatehouse'],[74,'Lookout tower'],[75,'Perimeter tower'],[76,'Defence tower'],[77,'Square tower'],[78,'Round tower'],[79,'Destroyed round tower'],[80,'Catapult tent'],[81,'Trebuchet tent'],[82,'Siege tower tent'],[83,'Ram tent'],[84,'Shield tent'],[85,'Tunnel construction'],[86,'Destroyed lookout'],[87,'Destroyed perimeter tower'],[88,'Destroyed defence tower'],[89,'Destroyed square tower'],[90,'Wall ruins'],[108,'Bedouin stockade'],[-25,'Wall'],[-27,'Stairs'],[-1,'Moat']]);
@@ -1441,7 +2232,8 @@ const productionGoals=match.productionGoals || [];
 const statusText=entry=>entry.what==='plan'?'Plan recorded':entry.what==='cancel'?'Plan cancelled':entry.what==='digging'?'Excavation observed':entry.what==='lost'?(entry.sampled?'First absent in sample':'Loss observed'):(entry.sampled?'First seen in sample':'Built observed');
 document.querySelector('#recording-note').textContent=hasConstruction ? 'Scrub to compare plans and observed construction. Filled blue tiles are dug moat; outlined plans do not prove digging. Select a site for its observed state, workers and history.' : 'Historic recording. Building appearances and absences come from sampled frames. Unrecorded wall subtypes, workplace fields and worker activities are shown as unavailable.';
 document.querySelector('#order-note').textContent=formationOrders.length ? 'Latest order per lord is drawn for 1,800 ticks. Select an order to inspect its starting positions and destination.' : 'Formation orders were not recorded in this match.';
-let selectedSite=null,selectedOrder=null,hitSites=[],zoom=1;
+let selectedSite=null,selectedOrder=null,selectedHotspotId=null,selectedCluster=null,selectedUnitRef=null,hoveredRangeKey=null;
+let hitSites=[],hitClusters=[],hitHotspots=[],hotspotSources=null,hotspotCache=null,zoom=1;
 function goTick(tick){
   if(!frames.length || !Number.isFinite(tick))return;
   cursorOverride=Math.max(model.firstTick,Math.min(model.lastTick,tick));
@@ -1562,6 +2354,8 @@ function updateInspector(site,frame){
   const disabled=row?.[6];fact(facts,'Workplace status'+age,disabled===true || disabled===1?'Industry sleeping (disabled)':disabled===false || disabled===0?'Industry awake · activity unconfirmed':'Unavailable · not recorded');
   fact(facts,'Staff assigned / capacity'+age,(knownNumber(row?.[7])?row[7]:'Unknown')+' / '+(knownNumber(row?.[8])?row[8]:'Unknown'));
   if(row?.[11]===1)fact(facts,'Supplies'+age,'Waiting for resources · shortage recorded');
+  const rangeInfo=siteRangeInfo(site,frame.tick,frame,true);
+  if(rangeInfo)fact(facts,'Tactical range',rangeInfo.rings.map(r=>r.label).join(' · '));
   document.querySelector('#site-freshness').textContent=data.tick===null?'Workplace details unavailable · this recording has no supported state for this site.':
     (data.current?'Observed at ':'Last recorded at ')+formatTick(data.tick)+' · '+(frame.tick-data.tick)+' ticks old'+(!data.current?' · current workplace state unavailable':'');
   const workers=document.querySelector('#worker-list');workers.replaceChildren();
@@ -1631,22 +2425,48 @@ function canvasPointer(event){
   if(!Number.isFinite(x) || !Number.isFinite(y) || !(w>0 && h>0) || x<0 || y<0 || x>w || y>h)return null;
   return {x,y};
 }
-function clearHover(){hoverPointer=null;$('tip').hidden=true;}
-function updateHoverTip(f=displayedFrame()){
+function clearHover(redraw=true){
+  hoverPointer=null;$('tip').hidden=true;
+  if(hoveredRangeKey){hoveredRangeKey=null;if(redraw && view)draw(true);}
+}
+function updateHoverTip(f=displayedFrame(),fromDraw=false){
   const tip=$('tip');
   if(!view || drag || !hoverPointer || !f || f.worldEnded || !f.hasBattlefield || !(view.w>0 && view.h>0 && view.scale>0)){
-    tip.hidden=true;return;
+    tip.hidden=true;
+    if(!fromDraw && hoveredRangeKey){hoveredRangeKey=null;if(view)draw(true);}
+    return;
   }
   const {x:px,y:py}=hoverPointer;
-  if(px<0 || py<0 || px>view.w || py>view.h){hoverPointer=null;tip.hidden=true;return;}
-  const {x,y,site,unit}=mapTarget(px,py,f);
+  if(px<0 || py<0 || px>view.w || py>view.h){clearHover(!fromDraw);return;}
+  const target=mapTarget(px,py,f);
+  const mounted=resolveMountedArtillery(f);
+  const nextRangeKey=rangeKeyForTarget(target,f,mounted);
+  if(!fromDraw && nextRangeKey!==hoveredRangeKey){hoveredRangeKey=nextRangeKey;draw(true);return;}
+  hoveredRangeKey=nextRangeKey;
+  const {x,y,site,unit,cluster,hotspot}=target;
   const land=terrainAt(terrainRows,x,y,f.tick);
   const text=['Tile '+x+', '+y+(land?' · '+terrainLabel(land[4]):'')];
   if(site){
     const state=constructionAt(site,f.tick);
     text.push(lordName(site.owner)+' · '+siteNameAt(site,f.tick)+' · '+(state.built?'Built':state.planned?'Plan':'Lost'));
+    const rInfo=siteRangeInfo(site,f.tick,f,true,mounted);
+    if(rInfo)text.push('Range · '+rInfo.rings.map(r=>r.label).join(' · '));
   }
-  if(unit)text.push(lordName(unit[0])+' · '+unitName(unit[1])+(unit[4]!=null?' #'+unit[4]:''));
+  if(hotspot){
+    const span=hotspot.firstTick===hotspot.lastTick?formatTick(hotspot.firstTick):formatTick(hotspot.firstTick)+'–'+hotspot.lastTick.toLocaleString();
+    text.push('Hotspot · '+hotspot.count+'× '+hotspot.buildingName+' '+hotspot.primaryState+' ('+lordName(hotspot.owner)+')');
+    text.push('Span · '+span+(hotspot.anchoredToKeep?' · '+(hotspot.locationNote || 'keep anchor · exact location unrecorded'):''));
+    text.push('Reason · '+formatHotspotReasons(hotspot,2));
+  }
+  if(cluster && cluster.units.length>1){
+    text.push(lordName(cluster.owner)+' · '+cluster.units.length+'× '+unitName(cluster.type)+(cluster.tiles.size>1?' ('+cluster.tiles.size+' tiles)':' (stacked)'));
+    const uRange=UNIT_ARTILLERY_RANGES.get(cluster.type);
+    if(uRange)text.push('Range · '+uRange.label);
+  }else if(unit){
+    text.push(lordName(unit[0])+' · '+unitName(unit[1])+(unit[4]!=null?' #'+unit[4]:''));
+    const uRange=UNIT_ARTILLERY_RANGES.get(unit[1]);
+    if(uRange)text.push('Range · '+uRange.label);
+  }
   const worker=f.workerStates?.find(r=>r[2]===x && r[3]===y && ownerAllowed(r[0]));
   if(worker && layer('workers'))text.push(workerRole(worker[1])+' · '+lordName(worker[0]));
   const next=text.join('\n');
@@ -1681,21 +2501,58 @@ canvas.addEventListener('lostpointercapture',event=>{if(drag?.id===event.pointer
 canvas.addEventListener('pointerleave',clearHover);
 function mapTarget(x,y,f){
   const tx=Math.round(cameraX+(x-view.w/2)/view.scale),ty=Math.round(cameraY+(y-view.h/2)/view.scale);
+  const inRect=(r)=>x>=r.left && x<=r.right && y>=r.top && y<=r.bottom;
+  let pillHit=null,anchorHit=null;
+  if(layer('hotspots')){
+    for(let i=hitHotspots.length-1;i>=0;i--){
+      const h=hitHotspots[i];
+      if(!pillHit && inRect(h))pillHit=h;
+      if(!anchorHit && Math.hypot(h.x-x,h.y-y)<=Math.max(8,h.ringR*.75))anchorHit=h;
+      if(pillHit && anchorHit)break;
+    }
+  }
   const inBox=s=>x>=s.left && x<s.right && y>=s.top && y<s.bottom;
   const hits=hitSites.filter(s=>inBox(s) || Math.hypot(s.x-x,s.y-y)<=s.size*.55);
   const nearest=hits.sort((a,b)=>(inBox(b)-inBox(a)) || (b.rank-a.rank) || Math.hypot(a.x-x,a.y-y)-Math.hypot(b.x-x,b.y-y))[0];
   const fp=layer('built')?footprintAt(tx,ty,f.tick):null;
   const occupied=fp?.current && fp.site && ownerAllowed(fp.site.owner)?fp.site:null;
   const site=occupied || sites.get(nearest?.key);
-  let unit=null,best=Infinity;
-  for(const row of f.troops || []){
-    if(!ownerAllowed(row[0]))continue;
-    const distance=Math.hypot(row[2]-tx,row[3]-ty)*view.scale;
-    if(distance<=5 && distance<best){unit=row;best=distance;}
+  let badgeHit=null;
+  for(let i=hitClusters.length-1;i>=0;i--){
+    const c=hitClusters[i];
+    if(c.cluster.units.length>1 && x>=c.badgeLeft && x<=c.badgeRight && y>=c.badgeTop && y<=c.badgeBottom){badgeHit=c;break;}
   }
+  let unit=null,best=Infinity,cluster=badgeHit?.cluster || null;
+  if(badgeHit){
+    unit=badgeHit.cluster.units[0];best=0;
+  }else{
+    for(const row of f.troops || []){
+      if(!ownerAllowed(row[0]) || !unitAllowed(row[1]))continue;
+      const distance=Math.hypot(row[2]-tx,row[3]-ty)*view.scale;
+      if(distance<=5 && distance<best){unit=row;best=distance;}
+    }
+    if(unit){
+      const found=hitClusters.find(c=>c.cluster.owner===unit[0] && c.cluster.type===unit[1] && c.cluster.units.includes(unit));
+      if(found)cluster=found.cluster;
+    }
+  }
+  const tileHotspot=pillHit?.hotspot || anchorHit?.hotspot || (layer('hotspots')?hitHotspots.find(h=>Math.max(Math.abs(h.hotspot.tileX-tx),Math.abs(h.hotspot.tileY-ty))<=1)?.hotspot:null) || null;
+  if(pillHit){
+    let pillSite=null;
+    if(!pillHit.hotspot.anchoredToKeep){
+      if(pillHit.hotspot.siteKey)pillSite=sites.get(pillHit.hotspot.siteKey) || null;
+      if(!pillSite){
+        const under=hitSites.find(s=>pillHit.x>=s.left && pillHit.x<s.right && pillHit.y>=s.top && pillHit.y<s.bottom);
+        if(under)pillSite=sites.get(under.key) || null;
+      }
+    }
+    return {x:pillHit.hotspot.tileX,y:pillHit.hotspot.tileY,site:pillSite,unit:null,cluster:null,hotspot:pillHit.hotspot,hotspotHit:true};
+  }
+  if(anchorHit && !site)return {x:anchorHit.hotspot.tileX,y:anchorHit.hotspot.tileY,site:null,unit:best===0?unit:null,cluster:best===0?cluster:null,hotspot:anchorHit.hotspot,hotspotHit:true};
+  if(badgeHit)return {x:Math.round(badgeHit.cluster.x),y:Math.round(badgeHit.cluster.y),site,unit,cluster:badgeHit.cluster,hotspot:tileHotspot,badgeHit:true};
   const exactSite=site && (occupied || (nearest?.key===site.key && tx>=nearest.minX && tx<=nearest.maxX && ty>=nearest.minY && ty<=nearest.maxY));
-  if(unit && !exactSite)return {x:unit[2],y:unit[3],unit};
-  return {x:exactSite || !site?tx:site.x,y:exactSite || !site?ty:site.y,site,unit:best===0?unit:null};
+  if(unit && !exactSite)return {x:unit[2],y:unit[3],unit,cluster,hotspot:tileHotspot};
+  return {x:exactSite || !site?tx:site.x,y:exactSite || !site?ty:site.y,site,unit:best===0?unit:null,cluster:best===0?cluster:null,hotspot:tileHotspot};
 }
 $('mini').onclick=e=>{
   const b=e.currentTarget.getBoundingClientRect();follow=null;
@@ -1706,9 +2563,16 @@ canvas.addEventListener('click',event=>{
   if(!view || dragged){dragged=false;return;}
   const bounds=canvas.getBoundingClientRect(),x=event.clientX-bounds.left,y=event.clientY-bounds.top;
   const target=mapTarget(x,y,displayedFrame());
-  tile={x:target.x,y:target.y};selectedSite=target.site?.key || null;
-  clearHover();
-  stop();follow=null;selectedEntity=selectedSite || '';openPanel('site');draw();
+  tile={x:target.x,y:target.y};
+  selectedHotspotId=target.hotspot?.id || null;
+  selectedCluster=target.cluster && target.cluster.units.length>1?target.cluster:null;
+  selectedSite=target.site?.key || null;
+  selectedUnitRef=!target.hotspotHit && target.unit?{owner:target.unit[0],type:target.unit[1],id:target.unit[4] ?? null,x:target.unit[2],y:target.unit[3]}:null;
+  clearHover(false);
+  stop();follow=null;
+  const unitKey=(row,fallback=0)=>'unit/'+row[0]+'/'+(row[4]!=null?row[4]:row[1]+'@'+row[2]+','+row[3]+'#'+fallback);
+  selectedEntity=target.hotspotHit?'hotspot/'+target.hotspot.id:target.badgeHit && target.unit?unitKey(target.unit):selectedSite || (selectedUnitRef?unitKey(target.unit):target.hotspot?'hotspot/'+target.hotspot.id:'');
+  openPanel('site');draw();
 });
 const observationTicks=[...new Set([model.firstTick,model.lastTick,...frames.map(f=>f.tick),...[...model.samples.values()].flatMap(rows=>rows.map(r=>r.tick)),...(model.tactical?.chunks||[]).flatMap(c=>[c.tick,...(c.samples || []).map(s=>s.tick)])])].sort((a,b)=>a-b);
 function stepObservation(direction){
@@ -1746,15 +2610,41 @@ function inspectTile(f){
   else if(coverage || wall?.kind===0)state='Observed wall-free at '+formatTick(Math.max(coverage?.[0]??0,wall?.tick??0))+' · passage unverified';
   $('tile-state').textContent=state+(land && land[4]>=0?' · '+terrainLabel(land[4])+(Number.isFinite(land[5])?' · height '+land[5]:'')+' at '+formatTick(land[0]):'');
   entityChoices=[];
+  if(layer('hotspots')){
+    const nearHotspots=hotspotsAt(f.tick).filter(h=>h.id===selectedHotspotId || Math.max(Math.abs(h.tileX-x),Math.abs(h.tileY-y))<=2);
+    for(const h of nearHotspots){
+      const span=h.firstTick===h.lastTick?formatTick(h.firstTick):formatTick(h.firstTick)+'–'+h.lastTick.toLocaleString();
+      entityChoices.push({key:'hotspot/'+h.id,hotspot:h,label:'Hotspot · '+h.count+'× '+h.buildingName+' ('+h.primaryState+')',
+        text:lordName(h.owner)+' · '+h.count+'× '+h.buildingName+' '+h.primaryState+' · '+span+(h.anchoredToKeep?' · '+(h.locationNote || 'keep anchor · exact location unrecorded'):' · tile '+h.tileX+', '+h.tileY)+' · Reasons: '+formatHotspotReasons(h,5)});
+    }
+  }
   if(occupied?.current && ownerAllowed(occupied.site.owner)){
     const s=occupied.site;
     entityChoices.push({key:s.key,label:siteNameAt(s,f.tick)+' · '+lordName(s.owner),
       site:s,text:'Native structure #'+occupied.id+' observed on this tile at '+formatTick(occupied.survey)+' · '+kindName(s.kind)+' type '+s.kind+' at '+s.x+', '+s.y+(occupied.exact?' · identity verified':' · identity last sampled at '+formatTick(occupied.identityTick))});
   }
-  for(const row of f.troops || [])if(row[2]===x && row[3]===y && ownerAllowed(row[0])){
+  const seenUnits=new Set(),seenCoords=new Map(),clusterTileSet=selectedCluster?selectedCluster.tiles:null;
+  let hiddenByFilter=0;
+  const addUnitChoice=(row,includeCoords)=>{
+    const uid=row[0]+'/'+(row[4] ?? (row[1]+'/'+row[2]+'/'+row[3]+'/'+seenUnits.size));
+    if(seenUnits.has(uid))return;seenUnits.add(uid);
+    const ck=row[0]+'/'+row[1]+'@'+row[2]+','+row[3],ordIdx=seenCoords.get(ck) || 0;
+    seenCoords.set(ck,ordIdx+1);
     const ord=formationOrders.filter(o=>o.seat===row[0] && o.tick<=f.tick && row[4]!=null && o.units.some(u=>u[0]===row[4])).at(-1);
-    entityChoices.push({key:'unit/'+row[0]+'/'+(row[4]??entityChoices.length),unit:row,label:unitName(row[1])+' · '+lordName(row[0]),text:'Native type '+row[1]+(row[4]!=null?' · serial #'+row[4]:' · serial unavailable')+' · '+formatTick(f.unitTick)+(Number.isFinite(row[5])?' · health '+row[5]+(Number.isFinite(row[6])?' / '+row[6]:''):'')+(Number.isFinite(row[7])?' · elevation '+row[7]:'')+(ord?' · '+ord.name+' ordered to '+ord.x+', '+ord.y+' at '+formatTick(ord.tick):'')});
+    const uRange=UNIT_ARTILLERY_RANGES.get(row[1]);
+    entityChoices.push({key:'unit/'+row[0]+'/'+(row[4]!=null?row[4]:row[1]+'@'+row[2]+','+row[3]+'#'+ordIdx),unit:row,
+      label:unitName(row[1])+(row[4]!=null?' #'+row[4]:'')+' · '+lordName(row[0])+(includeCoords?' ('+row[2]+', '+row[3]+')':''),
+      text:'Native type '+row[1]+(row[4]!=null?' · serial #'+row[4]:' · serial unavailable')+' · tile '+row[2]+', '+row[3]+' · '+formatTick(f.unitTick)+(Number.isFinite(row[5])?' · health '+row[5]+(Number.isFinite(row[6])?' / '+row[6]:''):'')+(Number.isFinite(row[7])?' · elevation '+row[7]:'')+(uRange?' · range '+uRange.label:'')+(ord?' · '+ord.name+' ordered to '+ord.x+', '+ord.y+' at '+formatTick(ord.tick):'')});
+  };
+  for(const row of f.troops || []){
+    if(!ownerAllowed(row[0]))continue;
+    const onTile=row[2]===x && row[3]===y;
+    const inCluster=!!(clusterTileSet && row[0]===selectedCluster.owner && row[1]===selectedCluster.type && clusterTileSet.has(row[2]+','+row[3]));
+    if(!onTile && !inCluster)continue;
+    if(!unitAllowed(row[1])){if(onTile)hiddenByFilter++;continue;}
+    addUnitChoice(row,inCluster && !onTile);
   }
+  if(hiddenByFilter>0)$('tile-state').textContent+=' · '+hiddenByFilter+' more '+(hiddenByFilter===1?'unit':'units')+' hidden by '+unitFilterValue()+' filter';
   for(const row of f.workerStates || [])if(row[2]===x && row[3]===y && ownerAllowed(row[0]))entityChoices.push({key:'worker/'+row[4],label:workerRole(row[1])+' · '+lordName(row[0]),text:describeWorker(row)+' · '+formatTick(f.sampledTick)});
   const siteMatches=[];
   for(const s of sites.values()){
@@ -1790,9 +2680,18 @@ function inspectTile(f){
   $('entity-detail').textContent=(current?.text || 'No occupants recorded on this tile at the available sample.')+(follow && !f.troops.some(r=>r[0]===follow.owner && r[4]===follow.id)?' · Followed unit #'+follow.id+' is absent from the available sample.':'');
   $('track-unit').hidden=!follow && current?.unit?.[4]==null;$('track-unit').textContent=follow?'Stop following #'+follow.id:'Follow unit';
 }
-$('entity-picker').onchange=e=>{selectedEntity=e.target.value;const item=entityChoices.find(c=>c.key===selectedEntity);follow=null;if(item?.site)selectedSite=item.site.key;if(item?.order)selectedOrder=item.order;draw();};
-ownerFilter.onchange=()=>{selectedOrder=null;selectedSite=null;follow=null;draw();};
-document.querySelector('#site-picker').onchange=event=>{selectedSite=event.target.value || null;stop();tile=null;if(selectedSite)locate(sites.get(selectedSite));draw();};
+$('entity-picker').onchange=e=>{
+  selectedEntity=e.target.value;const item=entityChoices.find(c=>c.key===selectedEntity);follow=null;
+  if(item?.site){selectedSite=item.site.key;selectedUnitRef=null;selectedHotspotId=null;}
+  else if(item?.unit){selectedUnitRef={owner:item.unit[0],type:item.unit[1],id:item.unit[4] ?? null,x:item.unit[2],y:item.unit[3]};selectedSite=null;selectedHotspotId=null;}
+  else if(item?.hotspot){selectedHotspotId=item.hotspot.id;selectedSite=item.hotspot.siteKey || null;selectedUnitRef=null;}
+  else{selectedSite=null;selectedUnitRef=null;selectedHotspotId=null;}
+  if(item?.order)selectedOrder=item.order;
+  draw();
+};
+ownerFilter.onchange=()=>{selectedOrder=null;selectedSite=null;selectedHotspotId=null;selectedCluster=null;selectedUnitRef=null;follow=null;hotspotCache=null;draw();};
+if(unitFilter)unitFilter.onchange=()=>{selectedCluster=null;selectedUnitRef=null;draw();};
+document.querySelector('#site-picker').onchange=event=>{selectedSite=event.target.value || null;selectedHotspotId=null;selectedCluster=null;selectedUnitRef=null;stop();tile=null;if(selectedSite)locate(sites.get(selectedSite));draw();};
 document.querySelector('#site-scrub').oninput=event=>{stop();go(Number(event.target.value));};
 document.querySelector('#site-previous').onclick=()=>{stop();go(position-1);};
 document.querySelector('#site-next').onclick=()=>{stop();go(position+1);};
@@ -1811,7 +2710,7 @@ document.querySelector('#open-building-key').onclick=()=>{
 document.querySelector('#zoom-in').onclick=()=>zoomAt(2);
 document.querySelector('#zoom-out').onclick=()=>zoomAt(.5);
 document.querySelector('#fit-map').onclick=()=>{follow=null;zoom=1;setCamera((x0+x1)/2,(y0+y1)/2);draw(true);};
-for(const id of ['plans','built','masonry','losses','orders','workers','combat'])document.querySelector('#show-'+id).onchange=draw;
+for(const id of ['plans','built','masonry','losses','hotspots','ranges','orders','workers','combat']){const el=document.querySelector('#show-'+id);if(el)el.onchange=draw;}
 
 function addOption(select,value,label){const opt=document.createElement('option');opt.value=value;opt.textContent=label;select.append(opt);}
 const econSeat=$('econ-seat'),econMetric=$('econ-metric'),graph=$('economy-graph'),decisionSeat=$('decision-seat');
@@ -2342,6 +3241,7 @@ function locate(spot){
 }
 function jumpStory(point){
   stop();ownerFilter.value='all';selectedOrder=point.spot?.units?point.spot:null;
+  selectedHotspotId=null;selectedCluster=null;selectedUnitRef=null;
   locate(point.spot || keeps.get(point.seat));goTick(point.tick);
 }
 function activeIndex(){return Math.max(0,atOrBefore(story,clockTick()));}
