@@ -1,0 +1,2463 @@
+"""Parallel 4-slot multi-map and multi-lord headless benchmark suite harness.
+
+Runs a canonical 6-scenario Stronghold Crusader DE benchmark suite (varied 1v1
+topologies + 2v2 allied skirmish) using Shared/headless.py isolated D: slots,
+pre/post host cleanliness audits (F:, LocalLow, HKCU, residual processes),
+unified JSON/Markdown scorecards, optional replay publication, and A/B baseline
+comparison.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+SCRIPT = Path(__file__).resolve()
+ROOT = SCRIPT.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from Shared import catalog, headless
+from Shared.game import (
+    GAME_NAME,
+    MANAGED,
+    NATIVE_SHA256,
+    api_sources,
+    default_profile,
+    emit_output,
+    find_game,
+    framework_dir,
+    write_utf8_bootstrap,
+)
+
+
+SUITE_SCHEMA_VERSION = 1
+MAX_SLOTS = 4
+DEFAULT_SEED = 1234
+DEFAULT_TIMEOUT_SECONDS = 1200
+HKCU_FIREFLY_SUBKEY = r"Software\Firefly Studios"
+NATIVE_DLL_REL = Path("Plugins/x86_64/CrusaderDE.dll")
+
+FRONTIER_LORDS: tuple[str, ...] = (
+    "The Salt Widow",
+    "The Copper Rider",
+    "The Bellfounder",
+    "The Orchard Keeper",
+)
+
+# 0-based classic Firefly lord indices matching EngineInterface.RegisterSkirmishUser
+# and AIVLoader.UploadDefaultAIV (verified against Assembly-CSharp.dll DE 2.8.2).
+CLASSIC_LORDS: dict[str, int] = {
+    "rat": 0,
+    "the rat": 0,
+    "snake": 1,
+    "the snake": 1,
+    "pig": 2,
+    "the pig": 2,
+    "wolf": 3,
+    "the wolf": 3,
+    "saladin": 4,
+    "caliph": 5,
+    "the caliph": 5,
+    "sultan": 6,
+    "richard": 7,
+    "lionheart": 7,
+    "richard the lionheart": 7,
+    "frederick": 8,
+    "phillip": 9,
+    "philip": 9,
+    "wazir": 10,
+    "the wazir": 10,
+    "emir": 11,
+    "the emir": 11,
+    "nizar": 12,
+    "sheriff": 13,
+    "the sheriff": 13,
+    "marshal": 14,
+    "the marshal": 14,
+    "abbot": 15,
+    "the abbot": 15,
+    "jewel": 16,
+    "sentinel": 17,
+    "nomad": 18,
+    "kahinah": 19,
+    "canary": 20,
+    "trader": 21,
+    "sergeant": 22,
+    "lioness": 23,
+    "crocodile": 24,
+    "baldwin": 25,
+    "bullseye": 26,
+    "surgeon": 27,
+    "baibars": 28,
+}
+
+WATCHED_PROCESS_NAMES: frozenset[str] = frozenset({
+    "benchmarkmatch.exe",
+    "captain.exe",
+    "captainpeer.exe",
+    "frontiermatchprobe.exe",
+    "stronghold crusader definitive edition.exe",
+})
+
+OUTCOME_RANK: dict[str, int] = {
+    "victory": 3,
+    "unresolved": 2,
+    "defeat": 1,
+    "failed": 0,
+}
+
+_SAFE_FILE_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+# ---------------------------------------------------------------------------
+# Exception Hierarchy
+# ---------------------------------------------------------------------------
+
+class BenchmarkSuiteError(Exception):
+    """Base error for benchmark suite validation, scheduling, and audit failures."""
+
+
+class ManifestValidationError(BenchmarkSuiteError, ValueError):
+    """Raised when one or more suite scenarios reference missing or invalid assets."""
+
+    def __init__(self, errors: Sequence[str]):
+        self.errors = tuple(errors)
+        joined = "\n".join(f"  - {err}" for err in self.errors)
+        super().__init__(f"Benchmark manifest validation failed ({len(self.errors)} issue(s)):\n{joined}")
+
+
+class DriveGuardrailError(BenchmarkSuiteError, ValueError):
+    """Raised when scratch or output paths violate the D:-only storage layout."""
+
+
+class InsufficientMemoryError(BenchmarkSuiteError, RuntimeError):
+    """Raised when available physical RAM is below the 2.5 GiB headless floor."""
+
+
+class HostAuditError(BenchmarkSuiteError, RuntimeError):
+    """Raised when pre/post host auditing fails to inspect a required target."""
+
+
+# ---------------------------------------------------------------------------
+# Domain Models & Canonical 6-Scenario Suite Definition
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SeatSpec:
+    seat: int
+    team: int
+    kind: str  # "frontier", "custom", or "classic"
+    name: str
+    castle_name: Optional[str] = None
+    lord_type: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class ScenarioSpec:
+    id: str
+    title: str
+    topology: str
+    mode: str  # "1v1", "2v2", etc.
+    map_name: str
+    seats: tuple[SeatSpec, ...]
+    peace_minutes: int
+    ticks: int
+    prebuilt: bool = True
+    war_chest: bool = False
+    seed: int = DEFAULT_SEED
+    team_rules: str = "default=local"
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class MapHeaderInfo:
+    map_type: int
+    max_players: int
+    balanced: bool
+    keep_locations: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class ResolvedSeat:
+    seat: int
+    team: int
+    kind: str
+    name: str
+    lord_type: int
+    profile_path: Optional[Path] = None
+    castle_path: Optional[Path] = None
+
+
+@dataclass(frozen=True)
+class ResolvedScenario:
+    spec: ScenarioSpec
+    map_path: Path
+    map_source: str
+    map_header: MapHeaderInfo
+    seats: tuple[ResolvedSeat, ...]
+
+
+@dataclass(frozen=True)
+class SlotPlan:
+    requested: Optional[int]
+    ram_cap: int
+    effective: int
+    available_ram_bytes: int
+    ram_floor_bytes: int
+    max_slots: int
+    scenario_count: int
+
+    @property
+    def sufficient_ram(self) -> bool:
+        return self.available_ram_bytes >= self.ram_floor_bytes
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "requestedSlots": self.requested,
+            "ramCapSlots": self.ram_cap,
+            "effectiveSlots": self.effective,
+            "maxSlots": self.max_slots,
+            "scenarioCount": self.scenario_count,
+            "availableRamBytes": self.available_ram_bytes,
+            "availableRamGiB": round(self.available_ram_bytes / (1024 ** 3), 2),
+            "ramFloorBytes": self.ram_floor_bytes,
+            "sufficientRam": self.sufficient_ram,
+        }
+
+
+CANONICAL_SCENARIOS: tuple[ScenarioSpec, ...] = (
+    ScenarioSpec(
+        id="crater_lake_1v1",
+        title="Crater Lake 1v1 Baseline",
+        topology="baseline-lake",
+        mode="1v1",
+        map_name="Crater Lake",
+        seats=(
+            SeatSpec(seat=1, team=1, kind="frontier", name="The Copper Rider"),
+            SeatSpec(seat=2, team=2, kind="custom", name="The Iron Warden", castle_name="Iron Gate"),
+        ),
+        peace_minutes=30,
+        ticks=160000,
+        prebuilt=True,
+        seed=DEFAULT_SEED,
+        description="Baseline 30m peace duel: Copper Rider vs Iron Warden on Crater Lake.",
+    ),
+    ScenarioSpec(
+        id="open_desert_rush_1v1",
+        title="Open Desert Fast-Rush 1v1",
+        topology="open-desert",
+        mode="1v1",
+        map_name="Wide_Open_Plain",
+        seats=(
+            SeatSpec(seat=1, team=1, kind="frontier", name="The Copper Rider"),
+            SeatSpec(seat=2, team=2, kind="custom", name="The Kestrel", castle_name="Falcon Roost"),
+        ),
+        peace_minutes=0,
+        ticks=100000,
+        prebuilt=True,
+        seed=DEFAULT_SEED,
+        description="Zero-peace fast-rush stress test on open flat desert against The Kestrel.",
+    ),
+    ScenarioSpec(
+        id="mountain_chokepoint_1v1",
+        title="Mountain Chokepoint 1v1",
+        topology="mountain-chokepoint",
+        mode="1v1",
+        map_name="Bow Ridge",
+        seats=(
+            SeatSpec(seat=1, team=1, kind="frontier", name="The Bellfounder"),
+            SeatSpec(seat=2, team=2, kind="custom", name="The Sapper", castle_name="Breach Yard"),
+        ),
+        peace_minutes=15,
+        ticks=130000,
+        prebuilt=True,
+        seed=DEFAULT_SEED,
+        description="Mountain ridge chokepoint siege duel: Bellfounder vs Sapper.",
+    ),
+    ScenarioSpec(
+        id="river_crossing_1v1",
+        title="River Crossing 1v1",
+        topology="river-crossing",
+        mode="1v1",
+        map_name="The Ford Across the River",
+        seats=(
+            SeatSpec(seat=1, team=1, kind="frontier", name="The Salt Widow"),
+            SeatSpec(seat=2, team=2, kind="custom", name="The Iron Warden", castle_name="Iron Gate"),
+        ),
+        peace_minutes=15,
+        ticks=130000,
+        prebuilt=True,
+        seed=DEFAULT_SEED,
+        description="Water-crossing ford defense & assault: Salt Widow vs Iron Warden.",
+    ),
+    ScenarioSpec(
+        id="orchard_vs_saladin_1v1",
+        title="Alternative Frontier vs Classic Lord 1v1",
+        topology="classic-skirmish",
+        mode="1v1",
+        map_name="Border Patrol",
+        seats=(
+            SeatSpec(seat=1, team=1, kind="frontier", name="The Orchard Keeper"),
+            SeatSpec(seat=2, team=2, kind="classic", name="Saladin", lord_type=4),
+        ),
+        peace_minutes=15,
+        ticks=130000,
+        prebuilt=True,
+        seed=DEFAULT_SEED,
+        description="Alternative Frontier economy/ranged lord vs classic Firefly Saladin on Border Patrol.",
+    ),
+    ScenarioSpec(
+        id="allied_2v2_skirmish",
+        title="2v2 Allied Skirmish (Shared Walls & Team Relief)",
+        topology="allied-2v2",
+        mode="2v2",
+        map_name="MP-Two Falls",
+        seats=(
+            SeatSpec(seat=1, team=1, kind="frontier", name="The Copper Rider"),
+            SeatSpec(seat=2, team=1, kind="frontier", name="The Bellfounder"),
+            SeatSpec(seat=3, team=2, kind="custom", name="The Iron Warden", castle_name="Iron Gate"),
+            SeatSpec(seat=4, team=2, kind="custom", name="The Kestrel", castle_name="Falcon Roost"),
+        ),
+        peace_minutes=15,
+        ticks=130000,
+        prebuilt=True,
+        seed=DEFAULT_SEED,
+        team_rules="default=local\nshared_distance=80",
+        description="2v2 Frontier team coordination testing shared wall enclosures and allied relief.",
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Stronghold .map Header Validation & Asset Discovery
+# ---------------------------------------------------------------------------
+
+def parse_map_header(path: Path) -> MapHeaderInfo:
+    """Parse Stronghold Crusader DE .map binary header without launching the engine.
+
+    Verifies the -2 container marker and extracts skirmish type (1 = skirmish),
+    max player keep slots, balanced flag, and radar keep coordinates.
+    """
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise ValueError(f"Could not read map file {path}: {exc}") from exc
+
+    if len(raw) < 32:
+        raise ValueError(f"Map file {path} is truncated ({len(raw)} bytes).")
+    magic = struct.unpack_from("<i", raw, 0)[0]
+    if magic != -2:
+        raise ValueError(f"Unsupported .map header magic {magic} in {path} (expected -2).")
+
+    off = 4
+    for block_idx in range(3):
+        if off + 4 > len(raw):
+            raise ValueError(f"Map file {path} truncated before header block {block_idx}.")
+        blen = struct.unpack_from("<i", raw, off)[0]
+        if blen < 0 or off + 4 + blen > len(raw):
+            raise ValueError(f"Map file {path} has invalid block {block_idx} length {blen}.")
+        off += 4 + blen
+
+    if off + 4 > len(raw):
+        raise ValueError(f"Map file {path} truncated before player-count metadata block.")
+    blen3 = struct.unpack_from("<i", raw, off)[0]
+    off += 4
+    if blen3 < 28 or off + blen3 > len(raw):
+        raise ValueError(f"Map file {path} metadata block too small ({blen3} bytes).")
+    b3 = raw[off:off + blen3]
+    off += blen3
+    map_type = struct.unpack_from("<i", b3, 0)[0]
+    max_players = struct.unpack_from("<i", b3, 24)[0]
+
+    balanced = False
+    keeps: list[tuple[int, int]] = []
+    if off + 4 <= len(raw):
+        blen4 = struct.unpack_from("<i", raw, off)[0]
+        off += 4
+        if 0 <= blen4 <= len(raw) - off:
+            off += blen4
+            if off + 4 <= len(raw):
+                blen5 = struct.unpack_from("<i", raw, off)[0]
+                off += 4
+                if 16 <= blen5 <= len(raw) - off:
+                    b5 = raw[off:off + blen5]
+                    int_count = len(b5) // 4
+                    ints = struct.unpack_from(f"<{int_count}i", b5, 0)
+                    balanced = bool(ints[3]) if int_count > 3 else False
+                    for idx in range(min(max(max_players, 0), 8)):
+                        kx_i = 4 + 2 * idx
+                        ky_i = 5 + 2 * idx
+                        if ky_i < int_count:
+                            keeps.append((ints[kx_i], ints[ky_i]))
+
+    return MapHeaderInfo(
+        map_type=map_type,
+        max_players=max_players,
+        balanced=balanced,
+        keep_locations=tuple(keeps),
+    )
+
+
+def load_manifest(manifest_path: Optional[Path] = None) -> tuple[ScenarioSpec, ...]:
+    """Load scenarios from a JSON manifest file or return the canonical 6-scenario suite."""
+    if manifest_path is None:
+        return CANONICAL_SCENARIOS
+
+    path = Path(manifest_path)
+    try:
+        raw_text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise ManifestValidationError([f"Unable to read manifest file {path}: {exc}"]) from exc
+
+    try:
+        payload = _loads_strict_json(raw_text)
+    except ValueError as exc:
+        raise ManifestValidationError([f"Invalid JSON in manifest {path}: {exc}"]) from exc
+
+    rows = payload.get("scenarios") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list) or not rows:
+        raise ManifestValidationError([f"Manifest {path} must define a non-empty 'scenarios' list."])
+
+    errors: list[str] = []
+    specs: list[ScenarioSpec] = []
+    for idx, row in enumerate(rows):
+        prefix = f"scenarios[{idx}]"
+        if not isinstance(row, dict):
+            errors.append(f"{prefix}: expected an object.")
+            continue
+        sid = row.get("id")
+        if not isinstance(sid, str) or not sid.strip():
+            errors.append(f"{prefix}: missing non-empty 'id'.")
+            continue
+        sid = sid.strip()
+        map_name = row.get("map") or row.get("map_name")
+        if not isinstance(map_name, str) or not map_name.strip():
+            errors.append(f"{sid}: missing non-empty 'map'.")
+            continue
+        raw_seats = row.get("seats")
+        if not isinstance(raw_seats, list) or len(raw_seats) < 2:
+            errors.append(f"{sid}: 'seats' must be a list of at least 2 seats.")
+            continue
+        seats: list[SeatSpec] = []
+        seat_bad = False
+        for s_idx, s_row in enumerate(raw_seats):
+            if not isinstance(s_row, dict):
+                errors.append(f"{sid}.seats[{s_idx}]: expected an object.")
+                seat_bad = True
+                continue
+            s_num = s_row.get("seat")
+            s_team = s_row.get("team")
+            s_kind = s_row.get("kind")
+            s_name = s_row.get("name")
+            if type(s_num) is not int or type(s_team) is not int:
+                errors.append(f"{sid}.seats[{s_idx}]: 'seat' and 'team' must be integers.")
+                seat_bad = True
+                continue
+            if not isinstance(s_kind, str) or not isinstance(s_name, str) or not s_name.strip():
+                errors.append(f"{sid}.seats[{s_idx}]: 'kind' and 'name' must be non-empty strings.")
+                seat_bad = True
+                continue
+            castle = s_row.get("castle") or s_row.get("castle_name")
+            lord_type = s_row.get("lord_type") if "lord_type" in s_row else s_row.get("lordType")
+            if lord_type is not None and type(lord_type) is not int:
+                errors.append(f"{sid}.seats[{s_idx}]: 'lord_type' must be an integer when set.")
+                seat_bad = True
+                continue
+            seats.append(SeatSpec(
+                seat=s_num,
+                team=s_team,
+                kind=s_kind.strip().lower(),
+                name=s_name.strip(),
+                castle_name=castle.strip() if isinstance(castle, str) and castle.strip() else None,
+                lord_type=lord_type,
+            ))
+        if seat_bad:
+            continue
+
+        peace = row.get("peace_minutes", row.get("peaceMinutes", 0))
+        ticks = row.get("ticks", 130000)
+        seed = row.get("seed", DEFAULT_SEED)
+        prebuilt = row.get("prebuilt", True)
+        war_chest = row.get("war_chest", row.get("warChest", False))
+        if type(peace) is not int or type(ticks) is not int or type(seed) is not int:
+            errors.append(f"{sid}: 'peace_minutes', 'ticks', and 'seed' must be integers.")
+            continue
+        if not isinstance(prebuilt, bool) or not isinstance(war_chest, bool):
+            errors.append(f"{sid}: 'prebuilt' and 'war_chest' must be booleans.")
+            continue
+
+        specs.append(ScenarioSpec(
+            id=sid,
+            title=str(row.get("title") or sid),
+            topology=str(row.get("topology") or "custom"),
+            mode=str(row.get("mode") or _infer_mode(seats)),
+            map_name=map_name.strip(),
+            seats=tuple(seats),
+            peace_minutes=peace,
+            ticks=ticks,
+            prebuilt=prebuilt,
+            war_chest=war_chest,
+            seed=seed,
+            team_rules=str(row.get("team_rules", row.get("teamRules", "default=local"))),
+            description=str(row.get("description") or ""),
+        ))
+
+    if errors:
+        raise ManifestValidationError(errors)
+    return tuple(specs)
+
+
+def _infer_mode(seats: Sequence[SeatSpec]) -> str:
+    team_counts: dict[int, int] = {}
+    for seat in seats:
+        team_counts[seat.team] = team_counts.get(seat.team, 0) + 1
+    return "v".join(str(team_counts[t]) for t in sorted(team_counts))
+
+
+def filter_scenarios(
+    scenarios: Sequence[ScenarioSpec],
+    selected_filters: Optional[Sequence[str]],
+) -> tuple[ScenarioSpec, ...]:
+    """Filter scenarios by comma-separated or repeated scenario IDs."""
+    if not selected_filters:
+        return tuple(scenarios)
+
+    requested: list[str] = []
+    for raw in selected_filters:
+        for token in str(raw).split(","):
+            cleaned = token.strip()
+            if cleaned:
+                requested.append(cleaned)
+    if not requested:
+        return tuple(scenarios)
+
+    by_id = {s.id.casefold(): s for s in scenarios}
+    unknown = [name for name in requested if name.casefold() not in by_id]
+    if unknown:
+        valid = ", ".join(s.id for s in scenarios)
+        raise ManifestValidationError([
+            f"Unknown scenario filter(s): {', '.join(unknown)}. Valid scenarios: {valid}"
+        ])
+
+    seen: set[str] = set()
+    chosen: list[ScenarioSpec] = []
+    for name in requested:
+        spec = by_id[name.casefold()]
+        if spec.id not in seen:
+            seen.add(spec.id)
+            chosen.append(spec)
+    return tuple(chosen)
+
+
+def _discover_map_index(game: Path, profile: Optional[Path]) -> dict[str, catalog.MapFile]:
+    """Index installed .map files by stem (case-insensitive), preferring stock > user > workshop."""
+    priority = {"stock": 0, "user": 1, "workshop": 2}
+    found: dict[str, catalog.MapFile] = {}
+    for entry in catalog.map_files(game=game, profile=profile):
+        keys = (entry.path.stem.casefold(), entry.path.name.casefold())
+        for key in keys:
+            existing = found.get(key)
+            if existing is None or priority.get(entry.source, 9) < priority.get(existing.source, 9):
+                found[key] = entry
+    return found
+
+
+def _discover_lord_index(lords_roots: Sequence[Path]) -> tuple[dict[str, catalog.LordFiles], list[str]]:
+    """Index editable/installed .lordjson assets and surface malformed folders cleanly."""
+    index: dict[str, catalog.LordFiles] = {}
+    errors: list[str] = []
+    for root in lords_roots:
+        if not root or not root.is_dir():
+            continue
+        folders = sorted({p.parent for p in root.rglob("*.lordjson") if p.is_file()})
+        for folder in folders:
+            try:
+                lord = catalog.lord_files(folder)
+                profile_data = lord.read_profile()
+                if not isinstance(profile_data, dict):
+                    errors.append(f"Lord profile {lord.profile} has non-object 'lord' payload.")
+                    continue
+            except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                errors.append(f"Invalid custom lord asset in {folder}: {exc}")
+                continue
+            for key in (lord.profile.stem.casefold(), folder.name.casefold()):
+                index.setdefault(key, lord)
+    return index, errors
+
+
+def _resolve_classic_lord_id(seat: SeatSpec) -> Optional[int]:
+    if seat.lord_type is not None:
+        return seat.lord_type if 0 <= seat.lord_type <= 28 else None
+    return CLASSIC_LORDS.get(seat.name.strip().casefold())
+
+
+def validate_manifest(
+    scenarios: Sequence[ScenarioSpec],
+    *,
+    game: Path,
+    profile: Optional[Path] = None,
+    lords_root: Optional[Path] = None,
+    seed_override: Optional[int] = None,
+    ticks_override: Optional[int] = None,
+) -> tuple[ResolvedScenario, ...]:
+    """Validate all scenario definitions and resolve real installed .map and .lordjson assets.
+
+    Fails fast with ManifestValidationError collecting every missing or invalid asset.
+    """
+    errors: list[str] = []
+    if not scenarios:
+        raise ManifestValidationError(["At least one scenario must be configured."])
+
+    game = Path(game).resolve()
+    data_dir = game / (GAME_NAME + "_Data")
+    if not data_dir.is_dir():
+        errors.append(f"Game data directory not found: {data_dir}. Pass --game with a valid DE installation.")
+
+    primary_lords = Path(lords_root) if lords_root is not None else (ROOT / "CustomLords")
+    lord_roots = [primary_lords]
+    if profile is not None:
+        profile_lords = Path(profile) / "CustomLords"
+        if profile_lords.is_dir() and profile_lords.resolve() != primary_lords.resolve():
+            lord_roots.append(profile_lords)
+
+    map_index = _discover_map_index(game, profile) if data_dir.is_dir() else {}
+    lord_index, lord_errors = _discover_lord_index(lord_roots)
+    errors.extend(lord_errors)
+
+    seen_ids: set[str] = set()
+    resolved_list: list[ResolvedScenario] = []
+
+    for spec in scenarios:
+        effective_seed = spec.seed if seed_override is None else seed_override
+        effective_ticks = spec.ticks if ticks_override is None else ticks_override
+        effective_spec = ScenarioSpec(
+            id=spec.id,
+            title=spec.title,
+            topology=spec.topology,
+            mode=spec.mode,
+            map_name=spec.map_name,
+            seats=spec.seats,
+            peace_minutes=spec.peace_minutes,
+            ticks=effective_ticks,
+            prebuilt=spec.prebuilt,
+            war_chest=spec.war_chest,
+            seed=effective_seed,
+            team_rules=spec.team_rules,
+            description=spec.description,
+        )
+
+        if effective_spec.id in seen_ids:
+            errors.append(f"Duplicate scenario id: '{effective_spec.id}'.")
+            continue
+        seen_ids.add(effective_spec.id)
+
+        scenario_errors: list[str] = []
+        if not 0 <= effective_spec.peace_minutes <= 60:
+            scenario_errors.append(f"{effective_spec.id}: peace_minutes must be 0..60, got {effective_spec.peace_minutes}.")
+        if not 1 <= effective_spec.ticks <= 2147483646:
+            scenario_errors.append(f"{effective_spec.id}: ticks must be 1..2147483646, got {effective_spec.ticks}.")
+        if not -2147483648 <= effective_spec.seed <= 2147483647:
+            scenario_errors.append(f"{effective_spec.id}: seed must be signed 32-bit int, got {effective_spec.seed}.")
+
+        ordered_seats = tuple(sorted(effective_spec.seats, key=lambda s: s.seat))
+        if not 2 <= len(ordered_seats) <= 8:
+            scenario_errors.append(f"{effective_spec.id}: expected 2..8 seats, got {len(ordered_seats)}.")
+        else:
+            expected_nums = list(range(1, len(ordered_seats) + 1))
+            actual_nums = [s.seat for s in ordered_seats]
+            if actual_nums != expected_nums:
+                scenario_errors.append(
+                    f"{effective_spec.id}: seat numbers must be contiguous {expected_nums}, got {actual_nums}."
+                )
+
+        teams = {s.team for s in ordered_seats}
+        if len(teams) < 2:
+            scenario_errors.append(f"{effective_spec.id}: at least 2 opposing teams are required.")
+        frontier_seats = [s for s in ordered_seats if s.kind == "frontier"]
+        if not frontier_seats:
+            scenario_errors.append(f"{effective_spec.id}: at least one 'frontier' seat is required.")
+        elif len({s.team for s in frontier_seats}) > 1:
+            scenario_errors.append(f"{effective_spec.id}: all Frontier seats in a scenario must share one team.")
+
+        # Resolve and validate .map file
+        map_entry = map_index.get(effective_spec.map_name.casefold())
+        if map_entry is None:
+            candidate_path = Path(effective_spec.map_name)
+            if candidate_path.is_file() and candidate_path.suffix.lower() == ".map":
+                map_entry = catalog.MapFile("explicit", candidate_path.resolve())
+        map_header: Optional[MapHeaderInfo] = None
+        if map_entry is None:
+            scenario_errors.append(
+                f"{effective_spec.id}: missing map '{effective_spec.map_name}.map' in installed game/profile maps."
+            )
+        else:
+            try:
+                map_header = parse_map_header(map_entry.path)
+                if map_header.map_type != 1:
+                    scenario_errors.append(
+                        f"{effective_spec.id}: map '{map_entry.path.name}' is not a skirmish map (map_type={map_header.map_type})."
+                    )
+                if map_header.max_players < len(ordered_seats):
+                    scenario_errors.append(
+                        f"{effective_spec.id}: map '{map_entry.path.name}' supports {map_header.max_players} players, "
+                        f"but scenario requires {len(ordered_seats)}."
+                    )
+            except ValueError as exc:
+                scenario_errors.append(f"{effective_spec.id}: {exc}")
+
+        # Resolve and validate every seat's lord assets
+        resolved_seats: list[ResolvedSeat] = []
+        next_custom_slot = 30
+        for s in ordered_seats:
+            if s.kind == "frontier":
+                if s.name not in FRONTIER_LORDS:
+                    scenario_errors.append(
+                        f"{effective_spec.id} seat {s.seat}: unknown Frontier lord '{s.name}'. "
+                        f"Valid: {', '.join(FRONTIER_LORDS)}."
+                    )
+                    continue
+                lord_files = lord_index.get(s.name.casefold())
+                if lord_files is None:
+                    scenario_errors.append(
+                        f"{effective_spec.id} seat {s.seat}: missing .lordjson asset for Frontier lord '{s.name}' "
+                        f"under {primary_lords}."
+                    )
+                    continue
+                resolved_seats.append(ResolvedSeat(
+                    seat=s.seat,
+                    team=s.team,
+                    kind="frontier",
+                    name=s.name,
+                    lord_type=-1,
+                    profile_path=lord_files.profile.resolve(),
+                    castle_path=lord_files.castles[0].resolve() if lord_files.castles else None,
+                ))
+            elif s.kind == "custom":
+                lord_files = lord_index.get(s.name.casefold())
+                if lord_files is None:
+                    scenario_errors.append(
+                        f"{effective_spec.id} seat {s.seat}: missing custom lord '{s.name}.lordjson' under {primary_lords}."
+                    )
+                    continue
+                castle_path: Optional[Path] = None
+                if s.castle_name:
+                    castle_path = next(
+                        (c for c in lord_files.castles if c.stem.casefold() == s.castle_name.casefold()),
+                        None,
+                    )
+                    if castle_path is None:
+                        available = ", ".join(c.stem for c in lord_files.castles) or "<none>"
+                        scenario_errors.append(
+                            f"{effective_spec.id} seat {s.seat}: missing castle '{s.castle_name}.aivjson' "
+                            f"for '{s.name}' (found: {available})."
+                        )
+                        continue
+                elif lord_files.castles:
+                    castle_path = lord_files.castles[0]
+                else:
+                    scenario_errors.append(
+                        f"{effective_spec.id} seat {s.seat}: custom lord '{s.name}' has no .aivjson castle file."
+                    )
+                    continue
+                assigned_slot = s.lord_type if s.lord_type is not None else next_custom_slot
+                if not 30 <= assigned_slot <= 37:
+                    scenario_errors.append(
+                        f"{effective_spec.id} seat {s.seat}: custom lord_type must be 30..37, got {assigned_slot}."
+                    )
+                    continue
+                if s.lord_type is None:
+                    next_custom_slot += 1
+                resolved_seats.append(ResolvedSeat(
+                    seat=s.seat,
+                    team=s.team,
+                    kind="custom",
+                    name=s.name,
+                    lord_type=assigned_slot,
+                    profile_path=lord_files.profile.resolve(),
+                    castle_path=castle_path.resolve(),
+                ))
+            elif s.kind == "classic":
+                classic_id = _resolve_classic_lord_id(s)
+                if classic_id is None:
+                    scenario_errors.append(
+                        f"{effective_spec.id} seat {s.seat}: unknown classic lord '{s.name}' (lord_type={s.lord_type})."
+                    )
+                    continue
+                managed_dll = data_dir / "Managed/Assembly-CSharp.dll"
+                if data_dir.is_dir() and not managed_dll.is_file():
+                    scenario_errors.append(
+                        f"{effective_spec.id} seat {s.seat}: classic lord '{s.name}' requires {managed_dll}."
+                    )
+                    continue
+                resolved_seats.append(ResolvedSeat(
+                    seat=s.seat,
+                    team=s.team,
+                    kind="classic",
+                    name=s.name,
+                    lord_type=classic_id,
+                ))
+            else:
+                scenario_errors.append(
+                    f"{effective_spec.id} seat {s.seat}: unsupported seat kind '{s.kind}' (use frontier, custom, or classic)."
+                )
+
+        if scenario_errors:
+            errors.extend(scenario_errors)
+        else:
+            assert map_entry is not None and map_header is not None
+            resolved_list.append(ResolvedScenario(
+                spec=effective_spec,
+                map_path=map_entry.path.resolve(),
+                map_source=map_entry.source,
+                map_header=map_header,
+                seats=tuple(resolved_seats),
+            ))
+
+    if errors:
+        raise ManifestValidationError(errors)
+    return tuple(resolved_list)
+
+
+# ---------------------------------------------------------------------------
+# D:-Only Drive Guardrails & Adaptive Slot Concurrency
+# ---------------------------------------------------------------------------
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def validate_work_dir(
+    work_dir: Optional[Path],
+    *,
+    game: Optional[Path] = None,
+    profile: Optional[Path] = None,
+) -> Path:
+    """Validate that the benchmark scratch/output folder lives strictly on D: and outside protected trees."""
+    if work_dir is None:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        candidate = headless.scratch() / f"benchmark-suite-{stamp}-{uuid.uuid4().hex[:8]}"
+    else:
+        candidate = Path(work_dir)
+
+    try:
+        resolved = headless.on_d(candidate)
+    except ValueError as exc:
+        raise DriveGuardrailError(str(exc)) from exc
+
+    if resolved.parent == resolved:
+        raise DriveGuardrailError(f"Benchmark work directory must be a subdirectory on D:, not drive root {resolved}.")
+
+    protected: list[tuple[str, Path]] = []
+    if game is not None:
+        protected.append(("game installation", Path(game).resolve()))
+    if profile is not None:
+        protected.append(("player profile", Path(profile).resolve()))
+
+    for label, root in protected:
+        if resolved == root or _is_within(resolved, root) or _is_within(root, resolved):
+            raise DriveGuardrailError(
+                f"Benchmark work directory {resolved} must not overlap the {label} ({root})."
+            )
+    return resolved
+
+
+def compute_slot_plan(
+    requested_slots: Optional[int],
+    available_ram_bytes: int,
+    scenario_count: int,
+    *,
+    ram_floor_bytes: int = headless.RAM_FLOOR,
+    max_slots: int = MAX_SLOTS,
+    enforce_ram_floor: bool = True,
+) -> SlotPlan:
+    """Compute adaptive concurrency capped at 4 slots while respecting the 2.5 GiB RAM floor."""
+    if requested_slots is not None:
+        if type(requested_slots) is not int or not 1 <= requested_slots <= max_slots:
+            raise ValueError(f"--slots must be an integer between 1 and {max_slots}, got {requested_slots!r}.")
+    if available_ram_bytes < 0:
+        raise ValueError(f"available_ram_bytes cannot be negative: {available_ram_bytes}.")
+    if scenario_count < 0:
+        raise ValueError(f"scenario_count cannot be negative: {scenario_count}.")
+
+    ram_cap = min(max_slots, available_ram_bytes // ram_floor_bytes) if ram_floor_bytes > 0 else max_slots
+    if enforce_ram_floor and scenario_count > 0 and ram_cap < 1:
+        avail_gib = available_ram_bytes / (1024 ** 3)
+        floor_gib = ram_floor_bytes / (1024 ** 3)
+        raise InsufficientMemoryError(
+            f"Headless benchmark requires at least {floor_gib:.1f} GiB free physical RAM per slot; "
+            f"only {avail_gib:.2f} GiB is currently available."
+        )
+
+    if scenario_count == 0:
+        effective = 0
+    elif ram_cap < 1:
+        effective = 0
+    else:
+        target = max_slots if requested_slots is None else requested_slots
+        effective = max(1, min(target, ram_cap, max_slots, scenario_count))
+
+    return SlotPlan(
+        requested=requested_slots,
+        ram_cap=int(ram_cap),
+        effective=int(effective),
+        available_ram_bytes=int(available_ram_bytes),
+        ram_floor_bytes=int(ram_floor_bytes),
+        max_slots=max_slots,
+        scenario_count=scenario_count,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Clean Pre/Post Host Audit (F:, LocalLow, HKCU, Residual Processes)
+# ---------------------------------------------------------------------------
+
+def snapshot_directory(root: Optional[Path]) -> dict[str, tuple[int, int]]:
+    """Capture relative paths -> (st_size, st_mtime_ns) without opening any file."""
+    if root is None:
+        return {}
+    root_path = Path(root)
+    if not root_path.exists():
+        return {}
+
+    def _on_error(err: OSError) -> None:
+        raise HostAuditError(f"Failed walking audited directory {root_path}: {err}") from err
+
+    entries: dict[str, tuple[int, int]] = {}
+    for directory, folders, files in os.walk(root_path, onerror=_on_error):
+        dir_path = Path(directory)
+        for name in folders + files:
+            full = dir_path / name
+            try:
+                info = full.lstat()
+            except OSError as exc:
+                raise HostAuditError(f"Failed stat on audited path {full}: {exc}") from exc
+            rel = full.relative_to(root_path).as_posix()
+            entries[rel] = (info.st_size, info.st_mtime_ns)
+    return entries
+
+
+def snapshot_hkcu_tree(subkey: str = HKCU_FIREFLY_SUBKEY) -> dict[str, dict[str, tuple[int, str]]]:
+    """Read-only snapshot of HKCU\\<subkey> subkeys and values via Windows winreg."""
+    if os.name != "nt":
+        return {}
+    import winreg
+
+    tree: dict[str, dict[str, tuple[int, str]]] = {}
+
+    def _encode_value(val: Any) -> str:
+        if isinstance(val, bytes):
+            return val.hex()
+        if isinstance(val, list):
+            return json.dumps(val, ensure_ascii=True)
+        return repr(val)
+
+    def _walk(rel_path: str) -> None:
+        full_key = f"{subkey}\\{rel_path}" if rel_path else subkey
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, full_key, 0, winreg.KEY_READ) as key:
+                subkey_count, value_count, _ = winreg.QueryInfoKey(key)
+                values: dict[str, tuple[int, str]] = {}
+                for idx in range(value_count):
+                    vname, vdata, vtype = winreg.EnumValue(key, idx)
+                    values[str(vname)] = (int(vtype), _encode_value(vdata))
+                tree[rel_path] = values
+                child_names = [winreg.EnumKey(key, idx) for idx in range(subkey_count)]
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise HostAuditError(f"Failed reading HKCU\\{full_key}: {exc}") from exc
+
+        for child in child_names:
+            child_rel = f"{rel_path}\\{child}" if rel_path else child
+            _walk(child_rel)
+
+    _walk("")
+    return tree
+
+
+def snapshot_watched_processes(
+    watched_names: frozenset[str] = WATCHED_PROCESS_NAMES,
+) -> tuple[tuple[int, str], ...]:
+    """List running processes matching watched_names using Win32 Toolhelp32 (zero console flash)."""
+    if os.name != "nt":
+        return ()
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel.Process32FirstW.restype = wintypes.BOOL
+    kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel.Process32NextW.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    snap = kernel.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        raise HostAuditError(f"CreateToolhelp32Snapshot failed (WinError {ctypes.get_last_error()}).")
+
+    matches: list[tuple[int, str]] = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = kernel.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            exe_name = entry.szExeFile
+            if exe_name.casefold() in watched_names:
+                matches.append((int(entry.th32ProcessID), exe_name))
+            ok = kernel.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(snap)
+
+    return tuple(sorted(matches))
+
+
+@dataclass(frozen=True)
+class HostAuditSnapshot:
+    captured_at: str
+    install_files: Mapping[str, tuple[int, int]]
+    local_low_files: Mapping[str, tuple[int, int]]
+    captain_files: Mapping[str, tuple[int, int]]
+    hkcu_tree: Mapping[str, Mapping[str, tuple[int, str]]]
+    watched_processes: tuple[tuple[int, str], ...]
+
+
+def _diff_file_maps(
+    before: Mapping[str, tuple[int, int]],
+    after: Mapping[str, tuple[int, int]],
+    *,
+    ignore_paths: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    before_keys = {k for k in before if k not in ignore_paths}
+    after_keys = {k for k in after if k not in ignore_paths}
+    added = sorted(after_keys - before_keys)
+    removed = sorted(before_keys - after_keys)
+    modified = sorted(k for k in (before_keys & after_keys) if before[k] != after[k])
+    total = len(added) + len(removed) + len(modified)
+    return {
+        "clean": total == 0,
+        "changeCount": total,
+        "added": added[:25],
+        "removed": removed[:25],
+        "modified": modified[:25],
+    }
+
+
+def _diff_hkcu(
+    before: Mapping[str, Mapping[str, tuple[int, str]]],
+    after: Mapping[str, Mapping[str, tuple[int, str]]],
+) -> dict[str, Any]:
+    added: list[str] = []
+    removed: list[str] = []
+    modified: list[str] = []
+    for key_path in sorted(set(before.keys()) | set(after.keys())):
+        b_vals = before.get(key_path)
+        a_vals = after.get(key_path)
+        if b_vals is None:
+            added.append(key_path or "<root>")
+            continue
+        if a_vals is None:
+            removed.append(key_path or "<root>")
+            continue
+        prefix = (key_path + "\\") if key_path else ""
+        for vname in sorted(set(b_vals.keys()) | set(a_vals.keys())):
+            if vname not in b_vals:
+                added.append(prefix + vname)
+            elif vname not in a_vals:
+                removed.append(prefix + vname)
+            elif b_vals[vname] != a_vals[vname]:
+                modified.append(prefix + vname)
+    total = len(added) + len(removed) + len(modified)
+    return {
+        "clean": total == 0,
+        "changeCount": total,
+        "added": added[:25],
+        "removed": removed[:25],
+        "modified": modified[:25],
+    }
+
+
+class HostAuditor:
+    """Captures pre/post host state across F: install, LocalLow, HKCU, and processes."""
+
+    def __init__(
+        self,
+        *,
+        install_root: Optional[Path] = None,
+        local_low_root: Optional[Path] = None,
+        captain_root: Optional[Path] = None,
+        hkcu_subkey: str = HKCU_FIREFLY_SUBKEY,
+        dir_snapshot_fn: Callable[[Optional[Path]], dict[str, tuple[int, int]]] = snapshot_directory,
+        hkcu_snapshot_fn: Callable[[str], dict[str, dict[str, tuple[int, str]]]] = snapshot_hkcu_tree,
+        process_snapshot_fn: Callable[[], tuple[tuple[int, str], ...]] = snapshot_watched_processes,
+    ):
+        self.install_root = Path(install_root) if install_root is not None else None
+        if local_low_root is not None:
+            self.local_low_root: Optional[Path] = Path(local_low_root)
+        elif os.environ.get("USERPROFILE"):
+            self.local_low_root = Path(os.environ["USERPROFILE"]) / "AppData/LocalLow"
+        else:
+            self.local_low_root = None
+
+        if captain_root is not None:
+            self.captain_root: Optional[Path] = Path(captain_root)
+        elif os.environ.get("LOCALAPPDATA"):
+            self.captain_root = Path(os.environ["LOCALAPPDATA"]) / "CrusaderCaptain"
+        else:
+            self.captain_root = None
+
+        self.hkcu_subkey = hkcu_subkey
+        self._dir_snapshot_fn = dir_snapshot_fn
+        self._hkcu_snapshot_fn = hkcu_snapshot_fn
+        self._process_snapshot_fn = process_snapshot_fn
+
+    def capture(self) -> HostAuditSnapshot:
+        return HostAuditSnapshot(
+            captured_at=_utc_now_iso(),
+            install_files=self._dir_snapshot_fn(self.install_root),
+            local_low_files=self._dir_snapshot_fn(self.local_low_root),
+            captain_files=self._dir_snapshot_fn(self.captain_root),
+            hkcu_tree=self._hkcu_snapshot_fn(self.hkcu_subkey),
+            watched_processes=self._process_snapshot_fn(),
+        )
+
+    def compare(
+        self,
+        before: HostAuditSnapshot,
+        after: HostAuditSnapshot,
+        *,
+        published_replay_paths: Sequence[Path] = (),
+    ) -> dict[str, Any]:
+        allowed_captain_rel: set[str] = set()
+        if self.captain_root is not None and published_replay_paths:
+            cap_resolved = self.captain_root.resolve()
+            for pub in published_replay_paths:
+                try:
+                    rel_path = Path(pub).resolve().relative_to(cap_resolved)
+                except ValueError:
+                    continue
+                # Allow the published replay file and any parent directories created under CrusaderCaptain.
+                cur = rel_path
+                while str(cur) not in ("", "."):
+                    allowed_captain_rel.add(cur.as_posix())
+                    cur = cur.parent
+
+        install_diff = _diff_file_maps(before.install_files, after.install_files)
+        local_low_diff = _diff_file_maps(before.local_low_files, after.local_low_files)
+        captain_diff = _diff_file_maps(
+            before.captain_files,
+            after.captain_files,
+            ignore_paths=frozenset(allowed_captain_rel),
+        )
+        hkcu_diff = _diff_hkcu(before.hkcu_tree, after.hkcu_tree)
+
+        before_procs = {(pid, name.casefold()) for pid, name in before.watched_processes}
+        residual = [
+            {"pid": pid, "name": name}
+            for pid, name in after.watched_processes
+            if (pid, name.casefold()) not in before_procs
+        ]
+        procs_report = {
+            "clean": len(residual) == 0,
+            "preExistingCount": len(before.watched_processes),
+            "residualCount": len(residual),
+            "residual": residual,
+        }
+
+        passed = (
+            install_diff["clean"]
+            and local_low_diff["clean"]
+            and captain_diff["clean"]
+            and hkcu_diff["clean"]
+            and procs_report["clean"]
+        )
+        return {
+            "passed": passed,
+            "capturedBefore": before.captured_at,
+            "capturedAfter": after.captured_at,
+            "targets": {
+                "gameInstall": str(self.install_root) if self.install_root else None,
+                "localLow": str(self.local_low_root) if self.local_low_root else None,
+                "crusaderCaptain": str(self.captain_root) if self.captain_root else None,
+                "hkcu": f"HKCU\\{self.hkcu_subkey}",
+            },
+            "gameInstall": install_diff,
+            "localLow": local_low_diff,
+            "crusaderCaptain": captain_diff,
+            "hkcu": hkcu_diff,
+            "processes": procs_report,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Compilation & Worker Execution via Shared/headless.py
+# ---------------------------------------------------------------------------
+
+def benchmark_cs_sources() -> list[Path]:
+    """Return the ordered C# sources required to build Tools/BenchmarkMatch.exe."""
+    return [
+        *api_sources(offline=True, online=True),
+        *sorted((ROOT / "Mods/PlayerSkirmish").glob("*.cs")),
+        *(ROOT / "Mods/CaptainDuel" / f"{name}.cs" for name in ("DuelWire", "DuelState", "TeamMatch", "LobbyFrames")),
+        ROOT / "Tools/BenchmarkMatch.cs",
+    ]
+
+
+def verify_native_engine(game: Path) -> Path:
+    """Validate that the game installation contains the supported DE 2.8.2 native DLL."""
+    data = Path(game).resolve() / (GAME_NAME + "_Data")
+    native = data / NATIVE_DLL_REL
+    if not native.is_file():
+        raise ManifestValidationError([f"Native simulation DLL not found: {native}."])
+    digest = hashlib.sha256(native.read_bytes()).hexdigest()
+    if digest != NATIVE_SHA256:
+        raise ManifestValidationError([
+            f"Unsupported CrusaderDE.dll hash ({digest[:16]}...); benchmark suite requires DE 2.8.2 ({NATIVE_SHA256[:16]}...)."
+        ])
+    return data
+
+
+def compile_benchmark_runner(
+    data: Path,
+    stage: Path,
+    *,
+    slot: headless.Slot,
+    lockstep: bool = False,
+) -> Path:
+    """Compile Tools/BenchmarkMatch.cs once into stage/BenchmarkMatch.exe via D: build cache."""
+    fw = framework_dir()
+    exe = headless.on_d(stage / "BenchmarkMatch.exe")
+    refs = [fw / "System.Web.Extensions.dll"] + [data / "Managed" / (name + ".dll") for name in MANAGED]
+    shim, main_flag = write_utf8_bootstrap(stage, "BenchmarkMatch")
+    command = [
+        str(fw / "csc.exe"),
+        "/nologo",
+        "/utf8output",
+        "/unsafe",
+        "/platform:x64",
+        "/optimize+",
+        main_flag,
+        "/out:" + str(exe),
+    ]
+    if lockstep:
+        command.append("/define:HEADLESS_LOCKSTEP")
+    command.extend("/r:" + str(ref) for ref in refs)
+    command.extend(str(src) for src in benchmark_cs_sources() + [shim])
+    slot.compile(command)
+    return exe
+
+
+def build_scenario_request_payload(
+    resolved: ResolvedScenario,
+    *,
+    report_path: Path,
+    lockstep: bool,
+    record_replay: bool,
+) -> dict[str, Any]:
+    """Serialize a resolved scenario into the JSON payload consumed by BenchmarkMatch.exe."""
+    seats_payload: list[dict[str, Any]] = []
+    for seat in resolved.seats:
+        entry: dict[str, Any] = {
+            "seat": seat.seat,
+            "team": seat.team,
+            "kind": seat.kind,
+            "name": seat.name,
+            "lordType": seat.lord_type,
+        }
+        if seat.profile_path is not None:
+            entry["profilePath"] = str(seat.profile_path)
+        if seat.castle_path is not None:
+            entry["castlePath"] = str(seat.castle_path)
+        seats_payload.append(entry)
+
+    return {
+        "scenarioId": resolved.spec.id,
+        "mapPath": str(resolved.map_path),
+        "mapName": resolved.map_path.stem,
+        "ticks": resolved.spec.ticks,
+        "seed": resolved.spec.seed,
+        "peaceMinutes": resolved.spec.peace_minutes,
+        "prebuilt": resolved.spec.prebuilt,
+        "warChest": resolved.spec.war_chest,
+        "lockstep": lockstep,
+        "recordReplay": record_replay,
+        "reportPath": str(report_path),
+        "seats": seats_payload,
+    }
+
+
+def _safe_filename_stem(value: str) -> str:
+    cleaned = _SAFE_FILE_CHARS_RE.sub("_", value.strip()).strip("._-")
+    return cleaned[:64] or "scenario"
+
+
+def default_publish_replays_dir() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    base = Path(local_app_data) if local_app_data else (Path.home() / "AppData/Local")
+    return base / "CrusaderCaptain/Replays"
+
+
+def _ensure_non_reparse_directory(target: Path) -> Path:
+    target = Path(os.path.abspath(str(target)))
+    chain: list[Path] = []
+    cur = target
+    while True:
+        chain.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for node in reversed(chain):
+        if node.parent == node:
+            continue
+        if node.is_symlink():
+            raise ValueError(f"Refusing to publish replays through symlinked path: {node}")
+        if os.name == "nt" and node.exists():
+            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(node))
+            if attrs != 0xFFFFFFFF and (attrs & 0x0400):  # FILE_ATTRIBUTE_REPARSE_POINT
+                raise ValueError(f"Refusing to publish replays through reparse point: {node}")
+        if not node.exists():
+            node.mkdir()
+    return target
+
+
+def write_replay_html(
+    report_path: Path,
+    dest_html: Path,
+    *,
+    template_path: Optional[Path] = None,
+) -> Path:
+    """Render a self-contained Replay Theater HTML file atomically from a JSON match report."""
+    tpl_path = template_path or (ROOT / "Mods/PlayerSkirmish/replay.html")
+    template = tpl_path.read_text(encoding="utf-8")
+    if "__MATCH_DATA__" not in template:
+        raise ValueError(f"Replay template {tpl_path} does not contain __MATCH_DATA__ slot.")
+    raw_json = Path(report_path).read_text(encoding="utf-8-sig").strip()
+    # Validate strict JSON and escape '<' so inline script tag cannot be closed early.
+    _loads_strict_json(raw_json)
+    html_text = template.replace("__MATCH_DATA__", raw_json.replace("<", "\\u003c"))
+    _atomic_write_text(dest_html, html_text)
+    return dest_html
+
+
+def publish_replay_file(
+    local_html: Path,
+    scenario: ResolvedScenario,
+    publish_dir: Path,
+    *,
+    stamp: Optional[str] = None,
+) -> Path:
+    """Atomically publish a completed benchmark HTML replay into the Replay Theater directory."""
+    verified_dir = _ensure_non_reparse_directory(publish_dir)
+    ts = stamp or datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
+    name = (
+        f"{ts}_benchmark_{_safe_filename_stem(scenario.spec.id)}"
+        f"_{_safe_filename_stem(scenario.map_path.stem)}_seed-{scenario.spec.seed}.html"
+    )
+    dest = verified_dir / name
+    pending = verified_dir / (name + ".pending")
+    data = Path(local_html).read_bytes()
+    try:
+        pending.write_bytes(data)
+        os.replace(pending, dest)
+    finally:
+        if pending.exists():
+            try:
+                pending.unlink()
+            except OSError:
+                pass
+    return dest
+
+
+def run_scenario_worker(
+    resolved: ResolvedScenario,
+    *,
+    work_root: Path,
+    data_dir: Path,
+    runner_exe: Path,
+    lockstep: bool,
+    record_replay: bool,
+    timeout: int,
+) -> tuple[int, Path, Path, float]:
+    """Execute one scenario inside its own isolated D: Shared/headless.py Slot."""
+    scenario_dir = headless.on_d(work_root / "scenarios" / resolved.spec.id)
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    slot = headless.Slot(scenario_dir, replays=False)
+    slot.env["FRONTIER_TEAM_RULES"] = resolved.spec.team_rules
+    slot.env["CRUSADER_SLOT_TIMINGS"] = "1"
+
+    report_path = scenario_dir / "report.json"
+    request_path = scenario_dir / "request.json"
+    log_path = scenario_dir / "runner.log"
+    request_payload = build_scenario_request_payload(
+        resolved,
+        report_path=report_path,
+        lockstep=lockstep,
+        record_replay=record_replay,
+    )
+    _atomic_write_json(request_path, request_payload)
+
+    command = [str(runner_exe), str(data_dir), str(request_path)]
+    start = time.monotonic()
+    with log_path.open("wb") as log_handle:
+        completed = slot.run(
+            command,
+            cwd=scenario_dir,
+            timeout=timeout,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+        )
+    elapsed = round(time.monotonic() - start, 3)
+    return int(completed.returncode), report_path, log_path, elapsed
+
+
+# ---------------------------------------------------------------------------
+# Scorecard Extraction, Aggregation, Comparison, & Markdown Reporting
+# ---------------------------------------------------------------------------
+
+def _normalize_outcome(raw_outcome: Any) -> str:
+    text = str(raw_outcome or "").strip().lower()
+    if text in ("victory", "won", "win") or "victorious" in text:
+        return "victory"
+    if text in ("defeat", "lost", "loss") or "defeated" in text or "eliminated" in text:
+        return "defeat"
+    if text in ("unresolved", "timeout", "draw") or "time limit" in text or "stopped" in text:
+        return "unresolved"
+    return "unresolved"
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value)
+    return default
+
+
+def _optional_positive_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value) and int(value) > 0:
+        return int(value)
+    return None
+
+
+def _extract_legacy_wall_seal_tick(report: Mapping[str, Any]) -> Optional[int]:
+    layers = report.get("castleLayerChanges")
+    if isinstance(layers, list):
+        sealed_ticks = [
+            _safe_int(entry.get("tick"), 0)
+            for entry in layers
+            if isinstance(entry, dict)
+            and entry.get("gap") is False
+            and _safe_int(entry.get("tier"), 0) >= 1
+            and _safe_int(entry.get("tick"), 0) > 0
+        ]
+        if sealed_ticks:
+            return min(sealed_ticks)
+    events = report.get("events")
+    if isinstance(events, list):
+        for entry in events:
+            if not isinstance(entry, dict):
+                continue
+            msg = str(entry.get("message") or "")
+            if "assigned perimeter complete" in msg.lower():
+                t = _safe_int(entry.get("tick"), 0)
+                if t > 0:
+                    return t
+    return None
+
+
+def _extract_legacy_stone_iron(report: Mapping[str, Any]) -> tuple[int, int]:
+    stone = report.get("stoneProduced")
+    iron = report.get("ironProduced")
+    eco = report.get("economy")
+    if (stone is None or iron is None) and isinstance(eco, dict):
+        samples = eco.get("samples")
+        if isinstance(samples, list) and samples:
+            last = samples[-1]
+            if isinstance(last, dict) and isinstance(last.get("counters"), dict):
+                counters = last["counters"]
+                if stone is None:
+                    stone = counters.get("stoneProduced")
+                if iron is None:
+                    iron = counters.get("ironProduced")
+    return _safe_int(stone, 0), _safe_int(iron, 0)
+
+
+def extract_scenario_metrics(
+    report: Mapping[str, Any],
+    *,
+    wall_clock_seconds: float,
+) -> dict[str, Any]:
+    """Extract normalized scorecard metrics from BenchmarkMatch.exe or legacy Captain.Finish JSON."""
+    bench = report.get("benchmark")
+    if isinstance(bench, dict):
+        return {
+            "outcome": _normalize_outcome(bench.get("outcome") or report.get("outcome")),
+            "outcomeDetail": str(bench.get("outcomeDetail") or report.get("outcome") or ""),
+            "survivalTick": _safe_int(bench.get("survivalTick"), _safe_int(report.get("tick"), 0)),
+            "peakArmy": _safe_int(bench.get("peakArmy"), _safe_int(report.get("peakArmy"), 0)),
+            "totalRecruits": _safe_int(bench.get("totalRecruits"), _safe_int(report.get("captainRecruited"), 0)),
+            "rivalRecruits": _safe_int(bench.get("rivalRecruits"), _safe_int(report.get("wardenRecruited"), 0)),
+            "stoneMined": _safe_int(bench.get("stoneMined"), 0),
+            "ironMined": _safe_int(bench.get("ironMined"), 0),
+            "wallSealTick": _optional_positive_int(bench.get("wallSealTick")),
+            "buildingsLost": _safe_int(bench.get("buildingsLost"), _safe_int(report.get("captainBuildingsLost"), 0)),
+            "rivalBuildingsLost": _safe_int(bench.get("rivalBuildingsLost"), _safe_int(report.get("wardenBuildingsLost"), 0)),
+            "wallClockSeconds": round(float(wall_clock_seconds), 3),
+            "sharedWallAdopted": bool(bench.get("sharedWallAdopted", False)),
+            "teamReliefEvents": _safe_int(bench.get("teamReliefEvents"), 0),
+            "allyGiftEvents": _safe_int(bench.get("allyGiftEvents"), 0),
+            "seats": bench.get("seats") if isinstance(bench.get("seats"), list) else [],
+        }
+
+    # Backward-compatible extraction for standard Captain.Finish / play.py reports.
+    stone, iron = _extract_legacy_stone_iron(report)
+    scores = report.get("scores") if isinstance(report.get("scores"), list) else []
+    recruits = report.get("captainRecruited")
+    buildings_lost = report.get("captainBuildingsLost")
+    rival_recruits = report.get("wardenRecruited")
+    rival_lost = report.get("wardenBuildingsLost")
+    if scores:
+        seat1 = next((s for s in scores if isinstance(s, dict) and s.get("seat") == 1), None)
+        others = [s for s in scores if isinstance(s, dict) and s.get("seat") != 1]
+        if seat1 is not None:
+            if recruits is None:
+                recruits = seat1.get("recruits")
+            if buildings_lost is None:
+                buildings_lost = seat1.get("buildingsLost")
+        if others:
+            if rival_recruits is None:
+                rival_recruits = sum(_safe_int(s.get("recruits"), 0) for s in others)
+            if rival_lost is None:
+                rival_lost = sum(_safe_int(s.get("buildingsLost"), 0) for s in others)
+
+    return {
+        "outcome": _normalize_outcome(report.get("outcome")),
+        "outcomeDetail": str(report.get("outcome") or ""),
+        "survivalTick": _safe_int(report.get("tick"), 0),
+        "peakArmy": _safe_int(report.get("peakArmy"), 0),
+        "totalRecruits": _safe_int(recruits, 0),
+        "rivalRecruits": _safe_int(rival_recruits, 0),
+        "stoneMined": stone,
+        "ironMined": iron,
+        "wallSealTick": _extract_legacy_wall_seal_tick(report),
+        "buildingsLost": _safe_int(buildings_lost, 0),
+        "rivalBuildingsLost": _safe_int(rival_lost, 0),
+        "wallClockSeconds": round(float(wall_clock_seconds), 3),
+        "sharedWallAdopted": False,
+        "teamReliefEvents": 0,
+        "allyGiftEvents": 0,
+        "seats": [],
+    }
+
+
+def aggregate_suite_summary(
+    *,
+    scenario_results: Sequence[Mapping[str, Any]],
+    slot_plan: SlotPlan,
+    work_dir: Path,
+    game: Path,
+    lockstep: bool,
+    dry_run: bool,
+    publish_replays: bool,
+    suite_wall_clock_seconds: float,
+    host_audit: Mapping[str, Any],
+    comparison: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Assemble the unified machine-readable suite-summary.json structure."""
+    completed = [r for r in scenario_results if r.get("status") == "completed"]
+    failed = [r for r in scenario_results if r.get("status") == "failed"]
+    dry_items = [r for r in scenario_results if r.get("status") == "dry_run"]
+
+    victories = sum(1 for r in completed if r.get("metrics", {}).get("outcome") == "victory")
+    defeats = sum(1 for r in completed if r.get("metrics", {}).get("outcome") == "defeat")
+    unresolved = sum(1 for r in completed if r.get("metrics", {}).get("outcome") == "unresolved")
+    win_rate = round(victories / len(completed), 4) if completed else 0.0
+
+    def _sum_metric(key: str) -> int:
+        return sum(_safe_int(r.get("metrics", {}).get(key), 0) for r in completed)
+
+    def _avg_metric(key: str) -> float:
+        if not completed:
+            return 0.0
+        return round(_sum_metric(key) / len(completed), 1)
+
+    sealed_ticks = [
+        r["metrics"]["wallSealTick"]
+        for r in completed
+        if isinstance(r.get("metrics", {}).get("wallSealTick"), int)
+    ]
+
+    aggregate = {
+        "totalScenarios": len(scenario_results),
+        "completedScenarios": len(completed),
+        "failedScenarios": len(failed),
+        "dryRunScenarios": len(dry_items),
+        "victories": victories,
+        "defeats": defeats,
+        "unresolved": unresolved,
+        "winRate": win_rate,
+        "avgSurvivalTick": _avg_metric("survivalTick"),
+        "avgPeakArmy": _avg_metric("peakArmy"),
+        "totalRecruits": _sum_metric("totalRecruits"),
+        "totalStoneMined": _sum_metric("stoneMined"),
+        "totalIronMined": _sum_metric("ironMined"),
+        "totalBuildingsLost": _sum_metric("buildingsLost"),
+        "wallSealedScenarios": len(sealed_ticks),
+        "avgWallSealTick": round(sum(sealed_ticks) / len(sealed_ticks), 1) if sealed_ticks else None,
+        "suiteWallClockSeconds": round(float(suite_wall_clock_seconds), 3),
+        "sumScenarioWallClockSeconds": round(
+            sum(float(r.get("metrics", {}).get("wallClockSeconds", r.get("wallClockSeconds", 0.0)))
+                for r in scenario_results),
+            3,
+        ),
+    }
+
+    passed = (
+        len(failed) == 0
+        and bool(host_audit.get("passed", False))
+        and (dry_run or len(completed) == len(scenario_results))
+    )
+
+    summary: dict[str, Any] = {
+        "schemaVersion": SUITE_SCHEMA_VERSION,
+        "generatedAt": _utc_now_iso(),
+        "passed": passed,
+        "dryRun": dry_run,
+        "lockstep": lockstep,
+        "publishReplays": publish_replays,
+        "workDir": str(work_dir),
+        "gameDir": str(game),
+        "slots": slot_plan.to_dict(),
+        "aggregate": aggregate,
+        "hostAudit": dict(host_audit),
+        "scenarios": [dict(r) for r in scenario_results],
+    }
+    if comparison is not None:
+        summary["comparison"] = dict(comparison)
+    return summary
+
+
+def load_baseline_summary(path: Path) -> dict[str, Any]:
+    """Load and validate a prior suite-summary.json file for --compare A/B diffing."""
+    baseline_path = Path(path)
+    try:
+        raw_text = baseline_path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise ValueError(f"Could not read baseline summary {baseline_path}: {exc}") from exc
+
+    data = _loads_strict_json(raw_text)
+    if not isinstance(data, dict) or not isinstance(data.get("scenarios"), list):
+        raise ValueError(f"Baseline summary {baseline_path} must be a JSON object containing a 'scenarios' list.")
+    return data
+
+
+def _num_delta(current: Any, baseline: Any) -> Optional[float | int]:
+    if isinstance(current, bool) or isinstance(baseline, bool):
+        return None
+    if current is None or baseline is None:
+        return None
+    if isinstance(current, int) and isinstance(baseline, int):
+        return current - baseline
+    if isinstance(current, (int, float)) and isinstance(baseline, (int, float)):
+        if math.isfinite(current) and math.isfinite(baseline):
+            return round(float(current) - float(baseline), 3)
+    return None
+
+
+def compare_suite_summaries(
+    current: Mapping[str, Any],
+    baseline: Mapping[str, Any],
+    *,
+    baseline_label: str = "baseline",
+) -> dict[str, Any]:
+    """Compute per-scenario and aggregate A/B metric deltas between current and baseline suites."""
+    if not isinstance(baseline.get("scenarios"), list):
+        raise ValueError("Baseline summary is missing a valid 'scenarios' list.")
+
+    base_by_id = {
+        str(row["id"]): row
+        for row in baseline["scenarios"]
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
+    cur_by_id = {
+        str(row["id"]): row
+        for row in current.get("scenarios", [])
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
+
+    scenario_diffs: list[dict[str, Any]] = []
+    improved_count = 0
+    regressed_count = 0
+    unchanged_count = 0
+    mixed_count = 0
+
+    for sid, cur_row in cur_by_id.items():
+        base_row = base_by_id.get(sid)
+        if base_row is None:
+            scenario_diffs.append({
+                "id": sid,
+                "status": "added",
+                "verdict": "new",
+                "notes": ["Not present in baseline."],
+            })
+            continue
+
+        cur_ok = cur_row.get("status") == "completed" and isinstance(cur_row.get("metrics"), dict)
+        base_ok = base_row.get("status") == "completed" and isinstance(base_row.get("metrics"), dict)
+        if not (cur_ok and base_ok):
+            verdict = "incomplete"
+            notes = []
+            if not cur_ok:
+                notes.append(f"current status={cur_row.get('status')}")
+            if not base_ok:
+                notes.append(f"baseline status={base_row.get('status')}")
+            scenario_diffs.append({
+                "id": sid,
+                "status": "matched",
+                "verdict": verdict,
+                "notes": notes,
+            })
+            continue
+
+        cm = cur_row["metrics"]
+        bm = base_row["metrics"]
+        c_out = _normalize_outcome(cm.get("outcome"))
+        b_out = _normalize_outcome(bm.get("outcome"))
+
+        deltas = {
+            "survivalTick": _num_delta(cm.get("survivalTick"), bm.get("survivalTick")),
+            "peakArmy": _num_delta(cm.get("peakArmy"), bm.get("peakArmy")),
+            "totalRecruits": _num_delta(cm.get("totalRecruits"), bm.get("totalRecruits")),
+            "stoneMined": _num_delta(cm.get("stoneMined"), bm.get("stoneMined")),
+            "ironMined": _num_delta(cm.get("ironMined"), bm.get("ironMined")),
+            "wallSealTick": _num_delta(cm.get("wallSealTick"), bm.get("wallSealTick")),
+            "buildingsLost": _num_delta(cm.get("buildingsLost"), bm.get("buildingsLost")),
+            "wallClockSeconds": _num_delta(cm.get("wallClockSeconds"), bm.get("wallClockSeconds")),
+        }
+
+        positives: list[str] = []
+        negatives: list[str] = []
+
+        if OUTCOME_RANK[c_out] > OUTCOME_RANK[b_out]:
+            positives.append(f"outcome {b_out}->{c_out}")
+        elif OUTCOME_RANK[c_out] < OUTCOME_RANK[b_out]:
+            negatives.append(f"outcome {b_out}->{c_out}")
+
+        # Wall seal transitions: sealing where baseline never sealed is positive; earlier tick is positive.
+        c_seal = cm.get("wallSealTick")
+        b_seal = bm.get("wallSealTick")
+        if c_seal is not None and b_seal is None:
+            positives.append(f"wall sealed at {c_seal} (baseline unsealed)")
+        elif c_seal is None and b_seal is not None:
+            negatives.append(f"wall unsealed (baseline {b_seal})")
+        elif isinstance(deltas["wallSealTick"], int) and deltas["wallSealTick"] != 0:
+            if deltas["wallSealTick"] < 0:
+                positives.append(f"wallSealTick {deltas['wallSealTick']:+d}")
+            else:
+                negatives.append(f"wallSealTick {deltas['wallSealTick']:+d}")
+
+        # Higher-is-better metrics (except survivalTick on victory, where winning faster is not a regression!)
+        if isinstance(deltas["survivalTick"], int) and deltas["survivalTick"] != 0:
+            if c_out == "victory" and b_out == "victory":
+                if deltas["survivalTick"] < 0:
+                    positives.append(f"faster victory ({deltas['survivalTick']:+d} ticks)")
+                else:
+                    negatives.append(f"slower victory ({deltas['survivalTick']:+d} ticks)")
+            elif deltas["survivalTick"] > 0:
+                positives.append(f"survivalTick {deltas['survivalTick']:+d}")
+            else:
+                negatives.append(f"survivalTick {deltas['survivalTick']:+d}")
+
+        for metric_key in ("peakArmy", "totalRecruits", "stoneMined", "ironMined"):
+            dval = deltas[metric_key]
+            if isinstance(dval, int) and dval != 0:
+                if dval > 0:
+                    positives.append(f"{metric_key} {dval:+d}")
+                else:
+                    negatives.append(f"{metric_key} {dval:+d}")
+
+        # Lower-is-better: buildingsLost
+        if isinstance(deltas["buildingsLost"], int) and deltas["buildingsLost"] != 0:
+            if deltas["buildingsLost"] < 0:
+                positives.append(f"buildingsLost {deltas['buildingsLost']:+d}")
+            else:
+                negatives.append(f"buildingsLost {deltas['buildingsLost']:+d}")
+
+        if OUTCOME_RANK[c_out] > OUTCOME_RANK[b_out]:
+            verdict = "improved"
+        elif OUTCOME_RANK[c_out] < OUTCOME_RANK[b_out]:
+            verdict = "regressed"
+        elif positives and not negatives:
+            verdict = "improved"
+        elif negatives and not positives:
+            verdict = "regressed"
+        elif positives and negatives:
+            verdict = "mixed"
+        else:
+            verdict = "unchanged"
+
+        if verdict == "improved":
+            improved_count += 1
+        elif verdict == "regressed":
+            regressed_count += 1
+        elif verdict == "mixed":
+            mixed_count += 1
+        else:
+            unchanged_count += 1
+
+        scenario_diffs.append({
+            "id": sid,
+            "status": "matched",
+            "verdict": verdict,
+            "baselineOutcome": b_out,
+            "currentOutcome": c_out,
+            "outcomeChanged": c_out != b_out,
+            "deltas": deltas,
+            "improvements": positives,
+            "regressions": negatives,
+        })
+
+    for sid in base_by_id:
+        if sid not in cur_by_id:
+            scenario_diffs.append({
+                "id": sid,
+                "status": "removed",
+                "verdict": "missing",
+                "notes": ["Present in baseline but not in current run."],
+            })
+
+    cur_agg = current.get("aggregate", {})
+    base_agg = baseline.get("aggregate", {})
+    aggregate_deltas = {
+        "victories": _num_delta(cur_agg.get("victories"), base_agg.get("victories")),
+        "defeats": _num_delta(cur_agg.get("defeats"), base_agg.get("defeats")),
+        "unresolved": _num_delta(cur_agg.get("unresolved"), base_agg.get("unresolved")),
+        "winRate": _num_delta(cur_agg.get("winRate"), base_agg.get("winRate")),
+        "avgSurvivalTick": _num_delta(cur_agg.get("avgSurvivalTick"), base_agg.get("avgSurvivalTick")),
+        "avgPeakArmy": _num_delta(cur_agg.get("avgPeakArmy"), base_agg.get("avgPeakArmy")),
+        "totalRecruits": _num_delta(cur_agg.get("totalRecruits"), base_agg.get("totalRecruits")),
+        "totalStoneMined": _num_delta(cur_agg.get("totalStoneMined"), base_agg.get("totalStoneMined")),
+        "totalIronMined": _num_delta(cur_agg.get("totalIronMined"), base_agg.get("totalIronMined")),
+        "totalBuildingsLost": _num_delta(cur_agg.get("totalBuildingsLost"), base_agg.get("totalBuildingsLost")),
+        "suiteWallClockSeconds": _num_delta(
+            cur_agg.get("suiteWallClockSeconds"),
+            base_agg.get("suiteWallClockSeconds"),
+        ),
+    }
+
+    return {
+        "baseline": baseline_label,
+        "baselineGeneratedAt": baseline.get("generatedAt"),
+        "matchedScenarios": sum(1 for d in scenario_diffs if d["status"] == "matched"),
+        "improved": improved_count,
+        "regressed": regressed_count,
+        "mixed": mixed_count,
+        "unchanged": unchanged_count,
+        "aggregateDeltas": aggregate_deltas,
+        "scenarios": scenario_diffs,
+    }
+
+
+def _fmt_delta(value: Any, *, suffix: str = "") -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, int):
+        return f"{value:+d}{suffix}"
+    if isinstance(value, float):
+        return f"{value:+.2f}{suffix}"
+    return str(value)
+
+
+def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
+    """Render a human-readable SuiteReport.md scorecard from suite-summary.json."""
+    agg = summary.get("aggregate", {})
+    slots = summary.get("slots", {})
+    audit = summary.get("hostAudit", {})
+    scenarios = summary.get("scenarios", [])
+
+    lines: list[str] = [
+        "# Frontier Lords Multi-Map Benchmark Suite Report",
+        "",
+        f"- **Generated (UTC):** `{summary.get('generatedAt', '')}`",
+        f"- **Status:** `{'PASS' if summary.get('passed') else 'FAIL'}`"
+        + (" (`DRY RUN`)" if summary.get("dryRun") else ""),
+        f"- **Lockstep:** `{summary.get('lockstep')}` | **Publish Replays:** `{summary.get('publishReplays')}`",
+        f"- **Slots:** `{slots.get('effectiveSlots', 0)}` effective "
+        f"(requested `{slots.get('requestedSlots')}`, RAM cap `{slots.get('ramCapSlots', 0)}`, "
+        f"free RAM `{slots.get('availableRamGiB', 0)} GiB`)",
+        f"- **Work Dir:** `{summary.get('workDir', '')}`",
+        "",
+        "## Executive Summary",
+        "",
+        "| Completed | Failed | Victories | Defeats | Unresolved | Win Rate | Avg Survival | Avg Peak Army | Total Recruits | Stone Mined | Iron Mined | Bldgs Lost | Wall Clock |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        (
+            f"| {agg.get('completedScenarios', 0)}/{agg.get('totalScenarios', 0)} "
+            f"| {agg.get('failedScenarios', 0)} "
+            f"| {agg.get('victories', 0)} "
+            f"| {agg.get('defeats', 0)} "
+            f"| {agg.get('unresolved', 0)} "
+            f"| {agg.get('winRate', 0.0) * 100:.1f}% "
+            f"| {agg.get('avgSurvivalTick', 0)} "
+            f"| {agg.get('avgPeakArmy', 0)} "
+            f"| {agg.get('totalRecruits', 0)} "
+            f"| {agg.get('totalStoneMined', 0)} "
+            f"| {agg.get('totalIronMined', 0)} "
+            f"| {agg.get('totalBuildingsLost', 0)} "
+            f"| {agg.get('suiteWallClockSeconds', 0.0):.2f}s |"
+        ),
+        "",
+        "## Scenario Scorecard",
+        "",
+        "| Scenario | Mode | Topology | Map | Peace | Status / Outcome | Survival Tick | Peak Army | Recruits | Stone | Iron | Wall Seal Tick | Bldgs Lost | Runtime |",
+        "| --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+
+    for row in scenarios:
+        status = row.get("status", "unknown")
+        metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+        if status == "completed":
+            outcome_cell = str(metrics.get("outcome", "unresolved"))
+            survival = str(metrics.get("survivalTick", 0))
+            peak = str(metrics.get("peakArmy", 0))
+            recruits = str(metrics.get("totalRecruits", 0))
+            stone = str(metrics.get("stoneMined", 0))
+            iron = str(metrics.get("ironMined", 0))
+            seal = str(metrics["wallSealTick"]) if metrics.get("wallSealTick") is not None else "unsealed"
+            lost = str(metrics.get("buildingsLost", 0))
+            runtime = f"{float(metrics.get('wallClockSeconds', 0.0)):.2f}s"
+        else:
+            outcome_cell = status.upper()
+            survival = peak = recruits = stone = iron = seal = lost = "-"
+            runtime = f"{float(row.get('wallClockSeconds', 0.0)):.2f}s"
+
+        lines.append(
+            f"| `{row.get('id', '')}` | {row.get('mode', '')} | {row.get('topology', '')} "
+            f"| {row.get('map', '')} | {row.get('peaceMinutes', 0)}m | {outcome_cell} "
+            f"| {survival} | {peak} | {recruits} | {stone} | {iron} | {seal} | {lost} | {runtime} |"
+        )
+
+    allied_rows = [r for r in scenarios if r.get("mode") == "2v2" and r.get("status") == "completed"]
+    if allied_rows:
+        lines.extend([
+            "",
+            "## 2v2 Allied Coordination Checks",
+            "",
+            "| Scenario | Shared Wall Adopted | Team Relief Events | Ally Resource Gifts |",
+            "| --- | --- | ---: | ---: |",
+        ])
+        for row in allied_rows:
+            m = row["metrics"]
+            lines.append(
+                f"| `{row['id']}` | {'yes' if m.get('sharedWallAdopted') else 'no'} "
+                f"| {m.get('teamReliefEvents', 0)} | {m.get('allyGiftEvents', 0)} |"
+            )
+
+    lines.extend([
+        "",
+        "## Pre/Post Host Cleanliness Audit",
+        "",
+        f"Overall host audit: **`{'PASS' if audit.get('passed') else 'FAIL'}`**",
+        "",
+        "| Surface | Clean | Changes / Residuals |",
+        "| --- | --- | ---: |",
+        f"| Game Install (`F:`) | {'yes' if audit.get('gameInstall', {}).get('clean') else 'no'} "
+        f"| {audit.get('gameInstall', {}).get('changeCount', 0)} |",
+        f"| `LocalLow` | {'yes' if audit.get('localLow', {}).get('clean') else 'no'} "
+        f"| {audit.get('localLow', {}).get('changeCount', 0)} |",
+        f"| `CrusaderCaptain` | {'yes' if audit.get('crusaderCaptain', {}).get('clean') else 'no'} "
+        f"| {audit.get('crusaderCaptain', {}).get('changeCount', 0)} |",
+        f"| `HKCU` (`Software\\Firefly Studios`) | {'yes' if audit.get('hkcu', {}).get('clean') else 'no'} "
+        f"| {audit.get('hkcu', {}).get('changeCount', 0)} |",
+        f"| Residual Processes | {'yes' if audit.get('processes', {}).get('clean') else 'no'} "
+        f"| {audit.get('processes', {}).get('residualCount', 0)} |",
+    ])
+    for surface_key, surface_label in (
+        ("gameInstall", "Game Install (`F:`)"),
+        ("localLow", "`LocalLow`"),
+        ("crusaderCaptain", "`CrusaderCaptain`"),
+        ("hkcu", "`HKCU`"),
+    ):
+        section = audit.get(surface_key, {})
+        if not section.get("clean", True):
+            for change_kind in ("added", "modified", "removed"):
+                items = section.get(change_kind) or []
+                if items:
+                    lines.append(f"- {surface_label} {change_kind}: " + ", ".join(f"`{item}`" for item in items[:5]))
+    residual_procs = audit.get("processes", {}).get("residual") or []
+    if residual_procs:
+        lines.append(
+            "- Residual processes: "
+            + ", ".join(f"`{p.get('name')}` (PID {p.get('pid')})" for p in residual_procs[:10])
+        )
+
+    comparison = summary.get("comparison")
+    if isinstance(comparison, dict):
+        lines.extend([
+            "",
+            f"## Baseline Comparison (`{comparison.get('baseline', 'baseline')}`)",
+            "",
+            f"- **Improved:** {comparison.get('improved', 0)} | **Regressed:** {comparison.get('regressed', 0)} "
+            f"| **Mixed:** {comparison.get('mixed', 0)} | **Unchanged:** {comparison.get('unchanged', 0)}",
+            "",
+            "| Scenario | Verdict | Outcome | Survival Δ | Peak Army Δ | Recruits Δ | Stone Δ | Iron Δ | Wall Seal Δ | Bldgs Lost Δ | Runtime Δ |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for diff in comparison.get("scenarios", []):
+            if diff.get("status") != "matched" or "deltas" not in diff:
+                notes = "; ".join(diff.get("notes", [])) or diff.get("status", "")
+                lines.append(f"| `{diff.get('id', '')}` | {diff.get('verdict', '')} | {notes} | - | - | - | - | - | - | - | - |")
+                continue
+            d = diff["deltas"]
+            out_str = (
+                f"{diff.get('baselineOutcome')} -> {diff.get('currentOutcome')}"
+                if diff.get("outcomeChanged")
+                else str(diff.get("currentOutcome"))
+            )
+            lines.append(
+                f"| `{diff['id']}` | **{diff['verdict']}** | {out_str} "
+                f"| {_fmt_delta(d.get('survivalTick'))} "
+                f"| {_fmt_delta(d.get('peakArmy'))} "
+                f"| {_fmt_delta(d.get('totalRecruits'))} "
+                f"| {_fmt_delta(d.get('stoneMined'))} "
+                f"| {_fmt_delta(d.get('ironMined'))} "
+                f"| {_fmt_delta(d.get('wallSealTick'))} "
+                f"| {_fmt_delta(d.get('buildingsLost'))} "
+                f"| {_fmt_delta(d.get('wallClockSeconds'), suffix='s')} |"
+            )
+
+    failures = [r for r in scenarios if r.get("status") == "failed"]
+    if failures:
+        lines.extend(["", "## Scenario Failures", ""])
+        for row in failures:
+            lines.append(f"- **`{row['id']}`**: {row.get('error', 'Unknown error')} (exit `{row.get('exitCode')}`, log `{row.get('logPath')}`)")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Suite Orchestration
+# ---------------------------------------------------------------------------
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _loads_strict_json(raw_text: str) -> Any:
+    def _bad_constant(token: str) -> Any:
+        raise ValueError(f"Unsupported non-finite JSON constant: {token}")
+
+    return json.loads(raw_text, parse_constant=_bad_constant)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    text = json.dumps(payload, indent=2, sort_keys=False, allow_nan=False) + "\n"
+    _atomic_write_text(path, text)
+
+
+def _scenario_base_record(resolved: ResolvedScenario) -> dict[str, Any]:
+    return {
+        "id": resolved.spec.id,
+        "title": resolved.spec.title,
+        "topology": resolved.spec.topology,
+        "mode": resolved.spec.mode,
+        "map": resolved.map_path.stem,
+        "mapPath": str(resolved.map_path),
+        "mapSource": resolved.map_source,
+        "peaceMinutes": resolved.spec.peace_minutes,
+        "ticksLimit": resolved.spec.ticks,
+        "seed": resolved.spec.seed,
+        "prebuilt": resolved.spec.prebuilt,
+        "seats": [
+            {"seat": s.seat, "team": s.team, "kind": s.kind, "name": s.name}
+            for s in resolved.seats
+        ],
+    }
+
+
+def run_suite(
+    *,
+    scenarios: Optional[Sequence[ScenarioSpec]] = None,
+    scenario_filters: Optional[Sequence[str]] = None,
+    requested_slots: Optional[int] = None,
+    work_dir: Optional[Path] = None,
+    game: Optional[Path] = None,
+    profile: Optional[Path] = None,
+    lords_root: Optional[Path] = None,
+    lockstep: bool = False,
+    dry_run: bool = False,
+    publish_replays: bool = False,
+    publish_replays_dir: Optional[Path] = None,
+    compare_path: Optional[Path] = None,
+    seed_override: Optional[int] = None,
+    ticks_override: Optional[int] = None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    available_ram_fn: Callable[[], int] = headless.available_bytes,
+    verify_engine_fn: Callable[[Path], Path] = verify_native_engine,
+    compiler_fn: Optional[Callable[..., Path]] = None,
+    worker_runner_fn: Optional[Callable[..., tuple[int, Path, Path, float]]] = None,
+    auditor: Optional[HostAuditor] = None,
+    replay_html_fn: Callable[..., Path] = write_replay_html,
+    replay_publish_fn: Callable[..., Path] = publish_replay_file,
+) -> dict[str, Any]:
+    """Validate, schedule, execute, audit, and score a multi-scenario benchmark suite."""
+    if timeout < 1:
+        raise ValueError(f"--timeout must be positive, got {timeout}.")
+
+    resolved_game = Path(game).resolve() if game is not None else find_game().resolve()
+    resolved_profile = Path(profile).resolve() if profile is not None else default_profile().resolve()
+
+    all_scenarios = tuple(scenarios) if scenarios is not None else CANONICAL_SCENARIOS
+    selected = filter_scenarios(all_scenarios, scenario_filters)
+    resolved_scenarios = validate_manifest(
+        selected,
+        game=resolved_game,
+        profile=resolved_profile,
+        lords_root=lords_root,
+        seed_override=seed_override,
+        ticks_override=ticks_override,
+    )
+
+    baseline_summary = load_baseline_summary(compare_path) if compare_path is not None else None
+    resolved_work = validate_work_dir(work_dir, game=resolved_game, profile=resolved_profile)
+
+    avail_ram = int(available_ram_fn())
+    slot_plan = compute_slot_plan(
+        requested_slots,
+        avail_ram,
+        len(resolved_scenarios),
+        enforce_ram_floor=not dry_run,
+    )
+
+    if auditor is not None:
+        host_auditor = auditor
+    else:
+        if resolved_profile.parent.parent.name.casefold() == "locallow":
+            inferred_local_low: Optional[Path] = resolved_profile.parent.parent
+        elif profile is not None:
+            inferred_local_low = resolved_profile
+        else:
+            inferred_local_low = None
+        host_auditor = HostAuditor(
+            install_root=resolved_game,
+            local_low_root=inferred_local_low,
+        )
+
+    pre_audit = host_auditor.capture()
+    suite_start = time.monotonic()
+    published_paths: list[Path] = []
+    results_by_id: dict[str, dict[str, Any]] = {}
+
+    if dry_run:
+        for res in resolved_scenarios:
+            rec = _scenario_base_record(res)
+            rec.update({
+                "status": "dry_run",
+                "wallClockSeconds": 0.0,
+                "requestPreview": build_scenario_request_payload(
+                    res,
+                    report_path=resolved_work / "scenarios" / res.spec.id / "report.json",
+                    lockstep=lockstep,
+                    record_replay=publish_replays,
+                ),
+            })
+            results_by_id[res.spec.id] = rec
+    else:
+        data_dir = verify_engine_fn(resolved_game)
+        resolved_work.mkdir(parents=True, exist_ok=True)
+        build_stage = headless.on_d(resolved_work / "build")
+        build_stage.mkdir(parents=True, exist_ok=True)
+        build_slot = headless.Slot(build_stage, replays=False)
+        compile_impl = compiler_fn or compile_benchmark_runner
+        runner_exe = compile_impl(data_dir, build_stage, slot=build_slot, lockstep=lockstep)
+
+        worker_impl = worker_runner_fn or run_scenario_worker
+        replay_target_dir = Path(publish_replays_dir) if publish_replays_dir is not None else default_publish_replays_dir()
+
+        def _execute_one(res: ResolvedScenario) -> tuple[str, dict[str, Any], Optional[Path]]:
+            rec = _scenario_base_record(res)
+            pub_path: Optional[Path] = None
+            start_ts = time.monotonic()
+            try:
+                exit_code, report_path, log_path, elapsed = worker_impl(
+                    res,
+                    work_root=resolved_work,
+                    data_dir=data_dir,
+                    runner_exe=runner_exe,
+                    lockstep=lockstep,
+                    record_replay=publish_replays,
+                    timeout=timeout,
+                )
+                rec["exitCode"] = exit_code
+                rec["logPath"] = str(log_path)
+                rec["reportPath"] = str(report_path)
+                rec["wallClockSeconds"] = round(float(elapsed), 3)
+                if exit_code != 0:
+                    rec["status"] = "failed"
+                    rec["error"] = f"Benchmark worker exited with code {exit_code}."
+                    return res.spec.id, rec, None
+                if not report_path.is_file():
+                    rec["status"] = "failed"
+                    rec["error"] = f"Expected report JSON missing: {report_path}."
+                    return res.spec.id, rec, None
+
+                report_data = _loads_strict_json(report_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(report_data, dict):
+                    raise ValueError("Worker report payload is not a JSON object.")
+
+                rec["status"] = "completed"
+                rec["metrics"] = extract_scenario_metrics(report_data, wall_clock_seconds=elapsed)
+
+                if publish_replays:
+                    local_html = report_path.with_suffix(".html")
+                    replay_html_fn(report_path, local_html)
+                    rec["localReplayPath"] = str(local_html)
+                    pub_path = replay_publish_fn(local_html, res, replay_target_dir)
+                    rec["publishedReplayPath"] = str(pub_path)
+
+                return res.spec.id, rec, pub_path
+            except subprocess.TimeoutExpired as exc:
+                rec["status"] = "failed"
+                rec["exitCode"] = -1
+                rec["wallClockSeconds"] = round(time.monotonic() - start_ts, 3)
+                rec["error"] = f"Scenario timed out after {exc.timeout}s."
+                rec["logPath"] = str(resolved_work / "scenarios" / res.spec.id / "runner.log")
+                return res.spec.id, rec, None
+            except Exception as exc:  # Isolate partial failures so sibling slots still complete.
+                rec["status"] = "failed"
+                rec.setdefault("exitCode", -1)
+                rec["wallClockSeconds"] = round(time.monotonic() - start_ts, 3)
+                rec["error"] = f"{type(exc).__name__}: {exc}"
+                rec.setdefault("logPath", str(resolved_work / "scenarios" / res.spec.id / "runner.log"))
+                return res.spec.id, rec, None
+
+        with ThreadPoolExecutor(max_workers=max(1, slot_plan.effective)) as pool:
+            futures = [pool.submit(_execute_one, res) for res in resolved_scenarios]
+            for future in as_completed(futures):
+                sid, rec, pub_path = future.result()
+                results_by_id[sid] = rec
+                if pub_path is not None:
+                    published_paths.append(pub_path)
+
+    ordered_results = [results_by_id[res.spec.id] for res in resolved_scenarios]
+    post_audit = host_auditor.capture()
+    audit_report = host_auditor.compare(pre_audit, post_audit, published_replay_paths=published_paths)
+    suite_elapsed = round(time.monotonic() - suite_start, 3)
+
+    preliminary = aggregate_suite_summary(
+        scenario_results=ordered_results,
+        slot_plan=slot_plan,
+        work_dir=resolved_work,
+        game=resolved_game,
+        lockstep=lockstep,
+        dry_run=dry_run,
+        publish_replays=publish_replays,
+        suite_wall_clock_seconds=suite_elapsed,
+        host_audit=audit_report,
+    )
+
+    comparison = (
+        compare_suite_summaries(preliminary, baseline_summary, baseline_label=str(compare_path))
+        if baseline_summary is not None
+        else None
+    )
+    summary = (
+        aggregate_suite_summary(
+            scenario_results=ordered_results,
+            slot_plan=slot_plan,
+            work_dir=resolved_work,
+            game=resolved_game,
+            lockstep=lockstep,
+            dry_run=dry_run,
+            publish_replays=publish_replays,
+            suite_wall_clock_seconds=suite_elapsed,
+            host_audit=audit_report,
+            comparison=comparison,
+        )
+        if comparison is not None
+        else preliminary
+    )
+
+    # Write unified scorecards when executing or when an explicit D: work-dir was provided.
+    if not dry_run or work_dir is not None:
+        resolved_work.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(resolved_work / "suite-summary.json", summary)
+        _atomic_write_text(resolved_work / "SuiteReport.md", render_suite_report_markdown(summary))
+
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--slots",
+        type=int,
+        default=None,
+        help="Concurrent headless slots (1..4; defaults to adaptive up to 4 respecting 2.5 GiB RAM floor).",
+    )
+    parser.add_argument(
+        "--scenarios",
+        action="append",
+        default=None,
+        help="Scenario ID filter (comma-separated or repeatable). Defaults to all 6 canonical scenarios.",
+    )
+    parser.add_argument(
+        "--work-dir",
+        type=Path,
+        default=None,
+        help="Scratch and scorecard output directory (must be on D:).",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional custom scenario manifest JSON overriding the canonical 6-scenario suite.",
+    )
+    parser.add_argument(
+        "--game",
+        type=Path,
+        default=None,
+        help="Stronghold Crusader DE installation directory (auto-detected by default).",
+    )
+    parser.add_argument(
+        "--lockstep",
+        action="store_true",
+        help="Enable synchronized deterministic headless lockstep mode.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate manifest, assets, D: guardrails, RAM slots, and pre/post host audit without running matches.",
+    )
+    parser.add_argument(
+        "--publish-replays",
+        action="store_true",
+        help="Capture self-contained HTML replays and atomically publish them to Replay Theater.",
+    )
+    parser.add_argument(
+        "--publish-replays-dir",
+        type=Path,
+        default=None,
+        help="Override target directory for --publish-replays (defaults to %%LOCALAPPDATA%%\\CrusaderCaptain\\Replays).",
+    )
+    parser.add_argument(
+        "--compare",
+        type=Path,
+        default=None,
+        help="Prior suite-summary.json file to diff against in suite-summary.json and SuiteReport.md.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Override scenario RNG seed (signed 32-bit int).",
+    )
+    parser.add_argument(
+        "--ticks",
+        type=int,
+        default=None,
+        help="Override scenario simulation tick limit.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=f"Per-scenario worker timeout in seconds (default {DEFAULT_TIMEOUT_SECONDS}).",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        scenarios = load_manifest(args.manifest)
+        summary = run_suite(
+            scenarios=scenarios,
+            scenario_filters=args.scenarios,
+            requested_slots=args.slots,
+            work_dir=args.work_dir,
+            game=args.game,
+            lockstep=args.lockstep,
+            dry_run=args.dry_run,
+            publish_replays=args.publish_replays,
+            publish_replays_dir=args.publish_replays_dir,
+            compare_path=args.compare,
+            seed_override=args.seed,
+            ticks_override=args.ticks,
+            timeout=args.timeout,
+        )
+    except (BenchmarkSuiteError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        emit_output(f"Benchmark suite error: {exc}", sys.stderr, end="\n", flush=True)
+        return 2
+
+    emit_output(render_suite_report_markdown(summary), sys.stdout, flush=True)
+    return 0 if summary.get("passed") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
