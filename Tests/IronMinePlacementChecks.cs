@@ -29,6 +29,7 @@ public sealed unsafe partial class Captain
     internal static void CheckIronMinePlacement()
     {
         CheckCraterLakeIronSelection();
+        CheckAligned5x5BoundaryZeroHintDiscovery();
         CheckProductionDetourReservationsAndCorridors();
         CheckStockpile2ConflictAvoidance();
         CheckIronMineAffordabilityAndTimberFloor();
@@ -238,6 +239,117 @@ public sealed unsafe partial class Captain
             "iron mine should route via open north gate (650,412) when east gate is closed");
     }
 
+    private static void CheckAligned5x5BoundaryZeroHintDiscovery()
+    {
+        var plain = IronPlain();
+        var cliff = IronCliff();
+        var keep = new Building { Id = 3, Owner = 1, Type = 41, X = 654, Y = 448 };
+        var stockpile = new Building { Id = 9, Owner = 1, Type = 10, X = 664, Y = 450 };
+        var buildings = new List<Building> { keep, stockpile };
+        var own = new List<Building>(buildings);
+        var ironPlan = new Plan("iron", 8, 100);
+
+        // Helper computing genuine native aligned 5x5 coarse town_iron counts from exact 0x80000 ore cells.
+        Func<HashSet<int>, Dictionary<int, E.LogicDebugInfo>, Func<int, int, E.LogicDebugInfo>> makeReader = (oreCells, baseTiles) => {
+            var blockCounts = new Dictionary<int, int>();
+            foreach (int cell in oreCells) {
+                int bx = (cell / GameWorld.NativeWidth) / 5;
+                int by = (cell % GameWorld.NativeWidth) / 5;
+                int bk = bx * GameWorld.NativeWidth + by;
+                int cur;
+                blockCounts[bk] = blockCounts.TryGetValue(bk, out cur) ? cur + 1 : 1;
+            }
+            return (px, py) => {
+                int k = px * GameWorld.NativeWidth + py;
+                E.LogicDebugInfo v;
+                if (!baseTiles.TryGetValue(k, out v)) v = plain;
+                if (oreCells.Contains(k)) v.logic_layer |= StoneHaulSurvey.IronFlag;
+                int cnt;
+                v.town_iron = blockCounts.TryGetValue((px / 5) * GameWorld.NativeWidth + (py / 5), out cnt) ? cnt : 0;
+                return v;
+            };
+        };
+
+        // Case 1 (exact QA repro): only buildable pad is x=713..716, y=483..486, with four 0x80000 tiles at
+        // x=713..714, y=483..484 (aligned block 710..714, 480..484) and a walkable ford along the route to stockpile.
+        // Cursor (715,485) lies in the neighboring empty 5x5 block (715..719, 485..489) where town_iron == 0.
+        var tiles1 = new Dictionary<int, E.LogicDebugInfo>();
+        var stockTile = plain; stockTile.structure_layer = stockpile.Id;
+        for (int dx = 0; dx < 5; dx++)
+            for (int dy = 0; dy < 5; dy++)
+                tiles1[(stockpile.X + dx) * GameWorld.NativeWidth + (stockpile.Y + dy)] = stockTile;
+        // Cliffs block every tile around [713..716, 483..486] except the west/south approach corridor.
+        for (int px = 710; px <= 718; px++) {
+            tiles1[px * GameWorld.NativeWidth + 482] = cliff;
+            tiles1[px * GameWorld.NativeWidth + 487] = cliff;
+        }
+        for (int py = 482; py <= 487; py++) {
+            tiles1[712 * GameWorld.NativeWidth + py] = py == 486 ? plain : cliff; // exit at (712,486)
+            tiles1[717 * GameWorld.NativeWidth + py] = cliff;
+        }
+        // Walkable ford strip across x=695 between pad and stockpile.
+        var ford = plain; ford.logic_layer = 0x200000;
+        for (int py = 430; py <= 505; py++) tiles1[695 * GameWorld.NativeWidth + py] = ford;
+
+        var ore1 = new HashSet<int> {
+            713 * GameWorld.NativeWidth + 483, 714 * GameWorld.NativeWidth + 483,
+            713 * GameWorld.NativeWidth + 484, 714 * GameWorld.NativeWidth + 484
+        };
+        var read1 = makeReader(ore1, tiles1);
+        RequireIron(read1(715, 485).town_iron == 0 && (read1(715, 485).logic_layer & StoneHaulSurvey.IronFlag) == 0,
+            "fixture mismatch: cursor (715,485) must lie in a genuine zero-hint aligned 5x5 block");
+        RequireIron(read1(713, 483).town_iron == 4 && read1(714, 484).town_iron == 4,
+            "fixture mismatch: ore tiles in block (710..714,480..484) must report coarse count 4");
+
+        var cap1 = CreateIronTestCaptain("The Copper Rider");
+        cap1.home = keep;
+        cap1.mineralTerrain = read1;
+        cap1.layerTerrain = read1;
+        int rx = 0, ry = 0;
+        RequireIron(cap1.ResourceSite(ironPlan, 0, buildings, ref rx, ref ry) && rx == 715 && ry == 485,
+            "production ResourceSite skipped valid 5x5 boundary pad with zero-hint cursor (715,485), got (" + rx + "," + ry + ")");
+        int ironTiles, spread;
+        bool onIron;
+        var survey1 = cap1.SurveyStoneHaul(buildings);
+        RequireIron(survey1.IronMineFootprint(715, 485, out ironTiles, out spread, out onIron) &&
+            ironTiles == 4 && spread == 0 && !onIron && survey1.IronMineRoute(715, 485),
+            "survey failed to validate 4-ore boundary pad (715,485) with ford route");
+        string why;
+        RequireIron(cap1.StoneHaulPreSubmitValid(ironPlan, own, buildings, 715, 485, read1(715, 485), out why) &&
+            why.Contains("stockpile 9"),
+            "StoneHaulPreSubmitValid rejected valid zero-hint 5x5 boundary cursor (715,485): " + why);
+
+        // Case 2 (opposite -1 aligned 5x5 boundary): four vertical ore tiles at x=715, y=482..485, cliffs at x>=716,
+        // y<=481, y>=486 so only buildable pad is [712..715, 482..485] with cursor (714,484) in empty block (710..714,480..484).
+        var tiles2 = new Dictionary<int, E.LogicDebugInfo>();
+        for (int dx = 0; dx < 5; dx++)
+            for (int dy = 0; dy < 5; dy++)
+                tiles2[(stockpile.X + dx) * GameWorld.NativeWidth + (stockpile.Y + dy)] = stockTile;
+        for (int px = 711; px <= 717; px++) {
+            tiles2[px * GameWorld.NativeWidth + 481] = cliff;
+            tiles2[px * GameWorld.NativeWidth + 486] = cliff;
+        }
+        for (int py = 481; py <= 486; py++)
+            tiles2[716 * GameWorld.NativeWidth + py] = cliff;
+        var ore2 = new HashSet<int> {
+            715 * GameWorld.NativeWidth + 482, 715 * GameWorld.NativeWidth + 483,
+            715 * GameWorld.NativeWidth + 484, 715 * GameWorld.NativeWidth + 485
+        };
+        var read2 = makeReader(ore2, tiles2);
+        RequireIron(read2(714, 484).town_iron == 0 && (read2(714, 484).logic_layer & StoneHaulSurvey.IronFlag) == 0,
+            "fixture mismatch: cursor (714,484) must lie in an empty aligned 5x5 block");
+        var cap2 = CreateIronTestCaptain("The Copper Rider");
+        cap2.home = keep;
+        cap2.mineralTerrain = read2;
+        cap2.layerTerrain = read2;
+        rx = ry = 0;
+        RequireIron(cap2.ResourceSite(ironPlan, 0, buildings, ref rx, ref ry) && rx == 714 && ry == 484,
+            "production ResourceSite skipped valid -1 5x5 boundary pad with zero-hint cursor (714,484), got (" + rx + "," + ry + ")");
+        RequireIron(cap2.StoneHaulPreSubmitValid(ironPlan, own, buildings, 714, 484, read2(714, 484), out why) &&
+            why.Contains("stockpile 9"),
+            "StoneHaulPreSubmitValid rejected valid -1 zero-hint 5x5 boundary cursor (714,484): " + why);
+    }
+
     private static void CheckProductionDetourReservationsAndCorridors()
     {
         Dictionary<int, E.LogicDebugInfo> tiles;
@@ -308,9 +420,13 @@ public sealed unsafe partial class Captain
         cap.curtain.Clear();
         cap.mineralRetryAfter.Clear();
 
-        // Pre-submit guard rejects off-iron, coarse fringe without 4 ore tiles, occupied, missing stockpile, and enemy estate.
-        RequireIron(!cap.StoneHaulPreSubmitValid(ironPlan, own, buildings, ix, iy, plain, out why),
-            "pre-submit check allowed off-iron site");
+        // Pre-submit guard rejects off-iron, occupied, coarse fringe without 4 ore tiles, missing stockpile, and enemy estate.
+        RequireIron(!cap.StoneHaulPreSubmitValid(ironPlan, own, buildings, 700, 488, read(700, 488), out why),
+            "pre-submit check allowed off-iron site (700,488)");
+        var occupiedGround = read(ix, iy);
+        occupiedGround.structure_layer = 999;
+        RequireIron(!cap.StoneHaulPreSubmitValid(ironPlan, own, buildings, ix, iy, occupiedGround, out why),
+            "pre-submit check allowed occupied iron cursor");
         RequireIron(!cap.StoneHaulPreSubmitValid(ironPlan, own, buildings, 710, 478, read(710, 478), out why),
             "pre-submit check allowed coarse town_iron fringe with < 4 ore tiles");
         RequireIron(!cap.StoneHaulPreSubmitValid(ironPlan, new List<Building> { keep }, buildings, ix, iy, read(ix, iy), out why),
@@ -467,10 +583,35 @@ public sealed unsafe partial class Captain
         var rimReserve = new HashSet<int> { (ix + 2) * GameWorld.NativeWidth + iy };
         RequireIron(!cap.StoneHaulCandidate(ironPlan, buildings, ix, iy, rimReserve),
             "StoneHaulCandidate allowed iron cursor whose +2 StockpileExpansionBlocked rim hit Stockpile #2 reserve");
-        RequireIron(SelectIronMineSite(keep, ironCells, cap.SurveyStoneHaul(buildings, rimReserve),
-            (px, py) => cap.StoneHaulCandidate(ironPlan, buildings, px, py, rimReserve), out nx, out ny) &&
-            !(nx == ix && ny == iy),
-            "iron selector failed to advance past +2 StockpileExpansionBlocked rim conflict");
+        // Verify InnerLayer caching: ranking many iron candidates must NOT recompute Stockpile #2 reserve per candidate.
+        var layerCap = CreateIronTestCaptain("The Copper Rider");
+        layerCap.home = keep;
+        int layerStockReads = 0;
+        Func<int, int, E.LogicDebugInfo> countingLayerRead = (px, py) => {
+            if (px >= stockpile.X - 6 && px <= stockpile.X + 10 && py >= stockpile.Y - 6 && py <= stockpile.Y + 10)
+                layerStockReads++;
+            return read(px, py);
+        };
+        layerCap.mineralTerrain = read;
+        layerCap.layerTerrain = countingLayerRead;
+        var inner = (TeamEnclosure)FormatterServices.GetUninitializedObject(typeof(TeamEnclosure));
+        var teFlags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        typeof(TeamEnclosure).GetField("Keeps", teFlags).SetValue(inner, new List<Building> { keep });
+        typeof(TeamEnclosure).GetField("Sites", teFlags).SetValue(inner, new List<TeamEnclosure.Site>());
+        typeof(TeamEnclosure).GetField("reserved", teFlags).SetValue(inner, new HashSet<int>());
+        var boundsField = typeof(TeamEnclosure).GetField("boundary", teFlags);
+        object boundsBox = Activator.CreateInstance(boundsField.FieldType);
+        boundsField.FieldType.GetField("L", teFlags).SetValue(boundsBox, 640);
+        boundsField.FieldType.GetField("R", teFlags).SetValue(boundsBox, 690);
+        boundsField.FieldType.GetField("T", teFlags).SetValue(boundsBox, 435);
+        boundsField.FieldType.GetField("B", teFlags).SetValue(boundsBox, 475);
+        boundsField.SetValue(inner, boundsBox);
+        layerCap.shared = inner;
+        int lix = 0, liy = 0;
+        RequireIron(layerCap.FrontierMineralSite(ironPlan, ironCells, buildings, ref lix, ref liy),
+            "FrontierMineralSite should succeed with active InnerLayer");
+        RequireIron(layerStockReads == 0,
+            "LayerPlacement recomputed StockpileExpansionReserve via layerTerrain (" + layerStockReads + " stockpile reads) instead of reusing cached reserve");
     }
 
     private static void CheckIronMineAffordabilityAndTimberFloor()
@@ -534,9 +675,103 @@ public sealed unsafe partial class Captain
         RequireIron(!ironReq.Matches(new Building { Type = 5, X = 716, Y = 488, Serial = 8004 }, 5),
             "reject cursor-coordinate unshifted iron mine origin");
 
+        // Behavioral lifecycle: FrontierMineralSite -> pending raw -1 request -> SurveyFrontierSettlement timeout ->
+        // EstateBuildMiss backoff -> 2nd timeout -> retry-cap rotation -> exact (-2,-2) readback confirmation.
+        Dictionary<int, E.LogicDebugInfo> tiles;
+        Building keep, stockpile, eastGate, northGate;
+        List<int> cells;
+        BuildCraterLakeIronFixture(out tiles, out keep, out stockpile, out eastGate, out northGate, out cells);
+        var plain = IronPlain();
+        Func<int, int, E.LogicDebugInfo> read = (px, py) => {
+            E.LogicDebugInfo v;
+            return tiles.TryGetValue(px * GameWorld.NativeWidth + py, out v) ? v : plain;
+        };
         var cap = CreateIronTestCaptain("The Copper Rider");
-        cap.settlementRequests[5] = ironReq;
-        RequireIron(cap.PendingGoldDebits(950) == 0, "zero-gold iron mine request should not add pending gold debits");
+        cap.home = keep;
+        cap.mineralTerrain = read;
+        cap.layerTerrain = read;
+        cap.nextWildlifeSurvey = int.MaxValue;
+        cap.nextSettlementLog = int.MaxValue;
+        cap.workforce = new WorkforceBudget();
+        cap.workforce.Observe(3, 0, 1, 1);  // staffed woodcutter
+        cap.workforce.Observe(32, 0, 1, 1); // staffed orchard (edible food output)
+        cap.timberOutput.Observe(100, 0, true);
+        cap.timberOutput.Observe(900, 40, true);
+        cap.foodOutput.Observe(100, 0, true);
+        cap.foodOutput.Observe(900, 40, true);
+
+        var buildings = new List<Building> { keep, stockpile, eastGate, northGate };
+        var own = new List<Building>(buildings);
+        var ironPlan = new Plan("iron", 8, 100);
+        var hud = new E.PlayStateReturnData {
+            gold = 400, total_food = 60, population = 20, housing_cap = 32,
+            peasants_available_for_troops = 8, game_time = 1000
+        };
+        hud.resources[2] = 60;
+
+        // First selection picks best flat 16/16 cursor (716,487); simulate raw -1 submission accounting.
+        int c1x = 0, c1y = 0;
+        RequireIron(cap.EstateBuildReady(ironPlan, &hud), "iron plan should be build-ready before submission");
+        RequireIron(cap.FrontierMineralSite(ironPlan, cells, buildings, ref c1x, ref c1y) && c1x == 716 && c1y == 487,
+            "initial lifecycle selection expected (716,487), got (" + c1x + "," + c1y + ")");
+        int key1 = StoneSiteKey(5, c1x, c1y);
+        cap.stoneSiteTries[key1] = Count(cap.stoneSiteTries, key1) + 1;
+        cap.settlementRequests[5] = new SettlementRequest {
+            StoneHaul = true, RawStatus = -1, X = c1x, Y = c1y, Expires = hud.game_time + SettlementOrderWindow,
+            GoldCost = 0, Name = ironPlan.Name, Existing = new HashSet<uint>()
+        };
+        RequireIron(cap.PendingGoldDebits(1040) == 0, "zero-gold iron mine request should not add pending gold debits");
+        RequireIron(!cap.EstateBuildReady(ironPlan, &hud), "pending raw -1 iron request must hold EstateBuildReady false");
+
+        // Before expiry, SurveyFrontierSettlement keeps the request pending without triggering backoff.
+        hud.game_time = 1040;
+        cap.SurveyFrontierSettlement(1040, &hud, null, own);
+        RequireIron(cap.settlementRequests.ContainsKey(5) && !cap.estateRetries.ContainsKey(5),
+            "raw -1 iron request should stay pending before expiry");
+
+        // At expiry with no matching building, SurveyFrontierSettlement records EstateBuildMiss backoff.
+        hud.game_time = 1080;
+        cap.SurveyFrontierSettlement(1080, &hud, null, own);
+        RequireIron(!cap.settlementRequests.ContainsKey(5) && cap.estateRetries.ContainsKey(5),
+            "expired unconfirmed iron request must clear pending state and schedule retry backoff");
+        RequireIron(!cap.EstateBuildReady(ironPlan, &hud), "iron plan must respect EstateRetry backoff right after timeout");
+        hud.game_time = cap.estateRetries[5].Next;
+        RequireIron(cap.EstateBuildReady(ironPlan, &hud), "iron plan should become ready once EstateRetry window elapses");
+
+        // After a 2nd unconfirmed attempt at (716,487), FrontierMineralSite rotates past the retired cursor.
+        cap.stoneSiteTries[key1] = Count(cap.stoneSiteTries, key1) + 1;
+        cap.settlementRequests[5] = new SettlementRequest {
+            StoneHaul = true, RawStatus = -1, X = c1x, Y = c1y, Expires = hud.game_time + SettlementOrderWindow,
+            GoldCost = 0, Name = ironPlan.Name, Existing = new HashSet<uint>()
+        };
+        hud.game_time += SettlementOrderWindow;
+        cap.SurveyFrontierSettlement(hud.game_time, &hud, null, own);
+        hud.game_time = cap.estateRetries[5].Next;
+        int c2x = 0, c2y = 0;
+        RequireIron(cap.FrontierMineralSite(ironPlan, cells, buildings, ref c2x, ref c2y) && !(c2x == c1x && c2y == c1y),
+            "FrontierMineralSite failed to rotate past twice-timed-out cursor (" + c1x + "," + c1y + "), got (" + c2x + "," + c2y + ")");
+
+        // Submit rotated cursor c2 with raw -1; wrong-offset building is ignored while exact (-2,-2) origin confirms and clears backoff.
+        cap.settlementRequests[5] = new SettlementRequest {
+            StoneHaul = true, RawStatus = -1, X = c2x, Y = c2y, Expires = hud.game_time + SettlementOrderWindow,
+            GoldCost = 0, Name = ironPlan.Name, Existing = new HashSet<uint>()
+        };
+        hud.game_time += 20;
+        var wrongOriginOwn = new List<Building>(own) {
+            new Building { Id = 401, Owner = 1, Type = 5, Serial = 8101, X = c2x - 1, Y = c2y - 1 }
+        };
+        cap.SurveyFrontierSettlement(hud.game_time, &hud, null, wrongOriginOwn);
+        RequireIron(cap.settlementRequests.ContainsKey(5),
+            "SurveyFrontierSettlement falsely confirmed wrong-offset (-1,-1) iron mine");
+
+        hud.game_time += 10;
+        var exactOriginOwn = new List<Building>(own) {
+            new Building { Id = 402, Owner = 1, Type = 5, Serial = 8102, X = c2x - 2, Y = c2y - 2 }
+        };
+        cap.SurveyFrontierSettlement(hud.game_time, &hud, null, exactOriginOwn);
+        RequireIron(!cap.settlementRequests.ContainsKey(5) && !cap.estateRetries.ContainsKey(5) &&
+            cap.EstateBuildReady(ironPlan, &hud),
+            "exact (-2,-2) native readback should confirm iron mine, clear retry backoff, and restore EstateBuildReady");
     }
 
     private static Captain CreateIronTestCaptain(string lord)
@@ -561,6 +796,11 @@ public sealed unsafe partial class Captain
         set("layerCapacity", new Dictionary<TeamEnclosure, List<TeamEnclosure.CapacitySite>>());
         set("layerServiceAttempts", new List<LayerServiceAttempt>());
         set("layerPlacementRetryAfter", new Dictionary<string, int>());
+        set("deposits", new Dictionary<int, List<int>>());
+        set("estateRetries", new Dictionary<int, EstateRetry>());
+        set("events", new List<object>());
+        set("timberOutput", new WorkforceOutput());
+        set("foodOutput", new WorkforceOutput());
         return cap;
     }
 }

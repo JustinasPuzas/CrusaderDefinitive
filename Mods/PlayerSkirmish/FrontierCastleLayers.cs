@@ -196,14 +196,14 @@ public sealed unsafe partial class Captain {
         }
         return false;
     }
-    private bool LayerPlacement(Plan plan,List<Building> buildings,ref int x,ref int y,Func<int,int,bool> candidateAllowed=null) {
+    private bool LayerPlacement(Plan plan,List<Building> buildings,ref int x,ref int y,Func<int,int,bool> candidateAllowed=null,HashSet<int> existingStockpileReserve=null) {
         if(frontierName==null || InnerLayer==null)return true;
         bool core=LayerCore.Contains(plan.Building.Name);
         var region=LayerServiceRegion(plan.Building.Name);
         int retry;
         if(region!=null && (layerServiceAttempts.Any(a=>a.Name==plan.Building.Name) ||
             candidateAllowed==null && layerPlacementRetryAfter.TryGetValue(plan.Building.Name,out retry) && layerPlacementTick<retry))return false;
-        var stockpileReserve=plan.Type==Stockpile ? null : StockpileExpansionReserve(buildings,InnerLayer);
+        var stockpileReserve=plan.Type==Stockpile ? null : (existingStockpileReserve ?? StockpileExpansionReserve(buildings,InnerLayer));
         if(region==null) {
             var capacity = layerCapacity.Values.SelectMany(s=>s).ToArray();
             int px=x,py=y;

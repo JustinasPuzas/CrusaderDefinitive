@@ -118,7 +118,7 @@ public sealed unsafe partial class Captain
         return Count(stoneSiteTries,StoneSiteKey(plan.Type,x,y))<2 &&
             WithinKeepEstate(home,buildings,x,y) &&
             !StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve) &&
-            LayerPlacement(plan,buildings,ref x,ref y);
+            LayerPlacement(plan,buildings,ref x,ref y,null,stockpileReserve);
     }
 
     private bool StoneHaulPreSubmitValid(Plan plan,List<Building> own,List<Building> buildings,
@@ -136,8 +136,6 @@ public sealed unsafe partial class Captain
             (ground.logic_layer&(MoatFlag|PlannedMoatFlag))!=0 || FrontierMineralReserved(plan.Type,x,y))return false;
         why="no matching local resource";
         if(plan.Type==Quarry && (ground.town_stone_value<=0 || (ground.logic_layer&StoneHaulSurvey.StoneFlag)==0))
-            return false;
-        if(plan.Type==IronMine && ground.town_iron<=0)
             return false;
         why="no owned stockpile for stone haul";
         var store=own.Where(b=>b.Type==Stockpile).OrderBy(b=>SupportDistance(x,y,b.X,b.Y)).FirstOrDefault();

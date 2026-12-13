@@ -175,6 +175,21 @@ internal static class StoneHaulSurveyRules
         Require(!survey().Tether(x - 5, y + 3, quarry), "tether accepted a quarry but no receiver route");
         Require(!survey().Tether(x - 9, y + 3, quarry), "tether accepted a receiver but no quarry route");
 
+        // Quarry/Tether flat footprint stays unaffected by Iron Mine's height-200 cap (height 201 remains allowed if flat).
+        var highPlain = plain; highPlain.height_layer = highPlain.default_height_layer = 201;
+        var highStone = stone; highStone.height_layer = highStone.default_height_layer = 201;
+        var highStock = stock; highStock.height_layer = highStock.default_height_layer = 201;
+        var highTiles = new Dictionary<int, E.LogicDebugInfo>();
+        highTiles[key(store.X, store.Y)] = highStock;
+        for (int px = x - 3; px <= x + 2; px++)
+            for (int py = y - 3; py <= y + 2; py++)
+                highTiles[key(px, py)] = highStone;
+        var highSurvey = new StoneHaulSurvey((px, py) => {
+            E.LogicDebugInfo v;
+            return highTiles.TryGetValue(key(px, py), out v) ? v : highPlain;
+        }, (px, py) => false, stores, new Building[0]);
+        Require(highSurvey.Quarry(x, y), "quarry flat footprint should remain unaffected by Iron Mine elevation cap");
+
         RunIronMineRules(x, y);
 
         Console.WriteLine("PASS: quarry, tether and iron mine footprints, mineral coverage, reservations, cliff/terrain/height checks, quarry/ox corridors, actual endpoints and open gate detours");
@@ -224,15 +239,21 @@ internal static class StoneHaulSurveyRules
         tiles[key(x, y)] = iron;
         Require(!survey().IronMine(x, y), "3/16 sparse iron footprint passed iron mine survey");
 
-        // Adding a 4th iron tile meets native threshold (even on a narrow cliff-edge strip where cursor is on clear sand).
-        tiles[key(x, y)] = sandWithHint;
+        // Adding a 4th iron tile meets native threshold EVEN when cursor lies across an aligned 5x5 block boundary
+        // with town_iron == 0 on the cursor and surrounding clear sand (exact native CrusaderDE.dll rule).
+        for (int px = x - 2; px <= x + 1; px++)
+            for (int py = y - 2; py <= y + 1; py++)
+                tiles[key(px, py)] = plain; // town_iron == 0 on empty neighbor block
+        tiles[key(x - 2, y - 2)] = iron;
+        tiles[key(x - 2, y - 1)] = iron;
         tiles[key(x - 1, y - 2)] = iron;
+        Require(!survey().IronMine(x, y), "zero-hint boundary cursor with only 3/16 ore tiles passed iron mine survey");
         tiles[key(x - 1, y - 1)] = iron;
         int ironTiles, spread;
         bool cursorOnIron;
         Require(survey().IronMineFootprint(x, y, out ironTiles, out spread, out cursorOnIron) &&
             ironTiles == 4 && spread == 0 && !cursorOnIron && survey().IronMine(x, y),
-            "4/16 edge-shifted iron footprint was rejected");
+            "4/16 aligned 5x5 boundary iron footprint with zero-hint cursor was rejected");
 
         // Paint full 16/16 iron vein [x-2..x+1, y-2..y+1].
         for (int px = x - 2; px <= x + 1; px++)

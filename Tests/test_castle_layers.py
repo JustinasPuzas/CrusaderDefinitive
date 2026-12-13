@@ -60,8 +60,9 @@ class CastleLayerRules(unittest.TestCase):
         stone_candidate = stone.split("private bool StoneHaulCandidate", 1)[1].split("private bool StoneHaulPreSubmitValid", 1)[0]
         self.assertIn("WithinKeepEstate(home,buildings,x,y)", stone_candidate)
         self.assertIn("StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve)", stone_candidate)
-        self.assertIn("LayerPlacement(plan,buildings,ref x,ref y)", stone_candidate)
+        self.assertIn("LayerPlacement(plan,buildings,ref x,ref y,null,stockpileReserve)", stone_candidate)
         self.assertNotIn("EstatePlacement(", stone_candidate)
+        self.assertIn("StoneHaulSurvey.IronFlag", captain)
         self.assertIn("if(p.Type==Quarry || p.Type==OxTether || p.Type==IronMine)", captain)
         self.assertIn("StoneHaulPreSubmitValid(p,own,buildings,x,y,ground,out why)", captain)
         self.assertIn("bool stoneHaul = plan.Type == Quarry || plan.Type == OxTether || plan.Type == IronMine;", settlement)

@@ -29,12 +29,13 @@ namespace Crusader.Game
         private const int GateRouteMargin = 8;
         private const int ArrivalMaxHeightDelta = 16;
         private const int WetOrPlannedMoat = 0x40000000 | 0x4000;
-        // Sea, farm plot, slope, map edge/impassable (0x10/0x20), cliff, occupied building (0x400),
-        // planned moat, river, ford, special blocked (0x0F000000/0x10000000), marsh/shallow water, wet moat.
+        // Sea, farm plot, slope, cliff, planned moat, river, ford, marsh/shallow water, wet moat.
         // Fords stay walkable for haul routes via DryLinked, but cannot host quarry/tether/iron footprints.
         private const int UnbuildableLogic =
-            0x0001 | 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0080 | 0x0400 | 0x4000 |
-            0x100000 | 0x200000 | 0x0F000000 | 0x10000000 | 0x20000000 | 0x40000000;
+            0x0001 | 0x0004 | 0x0008 | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
+        // Additional native map-edge/occupied/blocked flags checked by Iron Mine footprint validation.
+        private const int IronMineUnbuildableLogic =
+            UnbuildableLogic | 0x0010 | 0x0020 | 0x0400 | 0x0F000000 | 0x10000000;
         private static readonly int[] StepX = { 1, -1, 0, 0 };
         private static readonly int[] StepY = { 0, 0, 1, -1 };
         private static readonly int[] Link = { 4, 64, 16, 1 };
@@ -108,17 +109,15 @@ namespace Crusader.Game
             heightSpread = 0;
             cursorOnIron = false;
             if (stockpiles.Count == 0 || !GameWorld.ContainsCoordinate(x, y)) return false;
-            var center = Tile(x, y);
-            if (center.town_iron <= 0) return false;
             int left = x - IronMineOriginOffset, top = y - IronMineOriginOffset;
-            if (!Footprint(left, top, IronMineSize, IronMineMaxHeightDelta, IronMineMaxHeight, out heightSpread))
+            if (!IronFootprint(left, top, out heightSpread))
                 return false;
             int count = 0;
             for (int px = left; px < left + IronMineSize; px++)
                 for (int py = top; py < top + IronMineSize; py++)
                     if ((Tile(px, py).logic_layer & IronFlag) != 0) count++;
             ironTiles = count;
-            cursorOnIron = (center.logic_layer & IronFlag) != 0;
+            cursorOnIron = (Tile(x, y).logic_layer & IronFlag) != 0;
             return count >= MinIronMineTiles;
         }
 
@@ -162,27 +161,36 @@ namespace Crusader.Game
 
         private bool Footprint(int left, int top, int size)
         {
-            int spread;
-            return Footprint(left, top, size, 0, IronMineMaxHeight, out spread);
-        }
-
-        private bool Footprint(int left, int top, int size, int maxHeightDelta, int maxHeight, out int heightSpread)
-        {
-            heightSpread = 0;
             if (!GameWorld.ContainsCoordinate(left, top) ||
                 !GameWorld.ContainsCoordinate(left + size - 1, top + size - 1)) return false;
-            int minHeight = int.MaxValue, maxH = int.MinValue;
+            int height = Tile(left, top).default_height_layer;
             for (int x = left; x < left + size; x++)
                 for (int y = top; y < top + size; y++) {
                     var tile = Tile(x, y);
                     if (reserved(x, y) || !DryLinked(tile) || !Ground(tile) ||
-                        ((tile.logic_layer & 0x2000) != 0 && tile.organism_layer > 0) ||
                         (tile.logic_layer & UnbuildableLogic) != 0 ||
-                        tile.height_layer > maxHeight || tile.occupancy_layer != 0) return false;
+                        tile.default_height_layer != height || tile.occupancy_layer != 0) return false;
+                }
+            return true;
+        }
+
+        private bool IronFootprint(int left, int top, out int heightSpread)
+        {
+            heightSpread = 0;
+            if (!GameWorld.ContainsCoordinate(left, top) ||
+                !GameWorld.ContainsCoordinate(left + IronMineSize - 1, top + IronMineSize - 1)) return false;
+            int minHeight = int.MaxValue, maxH = int.MinValue;
+            for (int x = left; x < left + IronMineSize; x++)
+                for (int y = top; y < top + IronMineSize; y++) {
+                    var tile = Tile(x, y);
+                    if (reserved(x, y) || !DryLinked(tile) || !Ground(tile) ||
+                        ((tile.logic_layer & 0x2000) != 0 && tile.organism_layer > 0) ||
+                        (tile.logic_layer & IronMineUnbuildableLogic) != 0 ||
+                        tile.height_layer > IronMineMaxHeight || tile.occupancy_layer != 0) return false;
                     int h = tile.default_height_layer;
                     if (h < minHeight) minHeight = h;
                     if (h > maxH) maxH = h;
-                    if (maxH - minHeight > maxHeightDelta) return false;
+                    if (maxH - minHeight > IronMineMaxHeightDelta) return false;
                 }
             heightSpread = maxH - minHeight;
             return true;
