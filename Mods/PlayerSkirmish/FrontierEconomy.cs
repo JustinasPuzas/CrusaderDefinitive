@@ -49,7 +49,7 @@ public sealed unsafe partial class Captain
             if(stoneShortSince==0)stoneShortSince=tick;
         } else stoneShortSince=0;
         int extra=stoneShortSince>0 && tick-stoneShortSince>=6000 ? 2 : 0;
-        int capacity=Math.Max(1,hud->population/22);
+        int capacity=Math.Max(frontierStone && hud->population>=24 ? 2 : 1, hud->population/22);
         int basic=specialty==FrontierLords.Specialty.Siege ? 4 : 3;
         frontierQuarryGoal=Math.Min(capacity,basic+extra+2*growthStage);
         var quarries=own.Where(b=>b.Type==Quarry).ToList();
@@ -66,9 +66,32 @@ public sealed unsafe partial class Captain
     {
         if(frontierName==null)return normal;
         if(plan.Type==Hunter)return SettlementBuildPolicy.HuntingGoal(normal,localDeer,hunterAvailable);
-        if(plan.Type==Quarry)return frontierQuarryGoal;
-        if(plan.Type==OxTether)return frontierOxGoal;
+        if(plan.Type==Quarry)return frontierStone ? Math.Max(frontierQuarryGoal,Math.Min(normal,1)) : frontierQuarryGoal;
+        if(plan.Type==OxTether) {
+            int quarries=Count(counts,Quarry);
+            if(quarries==0)return 0;
+            return Math.Max(frontierOxGoal,Math.Min(normal,quarries*3));
+        }
         return normal;
+    }
+
+    private static int EarlyQuarryBuildPriority(bool isFrontier,bool hasStoneDeposit,int type,
+        int granaries,int markets,int stockpiles,int woodcutters,int foodProducers,
+        int quarries,int oxTethers,int wood,int idlePeasants,int tick,int lastTrialTick)
+    {
+        if(!isFrontier || !hasStoneDeposit || granaries==0 || markets==0 || stockpiles==0 ||
+            woodcutters==0 || foodProducers==0)
+            return 2;
+        if(type==OxTether && quarries>0 && oxTethers<Math.Min(quarries*2,4) &&
+            wood>=5 && idlePeasants>=3 && (lastTrialTick==0 || tick-lastTrialTick>=120))
+            return 0;
+        if(type==Quarry && quarries==0 && wood>=20 && idlePeasants>=5 &&
+            (lastTrialTick==0 || tick-lastTrialTick>=120))
+            return 0;
+        if(type==Quarry && quarries==1 && oxTethers>=1 && woodcutters>=2 && foodProducers>=2 &&
+            wood>=25 && idlePeasants>=5 && (lastTrialTick==0 || tick-lastTrialTick>=180))
+            return 1;
+        return 2;
     }
 
     private bool StoneIndustryAffordable(Plan plan,E.PlayStateReturnData* hud)
@@ -459,16 +482,47 @@ public sealed unsafe partial class Captain
         return reserve;
     }
 
+    private static bool RecentQuarryStoneDelivery(int quarries,bool quarryStoneDelivered,
+        int lastQuarryStoneClock,int clock)
+    {
+        return quarries>0 && quarryStoneDelivered &&
+            clock>=lastQuarryStoneClock && clock-lastQuarryStoneClock<QuarryHaulStallTicks;
+    }
+
+    private static int PreWallStoneExportReserve(bool peaceful,int peaceEndClock,int clock,
+        int threat,bool hasBreach,bool curtainWallStarted,int quarries,bool quarryStoneDelivered,
+        int lastQuarryStoneClock,bool hasBarracks,int gold,int marketRequest)
+    {
+        if(!peaceful || threat>0 || hasBreach || curtainWallStarted ||
+            !RecentQuarryStoneDelivery(quarries,quarryStoneDelivered,lastQuarryStoneClock,clock) ||
+            gold>=1000)
+            return int.MaxValue;
+        if(peaceEndClock>0 && peaceEndClock-clock<=24000)
+            return int.MaxValue;
+        // Preserve first-barracks stone + priority tower reserve while converting early
+        // quarry stone surplus into gold before wall construction is needed.
+        return CastleServicePolicy.StoneReserve(hasBarracks)+35+marketRequest;
+    }
+
     private bool TradeFrontierStone(int tick,E.PlayStateReturnData* hud)
     {
         if(frontierName==null || Count(counts,Market)==0 || tick<nextStoneTrade)return false;
         int stone=hud->resources[GoodStone],target=frontierStoneTarget;
+        int quarries=Count(counts,Quarry);
         bool foodEmergency=hud->total_food<25 && hud->gold<160;
         int liquidReserve=target+marketRequests[GoodStone];
-        if(CanExport(hud,GoodStone,liquidReserve+(foodEmergency ? 0 : 10))) {
+        int exportReserve=liquidReserve+(foodEmergency ? 0 : 10);
+        bool curtainWallStarted=CurtainWallStarted(layerTerrain);
+        bool recentPreWallQuarry=peaceActive && frontierThreat==0 && !layerBreachObserved &&
+            !curtainWallStarted && RecentQuarryStoneDelivery(quarries,quarryStoneDelivered,lastQuarryStoneClock,hud->game_time) &&
+            (peaceEndClock<=0 || peaceEndClock-hud->game_time>24000);
+        int preWallReserve=PreWallStoneExportReserve(peaceActive,peaceEndClock,hud->game_time,
+            frontierThreat,layerBreachObserved,curtainWallStarted,quarries,quarryStoneDelivered,
+            lastQuarryStoneClock,Count(counts,StoneBarracks)>0,hud->gold,marketRequests[GoodStone]);
+        if(preWallReserve<exportReserve)exportReserve=preWallReserve;
+        if(CanExport(hud,GoodStone,exportReserve)) {
             playerOrders.Sell(Goods.STORED_STONE_BLOCKS);nextStoneTrade=tick+300;return true;
         }
-        int quarries=Count(counts,Quarry);
         if(quarries>0) {
             quarrySurveyMisses=0;
             if(!hasFirstQuarry) {
@@ -501,6 +555,9 @@ public sealed unsafe partial class Captain
             Count(counts,Inn),Count(counts,Bakery),Count(counts,Orchard),shared!=null,ringStage,enclosed,
             previousPerimeters.Count,postPaid,peaceEndClock,hud->game_time,resourceDemand,resourceReserve,
             quarrySupplyViable);
+        // Keep pre-wall stone exports (gold < 1000) and stone imports strictly disjoint while
+        // quarries are actively delivering pre-wall stone, preventing sell-buy-sell ping-pong.
+        if(recentPreWallQuarry)reserve=Math.Max(reserve,1200);
         int stoneQuote=GoodBuyQuote(hud,Goods.STORED_STONE_BLOCKS);
         int availableGold=hud->gold-PendingGoldDebits(hud->game_time);
         if(availableGold>reserve+Math.Max(100,stoneQuote) &&

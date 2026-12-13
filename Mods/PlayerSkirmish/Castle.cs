@@ -319,23 +319,99 @@ public sealed unsafe partial class Captain
             }
         }
     }
-    private IEnumerable<Site> FrontierCurtainWork(List<Building> own,int remainingPeace=0)
+    private bool IsBasicLookoutDefenseSite(Site site,List<Building> own)
+    {
+        if(site==null)return false;
+        if(site.Mapper==LookoutTowerMapper)return true;
+        if(site.Mapper!=StairMapper && !site.TowerAccess)return false;
+        var work=frontierEarlyPost==null ? (IEnumerable<Site>)curtain :
+            curtain==null ? frontierEarlyPost : frontierEarlyPost.Concat(curtain);
+        if(work!=null) {
+            var planned=work.Where(s=>CastleTowerMapper(s.Mapper) && SupportDistance(s.X,s.Y,site.X,site.Y)<=8)
+                .OrderBy(s=>SupportDistance(s.X,s.Y,site.X,site.Y)).FirstOrDefault();
+            if(planned!=null)return planned.Mapper==LookoutTowerMapper;
+        }
+        var standing=own==null ? null : own.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) &&
+            SupportDistance(b.X,b.Y,site.X,site.Y)<=8)
+            .OrderBy(b=>SupportDistance(b.X,b.Y,site.X,site.Y)).FirstOrDefault();
+        return standing!=null && standing.Type==LookoutTower;
+    }
+
+    private bool HasCompletedClimbableTower(List<Building> own)
+    {
+        if(own==null || curtain==null)return false;
+        var read=castleTerrain ?? layerTerrain ?? Terrain;
+        var access=frontierEarlyPost==null ? (IEnumerable<Site>)curtain : frontierEarlyPost.Concat(curtain);
+        if(firstCurtain!=null)access=access.Concat(firstCurtain);
+        if(resourceCurtain!=null)access=access.Concat(resourceCurtain);
+        return own.Any(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) &&
+            access.Any(s=>s.Mapper==StairMapper && Math.Abs(s.X-b.X)<=12 && Math.Abs(s.Y-b.Y)<=12 &&
+                (s.Confirmed || TeamEnclosure.Stair(read(s.X,s.Y)))));
+    }
+
+    private HashSet<int> CurtainStairCells()
+    {
+        var cells=new HashSet<int>();
+        if(curtain==null)return cells;
+        foreach(var st in curtain.Where(s=>s.Mapper==StairMapper)) {
+            int sx=Math.Sign(st.EndX-st.X),sy=Math.Sign(st.EndY-st.Y);
+            int len=Math.Max(Math.Abs(st.EndX-st.X),Math.Abs(st.EndY-st.Y));
+            for(int i=0;i<=len;i++)cells.Add((st.X+i*sx)*GameWorld.NativeWidth+(st.Y+i*sy));
+        }
+        return cells;
+    }
+
+    private bool CurtainWallStarted(Func<int,int,E.LogicDebugInfo> read=null,HashSet<int> stairCells=null)
+    {
+        if(curtain==null)return false;
+        var stairs=stairCells ?? CurtainStairCells();
+        return curtain.Any(s=>s.Mapper==WallMapper && !s.TowerAccess &&
+            !stairs.Contains(s.X*GameWorld.NativeWidth+s.Y) &&
+            (s.Confirmed || read!=null && StandingWall(read(s.X,s.Y))));
+    }
+
+    private static bool CurtainWallStartDeferred(bool isFrontier,bool peaceful,int remainingPeace,
+        bool observedRepair,bool curtainWallStarted,int availableStone,int unbuiltGates,
+        int unbuiltWalls,int stockpileQuadCount)
+    {
+        if(!isFrontier || observedRepair || curtainWallStarted)return false;
+        if(!peaceful || remainingPeace>0 && remainingPeace<=12000)return false;
+        int remainingSealCost=Math.Max(0,unbuiltGates)*10+Math.Max(0,unbuiltWalls);
+        if(remainingSealCost==0)return false;
+        int stockpiles=Math.Max(1,(stockpileQuadCount+3)/4);
+        int sealThreshold=Math.Min(remainingSealCost,stockpiles>=2 ? 60 : 36);
+        return availableStone<sealThreshold;
+    }
+
+    private IEnumerable<Site> FrontierCurtainWork(List<Building> own,int remainingPeace=0,
+        bool fullDefenseFunded=true,bool preferTowersFirst=false)
     {
         if(frontierName==null)return curtain;
         // Complete a usable firing position before spending the same stone along
         // the entire perimeter. Failed or obstructed posts yield to other sites.
         var work=LayerRepairWork().Concat(frontierEarlyPost==null ? curtain : frontierEarlyPost.Concat(curtain)).ToList();
-        bool prioritizeLookout=remainingPeace>0 && remainingPeace<=18000;
-        var towers=work.Where(s=>CastleTowerMapper(s.Mapper) && s.Tries<6)
-            .OrderBy(s=>prioritizeLookout && s.Mapper==LookoutTowerMapper && !s.KeepPost ? 0 : s.Mapper==SquareTowerMapper ? 1 : 2).ThenBy(s=>SupportDistance(s.X,s.Y,home.X,home.Y)).ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
+        bool prioritizeLookout=!fullDefenseFunded || preferTowersFirst || remainingPeace>0 && remainingPeace<=18000;
+        var towers=work.Where(s=>CastleTowerMapper(s.Mapper) && s.Tries<6 &&
+                (fullDefenseFunded || s.Mapper==LookoutTowerMapper))
+            .OrderBy(s=>prioritizeLookout && s.Mapper==LookoutTowerMapper && !s.KeepPost ? 0 :
+                prioritizeLookout && s.Mapper==LookoutTowerMapper ? 1 :
+                s.Mapper==SquareTowerMapper ? 2 : 3)
+            .ThenBy(s=>enemy!=null ? SupportDistance(s.X,s.Y,enemy.X,enemy.Y) : SupportDistance(s.X,s.Y,home.X,home.Y))
+            .ThenBy(s=>SupportDistance(s.X,s.Y,home.X,home.Y)).ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
         var first=towers.FirstOrDefault(s=>own.Any(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) &&
             Math.Abs(b.X-s.X)<=3 && Math.Abs(b.Y-s.Y)<=3) && work.Any(a=>a.Mapper==StairMapper &&
             SupportDistance(a.X,a.Y,s.X,s.Y)<=6 && !a.Confirmed && a.Tries<6)) ?? towers.FirstOrDefault(s=>!s.Confirmed) ?? towers.FirstOrDefault();
         if(first==null)return work.OrderBy(s=>s.Tries>=6?1:0);
+        Func<Site,bool> isFirstCluster=s=>s==first ||
+            (s.TowerAccess || s.Mapper==StairMapper) && SupportDistance(s.X,s.Y,first.X,first.Y)<=6;
         Func<Site,int> rank=s=>s.Tries>=6 ? 9 : s==first ? 0 :
             (s.TowerAccess || s.Mapper==StairMapper) && SupportDistance(s.X,s.Y,first.X,first.Y)<=6 ? s.Mapper==WallMapper?1:2 :
             prioritizeLookout && s.Mapper==LookoutTowerMapper && !s.KeepPost ? 2 : CastleTowerMapper(s.Mapper) ? 3 : s.TowerAccess ? 4 : s.Mapper==StairMapper ? 5 : IsStoneGateMapper(s.Mapper) ? 6 : 7;
-        return work.OrderBy(s=>LayerRepairSite(s) && (s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper))?0:1).ThenBy(s=>shared!=null && (s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper))?0:1).ThenBy(rank).ThenBy(s=>s.Tries>=3 ? 1 : 0);
+        return work
+            .OrderBy(s=>LayerRepairSite(s) && (s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper))?0:1)
+            .ThenBy(s=>preferTowersFirst && isFirstCluster(s)?0:1)
+            .ThenBy(s=>shared!=null && (s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper))?0:1)
+            .ThenBy(rank).ThenBy(s=>s.Tries>=3 ? 1 : 0);
     }
     private bool FrontierAccessReady(Site access,List<Building> own)
     {
@@ -429,7 +505,22 @@ public sealed unsafe partial class Captain
                 ", first sites "+String.Join(" ",pending.Take(3).Select(s=>s.X+","+s.Y+" ("+s.Tries+" attempts)"))+".");
         }
         bool observedBreach=HasObservedLayerBreach(buildings);
-        foreach(var site in FrontierCurtainWork(own,peaceActive?peaceEndClock-hud->game_time:0)) {
+        var read=layerTerrain ?? Terrain;
+        int remainingPeace=peaceActive ? peaceEndClock-hud->game_time : 0;
+        bool hasClimbableTower=HasCompletedClimbableTower(own);
+        bool fullDefenseFunded=LayerOptionalDefenseFunded(hud,own);
+        var stairCells=CurtainStairCells();
+        bool curtainWallStarted=CurtainWallStarted(read,stairCells);
+        int unbuiltGates=curtain.Count(s=>IsStoneGateMapper(s.Mapper) && !s.Confirmed && !LayerGatePresent(s,buildings));
+        int unbuiltWalls=curtain.Count(s=>s.Mapper==WallMapper && !s.TowerAccess && !s.Confirmed &&
+            !stairCells.Contains(s.X*GameWorld.NativeWidth+s.Y) &&
+            !StandingWall(read(s.X,s.Y)) && !TeamEnclosure.NaturalBarrier(read(s.X,s.Y)));
+        int baseReserve=frontierName!=null && !observedBreach ? CastleServicePolicy.StoneReserve(own.Any(b=>b.Type==StoneBarracks)) : 0;
+        bool curtainDeferred=CurtainWallStartDeferred(frontierName!=null,peaceActive,remainingPeace,observedBreach,
+            curtainWallStarted,Math.Max(0,hud->resources[GoodStone]-baseReserve),unbuiltGates,unbuiltWalls,
+            own.Count(b=>b.Type==Stockpile));
+        bool preferTowersFirst=frontierName!=null && !hasClimbableTower;
+        foreach(var site in FrontierCurtainWork(own,remainingPeace,fullDefenseFunded,preferTowersFirst)) {
             bool observedRepair=LayerRepairSite(site) && (site.Mapper==WallMapper && !site.TowerAccess || IsStoneGateMapper(site.Mapper));
             if(observedBreach && !observedRepair)continue;
             if(site.Next>tick && !observedRepair) continue;
@@ -437,7 +528,7 @@ public sealed unsafe partial class Captain
             bool wall=mapper==WallMapper;
             if(immediateOnly && (SupportDistance(site.X,site.Y,home.X,home.Y)>26 ||
                 wall && !site.TowerAccess))continue;
-            var tile=Terrain(site.X,site.Y);
+            var tile=read(site.X,site.Y);
             bool exists=mapper==StairMapper ? TeamEnclosure.Stair(tile) : wall ? (shared==null ? StandingWall(tile) :
                 StandingWall(tile) && shared.Keeps.Any(k=>k.Owner==tile.wall_owner_layer+1) || friendlyForts.ContainsKey(tile.structure_layer)) :
                 CastleTowerMapper(mapper) ? own.Any(b=>b.Type==TowerStructureForMapper(mapper) && Math.Abs(b.X-site.X)<=3 && Math.Abs(b.Y-site.Y)<=3) : LayerGatePresent(site,buildings);
@@ -449,6 +540,10 @@ public sealed unsafe partial class Captain
             site.Confirmed=false;
             if(!FrontierAccessReady(site,own))continue;
             if(CurtainWallBlockedByUnbuiltGate(site,buildings,observedRepair))continue;
+            if(!observedRepair && curtainDeferred && (wall && !site.TowerAccess || IsStoneGateMapper(mapper)))continue;
+            // Once a priority climbable tower stands while saving stone to seal the curtain,
+            // do not drain stone below the seal threshold on additional unstarted towers.
+            if(!observedRepair && curtainDeferred && hasClimbableTower && CastleTowerMapper(mapper))continue;
             if(CurtainAccessBlocksInnerOutlet(site)) { site.Next=tick+600; continue; }
             // Never build a new outer wall tile across an existing inner-tier gatehouse outlet.
             if(shared!=null && wall && !site.TowerAccess && previousPerimeters.Count>0 &&
@@ -486,7 +581,7 @@ public sealed unsafe partial class Captain
             // Previously observed curtain/gate repairs retain emergency priority.
             bool actualRepair=observedRepair;
             int reserve=frontierName!=null && !actualRepair?CastleServicePolicy.StoneReserve(own.Any(b=>b.Type==StoneBarracks)):0;
-            if(frontierName!=null && (CastleTowerMapper(mapper) || mapper==StairMapper || site.TowerAccess) && !LayerOptionalDefenseFunded(hud,own))continue;
+            if(frontierName!=null && (CastleTowerMapper(mapper) || mapper==StairMapper || site.TowerAccess) && !LayerDefenseSiteFunded(site,hud,own))continue;
             if(hud->resources[GoodStone]<cost+reserve) {
                 if(frontierName==null && hud->gold>(threatCount>=8?220:140) && tick%180==0) {
                     playerOrders.Buy(Enums.Goods.STORED_STONE_BLOCKS);
@@ -504,11 +599,11 @@ public sealed unsafe partial class Captain
             site.Next=tick+(shared!=null && site.Tries>=3 ? 1800 : 360);
             return true;
         }
-        bool complete=shared!=null && shared.IsClosed(buildings,Terrain);
+        bool complete=shared!=null && shared.IsClosed(buildings,read);
         if(complete && !enclosed) {
             var contributions=new Dictionary<int,int>();
             foreach(var wallSite in curtain.Where(p=>p.Mapper==WallMapper && !p.TowerAccess)) {
-                var tile=Terrain(wallSite.X,wallSite.Y);
+                var tile=read(wallSite.X,wallSite.Y);
                 int owner;
                 if(!friendlyForts.TryGetValue(tile.structure_layer,out owner) && StandingWall(tile))
                     owner=tile.wall_owner_layer+1;

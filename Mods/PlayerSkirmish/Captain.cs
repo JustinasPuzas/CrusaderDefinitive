@@ -322,6 +322,7 @@ public sealed unsafe partial class Captain
         if(!needsGranary && !crowded && (NeedsLayerRepair(buildings) || buildCastle && estateReady || closeWorkforceThreat>=7) &&
             BuildCurtain(tick,hud,own,buildings,!estateReady)) return;
         if(optionalDefenseFunded && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;
+        int foodProducers = Count(counts,Orchard) + Count(counts,DairyFarm) + Count(counts,WheatFarm) + Count(counts,Hunter);
         var priorities = buildPlans.Where(p => Count(counts,p.Type) < LayerGoal(p,FrontierSupplyGoal(p,p.Goal+ExtraCapacity(p)),own))
             .Where(p=>EstateBuildReady(p,hud) && WorkforceMayBuild(p,hud) && FrontierBuildAllowed(p,hud) && StoneIndustryAffordable(p,hud) && (p.Type!=EngineersGuild || tick>=8000 && (hud->gold>750 || own.Any(b=>SupportsBallista(b)) && hud->gold>350)))
             .Where(p=>p.Type!=Garden || peaceMinutes>0 && tick>9000 && hud->gold>550)
@@ -331,6 +332,10 @@ public sealed unsafe partial class Captain
             .Where(p => p.Type != Hovel || (frontierName!=null ? housingReady : hud->housing_cap-hud->population<12))
             .OrderBy(p => needsGranary && p.Type==Granary ? -3 : crowded && p.Type==Hovel ? -2 : crowded && p.Type==Stockpile && hud->resources[GoodWood]<6 ? -1 : Count(counts,p.Type) == 0 && (p.Type==Granary || p.Type==Market || p.Type==MercenaryPost) ? 0 : 1)
             .ThenBy(p => frontierName!=null && workforce.FirstFoodOrTimber(p.Type) ? 0 : 1)
+            .ThenBy(p => EarlyQuarryBuildPriority(frontierName!=null, frontierStone, p.Type,
+                Count(counts,Granary), Count(counts,Market), Count(counts,Stockpile), Count(counts,Woodcutter),
+                foodProducers, Count(counts,Quarry), Count(counts,OxTether), hud->resources[GoodWood],
+                hud->peasants_available_for_troops, tick, Count(lastTrial,p.Type)))
             .ThenBy(p => FrontierEconomyActive && peaceActive && p.Type==Inn && Count(counts,Inn)==0 &&
                 tick-Count(lastTrial,p.Type)>=150 && hud->resources[GoodWood]>=20 ? 0 : 1)
             .ThenBy(p => Count(lastTrial,p.Type) + Count(counts,p.Type) * 32);
@@ -341,7 +346,7 @@ public sealed unsafe partial class Captain
             if(frontierName!=null && p.Type==StoneBarracks) {
                 // The barracks costs 15 stone and takes no timber.
                 if(hud->resources[GoodStone]<15 || HasObservedLayerBreach(buildings))continue;
-            } else if (hud->resources[GoodWood] < 5 && p.Type != Granary && (frontierName==null || p.Type!=Stockpile)) continue;
+            } else if (!BuildLoopWoodAffordable(frontierName!=null, p.Type, MapperWoodCost(p.Building.Mapper), hud->resources[GoodWood])) continue;
             int attempt = Count(trials,p.Type);
             int radius = Math.Min(p.Radius + growthStage*10, 12 + attempt / 3);
             // Find room for a first barracks even after housing fills the keep approaches.
@@ -438,7 +443,7 @@ public sealed unsafe partial class Captain
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site outside buildable bounds or reserved");
                 continue;
             }
-            var ground=Terrain(x,y);
+            var ground=(layerTerrain ?? Terrain)(x,y);
             if (ground.structure_layer!=0 || ((p.Type==Orchard || p.Type==DairyFarm) && ground.town_oasis==0) ||
                 FrontierMineralReserved(p.Type,x,y)) {
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site occupied, unfertile or reserved for minerals");

@@ -17,7 +17,7 @@ public sealed unsafe partial class Captain
     private sealed class SettlementRequest
     {
         public int X, Y, Expires, RawStatus, GoldCost;
-        public string Name;
+        public string Name, ServiceName;
         public bool InitialRecruit, CopperOrchard, CopperInn, StoneHaul, StockpileExpansion;
         public HashSet<uint> Existing;
 
@@ -40,6 +40,7 @@ public sealed unsafe partial class Captain
     private void SurveyFrontierSettlement(int tick, E.PlayStateReturnData* hud, Battlefield board, List<Building> own)
     {
         if (frontierName == null) return;
+        if (tick > layerPlacementTick) layerPlacementTick = tick;
         foreach (int type in settlementRequests.Keys.ToArray()) {
             SettlementRequest request;
             if (!settlementRequests.TryGetValue(type, out request)) continue;
@@ -47,8 +48,11 @@ public sealed unsafe partial class Captain
             if (built == null && hud->game_time < request.Expires) continue;
             settlementRequests.Remove(type);
             if (built == null) {
-                if (request.InitialRecruit)
+                if (request.InitialRecruit) {
                     DeferInitialRecruitSite(type,request.X,request.Y,hud->game_time);
+                    if (!string.IsNullOrEmpty(request.ServiceName))
+                        RecordLayerServiceRefusal(request.ServiceName,request.X,request.Y,tick);
+                }
                 if (request.CopperOrchard)
                     orchardTimeouts[EstateCell(request.X,request.Y)] = hud->game_time;
                 if (request.CopperInn)
@@ -59,6 +63,8 @@ public sealed unsafe partial class Captain
                     (request.AcceptsRawFailure ? " after raw status " + request.RawStatus : ""));
             } else {
                 estateRetries.Remove(type);
+                if (request.InitialRecruit && !string.IsNullOrEmpty(request.ServiceName))
+                    ClearLayerServiceRefusals(request.ServiceName, request.X, request.Y);
                 Log(tick,"Estate seat "+seat+" observed "+request.Name+" at native "+hud->game_time+
                     " for "+request.X+","+request.Y+" as structure "+built.Id+" serial "+built.Serial+
                     (request.AcceptsRawFailure ? ", submitted raw status " + request.RawStatus : "") + ".");
@@ -140,7 +146,8 @@ public sealed unsafe partial class Captain
             return true;
         }
         settlementRequests[plan.Type] = new SettlementRequest {
-            X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing, Name = plan.Name,
+            X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing,
+            Name = plan.Name, ServiceName = plan.Building.Name,
             InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, StoneHaul = stoneHaul,
             StockpileExpansion = stockpileExpansion, RawStatus = status, GoldCost = goldCost
         };

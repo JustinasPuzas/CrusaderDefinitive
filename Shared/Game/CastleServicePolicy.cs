@@ -17,6 +17,9 @@ public static class CastleServicePolicy {
 
     public static int StoneReserve(bool hasBarracks) {return hasBarracks?0:15;}
     public static bool OptionalDefenseFunded(bool barracks,bool armoury,int gold,int food) {return barracks && armoury && gold>=650 && food>=50;}
+    public static bool OptionalDefenseFunded(bool barracks,bool armoury,int gold,int food,bool basicLookout) {
+        return basicLookout ? gold>=200 && food>=20 : OptionalDefenseFunded(barracks,armoury,gold,food);
+    }
     public static bool CanBuild(string name,int wood,int stone,int gold,int food) {
         if(name=="barracks")return stone>=15 && gold>=200 && food>=15;
         if(name=="granary" || name=="market")return wood>=5;
@@ -27,15 +30,33 @@ public static class CastleServicePolicy {
         if(name=="fletcher")return wood>=20 && gold>=250 && food>=20;
         return false;
     }
+    public static bool FlatServiceFootprint(int x,int y,Func<int,int,E.LogicDebugInfo> read) {
+        int baseHeight=-1;
+        for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++) {
+            int px=x+dx,py=y+dy;
+            if(!GameWorld.ContainsCoordinate(px,py))return false;
+            var t=read(px,py);
+            if(t.structure_layer!=0 || t.path_connection_layer<=0 || TeamEnclosure.Wall(t) ||
+                t.occupancy_layer!=0 || t.height_layer!=t.default_height_layer ||
+                (t.logic_layer&UnbuildableStockpileLogic)!=0)return false;
+            if(baseHeight<0)baseHeight=t.default_height_layer;
+            else if(t.default_height_layer!=baseHeight)return false;
+        }
+        return true;
+    }
     // Build commands use cursors, not positive-corner origins. A centered envelope
     // protects six-tile service footprints and a walking aisle on every side.
     public static bool ClearCursor(int x,int y,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved,out string reason) {
+        return ClearCursor(x,y,read,reserved,4,out reason);
+    }
+    public static bool ClearCursor(int x,int y,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved,int reserveRadius,out string reason) {
         for(int dx=-4;dx<=4;dx++)for(int dy=-4;dy<=4;dy++) {
             int px=x+dx,py=y+dy;
             if(!GameWorld.ContainsCoordinate(px,py)) {reason="outside map";return false;}
             var t=read(px,py);
             if(t.structure_layer!=0) {reason="occupied at "+px+","+py+" by structure "+t.structure_layer;return false;}
-            if(t.path_connection_layer<=0 || TeamEnclosure.Wall(t) || (t.logic_layer&(0x4000|0x40000000|0x1000))!=0 || t.town_iron>0 || t.town_stone_value>0 || reserved(px,py)) {reason="terrain, mineral, road or construction reservation at "+px+","+py;return false;}
+            bool checkReserved=Math.Abs(dx)<=reserveRadius && Math.Abs(dy)<=reserveRadius;
+            if(t.path_connection_layer<=0 || TeamEnclosure.Wall(t) || (t.logic_layer&(0x4000|0x40000000|0x1000))!=0 || t.town_iron>0 || t.town_stone_value>0 || (checkReserved && reserved(px,py))) {reason="terrain, mineral, road or construction reservation at "+px+","+py;return false;}
         }
         reason="centered cursor envelope clear";return true;
     }
