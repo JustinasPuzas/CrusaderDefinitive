@@ -28,10 +28,10 @@ namespace Crusader.Offline
         // before LoadSkirmishMap. Keep each simulation's autosave in its own directory.
         public static E.MultiplayerSetupData BeginSetup(string assets, string work)
         {
-            return BeginSetup(assets, work, false);
+            return BeginSetup(assets, work, false, false);
         }
 
-        internal static E.MultiplayerSetupData BeginSetup(string assets, string work, bool restoring)
+        internal static E.MultiplayerSetupData BeginSetup(string assets, string work, bool restoring = false, bool lockstep = false)
         {
             if (!Directory.Exists(assets)) throw new DirectoryNotFoundException(assets);
             Directory.CreateDirectory(work);
@@ -42,7 +42,7 @@ namespace Crusader.Offline
                 var info = new E.LoadMapReturnData();
                 E.DLL_PreInitMap_Editor(160, 0, false, true, (byte*)&info);
             }
-            return E.initMultiplayerGame(true, new byte[0]);
+            return E.initMultiplayerGame(!lockstep, new byte[0]);
         }
 
         public static E.LoadMapReturnData LoadMap(string path, int seed)
