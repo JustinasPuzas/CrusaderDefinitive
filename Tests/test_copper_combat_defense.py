@@ -1,4 +1,4 @@
-"""Offline checks for Copper post-peace recruitment, melee screen/horse archers, safe lord withdrawal, and orchard stone imports."""
+"""Offline checks for Copper post-peace recruitment, melee screen/horse archers, safe lord withdrawal, and quarry-aware orchard stone imports."""
 from pathlib import Path
 import subprocess
 import sys

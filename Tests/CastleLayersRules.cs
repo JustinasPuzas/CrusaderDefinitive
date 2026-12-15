@@ -73,6 +73,16 @@ class CastleLayersRules {
  Need(CastleServicePolicy.CanBuild("barracks",0,15,200,15) && !CastleServicePolicy.CanBuild("barracks",100,14,1000,100),"barracks priority floors mismatch");
  Need(CastleServicePolicy.CanBuild("mill",20,0,100,0) && CastleServicePolicy.CanBuild("bakery",10,0,75,0),"food conversion locked behind food/manufacturing completion");
  Need(!CastleServicePolicy.OptionalDefenseFunded(false,true,2000,100) && !CastleServicePolicy.OptionalDefenseFunded(true,true,50,100) && CastleServicePolicy.OptionalDefenseFunded(true,true,650,50),"optional defenses spend service/operating budget");
+ Need(CastleServicePolicy.OptionalDefenseFunded(false,false,200,20,true) && !CastleServicePolicy.OptionalDefenseFunded(false,false,199,20,true) && !CastleServicePolicy.OptionalDefenseFunded(false,false,200,19,true) && !CastleServicePolicy.OptionalDefenseFunded(false,true,2000,100,false) && CastleServicePolicy.OptionalDefenseFunded(true,true,650,50,false),"basic lookout funding must decouple from barracks/armoury while heavy defenses stay gated");
+ Need(CastleServicePolicy.FlatServiceFootprint(320,320,(x,y)=>new E.LogicDebugInfo{path_connection_layer=1,default_height_layer=8,height_layer=8}),"flat dry 5x5 service footprint rejected");
+ Need(!CastleServicePolicy.FlatServiceFootprint(320,320,(x,y)=>new E.LogicDebugInfo{path_connection_layer=1,default_height_layer=8,height_layer=8,logic_layer=x==321 && y==321 ? 0x0008 : 0}),"slope flag 0x0008 accepted in service footprint");
+ Need(!CastleServicePolicy.FlatServiceFootprint(320,320,(x,y)=>new E.LogicDebugInfo{path_connection_layer=1,default_height_layer=x==322 ? 16 : 8,height_layer=x==322 ? 16 : 8}),"uneven elevation accepted in service footprint");
+ var spMap=new Dictionary<int,E.LogicDebugInfo>();
+ var spAnchor=new Building{Id=610,Owner=1,Type=10,X=home.X+7,Y=home.Y+2};
+ for(int dx=0;dx<4;dx++)for(int dy=0;dy<4;dy++)spMap[(spAnchor.X+dx)*GameWorld.NativeWidth+(spAnchor.Y+dy)]=new E.LogicDebugInfo{structure_layer=spAnchor.Id,path_connection_layer=1,default_height_layer=8,height_layer=8};
+ Func<int,int,E.LogicDebugInfo> spRead=(x,y)=>spMap.ContainsKey(x*GameWorld.NativeWidth+y)?spMap[x*GameWorld.NativeWidth+y]:new E.LogicDebugInfo{path_connection_layer=1,default_height_layer=8,height_layer=8};
+ var spReserve=CastleServicePolicy.ReservedStockpileExpansionTiles(new[]{spAnchor},spRead,null,null);
+ Need(spReserve.Count>0 && spReserve.Contains((spAnchor.X+6)*GameWorld.NativeWidth+(spAnchor.Y+1)),"data-only Stockpile #2 expansion pad reservation missing");
  Console.WriteLine("PASS: centered service footprints, reservations, food-chain priority, barracks stone allocation, raised gate floors; capacity/corridors, six lookouts/four large towers, physical closure/access, closed gates, expansion tiers, resource rejection, constrained terrain and serialization.");
  }
 }

@@ -10,18 +10,21 @@ public sealed unsafe partial class Captain
     private const int HuntingRadius = 75;
     private const int SettlementOrderWindow = 80;
     private int nextWildlifeSurvey, nextSettlementLog, localDeer;
+    private List<Building> lastSurveyBuildings;
+    private List<Soldier> observedEnemyTroops;
     private bool hovelAvailable, hunterAvailable, surveyedSettlement;
+    private Func<int, bool> mapperAvailable = E.IsMapperAvailable;
     private readonly Dictionary<int, SettlementRequest> settlementRequests =
         new Dictionary<int, SettlementRequest>();
 
     private sealed class SettlementRequest
     {
         public int X, Y, Expires, RawStatus, GoldCost;
-        public string Name;
-        public bool InitialRecruit, CopperOrchard, CopperInn, StoneHaul;
+        public string Name, ServiceName;
+        public bool InitialRecruit, CopperOrchard, CopperInn, StoneHaul, StockpileExpansion, FertileFarm, WoodcutterSite;
         public HashSet<uint> Existing;
 
-        public bool AcceptsRawFailure { get { return InitialRecruit || CopperOrchard || CopperInn || StoneHaul; } }
+        public bool AcceptsRawFailure { get { return InitialRecruit || CopperOrchard || CopperInn || StoneHaul || StockpileExpansion || FertileFarm || WoodcutterSite; } }
 
         public bool Matches(Building building, int type)
         {
@@ -30,14 +33,41 @@ public sealed unsafe partial class Captain
                     CopperInn ? building.X == X - InnFootprintRadius && building.Y == Y - InnFootprintRadius :
                     StoneHaul ? (type == Quarry ?
                         building.X == X - StoneHaulSurvey.QuarryOriginOffset && building.Y == Y - StoneHaulSurvey.QuarryOriginOffset :
+                        type == IronMine ?
+                        building.X == X - StoneHaulSurvey.IronMineOriginOffset && building.Y == Y - StoneHaulSurvey.IronMineOriginOffset :
                         building.X == X - StoneHaulSurvey.TetherOriginOffset && building.Y == Y - StoneHaulSurvey.TetherOriginOffset) :
+                    FertileFarm ? Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= OrchardOriginOffset :
                     Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 4);
         }
     }
 
-    private void SurveyFrontierSettlement(int tick, E.PlayStateReturnData* hud, Battlefield board, List<Building> own)
+    private bool IsSafeDeerLocation(int deerX, int deerY, List<Building> buildings)
+    {
+        if (home == null) return false;
+        if (buildings != null && !WithinKeepEstate(home, buildings, deerX, deerY)) return false;
+        if (observedEnemyTroops != null) {
+            for (int i = 0; i < observedEnemyTroops.Count; i++) {
+                var foe = observedEnemyTroops[i];
+                if (Math.Max(Math.Abs(deerX - foe.X), Math.Abs(deerY - foe.Y)) <= EconomyPolicy.DeerEnemySafeRadius)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private int CountSafeEstateDeer(Battlefield board, List<Building> buildings)
+    {
+        if (board == null || home == null) return 0;
+        var world = buildings ?? lastSurveyBuildings;
+        return board.CountLivingDeerNear(home.X, home.Y, HuntingRadius,
+            (dx, dy) => IsSafeDeerLocation(dx, dy, world));
+    }
+
+    private void SurveyFrontierSettlement(int tick, E.PlayStateReturnData* hud, Battlefield board, List<Building> own, List<Building> buildings = null)
     {
         if (frontierName == null) return;
+        if (buildings != null) lastSurveyBuildings = buildings;
+        if (tick > layerPlacementTick) layerPlacementTick = tick;
         foreach (int type in settlementRequests.Keys.ToArray()) {
             SettlementRequest request;
             if (!settlementRequests.TryGetValue(type, out request)) continue;
@@ -45,16 +75,41 @@ public sealed unsafe partial class Captain
             if (built == null && hud->game_time < request.Expires) continue;
             settlementRequests.Remove(type);
             if (built == null) {
-                if (request.InitialRecruit)
+                if (request.InitialRecruit) {
                     DeferInitialRecruitSite(type,request.X,request.Y,hud->game_time);
+                    if (!string.IsNullOrEmpty(request.ServiceName))
+                        RecordLayerServiceRefusal(request.ServiceName,request.X,request.Y,tick);
+                }
                 if (request.CopperOrchard)
                     orchardTimeouts[EstateCell(request.X,request.Y)] = hud->game_time;
+                if (request.FertileFarm || IsFertileFarm(type))
+                    RecordFarmSiteRefusal(type, request.X, request.Y, hud->game_time);
+                if (request.WoodcutterSite || type == Woodcutter)
+                    RecordWoodcutterSiteRefusal(request.X, request.Y, hud->game_time);
                 if (request.CopperInn)
                     innTimeouts[EstateCell(request.X,request.Y)] = hud->game_time;
+                if (type == Stockpile) {
+                    RecordStockpileSiteRefusal(request.X, request.Y, hud->game_time);
+                    lastStockpileExpansionFailed = true;
+                }
                 EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +
-                    (request.AcceptsRawFailure ? " after raw status " + request.RawStatus : ""));
+                    (request.AcceptsRawFailure ? " after raw status " + request.RawStatus : "") +
+                    ((request.FertileFarm || IsFertileFarm(type)) && IsFarmSiteBlacklisted(type, request.X, request.Y)
+                        ? " (farm site blacklisted)" :
+                     (request.WoodcutterSite || type == Woodcutter) && IsWoodcutterSiteBlacklisted(request.X, request.Y)
+                        ? " (woodcutter site blacklisted)" : ""));
             } else {
                 estateRetries.Remove(type);
+                if (request.InitialRecruit && !string.IsNullOrEmpty(request.ServiceName))
+                    ClearLayerServiceRefusals(request.ServiceName, request.X, request.Y);
+                if (request.FertileFarm || IsFertileFarm(type))
+                    ClearFarmSiteRefusal(type, request.X, request.Y);
+                if (request.WoodcutterSite || type == Woodcutter)
+                    ClearWoodcutterSiteRefusal(request.X, request.Y);
+                if (type == Stockpile) {
+                    ClearStockpileSiteRefusal(request.X, request.Y);
+                    lastStockpileExpansionFailed = false;
+                }
                 Log(tick,"Estate seat "+seat+" observed "+request.Name+" at native "+hud->game_time+
                     " for "+request.X+","+request.Y+" as structure "+built.Id+" serial "+built.Serial+
                     (request.AcceptsRawFailure ? ", submitted raw status " + request.RawStatus : "") + ".");
@@ -62,9 +117,10 @@ public sealed unsafe partial class Captain
         }
         if (hud->game_time >= nextWildlifeSurvey) {
             nextWildlifeSurvey = hud->game_time + 300;
-            localDeer = board.CountLivingDeerNear(home.X, home.Y, HuntingRadius);
-            hunterAvailable = E.IsMapperAvailable((int)Mapper.MAPPER_HUNTER);
-            hovelAvailable = E.IsMapperAvailable((int)Mapper.MAPPER_HOVEL);
+            localDeer = CountSafeEstateDeer(board, buildings);
+            var checkMapper = mapperAvailable ?? E.IsMapperAvailable;
+            hunterAvailable = checkMapper((int)Mapper.MAPPER_HUNTER);
+            hovelAvailable = checkMapper((int)Mapper.MAPPER_HOVEL);
         }
         if (hud->game_time < nextSettlementLog) return;
         nextSettlementLog = hud->game_time + 600;
@@ -99,15 +155,14 @@ public sealed unsafe partial class Captain
         int goldCost = frontierName == "The Copper Rider" ? MapperGoldCost(plan.Building.Mapper) : 0;
         if (goldCost > 0 && !CopperCanSpend(hud, goldCost)) return false;
         // The human build menu calls the same managed availability check.
-        bool permitted = E.IsMapperAvailable((int)plan.Building.Mapper);
+        bool permitted = (mapperAvailable ?? E.IsMapperAvailable)((int)plan.Building.Mapper);
         var recruitTrace = TraceCopperRecruitPlacement(plan,hud,own,board,x,y,permitted);
         if (plan.Type == Hovel) {
             hovelAvailable = permitted;
         } else if (plan.Type == Hunter) {
             hunterAvailable = permitted;
-            if (permitted) localDeer = board.CountLivingDeerNear(home.X, home.Y, HuntingRadius);
-            if (permitted && SettlementBuildPolicy.HuntingGoal(plan.Goal + ExtraCapacity(plan), localDeer, permitted) <=
-                Count(counts, Hunter)) {
+            if (permitted && board != null) localDeer = CountSafeEstateDeer(board, lastSurveyBuildings);
+            if (permitted && FrontierSupplyGoal(plan, plan.Goal + ExtraCapacity(plan)) <= Count(counts, Hunter)) {
                 EstateBuildMiss(plan,tick,hud,"local deer can no longer support another hut");
                 return false;
             }
@@ -125,18 +180,23 @@ public sealed unsafe partial class Captain
         // The synchronized call can return -1 before a paid building enters the owned table.
         bool copperOrchard = CopperOrchardPlacement(plan.Type);
         bool copperInn = CopperInnPlacement(plan.Type);
-        bool stoneHaul = plan.Type == Quarry || plan.Type == OxTether;
+        bool stoneHaul = plan.Type == Quarry || plan.Type == OxTether || plan.Type == IronMine;
+        bool stockpileExpansion = plan.Type == Stockpile;
+        bool fertileFarm = IsFertileFarm(plan.Type);
+        bool woodcutterSite = plan.Type == Woodcutter;
         if (stoneHaul) {
             int key = StoneSiteKey(plan.Type, x, y);
             stoneSiteTries[key] = Count(stoneSiteTries, key) + 1;
         }
-        if (status < 0 && !initialRecruit && !copperOrchard && !copperInn && !stoneHaul) {
+        if (status < 0 && !initialRecruit && !copperOrchard && !copperInn && !stoneHaul && !stockpileExpansion && !fertileFarm && !woodcutterSite) {
             EstateBuildMiss(plan,tick,hud,"native placement response "+status);
             return true;
         }
         settlementRequests[plan.Type] = new SettlementRequest {
-            X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing, Name = plan.Name,
+            X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing,
+            Name = plan.Name, ServiceName = plan.Building.Name,
             InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, StoneHaul = stoneHaul,
+            StockpileExpansion = stockpileExpansion, FertileFarm = fertileFarm, WoodcutterSite = woodcutterSite,
             RawStatus = status, GoldCost = goldCost
         };
         ReserveWorkplace(plan, hud->game_time);

@@ -100,6 +100,7 @@ public sealed unsafe partial class Captain
 
     // Resource/Goods IDs (Enums.Goods)
     private const int GoodWood = (int)Goods.STORED_WOOD_PLANKS;
+    private const int GoodHops = (int)Goods.STORED_RAW_HOPS;
     private const int GoodStone = (int)Goods.STORED_STONE_BLOCKS;
     private const int GoodIron = (int)Goods.STORED_IRON_INGOTS;
     private const int GoodWheat = (int)Goods.STORED_RAW_WHEAT;
@@ -113,6 +114,8 @@ public sealed unsafe partial class Captain
     private const int GoodCrossbows = (int)Goods.STORED_CROSSBOWS;
     private const int GoodSpears = (int)Goods.STORED_SPEARS;
     private const int GoodPikes = (int)Goods.STORED_PIKES;
+    private const int GoodMaces = (int)Goods.STORED_MACES;
+    private const int GoodSwords = (int)Goods.STORED_SWORDS;
     private const int GoodLeatherArmour = (int)Goods.STORED_LEATHER_ARMOUR;
     private const int GoodMetalArmour = (int)Goods.STORED_METAL_ARMOUR;
 
@@ -179,7 +182,9 @@ public sealed unsafe partial class Captain
         reviews.Add(new {tick,stage,clock=hud->game_time,population=hud->population,housing=hud->housing_cap,
             gold=hud->gold,food=hud->total_food,tax=hud->tax_rate,wood=hud->resources[GoodWood],iron=hud->resources[GoodIron],
             ironMines=own.Count(b=>b.Type==IronMine),bakeries=own.Count(b=>b.Type==Bakery),
-            wheat=hud->resources[GoodWheat],flour=hud->resources[GoodFlour],idlePeasants=hud->peasants_available_for_troops,
+            wheat=hud->resources[GoodWheat],flour=hud->resources[GoodFlour],hops=hud->resources[GoodHops],ale=hud->resources[GoodAle],idlePeasants=hud->peasants_available_for_troops,
+            hopsFarms=own.Count(b=>b.Type==HopsFarm),breweries=own.Count(b=>b.Type==Brewer),
+            aleMode=frontierAleDecision.Mode.ToString(),breadMode=frontierBreadPlan.Mode.ToString(),
             netPopularity=hud->upcoming_total_popularity,popularity=hud->popularity,taxPenalty=hud->tax_popularity,innBonus=hud->inn_coverage_popularity,taxAmount=hud->tax_amount,
             crossbows=hud->resources[GoodCrossbows],leather=hud->resources[GoodLeatherArmour],dairies=own.Count(b=>b.Type==DairyFarm),tanners=own.Count(b=>b.Type==Tanner),
             stone=hud->resources[GoodStone],stoneTarget=frontierStoneTarget,quarries=own.Count(b=>b.Type==Quarry),oxTethers=own.Count(b=>b.Type==OxTether),
@@ -230,24 +235,41 @@ public sealed unsafe partial class Captain
     private readonly Dictionary<int,List<int>> deposits=new Dictionary<int,List<int>>();
     private bool ResourceSite(Plan p,int attempt,List<Building> buildings,ref int x,ref int y)
     {
-        if(p.Type!=IronMine && p.Type!=Quarry && p.Type!=Orchard && p.Type!=WheatFarm && p.Type!=DairyFarm) return true;
+        if(p.Type!=IronMine && p.Type!=Quarry && !IsFertileFarm(p.Type)) return true;
         List<int> cells;
         if(!deposits.TryGetValue(p.Type,out cells)) {
             cells=new List<int>();
             int stride=frontierName!=null && (p.Type==IronMine || p.Type==Quarry)?1:2;
-            for(int dx=-p.Radius;dx<=p.Radius;dx+=stride) for(int dy=-p.Radius;dy<=p.Radius;dy+=stride) {
-                if(!GameWorld.ContainsCoordinate(home.X+dx,home.Y+dy))continue;
-                var t=frontierName!=null ? mineralTerrain(home.X+dx,home.Y+dy) : Terrain(home.X+dx,home.Y+dy);
-                bool fits=p.Type==IronMine ? t.town_iron>0 : p.Type==Quarry ? t.town_stone_value>0 : t.town_oasis>0;
-                if(fits) cells.Add((home.X+dx)*800+home.Y+dy);
+            if(frontierName!=null && p.Type==IronMine) {
+                var ironCursors=new HashSet<int>();
+                for(int dx=-p.Radius;dx<=p.Radius;dx++) for(int dy=-p.Radius;dy<=p.Radius;dy++) {
+                    int ox=home.X+dx, oy=home.Y+dy;
+                    if(!GameWorld.ContainsCoordinate(ox,oy))continue;
+                    if((mineralTerrain(ox,oy).logic_layer & StoneHaulSurvey.IronFlag)==0)continue;
+                    // Every legal 4x4 iron mine cursor [cx-2..cx+1, cy-2..cy+1] overlapping (ox,oy)
+                    // lies at (ox + [-1..2], oy + [-1..2]), including across aligned 5x5 town_iron boundaries.
+                    for(int cxOff=-1;cxOff<=2;cxOff++) for(int cyOff=-1;cyOff<=2;cyOff++) {
+                        int cx=ox+cxOff, cy=oy+cyOff;
+                        if(GameWorld.ContainsCoordinate(cx,cy))
+                            ironCursors.Add(cx*GameWorld.NativeWidth+cy);
+                    }
+                }
+                cells.AddRange(ironCursors);
+            } else {
+                for(int dx=-p.Radius;dx<=p.Radius;dx+=stride) for(int dy=-p.Radius;dy<=p.Radius;dy+=stride) {
+                    if(!GameWorld.ContainsCoordinate(home.X+dx,home.Y+dy))continue;
+                    var t=frontierName!=null ? mineralTerrain(home.X+dx,home.Y+dy) : Terrain(home.X+dx,home.Y+dy);
+                    bool fits=p.Type==IronMine ? t.town_iron>0 : p.Type==Quarry ? t.town_stone_value>0 : t.town_oasis>0;
+                    if(fits) cells.Add((home.X+dx)*GameWorld.NativeWidth+home.Y+dy);
+                }
             }
-            cells=cells.OrderBy(c=>Math.Abs(c/800-home.X)+Math.Abs(c%800-home.Y)).ToList();
+            cells=cells.OrderBy(c=>Math.Abs(c/GameWorld.NativeWidth-home.X)+Math.Abs(c%GameWorld.NativeWidth-home.Y)).ToList();
             deposits[p.Type]=cells;
         }
         if(cells.Count==0) return false;
         if(frontierName!=null && (p.Type==Quarry || p.Type==IronMine))return FrontierMineralSite(p,cells,buildings,ref x,ref y);
         int cell=cells[placement.Next(Math.Min(cells.Count,20+attempt*2))];
-        x=cell/800; y=cell%800;
+        x=cell/GameWorld.NativeWidth; y=cell%GameWorld.NativeWidth;
         if(frontierName==null) {
             x+=placement.Next(-1,2);
             y+=placement.Next(-1,2);
@@ -256,7 +278,7 @@ public sealed unsafe partial class Captain
     }
     private void Build(int tick, E.PlayStateReturnData* hud, List<Building> own, List<Building> buildings, Battlefield board)
     {
-        var buildPlans=FrontierEconomyActive ? FrontierBuildPlans() : BuildForRush ? openingPlans : StockCrossbows ? armedPlans : plans;
+        var buildPlans=FrontierEconomyActive ? FrontierBuildPlans(buildings) : BuildForRush ? openingPlans : StockCrossbows ? armedPlans : plans;
         if (forgingForTeam) buildPlans = buildPlans.Where(p => p.Type != Armoury).Concat(new[]{teamArmoury,teamArmourer}).ToArray();
         if(specialty==FrontierLords.Specialty.Armour && !forgingForTeam)
             buildPlans=buildPlans.Concat(new[]{teamArmourer}).ToArray();
@@ -264,18 +286,23 @@ public sealed unsafe partial class Captain
         foreach (var p in buildPlans)
         {
             int total = own.Count(b => b.Type == p.Type);
-            if (total > Count(counts, p.Type))
+            if (total > Count(counts, p.Type)) {
                 Log(tick, "Built " + p.Name + " (" + total + ")");
+                if (p.Type == Stockpile) lastStockpileExpansionFailed = false;
+            }
             counts[p.Type] = total;
         }
         if(Count(counts,Granary)>0)hadGranary=true;
-        SurveyStoneSupply(tick,hud,own);
-        if(recordMatch && tick%100==0)RecordProductionGoals(tick,buildPlans);
+        if(hud!=null) { observedGold=hud->gold; observedClock=hud->game_time; ObserveProductionRampClocks(hud->game_time); }
+        if(FrontierEconomyActive)RefreshFrontierFoodMix(hud);
         ObserveCopperRecruitSites(own);
         bool estateReady=frontierName==null || FrontierCoreReady(hud);
         EnsureCastleLayers(tick,buildings);
+        SurveyStoneSupply(tick,hud,own);
+        if(recordMatch && tick%100==0)RecordProductionGoals(tick,buildPlans);
         ObserveLayerServiceAttempts(tick,buildings,hud);
         ReconcileLayerSites(tick,buildings);
+        FinalizePerimeterEnclosure(tick,buildings);
         RecordCastleLayers(tick,buildings);
         if(HasObservedLayerBreach(buildings) && BuildCurtain(tick,hud,own,buildings,false))return;
         if(BuildLayerServices(tick,hud,own,buildings,board))return;
@@ -305,17 +332,33 @@ public sealed unsafe partial class Captain
         if(!needsGranary && !crowded && (NeedsLayerRepair(buildings) || buildCastle && estateReady || closeWorkforceThreat>=7) &&
             BuildCurtain(tick,hud,own,buildings,!estateReady)) return;
         if(optionalDefenseFunded && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;
+        bool stockpileSaturatedIron = frontierName != null && StockpileSaturatedForIron(hud);
+        int foodProducers = Count(counts,Orchard) + Count(counts,DairyFarm) + Count(counts,WheatFarm) + Count(counts,Hunter);
         var priorities = buildPlans.Where(p => Count(counts,p.Type) < LayerGoal(p,FrontierSupplyGoal(p,p.Goal+ExtraCapacity(p)),own))
             .Where(p=>EstateBuildReady(p,hud) && WorkforceMayBuild(p,hud) && FrontierBuildAllowed(p,hud) && StoneIndustryAffordable(p,hud) && (p.Type!=EngineersGuild || tick>=8000 && (hud->gold>750 || own.Any(b=>SupportsBallista(b)) && hud->gold>350)))
             .Where(p=>p.Type!=Garden || peaceMinutes>0 && tick>9000 && hud->gold>550)
             .Where(p=>p.Type!=OxTether || Count(counts,Quarry)>0)
-            .Where(p=>p.Type!=Bakery || Count(counts,Mill)>0 || hud->resources[GoodFlour]>3)
-            .Where(p=>p.Type!=Mill || Count(counts,WheatFarm)>0)
+            .Where(p=>p.Type!=Bakery || Count(counts,Mill)>0 || hud->resources[GoodFlour]>3 || (FrontierEconomyActive && FrontierBakeryAllowedWithoutMill()))
+            .Where(p=>p.Type!=Mill || Count(counts,WheatFarm)>0 || (FrontierEconomyActive && FrontierMillAllowedByBreadPlan()) || hud->resources[GoodWheat]>0)
             .Where(p => p.Type != Hovel || (frontierName!=null ? housingReady : hud->housing_cap-hud->population<12))
-            .OrderBy(p => needsGranary && p.Type==Granary ? -3 : crowded && p.Type==Hovel ? -2 : crowded && p.Type==Stockpile && hud->resources[GoodWood]<6 ? -1 : Count(counts,p.Type) == 0 && (p.Type==Granary || p.Type==Market || p.Type==MercenaryPost) ? 0 : 1)
+            .OrderBy(p => needsGranary && p.Type==Granary ? -3 : crowded && p.Type==Hovel ? -2 : (crowded && hud->resources[GoodWood]<6 || stockpileSaturatedIron) && p.Type==Stockpile ? -1 : Count(counts,p.Type) == 0 && (p.Type==Granary || p.Type==Market || p.Type==MercenaryPost) ? 0 : 1)
             .ThenBy(p => frontierName!=null && workforce.FirstFoodOrTimber(p.Type) ? 0 : 1)
+            .ThenBy(p => EarlyQuarryBuildPriority(frontierName!=null, frontierStone, p.Type,
+                Count(counts,Granary), Count(counts,Market), Count(counts,Stockpile), Count(counts,Woodcutter),
+                foodProducers, Count(counts,Quarry), Count(counts,OxTether), hud->resources[GoodWood],
+                hud->peasants_available_for_troops, tick, Count(lastTrial,p.Type)))
             .ThenBy(p => FrontierEconomyActive && peaceActive && p.Type==Inn && Count(counts,Inn)==0 &&
                 tick-Count(lastTrial,p.Type)>=150 && hud->resources[GoodWood]>=20 ? 0 : 1)
+            .ThenBy(p => FrontierFoodBuildPriority(p.Type, hud))
+            .ThenBy(p => FrontierEconomyActive && frontierIron && p.Type==IronMine &&
+                (EconomyPolicy.CanBuildCoreIronMine(frontierIron,Count(counts,IronMine),hud->resources[GoodWood],hud->total_food,frontierThreat) ||
+                 frontierIronCrop.ShouldBuildIronMine) &&
+                Count(counts,IronMine)<Math.Min(2,Math.Max(1,frontierIronCrop.TargetIronMines)) &&
+                tick-Count(lastTrial,p.Type)>=150 ? 0 : 1)
+            .ThenBy(p => FrontierEconomyActive && Count(counts,Inn)>0 &&
+                ((p.Type==Brewer && Count(counts,Brewer)<frontierAleDecision.TargetBreweries) ||
+                 (p.Type==HopsFarm && Count(counts,HopsFarm)<frontierAleDecision.TargetHopsFarms)) &&
+                tick-Count(lastTrial,p.Type)>=150 ? 0 : 1)
             .ThenBy(p => Count(lastTrial,p.Type) + Count(counts,p.Type) * 32);
         foreach (var p in priorities)
         {
@@ -324,7 +367,7 @@ public sealed unsafe partial class Captain
             if(frontierName!=null && p.Type==StoneBarracks) {
                 // The barracks costs 15 stone and takes no timber.
                 if(hud->resources[GoodStone]<15 || HasObservedLayerBreach(buildings))continue;
-            } else if (hud->resources[GoodWood] < 5 && p.Type != Granary && (frontierName==null || p.Type!=Stockpile)) continue;
+            } else if (!BuildLoopWoodAffordable(frontierName!=null, p.Type, MapperWoodCost(p.Building.Mapper), hud->resources[GoodWood])) continue;
             int attempt = Count(trials,p.Type);
             int radius = Math.Min(p.Radius + growthStage*10, 12 + attempt / 3);
             // Find room for a first barracks even after housing fills the keep approaches.
@@ -346,8 +389,26 @@ public sealed unsafe partial class Captain
             }
             if (CopperOrchardPlacement(p.Type)) {
                 string why;
-                if (!FindCopperOrchardSite(p,own,buildings,out x,out y,out why)) {
+                if (!FindCopperOrchardSite(p,hud->game_time,own,buildings,out x,out y,out why,hud->gold)) {
                     EstateBuildMiss(p,tick,hud,"no clear fertile orchard site linked to an owned granary");
+                    continue;
+                }
+                if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
+                continue;
+            }
+            if (frontierName != null && IsFertileFarm(p.Type)) {
+                string why;
+                if (!FindFrontierFarmSite(p,hud->game_time,own,buildings,out x,out y,out why,hud->gold)) {
+                    EstateBuildMiss(p,tick,hud,"no clear fertile "+p.Name+" site linked to an owned storehouse");
+                    continue;
+                }
+                if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
+                continue;
+            }
+            if (frontierName != null && p.Type == Woodcutter) {
+                string why;
+                if (!FindFrontierWoodcutterSite(p,tick,hud->game_time,own,buildings,out x,out y,out why)) {
+                    EstateBuildMiss(p,tick,hud,"no clear woodcutter site near reachable standing timber");
                     continue;
                 }
                 if (TryFrontierSettlementBuild(p,tick,hud,own,board,x,y,why)) return;
@@ -363,12 +424,43 @@ public sealed unsafe partial class Captain
                 continue;
             }
             if (p.Type==Stockpile) {
-                var piles=own.Where(z=>z.Type==Stockpile).ToList();
-                if(piles.Count==0) continue;
-                var adjacent=piles[placement.Next(piles.Count)];
-                int offset=placement.Next(2)==0 ? -4 : 4;
-                x=adjacent.X+(attempt%2==0 ? offset : 0);
-                y=adjacent.Y+(attempt%2==0 ? 0 : offset);
+                var stockpileSites = RankedStockpileExpansionSites(own,buildings,hud->game_time);
+                string missWhy = "no clear adjacent stockpile expansion site";
+                foreach (var pad in stockpileSites) {
+                    int sx = pad.X, sy = pad.Y;
+                    if (!LayerPlacement(p,buildings,ref sx,ref sy)) { missWhy = "no suitable castle service site"; continue; }
+                    if (!GameWorld.ContainsCoordinate(sx,sy) || StrictStockpileWallBlocked(sx,sy)) {
+                        missWhy = "site outside buildable bounds or reserved"; continue;
+                    }
+                    var sGround = layerTerrain(sx,sy);
+                    if (sGround.structure_layer!=0 || FrontierMineralReserved(p.Type,sx,sy)) {
+                        missWhy = "site occupied or reserved for minerals"; continue;
+                    }
+                    if (frontierName!=null) {
+                        string why;
+                        if (!EstatePlacement(p,own,buildings,sx,sy,sGround,out why)) { missWhy = why; continue; }
+                        if (TryFrontierSettlementBuild(p,tick,hud,own,board,sx,sy,why)) {
+                            TrackLayerServiceRequest(tick,p,buildings,hud,sx,sy);
+                            return;
+                        }
+                        missWhy = null;
+                        break;
+                    }
+                    // Ordinary Captain builds discard native status; skip cursors still cooling down
+                    // and apply a cooldown after submission so silent refusals wait/rotate cleanly.
+                    int retryUntil;
+                    if (stockpileSiteRetryAfter.TryGetValue(EstateCell(sx,sy), out retryUntil) && hud->game_time < retryUntil)
+                        continue;
+                    stockpileSiteRetryAfter[EstateCell(sx,sy)] = hud->game_time + 600;
+                    playerOrders.Build(p.Building, sx, sy);
+                    TrackLayerServiceRequest(tick,p,buildings,hud,sx,sy);
+                    return;
+                }
+                if (frontierName!=null && missWhy!=null) {
+                    lastStockpileExpansionFailed = true;
+                    EstateBuildMiss(p,tick,hud,missWhy);
+                }
+                continue;
             }
             if(p.Type==OxTether) {
                 if(frontierName!=null) {
@@ -388,19 +480,20 @@ public sealed unsafe partial class Captain
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"no suitable resource or castle service site");
                 continue;
             }
-            if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y)) {
+            if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y) ||
+                StockpileExpansionBlocked(p.Type,x,y,buildings)) {
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site outside buildable bounds or reserved");
                 continue;
             }
-            var ground=Terrain(x,y);
-            if (ground.structure_layer!=0 || ((p.Type==Orchard || p.Type==DairyFarm) && ground.town_oasis==0) ||
+            var ground=(layerTerrain ?? Terrain)(x,y);
+            if (ground.structure_layer!=0 || (IsFertileFarm(p.Type) && ground.town_oasis==0) ||
                 FrontierMineralReserved(p.Type,x,y)) {
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site occupied, unfertile or reserved for minerals");
                 continue;
             }
             if(frontierName!=null) {
                 string why;
-                if(p.Type==Quarry || p.Type==OxTether) {
+                if(p.Type==Quarry || p.Type==OxTether || p.Type==IronMine) {
                     if(!StoneHaulPreSubmitValid(p,own,buildings,x,y,ground,out why)) {
                         EstateBuildMiss(p,tick,hud,why);
                         continue;
@@ -432,7 +525,7 @@ public sealed unsafe partial class Captain
         // goods so newly purchased stone and construction timber can arrive.
         bool timberShortage=frontierName!=null && wood<16 && hud->housing_cap-hud->population<6;
         if((shared!=null && !enclosed || growthStage>0 || timberShortage) && (hud->resources[GoodStone]<10 || wood<16)) {
-            if(hud->resources[(int)Goods.STORED_RAW_HOPS]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
+            if(Count(counts,Brewer)==0 && hud->resources[GoodHops]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
             if(hud->resources[(int)Goods.STORED_PITCH_RAW]>0) playerOrders.Sell(Goods.STORED_PITCH_RAW);
         }
         if(BuildForRush && tick>7000 && tick<28000 && opponents.Count>=3 && gold<130) {
@@ -541,7 +634,8 @@ public sealed unsafe partial class Captain
                 " owned by seat "+home.Owner+" at native "+hud->game_time+".");
             loggedEstateOwner=true;
         }
-        SurveyFrontierSettlement(tick,hud,board,own);
+        ownGranary = own.FirstOrDefault(b => b.Type == Granary);
+        SurveyFrontierSettlement(tick,hud,board,own,buildings);
         SurveyWorkforce(tick,hud,board,own);
         if(CheckFletcher(tick,own,hud))return;
         if (orderPhase == 0) Build(tick, hud, own, buildings, board);
@@ -557,6 +651,7 @@ public sealed unsafe partial class Captain
             // Steam releases the starting army at the end of peace. Some local
             // replicas expose starting pieces earlier than the online player can use them.
             var troops=OnlineBuildUp ? new List<Soldier>() : figures.Where(u=>u.Type!=LordChimp).ToList();
+            observedEnemyTroops=troops.Where(u=>Opposes(u.Owner) && !IsNonCombatSupportUnit(u.Type)).ToList();
             ManageFrontierGates(tick,figures,buildings,board);
             if(tick>=nextReview) {
                 Review(tick,hud,own,troops,peaceActive ? "Build-up" : "At war");

@@ -3,10 +3,13 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -22,8 +25,12 @@ NATIVE = "Plugins/x86_64/CrusaderDE.dll"
 LORDS = [("The Iron Warden", "Iron Gate"), ("The Kestrel", "Falcon Roost"),
          ("The Sapper", "Breach Yard")]
 FRONTIER = ("The Copper Rider", "The Salt Widow", "The Bellfounder", "The Orchard Keeper")
+WINDOWS_SLOTS = (("MSI PC", "live-match"),)
+LINUX_SLOTS = (("MSI GE72", "simulation"), ("HPS", "verification"))
+DEFAULT_WINELOADER = "/usr/lib/wine/wine64"
+WINE_DLL_OVERRIDES = "zlib1=n,b;mshtml=;winemenubuilder.exe=d"
 if os.name == "nt":
-    DEVICE, SLOT = "MSI PC", "live-match"
+    DEVICE, SLOT = WINDOWS_SLOTS[0]
     LOCK = Path(r"D:\CrusaderHeadless\native-slot.lock")
 else:
     DEVICE, SLOT = "HPS", "verification"
@@ -137,12 +144,26 @@ def verify(folder, pin, data):
     return manifest
 
 
+def _allowed_slots():
+    if os.name == "nt":
+        return ((DEVICE, SLOT),)
+    return LINUX_SLOTS
+
+
 @contextmanager
 def reserve(receipt):
     # MachineSpirit owns the reservation. The queue operator supplies its local receipt.
     lease = read(receipt)
-    if (not lease["id"] or lease["host"] != socket.gethostname() or lease["device"] != DEVICE
-            or lease["slot"] != SLOT or not time.time() < lease["expires"] < float("inf")):
+    if not isinstance(lease, dict):
+        raise ValueError("Expected an active reservation for this host and slot")
+    lease_id = lease.get("id")
+    expires = lease.get("expires")
+    if (not lease_id or isinstance(lease_id, bool)
+            or (isinstance(lease_id, str) and not lease_id.strip())
+            or lease.get("host") != socket.gethostname()
+            or (lease.get("device"), lease.get("slot")) not in _allowed_slots()
+            or not isinstance(expires, (int, float)) or isinstance(expires, bool)
+            or not math.isfinite(expires) or not time.time() < expires):
         raise ValueError("Expected an active reservation for this host and slot")
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     with LOCK.open("a+b") as lock:
@@ -156,17 +177,206 @@ def reserve(receipt):
         yield lease
 
 
+def _is_executable(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _resolve_wineloader(env):
+    override = env.get("WINELOADER", "").strip()
+    if override:
+        return override
+    if _is_executable(DEFAULT_WINELOADER):
+        return DEFAULT_WINELOADER
+    return shutil.which("wine64") or shutil.which("wine") or "wine"
+
+
+def _resolve_wineserver(env, wineloader=None):
+    override = env.get("WINESERVER", "").strip()
+    if override:
+        return override
+    found = shutil.which("wineserver64") or shutil.which("wineserver")
+    if found:
+        return found
+    candidates = [
+        "/usr/lib/x86_64-linux-gnu/wine/wineserver",
+        "/usr/lib/wine/wineserver64",
+        "/usr/lib/wine/wineserver",
+    ]
+    if wineloader:
+        loader_dir = posixpath.dirname(wineloader.replace("\\", "/"))
+        if loader_dir:
+            candidates.extend([
+                posixpath.join(loader_dir, "wineserver64"),
+                posixpath.join(loader_dir, "wineserver"),
+            ])
+    seen = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if _is_executable(candidate):
+            return candidate
+    return None
+
+
+def _wine_z_path(path):
+    if isinstance(path, PurePosixPath) and not isinstance(path, Path):
+        posix = posixpath.normpath(str(path))
+    elif isinstance(path, Path):
+        resolved = path.resolve()
+        posix = resolved.as_posix()
+        if resolved.drive:
+            posix = "/" + posix[len(resolved.drive):].lstrip("/")
+    else:
+        text = os.path.abspath(str(path)).replace("\\", "/")
+        if len(text) >= 2 and text[1] == ":":
+            text = "/" + text[2:].lstrip("/")
+        posix = posixpath.normpath(text)
+    if not posix.startswith("/"):
+        raise ValueError(f"Expected an absolute path for Wine Z: mapping: {path}")
+    return "Z:" + posix.replace("/", "\\")
+
+
+def _verify_wine_z_drive(wineprefix):
+    z_drive = posixpath.join(wineprefix, "dosdevices", "z:")
+    try:
+        target = os.path.realpath(z_drive)
+    except OSError as error:
+        raise ValueError(f"Wine prefix dosdevices/z: must resolve to /: {z_drive}") from error
+    if target != "/":
+        raise ValueError(f"Wine prefix dosdevices/z: must resolve to /: {z_drive} -> {target}")
+
+
+def _terminate_process_group(proc):
+    killpg = getattr(os, "killpg", None)
+    pid = getattr(proc, "pid", None)
+    sigterm = getattr(signal, "SIGTERM", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if killpg is not None and isinstance(pid, int) and pid > 0 and sigterm is not None:
+        group_alive = False
+        try:
+            killpg(pid, sigterm)
+            group_alive = True
+        except (ProcessLookupError, OSError):
+            group_alive = False
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        if group_alive:
+            deadline = time.monotonic() + (0.2 if proc.poll() is not None else 0.0)
+            while True:
+                try:
+                    killpg(pid, 0)
+                except ProcessLookupError:
+                    group_alive = False
+                    break
+                except OSError:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+        if (group_alive or proc.poll() is None) and sigkill is not None:
+            try:
+                killpg(pid, sigkill)
+            except (ProcessLookupError, OSError):
+                pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _stop_wineserver(env, wineloader):
+    wineprefix = env.get("WINEPREFIX", "").strip()
+    if not wineprefix:
+        return
+    wineserver = _resolve_wineserver(env, wineloader)
+    if not wineserver:
+        return
+    ws_env = {
+        "WINEPREFIX": wineprefix,
+        "WINEDEBUG": "-all",
+        "DISPLAY": "",
+        "WAYLAND_DISPLAY": "",
+    }
+    for key in ("PATH", "HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "WINEARCH"):
+        if key in env:
+            ws_env[key] = env[key]
+    try:
+        subprocess.run(
+            [wineserver, "-k"],
+            env=ws_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _run_wine(command, *, cwd, env, timeout, stdout, wineloader):
+    proc = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=stdout,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    failed = False
+    try:
+        returncode = proc.wait(timeout=timeout)
+        if returncode != 0:
+            raise subprocess.CalledProcessError(returncode, command)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if failed:
+            _terminate_process_group(proc)
+            _stop_wineserver(env, wineloader)
+
+
 def run(work, args, request, lease):
     data = args.data
     write(work / "request.json", request)
     command = [str(work / "controller.exe"), str(data)]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FRONTIER_", "CAPTAIN_"))}
     env.update(FRONTIER_TEAM_RULES="default=local", FRONTIER_REPLAY_DIR="off")
+    wineloader = None
     if os.name != "nt":
-        env.update(DISPLAY="", WINEDEBUG="-all", WINEDLLOVERRIDES="zlib1=n;mshtml=")
-        if not env.get("WINEPREFIX"):
+        wineprefix = env.get("WINEPREFIX", "").strip()
+        if not wineprefix:
             raise ValueError("Set the reserved private WINEPREFIX")
-        command = [env.get("WINELOADER", "wine"), command[0], "Z:" + str(data).replace("/", "\\")]
+        _verify_wine_z_drive(wineprefix)
+        env["WINEPREFIX"] = wineprefix
+        wineloader = _resolve_wineloader(env)
+        if env.get("WINELOADER", "").strip() or "/" in wineloader or os.path.sep in wineloader:
+            env["WINELOADER"] = wineloader
+        else:
+            env.pop("WINELOADER", None)
+        wine_tmp = work / "tmp"
+        wine_tmp.mkdir(parents=True, exist_ok=True)
+        wine_tmp_z = _wine_z_path(wine_tmp)
+        env.update(
+            DISPLAY="",
+            WAYLAND_DISPLAY="",
+            WINEDEBUG="-all",
+            WINEDLLOVERRIDES=WINE_DLL_OVERRIDES,
+            TEMP=wine_tmp_z,
+            TMP=wine_tmp_z,
+        )
+        command = [wineloader, command[0], _wine_z_path(data)]
     if read(args.reservation) != lease:
         raise ValueError("Reservation changed during the run")
     remaining = lease["expires"] - time.time()
@@ -176,8 +386,12 @@ def run(work, args, request, lease):
     log_path = work / "native.log"
     try:
         with log_path.open("wb") as log:
-            subprocess.run(command, cwd=work, env=env, check=True, timeout=remaining,
-                           stdout=log, stderr=subprocess.STDOUT)
+            if os.name == "nt":
+                subprocess.run(command, cwd=work, env=env, check=True, timeout=remaining,
+                               stdout=log, stderr=subprocess.STDOUT)
+            else:
+                _run_wine(command, cwd=work, env=env, timeout=remaining, stdout=log,
+                          wineloader=wineloader)
     except subprocess.SubprocessError as error:
         with log_path.open("rb") as log:
             log.seek(max(0, log_path.stat().st_size - 2048))
@@ -211,7 +425,7 @@ def capture(args, lease):
         for name in ("game.msv", "state.json"):
             files[name] = digest(folder / name)
         write(folder / "manifest.json", dict(version=1, diagnosticOnly=True, scenario=scenario,
-                                             files=files, binaries=game, seconds=seconds, device=DEVICE))
+                                             files=files, binaries=game, seconds=seconds, device=lease["device"]))
         pin = digest(folder / "manifest.json")
         verify(folder, pin, args.data)
     print("Snapshot manifest SHA-256", pin)
@@ -320,7 +534,7 @@ def sweep(args, lease):
                 row.update(buildSha256=pin, controllerSha256=identity["exe"])
                 results.append(row)
         write(out / "comparison.json", dict(version=1, diagnosticOnly=True, progressionEligible=False,
-              device=DEVICE, host=lease["host"], slot=SLOT, snapshotSha256=args.sha256,
+              device=lease["device"], host=lease["host"], slot=lease["slot"], snapshotSha256=args.sha256,
               saveSha256=manifest["files"]["game.msv"], captureClock=capture_clock,
               scenario=manifest["scenario"], tickCap=args.ticks, iterations=results))
     print("Comparison", args.out / "comparison.json")

@@ -4,18 +4,21 @@ from contextlib import contextmanager
 import io
 import os
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 
 
-ROOT = Path(__file__).resolve().parent.parent
+_HOST_PATH = type(Path())
+ROOT = _HOST_PATH(__file__).resolve().parent.parent
 GAME_NAME = "Stronghold Crusader Definitive Edition"
 NATIVE_SHA256 = "fbcb93195fc7efca9bdac5204852efdd76f9818f59a6711750d77c9cef2831e2"
 MANAGED = ["Assembly-CSharp", "UnityEngine.CoreModule", "Noesis.NoesisGUI"]
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_LEGACY_FALLBACK = Path(r"F:\SteamLibrary")
+_LEGACY_FALLBACK = _HOST_PATH(r"F:\SteamLibrary")
 
 
 def _is_dir(path):
@@ -71,7 +74,7 @@ def emit_output(text, stream=None, *, end="", flush=False):
 
 def write_utf8_bootstrap(work, entry_type, *, sta=False):
     """Generate a temporary C# /main: shim enabling UTF-8 console output when CRUSADER_CONSOLE_UTF8=1."""
-    work_dir = Path(work)
+    work_dir = _HOST_PATH(work)
     work_dir.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_]", "_", entry_type)
     shim = work_dir / ("_utf8_console_main_" + safe + ".cs")
@@ -247,6 +250,73 @@ def _is_file(path):
         return False
 
 
+def _posix_home_dir():
+    home = os.environ.get("HOME", "").strip()
+    if home:
+        return _HOST_PATH(home)
+    try:
+        return _HOST_PATH.home()
+    except RuntimeError:
+        return _HOST_PATH(tempfile.gettempdir())
+
+
+def _expand_user_path(raw):
+    text = os.fspath(raw).strip() if raw is not None else ""
+    if not text:
+        return None
+    if os.name != "nt" and (text == "~" or text.startswith("~/")):
+        home = os.environ.get("HOME", "").strip()
+        if home:
+            return _HOST_PATH(home if text == "~" else posixpath.join(home, text[2:]))
+    return _HOST_PATH(text).expanduser()
+
+
+def _is_data_dir(data, *, extra_managed=()):
+    return (
+        _is_file(data / "Plugins/x86_64/CrusaderDE.dll")
+        and _is_dir(data / "Managed")
+        and all(_is_file(data / "Managed" / (name + ".dll")) for name in extra_managed)
+    )
+
+
+def _match_data_dir_candidate(candidate, *, extra_managed=(), required_files=()):
+    if candidate is None:
+        return None
+    if _is_data_dir(candidate, extra_managed=extra_managed):
+        if candidate.name.casefold() == (GAME_NAME + "_Data").casefold():
+            owner = candidate.parent
+            if all(_is_file(owner / rel) for rel in required_files):
+                return owner
+        elif all(_is_file(candidate / rel) for rel in required_files):
+            return candidate
+    nested = candidate / (GAME_NAME + "_Data")
+    if _is_data_dir(nested, extra_managed=extra_managed) and all(_is_file(candidate / rel) for rel in required_files):
+        return candidate
+    return None
+
+
+def _crusader_data_dir_candidate(*, extra_managed=(), required_files=()):
+    raw = os.environ.get("CRUSADER_DATA_DIR", "").strip()
+    if raw:
+        matched = _match_data_dir_candidate(
+            _expand_user_path(raw),
+            extra_managed=extra_managed,
+            required_files=required_files,
+        )
+        if matched is not None:
+            return matched
+    if os.name != "nt":
+        default_posix_data = _posix_home_dir() / ".local/share/crushader-verification/Data"
+        matched = _match_data_dir_candidate(
+            default_posix_data,
+            extra_managed=extra_managed,
+            required_files=required_files,
+        )
+        if matched is not None:
+            return matched
+    return None
+
+
 def _is_managed_install(game):
     data = game / (GAME_NAME + "_Data")
     return (_is_file(game / (GAME_NAME + ".exe"))
@@ -278,7 +348,7 @@ def _steam_registry_roots():
         except OSError:
             continue
         if isinstance(value, str) and value.strip():
-            yield Path(value)
+            yield _HOST_PATH(value)
 
 
 def _library_folders_from_vdf(steam_root):
@@ -287,11 +357,11 @@ def _library_folders_from_vdf(steam_root):
         manifest = vdf.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError):
         return []
-    return [Path(path.replace("\\\\", "\\")) for path in re.findall(r'"path"\s*"([^"]+)"', manifest) if path.strip()]
+    return [_HOST_PATH(path.replace("\\\\", "\\")) for path in re.findall(r'"path"\s*"([^"]+)"', manifest) if path.strip()]
 
 
 def _default_steam_root():
-    return Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)") / "Steam"
+    return _HOST_PATH(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)") / "Steam"
 
 
 def _iter_libraries():
@@ -323,6 +393,12 @@ def _iter_libraries():
 
 
 def find_game(*, extra_managed=(), required_files=()):
+    data_override = _crusader_data_dir_candidate(
+        extra_managed=extra_managed,
+        required_files=required_files,
+    )
+    if data_override is not None:
+        return data_override
     first = None
     partial = None
     for library in _iter_libraries():
@@ -334,6 +410,14 @@ def find_game(*, extra_managed=(), required_files=()):
         if partial is None and _is_managed_install(candidate):
             partial = candidate
     return partial if partial is not None else first
+
+
+def game_data_dir(game=None, *, extra_managed=()):
+    """Return the Crusader _Data directory for a game root or direct CRUSADER_DATA_DIR."""
+    base = find_game(extra_managed=extra_managed) if game is None else _HOST_PATH(game)
+    if _is_data_dir(base):
+        return base
+    return base / (GAME_NAME + "_Data")
 
 
 def find_all_games(*, require_managed=True):
@@ -389,11 +473,54 @@ def find_installed_game(relative_files, *, extra_managed=(), required_files=(), 
 
 
 def default_profile():
-    return Path(os.environ["USERPROFILE"]) / "AppData/LocalLow/Firefly Studios" / GAME_NAME
+    override = os.environ.get("CRUSADER_PROFILE_DIR", "").strip()
+    if override:
+        return _expand_user_path(override)
+    if os.name == "nt":
+        userprofile = os.environ.get("USERPROFILE", "").strip()
+        if userprofile:
+            return _HOST_PATH(userprofile) / "AppData/LocalLow/Firefly Studios" / GAME_NAME
+        return _HOST_PATH.home() / "AppData/LocalLow/Firefly Studios" / GAME_NAME
+    return _posix_home_dir() / ".local/share/crushader-verification/profile"
 
 
 def framework_dir():
-    return Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319"
+    if os.name != "nt":
+        raise RuntimeError(
+            "Windows .NET Framework 4 compiler (csc.exe) is unavailable on POSIX hosts. "
+            "Build the x64 .exe on Windows and supply a prebuilt binary instead."
+        )
+    windir = os.environ.get("WINDIR", "").strip()
+    if not windir:
+        raise RuntimeError("WINDIR environment variable is not set; cannot locate .NET Framework 4 compiler.")
+    return _HOST_PATH(windir) / "Microsoft.NET/Framework64/v4.0.30319"
+
+
+def has_windows_compiler():
+    """Return True if the Windows .NET Framework 4 x64 csc.exe compiler is available."""
+    if os.name != "nt":
+        return False
+    try:
+        return _is_file(framework_dir() / "csc.exe")
+    except (OSError, RuntimeError):
+        return False
+
+
+def resolve_executable(prebuilt=None, *, compile_fn=None):
+    """Return a validated prebuilt .exe without requiring csc.exe, or compile on Windows."""
+    if prebuilt is not None and os.fspath(prebuilt).strip():
+        exe = _expand_user_path(prebuilt)
+        if exe is None or not _is_file(exe):
+            raise FileNotFoundError(f"Prebuilt executable not found: {prebuilt}")
+        return exe
+    if os.name != "nt":
+        raise RuntimeError(
+            "Cannot compile C# .NET Framework 4 executables on POSIX hosts without Windows csc.exe. "
+            "Supply a prebuilt .exe compiled on Windows instead."
+        )
+    if compile_fn is None:
+        raise RuntimeError("No prebuilt .exe or compiler callback was provided.")
+    return _HOST_PATH(compile_fn())
 
 
 def api_sources(*, offline=False, online=False, steam=False):

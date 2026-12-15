@@ -55,6 +55,14 @@ VERIFIED_STOCK_CONTROLLER_HASHES = {
         "bca080717cb647e56922de1508054cc0bbd0446dc5fba932d078bc0cbff9426e",  # prior CRLF
         "7aeaae1bb87e24e81dbd068ef7cb830e4a1e275513ac613c84302378d25f3511",  # replay-theater LF
         "e3d9c478764bc964886f1c934a25f5e992ae5cfaf7dc8e49fba5a5405600863d",  # replay-theater CRLF
+        "908f0d78253fa9c3f373a42cda3d78f9bc7e8663e013196fc26ce8789ec9b41b",  # replay-theater hover tooltip LF
+        "6c42195cc00b35e7ecd3334967870091cffa611e0678bce80c2599da9bc27830",  # replay-theater hover tooltip CRLF
+        "ff730b019141568ef2f25268da5384548e35ff6a99cbce5e50749b405f671cbb",  # replay-theater footprint centering LF
+        "5fe995bf858e0ff246b8186f29fcf99f1d333cf6ec32f218e468156794eb54f6",  # replay-theater footprint centering CRLF
+        "b53f71749ffb9e83abf8a14ea0cd4f19819042ee1e956a3a89a5a1ba2248831f",  # replay-theater rich terrain & building icons LF
+        "f1b982dff0cf55dd3301105b28c3f215c0d5c864d5131e5d28db392376cb47dc",  # replay-theater rich terrain & building icons CRLF
+        "552feb5bbb8f129fae719b98e23f582110e827a67944f3ecafad2d35d4a7ab80",  # replay-theater visual debugger overlays LF
+        "3ddd8e10c3b9f5b289eba79e461e333d38a1ee8142a390777d7969db27fcda74",  # replay-theater visual debugger overlays CRLF
     }),
 }
 # Independently verified immutable PE/CLI normalized release output digests for
@@ -67,6 +75,16 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "53ac8207f66704e78ef93e4544754731f1018b44caa2fa6c115c999a0b7cc345",  # authenticated-lobby release
         "fdd0837e023093b1059fe7bc482b622fbba1370d4e002251fe8acff1383551ae",  # combined copper/adviser release
         "1b074c41848783af3c93355702b3e7953597c7ef254eb75ea1208d0ea7813410",  # replay-theater/snapshots/player-skirmish release
+        "0eaf143c10d4a981201890cbcbb0d52ab94a616673b13b76c85079b7ad9a377d",  # tier2-walls-gates/stockpile2-reservation release
+        "50197bc258b8309e49a075527fce5ab29493338ca04ccf229c5d78c6cf66333c",  # iron-mine mineral survey/corridor release
+        "9562de88b03089f0d8fd39ee57df8e66f8421d436ffe583d495fe50af9324aae",  # inner-layer service fallback/opening freeze/early quarry release
+        "dbc6865b4fb2c232dffb7e4d486541ba901ada6938b74b3a8334d470ede4f878",  # cliff-ramp iron margin/wood deadband/pre-survey stone/tier2 orchard wall exclusion release
+        "419dcedfcef29cfb279cbc42ae9a82377af707be58bd6c81b30a39c97b50ae31",  # O(1) EconomyPolicy/hunting/Inns/variety/GoodBuyQuote/Bread-backbone release
+        "dd2c339c0c6a96b1190838b8ed8c17d0268519bc4eda0b92785ee6e629491a92",  # Policy 4A EvaluateWeaponOrder/iron-cash-crop/Dairy+Tanner-leather/low-grass-archers release
+        "d44098d6f444915e387904f1d70833286a6c16d3946bf03c52e5b9cd477b5490",  # ee3bfbb6 fixes: sloped QuarryFootprint + CastleServicePolicy overloads release
+        "2770a53f3a0c54d691d2c6cb42c69924bbb4a8ac97b3fcfc9a600bed79319b91",  # EconomyPolicy.Manufacturing lot-5 models (3-way Fear, Religion, Ale, 9 chains) release
+        "6329d2322778c84c9c7727cb48fd42592ccc07d1f890aaf0288da3214e486cec",  # Hybrid lot-5 raw top-ups, 4-way Ale/Brewery switcher, arid Bread ladder & Double Rations wiring release
+        "5aa26bca83a031907b16bb74555db6f51d4321bfc6cbb002b63ab816e9233d3f",  # 1e52c339 fixes: bread hysteresis, stockpile/iron relief, quarry slope 0x0008, reachable oasis & peace leather release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -74,6 +92,18 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "4f728a3d6999fbccdcfd446049bb5e37ae9966f8be87272af534e16659e31700",  # combined copper/adviser release
         "086647efcb4122f32fe3d074b27fa8d3f589e44c7dbf5d9a3ab17414821caa0b",  # replay-theater/snapshots/player-skirmish release
         "0605ebf692c9ca39b6a1037c71537eaa656d2f3efaf650e2b8e7a603e3672b5c",  # copper post-peace recruit/stone/lord-withdrawal release
+        "a35c68dd7fe4c4cbd64c18e08d36d861bdb3f001fa501c4475c24dd351016e40",  # tier2-walls-gates/stockpile2-reservation release
+        "bbf42f78d46f85646461ec73ea0c981eef3472eae8be8c49d749ef878be25f3f",  # quarry-aware pre-quarry stone-import cap release
+        "68e96ac87fad0e0af43569a9ef790c6ef4a396fbe977bed76697c736e163420a",  # iron-mine mineral survey/corridor release
+        "8f251412a1cfa3d6ea36c1bc85e7aee14aedb24430b38fd96e4e9b2088812256",  # inner-layer service fallback/opening freeze/early quarry release
+        "c0681da0b681b026e7dba52bcb48a1338bb3f41fd78236bcad744e899e19b432",  # farm refusal blacklist, widened fertile search, woodcutter/curtain stall release
+        "e97a154becb6eb41a4aa90be5adef019db36d8e8b7d88c77fb2b832d558dfec1",  # cliff-ramp iron margin/wood deadband/pre-survey stone/tier2 orchard wall exclusion release
+        "ad4fe8f020fe056c21092ab31240be5d6277e25425ed4edd43a3f864b12b0825",  # O(1) EconomyPolicy/hunting/Inns/variety/GoodBuyQuote/Bread-backbone release
+        "22870ae76cc2f730b0328a182530b6378c2671e71a94bf90afc8b45127adc435",  # Policy 4A EvaluateWeaponOrder/iron-cash-crop/Dairy+Tanner-leather/low-grass-archers release
+        "d787ecb56f5a32f29eba29d43a83badc514a1ed9527e44511689df82b1157dbb",  # ee3bfbb6 fixes: wood=21 deadlock/enclosed lock/close orchards/desert cap/sloped quarry/StoneBarracks fallback release
+        "a2806b03997c194729ef4e467e21672856c86e27f818937f2687dd2868459de4",  # EconomyPolicy.Manufacturing lot-5 models (3-way Fear, Religion, Ale, 9 chains) release
+        "39e92346563ab8b7f5c9bfb2ccd33711cf4605db9d1274c97cca25fbec4fbaab",  # Hybrid lot-5 raw top-ups, 4-way Ale/Brewery switcher, arid Bread ladder & Double Rations wiring release
+        "a34a651656128d591042c484a002757c5296e50108ed947d5927416046220fa2",  # 1e52c339 fixes: bread hysteresis, stockpile/iron relief, quarry slope 0x0008, reachable oasis & peace leather release
     }),
 }
 
