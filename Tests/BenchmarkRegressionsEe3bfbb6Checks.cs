@@ -630,9 +630,14 @@ public sealed unsafe partial class Captain
         RequireReg(!survey.QuarryFootprint(430, 336, out stoneTiles),
             "steep 6x6 Quarry with height spread 33 (> 32) must be rejected");
 
-        // Cliff/steep/water/wall/occupancy must still reject on the sloped outcrop.
+        // Cliff/farm/water/ford/marsh/wall/occupancy must still reject on the sloped outcrop,
+        // while slope bit 0x0008 within QuarryMaxHeightDelta = 32 is accepted.
         var origCorner = tiles[RegKey(412, 338)];
-        foreach (int flag in new[] { 0x0080, 0x0008, 0x100000, 0x20000000 }) {
+        var slopedCorner = origCorner; slopedCorner.logic_layer |= StoneHaulSurvey.SlopeFlag;
+        tiles[RegKey(412, 338)] = slopedCorner;
+        RequireReg(new StoneHaulSurvey(read, (px, py) => false, new[] { stockpile }, new Building[0]).Quarry(410, 336),
+            "sloped quarry must accept slope bit 0x0008 within QuarryMaxHeightDelta = 32");
+        foreach (int flag in new[] { 0x0080, 0x0004, 0x100000, 0x200000, 0x20000000 }) {
             var bad = origCorner; bad.logic_layer |= flag;
             tiles[RegKey(412, 338)] = bad;
             RequireReg(!new StoneHaulSurvey(read, (px, py) => false, new[] { stockpile }, new Building[0]).Quarry(410, 336),

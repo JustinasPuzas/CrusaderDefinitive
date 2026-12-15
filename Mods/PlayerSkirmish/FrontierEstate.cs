@@ -24,9 +24,13 @@ public sealed unsafe partial class Captain
     private const int InnFootprintRadius = 2, InnLogicAllowed = 0xA000;
     private const int WoodcutterBlockedLogic =
         0x0001 | 0x0004 | 0x0008 | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
+    private const int StockpileSiteBaseCooldown = 1200, StockpileSiteBlacklistThreshold = 2;
     private readonly Dictionary<int,int> orchardTimeouts = new Dictionary<int,int>();
     private readonly Dictionary<int,int> innTimeouts = new Dictionary<int,int>();
     private readonly Dictionary<int,int> stockpileSiteRetryAfter = new Dictionary<int,int>();
+    private Dictionary<int,int> stockpileSiteRefusalCounts;
+    private HashSet<int> stockpileBlacklistedSites;
+    private bool lastStockpileExpansionFailed;
     private Dictionary<long,int> farmSiteRefusalCounts;
     private Dictionary<long,int> farmSiteRetryAfter;
     private HashSet<long> farmBlacklistedSites;
@@ -859,6 +863,113 @@ public sealed unsafe partial class Captain
             }
         }
         return component;
+    }
+
+    private static HashSet<int> ReachableKeepGroundWithinSteps(Building keep, int maxRadius, int maxWalkSteps,
+        IList<Building> world, IEnumerable<int> closedGates, Func<int, int, E.LogicDebugInfo> read,
+        HashSet<int> targetCells = null)
+    {
+        var reached = new HashSet<int>();
+        if (keep == null || read == null || maxRadius <= 0 || maxWalkSteps <= 0) return reached;
+        var openGates = new HashSet<int>();
+        var camps = new HashSet<int>();
+        if (world != null)
+            WorkerRoutePassages(keep, world, closedGates, out openGates, out camps);
+
+        const int ImpassableTerrain = 0x0001 | 0x0080 | 0x100000 | 0x20000000 | PlannedMoatFlag | MoatFlag;
+        Func<E.LogicDebugInfo, bool> walkable = tile =>
+            (tile.logic_layer & ImpassableTerrain) == 0 && OrchardWalkable(tile, openGates, camps);
+
+        int minX = Math.Max(0, keep.X - maxRadius);
+        int maxX = Math.Min(GameWorld.NativeWidth - 1, keep.X + maxRadius);
+        int minY = Math.Max(0, keep.Y - maxRadius);
+        int maxY = Math.Min(GameWorld.NativeWidth - 1, keep.Y + maxRadius);
+        int boxW = maxX - minX + 1;
+        int boxH = maxY - minY + 1;
+        var distPlusOne = new int[boxW * boxH];
+
+        var body = new HashSet<int>();
+        for (int px = Math.Max(0, keep.X - 2); px <= Math.Min(GameWorld.NativeWidth - 1, keep.X + 12); px++)
+            for (int py = Math.Max(0, keep.Y - 2); py <= Math.Min(GameWorld.NativeWidth - 1, keep.Y + 12); py++)
+                if (read(px, py).structure_layer == keep.Id) body.Add(EstateCell(px, py));
+
+        var queue = new Queue<int>();
+        int foundTargets = 0;
+        int targetGoal = targetCells != null ? targetCells.Count : -1;
+
+        Action<int, int, int> enqueue = (px, py, stepPlusOne) => {
+            int idx = (px - minX) * boxH + (py - minY);
+            if (distPlusOne[idx] != 0) return;
+            distPlusOne[idx] = stepPlusOne;
+            int cell = EstateCell(px, py);
+            reached.Add(cell);
+            if (targetCells != null && targetCells.Contains(cell)) foundTargets++;
+            queue.Enqueue(cell);
+        };
+
+        if (body.Count > 0) {
+            var entries = new HashSet<int>();
+            if (world != null) {
+                for (int i = 0; i < world.Count; i++) {
+                    var b = world[i];
+                    if (b.Owner == keep.Owner && IsKeepDoor(b.Type) &&
+                        SupportDistance(b.X, b.Y, keep.X + 3, keep.Y + 3) <= 10)
+                        entries.Add(b.Id);
+                }
+            }
+            var attachedEntries = new HashSet<int>();
+            foreach (int cell in body) {
+                int cx = cell / GameWorld.NativeWidth, cy = cell % GameWorld.NativeWidth;
+                foreach (var step in OrchardSteps) {
+                    int nx = cx + step[0], ny = cy + step[1];
+                    if (GameWorld.ContainsCoordinate(nx, ny) && entries.Contains(read(nx, ny).structure_layer))
+                        attachedEntries.Add(read(nx, ny).structure_layer);
+                }
+            }
+            for (int px = Math.Max(0, keep.X - 3); px <= Math.Min(GameWorld.NativeWidth - 1, keep.X + 13); px++) {
+                for (int py = Math.Max(0, keep.Y - 3); py <= Math.Min(GameWorld.NativeWidth - 1, keep.Y + 13); py++) {
+                    var via = read(px, py);
+                    bool floor = body.Contains(EstateCell(px, py)) && via.height_layer == via.default_height_layer;
+                    bool door = attachedEntries.Contains(via.structure_layer);
+                    if ((!floor && !door) || via.path_connection_layer <= 0 ||
+                        (via.logic_layer & (PlannedMoatFlag | MoatFlag)) != 0) continue;
+                    foreach (var step in OrchardSteps) {
+                        int nx = px + step[0], ny = py + step[1];
+                        if (nx < minX || nx > maxX || ny < minY || ny > maxY) continue;
+                        E.LogicDebugInfo ground;
+                        if (!ReciprocalStep(via, nx, ny, step, read, out ground)) continue;
+                        if (!walkable(ground) || openGates.Contains(ground.structure_layer)) continue;
+                        enqueue(nx, ny, 1);
+                    }
+                }
+            }
+        } else {
+            for (int px = Math.Max(minX, keep.X - 2); px <= Math.Min(maxX, keep.X + 9); px++) {
+                for (int py = Math.Max(minY, keep.Y - 2); py <= Math.Min(maxY, keep.Y + 9); py++) {
+                    if (walkable(read(px, py))) enqueue(px, py, 1);
+                }
+            }
+        }
+
+        while (queue.Count > 0 && (targetGoal < 0 || foundTargets < targetGoal)) {
+            int current = queue.Dequeue();
+            int px = current / GameWorld.NativeWidth, py = current % GameWorld.NativeWidth;
+            int stepPlusOne = distPlusOne[(px - minX) * boxH + (py - minY)];
+            if (stepPlusOne - 1 >= maxWalkSteps) continue;
+            var tile = read(px, py);
+            foreach (var step in OrchardSteps) {
+                int nx = px + step[0], ny = py + step[1];
+                if (nx < minX || nx > maxX || ny < minY || ny > maxY) continue;
+                int nIdx = (nx - minX) * boxH + (ny - minY);
+                if (distPlusOne[nIdx] != 0) continue;
+                E.LogicDebugInfo neighbor;
+                if (!ReciprocalStep(tile, nx, ny, step, read, out neighbor)) continue;
+                if (!walkable(neighbor)) continue;
+                if (Math.Abs(tile.default_height_layer - neighbor.default_height_layer) > 16) continue;
+                enqueue(nx, ny, stepPlusOne + 1);
+            }
+        }
+        return reached;
     }
 
     private static HashSet<int> CollectGranaryApproaches(Building keep,int radius,List<Building> granaries,
@@ -1696,6 +1807,44 @@ public sealed unsafe partial class Captain
 
     private int stockpilePlacementClock;
 
+    private Dictionary<int,int> StockpileRefusalCounts { get { return stockpileSiteRefusalCounts ?? (stockpileSiteRefusalCounts = new Dictionary<int,int>()); } }
+    private HashSet<int> BlacklistedStockpileSites { get { return stockpileBlacklistedSites ?? (stockpileBlacklistedSites = new HashSet<int>()); } }
+
+    private bool IsStockpileSiteBlacklisted(int x, int y)
+    {
+        return stockpileBlacklistedSites != null && stockpileBlacklistedSites.Contains(EstateCell(x, y));
+    }
+
+    private bool IsStockpileSiteCooling(int x, int y, int clock)
+    {
+        int until;
+        return stockpileSiteRetryAfter != null && stockpileSiteRetryAfter.TryGetValue(EstateCell(x, y), out until) && clock < until;
+    }
+
+    private void RecordStockpileSiteRefusal(int x, int y, int clock)
+    {
+        int key = EstateCell(x, y);
+        var countsTable = StockpileRefusalCounts;
+        int count;
+        countsTable.TryGetValue(key, out count);
+        count++;
+        countsTable[key] = count;
+        if (count >= StockpileSiteBlacklistThreshold) {
+            BlacklistedStockpileSites.Add(key);
+            stockpileSiteRetryAfter[key] = int.MaxValue;
+        } else {
+            stockpileSiteRetryAfter[key] = clock + StockpileSiteBaseCooldown;
+        }
+    }
+
+    private void ClearStockpileSiteRefusal(int x, int y)
+    {
+        int key = EstateCell(x, y);
+        if (stockpileSiteRefusalCounts != null) stockpileSiteRefusalCounts.Remove(key);
+        if (stockpileSiteRetryAfter != null) stockpileSiteRetryAfter.Remove(key);
+        if (stockpileBlacklistedSites != null) stockpileBlacklistedSites.Remove(key);
+    }
+
     private bool StockpileExpansionSiteEligible(List<Building> buildings, int px, int py, Func<int,int,E.LogicDebugInfo> terrain = null)
     {
         var read = terrain ?? layerTerrain;
@@ -1704,6 +1853,31 @@ public sealed unsafe partial class Captain
         var ground = read(px, py);
         if (ground.structure_layer != 0 || TeamEnclosure.Wall(ground) || (ground.logic_layer & MoatFlag) != 0) return false;
         return !FrontierMineralReserved(Stockpile, px, py);
+    }
+
+    private bool StrictStockpileWallBlocked(int px, int py)
+    {
+        if (FrontierResourceReserved(px, py) || FrontierMoatGroundReserved(px, py) || FrontierMineralReserved(Stockpile, px, py))
+            return true;
+        if (previousPerimeters != null) {
+            foreach (var ring in previousPerimeters) {
+                if (ring.BlocksGateOutlet(px, py, true)) return true;
+                foreach (var s in ring.Sites) {
+                    int r = s.Mapper == WallMapper ? 1 : (s.Mapper == SquareTowerMapper || s.Mapper == RoundTowerMapper) ? 3 : 2;
+                    if (Math.Abs(s.X - px) <= r && Math.Abs(s.Y - py) <= r) return true;
+                }
+            }
+        }
+        if (shared != null) {
+            if (shared.BlocksGateOutlet(px, py, true)) return true;
+            foreach (var s in shared.Sites) {
+                int r = s.Mapper == WallMapper ? 1 : (s.Mapper == SquareTowerMapper || s.Mapper == RoundTowerMapper) ? 3 : 2;
+                if (Math.Abs(s.X - px) <= r && Math.Abs(s.Y - py) <= r) return true;
+            }
+        }
+        if (frontierEarlyPost != null && frontierEarlyPost.Any(s => Math.Abs(s.X - px) <= 3 && Math.Abs(s.Y - py) <= 3))
+            return true;
+        return false;
     }
 
     private List<CastleServicePolicy.StockpilePad> RankedStockpileExpansionSites(List<Building> own, List<Building> buildings, int clock)
@@ -1715,20 +1889,35 @@ public sealed unsafe partial class Captain
             FrontierMineralReserved(Stockpile, px, py);
         Func<int,int,bool> eligible = (px,py) => StockpileExpansionSiteEligible(buildings, px, py);
         var region = frontierName != null ? InnerLayer : null;
-        var candidates = region != null
-            ? CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved,
-                (px,py) => region.ContainsInterior(px,py,3) && eligible(px,py))
-            : CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, eligible);
-        if (candidates.Count == 0 && region != null)
-            candidates = CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, eligible);
-        if (candidates.Count == 0) return candidates;
-        // Prefer candidates clear of unbuilt required core pads and not cooling down after an unconfirmed click,
-        // falling back cleanly across all eligible unobstructed adjacent faces before retrying an older cursor.
-        return candidates.Select((c, idx) => {
+        var combined = new List<CastleServicePolicy.StockpilePad>();
+        var seen = new HashSet<int>();
+        Action<List<CastleServicePolicy.StockpilePad>> addUnique = list => {
+            for (int i = 0; i < list.Count; i++) {
+                var c = list[i];
+                if (IsStockpileSiteBlacklisted(c.X, c.Y)) continue;
+                if (seen.Add(EstateCell(c.X, c.Y))) combined.Add(c);
+            }
+        };
+        if (region != null) {
+            addUnique(CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved,
+                (px,py) => region.ContainsInterior(px,py,3) && eligible(px,py)));
+        }
+        addUnique(CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, wallReserved, eligible));
+        // If all candidates honoring the full +/-3 speculative wall/outer-ring margin are exhausted or cooling,
+        // broaden to adjacent faces that still clear actual walls (+/-1), towers (+/-3), gates/outlets, moats & minerals.
+        if (!combined.Any(c => !IsStockpileSiteCooling(c.X, c.Y, clock))) {
+            Func<int,int,bool> strictWall = (px,py) => StrictStockpileWallBlocked(px, py);
+            addUnique(CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, strictWall, eligible));
+        }
+        if (combined.Count == 0) return combined;
+        // Prefer ready inside-InnerLayer pads clear of unbuilt core pads, then ready exterior adjacent faces
+        // (rotating cleanly out of refused/cooling inner cursors), before retrying any cooling cursor.
+        return combined.Select((c, idx) => {
             int until;
             bool cooling = stockpileSiteRetryAfter.TryGetValue(EstateCell(c.X, c.Y), out until) && clock < until;
-            bool overlapsUnbuilt = region != null && UnbuiltCorePadOverlaps(region, buildings, c.X, c.Y);
-            int tier = (cooling ? 2 : 0) + (overlapsUnbuilt ? 1 : 0);
+            bool outsideInner = region != null && !region.ContainsInterior(c.X, c.Y, 3);
+            bool overlapsUnbuilt = region != null && !outsideInner && UnbuiltCorePadOverlaps(region, buildings, c.X, c.Y);
+            int tier = (cooling ? 8 : 0) + (outsideInner ? 4 : 0) + (overlapsUnbuilt ? 2 : 0) + c.HeightTier;
             int cooldownKey = cooling ? until : 0;
             return Tuple.Create(c, tier, cooldownKey, idx);
         }).OrderBy(t => t.Item2).ThenBy(t => t.Item3).ThenBy(t => t.Item4).Select(t => t.Item1).ToList();

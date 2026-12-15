@@ -8,11 +8,15 @@ public static class CastleServicePolicy {
     public const int StockpileType = 10;
     public const int StockpileRadius = 2;
     public const int StockpileReserveRadius = 3;
+    public const int StockpileRelaxedMaxHeightDelta = 12;
+    public const int StockpileRelaxedMaxPadSpread = 8;
+    private const int StockpileSlopeFlag = 0x0008;
     private const int UnbuildableStockpileLogic =
         0x0001 | 0x0004 | 0x0008 | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
+    private const int RelaxedUnbuildableStockpileLogic = UnbuildableStockpileLogic & ~StockpileSlopeFlag;
 
     public sealed class StockpilePad {
-        public int X, Y, Contact, Face, Offset;
+        public int X, Y, Contact, Face, Offset, HeightDelta, HeightTier;
     }
 
     public static int StoneReserve(bool hasBarracks) {return hasBarracks?0:15;}
@@ -179,6 +183,50 @@ public static class CastleServicePolicy {
 
         int[] shifts={0,1,-1,2,-2,3,-3};
         var seen=new HashSet<int>();
+        Action<int,int,int,int> consider=(cx,cy,face,offset)=>{
+            if(!GameWorld.ContainsCoordinate(cx,cy) || !seen.Add(CellKey(cx,cy)))return;
+            if(regionAllowed!=null && !regionAllowed(cx,cy))return;
+            int minH=int.MaxValue,maxH=int.MinValue;
+            bool exactFlat=true;
+            for(int dx=-StockpileRadius;dx<=StockpileRadius;dx++) {
+                for(int dy=-StockpileRadius;dy<=StockpileRadius;dy++) {
+                    int px=cx+dx,py=cy+dy;
+                    if(!GameWorld.ContainsCoordinate(px,py) || reserved!=null && reserved(px,py))return;
+                    var t=tile(px,py);
+                    if(t.structure_layer!=0 || t.path_connection_layer<=0 || TeamEnclosure.Wall(t) ||
+                        t.occupancy_layer!=0 || t.town_iron>0 || t.town_stone_value>0 ||
+                        t.height_layer!=t.default_height_layer ||
+                        (t.logic_layer&RelaxedUnbuildableStockpileLogic)!=0 ||
+                        ((t.logic_layer&0x1000)!=0 && t.organism_layer>0))return;
+                    int h=t.default_height_layer;
+                    if(h<minH)minH=h;
+                    if(h>maxH)maxH=h;
+                    if(h!=stockHeight || (t.logic_layer&StockpileSlopeFlag)!=0)exactFlat=false;
+                }
+            }
+            int padSpread=maxH-minH;
+            int diffStock=Math.Max(Math.Abs(maxH-stockHeight),Math.Abs(minH-stockHeight));
+            int heightTier,heightDelta;
+            if(exactFlat) {
+                heightTier=0;
+                heightDelta=0;
+            } else if(padSpread<=StockpileRelaxedMaxPadSpread && diffStock<=StockpileRelaxedMaxHeightDelta) {
+                heightTier=1;
+                heightDelta=diffStock+padSpread;
+            } else {
+                return;
+            }
+            int contact=0;
+            int edge=StockpileRadius+1;
+            for(int k=-StockpileRadius;k<=StockpileRadius;k++) {
+                if(GameWorld.ContainsCoordinate(cx-edge,cy+k) && occupied.Contains(CellKey(cx-edge,cy+k))) contact++;
+                if(GameWorld.ContainsCoordinate(cx+edge,cy+k) && occupied.Contains(CellKey(cx+edge,cy+k))) contact++;
+                if(GameWorld.ContainsCoordinate(cx+k,cy-edge) && occupied.Contains(CellKey(cx+k,cy-edge))) contact++;
+                if(GameWorld.ContainsCoordinate(cx+k,cy+edge) && occupied.Contains(CellKey(cx+k,cy+edge))) contact++;
+            }
+            if(contact<1 || !HasStockpilePerimeterAccess(cx,cy,tile))return;
+            result.Add(new StockpilePad{X=cx,Y=cy,Contact=contact,Face=face,Offset=offset,HeightDelta=heightDelta,HeightTier=heightTier});
+        };
         foreach(var box in boxes) {
             int minX=box[0],maxX=box[1],minY=box[2],maxY=box[3];
             int midX=(minX+maxX)/2,midY=(minY+maxY)/2;
@@ -186,36 +234,35 @@ public static class CastleServicePolicy {
                 foreach(int off in shifts) {
                     int cx=face==0 ? maxX+3 : face==3 ? minX-3 : midX+off;
                     int cy=face==1 ? maxY+3 : face==2 ? minY-3 : midY+off;
-                    if(!GameWorld.ContainsCoordinate(cx,cy) || !seen.Add(CellKey(cx,cy)))continue;
-                    if(regionAllowed!=null && !regionAllowed(cx,cy))continue;
-                    bool clear=true;
-                    for(int dx=-StockpileRadius;dx<=StockpileRadius && clear;dx++) {
-                        for(int dy=-StockpileRadius;dy<=StockpileRadius;dy++) {
-                            int px=cx+dx,py=cy+dy;
-                            if(!GameWorld.ContainsCoordinate(px,py) || reserved!=null && reserved(px,py)) {clear=false;break;}
-                            var t=tile(px,py);
-                            if(t.structure_layer!=0 || t.path_connection_layer<=0 || TeamEnclosure.Wall(t) ||
-                                t.occupancy_layer!=0 || t.town_iron>0 || t.town_stone_value>0 ||
-                                t.height_layer!=t.default_height_layer || t.default_height_layer!=stockHeight ||
-                                (t.logic_layer&UnbuildableStockpileLogic)!=0 ||
-                                ((t.logic_layer&0x1000)!=0 && t.organism_layer>0)) {clear=false;break;}
-                        }
-                    }
-                    if(!clear)continue;
-                    int contact=0;
-                    int edge=StockpileRadius+1;
-                    for(int k=-StockpileRadius;k<=StockpileRadius;k++) {
-                        int ax=face==0 ? cx-edge : face==3 ? cx+edge : cx+k;
-                        int ay=face==1 ? cy-edge : face==2 ? cy+edge : cy+k;
-                        if(GameWorld.ContainsCoordinate(ax,ay) && occupied.Contains(CellKey(ax,ay))) contact++;
-                    }
-                    if(contact<2 || !HasStockpilePerimeterAccess(cx,cy,tile))continue;
-                    result.Add(new StockpilePad{X=cx,Y=cy,Contact=contact,Face=face,Offset=Math.Abs(off)});
+                    consider(cx,cy,face,Math.Abs(off));
+                }
+            }
+        }
+        // Broaden search across every tile touching any existing Stockpile footprint tile
+        // so irregular clusters, L-shapes, and off-center corridors always expose valid adjacent sides.
+        int[] edgeOffsets={0,1,-1,2,-2};
+        foreach(int cell in occupied) {
+            int ox=cell/GameWorld.NativeWidth,oy=cell%GameWorld.NativeWidth;
+            for(int face=0;face<4;face++) {
+                int adjX=face==0 ? ox+1 : face==3 ? ox-1 : ox;
+                int adjY=face==1 ? oy+1 : face==2 ? oy-1 : oy;
+                if(!GameWorld.ContainsCoordinate(adjX,adjY) || occupied.Contains(CellKey(adjX,adjY)))continue;
+                foreach(int off in edgeOffsets) {
+                    int cx=face==0 ? ox+3 : face==3 ? ox-3 : ox+off;
+                    int cy=face==1 ? oy+3 : face==2 ? oy-3 : oy+off;
+                    consider(cx,cy,face,4+Math.Abs(off));
                 }
             }
         }
         result.Sort((a,b)=>{
-            int cmp=b.Contact.CompareTo(a.Contact);
+            int cmp=a.HeightTier.CompareTo(b.HeightTier);
+            if(cmp!=0)return cmp;
+            int aFlush=a.Contact>=2 ? 0 : 1,bFlush=b.Contact>=2 ? 0 : 1;
+            cmp=aFlush.CompareTo(bFlush);
+            if(cmp!=0)return cmp;
+            cmp=b.Contact.CompareTo(a.Contact);
+            if(cmp!=0)return cmp;
+            cmp=a.HeightDelta.CompareTo(b.HeightDelta);
             if(cmp!=0)return cmp;
             cmp=a.Offset.CompareTo(b.Offset);
             if(cmp!=0)return cmp;

@@ -142,6 +142,8 @@ namespace Crusader.Game
         public const int TicksPerPeaceMinute = 2400; // 40 TPS * 60s
         public const double PeaceReserveMonths = 2.5;
         public const double WarReserveMonthsNE = 6.0;
+        public const int EmergencyFoodBuyFloor = 20;
+        public const int FoodTradeHysteresisBand = 15;
         public const int BribeMaxPopularity = 55;
         public const int BribeEmergencyCashCushion = 40;
         public const int DeerEnemySafeRadius = 18;
@@ -373,6 +375,20 @@ namespace Crusader.Game
             }
             if (copperFloor > sell) sell = copperFloor;
             return sell;
+        }
+
+        public static int ComputeFoodBuyTriggerFloor(int reserveFloor, int copperFloor = 0, int emergencyFloor = EmergencyFoodBuyFloor)
+        {
+            int floor = emergencyFloor > 0 ? emergencyFloor : EmergencyFoodBuyFloor;
+            if (reserveFloor > floor) floor = reserveFloor;
+            if (copperFloor > floor) floor = copperFloor;
+            return floor;
+        }
+
+        public static int ComputeSafeFoodSellFloor(int sellFloor, int buyTriggerFloor)
+        {
+            int minSell = (buyTriggerFloor > 0 ? buyTriggerFloor : 0) + FoodTradeHysteresisBand;
+            return sellFloor > minSell ? sellFloor : minSell;
         }
 
         public static int UpgradeHysteresis(int popBound, int ration)
@@ -972,6 +988,22 @@ namespace Crusader.Game
             }
             dec.Action = WeaponSourceAction.Buy;
             return dec;
+        }
+
+        // Core IronMine #1 for military/economy supply is allowed whenever an iron deposit exists
+        // and wood/food/safety cover the mine itself (20w), even while buyingWood is active.
+        public static bool CanBuildCoreIronMine(
+            bool hasIronDeposits,
+            int existingIronMines,
+            int availWood,
+            int totalFood,
+            int frontierThreat)
+        {
+            return hasIronDeposits
+                && existingIronMines <= 0
+                && availWood >= IronMineWoodCost
+                && totalFood >= 20
+                && frontierThreat < 6;
         }
 
         // Core wood reserve that must remain protected before spending 20w on a proactive Iron Mine
