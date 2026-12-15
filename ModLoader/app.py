@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 import webbrowser
 import zipfile
 
@@ -37,6 +37,7 @@ from replays import (
     ReplayTooLargeError,
     open_replays_folder,
 )
+from skirmish import SkirmishBusyError, SkirmishError, SkirmishManager
 from Shared.loader_session import (
     PICKER_TITLES,
     SESSION_HINT_VERSION,
@@ -140,18 +141,28 @@ def pick(kind, *, on_spawn=None):
 
 
 class LibraryWindow:
-    def __init__(self, install, selection_issue=None, replay_library=None):
+    def __init__(self, install, selection_issue=None, replay_library=None, skirmish_manager=None):
         self.install = install
         self.selection_issue = selection_issue
         self.lock = threading.Lock()
         self.pages = {}
         self.replays = replay_library if replay_library is not None else ReplayLibrary()
+        self.skirmish = skirmish_manager if skirmish_manager is not None else SkirmishManager(self.replays)
         self._on_picker_spawn = None
         self._automation_session_getter = None
         remember_pending_session(self.install)
 
     def replays_state(self):
         return self.replays.scan()
+
+    def compare_replays(self, id_a, id_b, *, seat_a=None, seat_b=None):
+        return self.replays.compare_replays(id_a, id_b, seat_a=seat_a, seat_b=seat_b)
+
+    def skirmish_state(self):
+        return self.skirmish.status()
+
+    def shutdown(self):
+        self.skirmish.shutdown()
 
     def state(self):
         mods, issues = library()
@@ -259,8 +270,15 @@ class LibraryWindow:
         if name == "open-replays-folder":
             folder = open_replays_folder(self.replays.live_dir)
             return {"folder": str(folder), "message": "Opened replays folder."}
+        if name == "skirmish-cancel":
+            status = self.skirmish.cancel()
+            msg = "Cancelling local skirmish…" if status["status"] == "cancelling" else "No local skirmish is running."
+            return {"skirmish": status, "message": msg}
         if self.selection_issue:
             raise ValueError(self.selection_issue)
+        if name == "skirmish-start":
+            status = self.skirmish.start(self.install.game, body)
+            return {"skirmish": status, "message": "Local headless skirmish started."}
         if name == "launch":
             check_game(self.install.game)
             self.install.launch()
@@ -420,6 +438,12 @@ class LocalServer(ThreadingHTTPServer):
                 if self.connections == 0 and time.monotonic() - self.last_seen > idle_timeout_s:
                     return
 
+    def server_close(self):
+        try:
+            self.window.shutdown()
+        finally:
+            super().server_close()
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -511,6 +535,49 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"error": str(exc)}, HTTPStatus.UNPROCESSABLE_ENTITY)
         self.reply(200, "text/html; charset=utf-8", html_bytes, policy=REPLAY_THEATER_POLICY)
 
+    def replay_compare(self):
+        params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+
+        def _single_param(key, required=False):
+            values = params.get(key)
+            if not values:
+                if required:
+                    raise ValueError(f"Missing required query parameter: {key}.")
+                return None
+            if len(values) != 1:
+                raise ValueError(f"Duplicate query parameter: {key}.")
+            value = values[0].strip()
+            if required and not value:
+                raise ValueError(f"Missing required query parameter: {key}.")
+            return value or None
+
+        def _optional_seat(key):
+            raw = _single_param(key, required=False)
+            if raw is None:
+                return None
+            if not raw.isascii() or not raw.isdigit() or len(raw) > 4:
+                raise ValueError(f"Invalid {key} seat number.")
+            seat = int(raw)
+            if not 1 <= seat <= 1024:
+                raise ValueError(f"Invalid {key} seat number.")
+            return seat
+
+        try:
+            id_a = _single_param("a", required=True)
+            id_b = _single_param("b", required=True)
+            seat_a = _optional_seat("seatA")
+            seat_b = _optional_seat("seatB")
+            payload = self.server.window.compare_replays(id_a, id_b, seat_a=seat_a, seat_b=seat_b)
+        except ReplayTooLargeError as exc:
+            return self.json({"error": str(exc)}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        except (ReplayNotFoundError, ReplayPathError) as exc:
+            return self.json({"error": str(exc)}, 404)
+        except ReplayFormatError as exc:
+            return self.json({"error": str(exc)}, HTTPStatus.UNPROCESSABLE_ENTITY)
+        except ValueError as exc:
+            return self.json({"error": str(exc)}, 400)
+        return self.json(payload)
+
     def do_GET(self):
         # Strictly read-only attestation uses its own token and MUST NOT refresh browser idle state.
         raw_path = urlsplit(self.path).path
@@ -530,6 +597,13 @@ class Handler(BaseHTTPRequestHandler):
             if route == "api/replays":
                 try:
                     return self.json(self.server.window.replays_state())
+                except Exception as exc:
+                    return self.json({"error": str(exc)}, 500)
+            if route == "api/replays/compare":
+                return self.replay_compare()
+            if route == "api/skirmish":
+                try:
+                    return self.json(self.server.window.skirmish_state())
                 except Exception as exc:
                     return self.json({"error": str(exc)}, 500)
             if route == "api/live":
@@ -573,11 +647,20 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, UnicodeError) as exc:
                 return self.json({"error": str(exc)}, 400)
             window = self.server.window
+            if body.get("action") == "skirmish-cancel":
+                try:
+                    status = window.skirmish.cancel()
+                    msg = "Cancelling local skirmish…" if status["status"] == "cancelling" else "No local skirmish is running."
+                    return self.json({"skirmish": status, "message": msg})
+                except Exception as exc:
+                    return self.json({"error": str(exc)}, 400)
             if not window.lock.acquire(blocking=False):
                 return self.json({"error": "An operation is already running."}, HTTPStatus.CONFLICT)
             try:
                 result = window.action(body)
                 self.json(result)
+            except SkirmishBusyError as exc:
+                self.json({"error": str(exc)}, HTTPStatus.CONFLICT)
             except Exception as exc:
                 self.json({"error": str(exc)}, 400)
             finally:

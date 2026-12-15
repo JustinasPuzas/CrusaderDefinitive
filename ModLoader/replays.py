@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import threading
 
 from manager import is_reparse_point
@@ -28,6 +29,9 @@ CHUNK_BYTES = 64 * 1024
 TICKS_PER_SECOND = 40
 MAX_SAFE_NUMERIC_MAGNITUDE = 1e15
 MAX_JSON_INT_DIGITS = 32
+MAX_COMPARE_POINTS = 240
+MAX_COMPARE_TOTAL_BYTES = 2 * MAX_COMBINED_RENDER_BYTES
+COMPARE_METRICS = ("gold", "food", "population", "army", "recruits", "masonry")
 
 REPLAY_ID_RE = re.compile(r"^(?:match|rec)-(?:live|battles)-[0-9a-f]{16}$")
 _SCRIPT_OPEN_RE = re.compile(r"<script\b([^>]{0,512})>", re.IGNORECASE)
@@ -35,6 +39,9 @@ _ID_DATA_RE = re.compile(r"""\bid\s*=\s*(?:"data"|'data')""", re.IGNORECASE)
 _TYPE_JSON_RE = re.compile(r"""\btype\s*=\s*(?:"application/json"|'application/json')""", re.IGNORECASE)
 _SCRIPT_CLOSE_RE = re.compile(r"</script\s*>", re.IGNORECASE)
 _FILENAME_SEAT_RE = re.compile(r"_seat-(\d+)_([^_]+?)(?:_[0-9a-f]{32})?$", re.IGNORECASE)
+_HUD_EVENT_RE = re.compile(r"^Population (\d+)/(\d+), food (\d+), gold (-?\d+), army (\d+), popularity (\d+)$")
+_COMMIT_SUFFIX_RE = re.compile(r"(?:^|[_-])([0-9a-f]{7,12})$", re.IGNORECASE)
+_DATE_8DIGIT_RE = re.compile(r"^(?:19|20)\d{6}$")
 _SURROGATE_ESCAPE_RE = re.compile(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
 _SURROGATE_CHAR_RE = re.compile(r"[\ud800-\udfff]")
 
@@ -738,6 +745,7 @@ class _RenderTarget:
     is_combined: bool
     is_native: bool
     selectors: tuple  # tuple of _RecordSelector
+    title: str = ""
 
 
 def _summarize_record(rec, filename):
@@ -856,8 +864,8 @@ def _safe_json_for_script(payload):
         raise ReplayFormatError("Replay payload could not be serialized safely.") from exc
 
 
-def open_replays_folder(folder):
-    """Validate ancestry, create the live replays directory step-by-step without crossing links, and open it."""
+def ensure_trusted_replays_dir(folder):
+    """Validate ancestry, create the live replays directory step-by-step without crossing links, and return verified Path."""
     abs_target = Path(os.path.abspath(str(folder)))
     _check_ancestors_not_reparse(abs_target, require_all_dirs=False)
 
@@ -872,14 +880,883 @@ def open_replays_folder(folder):
     for directory in reversed(missing):
         directory.mkdir(exist_ok=True)
         if is_reparse_point(directory) or not directory.is_dir():
-            raise ReplayPathError("Refusing to open a linked replays folder.")
+            raise ReplayPathError("Refusing to use a linked replays folder.")
 
-    trusted = validate_trusted_root(abs_target)
+    return validate_trusted_root(abs_target)
+
+
+def open_replays_folder(folder):
+    """Validate ancestry, create the live replays directory step-by-step without crossing links, and open it."""
+    trusted = ensure_trusted_replays_dir(folder)
     if hasattr(os, "startfile"):
         os.startfile(str(trusted))
     else:
         raise ReplayError("Opening folders is only supported on Windows.")
     return trusted
+
+
+def publish_replay_html(source_path, live_dir, *, filename):
+    """Validate a staged Replay Theater HTML file and atomically publish it into live_dir."""
+    parts = _validate_relative_parts(filename, max_depth=1, require_replay_ext=True)
+    safe_name = parts[0]
+    if Path(safe_name).suffix.lower() != ".html":
+        raise ReplayPathError("Published replay filename must end with .html.")
+
+    src = Path(source_path)
+    raw_bytes, read_size, _, _ = _read_confined_bytes_and_stat(
+        src.parent,
+        src.name,
+        max_bytes=MAX_REPLAY_FILE_BYTES,
+        max_depth=1,
+        require_replay_ext=True,
+    )
+    if read_size == 0:
+        raise ReplayFormatError("Generated replay file is empty.")
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ReplayFormatError("Generated replay file is not valid UTF-8.") from exc
+    payload = extract_replay_payload(text, is_json_file=False)
+    extract_records(payload)
+
+    trusted_dir = ensure_trusted_replays_dir(live_dir)
+    final_path = trusted_dir / safe_name
+    if is_reparse_point(final_path):
+        raise ReplayPathError("Refusing to overwrite a linked replay file.")
+    root_norm = Path(_norm_path_key(trusted_dir))
+    if not _is_within(Path(_norm_path_key(final_path)), root_norm):
+        raise ReplayPathError("Published replay path escapes the allowed folder.")
+
+    pending_path = trusted_dir / f"{safe_name}.{secrets.token_hex(8)}.pending"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(pending_path), flags, 0o600)
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(raw_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if is_reparse_point(final_path):
+            raise ReplayPathError("Refusing to overwrite a linked replay file.")
+        os.replace(pending_path, final_path)
+    finally:
+        try:
+            if pending_path.exists():
+                pending_path.unlink()
+        except OSError:
+            pass
+    return final_path, read_size
+
+
+def _downsample_series(points, max_points=MAX_COMPARE_POINTS):
+    """Downsample sorted [tick, value] pairs while preserving endpoints and bucket min/max peaks."""
+    if not points:
+        return []
+    # Deduplicate same-tick points keeping the latest observation at each tick.
+    ordered = []
+    for tick, val in sorted(points, key=lambda row: row[0]):
+        if ordered and ordered[-1][0] == tick:
+            ordered[-1] = [tick, val]
+        else:
+            ordered.append([tick, val])
+    if len(ordered) <= max_points:
+        return ordered
+    first = ordered[0]
+    last = ordered[-1]
+    interior = ordered[1:-1]
+    bucket_count = max(1, (max_points - 2) // 2)
+    step = len(interior) / float(bucket_count)
+    reduced = [first]
+    for idx in range(bucket_count):
+        start = int(idx * step)
+        end = int((idx + 1) * step) if idx + 1 < bucket_count else len(interior)
+        if start >= end:
+            continue
+        bucket = interior[start:end]
+        min_i = 0
+        max_i = 0
+        for pos, item in enumerate(bucket):
+            if item[1] < bucket[min_i][1]:
+                min_i = pos
+            if item[1] > bucket[max_i][1]:
+                max_i = pos
+        if min_i == max_i:
+            reduced.append(bucket[min_i])
+        elif min_i < max_i:
+            reduced.append(bucket[min_i])
+            reduced.append(bucket[max_i])
+        else:
+            reduced.append(bucket[max_i])
+            reduced.append(bucket[min_i])
+    if reduced[-1][0] != last[0] or reduced[-1][1] != last[1]:
+        reduced.append(last)
+    return reduced
+
+
+def _series_stats(raw_points):
+    if not raw_points:
+        return None, None, None
+    peak_tick, peak_val = raw_points[0]
+    for tick, val in raw_points[1:]:
+        if val > peak_val:
+            peak_val = val
+            peak_tick = tick
+    final_val = raw_points[-1][1]
+    return peak_val, peak_tick, final_val
+
+
+def _clean_short_str(value, max_len=64):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > max_len:
+        return None
+    return cleaned
+
+
+def _extract_commit_metadata(records, filename):
+    explicit_build = None
+    for rec in records:
+        for field in ("commit", "gitCommit", "revision"):
+            val = _clean_short_str(rec.get(field), 64)
+            if val:
+                return val, _clean_short_str(rec.get("build"), 64)
+        if explicit_build is None:
+            explicit_build = _clean_short_str(rec.get("build"), 64)
+    if filename:
+        stem = Path(filename).stem
+        # Strip a 32-hex matchId suffix if present before looking for short commit tags.
+        trimmed = re.sub(r"_[0-9a-f]{32}$", "", stem, flags=re.IGNORECASE)
+        match = _COMMIT_SUFFIX_RE.search(trimmed)
+        if match:
+            candidate = match.group(1)
+            if not _DATE_8DIGIT_RE.fullmatch(candidate):
+                return candidate, explicit_build
+    return explicit_build, explicit_build
+
+
+def _extract_comparison_side(replay_id, target, selected_records, file_meta, *, requested_seat=None):
+    """Extract normalized headline metrics and downsampled curves for one replay side."""
+    ordered_records = sorted(selected_records, key=_source_seat)
+    is_native = all(_is_native_record(rec) for rec in ordered_records)
+    is_combined = target.is_combined and len(ordered_records) > 1
+    first_rec = ordered_records[0]
+
+    def clock(rec, tick):
+        if not _is_finite_number(tick):
+            return None
+        return _as_native(rec, tick) if is_native else tick
+
+    def frame_tick(rec, frame):
+        if is_native and _is_finite_number(frame.get("nativeTick")):
+            return frame["nativeTick"]
+        raw = frame.get("tick")
+        return clock(rec, raw) if _is_finite_number(raw) else None
+
+    # Merge scoreboard & participant metadata across selected recordings.
+    people = {}
+    score_map = {}
+    seat_outcomes = {}
+    recorded_seats = []
+    for rec, sel in zip(ordered_records, sorted(target.selectors, key=lambda s: s.seat)):
+        seat = _source_seat(rec)
+        if seat not in recorded_seats:
+            recorded_seats.append(seat)
+        raw_out = rec.get("outcome")
+        out_str = raw_out.strip() if isinstance(raw_out, str) and raw_out.strip() else None
+        if is_native and out_str:
+            seat_outcomes[seat] = out_str
+            people.setdefault(seat, f"Seat {seat}")
+        scores = rec.get("scores")
+        if isinstance(scores, list):
+            for entry in scores:
+                if not isinstance(entry, dict):
+                    continue
+                p_seat = entry.get("seat")
+                if not (isinstance(p_seat, int) and not isinstance(p_seat, bool) and 0 < p_seat <= 1024):
+                    continue
+                raw_name = entry.get("name")
+                p_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f"Seat {p_seat}"
+                raw_elim = entry.get("eliminationTick")
+                elim_tick = _safe_int(clock(rec, raw_elim), 0) if _is_finite_number(raw_elim) and raw_elim > 0 else 0
+                raw_recruits = entry.get("recruits")
+                raw_lost = entry.get("buildingsLost")
+                raw_p_out = entry.get("outcome")
+                p_out = raw_p_out.strip() if isinstance(raw_p_out, str) and raw_p_out.strip() else None
+                existing = score_map.get(p_seat)
+                if existing is None or p_seat == seat:
+                    score_map[p_seat] = {
+                        "seat": p_seat,
+                        "name": p_name,
+                        "winner": entry.get("winner") in (1, True),
+                        "eliminationTick": elim_tick,
+                        "recruits": _safe_int(raw_recruits, None) if _is_finite_number(raw_recruits) else None,
+                        "buildingsLost": _safe_int(raw_lost, None) if _is_finite_number(raw_lost) else None,
+                        "outcome": p_out,
+                    }
+                if p_name and (p_seat not in people or p_seat == seat or re.fullmatch(r"Seat \d+", people[p_seat])):
+                    people[p_seat] = p_name
+        if seat not in people or re.fullmatch(r"Seat \d+", people[seat]):
+            hint_seat, hint_lord = _filename_seat_hint(Path(sel.relative_path).name)
+            if hint_lord and (hint_seat is None or hint_seat == seat):
+                people[seat] = hint_lord
+            else:
+                people[seat] = f"Seat {seat}"
+
+    available_seat_ids = sorted(set(recorded_seats) | set(people.keys()))
+    if not available_seat_ids:
+        available_seat_ids = [_source_seat(first_rec)]
+
+    if requested_seat is not None:
+        if requested_seat not in available_seat_ids:
+            raise ValueError(f"Seat {requested_seat} is not present in replay {replay_id}.")
+        target_seat = requested_seat
+    else:
+        target_seat = recorded_seats[0]
+
+    seat_rec = next((r for r in ordered_records if _source_seat(r) == target_seat), first_rec)
+    seat_is_recorded = target_seat in recorded_seats
+
+    # Timeline bounds across selected records.
+    tick_bounds = [_record_ticks(rec, is_native) for rec in ordered_records]
+    first_tick = min(b[0] for b in tick_bounds)
+    last_tick = max(b[1] for b in tick_bounds)
+
+    # Identify world publisher record(s) (aligned with replay.html prepareReplay).
+    world_seat = next(
+        (r.get("battlefieldSeat") for r in ordered_records if isinstance(r.get("battlefieldSeat"), int) and not isinstance(r.get("battlefieldSeat"), bool)),
+        None,
+    )
+    world_records = [r for r in ordered_records if _source_seat(r) == world_seat] if (is_native and world_seat is not None) else ordered_records
+    if not world_records:
+        world_records = ordered_records
+    world_rec = next(
+        (
+            r for r in world_records
+            if isinstance(r.get("tactical"), dict)
+            and isinstance(r["tactical"].get("chunks"), list)
+            and r["tactical"]["chunks"]
+        ),
+        world_records[0],
+    )
+
+    # 1. Economy series: Gold, Food, Population + production counters + optional explicit recruits.
+    gold_map = {}
+    food_map = {}
+    pop_map = {}
+    explicit_recruits_map = {}
+    counters_latest = {}
+    eco_source = None
+
+    # First read private economy.samples for target_seat across records.
+    has_v3_eco = False
+    for rec in ordered_records:
+        eco = rec.get("economy")
+        if not isinstance(eco, dict):
+            continue
+        samples = eco.get("samples")
+        if isinstance(samples, list):
+            for sample in samples:
+                if not isinstance(sample, dict) or sample.get("seat") != target_seat:
+                    continue
+                t = sample.get("tick")
+                if not _is_finite_number(t):
+                    continue
+                ti = _safe_int(t, None)
+                if ti is None or ti < 0:
+                    continue
+                has_v3_eco = True
+                if _is_finite_number(sample.get("gold")):
+                    gold_map[ti] = _safe_int(sample["gold"])
+                if _is_finite_number(sample.get("food")):
+                    food_map[ti] = _safe_int(sample["food"])
+                if _is_finite_number(sample.get("population")):
+                    pop_map[ti] = _safe_int(sample["population"])
+                if _is_finite_number(sample.get("recruits")):
+                    explicit_recruits_map[ti] = _safe_int(sample["recruits"])
+                counters = sample.get("counters")
+                if isinstance(counters, dict):
+                    for ckey in ("stoneProduced", "ironProduced", "foodProduced", "woodProduced"):
+                        if _is_finite_number(counters.get(ckey)):
+                            prev_t, _ = counters_latest.get(ckey, (-1, 0))
+                            if ti >= prev_t:
+                                counters_latest[ckey] = (ti, _safe_int(counters[ckey]))
+        public_samples = eco.get("publicSamples")
+        if isinstance(public_samples, list):
+            for sample in public_samples:
+                if not isinstance(sample, dict) or sample.get("seat") != target_seat:
+                    continue
+                t = sample.get("tick")
+                if not _is_finite_number(t):
+                    continue
+                ti = _safe_int(t, None)
+                if ti is None or ti < 0:
+                    continue
+                counters = sample.get("counters")
+                if isinstance(counters, dict):
+                    for ckey in ("stoneProduced", "ironProduced", "foodProduced", "woodProduced"):
+                        if _is_finite_number(counters.get(ckey)):
+                            prev_t, _ = counters_latest.get(ckey, (-1, 0))
+                            if ti >= prev_t:
+                                counters_latest[ckey] = (ti, _safe_int(counters[ckey]))
+
+    if has_v3_eco:
+        eco_source = "economy.samples"
+    elif seat_is_recorded:
+        # Legacy/non-economy fallback: frames, reviews, and HUD log events.
+        if not is_native and isinstance(seat_rec.get("events"), list):
+            for ev in seat_rec["events"]:
+                if not isinstance(ev, dict):
+                    continue
+                msg = ev.get("message")
+                t = ev.get("tick")
+                if not isinstance(msg, str) or not _is_finite_number(t):
+                    continue
+                m = _HUD_EVENT_RE.match(msg)
+                if not m:
+                    continue
+                ti = _safe_int(t, None)
+                if ti is None or ti < 0:
+                    continue
+                pop_map[ti] = int(m.group(1))
+                food_map[ti] = int(m.group(3))
+                gold_map[ti] = int(m.group(4))
+                eco_source = eco_source or "events"
+        frames_list = seat_rec.get("frames") if isinstance(seat_rec.get("frames"), list) else []
+        for frame in frames_list:
+            if not isinstance(frame, dict):
+                continue
+            t = frame_tick(seat_rec, frame)
+            if not _is_finite_number(t):
+                continue
+            ti = _safe_int(t, None)
+            if ti is None or ti < 0:
+                continue
+            if _is_finite_number(frame.get("gold")):
+                gold_map[ti] = _safe_int(frame["gold"])
+                eco_source = "frames"
+            if _is_finite_number(frame.get("food")):
+                food_map[ti] = _safe_int(frame["food"])
+                eco_source = eco_source or "frames"
+            if _is_finite_number(frame.get("population")):
+                pop_map[ti] = _safe_int(frame["population"])
+                eco_source = eco_source or "frames"
+            if _is_finite_number(frame.get("recruits")):
+                explicit_recruits_map[ti] = _safe_int(frame["recruits"])
+        reviews_list = seat_rec.get("reviews") if isinstance(seat_rec.get("reviews"), list) else []
+        for review in reviews_list:
+            if not isinstance(review, dict):
+                continue
+            r_seat = review.get("seat")
+            if r_seat is not None and r_seat != target_seat:
+                continue
+            t = clock(seat_rec, review.get("tick"))
+            if not _is_finite_number(t):
+                continue
+            ti = _safe_int(t, None)
+            if ti is None or ti < 0:
+                continue
+            if _is_finite_number(review.get("gold")) and ti not in gold_map:
+                gold_map[ti] = _safe_int(review["gold"])
+                eco_source = eco_source or "reviews"
+            if _is_finite_number(review.get("food")) and ti not in food_map:
+                food_map[ti] = _safe_int(review["food"])
+                eco_source = eco_source or "reviews"
+            if _is_finite_number(review.get("population")) and ti not in pop_map:
+                pop_map[ti] = _safe_int(review["population"])
+                eco_source = eco_source or "reviews"
+
+    # 2. Army Size & Recruits series from tactical chunks + world frames + fallback reviews/events.
+    army_map = {}
+    first_seen_serial_tick = {}
+    army_source = None
+
+    def _record_serial_tick(serial, tick_val):
+        prev_t = first_seen_serial_tick.get(serial)
+        if prev_t is None or tick_val < prev_t:
+            first_seen_serial_tick[serial] = tick_val
+
+    tactical = world_rec.get("tactical") if isinstance(world_rec.get("tactical"), dict) else None
+    tactical_chunks = tactical.get("chunks") if isinstance(tactical, dict) and isinstance(tactical.get("chunks"), list) else []
+    if tactical_chunks:
+        army_source = "tactical"
+        sorted_chunks = sorted(
+            (c for c in tactical_chunks if isinstance(c, dict) and _is_finite_number(c.get("tick"))),
+            key=lambda c: c["tick"],
+        )
+        for chunk in sorted_chunks:
+            ct = _safe_int(chunk["tick"], None)
+            if ct is None or ct < 0:
+                continue
+            active_units = {}
+            target_alive = 0
+            units = chunk.get("units") if isinstance(chunk.get("units"), list) else []
+            for row in units:
+                if not isinstance(row, list) or len(row) < 2:
+                    continue
+                u_seat = row[0]
+                u_type = row[1]
+                is_target = u_seat == target_seat and u_type != 55
+                if len(row) >= 5 and _is_finite_number(row[4]):
+                    serial = _safe_int(row[4])
+                    prev = active_units.get(serial)
+                    if prev is True:
+                        target_alive -= 1
+                    active_units[serial] = is_target
+                    if is_target:
+                        target_alive += 1
+                        _record_serial_tick(serial, ct)
+                elif is_target:
+                    target_alive += 1
+            army_map[ct] = target_alive
+
+            deltas = chunk.get("samples") if isinstance(chunk.get("samples"), list) else []
+            for delta in deltas:
+                if not isinstance(delta, dict) or not _is_finite_number(delta.get("tick")):
+                    continue
+                dt = _safe_int(delta["tick"], None)
+                if dt is None or dt < 0:
+                    continue
+                removed = delta.get("removed")
+                if isinstance(removed, list):
+                    for raw_id in removed:
+                        if _is_finite_number(raw_id):
+                            prev = active_units.pop(_safe_int(raw_id), None)
+                            if prev is True:
+                                target_alive -= 1
+                upsert = delta.get("upsert")
+                if isinstance(upsert, list):
+                    for row in upsert:
+                        if not isinstance(row, list) or len(row) < 5 or not _is_finite_number(row[4]):
+                            continue
+                        serial = _safe_int(row[4])
+                        is_target = row[0] == target_seat and row[1] != 55
+                        prev = active_units.get(serial)
+                        if prev is True:
+                            target_alive -= 1
+                        active_units[serial] = is_target
+                        if is_target:
+                            target_alive += 1
+                            _record_serial_tick(serial, dt)
+                army_map[dt] = max(0, target_alive)
+
+    # Merge frame troop censuses (primary for legacy replays, supplement for gaps in native).
+    for rec in world_records:
+        frames_list = rec.get("frames") if isinstance(rec.get("frames"), list) else []
+        for frame in frames_list:
+            if not isinstance(frame, dict) or frame.get("worldRecorded") is False:
+                continue
+            troops = frame.get("troops")
+            if not isinstance(troops, list):
+                continue
+            t = frame_tick(rec, frame)
+            if not _is_finite_number(t):
+                continue
+            ti = _safe_int(t, None)
+            if ti is None or ti < 0:
+                continue
+            count = 0
+            for row in troops:
+                if not isinstance(row, list) or len(row) < 2:
+                    continue
+                if row[0] == target_seat and row[1] != 55:
+                    count += 1
+                    if len(row) >= 5 and _is_finite_number(row[4]):
+                        _record_serial_tick(_safe_int(row[4]), ti)
+            if ti not in army_map:
+                army_map[ti] = count
+                army_source = army_source or "frames"
+
+    if not army_map and seat_is_recorded:
+        reviews_list = seat_rec.get("reviews") if isinstance(seat_rec.get("reviews"), list) else []
+        for review in reviews_list:
+            if not isinstance(review, dict):
+                continue
+            r_seat = review.get("seat")
+            if r_seat is not None and r_seat != target_seat:
+                continue
+            t = clock(seat_rec, review.get("tick"))
+            if not _is_finite_number(t):
+                continue
+            ti = _safe_int(t, None)
+            if ti is None or ti < 0:
+                continue
+            if _is_finite_number(review.get("fieldArmy")) or _is_finite_number(review.get("keepGuard")):
+                army_map[ti] = _safe_int(review.get("fieldArmy"), 0) + _safe_int(review.get("keepGuard"), 0)
+                army_source = "reviews"
+        if not army_map and not is_native and isinstance(seat_rec.get("events"), list):
+            for ev in seat_rec["events"]:
+                if not isinstance(ev, dict):
+                    continue
+                msg = ev.get("message")
+                t = ev.get("tick")
+                if isinstance(msg, str) and _is_finite_number(t):
+                    m = _HUD_EVENT_RE.match(msg)
+                    if m:
+                        ti = _safe_int(t, None)
+                        if ti is not None and ti >= 0:
+                            army_map[ti] = int(m.group(5))
+                            army_source = "events"
+
+    raw_army = sorted([t, v] for t, v in army_map.items())
+
+    # Recruits curve priority: explicit recorded -> monotonic cumulative unique serials -> cumulative positive army increases.
+    recruits_source = None
+    if explicit_recruits_map:
+        raw_recruits = sorted([t, v] for t, v in explicit_recruits_map.items())
+        recruits_source = "recorded"
+    elif first_seen_serial_tick:
+        tick_counts = {}
+        for seen_t in first_seen_serial_tick.values():
+            tick_counts[seen_t] = tick_counts.get(seen_t, 0) + 1
+        raw_recruits = []
+        cum = 0
+        for seen_t in sorted(tick_counts):
+            cum += tick_counts[seen_t]
+            raw_recruits.append([seen_t, cum])
+        if raw_recruits[0][0] > first_tick:
+            raw_recruits.insert(0, [first_tick, 0])
+        if raw_recruits[-1][0] < last_tick:
+            raw_recruits.append([last_tick, raw_recruits[-1][1]])
+        recruits_source = "observed_units"
+    elif raw_army:
+        raw_recruits = []
+        cum = 0
+        prev_val = 0
+        for t, val in raw_army:
+            if val > prev_val:
+                cum += val - prev_val
+            prev_val = val
+            raw_recruits.append([t, cum])
+        recruits_source = "army_increases"
+    else:
+        raw_recruits = []
+
+    # 3. Masonry curve: standing masonry tiles owned by target_seat over time.
+    masonry_events = []
+    seen_masonry_keys = set()
+    for rec in ordered_records:
+        changes = rec.get("masonryChanges")
+        if isinstance(changes, list):
+            for row in changes:
+                if not isinstance(row, list) or len(row) < 5:
+                    continue
+                t = clock(rec, row[0])
+                if not (_is_finite_number(t) and _is_finite_number(row[1]) and _is_finite_number(row[2])
+                        and _is_finite_number(row[3]) and _is_finite_number(row[4])):
+                    continue
+                ti = _safe_int(t, None)
+                if ti is None or ti < 0:
+                    continue
+                item = (ti, _safe_int(row[1]), _safe_int(row[2]), _safe_int(row[3]), _safe_int(row[4]))
+                if item not in seen_masonry_keys:
+                    seen_masonry_keys.add(item)
+                    masonry_events.append(item)
+
+    raw_masonry = []
+    masonry_source = None
+    if masonry_events:
+        masonry_source = "masonryChanges"
+        masonry_events.sort(key=lambda r: r[0])
+        tiles = {}
+        target_count = 0
+        idx = 0
+        total_ev = len(masonry_events)
+        while idx < total_ev:
+            cur_tick = masonry_events[idx][0]
+            while idx < total_ev and masonry_events[idx][0] == cur_tick:
+                _, owner, kind, x, y = masonry_events[idx]
+                coord = (x, y)
+                prev_owner = tiles.get(coord)
+                if kind == 0:
+                    if prev_owner is not None and (owner == 0 or prev_owner == owner):
+                        tiles.pop(coord, None)
+                        if prev_owner == target_seat:
+                            target_count -= 1
+                else:
+                    if prev_owner == target_seat:
+                        target_count -= 1
+                    tiles[coord] = owner
+                    if owner == target_seat:
+                        target_count += 1
+                idx += 1
+            if not raw_masonry or raw_masonry[-1][1] != target_count:
+                raw_masonry.append([cur_tick, target_count])
+        if raw_masonry:
+            if raw_masonry[0][0] > first_tick:
+                raw_masonry.insert(0, [first_tick, 0])
+            if raw_masonry[-1][0] < last_tick:
+                raw_masonry.append([last_tick, raw_masonry[-1][1]])
+    else:
+        # Fallback 1: constructionChanges with kind < 0 (walls/stairs/moat).
+        con_masonry = []
+        seen_con = set()
+        for rec in ordered_records:
+            con = rec.get("constructionChanges")
+            if isinstance(con, list):
+                for row in con:
+                    if not isinstance(row, list) or len(row) < 6:
+                        continue
+                    what = row[2]
+                    if what not in ("built", "lost"):
+                        continue
+                    t = clock(rec, row[0])
+                    if not (_is_finite_number(t) and _is_finite_number(row[1]) and _is_finite_number(row[3])
+                            and _is_finite_number(row[4]) and _is_finite_number(row[5])):
+                        continue
+                    kind = _safe_int(row[3])
+                    owner = _safe_int(row[1])
+                    if kind >= 0 or owner != target_seat:
+                        continue
+                    ti = _safe_int(t, None)
+                    if ti is None or ti < 0:
+                        continue
+                    key = (ti, owner, what, kind, _safe_int(row[4]), _safe_int(row[5]))
+                    if key not in seen_con:
+                        seen_con.add(key)
+                        con_masonry.append(key)
+        if con_masonry:
+            masonry_source = "constructionChanges"
+            con_masonry.sort(key=lambda r: r[0])
+            standing_sites = set()
+            idx = 0
+            while idx < len(con_masonry):
+                cur_tick = con_masonry[idx][0]
+                while idx < len(con_masonry) and con_masonry[idx][0] == cur_tick:
+                    _, _, what, kind, x, y = con_masonry[idx]
+                    site = (kind, x, y)
+                    if what == "built":
+                        standing_sites.add(site)
+                    else:
+                        standing_sites.discard(site)
+                    idx += 1
+                cnt = len(standing_sites)
+                if not raw_masonry or raw_masonry[-1][1] != cnt:
+                    raw_masonry.append([cur_tick, cnt])
+            if raw_masonry:
+                if raw_masonry[0][0] > first_tick:
+                    raw_masonry.insert(0, [first_tick, 0])
+                if raw_masonry[-1][0] < last_tick:
+                    raw_masonry.append([last_tick, raw_masonry[-1][1]])
+        elif seat_is_recorded:
+            # Fallback 2: reviews widenedWallTiles + dugMoatTiles.
+            review_masonry = {}
+            reviews_list = seat_rec.get("reviews") if isinstance(seat_rec.get("reviews"), list) else []
+            for review in reviews_list:
+                if not isinstance(review, dict):
+                    continue
+                r_seat = review.get("seat")
+                if r_seat is not None and r_seat != target_seat:
+                    continue
+                if not (_is_finite_number(review.get("widenedWallTiles")) or _is_finite_number(review.get("dugMoatTiles"))):
+                    continue
+                t = clock(seat_rec, review.get("tick"))
+                if not _is_finite_number(t):
+                    continue
+                ti = _safe_int(t, None)
+                if ti is not None and ti >= 0:
+                    review_masonry[ti] = _safe_int(review.get("widenedWallTiles"), 0) + _safe_int(review.get("dugMoatTiles"), 0)
+            if review_masonry:
+                raw_masonry = sorted([t, v] for t, v in review_masonry.items())
+                masonry_source = "reviews"
+
+    raw_gold = sorted([t, v] for t, v in gold_map.items())
+    raw_food = sorted([t, v] for t, v in food_map.items())
+    raw_pop = sorted([t, v] for t, v in pop_map.items())
+
+    raw_series = {
+        "gold": raw_gold,
+        "food": raw_food,
+        "population": raw_pop,
+        "army": raw_army,
+        "recruits": raw_recruits,
+        "masonry": raw_masonry,
+    }
+    series_sources = {
+        "gold": eco_source,
+        "food": eco_source,
+        "population": eco_source,
+        "army": army_source,
+        "recruits": recruits_source,
+        "masonry": masonry_source,
+    }
+
+    series_out = {}
+    series_meta = {}
+    for key in COMPARE_METRICS:
+        raw_pts = raw_series[key]
+        peak_val, peak_tick, final_val = _series_stats(raw_pts)
+        series_out[key] = _downsample_series(raw_pts)
+        series_meta[key] = {
+            "available": bool(raw_pts),
+            "source": series_sources[key],
+            "pointCount": len(raw_pts),
+            "peak": peak_val,
+            "peakTick": peak_tick,
+            "final": final_val,
+        }
+
+    # Headline summary metrics (prefer authoritative match summary fields, fall back cleanly to curves).
+    seat_score = score_map.get(target_seat, {})
+    lords_list = []
+    for p_seat in available_seat_ids:
+        info = score_map.get(p_seat, {})
+        p_out = seat_outcomes.get(p_seat) or info.get("outcome")
+        lords_list.append({
+            "seat": p_seat,
+            "name": people.get(p_seat, f"Seat {p_seat}"),
+            "recorded": p_seat in recorded_seats,
+            "winner": bool(info.get("winner")) or p_out == "Frontier lord victorious",
+            "eliminated": bool(info.get("eliminationTick")) or p_out == "Frontier lord eliminated",
+            "outcome": p_out,
+        })
+
+    if is_combined:
+        overall_outcome = _merged_outcome(lords_list, [r.get("outcome") if isinstance(r.get("outcome"), str) else None for r in ordered_records])
+        subject_outcome = seat_outcomes.get(target_seat) or seat_score.get("outcome") or overall_outcome
+    else:
+        raw_out = seat_rec.get("outcome")
+        winners = [p["name"] for p in lords_list if p["winner"]]
+        if winners and is_native:
+            overall_outcome = "Won by " + ", ".join(winners)
+        else:
+            overall_outcome = (raw_out.strip() if isinstance(raw_out, str) and raw_out.strip() else None) or (
+                "Won by " + ", ".join(winners) if winners else "Outcome unrecorded"
+            )
+        subject_outcome = seat_outcomes.get(target_seat) or seat_score.get("outcome") or overall_outcome
+
+    elim_tick = seat_score.get("eliminationTick") or 0
+    survival_tick = elim_tick if elim_tick > 0 else _display_ticks(first_tick, last_tick)
+    duration_seconds = _duration_seconds(first_tick, survival_tick if elim_tick > 0 else last_tick)
+
+    # Peak Army: honor higher of series peak and authoritative peakArmy when matching recordingSeat.
+    peak_army = series_meta["army"]["peak"]
+    if target_seat == _source_seat(seat_rec) and _is_finite_number(seat_rec.get("peakArmy")):
+        rec_peak = _safe_int(seat_rec["peakArmy"])
+        if peak_army is None or rec_peak > peak_army:
+            peak_army = rec_peak
+
+    # Authoritative Recruits.
+    recruits_total = seat_score.get("recruits")
+    if recruits_total is None and seat_is_recorded:
+        if target_seat == 1 and _is_finite_number(seat_rec.get("captainRecruited")):
+            recruits_total = _safe_int(seat_rec["captainRecruited"])
+        elif target_seat == 2 and _is_finite_number(seat_rec.get("wardenRecruited")):
+            recruits_total = _safe_int(seat_rec["wardenRecruited"])
+    if recruits_total is None:
+        recruits_total = series_meta["recruits"]["final"]
+
+    # Authoritative Buildings Lost.
+    buildings_lost = seat_score.get("buildingsLost")
+    if buildings_lost is None and seat_is_recorded:
+        if target_seat == 1 and _is_finite_number(seat_rec.get("captainBuildingsLost")):
+            buildings_lost = _safe_int(seat_rec["captainBuildingsLost"])
+        elif target_seat == 2 and _is_finite_number(seat_rec.get("wardenBuildingsLost")):
+            buildings_lost = _safe_int(seat_rec["wardenBuildingsLost"])
+    if buildings_lost is None:
+        lost_sites = set()
+        has_con = False
+        for rec in ordered_records:
+            con = rec.get("constructionChanges")
+            if isinstance(con, list) and con:
+                has_con = True
+                for row in con:
+                    if (isinstance(row, list) and len(row) >= 6 and row[2] == "lost"
+                            and _is_finite_number(row[0]) and _is_finite_number(row[1])
+                            and _is_finite_number(row[3]) and _is_finite_number(row[4]) and _is_finite_number(row[5])):
+                        if _safe_int(row[1]) == target_seat and _safe_int(row[3]) > 0:
+                            lost_sites.add((_safe_int(clock(rec, row[0]), 0), _safe_int(row[3]), _safe_int(row[4]), _safe_int(row[5])))
+        if has_con:
+            buildings_lost = len(lost_sites)
+
+    def _production_total(counter_key, top_key=None):
+        if counter_key in counters_latest:
+            return counters_latest[counter_key][1]
+        if top_key and target_seat == _source_seat(seat_rec) and _is_finite_number(seat_rec.get(top_key)):
+            return _safe_int(seat_rec[top_key])
+        return None
+
+    stone_produced = _production_total("stoneProduced", "stoneProduced")
+    iron_produced = _production_total("ironProduced", "ironProduced")
+    food_produced = _production_total("foodProduced", "foodProduced")
+    wood_produced = _production_total("woodProduced", "woodProduced")
+
+    first_sel = target.selectors[0]
+    primary_filename = Path(first_sel.relative_path).name
+    commit_str, build_str = _extract_commit_metadata(ordered_records, primary_filename)
+    seed_val = next((_safe_int(r.get("seed")) for r in ordered_records if _is_finite_number(r.get("seed"))), None)
+    peace_val = next((_safe_int(r.get("peaceMinutes")) for r in ordered_records if _is_finite_number(r.get("peaceMinutes"))), None)
+    gold_start = next((_safe_int(r.get("goldPerSeat")) for r in ordered_records if _is_finite_number(r.get("goldPerSeat"))), None)
+    raw_map = _raw_map_name(first_rec)
+    map_display = raw_map.strip() if raw_map else "Unknown map"
+    title = target.title or (Path(first_sel.relative_path).stem if first_sel.root_key == "battles" else map_display)
+    latest_mtime = max((meta[1] for meta in file_meta.values()), default=0.0)
+
+    return {
+        "id": replay_id,
+        "watchUrl": "replays/" + replay_id,
+        "source": first_sel.root_key,
+        "sourceLabel": "Live match" if first_sel.root_key == "live" else "Skirmish battle",
+        "title": title,
+        "filename": primary_filename,
+        "map": map_display,
+        "seed": seed_val,
+        "commit": commit_str,
+        "build": build_str,
+        "matchId": _raw_match_id(first_rec),
+        "peaceMinutes": peace_val,
+        "goldPerSeat": gold_start,
+        "recordedAt": _iso_utc(latest_mtime) if latest_mtime else "",
+        "isCombined": is_combined,
+        "isLegacy": not is_native,
+        "seat": target_seat,
+        "lord": people.get(target_seat, f"Seat {target_seat}"),
+        "opponents": [p["name"] for p in lords_list if p["seat"] != target_seat],
+        "availableSeats": [
+            {"seat": p["seat"], "name": p["name"], "recorded": p["recorded"]}
+            for p in lords_list
+        ],
+        "summary": {
+            "outcome": subject_outcome,
+            "outcomeTone": _outcome_tone(subject_outcome),
+            "overallOutcome": overall_outcome,
+            "eliminated": bool(elim_tick > 0 or seat_score.get("outcome") == "Frontier lord eliminated" or "defeated" in subject_outcome.lower() or "eliminated" in subject_outcome.lower()),
+            "survivalTick": survival_tick,
+            "durationSeconds": duration_seconds,
+            "firstTick": first_tick,
+            "lastTick": last_tick,
+            "peakArmy": peak_army,
+            "finalArmy": series_meta["army"]["final"],
+            "recruits": recruits_total,
+            "buildingsLost": buildings_lost,
+            "stoneProduced": stone_produced,
+            "ironProduced": iron_produced,
+            "foodProduced": food_produced,
+            "woodProduced": wood_produced,
+            "peakGold": series_meta["gold"]["peak"],
+            "finalGold": series_meta["gold"]["final"],
+            "peakFood": series_meta["food"]["peak"],
+            "finalFood": series_meta["food"]["final"],
+            "peakPopulation": series_meta["population"]["peak"],
+            "finalPopulation": series_meta["population"]["final"],
+            "peakMasonry": series_meta["masonry"]["peak"],
+            "finalMasonry": series_meta["masonry"]["final"],
+        },
+        "series": series_out,
+        "seriesMeta": series_meta,
+    }
+
+
+def _compute_metric_delta(val_a, val_b):
+    if val_a is None or val_b is None:
+        return {"a": val_a, "b": val_b, "delta": None, "pct": None}
+    delta = val_b - val_a
+    pct = round((delta / float(val_a)) * 100.0, 1) if val_a != 0 else None
+    return {"a": val_a, "b": val_b, "delta": delta, "pct": pct}
 
 
 class ReplayLibrary:
@@ -1085,6 +1962,7 @@ class ReplayLibrary:
                 is_combined=False,
                 is_native=item.summary.is_native,
                 selectors=(sel,),
+                title=title if not is_combined else f"{title} · {people.get(item.summary.seat, item.summary.lord_name)}",
             )
             s_ticks = _display_ticks(item.summary.first_tick, item.summary.last_tick)
             seat_entries.append({
@@ -1110,6 +1988,7 @@ class ReplayLibrary:
                 is_combined=True,
                 is_native=is_native,
                 selectors=tuple(selectors),
+                title=title,
             )
             primary_id = match_token
         else:
@@ -1323,8 +2202,8 @@ class ReplayLibrary:
             raise ReplayFormatError("Replay Theater template has an invalid match data slot.")
         return template
 
-    def render_replay(self, replay_id):
-        """Render any discovered single, legacy, or combined replay into the latest replay.html."""
+    def _load_target_records(self, replay_id):
+        """Safely resolve, read, and validate all records for a discovered replay ID."""
         if not isinstance(replay_id, str) or not REPLAY_ID_RE.fullmatch(replay_id):
             raise ReplayNotFoundError("Unknown replay.")
         with self._lock:
@@ -1337,6 +2216,7 @@ class ReplayLibrary:
             raise ReplayNotFoundError("Replay not found.")
 
         loaded_files = {}
+        file_meta = {}
         cumulative_bytes = 0
         selected_records = []
 
@@ -1345,7 +2225,7 @@ class ReplayLibrary:
             if cache_key not in loaded_files:
                 root_dir = self._root_for(selector.root_key)
                 max_depth = MAX_SCAN_DEPTH if selector.root_key == "live" else 1
-                raw_bytes, read_size, _, _ = _read_confined_bytes_and_stat(
+                raw_bytes, read_size, handle_mtime, _ = _read_confined_bytes_and_stat(
                     root_dir,
                     selector.relative_path,
                     max_bytes=MAX_REPLAY_FILE_BYTES,
@@ -1364,6 +2244,7 @@ class ReplayLibrary:
                 )
                 records, _ = extract_records(payload)
                 loaded_files[cache_key] = records
+                file_meta[cache_key] = (read_size, handle_mtime)
             records = loaded_files[cache_key]
             # Resolve by verified recording identity on the opened snapshot (never by stale array index).
             try:
@@ -1403,6 +2284,14 @@ class ReplayLibrary:
                 if seat in seen_seats:
                     raise ReplayFormatError("Duplicate seat in combined replay.")
                 seen_seats.add(seat)
+
+        return target, selected_records, cumulative_bytes, file_meta
+
+    def render_replay(self, replay_id):
+        """Render any discovered single, legacy, or combined replay into the latest replay.html."""
+        target, selected_records, _, _ = self._load_target_records(replay_id)
+        if target.is_combined and len(selected_records) > 1:
+            first_native = _is_native_record(selected_records[0])
             output_payload = (
                 {"schemaVersion": 3, "recordings": selected_records}
                 if first_native
@@ -1426,3 +2315,57 @@ class ReplayLibrary:
             return (head + serialized + tail).encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ReplayFormatError("Replay output could not be encoded as UTF-8.") from exc
+
+    def compare_replays(self, id_a, id_b, *, seat_a=None, seat_b=None):
+        """Extract normalized side-by-side curves, headline metrics, and B-vs-A deltas for two replays."""
+        if not isinstance(id_a, str) or not isinstance(id_b, str) or not id_a or not id_b:
+            raise ValueError("Select two replays to compare.")
+        if id_a == id_b:
+            raise ValueError("Choose two different replays to compare.")
+
+        target_a, records_a, bytes_a, meta_a = self._load_target_records(id_a)
+        target_b, records_b, bytes_b, meta_b = self._load_target_records(id_b)
+        if bytes_a + bytes_b > MAX_COMPARE_TOTAL_BYTES:
+            raise ReplayTooLargeError("Combined comparison replays exceed the maximum allowed size.")
+
+        try:
+            side_a = _extract_comparison_side(id_a, target_a, records_a, meta_a, requested_seat=seat_a)
+            side_b = _extract_comparison_side(id_b, target_b, records_b, meta_b, requested_seat=seat_b)
+        except ReplayError:
+            raise
+        except ValueError:
+            raise
+        except (AttributeError, TypeError, OverflowError, KeyError, IndexError, ArithmeticError, RecursionError) as exc:
+            raise ReplayFormatError("Malformed replay comparison data.") from exc
+
+        sum_a = side_a["summary"]
+        sum_b = side_b["summary"]
+        delta_fields = (
+            "survivalTick",
+            "durationSeconds",
+            "peakArmy",
+            "finalArmy",
+            "recruits",
+            "buildingsLost",
+            "stoneProduced",
+            "ironProduced",
+            "foodProduced",
+            "woodProduced",
+            "peakGold",
+            "finalGold",
+            "peakFood",
+            "finalFood",
+            "peakPopulation",
+            "finalPopulation",
+            "peakMasonry",
+            "finalMasonry",
+        )
+        deltas = {field: _compute_metric_delta(sum_a.get(field), sum_b.get(field)) for field in delta_fields}
+        max_tick = max(sum_a["lastTick"], sum_b["lastTick"], 1)
+        return {
+            "a": side_a,
+            "b": side_b,
+            "deltas": deltas,
+            "maxTick": max_tick,
+            "metrics": list(COMPARE_METRICS),
+        }
