@@ -310,18 +310,17 @@ public sealed unsafe partial class Captain {
         }
         if(plan.Building.Name=="stockpile") {
             int px=x,py=y;
+            if(IsStockpileSiteBlacklisted(px,py))return false;
             if(region.ContainsInterior(px,py,3) && !UnbuiltCorePadOverlaps(region,buildings,px,py))return true;
             var ownStockpiles=buildings.Where(b=>b.Owner==seat && b.Type==Stockpile).ToList();
             Func<int,int,bool> wallReserved=(tx,ty)=>Reserved(tx,ty) || reservedOuter!=null && reservedOuter.Reserved(tx,ty) || FrontierMineralReserved(Stockpile,tx,ty);
             var inRegion=CastleServicePolicy.StockpileExpansionCandidates(ownStockpiles,layerTerrain,wallReserved,
                 (tx,ty)=>region.ContainsInterior(tx,ty,3) && StockpileExpansionSiteEligible(buildings,tx,ty));
             if(region.ContainsInterior(px,py,3))
-                return !inRegion.Any(c=>{
-                    int until;
-                    bool cooling=stockpileSiteRetryAfter.TryGetValue(EstateCell(c.X,c.Y),out until) && stockpilePlacementClock<until;
-                    return !cooling && !UnbuiltCorePadOverlaps(region,buildings,c.X,c.Y);
-                });
-            return inRegion.Count==0;
+                return !inRegion.Any(c=>!IsStockpileSiteCooling(c.X,c.Y,stockpilePlacementClock) &&
+                    !IsStockpileSiteBlacklisted(c.X,c.Y) && !UnbuiltCorePadOverlaps(region,buildings,c.X,c.Y));
+            return !inRegion.Any(c=>!IsStockpileSiteCooling(c.X,c.Y,stockpilePlacementClock) &&
+                !IsStockpileSiteBlacklisted(c.X,c.Y));
         }
         string name=plan.Building.Name;
         var own=buildings.Where(b=>b.Owner==seat).ToList();

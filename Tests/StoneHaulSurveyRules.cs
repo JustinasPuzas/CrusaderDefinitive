@@ -72,14 +72,19 @@ internal static class StoneHaulSurveyRules
             for (int py = y - 3; py <= y + 2; py++)
                 tiles[key(px, py)] = stone;
 
-        // Unbuildable ground flags (existing farm plot, slope, ford, marsh) must fail in Footprint.
+        // Unbuildable ground flags (sea, farm plot, cliff, moat, river, ford, marsh) must fail in QuarryAreaFootprint,
+        // while slope bit 0x0008 is accepted on quarry rock within QuarryMaxHeightDelta = 32.
         int corner = key(x + 2, y + 2);
-        foreach (int badFlag in new[] { 0x0004, 0x0008, 0x200000, 0x20000000 }) {
+        foreach (int badFlag in new[] { 0x0001, 0x0004, 0x0080, 0x4000, 0x100000, 0x200000, 0x20000000, 0x40000000 }) {
             var badTile = stone;
             badTile.logic_layer |= badFlag;
             tiles[corner] = badTile;
             Require(!survey().Quarry(x, y), "unbuildable terrain flag 0x" + badFlag.ToString("X") + " passed footprint survey");
         }
+        var slopedStone = stone;
+        slopedStone.logic_layer |= StoneHaulSurvey.SlopeFlag;
+        tiles[corner] = slopedStone;
+        Require(survey().Quarry(x, y), "sloped stone flag 0x0008 within QuarryMaxHeightDelta was rejected in quarry footprint");
         tiles[corner] = stone;
 
         var blocked = stone;

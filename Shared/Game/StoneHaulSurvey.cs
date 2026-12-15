@@ -31,11 +31,15 @@ namespace Crusader.Game
         private const int GateRouteRadius = 64;
         private const int GateRouteMargin = 8;
         private const int ArrivalMaxHeightDelta = 16;
+        internal const int SlopeFlag = 0x0008;
         private const int WetOrPlannedMoat = 0x40000000 | 0x4000;
         // Sea, farm plot, slope, cliff, planned moat, river, ford, marsh/shallow water, wet moat.
         // Fords stay walkable for haul routes via DryLinked, but cannot host quarry/tether/iron footprints.
         private const int UnbuildableLogic =
-            0x0001 | 0x0004 | 0x0008 | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
+            0x0001 | 0x0004 | SlopeFlag | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
+        // Quarries accept sloped stone tiles (SlopeFlag 0x0008) within QuarryMaxHeightDelta = 32,
+        // while still rejecting sea, farm plot, cliff (0x0080), planned/wet moat, river, ford, and marsh.
+        private const int QuarryUnbuildableLogic = UnbuildableLogic & ~SlopeFlag;
         // Additional native map-edge/occupied/blocked flags checked by Iron Mine footprint validation.
         private const int IronMineUnbuildableLogic =
             UnbuildableLogic | 0x0010 | 0x0020 | 0x0400 | 0x0F000000 | 0x10000000;
@@ -179,7 +183,7 @@ namespace Crusader.Game
                 for (int y = top; y < top + QuarrySize; y++) {
                     var tile = Tile(x, y);
                     if (reserved(x, y) || !DryLinked(tile) || !Ground(tile) ||
-                        (tile.logic_layer & UnbuildableLogic) != 0 || tile.occupancy_layer != 0) return false;
+                        (tile.logic_layer & QuarryUnbuildableLogic) != 0 || tile.occupancy_layer != 0) return false;
                     int h = tile.default_height_layer;
                     if (h < minHeight) minHeight = h;
                     if (h > maxH) maxH = h;

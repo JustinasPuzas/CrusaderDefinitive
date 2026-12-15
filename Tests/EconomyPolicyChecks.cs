@@ -439,8 +439,8 @@ public sealed unsafe partial class Captain
         cap.ObserveFoodProduction(1700, 29 + 25); // delta=800t, clock=1700 (>=1600t) -> EWMA 0.5*(29+25)=27.0
         RequireEcon(Math.Abs(cap.foodProdMo - 27.0) < 1e-6,
             "foodProdMo >= 1600t must apply 0.5 EWMA (27.0), got " + cap.foodProdMo);
-        // Set foodProdMo to normal100 + 13 (~28.69) so Double wins, and test SetRationing BEFORE SurplusFood!
-        cap.foodProdMo = EconomyPolicy.FoodPerMonth(100, 2) + 13.0;
+        // Set foodProdMo to normal100 + 16 (~31.69, FoodTradeMode.Sell) so Double wins cleanly and SetRationing runs BEFORE SurplusFood!
+        cap.foodProdMo = EconomyPolicy.FoodPerMonth(100, 2) + 16.0;
         cap.foodProdSampleClock = 2000;
         fakeFoodProduced = 54;
 
