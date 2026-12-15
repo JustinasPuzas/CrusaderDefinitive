@@ -40,6 +40,15 @@ namespace Crusader.Game
             new BuildOption("tower", Mapper.MAPPER_TOWER1, Structure.STRUCT_TOWER1),
             new BuildOption("stockade", Mapper.MAPPER_BEDOUIN_STOCKADE, Structure.STRUCT_BEDOUIN_STOCKADE),
             new BuildOption("garden", Mapper.MAPPER_GARDEN1, Structure.STRUCT_GARDEN),
+            new BuildOption("dancingbear", Mapper.MAPPER_DANCING_BEAR, Structure.STRUCT_DANCING_BEAR, "dancing bear"),
+            new BuildOption("maypole", Mapper.MAPPER_MAYPOLE, Structure.STRUCT_MAYPOLE),
+            new BuildOption("cesspit", Mapper.MAPPER_CESS_PIT1, Structure.STRUCT_CESS_PIT, "cess pit"),
+            new BuildOption("dunkingstool", Mapper.MAPPER_DUNKING_STOOL, Structure.STRUCT_DUNKING_STOOL, "dunking stool"),
+            new BuildOption("dungeon", Mapper.MAPPER_DUNGEON, Structure.STRUCT_DUNGEON),
+            new BuildOption("gallows", Mapper.MAPPER_GALLOWS, Structure.STRUCT_GALLOWS),
+            new BuildOption("chapel", Mapper.MAPPER_CHURCH1, Structure.STRUCT_CHURCH1),
+            new BuildOption("church", Mapper.MAPPER_CHURCH2, Structure.STRUCT_CHURCH2),
+            new BuildOption("cathedral", Mapper.MAPPER_CHURCH3, Structure.STRUCT_CHURCH3),
             new BuildOption("armourer", Mapper.MAPPER_ARMOURER, Structure.STRUCT_ARMOURERS_WORKSHOP),
             new BuildOption("poleturner", Mapper.MAPPER_POLETURNER, Structure.STRUCT_POLETURNERS_WORKSHOP),
             new BuildOption("blacksmith", Mapper.MAPPER_BLACKSMITH, Structure.STRUCT_BLACKSMITHS_WORKSHOP),
@@ -224,6 +233,23 @@ namespace Crusader.Game
             CheckCoordinates(x, y);
             DispatchStartMapAction(mapper);
             return DispatchMapAction(mapper, x, y, false, 1);
+        }
+
+        public int DeleteBuilding(Building building)
+        {
+            if (building == null)
+                throw new ArgumentException("Expected a non-keep building owned by the local seat.", "building");
+            return DeleteBuilding(building, building.X, building.Y);
+        }
+
+        public int DeleteBuilding(Building building, int x, int y)
+        {
+            if (building == null || building.Owner != LocalSeat || !IsValidBuildingSlot(building.Id) || IsKeepStructure(building.Type))
+                throw new ArgumentException("Expected a non-keep building owned by the local seat.", "building");
+            CheckCoordinates(x, y);
+            if (Math.Abs(x - building.X) > 5 || Math.Abs(y - building.Y) > 5)
+                throw new ArgumentOutOfRangeException("coordinates");
+            return PlaceMapTool(Mapper.MAPPER_DELETE, x, y);
         }
 
         // Recruitable troop families accepted by GameActionCommand.MakeTroop:

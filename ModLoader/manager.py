@@ -85,6 +85,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "2770a53f3a0c54d691d2c6cb42c69924bbb4a8ac97b3fcfc9a600bed79319b91",  # EconomyPolicy.Manufacturing lot-5 models (3-way Fear, Religion, Ale, 9 chains) release
         "6329d2322778c84c9c7727cb48fd42592ccc07d1f890aaf0288da3214e486cec",  # Hybrid lot-5 raw top-ups, 4-way Ale/Brewery switcher, arid Bread ladder & Double Rations wiring release
         "5aa26bca83a031907b16bb74555db6f51d4321bfc6cbb002b63ab816e9233d3f",  # 1e52c339 fixes: bread hysteresis, stockpile/iron relief, quarry slope 0x0008, reachable oasis & peace leather release
+        "76843e4c4670890e38addbc2c9774c63e6f6a041679a781bb8ef6e458f27ab3e",  # 30b166e0 PR-3: 3-way dynamic Fear (-5/0/+5, combat neutralize) & Manhattan<=40 reach-gated Religion release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -104,6 +105,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "a2806b03997c194729ef4e467e21672856c86e27f818937f2687dd2868459de4",  # EconomyPolicy.Manufacturing lot-5 models (3-way Fear, Religion, Ale, 9 chains) release
         "39e92346563ab8b7f5c9bfb2ccd33711cf4605db9d1274c97cca25fbec4fbaab",  # Hybrid lot-5 raw top-ups, 4-way Ale/Brewery switcher, arid Bread ladder & Double Rations wiring release
         "a34a651656128d591042c484a002757c5296e50108ed947d5927416046220fa2",  # 1e52c339 fixes: bread hysteresis, stockpile/iron relief, quarry slope 0x0008, reachable oasis & peace leather release
+        "82341ad251163321990a72fab524edc9152b82b3568b1999819fe7335b6d5bce",  # 30b166e0 PR-3: 3-way dynamic Fear (-5/0/+5, combat neutralize) & Manhattan<=40 reach-gated Religion release
     }),
 }
 

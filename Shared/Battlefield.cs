@@ -21,6 +21,8 @@ public sealed unsafe class Battlefield
 {
     internal const int MaxBuildingSlots = 4000;
     private const int BuildingStride = 812;
+    private const int MaxSeats = 8;
+    private const int NativeMapWidth = 800;
     private readonly byte* buildings;
     private readonly byte* units;
     public Battlefield()
@@ -123,6 +125,30 @@ public sealed unsafe class Battlefield
             workers.Add(new long[]{owner,type,*(ushort*)(u+0xc0),*(ushort*)(u+0xc2),serial,workplace,0,*(ushort*)(u+0x2bc),*(ushort*)(u+0x384),*(ushort*)(u+0x334),*(uint*)(u+0x364)});
         }
         return workers;
+    }
+
+    public static bool IsBlessableCivilian(int chimpType)
+    {
+        return chimpType == 1 ||
+            (chimpType >= 3 && chimpType <= 21 && chimpType != 5 && chimpType != 9) ||
+            chimpType == 33 || chimpType == 34 || chimpType == 35 || chimpType == 36 || chimpType == 53;
+    }
+
+    public List<int> CivilianPositions(int owner)
+    {
+        var positions = new List<int>();
+        if (units == null || owner < 1 || owner > MaxSeats) return positions;
+        for (int id = 1; id < 10000; id++)
+        {
+            byte* u = units + id * 0x490;
+            if (u[0x92] != owner || *(short*)(u + 0x88) != 2 || *(ushort*)(u + 0x29c) == 1) continue;
+            int type = *(ushort*)(u + 0x8a);
+            if (!IsBlessableCivilian(type)) continue;
+            int x = *(ushort*)(u + 0xc0), y = *(ushort*)(u + 0xc2);
+            if (x >= 0 && x < NativeMapWidth && y >= 0 && y < NativeMapWidth)
+                positions.Add(x * NativeMapWidth + y);
+        }
+        return positions;
     }
 
     // The army census omits farmers, carriers and other civilians. Check live

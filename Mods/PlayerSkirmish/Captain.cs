@@ -37,12 +37,38 @@ public sealed unsafe partial class Captain
     private const int Orchard = (int)Enums.eStructs.STRUCT_APPLEFARM;
     private const int DairyFarm = (int)Enums.eStructs.STRUCT_CATTLEFARM;
     private const int Mill = (int)Enums.eStructs.STRUCT_MILL;
+    private const int Chapel = (int)Enums.eStructs.STRUCT_CHURCH1;
+    private const int Church = (int)Enums.eStructs.STRUCT_CHURCH2;
+    private const int Cathedral = (int)Enums.eStructs.STRUCT_CHURCH3;
     private const int KeepMin = (int)Enums.eStructs.STRUCT_KEEP_ONE;
     private const int KeepMax = (int)Enums.eStructs.STRUCT_KEEP_FIVE;
     private const int InnerGate = (int)Enums.eStructs.STRUCT_GATE_INNER;
     private const int Drawbridge = (int)Enums.eStructs.STRUCT_DRAWBRIDGE;
     private const int Campground = (int)Enums.eStructs.STRUCT_CAMPGROUND;
+    private const int Gallows = (int)Enums.eStructs.STRUCT_GALLOWS;
+    private const int Stocks = (int)Enums.eStructs.STRUCT_STOCKS;
+    private const int WitchHoist = (int)Enums.eStructs.STRUCT_WITCH_HOIST;
+    private const int Maypole = (int)Enums.eStructs.STRUCT_MAYPOLE;
     private const int Garden = (int)Enums.eStructs.STRUCT_GARDEN;
+    private const int CessPit = (int)Enums.eStructs.STRUCT_CESS_PIT;
+    private const int BurningStake = (int)Enums.eStructs.STRUCT_BURNING_STAKE;
+    private const int Gibbet = (int)Enums.eStructs.STRUCT_GIBBET;
+    private const int Dungeon = (int)Enums.eStructs.STRUCT_DUNGEON;
+    private const int RackStretching = (int)Enums.eStructs.STRUCT_RACK_STRETCHING;
+    private const int RackFlogging = (int)Enums.eStructs.STRUCT_RACK_FLOGGING;
+    private const int ChoppingBlock = (int)Enums.eStructs.STRUCT_CHOPPING_BLOCK;
+    private const int DunkingStool = (int)Enums.eStructs.STRUCT_DUNKING_STOOL;
+    private const int Statue = (int)Enums.eStructs.STRUCT_STATUE;
+    private const int Shrine = (int)Enums.eStructs.STRUCT_SHRINE;
+    private const int BeeHive = (int)Enums.eStructs.STRUCT_BEE_HIVE;
+    private const int DancingBear = (int)Enums.eStructs.STRUCT_DANCING_BEAR;
+    private const int Pond = (int)Enums.eStructs.STRUCT_POND;
+    private const int BearCave = (int)Enums.eStructs.STRUCT_BEAR_CAVE;
+    private const int GardenSmall = (int)Enums.eStructs.STRUCT_GARDEN_SMALL;
+    private const int GardenMed = (int)Enums.eStructs.STRUCT_GARDEN_MED;
+    private const int GardenLarge = (int)Enums.eStructs.STRUCT_GARDEN_LARGE;
+    private const int PondSmall = (int)Enums.eStructs.STRUCT_POND_SMALL;
+    private const int PondLarge = (int)Enums.eStructs.STRUCT_POND_LARGE;
     private const int KeepDoorMin = (int)Enums.eStructs.STRUCT_KEEPDOOR_LEFT;
     private const int KeepDoorMax = (int)Enums.eStructs.STRUCT_KEEPDOOR;
     private const int LookoutTower = (int)Enums.eStructs.STRUCT_TOWER1;
@@ -126,6 +152,19 @@ public sealed unsafe partial class Captain
     private static bool CastleTowerMapper(int mapper) { return mapper >= LookoutTowerMapper && mapper <= RoundTowerMapper; }
     private static int TowerStructureForMapper(int mapper) { return LookoutTower + mapper - LookoutTowerMapper; }
     private static bool IsNonCombatSupportUnit(int type) { return type == Engineer || type == Miner1 || type == Miner2 || type == PortableShield; }
+    private static bool IsBadFearStructure(int type)
+    {
+        return type == Gallows || type == Stocks || type == WitchHoist ||
+            (type >= CessPit && type <= DunkingStool);
+    }
+    private static bool IsGoodFearStructure(int type)
+    {
+        return type == Maypole || type == Garden ||
+            (type >= Statue && type <= BearCave) ||
+            (type >= GardenSmall && type <= PondLarge);
+    }
+    private static bool IsFearStructure(int type) { return IsBadFearStructure(type) || IsGoodFearStructure(type); }
+    private static bool IsReligionStructure(int type) { return type == Chapel || type == Church || type == Cathedral; }
 
     private readonly int seat;
     private readonly HashSet<int> opponents;
@@ -185,6 +224,10 @@ public sealed unsafe partial class Captain
             wheat=hud->resources[GoodWheat],flour=hud->resources[GoodFlour],hops=hud->resources[GoodHops],ale=hud->resources[GoodAle],idlePeasants=hud->peasants_available_for_troops,
             hopsFarms=own.Count(b=>b.Type==HopsFarm),breweries=own.Count(b=>b.Type==Brewer),
             aleMode=frontierAleDecision.Mode.ToString(),breadMode=frontierBreadPlan.Mode.ToString(),
+            fearPosture=frontierFearDecision.Posture.ToString(),fearFactor=hud->fear_factor,
+            badThings=hud->bad_things,goodThings=hud->good_things,
+            religionTier=frontierReligionDecision.Tier.ToString(),
+            chapels=own.Count(b=>b.Type==Chapel),churches=own.Count(b=>b.Type==Church),cathedrals=own.Count(b=>b.Type==Cathedral),
             netPopularity=hud->upcoming_total_popularity,popularity=hud->popularity,taxPenalty=hud->tax_popularity,innBonus=hud->inn_coverage_popularity,taxAmount=hud->tax_amount,
             crossbows=hud->resources[GoodCrossbows],leather=hud->resources[GoodLeatherArmour],dairies=own.Count(b=>b.Type==DairyFarm),tanners=own.Count(b=>b.Type==Tanner),
             stone=hud->resources[GoodStone],stoneTarget=frontierStoneTarget,quarries=own.Count(b=>b.Type==Quarry),oxTethers=own.Count(b=>b.Type==OxTether),
@@ -292,6 +335,20 @@ public sealed unsafe partial class Captain
             }
             counts[p.Type] = total;
         }
+        if (frontierName != null) {
+            lastSurveyOwn = own;
+            counts[Chapel] = own.Count(b => b.Type == Chapel);
+            counts[Church] = own.Count(b => b.Type == Church);
+            counts[Cathedral] = own.Count(b => b.Type == Cathedral);
+            counts[CessPit] = own.Count(b => b.Type == CessPit);
+            counts[DunkingStool] = own.Count(b => b.Type == DunkingStool);
+            counts[Dungeon] = own.Count(b => b.Type == Dungeon);
+            counts[Gallows] = own.Count(b => b.Type == Gallows);
+            counts[DancingBear] = own.Count(b => b.Type == DancingBear);
+            counts[Maypole] = own.Count(b => b.Type == Maypole);
+            if (!buildPlans.Any(p => p.Type == Garden))
+                counts[Garden] = own.Count(b => b.Type == Garden);
+        }
         if(Count(counts,Granary)>0)hadGranary=true;
         if(hud!=null) { observedGold=hud->gold; observedClock=hud->game_time; ObserveProductionRampClocks(hud->game_time); }
         if(FrontierEconomyActive)RefreshFrontierFoodMix(hud);
@@ -304,6 +361,7 @@ public sealed unsafe partial class Captain
         ReconcileLayerSites(tick,buildings);
         FinalizePerimeterEnclosure(tick,buildings);
         RecordCastleLayers(tick,buildings);
+        if(frontierName!=null && NeutralizeFrontierNegativeFear(tick,hud,own,buildings))return;
         if(HasObservedLayerBreach(buildings) && BuildCurtain(tick,hud,own,buildings,false))return;
         if(BuildLayerServices(tick,hud,own,buildings,board))return;
         if(NeedsLayerRepair(buildings) && BuildCurtain(tick,hud,own,buildings,false))return;
@@ -332,6 +390,11 @@ public sealed unsafe partial class Captain
         if(!needsGranary && !crowded && (NeedsLayerRepair(buildings) || buildCastle && estateReady || closeWorkforceThreat>=7) &&
             BuildCurtain(tick,hud,own,buildings,!estateReady)) return;
         if(optionalDefenseFunded && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;
+        if(FrontierEconomyActive && estateReady && !needsGranary && !crowded && !HasObservedLayerBreach(buildings) &&
+            Count(counts,Granary)>0 && Count(counts,Market)>0 && Count(counts,Stockpile)>0 && hud->total_food>=35) {
+            if(ManageFrontierFearPosture(tick,hud,own,buildings,board))return;
+            if(ManageFrontierReligion(tick,hud,own,buildings,board))return;
+        }
         bool stockpileSaturatedIron = frontierName != null && StockpileSaturatedForIron(hud);
         int foodProducers = Count(counts,Orchard) + Count(counts,DairyFarm) + Count(counts,WheatFarm) + Count(counts,Hunter);
         var priorities = buildPlans.Where(p => Count(counts,p.Type) < LayerGoal(p,FrontierSupplyGoal(p,p.Goal+ExtraCapacity(p)),own))

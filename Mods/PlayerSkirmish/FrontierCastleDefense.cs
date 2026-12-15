@@ -17,6 +17,55 @@ public sealed unsafe partial class Captain
     private int castleFlankApproachX,castleFlankApproachY;
     private uint castleFlankTarget;
     private int castlePostId,castlePostTick,castlePostDistance;
+    private int castleIncomingCount,castleIncomingTick;
+
+    private bool FrontierCombatImminent(int tick,E.PlayStateReturnData* hud)
+    {
+        if(frontierThreat>0 || closeWorkforceThreat>0 || castleDefenseStarted>0 || castleEngaged || layerBreachObserved)
+            return true;
+        if(castleIncomingCount>0 && tick>=castleIncomingTick && tick-castleIncomingTick<=300)
+            return true;
+        if(frontierMarching)return true;
+        if(castleFlank!=null && castleFlank.Count>0)return true;
+        if(breachParty!=null && breachParty.Count>0)return true;
+        if(reliefParty!=null && reliefParty.Count>0)return true;
+        if(!peaceActive && home!=null && observedEnemyTroops!=null) {
+            for(int i=0;i<observedEnemyTroops.Count;i++) {
+                if(observedEnemyTroops[i].Distance(home.X,home.Y)<=65)return true;
+            }
+        }
+        if(peaceActive && hud!=null && peaceEndClock>0 && peaceEndClock-hud->game_time<=EconomyPolicy.TicksPerMonth)
+            return true;
+        return false;
+    }
+
+    private int CountFrontierCombatTroops(E.PlayStateReturnData* hud)
+    {
+        int total=0;
+        if(frontierRoster!=null && frontierRoster.Count>0) {
+            foreach(var kv in frontierRoster) {
+                if(!IsNonCombatSupportUnit(kv.Key) && kv.Key!=SupportSlave && kv.Key!=BedouinHealer)
+                    total+=kv.Value;
+            }
+            if(total>0)return total;
+        }
+        if(hud!=null && !OnlineBuildUp) {
+            for(int i=1;i<34;i++) total+=hud->troop_counts[i];
+        }
+        return total;
+    }
+
+    private double FrontierCombatSurgeBonusGold(int tick,E.PlayStateReturnData* hud)
+    {
+        if(peaceActive)return 0.0;
+        bool majorBattle=castleDefenseStarted>0 || castleEngaged || frontierThreat>=6 ||
+            (castleIncomingCount>=6 && tick>=castleIncomingTick && tick-castleIncomingTick<=300) ||
+            frontierMarching;
+        if(!majorBattle)return 0.0;
+        int fighters=CountFrontierCombatTroops(hud);
+        if(fighters<16)return 0.0;
+        return Math.Min(1200.0,fighters*25.0);
+    }
 
     // Health-adjusted combat value is deliberately local. A large army across the
     // map cannot protect this wall while the enemy is already attacking it.
@@ -54,7 +103,7 @@ public sealed unsafe partial class Captain
 
     private bool DefendFrontierCastle(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites)
     {
-        if(frontierName==null || home==null || peaceActive)return false;
+        if(frontierName==null || home==null || peaceActive) { castleIncomingCount=0; return false; }
         if(ProtectEconomicSites(tick,ours,foes,sites))return true;
         var fighters=ours.Where(u=>FieldSoldier(u) && !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) && !resourcePatrol.Contains(u.Serial)).ToList();
         var local=fighters.Where(u=>u.Distance(home.X,home.Y)<=85).ToList();
@@ -65,6 +114,12 @@ public sealed unsafe partial class Captain
             int distance=unit.Distance(home.X,home.Y),previous;
             bool advancing=castleApproach.TryGetValue(unit.Serial,out previous) && distance+2<previous;
             if(distance<=52 || advancing || forts.Any(b=>unit.Distance(b.X,b.Y)<=32))incoming.Add(unit);
+        }
+        castleIncomingCount=incoming.Count;
+        castleIncomingTick=tick;
+        if(incoming.Count>0) {
+            var ownSites=sites.Where(b=>b.Owner==seat).ToList();
+            NeutralizeFrontierNegativeFear(tick,null,ownSites,sites);
         }
         castleApproach.Clear();
         foreach(var unit in threats)castleApproach[unit.Serial]=unit.Distance(home.X,home.Y);

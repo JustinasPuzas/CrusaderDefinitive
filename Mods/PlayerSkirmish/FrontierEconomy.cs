@@ -90,6 +90,19 @@ public sealed unsafe partial class Captain
     private LeatherSupplyDecision frontierLeatherSupply;
     private IronCashCropDecision frontierIronCrop;
     private WeaponOrderDecision lastWeaponOrder;
+    private FearPostureDecision frontierFearDecision;
+    private FearPosture frontierActiveFearTarget;
+    private int nextFearActionTick, lastFearPostureSwitchClock;
+    private bool hasFearSwitchClock;
+    private Dictionary<uint, int> pendingFearDeletes;
+    private Dictionary<int, int> fearSiteRefusalCounts, fearSiteRetryAfter;
+    private HashSet<int> fearBlacklistedSites;
+    private ReligionColdStartDecision frontierReligionDecision;
+    private int lastReligionMeasuredReach, lastReligionSiteX, lastReligionSiteY, nextReligionCheckTick;
+    private Dictionary<int, int> religionSiteRefusalCounts, religionSiteRetryAfter;
+    private HashSet<int> religionBlacklistedSites;
+    private Func<int, List<int>> readCivilianPositions = null;
+    private List<Building> lastSurveyOwn;
     private bool frontierBuyingWood;
     private bool hasObservedWheatFarm, hasObservedHopsFarm, hasObservedDairyFarm, hasObservedIronMine;
     private int firstWheatFarmClock, firstHopsFarmClock, firstDairyFarmClock, firstIronMineClock;
@@ -277,7 +290,7 @@ public sealed unsafe partial class Captain
             OperatingCashReserve = WorkforceBudget.OperatingCashReserve,
             EnforceCashReserve = false,
             BuyingWood = frontierBuyingWood,
-            Fear = FearPosture.Neutral,
+            Fear = ActiveObservedFearPosture(hud),
             FinishedBuyLot = hud != null ? GoodBuyQuote(hud, Goods.STORED_FOOD_BREAD) : EconomyPolicy.DefaultBreadBuyLot,
             RawBuyLot = hud != null ? GoodBuyQuote(hud, Goods.STORED_RAW_WHEAT) : EconomyPolicy.DefaultWheatBuyLot,
             IntermediateBuyLot = hud != null ? GoodBuyQuote(hud, Goods.STORED_FLOUR) : EconomyPolicy.DefaultFlourBuyLot,
@@ -330,7 +343,7 @@ public sealed unsafe partial class Captain
             OperatingCashReserve = WorkforceBudget.OperatingCashReserve,
             EnforceCashReserve = false,
             BuyingWood = frontierBuyingWood,
-            Fear = FearPosture.Neutral,
+            Fear = ActiveObservedFearPosture(hud),
             AleBuyLot = hud != null ? GoodBuyQuote(hud, Goods.STORED_FOOD_ALE) : EconomyPolicy.DefaultAleBuyLot,
             HopsBuyLot = hud != null ? GoodBuyQuote(hud, Goods.STORED_RAW_HOPS) : EconomyPolicy.DefaultHopsBuyLot,
             WoodBuyLot = hud != null ? GoodBuyQuote(hud, Goods.STORED_WOOD_PLANKS) : EconomyPolicy.DefaultWoodBuyLot,
@@ -357,6 +370,7 @@ public sealed unsafe partial class Captain
         frontierRangedComp = EvaluateFrontierRangedComposition(hud);
         frontierLeatherSupply = EvaluateFrontierLeatherSupply(hud, frontierRangedComp);
         frontierIronCrop = EvaluateFrontierIronCashCrop(hud);
+        EvaluateFrontierFearPosture(observedClock, hud, lastSurveyOwn);
     }
 
     private int FrontierPeaceRemainingTicks(E.PlayStateReturnData* hud)
@@ -1813,7 +1827,7 @@ public sealed unsafe partial class Captain
             hud->rationing, localFoodMo, drHorizon, warOrThreat, legW,
             mills > 0, bakeries > 0, bakeries, mills, allyFoodReq, copperFloor,
             WorkforceBudget.OperatingCashReserve, breadQuote, breadSellLot,
-            flourQuote, wheatQuote, FearPosture.Neutral);
+            flourQuote, wheatQuote, ActiveObservedFearPosture(hud));
     }
 
     private void RunFrontierAleSupply(int tick, E.PlayStateReturnData* hud,
@@ -2297,5 +2311,1178 @@ public sealed unsafe partial class Captain
             Log(tick,"Food and export economy established with a military reserve.");
         }
         return true;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 3-Way Dynamic Fear Factor (-5 EconomyBoom / 0 Neutral / +5 CombatSurge) &
+    // Manhattan <= 40 Reach-Gated Religion (Chapel 36 / Church 37 / Cathedral 38)
+    // -----------------------------------------------------------------------------------------
+
+    private const int CivicSiteCooldownTicks = 1200;
+    private const int CivicSiteBlacklistThreshold = 2;
+    private const int FearPostureDwellTicks = 1600;
+    private const int FearBuildCadenceTicks = 80;
+    private const int FearDeleteSettleTicks = 40;
+    private const int ReligionCheckCadenceTicks = 200;
+    private const double FearSwitchHysteresisGold = 40.0;
+
+    private static FearPosture ActiveObservedFearPosture(E.PlayStateReturnData* hud)
+    {
+        if (hud == null) return FearPosture.Neutral;
+        if (hud->fear_factor <= -3) return FearPosture.EconomyBoom;
+        if (hud->fear_factor >= 3) return FearPosture.CombatSurge;
+        return FearPosture.Neutral;
+    }
+
+    private bool IsFearSiteRejected(int x, int y, int clock)
+    {
+        int key = EstateCell(x, y);
+        if (fearBlacklistedSites != null && fearBlacklistedSites.Contains(key)) return true;
+        int until;
+        return fearSiteRetryAfter != null && fearSiteRetryAfter.TryGetValue(key, out until) && clock < until;
+    }
+
+    private void RecordFearSiteRefusal(int x, int y, int clock)
+    {
+        int key = EstateCell(x, y);
+        if (fearSiteRefusalCounts == null) fearSiteRefusalCounts = new Dictionary<int, int>();
+        if (fearSiteRetryAfter == null) fearSiteRetryAfter = new Dictionary<int, int>();
+        if (fearBlacklistedSites == null) fearBlacklistedSites = new HashSet<int>();
+        int count;
+        fearSiteRefusalCounts.TryGetValue(key, out count);
+        count++;
+        fearSiteRefusalCounts[key] = count;
+        if (count >= CivicSiteBlacklistThreshold)
+        {
+            fearBlacklistedSites.Add(key);
+            fearSiteRetryAfter[key] = int.MaxValue;
+        }
+        else
+        {
+            fearSiteRetryAfter[key] = clock + CivicSiteCooldownTicks;
+        }
+    }
+
+    private void ClearFearSiteRefusal(int x, int y)
+    {
+        int key = EstateCell(x, y);
+        if (fearSiteRefusalCounts != null) fearSiteRefusalCounts.Remove(key);
+        if (fearSiteRetryAfter != null) fearSiteRetryAfter.Remove(key);
+        if (fearBlacklistedSites != null) fearBlacklistedSites.Remove(key);
+    }
+
+    private bool IsReligionSiteRejected(int x, int y, int clock)
+    {
+        int key = EstateCell(x, y);
+        if (religionBlacklistedSites != null && religionBlacklistedSites.Contains(key)) return true;
+        int until;
+        return religionSiteRetryAfter != null && religionSiteRetryAfter.TryGetValue(key, out until) && clock < until;
+    }
+
+    private void RecordReligionSiteRefusal(int x, int y, int clock)
+    {
+        int key = EstateCell(x, y);
+        if (religionSiteRefusalCounts == null) religionSiteRefusalCounts = new Dictionary<int, int>();
+        if (religionSiteRetryAfter == null) religionSiteRetryAfter = new Dictionary<int, int>();
+        if (religionBlacklistedSites == null) religionBlacklistedSites = new HashSet<int>();
+        int count;
+        religionSiteRefusalCounts.TryGetValue(key, out count);
+        count++;
+        religionSiteRefusalCounts[key] = count;
+        if (count >= CivicSiteBlacklistThreshold)
+        {
+            religionBlacklistedSites.Add(key);
+            religionSiteRetryAfter[key] = int.MaxValue;
+        }
+        else
+        {
+            religionSiteRetryAfter[key] = clock + CivicSiteCooldownTicks;
+        }
+    }
+
+    private void ClearReligionSiteRefusal(int x, int y)
+    {
+        int key = EstateCell(x, y);
+        if (religionSiteRefusalCounts != null) religionSiteRefusalCounts.Remove(key);
+        if (religionSiteRetryAfter != null) religionSiteRetryAfter.Remove(key);
+        if (religionBlacklistedSites != null) religionBlacklistedSites.Remove(key);
+    }
+
+    private FearEconomySnapshot BuildFrontierFearSnapshot(int tick, E.PlayStateReturnData* hud, List<Building> own)
+    {
+        FearEconomySnapshot snap = default(FearEconomySnapshot);
+        if (hud == null || hud->population <= 0) return snap;
+
+        int pop = hud->population;
+        int clock = hud->game_time;
+        int pendingDebits = PendingGoldDebits(clock);
+        int availGold = Math.Max(0, hud->gold - pendingDebits);
+        double horizonMo = FrontierEconomyHorizonMonths(hud);
+        double peaceRemMo = peaceActive
+            ? (peaceEndClock > 0
+                ? Math.Max(0.0, (peaceEndClock - clock) / (double)EconomyPolicy.TicksPerMonth)
+                : Math.Max(0.0, peaceMinutes * 3.0))
+            : 0.0;
+
+        int ownBad = own != null ? own.Count(b => IsBadFearStructure(b.Type)) : 0;
+        int ownGood = own != null ? own.Count(b => IsGoodFearStructure(b.Type)) : 0;
+        int existBad = Math.Max(Math.Max(0, hud->bad_things), ownBad);
+        int existGood = Math.Max(Math.Max(0, hud->good_things), ownGood);
+
+        FearPosture currentPosture = ActiveObservedFearPosture(hud);
+        if (currentPosture == FearPosture.Neutral)
+        {
+            int req = EconomyPolicy.FearBuildingCount(pop);
+            if (ownBad >= req && ownGood == 0) currentPosture = FearPosture.EconomyBoom;
+            else if (ownGood >= req && ownBad == 0) currentPosture = FearPosture.CombatSurge;
+        }
+
+        bool fightImminent = FrontierCombatImminent(tick, hud);
+        double combatSurgeBonus = fightImminent ? FrontierCombatSurgeBonusGold(tick, hud) : 0.0;
+
+        int baseNonTax25 = hud->upcoming_total_popularity - hud->tax_popularity - hud->fearFactor_popularity;
+        int targetRat = FrontierSustainableTargetRation(hud);
+        double totalFoodMo = EconomyPolicy.FoodPerMonth(pop, targetRat);
+        bool hasMarket = counts != null && Count(counts, Market) > 0;
+        bool localTimberHealthy = workforce != null && workforce.TimberStaffed &&
+            timberOutput != null && timberOutput.Delivered && !timberOutput.Stalled(clock);
+
+        int woodcutters = counts != null ? Count(counts, Woodcutter) : 0;
+        int quarries = counts != null ? Count(counts, Quarry) : 0;
+        int oxTethers = counts != null ? Count(counts, OxTether) : 0;
+        int ironMines = counts != null ? Count(counts, IronMine) : 0;
+        int wheatFarms = counts != null ? Count(counts, WheatFarm) : 0;
+        int mills = counts != null ? Count(counts, Mill) : 0;
+        int bakeries = counts != null ? Count(counts, Bakery) : 0;
+        int dairies = counts != null ? Count(counts, DairyFarm) : 0;
+        int orchards = counts != null ? Count(counts, Orchard) : 0;
+        int hunters = counts != null ? Count(counts, Hunter) : 0;
+        int hopsFarms = counts != null ? Count(counts, HopsFarm) : 0;
+        int breweries = counts != null ? Count(counts, Brewer) : 0;
+        int inns = counts != null ? Count(counts, Inn) : 0;
+        int fletchers = counts != null ? Count(counts, Fletcher) : 0;
+        int poleturners = counts != null ? Count(counts, Poleturner) : 0;
+        int armourers = counts != null ? Count(counts, Armourer) : 0;
+        int blacksmiths = counts != null ? Count(counts, Blacksmith) : 0;
+        int tanners = counts != null ? Count(counts, Tanner) : 0;
+
+        int breadBuyLot = GoodBuyQuote(hud, Goods.STORED_FOOD_BREAD);
+        int breadSellLot = hud->trade_sell_costs[GoodBread] > 0 ? hud->trade_sell_costs[GoodBread] : EconomyPolicy.DefaultBreadSellLot;
+        double foodBuyUnit = breadBuyLot > 0 ? breadBuyLot / 5.0 : 8.0;
+        double foodSellUnit = breadSellLot > 0 ? breadSellLot / 5.0 : 4.0;
+
+        double otherFoodProdMo = dairies * EconomyPolicy.DairyCheesePerMo
+            + orchards * EconomyPolicy.OrchardApplesPerMo
+            + (localDeer > 0 ? hunters * EconomyPolicy.HunterMeatPerMo : 0.0);
+        double otherFoodDemandMo = Math.Min(totalFoodMo, otherFoodProdMo);
+        double grainDemandMo = Math.Max(0.0, totalFoodMo - otherFoodProdMo);
+        double grainProdMo = bakeries * EconomyPolicy.BakeryBreadPerMo;
+        bool hasGrainRawCap = false;
+        double grainRawCapMo = 0.0;
+        bool grainRawCapFixed = false;
+        if (bakeries > 0)
+        {
+            if (mills > 0)
+            {
+                bool marketWheat = hasMarket && (availGold >= WorkforceBudget.OperatingCashReserve + GoodBuyQuote(hud, Goods.STORED_RAW_WHEAT) ||
+                    hud->resources[GoodWheat] > 0 || hud->resources[GoodFlour] > 0);
+                double millCap = mills * EconomyPolicy.MillBreadPerMo;
+                if (marketWheat)
+                {
+                    hasGrainRawCap = true;
+                    grainRawCapMo = millCap;
+                    grainRawCapFixed = false;
+                }
+                else if (wheatFarms > 0)
+                {
+                    hasGrainRawCap = true;
+                    grainRawCapMo = Math.Min(millCap, wheatFarms * EconomyPolicy.WheatFarmBreadPerMo);
+                    grainRawCapFixed = false;
+                }
+                else
+                {
+                    hasGrainRawCap = true;
+                    grainRawCapMo = (hud->resources[GoodWheat] + hud->resources[GoodFlour]) * EconomyPolicy.BreadPerWheatUnit / Math.Max(1.0, horizonMo);
+                    grainRawCapFixed = true;
+                }
+            }
+            else
+            {
+                bool marketFlour = hasMarket && (frontierBreadPlan.Mode == ManufacturingMode.BuyFlourAndBake ||
+                    lastDoubleRationsDecision.FoodSourceMode == ManufacturingMode.BuyFlourAndBake ||
+                    hud->resources[GoodFlour] > 0);
+                if (!marketFlour)
+                {
+                    hasGrainRawCap = true;
+                    grainRawCapMo = hud->resources[GoodFlour] * EconomyPolicy.BreadPerWheatUnit / Math.Max(1.0, horizonMo);
+                    grainRawCapFixed = true;
+                }
+            }
+        }
+
+        double woodProdMo = localTimberHealthy
+            ? woodcutters * EconomyPolicy.DefaultWoodcutterWoodPerMo
+            : (woodcutters > 0 && (timberOutput == null || !timberOutput.Stalled(clock)) ? woodcutters * 2.0 : 0.0);
+        double woodDemandMo = fletchers * 1.5 + poleturners * 1.0 + (frontierBuyingWood ? 6.0 : (woodcutters > 0 ? 2.0 : 0.0));
+        double woodBuyUnit = GoodBuyQuote(hud, Goods.STORED_WOOD_PLANKS) / 5.0;
+        double woodSellUnit = hud->trade_sell_costs[GoodWood] > 0 ? hud->trade_sell_costs[GoodWood] / 5.0 : 1.0;
+
+        double stoneProdMo = quarries > 0 && oxTethers > 0
+            ? Math.Min(quarries * 4.0, oxTethers * 2.0) : 0.0;
+        int stoneShort = Math.Max(0, frontierStoneTarget - hud->resources[GoodStone]);
+        double stoneDemandMo = stoneShort > 0 ? Math.Min(8.0, stoneShort / Math.Max(1.0, horizonMo)) : 0.0;
+        double stoneBuyUnit = GoodBuyQuote(hud, Goods.STORED_STONE_BLOCKS) / 5.0;
+        double stoneSellUnit = hud->trade_sell_costs[GoodStone] > 0 ? hud->trade_sell_costs[GoodStone] / 5.0 : 7.0;
+
+        double ironProdMo = ironMines * EconomyPolicy.DefaultIronMineIronPerMo;
+        double ironDemandMo = (armourers + blacksmiths) * 1.0;
+        double ironBuyUnit = GoodBuyQuote(hud, Goods.STORED_IRON_INGOTS) / 5.0;
+        double ironSellUnit = hud->trade_sell_costs[GoodIron] > 0 ? hud->trade_sell_costs[GoodIron] / 5.0 : 23.0;
+
+        // Primary weapon / leather workshops: only credit -5 boom output when raw inputs are supplied.
+        double wsProdMo = 0.0, wsSuppliedCapMo = 0.0, wsBuyWeighted = 0.0, wsSellWeighted = 0.0;
+        bool wsAnyFixedCap = false;
+        if (fletchers > 0)
+        {
+            double outMo = fletchers * 1.5;
+            bool woodSupplied = woodProdMo > 1e-6 || hasMarket;
+            double buyU = frontierRangedComp.FletcherMakesBows ? 31.0 : 58.0;
+            double sellU = frontierRangedComp.FletcherMakesBows ? 15.0 : 30.0;
+            wsProdMo += outMo;
+            wsSuppliedCapMo += woodSupplied ? outMo : Math.Min(outMo, hud->resources[GoodWood] / Math.Max(1.0, horizonMo));
+            if (!woodSupplied) wsAnyFixedCap = true;
+            wsBuyWeighted += outMo * buyU;
+            wsSellWeighted += outMo * sellU;
+        }
+        if (poleturners > 0)
+        {
+            double outMo = poleturners * 1.0;
+            bool woodSupplied = woodProdMo > 1e-6 || hasMarket;
+            wsProdMo += outMo;
+            wsSuppliedCapMo += woodSupplied ? outMo : Math.Min(outMo, hud->resources[GoodWood] / Math.Max(1.0, horizonMo));
+            if (!woodSupplied) wsAnyFixedCap = true;
+            wsBuyWeighted += outMo * 36.0;
+            wsSellWeighted += outMo * 18.0;
+        }
+        int ironWorkshops = armourers + blacksmiths;
+        if (ironWorkshops > 0)
+        {
+            double outMo = ironWorkshops * 1.0;
+            bool ironSupplied = ironMines > 0 || hasMarket;
+            wsProdMo += outMo;
+            wsSuppliedCapMo += ironSupplied ? outMo : Math.Min(outMo, hud->resources[GoodIron] / Math.Max(1.0, horizonMo));
+            if (!ironSupplied) wsAnyFixedCap = true;
+            wsBuyWeighted += outMo * 58.0;
+            wsSellWeighted += outMo * 30.0;
+        }
+        if (tanners > 0)
+        {
+            double outMo = tanners * EconomyPolicy.DefaultTannerLeatherPerMo;
+            double dairyCap = dairies * EconomyPolicy.DefaultDairyLeatherPerMo;
+            wsProdMo += outMo;
+            wsSuppliedCapMo += Math.Min(outMo, dairyCap);
+            if (dairies == 0) wsAnyFixedCap = true;
+            wsBuyWeighted += outMo * 25.0;
+            wsSellWeighted += outMo * 12.0;
+        }
+
+        double ws2ProdMo = breweries * EconomyPolicy.DefaultBreweryAlePerMo;
+        double ws2DemandMo = inns * EconomyPolicy.DefaultInnAleDemandPerMo;
+        bool ws2HasCap = false, ws2FixedCap = false;
+        double ws2CapMo = 0.0;
+        if (breweries > 0 && hopsFarms == 0 && !hasMarket)
+        {
+            ws2HasCap = true;
+            ws2FixedCap = true;
+            ws2CapMo = hud->resources[GoodHops] / Math.Max(1.0, horizonMo);
+        }
+
+        snap.Population = pop;
+        snap.Popularity = hud->popularity;
+        snap.BaseNonTaxPop25 = baseNonTax25;
+        snap.Gold = availGold;
+        snap.OperatingCashReserve = WorkforceBudget.OperatingCashReserve;
+        snap.EnforceCashReserve = true;
+        snap.HorizonMonths = horizonMo;
+        snap.CurrentPosture = currentPosture;
+        snap.ExistingBadBuildings = existBad;
+        snap.ExistingGoodBuildings = existGood;
+        snap.FightImminent = fightImminent;
+        snap.PeaceActive = peaceActive;
+        snap.PeaceRemainingMonths = peaceRemMo;
+        snap.CombatSurgeBonusGold = combatSurgeBonus;
+
+        snap.GrainProdMo = grainProdMo;
+        snap.HasGrainRawCap = hasGrainRawCap;
+        snap.GrainRawCapMo = grainRawCapMo;
+        snap.GrainRawCapFixed = grainRawCapFixed;
+        snap.GrainDemandMo = grainDemandMo;
+        snap.GrainBuyUnit = foodBuyUnit;
+        snap.GrainSellUnit = foodSellUnit;
+
+        snap.OtherFoodProdMo = otherFoodProdMo;
+        snap.OtherFoodDemandMo = otherFoodDemandMo;
+        snap.OtherFoodBuyUnit = foodBuyUnit;
+        snap.OtherFoodSellUnit = foodSellUnit;
+
+        snap.WoodProdMo = woodProdMo;
+        snap.WoodDemandMo = woodDemandMo;
+        snap.WoodBuyUnit = woodBuyUnit;
+        snap.WoodSellUnit = woodSellUnit;
+
+        snap.StoneProdMo = stoneProdMo;
+        snap.StoneDemandMo = stoneDemandMo;
+        snap.StoneBuyUnit = stoneBuyUnit;
+        snap.StoneSellUnit = stoneSellUnit;
+
+        snap.IronProdMo = ironProdMo;
+        snap.IronDemandMo = ironDemandMo;
+        snap.IronBuyUnit = ironBuyUnit;
+        snap.IronSellUnit = ironSellUnit;
+
+        snap.WorkshopProdMo = wsProdMo;
+        snap.HasWorkshopRawCap = wsProdMo > 1e-9 && (wsAnyFixedCap || wsSuppliedCapMo + 1e-6 < wsProdMo);
+        snap.WorkshopRawCapMo = snap.HasWorkshopRawCap ? wsSuppliedCapMo : 0.0;
+        snap.WorkshopRawCapFixed = wsAnyFixedCap;
+        snap.WorkshopDemandMo = wsProdMo;
+        snap.WorkshopBuyUnit = wsProdMo > 1e-9 ? wsBuyWeighted / wsProdMo : 58.0;
+        snap.WorkshopSellUnit = wsProdMo > 1e-9 ? wsSellWeighted / wsProdMo : 30.0;
+
+        snap.SecondaryWorkshopProdMo = ws2ProdMo;
+        snap.HasSecondaryWorkshopRawCap = ws2HasCap;
+        snap.SecondaryWorkshopRawCapMo = ws2CapMo;
+        snap.SecondaryWorkshopRawCapFixed = ws2FixedCap;
+        snap.SecondaryWorkshopDemandMo = ws2DemandMo;
+        snap.SecondaryWorkshopBuyUnit = GoodBuyQuote(hud, Goods.STORED_FOOD_ALE) / 5.0;
+        snap.SecondaryWorkshopSellUnit = hud->trade_sell_costs[GoodAle] > 0 ? hud->trade_sell_costs[GoodAle] / 5.0 : 10.0;
+        return snap;
+    }
+
+    private FearPostureDecision EvaluateFrontierFearPosture(int tick, E.PlayStateReturnData* hud, List<Building> own = null)
+    {
+        FearEconomySnapshot snap = BuildFrontierFearSnapshot(tick, hud, own ?? lastSurveyOwn);
+        FearPostureDecision dec = EconomyPolicy.SelectFearPosture3Way(snap);
+        frontierFearDecision = dec;
+        int clock = hud != null ? hud->game_time : tick;
+
+        // Combat / peace-end neutralization overrides all dwell hysteresis with zero delay.
+        if (dec.NeutralizeBeforeFight || dec.EconomyBoomForbidden)
+        {
+            if (frontierActiveFearTarget != dec.Posture)
+            {
+                frontierActiveFearTarget = dec.Posture;
+                lastFearPostureSwitchClock = clock;
+                hasFearSwitchClock = true;
+            }
+            return dec;
+        }
+
+        if (dec.Posture != frontierActiveFearTarget)
+        {
+            bool allowSwitch = frontierActiveFearTarget == FearPosture.Neutral;
+            if (!allowSwitch)
+            {
+                double curScore = frontierActiveFearTarget == FearPosture.EconomyBoom ? dec.ScoreBoom
+                    : frontierActiveFearTarget == FearPosture.CombatSurge ? dec.ScoreCombat : dec.ScoreNeutral;
+                double newScore = dec.Posture == FearPosture.EconomyBoom ? dec.ScoreBoom
+                    : dec.Posture == FearPosture.CombatSurge ? dec.ScoreCombat : dec.ScoreNeutral;
+                bool curMet = frontierActiveFearTarget == FearPosture.EconomyBoom ? dec.TargetMetBoom
+                    : frontierActiveFearTarget == FearPosture.CombatSurge ? dec.TargetMetCombat : dec.TargetMetNeutral;
+                bool dwellPassed = !hasFearSwitchClock || clock - lastFearPostureSwitchClock >= FearPostureDwellTicks;
+                allowSwitch = !curMet || (dwellPassed && newScore > curScore + FearSwitchHysteresisGold);
+            }
+            if (allowSwitch)
+            {
+                frontierActiveFearTarget = dec.Posture;
+                lastFearPostureSwitchClock = clock;
+                hasFearSwitchClock = true;
+            }
+        }
+        return dec;
+    }
+
+    private void ResolveDeleteTile(Building target, out int tx, out int ty)
+    {
+        tx = target.X;
+        ty = target.Y;
+        var read = layerTerrain ?? Terrain;
+        if (read == null || !GameWorld.ContainsCoordinate(target.X, target.Y)) return;
+        if (read(target.X, target.Y).structure_layer == target.Id) return;
+        for (int dx = 0; dx <= 3; dx++)
+        {
+            for (int dy = 0; dy <= 3; dy++)
+            {
+                int px = target.X + dx, py = target.Y + dy;
+                if (GameWorld.ContainsCoordinate(px, py) && read(px, py).structure_layer == target.Id)
+                {
+                    tx = px;
+                    ty = py;
+                    return;
+                }
+            }
+        }
+    }
+
+    private bool TryDemolishFearBuilding(int tick, int clock, List<Building> candidates, string reason)
+    {
+        if (candidates == null || candidates.Count == 0 || playerOrders == null) return false;
+        if (pendingFearDeletes == null) pendingFearDeletes = new Dictionary<uint, int>();
+
+        // Pass 1: Prefer a building never yet sent a delete command so every structure gets a turn before any retry.
+        // Pass 2: Otherwise retry the oldest expired pending delete.
+        Building chosen = null;
+        int oldestExpiry = int.MaxValue;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Building b = candidates[i];
+            if (b == null || b.Owner != seat || IsKeep(b.Type)) continue;
+            int exp;
+            if (!pendingFearDeletes.TryGetValue(b.Serial, out exp))
+            {
+                chosen = b;
+                break;
+            }
+            if (clock >= exp && exp < oldestExpiry)
+            {
+                oldestExpiry = exp;
+                chosen = b;
+            }
+        }
+        if (chosen == null) return false;
+
+        int tx, ty;
+        ResolveDeleteTile(chosen, out tx, out ty);
+        playerOrders.DeleteBuilding(chosen, tx, ty);
+        pendingFearDeletes[chosen.Serial] = clock + FearDeleteSettleTicks;
+        Log(tick, "Fear posture: demolishing structure " + chosen.Type + " (id " + chosen.Id + ") at " +
+            tx + "," + ty + " for " + reason + ".");
+        return true;
+    }
+
+    private bool NeutralizeFrontierNegativeFear(int tick, E.PlayStateReturnData* hud, List<Building> own, List<Building> buildings)
+    {
+        if (frontierName == null || home == null || own == null) return false;
+        bool combatImminent = FrontierCombatImminent(tick, hud);
+        if (hud != null)
+        {
+            EvaluateFrontierFearPosture(tick, hud, own);
+            combatImminent |= frontierFearDecision.NeutralizeBeforeFight || frontierFearDecision.EconomyBoomForbidden;
+        }
+        if (!combatImminent) return false;
+
+        var ownBad = own.Where(b => IsBadFearStructure(b.Type)).OrderBy(b => b.Id).ToList();
+        if (frontierActiveFearTarget == FearPosture.EconomyBoom)
+        {
+            frontierActiveFearTarget = hud != null && frontierFearDecision.Posture == FearPosture.CombatSurge
+                ? FearPosture.CombatSurge
+                : FearPosture.Neutral;
+        }
+        if (ownBad.Count == 0) return false;
+        int clock = hud != null ? hud->game_time : tick;
+        return TryDemolishFearBuilding(tick, clock, ownBad, "imminent battle neutralization (prevent -25% combat penalty)");
+    }
+
+    private BuildOption SelectCostOptimalFearOption(FearPosture posture)
+    {
+        var check = mapperAvailable ?? E.IsMapperAvailable;
+        string[] keys = posture == FearPosture.EconomyBoom
+            ? new[] { "cesspit", "dunkingstool", "dungeon", "gallows" }
+            : new[] { "dancingbear", "maypole", "garden" };
+        for (int i = 0; i < keys.Length; i++)
+        {
+            BuildOption opt = BuildOption.Find(keys[i]);
+            if (opt != null && check((int)opt.Mapper)) return opt;
+        }
+        return null;
+    }
+
+    private static void FearFootprintBounds(int structureType, out int minOff, out int maxOff)
+    {
+        if (structureType == Dungeon)
+        {
+            minOff = -2;
+            maxOff = 2;
+            return;
+        }
+        minOff = -1;
+        maxOff = 1;
+    }
+
+    private static void ReligionFootprintBounds(ReligionTier tier, out int minOff, out int maxOff)
+    {
+        switch (tier)
+        {
+            case ReligionTier.Cathedral:
+                minOff = -6;
+                maxOff = 6;
+                return;
+            case ReligionTier.Church:
+                minOff = -4;
+                maxOff = 4;
+                return;
+            default:
+                minOff = -3;
+                maxOff = 2;
+                return;
+        }
+    }
+
+    private static BuildOption ReligionBuildOption(ReligionTier tier)
+    {
+        switch (tier)
+        {
+            case ReligionTier.Chapel: return BuildOption.Find("chapel");
+            case ReligionTier.Church: return BuildOption.Find("church");
+            case ReligionTier.Cathedral: return BuildOption.Find("cathedral");
+            default: return null;
+        }
+    }
+
+    private bool IsCivicTileBlockedByProtection(int type, int px, int py, HashSet<int> stockpileReserve)
+    {
+        if (!GameWorld.ContainsCoordinate(px, py)) return true;
+        if (curtain != null)
+        {
+            if (Reserved(px, py)) return true;
+        }
+        else if (frontierEarlyPost != null && frontierEarlyPost.Any(s => Math.Abs(s.X - px) <= 3 && Math.Abs(s.Y - py) <= 3))
+        {
+            return true;
+        }
+        if (reservedOuter != null && reservedOuter.Reserved(px, py)) return true;
+        if (InnerLayer != null && (InnerLayer.Reserved(px, py) || InnerLayer.BlocksGateOutlet(px, py, true))) return true;
+        if (shared != null && (shared.Reserved(px, py) || shared.BlocksGateOutlet(px, py, true))) return true;
+        if (previousPerimeters != null)
+        {
+            for (int i = 0; i < previousPerimeters.Count; i++)
+            {
+                var p = previousPerimeters[i];
+                if (p != null && (p.Reserved(px, py) || p.BlocksGateOutlet(px, py, true))) return true;
+            }
+        }
+        if (FrontierResourceReserved(px, py) || FrontierMoatGroundReserved(px, py) || FrontierMineralReserved(type, px, py))
+            return true;
+        if (stockpileReserve != null && stockpileReserve.Contains(EstateCell(px, py))) return true;
+        return false;
+    }
+
+    private bool IsCivicFootprintSafeAndClear(
+        int type, int sx, int sy, int minOff, int maxOff,
+        List<Building> buildings,
+        List<TeamEnclosure.CapacitySite> corePads,
+        List<Building> gates,
+        HashSet<int> stockpileReserve,
+        Func<int, int, E.LogicDebugInfo> read)
+    {
+        if (home == null || !GameWorld.ContainsCoordinate(sx, sy)) return false;
+        if (buildings != null && !WithinKeepEstate(home, buildings, sx, sy)) return false;
+
+        int halfExtent = Math.Max(-minOff, maxOff);
+        // Never clog the keep doorway or keep perimeter.
+        if (Math.Abs(sx - (home.X + 3)) <= 5 + halfExtent && Math.Abs(sy - (home.Y + 3)) <= 5 + halfExtent)
+            return false;
+
+        // Never block reserved core castle pads or in-flight castle service attempts.
+        int padClearance = Math.Max(7, halfExtent + 5);
+        if (corePads != null)
+        {
+            for (int i = 0; i < corePads.Count; i++)
+            {
+                var pad = corePads[i];
+                if (Math.Abs(pad.X - sx) < padClearance && Math.Abs(pad.Y - sy) < padClearance)
+                    return false;
+            }
+        }
+        if (layerServiceAttempts != null)
+        {
+            for (int i = 0; i < layerServiceAttempts.Count; i++)
+            {
+                var a = layerServiceAttempts[i];
+                if (Math.Abs(a.X - sx) < padClearance && Math.Abs(a.Y - sy) < padClearance)
+                    return false;
+            }
+        }
+
+        // Never block standing gatehouses (keeps worker/troop gate approaches open).
+        int gateClearance = 5 + halfExtent;
+        if (gates != null)
+        {
+            for (int i = 0; i < gates.Count; i++)
+            {
+                var g = gates[i];
+                if (Math.Abs(sx - (g.X + 2)) <= gateClearance && Math.Abs(sy - (g.Y + 2)) <= gateClearance)
+                    return false;
+            }
+        }
+
+        // Never overlap standing civic/fear/religion structures even if synthetic terrain did not paint structure_layer.
+        if (buildings != null)
+        {
+            for (int i = 0; i < buildings.Count; i++)
+            {
+                var b = buildings[i];
+                if (b == null || b.Owner != seat) continue;
+                if (IsFearStructure(b.Type) || IsReligionStructure(b.Type))
+                {
+                    int bHalf = b.Type == Cathedral ? 6 : b.Type == Church ? 4 : b.Type == Chapel ? 3 : b.Type == Dungeon ? 2 : 1;
+                    if (Math.Abs(sx - b.X) <= halfExtent + bHalf + 1 && Math.Abs(sy - b.Y) <= halfExtent + bHalf + 1)
+                        return false;
+                }
+            }
+        }
+
+        // Never place within enemy combat reach.
+        if (observedEnemyTroops != null)
+        {
+            for (int i = 0; i < observedEnemyTroops.Count; i++)
+            {
+                if (observedEnemyTroops[i].Distance(sx, sy) <= 28) return false;
+            }
+        }
+
+        // Reject any footprint or 1-tile walking border colliding with Stockpile #2, walls, gates, or moats.
+        for (int dx = minOff - 1; dx <= maxOff + 1; dx++)
+        {
+            for (int dy = minOff - 1; dy <= maxOff + 1; dy++)
+            {
+                int px = sx + dx, py = sy + dy;
+                if (IsCivicTileBlockedByProtection(type, px, py, stockpileReserve))
+                    return false;
+            }
+        }
+
+        // Verify the entire building footprint is flat, clear, dry, non-oasis, and non-mineral.
+        int baseHeight = -1;
+        for (int dx = minOff; dx <= maxOff; dx++)
+        {
+            for (int dy = minOff; dy <= maxOff; dy++)
+            {
+                int px = sx + dx, py = sy + dy;
+                var t = read(px, py);
+                if (t.structure_layer != 0 || t.path_connection_layer <= 0 || TeamEnclosure.Wall(t) ||
+                    t.occupancy_layer != 0 || EstateTree(t) ||
+                    t.height_layer != t.default_height_layer ||
+                    t.town_iron > 0 || t.town_stone_value > 0 || t.town_oasis > 0 ||
+                    (t.logic_layer & WoodcutterBlockedLogic) != 0)
+                    return false;
+                if (baseHeight < 0) baseHeight = t.default_height_layer;
+                else if (t.default_height_layer != baseHeight) return false;
+            }
+        }
+
+        // Require at least one clear walkable rim tile so no building boxes itself or a narrow aisle in.
+        bool hasWalkableRim = false;
+        for (int off = minOff; off <= maxOff && !hasWalkableRim; off++)
+        {
+            int[][] rim = {
+                new[] { sx + off, sy + minOff - 1 },
+                new[] { sx + off, sy + maxOff + 1 },
+                new[] { sx + minOff - 1, sy + off },
+                new[] { sx + maxOff + 1, sy + off }
+            };
+            for (int i = 0; i < rim.Length; i++)
+            {
+                int rx = rim[i][0], ry = rim[i][1];
+                if (!GameWorld.ContainsCoordinate(rx, ry)) continue;
+                var rt = read(rx, ry);
+                if (rt.structure_layer == 0 && rt.path_connection_layer > 0 && !TeamEnclosure.Wall(rt) &&
+                    rt.height_layer == rt.default_height_layer &&
+                    (rt.logic_layer & WoodcutterBlockedLogic) == 0)
+                {
+                    hasWalkableRim = true;
+                    break;
+                }
+            }
+        }
+        return hasWalkableRim;
+    }
+
+    private List<TeamEnclosure.CapacitySite> CollectProtectedCorePads(List<Building> buildings)
+    {
+        var pads = new List<TeamEnclosure.CapacitySite>();
+        if (InnerLayer != null && buildings != null)
+            pads.AddRange(LayerSlots(InnerLayer, buildings, 1));
+        if (layerCapacity != null)
+        {
+            foreach (var list in layerCapacity.Values)
+            {
+                if (list != null) pads.AddRange(list);
+            }
+        }
+        return pads;
+    }
+
+    private bool FindSafeFearPlacementSite(BuildOption option, int clock, List<Building> own, List<Building> buildings,
+        out int x, out int y, out string why)
+    {
+        x = y = 0;
+        why = "no safe protected fear structure site available";
+        if (option == null || home == null) return false;
+        var baseRead = layerTerrain ?? Terrain;
+        if (baseRead == null) return false;
+
+        var tileCache = new Dictionary<int, E.LogicDebugInfo>();
+        Func<int, int, E.LogicDebugInfo> read = (px, py) => {
+            int cell = EstateCell(px, py);
+            E.LogicDebugInfo cached;
+            if (!tileCache.TryGetValue(cell, out cached)) tileCache[cell] = cached = baseRead(px, py);
+            return cached;
+        };
+
+        int type = (int)option.Structure;
+        int minOff, maxOff;
+        FearFootprintBounds(type, out minOff, out maxOff);
+        var stockpileReserve = StockpileExpansionReserve(buildings, InnerLayer, read);
+        var corePads = CollectProtectedCorePads(buildings);
+        var gates = buildings == null ? new List<Building>()
+            : buildings.Where(b => TeamEnclosure.Gate(b.Type) && (b.Owner == seat || (alliedLords != null && alliedLords.Contains(b.Owner)))).ToList();
+        var protectedEnclosure = shared ?? InnerLayer;
+
+        int exDx = enemy != null ? enemy.X - home.X : 0;
+        int exDy = enemy != null ? enemy.Y - home.Y : 0;
+
+        bool found = false;
+        int bestTier = int.MaxValue;
+        int bestScore = int.MaxValue;
+        int bestX = 0, bestY = 0;
+        bool bestProtected = false;
+
+        for (int radius = 8; radius <= 34; radius += 2)
+        {
+            for (int dx = -radius; dx <= radius; dx += 2)
+            {
+                for (int dy = -radius; dy <= radius; dy += 2)
+                {
+                    if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != radius) continue;
+                    int sx = home.X + dx, sy = home.Y + dy;
+                    if (!GameWorld.ContainsCoordinate(sx, sy) || IsFearSiteRejected(sx, sy, clock)) continue;
+
+                    bool inProtected = protectedEnclosure != null && protectedEnclosure.ContainsInterior(sx, sy, 3);
+                    if (!inProtected && InnerLayer != null && InnerLayer.ContainsInterior(sx, sy, 3))
+                        inProtected = true;
+
+                    bool awayFromEnemy = enemy == null || (long)dx * exDx + (long)dy * exDy <= 0;
+                    int tier = inProtected ? 0 : (awayFromEnemy ? 1 : 2);
+                    if (found && tier > bestTier) continue;
+
+                    if (!IsCivicFootprintSafeAndClear(type, sx, sy, minOff, maxOff, buildings, corePads, gates, stockpileReserve, read))
+                        continue;
+
+                    int dist = Math.Abs(dx) + Math.Abs(dy);
+                    int score = dist;
+                    if (!found || tier < bestTier || (tier == bestTier && (score < bestScore ||
+                        (score == bestScore && (sx < bestX || (sx == bestX && sy < bestY))))))
+                    {
+                        found = true;
+                        bestTier = tier;
+                        bestScore = score;
+                        bestX = sx;
+                        bestY = sy;
+                        bestProtected = inProtected;
+                    }
+                }
+            }
+            if (found && bestTier == 0) break;
+        }
+
+        if (!found) return false;
+        x = bestX;
+        y = bestY;
+        why = (bestProtected ? "protected interior" : "safe back-of-keep") + " fear site clear of core pads, stockpile #2, gates, and walls";
+        return true;
+    }
+
+    private bool ManageFrontierFearPosture(int tick, E.PlayStateReturnData* hud, List<Building> own, List<Building> buildings, Battlefield board)
+    {
+        if (frontierName == null || home == null || hud == null || own == null) return false;
+        if (hud->population <= 0) return false;
+
+        FearPostureDecision dec = EvaluateFrontierFearPosture(tick, hud, own);
+        FearPosture target = frontierActiveFearTarget;
+        int clock = hud->game_time;
+        int needed = EconomyPolicy.FearBuildingCount(hud->population);
+        var ownBad = own.Where(b => IsBadFearStructure(b.Type)).OrderBy(b => b.Id).ToList();
+        var ownGood = own.Where(b => IsGoodFearStructure(b.Type)).OrderBy(b => b.Id).ToList();
+
+        // Hard safety invariant: never allow Bad Fear structures during imminent battle or peace-end lead window.
+        if (dec.NeutralizeBeforeFight || dec.EconomyBoomForbidden || FrontierCombatImminent(tick, hud))
+        {
+            if (ownBad.Count > 0)
+                return TryDemolishFearBuilding(tick, clock, ownBad, "imminent battle neutralization (prevent -25% combat penalty)");
+            if (target == FearPosture.EconomyBoom)
+                target = frontierActiveFearTarget = FearPosture.Neutral;
+        }
+
+        if (target == FearPosture.Neutral)
+        {
+            if (ownBad.Count > 0 && (dec.NeutralizeBeforeFight || tick >= nextFearActionTick))
+            {
+                if (TryDemolishFearBuilding(tick, clock, ownBad, "switching Fear posture to Neutral (0)"))
+                {
+                    if (!dec.NeutralizeBeforeFight) nextFearActionTick = tick + FearBuildCadenceTicks;
+                    return true;
+                }
+            }
+            if (FrontierEconomyActive && ownGood.Count > 0 && tick >= nextFearActionTick)
+            {
+                if (TryDemolishFearBuilding(tick, clock, ownGood, "removing +5 slack penalty for Neutral (0)"))
+                {
+                    nextFearActionTick = tick + FearBuildCadenceTicks;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (target == FearPosture.EconomyBoom)
+        {
+            if (ownGood.Count > 0 && tick >= nextFearActionTick)
+            {
+                if (TryDemolishFearBuilding(tick, clock, ownGood, "clearing Good structures before -5 EconomyBoom"))
+                {
+                    nextFearActionTick = tick + FearBuildCadenceTicks;
+                    return true;
+                }
+            }
+            if (ownGood.Count == 0 && ownBad.Count < needed && hud->fear_factor > -5 && tick >= nextFearActionTick)
+            {
+                BuildOption opt = SelectCostOptimalFearOption(FearPosture.EconomyBoom);
+                if (opt == null) return false;
+                int structType = (int)opt.Structure;
+                if (settlementRequests != null && settlementRequests.ContainsKey(structType)) return false;
+                int cost = MapperGoldCost(opt.Mapper);
+                int availGold = LiveAvailableGold(hud, PendingGoldDebits(clock), 0);
+                if (availGold - cost < WorkforceBudget.OperatingCashReserve) return false;
+                int x, y;
+                string why;
+                if (!FindSafeFearPlacementSite(opt, clock, own, buildings, out x, out y, out why))
+                {
+                    nextFearActionTick = tick + 300;
+                    return false;
+                }
+                var plan = new Plan(opt.Name, needed, 34);
+                if (TryFrontierSettlementBuild(plan, tick, hud, own, board, x, y, why))
+                {
+                    nextFearActionTick = tick + FearBuildCadenceTicks;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // target == FearPosture.CombatSurge (+5)
+        if (ownBad.Count > 0)
+        {
+            if (TryDemolishFearBuilding(tick, clock, ownBad, "clearing Bad structures before +5 CombatSurge"))
+            {
+                if (!dec.NeutralizeBeforeFight) nextFearActionTick = tick + FearBuildCadenceTicks;
+                return true;
+            }
+        }
+        if (ownBad.Count == 0 && ownGood.Count < needed && hud->fear_factor < 5 && tick >= nextFearActionTick)
+        {
+            BuildOption opt = SelectCostOptimalFearOption(FearPosture.CombatSurge);
+            if (opt == null) return false;
+            int structType = (int)opt.Structure;
+            if (settlementRequests != null && settlementRequests.ContainsKey(structType)) return false;
+            int cost = MapperGoldCost(opt.Mapper);
+            int availGold = LiveAvailableGold(hud, PendingGoldDebits(clock), 0);
+            if (availGold - cost < WorkforceBudget.OperatingCashReserve) return false;
+            int x, y;
+            string why;
+            if (!FindSafeFearPlacementSite(opt, clock, own, buildings, out x, out y, out why))
+            {
+                nextFearActionTick = tick + 300;
+                return false;
+            }
+            var plan = new Plan(opt.Name, needed, 34);
+            if (TryFrontierSettlementBuild(plan, tick, hud, own, board, x, y, why))
+            {
+                nextFearActionTick = tick + FearBuildCadenceTicks;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Manhattan <= 40 Reach-Gated Religion Placement (Chapel 36, Church 37, Cathedral 38)
+    // -----------------------------------------------------------------------------------------
+
+    private double FrontierReligionHorizonMonths(E.PlayStateReturnData* hud)
+    {
+        if (hud == null)
+            return peaceActive ? Math.Min(36.0, Math.Max(6.0, peaceMinutes * 3.0)) : 6.0;
+        if (peaceActive)
+        {
+            if (peaceEndClock > 0)
+            {
+                int remTicks = peaceEndClock - hud->game_time;
+                if (remTicks <= 0) return 0.5;
+                double remMo = (double)remTicks / EconomyPolicy.TicksPerMonth;
+                return remMo > 36.0 ? 36.0 : remMo;
+            }
+            double fallback = peaceMinutes > 0 ? peaceMinutes * 3.0 : 12.0;
+            return fallback > 36.0 ? 36.0 : fallback;
+        }
+        if (frontierThreat > 0 || closeWorkforceThreat > 0 || castleDefenseStarted > 0 || frontierMarching)
+            return 3.0;
+        // Stable, wealthy late-game towns without active combat pressure can amortize permanent Church/Cathedral over 30m.
+        if (hud->population >= 120 && hud->total_food >= 60 && hud->gold >= 1200)
+            return 30.0;
+        return 6.0;
+    }
+
+    private List<int> ReadLiveCivilianPositions(Battlefield board)
+    {
+        if (readCivilianPositions != null) return readCivilianPositions(seat);
+        if (board == null) return null;
+        return board.CivilianPositions(seat);
+    }
+
+    private static int CountCiviliansWithinReligionReach(int siteX, int siteY, List<int> civilianCells)
+    {
+        if (civilianCells == null) return -1;
+        int count = 0;
+        for (int i = 0; i < civilianCells.Count; i++)
+        {
+            int cell = civilianCells[i];
+            int cx = cell / GameWorld.NativeWidth;
+            int cy = cell % GameWorld.NativeWidth;
+            if (EconomyPolicy.IsWithinReligionReach(siteX, siteY, cx, cy))
+                count++;
+        }
+        return count;
+    }
+
+    private bool SelectFrontierReligionPlanAndSite(
+        int tick, E.PlayStateReturnData* hud, List<Building> own, List<Building> buildings, Battlefield board,
+        out ReligionColdStartDecision bestDecision, out int bestX, out int bestY, out int measuredReach, out string why)
+    {
+        bestDecision = default(ReligionColdStartDecision);
+        bestX = bestY = 0;
+        measuredReach = -1;
+        why = "religion cold-start gates not met";
+        if (frontierName == null || home == null || hud == null || own == null) return false;
+        if (hud->population <= 0) return false;
+
+        int existingCathedrals = own.Count(b => b.Type == Cathedral);
+        if (existingCathedrals > 0)
+        {
+            why = "cathedral already standing";
+            return false;
+        }
+        int existingChurches = own.Count(b => b.Type == Church);
+        int existingChapels = own.Count(b => b.Type == Chapel);
+        int existingTotal = existingChapels + existingChurches + existingCathedrals;
+        ReligionTier existingMaxTier = existingChurches > 0 ? ReligionTier.Church
+            : existingChapels > 0 ? ReligionTier.Chapel : ReligionTier.None;
+
+        double horizonMo = FrontierReligionHorizonMonths(hud);
+        if (horizonMo < EconomyPolicy.MinReligionHorizonMonths - 1e-9)
+        {
+            frontierReligionDecision = default(ReligionColdStartDecision);
+            why = "cold-start religion horizon below 11m";
+            return false;
+        }
+
+        int clock = hud->game_time;
+        int availGold = LiveAvailableGold(hud, PendingGoldDebits(clock), 0);
+        int nonTax25 = hud->upcoming_total_popularity - hud->tax_popularity;
+        int baseNonTaxPop = nonTax25 >= 0 ? nonTax25 / 25 : (nonTax25 - 24) / 25;
+
+        List<int> civilians = ReadLiveCivilianPositions(board);
+        bool hasMeasuredCivilians = civilians != null && civilians.Count > 0;
+        // When upgrading from an existing Chapel/Church, evaluate permanent base only (R = -1)
+        // so we never double-count blessings or build a duplicate Chapel.
+        bool evaluateBlessingReach = existingTotal == 0 && hasMeasuredCivilians;
+
+        var baseRead = layerTerrain ?? Terrain;
+        if (baseRead == null) return false;
+        var tileCache = new Dictionary<int, E.LogicDebugInfo>();
+        Func<int, int, E.LogicDebugInfo> read = (px, py) => {
+            int cell = EstateCell(px, py);
+            E.LogicDebugInfo cached;
+            if (!tileCache.TryGetValue(cell, out cached)) tileCache[cell] = cached = baseRead(px, py);
+            return cached;
+        };
+
+        var stockpileReserve = StockpileExpansionReserve(buildings, InnerLayer, read);
+        var corePads = CollectProtectedCorePads(buildings);
+        var gates = buildings == null ? new List<Building>()
+            : buildings.Where(b => TeamEnclosure.Gate(b.Type) && (b.Owner == seat || (alliedLords != null && alliedLords.Contains(b.Owner)))).ToList();
+        var checkMapper = mapperAvailable ?? E.IsMapperAvailable;
+        var protectedEnclosure = shared ?? InnerLayer;
+
+        // Build deterministic candidate sites: civilian centroid (if measured) + concentric rings around keep.
+        var candidateCells = new List<int>();
+        var seen = new HashSet<int>();
+        Action<int, int> addCandidate = (cx, cy) => {
+            if (!GameWorld.ContainsCoordinate(cx, cy)) return;
+            int cell = EstateCell(cx, cy);
+            if (seen.Add(cell)) candidateCells.Add(cell);
+        };
+
+        if (evaluateBlessingReach)
+        {
+            long sumX = 0, sumY = 0;
+            for (int i = 0; i < civilians.Count; i++)
+            {
+                sumX += civilians[i] / GameWorld.NativeWidth;
+                sumY += civilians[i] % GameWorld.NativeWidth;
+            }
+            int centX = (int)(sumX / civilians.Count);
+            int centY = (int)(sumY / civilians.Count);
+            for (int r = 0; r <= 18; r += 3)
+            {
+                for (int dx = -r; dx <= r; dx += 3)
+                {
+                    for (int dy = -r; dy <= r; dy += 3)
+                    {
+                        if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
+                        addCandidate(centX + dx, centY + dy);
+                    }
+                }
+            }
+        }
+
+        for (int r = 10; r <= 46; r += 3)
+        {
+            for (int dx = -r; dx <= r; dx += 3)
+            {
+                for (int dy = -r; dy <= r; dy += 3)
+                {
+                    if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
+                    addCandidate(home.X + dx, home.Y + dy);
+                }
+            }
+        }
+
+        bool found = false;
+        ReligionColdStartDecision winningDec = default(ReligionColdStartDecision);
+        int winX = 0, winY = 0, winReach = -1;
+        bool winProtected = false;
+        int winDist = int.MaxValue;
+
+        // Pre-check unmeasured permanent-base fallback quickly if no live civilians are available.
+        ReligionColdStartDecision unmeasuredFallback = default(ReligionColdStartDecision);
+        if (!evaluateBlessingReach)
+        {
+            unmeasuredFallback = EconomyPolicy.EvaluateReligionColdStart(
+                hud->population, hud->popularity, baseNonTaxPop, -1, horizonMo, availGold,
+                WorkforceBudget.OperatingCashReserve, EconomyPolicy.DefaultReligionWorkerWagePerMonth, 0);
+            if (!unmeasuredFallback.ShouldBuild || unmeasuredFallback.Tier <= existingMaxTier)
+            {
+                frontierReligionDecision = unmeasuredFallback;
+                lastReligionMeasuredReach = -1;
+                why = "unmeasured reach rejects Chapel and permanent Church/Cathedral threshold not met";
+                return false;
+            }
+        }
+
+        for (int i = 0; i < candidateCells.Count; i++)
+        {
+            int sx = candidateCells[i] / GameWorld.NativeWidth;
+            int sy = candidateCells[i] % GameWorld.NativeWidth;
+            if (IsReligionSiteRejected(sx, sy, clock)) continue;
+
+            int reach = evaluateBlessingReach ? CountCiviliansWithinReligionReach(sx, sy, civilians) : -1;
+            ReligionColdStartDecision dec = evaluateBlessingReach
+                ? EconomyPolicy.EvaluateReligionColdStart(
+                    hud->population, hud->popularity, baseNonTaxPop, reach, horizonMo, availGold,
+                    WorkforceBudget.OperatingCashReserve, EconomyPolicy.DefaultReligionWorkerWagePerMonth, 0)
+                : unmeasuredFallback;
+
+            if (!dec.ShouldBuild || dec.Tier == ReligionTier.None || dec.Tier <= existingMaxTier)
+                continue;
+
+            BuildOption opt = ReligionBuildOption(dec.Tier);
+            if (opt == null || !checkMapper((int)opt.Mapper)) continue;
+
+            int minOff, maxOff;
+            ReligionFootprintBounds(dec.Tier, out minOff, out maxOff);
+            if (!IsCivicFootprintSafeAndClear((int)opt.Structure, sx, sy, minOff, maxOff, buildings, corePads, gates, stockpileReserve, read))
+                continue;
+
+            bool inProtected = (protectedEnclosure != null && protectedEnclosure.ContainsInterior(sx, sy, 3)) ||
+                (InnerLayer != null && InnerLayer.ContainsInterior(sx, sy, 3));
+            int dist = Math.Abs(sx - home.X) + Math.Abs(sy - home.Y);
+
+            bool better = !found;
+            if (!better)
+            {
+                if (dec.NetProfitGold > winningDec.NetProfitGold + 1e-6) better = true;
+                else if (Math.Abs(dec.NetProfitGold - winningDec.NetProfitGold) <= 1e-6)
+                {
+                    if (reach > winReach) better = true;
+                    else if (reach == winReach)
+                    {
+                        if (inProtected != winProtected) better = inProtected;
+                        else if (dist < winDist) better = true;
+                        else if (dist == winDist && (sx < winX || (sx == winX && sy < winY))) better = true;
+                    }
+                }
+            }
+            if (better)
+            {
+                found = true;
+                winningDec = dec;
+                winX = sx;
+                winY = sy;
+                winReach = reach;
+                winProtected = inProtected;
+                winDist = dist;
+            }
+        }
+
+        if (!found)
+        {
+            frontierReligionDecision = default(ReligionColdStartDecision);
+            lastReligionMeasuredReach = evaluateBlessingReach ? 0 : -1;
+            why = evaluateBlessingReach
+                ? "no safe religion site reached ceil(0.25*P) civilians within Manhattan<=40 or met permanent Church/Cathedral fallback"
+                : "no safe flat footprint available for permanent Church/Cathedral";
+            return false;
+        }
+
+        bestDecision = winningDec;
+        bestX = winX;
+        bestY = winY;
+        measuredReach = winReach;
+        frontierReligionDecision = winningDec;
+        lastReligionMeasuredReach = winReach;
+        lastReligionSiteX = winX;
+        lastReligionSiteY = winY;
+        why = winningDec.BlessingCredited
+            ? "reach-gated " + winningDec.Tier + " reaching " + winReach + "/" + hud->population + " civilians within Manhattan<=40"
+            : "permanent-base " + winningDec.Tier + " fallback (+" + winningDec.PermanentBaseBonus + " base, reach " +
+                (winReach < 0 ? "unmeasured" : winReach + "/" + hud->population + " dispersed") + ")";
+        return true;
+    }
+
+    private bool ManageFrontierReligion(int tick, E.PlayStateReturnData* hud, List<Building> own, List<Building> buildings, Battlefield board)
+    {
+        if (frontierName == null || home == null || hud == null || own == null) return false;
+        if (tick < nextReligionCheckTick) return false;
+        if (FrontierCombatImminent(tick, hud) || hud->total_food < 35) return false;
+        if (settlementRequests != null &&
+            (settlementRequests.ContainsKey(Chapel) || settlementRequests.ContainsKey(Church) || settlementRequests.ContainsKey(Cathedral)))
+            return false;
+
+        int clock = hud->game_time;
+        if (workforce != null && !workforce.MayOpen(Chapel, 1, hud->peasants_available_for_troops, PendingWorkplace(clock), false))
+            return false;
+
+        nextReligionCheckTick = tick + ReligionCheckCadenceTicks;
+        ReligionColdStartDecision dec;
+        int x, y, reach;
+        string why;
+        if (!SelectFrontierReligionPlanAndSite(tick, hud, own, buildings, board, out dec, out x, out y, out reach, out why))
+            return false;
+
+        BuildOption opt = ReligionBuildOption(dec.Tier);
+        if (opt == null) return false;
+        var plan = new Plan(opt.Name, 1, 40);
+        return TryFrontierSettlementBuild(plan, tick, hud, own, board, x, y, why);
     }
 }
