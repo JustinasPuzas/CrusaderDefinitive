@@ -241,8 +241,10 @@ public sealed unsafe partial class Captain
         bool activeThreat=closeWorkforceThreat>=2 || frontierThreat>=3 || castleDefenseStarted>0;
         bool hasCrossbows=Count(counts,StoneBarracks)>0 && hud->resources[GoodCrossbows]>0 && hud->resources[GoodLeatherArmour]>0;
         bool hasPikes=Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0;
+        bool hasSwords=Count(counts,StoneBarracks)>0 && hud->resources[GoodSwords]>0 && hud->resources[GoodMetalArmour]>0;
+        bool hasMaces=Count(counts,StoneBarracks)>0 && hud->resources[GoodMaces]>0 && hud->resources[GoodLeatherArmour]>0;
         bool hasBows=Count(counts,StoneBarracks)>0 && hud->resources[GoodBows]>0;
-        bool hasStockedWeapons=hasCrossbows || hasPikes || hasBows;
+        bool hasStockedWeapons=hasCrossbows || hasPikes || hasSwords || hasMaces || hasBows;
         bool postOpening=firstRegularHireObserved || fighters>0;
         // Preserve opening pre-first-hire paid-supply recovery when there is no active threat.
         if(!activeThreat && (!postOpening || !hasStockedWeapons))return false;
@@ -262,6 +264,12 @@ public sealed unsafe partial class Captain
         if(hasPikes && (activeThreat || fighters<stockedCap) &&
             defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_PIKEMAN,hud))
             return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_PIKEMAN,true);
+        if(hasSwords && (activeThreat || fighters<stockedCap) &&
+            defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_SWORDSMAN,hud))
+            return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_SWORDSMAN,true);
+        if(hasMaces && (activeThreat || fighters<stockedCap) &&
+            defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_MACEMAN,hud))
+            return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_MACEMAN,true);
         if(hasBows && (activeThreat || fighters<stockedCap) &&
             defensiveFunds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud))
             return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER,true);
@@ -284,6 +292,12 @@ public sealed unsafe partial class Captain
         if(Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 &&
             funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_PIKEMAN,hud))
             return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_PIKEMAN,emergency);
+        if(Count(counts,StoneBarracks)>0 && hud->resources[GoodSwords]>0 && hud->resources[GoodMetalArmour]>0 &&
+            funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_SWORDSMAN,hud))
+            return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_SWORDSMAN,emergency);
+        if(Count(counts,StoneBarracks)>0 && hud->resources[GoodMaces]>0 && hud->resources[GoodLeatherArmour]>0 &&
+            funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_MACEMAN,hud))
+            return RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_MACEMAN,emergency);
         if(!allowMercenary)return false;
         if(Count(counts,MercenaryPost)>0 && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SWORDSMAN,hud))
             return RecruitFrontierUnit(tick,hud,(Enums.eChimps)Sword,emergency);
@@ -315,7 +329,7 @@ public sealed unsafe partial class Captain
         }
         int guard=HomeDefenders(total);
         int melee=EffectiveFrontierCount(Pikeman,tick)+EffectiveFrontierCount(Swordsman,tick)+
-            EffectiveFrontierCount(Sword,tick)+EffectiveFrontierCount(BedouinEunuch,tick);
+            EffectiveFrontierCount(Maceman,tick)+EffectiveFrontierCount(Sword,tick)+EffectiveFrontierCount(BedouinEunuch,tick);
         int shooters=EffectiveFrontierCount(Crossbowman,tick)+EffectiveFrontierCount(Archer,tick)+
             Math.Max(ownMix[0],EffectiveFrontierCount(Sling,tick))+Math.Max(ownMix[1],EffectiveFrontierCount(Bow,tick));
         int horses=Math.Max(ownMix[2],EffectiveFrontierCount(Horse,tick));
@@ -334,7 +348,8 @@ public sealed unsafe partial class Captain
             Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet)<2) reserve+=240;
         int paidSupplyReserve=CopperPaidSupplyReserve(hud);
         if(paidSupplyReserve>reserve) reserve=paidSupplyReserve;
-        int funds=hud->gold-reserve;
+        int pendingDebits=paidSupplyReserve>0 ? 0 : PendingGoldDebits(nativeClock);
+        int funds=hud->gold-reserve-pendingDebits;
         if(funds<10) {
             TryRecruitDefensiveFallback(tick,hud,fighters,guard,shooters,melee,horses);
             return;
@@ -383,8 +398,18 @@ public sealed unsafe partial class Captain
         }
         if(RecruitFrontierMoat(tick,hud))return;
         if(Count(counts,MercenaryPost)==0) {
-            if(Count(counts,StoneBarracks)>0 && hud->resources[GoodBows]>0)
+            if(Count(counts,StoneBarracks)>0 && hud->resources[GoodBows]>0 &&
+                funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud))
                 RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER);
+            else if(Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 &&
+                funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_PIKEMAN,hud))
+                RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_PIKEMAN);
+            else if(Count(counts,StoneBarracks)>0 && hud->resources[GoodSwords]>0 && hud->resources[GoodMetalArmour]>0 &&
+                funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_SWORDSMAN,hud))
+                RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_SWORDSMAN);
+            else if(Count(counts,StoneBarracks)>0 && hud->resources[GoodMaces]>0 && hud->resources[GoodLeatherArmour]>0 &&
+                funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_MACEMAN,hud))
+                RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_MACEMAN);
             else if(Count(counts,BedouinStockade)>0 && funds>=25)
                 RecruitFrontierUnit(tick,hud,(Enums.eChimps)(funds>=40 && tick%20==0 ? CamelLancer : BedouinSkirmisher));
             else TryRecruitDefensiveFallback(tick,hud,fighters,guard,shooters,melee,horses);
@@ -404,6 +429,12 @@ public sealed unsafe partial class Captain
         else if(tick%40==0) type=FrontierSupportRecruitType(hud);
         if(type==0 && Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0)
             type=Pikeman;
+        if(type==0 && Count(counts,StoneBarracks)>0 && hud->resources[GoodSwords]>0 && hud->resources[GoodMetalArmour]>0 &&
+            funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_SWORDSMAN,hud))
+            type=Swordsman;
+        if(type==0 && Count(counts,StoneBarracks)>0 && hud->resources[GoodMaces]>0 && hud->resources[GoodLeatherArmour]>0 &&
+            funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_MACEMAN,hud))
+            type=Maceman;
         // The team leader's chosen focus allocates discretionary recruits after the
         // keep, engineer crew and allied siege escort have had first call on supplies.
         if(type==0 && tick%40==0) {
