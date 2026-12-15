@@ -100,6 +100,7 @@ public sealed unsafe partial class Captain
 
     // Resource/Goods IDs (Enums.Goods)
     private const int GoodWood = (int)Goods.STORED_WOOD_PLANKS;
+    private const int GoodHops = (int)Goods.STORED_RAW_HOPS;
     private const int GoodStone = (int)Goods.STORED_STONE_BLOCKS;
     private const int GoodIron = (int)Goods.STORED_IRON_INGOTS;
     private const int GoodWheat = (int)Goods.STORED_RAW_WHEAT;
@@ -113,6 +114,8 @@ public sealed unsafe partial class Captain
     private const int GoodCrossbows = (int)Goods.STORED_CROSSBOWS;
     private const int GoodSpears = (int)Goods.STORED_SPEARS;
     private const int GoodPikes = (int)Goods.STORED_PIKES;
+    private const int GoodMaces = (int)Goods.STORED_MACES;
+    private const int GoodSwords = (int)Goods.STORED_SWORDS;
     private const int GoodLeatherArmour = (int)Goods.STORED_LEATHER_ARMOUR;
     private const int GoodMetalArmour = (int)Goods.STORED_METAL_ARMOUR;
 
@@ -179,7 +182,9 @@ public sealed unsafe partial class Captain
         reviews.Add(new {tick,stage,clock=hud->game_time,population=hud->population,housing=hud->housing_cap,
             gold=hud->gold,food=hud->total_food,tax=hud->tax_rate,wood=hud->resources[GoodWood],iron=hud->resources[GoodIron],
             ironMines=own.Count(b=>b.Type==IronMine),bakeries=own.Count(b=>b.Type==Bakery),
-            wheat=hud->resources[GoodWheat],flour=hud->resources[GoodFlour],idlePeasants=hud->peasants_available_for_troops,
+            wheat=hud->resources[GoodWheat],flour=hud->resources[GoodFlour],hops=hud->resources[GoodHops],ale=hud->resources[GoodAle],idlePeasants=hud->peasants_available_for_troops,
+            hopsFarms=own.Count(b=>b.Type==HopsFarm),breweries=own.Count(b=>b.Type==Brewer),
+            aleMode=frontierAleDecision.Mode.ToString(),breadMode=frontierBreadPlan.Mode.ToString(),
             netPopularity=hud->upcoming_total_popularity,popularity=hud->popularity,taxPenalty=hud->tax_popularity,innBonus=hud->inn_coverage_popularity,taxAmount=hud->tax_amount,
             crossbows=hud->resources[GoodCrossbows],leather=hud->resources[GoodLeatherArmour],dairies=own.Count(b=>b.Type==DairyFarm),tanners=own.Count(b=>b.Type==Tanner),
             stone=hud->resources[GoodStone],stoneTarget=frontierStoneTarget,quarries=own.Count(b=>b.Type==Quarry),oxTethers=own.Count(b=>b.Type==OxTether),
@@ -286,7 +291,7 @@ public sealed unsafe partial class Captain
             counts[p.Type] = total;
         }
         if(Count(counts,Granary)>0)hadGranary=true;
-        if(hud!=null) { observedGold=hud->gold; observedClock=hud->game_time; }
+        if(hud!=null) { observedGold=hud->gold; observedClock=hud->game_time; ObserveProductionRampClocks(hud->game_time); }
         if(FrontierEconomyActive)RefreshFrontierFoodMix(hud);
         ObserveCopperRecruitSites(own);
         bool estateReady=frontierName==null || FrontierCoreReady(hud);
@@ -330,8 +335,8 @@ public sealed unsafe partial class Captain
             .Where(p=>EstateBuildReady(p,hud) && WorkforceMayBuild(p,hud) && FrontierBuildAllowed(p,hud) && StoneIndustryAffordable(p,hud) && (p.Type!=EngineersGuild || tick>=8000 && (hud->gold>750 || own.Any(b=>SupportsBallista(b)) && hud->gold>350)))
             .Where(p=>p.Type!=Garden || peaceMinutes>0 && tick>9000 && hud->gold>550)
             .Where(p=>p.Type!=OxTether || Count(counts,Quarry)>0)
-            .Where(p=>p.Type!=Bakery || Count(counts,Mill)>0 || hud->resources[GoodFlour]>3)
-            .Where(p=>p.Type!=Mill || Count(counts,WheatFarm)>0 || (FrontierEconomyActive && frontierFoodMix.ImportWheat && Count(counts,Market)>0) || hud->resources[GoodWheat]>0)
+            .Where(p=>p.Type!=Bakery || Count(counts,Mill)>0 || hud->resources[GoodFlour]>3 || (FrontierEconomyActive && FrontierBakeryAllowedWithoutMill()))
+            .Where(p=>p.Type!=Mill || Count(counts,WheatFarm)>0 || (FrontierEconomyActive && FrontierMillAllowedByBreadPlan()) || hud->resources[GoodWheat]>0)
             .Where(p => p.Type != Hovel || (frontierName!=null ? housingReady : hud->housing_cap-hud->population<12))
             .OrderBy(p => needsGranary && p.Type==Granary ? -3 : crowded && p.Type==Hovel ? -2 : crowded && p.Type==Stockpile && hud->resources[GoodWood]<6 ? -1 : Count(counts,p.Type) == 0 && (p.Type==Granary || p.Type==Market || p.Type==MercenaryPost) ? 0 : 1)
             .ThenBy(p => frontierName!=null && workforce.FirstFoodOrTimber(p.Type) ? 0 : 1)
@@ -344,6 +349,10 @@ public sealed unsafe partial class Captain
             .ThenBy(p => FrontierFoodBuildPriority(p.Type, hud))
             .ThenBy(p => FrontierEconomyActive && frontierIron && p.Type==IronMine &&
                 frontierIronCrop.ShouldBuildIronMine && Count(counts,IronMine)<Math.Min(2,frontierIronCrop.TargetIronMines) &&
+                tick-Count(lastTrial,p.Type)>=150 ? 0 : 1)
+            .ThenBy(p => FrontierEconomyActive && Count(counts,Inn)>0 &&
+                ((p.Type==Brewer && Count(counts,Brewer)<frontierAleDecision.TargetBreweries) ||
+                 (p.Type==HopsFarm && Count(counts,HopsFarm)<frontierAleDecision.TargetHopsFarms)) &&
                 tick-Count(lastTrial,p.Type)>=150 ? 0 : 1)
             .ThenBy(p => Count(lastTrial,p.Type) + Count(counts,p.Type) * 32);
         foreach (var p in priorities)
@@ -508,7 +517,7 @@ public sealed unsafe partial class Captain
         // goods so newly purchased stone and construction timber can arrive.
         bool timberShortage=frontierName!=null && wood<16 && hud->housing_cap-hud->population<6;
         if((shared!=null && !enclosed || growthStage>0 || timberShortage) && (hud->resources[GoodStone]<10 || wood<16)) {
-            if(hud->resources[(int)Goods.STORED_RAW_HOPS]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
+            if(Count(counts,Brewer)==0 && hud->resources[GoodHops]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
             if(hud->resources[(int)Goods.STORED_PITCH_RAW]>0) playerOrders.Sell(Goods.STORED_PITCH_RAW);
         }
         if(BuildForRush && tick>7000 && tick<28000 && opponents.Count>=3 && gold<130) {

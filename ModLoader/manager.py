@@ -83,6 +83,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "dd2c339c0c6a96b1190838b8ed8c17d0268519bc4eda0b92785ee6e629491a92",  # Policy 4A EvaluateWeaponOrder/iron-cash-crop/Dairy+Tanner-leather/low-grass-archers release
         "d44098d6f444915e387904f1d70833286a6c16d3946bf03c52e5b9cd477b5490",  # ee3bfbb6 fixes: sloped QuarryFootprint + CastleServicePolicy overloads release
         "2770a53f3a0c54d691d2c6cb42c69924bbb4a8ac97b3fcfc9a600bed79319b91",  # EconomyPolicy.Manufacturing lot-5 models (3-way Fear, Religion, Ale, 9 chains) release
+        "6329d2322778c84c9c7727cb48fd42592ccc07d1f890aaf0288da3214e486cec",  # Hybrid lot-5 raw top-ups, 4-way Ale/Brewery switcher, arid Bread ladder & Double Rations wiring release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -100,6 +101,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "22870ae76cc2f730b0328a182530b6378c2671e71a94bf90afc8b45127adc435",  # Policy 4A EvaluateWeaponOrder/iron-cash-crop/Dairy+Tanner-leather/low-grass-archers release
         "d787ecb56f5a32f29eba29d43a83badc514a1ed9527e44511689df82b1157dbb",  # ee3bfbb6 fixes: wood=21 deadlock/enclosed lock/close orchards/desert cap/sloped quarry/StoneBarracks fallback release
         "a2806b03997c194729ef4e467e21672856c86e27f818937f2687dd2868459de4",  # EconomyPolicy.Manufacturing lot-5 models (3-way Fear, Religion, Ale, 9 chains) release
+        "39e92346563ab8b7f5c9bfb2ccd33711cf4605db9d1274c97cca25fbec4fbaab",  # Hybrid lot-5 raw top-ups, 4-way Ale/Brewery switcher, arid Bread ladder & Double Rations wiring release
     }),
 }
 

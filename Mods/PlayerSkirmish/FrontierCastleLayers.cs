@@ -223,8 +223,9 @@ public sealed unsafe partial class Captain {
             // The first Copper recruiting orders share one timed native readback path.
             if(CopperNeedsInitialRecruitSite(type))continue;
             int target=name=="bakery" && hud->total_food<60?3:1;
-            bool millSupplied=own.Any(b=>b.Type==WheatFarm) || (FrontierEconomyActive && frontierFoodMix.ImportWheat && own.Any(b=>b.Type==Market)) || hud->resources[GoodWheat]>0;
-            if(count>=target || name=="mill" && !millSupplied || name=="bakery" && !own.Any(b=>b.Type==Mill) || name=="fletcher" && (!own.Any(b=>b.Type==StoneBarracks) || !own.Any(b=>b.Type==Armoury)))continue;
+            bool millSupplied=own.Any(b=>b.Type==WheatFarm) || (FrontierEconomyActive && FrontierMillAllowedByBreadPlan()) || hud->resources[GoodWheat]>0;
+            bool bakerySupplied=own.Any(b=>b.Type==Mill) || hud->resources[GoodFlour]>3 || (FrontierEconomyActive && FrontierBakeryAllowedWithoutMill());
+            if(count>=target || name=="mill" && !millSupplied || name=="bakery" && !bakerySupplied || name=="fletcher" && (!own.Any(b=>b.Type==StoneBarracks) || !own.Any(b=>b.Type==Armoury)))continue;
             if(breach && name=="barracks")continue; // the next stone job repairs the observed breach
             if(!CastleServicePolicy.CanBuild(name,hud->resources[GoodWood],hud->resources[GoodStone],hud->gold,hud->total_food)) {ServiceDiagnostic(tick,name,"waiting","service resource floors not met",hud);continue;}
             int x=home.X,y=home.Y;var plan=new Plan(name,target,40);
