@@ -19,6 +19,7 @@ namespace Crusader.Game
         internal const int StoneFlag = 0x20000;
         internal const int IronFlag = 0x80000;
         internal const int MinQuarryStoneTiles = 18;
+        internal const int QuarryMaxHeightDelta = 32;
         internal const int MinIronMineTiles = 4;
         internal const int IronMineMaxHeight = 200;
         internal const int IronMineMaxHeightDelta = 12;
@@ -66,12 +67,19 @@ namespace Crusader.Game
 
         internal bool QuarryFootprint(int x, int y, out int stoneTiles)
         {
+            int heightSpread;
+            return QuarryFootprint(x, y, out stoneTiles, out heightSpread);
+        }
+
+        internal bool QuarryFootprint(int x, int y, out int stoneTiles, out int heightSpread)
+        {
             stoneTiles = 0;
+            heightSpread = 0;
             if (stockpiles.Count == 0 || !GameWorld.ContainsCoordinate(x, y)) return false;
             var center = Tile(x, y);
             if (center.town_stone_value <= 0 || (center.logic_layer & StoneFlag) == 0) return false;
             int left = x - QuarryOriginOffset, top = y - QuarryOriginOffset;
-            if (!Footprint(left, top, QuarrySize)) return false;
+            if (!QuarryAreaFootprint(left, top, out heightSpread)) return false;
             int count = 0;
             for (int px = left; px < left + QuarrySize; px++)
                 for (int py = top; py < top + QuarrySize; py++)
@@ -159,6 +167,26 @@ namespace Crusader.Game
         {
             return tile.path_connection_layer > 0 && tile.path_linkage_layer > 0 &&
                 (tile.logic_layer & WetOrPlannedMoat) == 0;
+        }
+
+        private bool QuarryAreaFootprint(int left, int top, out int heightSpread)
+        {
+            heightSpread = 0;
+            if (!GameWorld.ContainsCoordinate(left, top) ||
+                !GameWorld.ContainsCoordinate(left + QuarrySize - 1, top + QuarrySize - 1)) return false;
+            int minHeight = int.MaxValue, maxH = int.MinValue;
+            for (int x = left; x < left + QuarrySize; x++)
+                for (int y = top; y < top + QuarrySize; y++) {
+                    var tile = Tile(x, y);
+                    if (reserved(x, y) || !DryLinked(tile) || !Ground(tile) ||
+                        (tile.logic_layer & UnbuildableLogic) != 0 || tile.occupancy_layer != 0) return false;
+                    int h = tile.default_height_layer;
+                    if (h < minHeight) minHeight = h;
+                    if (h > maxH) maxH = h;
+                    if (maxH - minHeight > QuarryMaxHeightDelta) return false;
+                }
+            heightSpread = maxH - minHeight;
+            return true;
         }
 
         private bool Footprint(int left, int top, int size)

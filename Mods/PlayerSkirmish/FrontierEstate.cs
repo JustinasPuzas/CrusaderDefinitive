@@ -15,6 +15,7 @@ public sealed unsafe partial class Captain
     private readonly TimberImport timberImport = new TimberImport();
     private const int OrchardOriginOffset = 5, OrchardWidth = 3, OrchardPlotWidth = 10, OrchardMinOasisTiles = 50;
     private const int WheatFarmOriginOffset = 4, WheatFarmPlotWidth = 9, WheatFarmMinOasisTiles = 41;
+    private const int MaxFarmWalkSteps = 220, FarFarmAbsoluteMaxSteps = 315, FarFarmMinGold = 500;
     private const int FarmSiteBaseCooldown = 1200, FarmSiteBlacklistThreshold = 2;
     private const int WoodcutterSiteBaseCooldown = 1200, WoodcutterSiteBlacklistThreshold = 2;
     private const int WoodcutterFootprintRadius = 1;
@@ -168,7 +169,7 @@ public sealed unsafe partial class Captain
     }
 
     private bool FindCopperOrchardSite(Plan plan,int clock,List<Building> own,List<Building> world,
-        out int x,out int y,out string reason)
+        out int x,out int y,out string reason,int gold=-1)
     {
         x=y=0;
         reason=null;
@@ -183,19 +184,36 @@ public sealed unsafe partial class Captain
                 LayerPlacement(plan,world,ref lx,ref ly,null,stockpileReserve) &&
                 LayerPlacement(plan,world,ref ox,ref oy,null,stockpileReserve);
         };
-        int distance;
-        if(SelectCopperOrchardSite(home,plan.Radius,own,world,closedWorkerGates.Keys,orchardTimeouts,
-            read,reserved,allowed,out x,out y,out distance)) {
+        bool hasStandingFood=own.Any(b=>IsFertileFarm(b.Type) || b.Type==Hunter || b.Type==Bakery);
+        bool allowFarFallback=!hasStandingFood && (gold<0 || gold>=FarFarmMinGold);
+        int granKeepOffset=own.Where(b=>b.Type==Granary)
+            .Select(h=>SupportDistance(home.X,home.Y,h.X,h.Y)).DefaultIfEmpty(0).Max()+OrchardOriginOffset+4;
+        int localX, localY, localDist;
+        bool hasLocal=SelectCopperOrchardSite(home,plan.Radius,own,world,closedWorkerGates.Keys,orchardTimeouts,
+            read,reserved,allowed,out localX,out localY,out localDist);
+        bool localAcceptable=hasLocal &&
+            (localDist<=MaxFarmWalkSteps || allowFarFallback && localDist<=FarFarmAbsoluteMaxSteps);
+        if(hasLocal && localDist<=MaxFarmWalkSteps && localDist<=Math.Max(0,plan.Radius-granKeepOffset)) {
+            x=localX; y=localY;
             int site=EstateCell(x,y);
-            reason="fertile clear orchard footprint with a worker-linked granary approach of "+distance+" ground steps";
+            reason="fertile clear orchard footprint with a worker-linked granary approach of "+localDist+" ground steps";
             if(orchardTimeouts.ContainsKey(site))reason+=", oldest timeout among eligible cursors";
             return true;
         }
-        int usedRadius;
-        if(!SelectFrontierFarmSite(Orchard,home,Math.Max(plan.Radius+45,135),clock,own,world,
+        int wideX, wideY, wideDist, usedRadius;
+        bool hasWide=SelectFrontierFarmSite(Orchard,home,Math.Max(plan.Radius+45,135),clock,own,world,
             closedWorkerGates.Keys,farmSiteRetryAfter,farmBlacklistedSites,read,reserved,allowed,
-            out x,out y,out distance,out usedRadius))return false;
-        reason="widened fertile orchard footprint (radius "+usedRadius+") with a worker-linked granary approach of "+distance+" ground steps";
+            out wideX,out wideY,out wideDist,out usedRadius,MaxFarmWalkSteps,allowFarFallback);
+        if(localAcceptable && (!hasWide || localDist<=wideDist)) {
+            x=localX; y=localY;
+            int site=EstateCell(x,y);
+            reason="fertile clear orchard footprint with a worker-linked granary approach of "+localDist+" ground steps";
+            if(orchardTimeouts.ContainsKey(site))reason+=", oldest timeout among eligible cursors";
+            return true;
+        }
+        if(!hasWide)return false;
+        x=wideX; y=wideY;
+        reason="widened fertile orchard footprint (radius "+usedRadius+") with a worker-linked granary approach of "+wideDist+" ground steps";
         return true;
     }
 
@@ -360,7 +378,8 @@ public sealed unsafe partial class Captain
         List<Building> own,List<Building> world,IEnumerable<int> closedGates,
         Dictionary<long,int> retryAfter,HashSet<long> blacklisted,
         Func<int,int,E.LogicDebugInfo> terrain,Func<int,int,bool> reserved,Func<int,int,bool> allowed,
-        out int x,out int y,out int distance,out int usedRadius)
+        out int x,out int y,out int distance,out int usedRadius,
+        int maxWalkSteps=MaxFarmWalkSteps,bool allowFarFallback=false)
     {
         x=y=distance=usedRadius=0;
         if(keep==null || terrain==null)return false;
@@ -391,6 +410,7 @@ public sealed unsafe partial class Captain
 
         HashSet<int> openGates, camps;
         WorkerRoutePassages(keep,world,closedGates,out openGates,out camps);
+        int hubKeepOffset=hubs.Max(h=>SupportDistance(keep.X,keep.Y,h.X,h.Y))+originOffset+4;
         int r0=Math.Max(baseRadius,85);
         int[] radii={ r0, Math.Max(r0+45,135), Math.Max(r0+100,190) };
         var fertileCells=new List<int>();
@@ -399,6 +419,7 @@ public sealed unsafe partial class Captain
         int prevRadius=-1;
         bool prevHubReachable=true;
         bool prevHadUnreachedCells=false;
+        int overallBestSite=-1, overallBestDistance=int.MaxValue, overallBestOasis=-1, overallBestRadius=0;
 
         Action<int,int> considerCell=(px,py)=>{
             if(!GameWorld.ContainsCoordinate(px,py))return;
@@ -467,10 +488,10 @@ public sealed unsafe partial class Captain
                 return a.Cell.CompareTo(b.Cell);
             });
 
-            int bestSite=-1, bestDistance=int.MaxValue, bestOasis=-1;
+            int bestSite=-1, bestDistance=overallBestSite>=0 ? overallBestDistance : int.MaxValue, bestOasis=-1;
             for(int i=0;i<candidates.Count;i++) {
                 var c=candidates[i];
-                if(bestSite>=0 && c.PreDistance>bestDistance)break;
+                if(c.PreDistance>bestDistance)break;
                 int cx=c.Cell/GameWorld.NativeWidth, cy=c.Cell%GameWorld.NativeWidth;
                 if(!FarmFootprintClear(type,cx,cy,read,isReserved) || (allowed!=null && !allowed(cx,cy))) {
                     failedGeometry.Add(c.Cell);
@@ -479,26 +500,43 @@ public sealed unsafe partial class Captain
                 int postDist;
                 if(!TryPostPlacementFarmDistance(keepSeeds,hubSeeds,workerGround,preHubDist,read,
                     cx,cy,originOffset,hasAppleTrees,out postDist))continue;
-                if(bestSite<0 || postDist<bestDistance ||
-                    postDist==bestDistance && (c.Oasis>bestOasis || c.Oasis==bestOasis && c.Cell<bestSite)) {
+                if(bestSite<0 && postDist<=bestDistance ||
+                    bestSite>=0 && (postDist<bestDistance ||
+                        postDist==bestDistance && (c.Oasis>bestOasis || c.Oasis==bestOasis && c.Cell<bestSite))) {
                     bestSite=c.Cell;
                     bestDistance=postDist;
                     bestOasis=c.Oasis;
                 }
             }
-            if(bestSite>=0) {
-                x=bestSite/GameWorld.NativeWidth;
-                y=bestSite%GameWorld.NativeWidth;
-                distance=bestDistance;
-                usedRadius=r;
+            if(bestSite>=0 && (overallBestSite<0 || bestDistance<overallBestDistance ||
+                bestDistance==overallBestDistance && (bestOasis>overallBestOasis || bestOasis==overallBestOasis && bestSite<overallBestSite))) {
+                overallBestSite=bestSite;
+                overallBestDistance=bestDistance;
+                overallBestOasis=bestOasis;
+                overallBestRadius=r;
+            }
+            // Early-return only when the best verified walk distance cannot be beaten by any site outside ring r.
+            if(overallBestSite>=0 && overallBestDistance<=maxWalkSteps &&
+                overallBestDistance<=Math.Max(0,r-hubKeepOffset)) {
+                x=overallBestSite/GameWorld.NativeWidth;
+                y=overallBestSite%GameWorld.NativeWidth;
+                distance=overallBestDistance;
+                usedRadius=overallBestRadius;
                 return true;
             }
         }
-        return false;
+        if(overallBestSite<0)return false;
+        if(overallBestDistance>maxWalkSteps && (!allowFarFallback || overallBestDistance>FarFarmAbsoluteMaxSteps))
+            return false;
+        x=overallBestSite/GameWorld.NativeWidth;
+        y=overallBestSite%GameWorld.NativeWidth;
+        distance=overallBestDistance;
+        usedRadius=overallBestRadius;
+        return true;
     }
 
     private bool FindFrontierFarmSite(Plan plan,int clock,List<Building> own,List<Building> world,
-        out int x,out int y,out string reason)
+        out int x,out int y,out string reason,int gold=-1)
     {
         x=y=0;
         reason=null;
@@ -516,9 +554,12 @@ public sealed unsafe partial class Captain
                 LayerPlacement(plan,world,ref lx,ref ly,null,stockpileReserve) &&
                 LayerPlacement(plan,world,ref ox,ref oy,null,stockpileReserve);
         };
+        bool hasStandingFood=own.Any(b=>IsFertileFarm(b.Type) || b.Type==Hunter || b.Type==Bakery);
+        bool allowFarFallback=!hasStandingFood && (gold<0 || gold>=FarFarmMinGold);
         int distance, usedRadius;
         if(!SelectFrontierFarmSite(plan.Type,home,plan.Radius,clock,own,world,closedWorkerGates.Keys,
-            farmSiteRetryAfter,farmBlacklistedSites,read,reserved,allowed,out x,out y,out distance,out usedRadius))
+            farmSiteRetryAfter,farmBlacklistedSites,read,reserved,allowed,out x,out y,out distance,out usedRadius,
+            MaxFarmWalkSteps,allowFarFallback))
             return false;
         string hubLabel=(plan.Type==WheatFarm || plan.Type==HopsFarm) ? "stockpile" : "granary";
         reason="fertile clear "+plan.Name+" footprint (radius "+usedRadius+") with a worker-linked "+hubLabel+
@@ -1157,9 +1198,12 @@ public sealed unsafe partial class Captain
     private static bool TimberSupplyServed(bool timberStaffed,bool delivered,bool stalled,bool hasMarket,
         int clock,int previousBuy,int lastBuy,int gold,int wood)
     {
-        if (timberStaffed)
-            return LocalTimberServed(true,delivered,stalled,wood);
-        return hasMarket && WorkforceBudget.PaidSupply(clock,previousBuy,lastBuy,gold,wood,16);
+        if (timberStaffed && LocalTimberServed(true,delivered,stalled,wood))
+            return true;
+        if (hasMarket && WorkforceBudget.PaidSupply(clock,previousBuy,lastBuy,gold,wood,16))
+            return true;
+        return timberStaffed && stalled && hasMarket &&
+            gold >= WorkforceBudget.OperatingCashReserve && wood >= 20;
     }
 
     private bool FrontierFoodServed(E.PlayStateReturnData* hud)
@@ -1292,7 +1336,7 @@ public sealed unsafe partial class Captain
         why = "no matching local resource";
         if (IsFertileFarm(plan.Type) && ground.town_oasis<=0) return false;
         if (plan.Type==IronMine && ground.town_iron<=0 || plan.Type==Quarry && ground.town_stone_value<=0) return false;
-        if (plan.Type==Woodcutter && !EstateTimberNearby(x,y)) return false;
+        if (plan.Type==Woodcutter && !EstateTimberNearby(x,y,buildings)) return false;
 
         if (plan.Type == Stockpile && own.Any(b => b.Type == Stockpile)) {
             why = "no walkable perimeter access beside stockpile expansion";
@@ -1391,6 +1435,8 @@ public sealed unsafe partial class Captain
         var unreachedTrees=new List<int>();
         var checkedGeometries=new HashSet<int>();
         int prevRadius=-1;
+        bool hasShrubFallback=false;
+        int shrubX=0, shrubY=0, shrubRadius=0;
 
         foreach(int r in radii) {
             var tierTrees=new List<int>(unreachedTrees);
@@ -1401,7 +1447,7 @@ public sealed unsafe partial class Captain
                 for(int tx=minX;tx<=maxX;tx+=step) {
                     for(int ty=minY;ty<=maxY;ty+=step) {
                         if(prevRadius>=0 && Math.Abs(tx-keep.X)<=prevRadius && Math.Abs(ty-keep.Y)<=prevRadius)continue;
-                        if(!EstateTree(read(tx,ty)))continue;
+                        if(!ChoppableWildTree(tx,ty,read(tx,ty),world))continue;
                         if(!WithinKeepEstate(keep,world,tx,ty))continue;
                         int cell=EstateCell(tx,ty);
                         if(seenTrees.Add(cell)) {
@@ -1424,15 +1470,28 @@ public sealed unsafe partial class Captain
             bool enforceRoute=workerGround.Count>0;
 
             Func<List<int>,bool> tryTreeList=list=>{
-                list.Sort((a,b)=>{
+                var reachable=new List<int>(list.Count);
+                for(int i=0;i<list.Count;i++) {
+                    int tree=list[i];
+                    int tx=tree/GameWorld.NativeWidth, ty=tree%GameWorld.NativeWidth;
+                    if(enforceRoute && !TreeTouchesGround(tx,ty,read,workerGround)) {
+                        unreachedTrees.Add(tree);
+                        continue;
+                    }
+                    reachable.Add(tree);
+                }
+                if(reachable.Count==0)return false;
+                reachable.Sort((a,b)=>{
                     int ax=a/GameWorld.NativeWidth, ay=a%GameWorld.NativeWidth;
                     int bx=b/GameWorld.NativeWidth, by=b%GameWorld.NativeWidth;
+                    int ta=WoodcutterTreeTier(read(ax,ay)), tb=WoodcutterTreeTier(read(bx,by));
+                    if(ta!=tb)return ta.CompareTo(tb);
                     int da=SupportDistance(anchor.X,anchor.Y,ax,ay), db=SupportDistance(anchor.X,anchor.Y,bx,by);
                     return da!=db ? da.CompareTo(db) : a.CompareTo(b);
                 });
                 var visitedBuckets=new HashSet<int>();
                 var representatives=new List<int>();
-                foreach(int tree in list) {
+                foreach(int tree in reachable) {
                     int tx=tree/GameWorld.NativeWidth, ty=tree%GameWorld.NativeWidth;
                     if(visitedBuckets.Add((tx/4)*GameWorld.NativeWidth+(ty/4))) {
                         representatives.Add(tree);
@@ -1441,6 +1500,7 @@ public sealed unsafe partial class Captain
                 }
                 foreach(int tree in representatives) {
                     int tx=tree/GameWorld.NativeWidth, ty=tree%GameWorld.NativeWidth;
+                    int treeTier=WoodcutterTreeTier(read(tx,ty));
                     int towardX=Math.Sign(anchor.X-tx), towardY=Math.Sign(anchor.Y-ty);
                     int[][] dirs={
                         new[]{towardX,towardY}, new[]{towardX,0}, new[]{0,towardY},
@@ -1470,6 +1530,13 @@ public sealed unsafe partial class Captain
                                 checkedGeometries.Add(candKey);
                                 continue;
                             }
+                            if(treeTier>=2) {
+                                if(!hasShrubFallback) {
+                                    hasShrubFallback=true;
+                                    shrubX=px; shrubY=py; shrubRadius=r;
+                                }
+                                continue;
+                            }
                             foundX=px; foundY=py; foundRadius=r;
                             return true;
                         }
@@ -1488,6 +1555,7 @@ public sealed unsafe partial class Captain
             }
             prevRadius=r;
         }
+        if(hasShrubFallback) { x=shrubX; y=shrubY; usedRadius=shrubRadius; return true; }
         return false;
     }
 
@@ -1513,7 +1581,7 @@ public sealed unsafe partial class Captain
             if(FrontierMineralReserved(Woodcutter,px,py) || StockpileExpansionBlocked(Woodcutter,px,py,world,stockpileReserve))return false;
             int lx=px, ly=py;
             if(!LayerPlacement(plan,world,ref lx,ref ly,null,stockpileReserve))return false;
-            if(hasPaintedKeep) return EstateTimberNearby(px,py);
+            if(hasPaintedKeep) return EstateTimberNearby(px,py,world);
             string estateWhy;
             return EstatePlacement(plan,own,world,px,py,read(px,py),out estateWhy);
         };
@@ -1537,7 +1605,7 @@ public sealed unsafe partial class Captain
             estateTimberTrees=new List<int>();
             for(int dx=-radius;dx<=radius;dx+=2)for(int dy=-radius+(dx/2&1);dy<=radius;dy+=2) {
                 int tx=home.X+dx,ty=home.Y+dy;
-                if(GameWorld.ContainsCoordinate(tx,ty) && EstateTree(read(tx,ty)))
+                if(GameWorld.ContainsCoordinate(tx,ty) && ChoppableWildTree(tx,ty,read(tx,ty),lastSurveyBuildings))
                     estateTimberTrees.Add(tx*GameWorld.NativeWidth+ty);
             }
             estateTimberTrees=estateTimberTrees.OrderBy(cell=>SupportDistance(home.X,home.Y,
@@ -1556,15 +1624,49 @@ public sealed unsafe partial class Captain
         return (tile.logic_layer&0x1000)!=0 && tile.organism_layer>0;
     }
 
-    private bool EstateTimberNearby(int x, int y)
+    private static bool ChoppableWildTree(int x, int y, E.LogicDebugInfo tile, IList<Building> world)
     {
-        // Native resource brush fixtures identify tree tiles with this flag and a live organism index.
+        if (!EstateTree(tile)) return false;
+        if (tile.structure_layer != 0 || TeamEnclosure.Wall(tile) || tile.path_connection_layer <= 0)
+            return false;
+        if ((tile.logic_layer & WoodcutterBlockedLogic) != 0)
+            return false;
+        if (world != null && TeamEnclosure.OnStandingFarmFootprint(world, x, y))
+            return false;
+        return true;
+    }
+
+    private static int WoodcutterTreeTier(E.LogicDebugInfo tile)
+    {
+        if ((tile.logic_layer & 0x2000) != 0) return 2;
+        return tile.path_linkage_layer > 0 ? 0 : 1;
+    }
+
+    private static bool TreeTouchesGround(int tx, int ty, Func<int, int, E.LogicDebugInfo> read, HashSet<int> workerGround)
+    {
+        if (workerGround == null || workerGround.Count == 0) return true;
+        if (workerGround.Contains(EstateCell(tx, ty))) return true;
+        int th = read(tx, ty).default_height_layer;
+        foreach (var step in OrchardSteps) {
+            int nx = tx + step[0], ny = ty + step[1];
+            if (!GameWorld.ContainsCoordinate(nx, ny)) continue;
+            if (!workerGround.Contains(EstateCell(nx, ny))) continue;
+            if (Math.Abs(read(nx, ny).default_height_layer - th) <= 16) return true;
+        }
+        return false;
+    }
+
+    private bool EstateTimberNearby(int x, int y, IList<Building> world = null)
+    {
+        // Native resource brush fixtures identify tree tiles with this flag and a live organism index;
+        // exclude unchoppable orchard/farm-plot and blocked terrain trees.
         var read = layerTerrain ?? Terrain;
+        var buildings = world ?? lastSurveyBuildings;
         for (int dx=-20;dx<=20;dx++) for (int dy=-20;dy<=20;dy++) {
             int px = x+dx, py = y+dy;
             if (!GameWorld.ContainsCoordinate(px,py)) continue;
             var tile=read(px,py);
-            if (EstateTree(tile)) return true;
+            if (ChoppableWildTree(px,py,tile,buildings)) return true;
         }
         return false;
     }

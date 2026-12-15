@@ -75,7 +75,11 @@ public sealed unsafe partial class Captain
     private int foodProdSampleClock = -1, foodProdSampleTotal, nextVarietyBuy;
     private double foodProdMo;
     private bool foodProdSeeded;
-    private int observedPopulation, observedHousingCap, observedRationing = 2;
+    private const int FrontierBaseWoodcutterCap = 8;
+    private const int FrontierMaxWoodcutterCap = 10;
+    private const int FrontierExpansionCashReserve = 450;
+    private const int FrontierHeavyExpansionCashReserve = 700;
+    private int observedPopulation, observedHousingCap, observedRationing = 2, observedGold = -1, observedClock;
     private FoodMixTarget frontierFoodMix;
     private RationTaxDecision lastEconomyDecision;
     private RangedCompositionDecision frontierRangedComp;
@@ -260,6 +264,14 @@ public sealed unsafe partial class Captain
     private int FrontierSupplyGoal(Plan plan,int normal)
     {
         if(frontierName==null)return normal;
+        if(plan.Type==Woodcutter) {
+            bool timberHealthy=workforce!=null && workforce.TimberStaffed &&
+                timberOutput!=null && timberOutput.Delivered &&
+                (observedClock<=0 || !timberOutput.Stalled(observedClock));
+            int cap=timberHealthy && !frontierBuyingWood && observedGold>=800
+                ? FrontierMaxWoodcutterCap : FrontierBaseWoodcutterCap;
+            return Math.Min(normal,cap);
+        }
         if(plan.Type==Inn && FrontierEconomyActive)return EconomyPolicy.InnGoal(observedPopulation);
         if(plan.Type==Hunter) {
             int cap=FrontierEconomyActive && frontierFoodMix.Hunters>0 ? Math.Max(normal,frontierFoodMix.Hunters) : normal;
@@ -273,6 +285,9 @@ public sealed unsafe partial class Captain
             if(plan.Type==Orchard)return frontierFoodMix.Orchards;
         } else if(FrontierEconomyActive && plan.Type==DairyFarm && frontierLeatherSupply.TargetDairies>0) {
             return frontierLeatherSupply.TargetDairies;
+        } else if(!FrontierEconomyActive) {
+            if(plan.Type==Orchard)return Math.Min(normal,8);
+            if(plan.Type==WheatFarm)return Math.Min(normal,6);
         }
         if(FrontierEconomyActive && plan.Type==Tanner)
             return Math.Min(normal,frontierLeatherSupply.TargetTanners);
@@ -326,7 +341,7 @@ public sealed unsafe partial class Captain
 
     private struct QuarryCandidate
     {
-        public int X, Y, Distance, Score;
+        public int X, Y, Distance, HeightSpread, Score;
     }
 
     private StoneHaulSurvey SurveyStoneHaul(List<Building> buildings,HashSet<int> stockpileReserve=null)
@@ -395,17 +410,19 @@ public sealed unsafe partial class Captain
         x=y=0;
         var ranked=new List<QuarryCandidate>();
         foreach(int cell in cells) {
-            int px=cell/GameWorld.NativeWidth,py=cell%GameWorld.NativeWidth,stoneTiles;
-            if(!survey.QuarryFootprint(px,py,out stoneTiles) ||
+            int px=cell/GameWorld.NativeWidth,py=cell%GameWorld.NativeWidth,stoneTiles,heightSpread;
+            if(!survey.QuarryFootprint(px,py,out stoneTiles,out heightSpread) ||
                 candidateAllowed!=null && !candidateAllowed(px,py))continue;
             int distance=Math.Abs(px-keep.X)+Math.Abs(py-keep.Y);
             ranked.Add(new QuarryCandidate {
-                X=px, Y=py, Distance=distance,
+                X=px, Y=py, Distance=distance, HeightSpread=heightSpread,
                 Score=distance+(StoneHaulSurvey.QuarryArea-stoneTiles)*2
             });
         }
         ranked.Sort((a,b)=>{
-            int cmp=a.Score.CompareTo(b.Score);
+            int cmp=a.HeightSpread.CompareTo(b.HeightSpread);
+            if(cmp!=0)return cmp;
+            cmp=a.Score.CompareTo(b.Score);
             if(cmp!=0)return cmp;
             cmp=a.Distance.CompareTo(b.Distance);
             if(cmp!=0)return cmp;
@@ -885,7 +902,7 @@ public sealed unsafe partial class Captain
             new Plan("granary",1,16),new Plan("market",1,20),new Plan("inn",EconomyPolicy.MaxInns,30),
             new Plan("post",1,22),new Plan("stockade",1,22),
             new Plan("stockpile",12,24),new Plan("hovel",30,50),
-            new Plan("woodcutter",frontierIron || frontierStone ? 11 : 16,60),
+            new Plan("woodcutter",FrontierMaxWoodcutterCap,60),
             new Plan("iron",iron,100),new Plan("quarry",stone,95),new Plan("ox",2*stone,40),
             new Plan("wheat",wheat,85),new Plan("mill",Math.Max(2,wheat>=6 ? 2 : 1),30),
             new Plan("bakery",Math.Max(8,3*wheat),34),
@@ -986,8 +1003,66 @@ public sealed unsafe partial class Captain
             protectedWindow,hud->resources[GoodWood],needsFirstPost);
     }
 
+    private static bool FrontierEstateExpansionAllowed(int type, int existingCount, int totalFood, int population,
+        int gold, int wood, bool hasDefenseBuildings, bool localTimberHealthy, bool buyingWood, bool peaceActive)
+    {
+        if (type == Woodcutter) {
+            if (existingCount >= FrontierMaxWoodcutterCap) return false;
+            if (existingCount >= FrontierBaseWoodcutterCap)
+                return localTimberHealthy && !buyingWood && hasDefenseBuildings && gold >= 800 && wood < 40;
+            if (existingCount >= 4 && gold < FrontierExpansionCashReserve && (localTimberHealthy || wood >= 15))
+                return false;
+            return true;
+        }
+        bool foodTight = totalFood < Math.Max(30, population);
+        int cashFloor = peaceActive ? FrontierExpansionCashReserve : 500;
+        if (type == Orchard) {
+            if (existingCount < 3 || (foodTight && existingCount < 4)) return true;
+            if (gold < cashFloor) return false;
+            if (existingCount >= 5)
+                return gold >= FrontierHeavyExpansionCashReserve && hasDefenseBuildings && !buyingWood;
+            return true;
+        }
+        if (type == WheatFarm) {
+            if (existingCount < 2 || (foodTight && existingCount < 3)) return true;
+            if (gold < cashFloor) return false;
+            if (existingCount >= 4)
+                return gold >= FrontierHeavyExpansionCashReserve && hasDefenseBuildings && !buyingWood;
+            return true;
+        }
+        if (type == DairyFarm) {
+            if (existingCount < 2 || (foodTight && existingCount < 3)) return true;
+            if (gold < cashFloor) return false;
+            if (existingCount >= 4)
+                return gold >= FrontierHeavyExpansionCashReserve && hasDefenseBuildings && !buyingWood;
+            return true;
+        }
+        if (type == Bakery) {
+            if (existingCount < 3 || (foodTight && existingCount < 4)) return true;
+            if (gold < cashFloor) return false;
+            if (existingCount >= 8)
+                return gold >= FrontierHeavyExpansionCashReserve && hasDefenseBuildings && !buyingWood;
+            return true;
+        }
+        if (type == Mill && existingCount >= 1)
+            return foodTight || gold >= cashFloor;
+        if (type == HopsFarm && existingCount >= 1)
+            return gold >= cashFloor;
+        if (type == Garden)
+            return gold >= FrontierHeavyExpansionCashReserve && hasDefenseBuildings;
+        return true;
+    }
+
     private bool FrontierBuildAllowed(Plan plan,E.PlayStateReturnData* hud)
     {
+        if(frontierName!=null) {
+            bool hasDefense=Count(counts,StoneBarracks)>0 || Count(counts,MercenaryPost)>0 || Count(counts,BedouinStockade)>0;
+            bool localTimberHealthy=workforce!=null && workforce.TimberStaffed &&
+                timberOutput!=null && timberOutput.Delivered && !timberOutput.Stalled(hud->game_time);
+            if(!FrontierEstateExpansionAllowed(plan.Type,Count(counts,plan.Type),hud->total_food,hud->population,
+                hud->gold,hud->resources[GoodWood],hasDefense,localTimberHealthy,frontierBuyingWood,peaceActive))
+                return false;
+        }
         if(!FrontierEconomyActive) return true;
         if(plan.Goal==0) return false;
         if(closeWorkforceThreat>=7 && (plan.Type==MercenaryPost || plan.Type==BedouinStockade) && Count(counts,plan.Type)==0)return true;

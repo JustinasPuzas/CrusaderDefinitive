@@ -286,6 +286,7 @@ public sealed unsafe partial class Captain
             counts[p.Type] = total;
         }
         if(Count(counts,Granary)>0)hadGranary=true;
+        if(hud!=null) { observedGold=hud->gold; observedClock=hud->game_time; }
         if(FrontierEconomyActive)RefreshFrontierFoodMix(hud);
         ObserveCopperRecruitSites(own);
         bool estateReady=frontierName==null || FrontierCoreReady(hud);
@@ -294,6 +295,7 @@ public sealed unsafe partial class Captain
         if(recordMatch && tick%100==0)RecordProductionGoals(tick,buildPlans);
         ObserveLayerServiceAttempts(tick,buildings,hud);
         ReconcileLayerSites(tick,buildings);
+        FinalizePerimeterEnclosure(tick,buildings);
         RecordCastleLayers(tick,buildings);
         if(HasObservedLayerBreach(buildings) && BuildCurtain(tick,hud,own,buildings,false))return;
         if(BuildLayerServices(tick,hud,own,buildings,board))return;
@@ -373,7 +375,7 @@ public sealed unsafe partial class Captain
             }
             if (CopperOrchardPlacement(p.Type)) {
                 string why;
-                if (!FindCopperOrchardSite(p,hud->game_time,own,buildings,out x,out y,out why)) {
+                if (!FindCopperOrchardSite(p,hud->game_time,own,buildings,out x,out y,out why,hud->gold)) {
                     EstateBuildMiss(p,tick,hud,"no clear fertile orchard site linked to an owned granary");
                     continue;
                 }
@@ -382,7 +384,7 @@ public sealed unsafe partial class Captain
             }
             if (frontierName != null && IsFertileFarm(p.Type)) {
                 string why;
-                if (!FindFrontierFarmSite(p,hud->game_time,own,buildings,out x,out y,out why)) {
+                if (!FindFrontierFarmSite(p,hud->game_time,own,buildings,out x,out y,out why,hud->gold)) {
                     EstateBuildMiss(p,tick,hud,"no clear fertile "+p.Name+" site linked to an owned storehouse");
                     continue;
                 }

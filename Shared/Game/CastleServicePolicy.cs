@@ -31,8 +31,11 @@ public static class CastleServicePolicy {
         return false;
     }
     public static bool FlatServiceFootprint(int x,int y,Func<int,int,E.LogicDebugInfo> read) {
+        return FlatServiceFootprint(x,y,read,-2,2);
+    }
+    public static bool FlatServiceFootprint(int x,int y,Func<int,int,E.LogicDebugInfo> read,int minOffset,int maxOffset) {
         int baseHeight=-1;
-        for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++) {
+        for(int dx=minOffset;dx<=maxOffset;dx++)for(int dy=minOffset;dy<=maxOffset;dy++) {
             int px=x+dx,py=y+dy;
             if(!GameWorld.ContainsCoordinate(px,py))return false;
             var t=read(px,py);
@@ -47,10 +50,13 @@ public static class CastleServicePolicy {
     // Build commands use cursors, not positive-corner origins. A centered envelope
     // protects six-tile service footprints and a walking aisle on every side.
     public static bool ClearCursor(int x,int y,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved,out string reason) {
-        return ClearCursor(x,y,read,reserved,4,out reason);
+        return ClearCursor(x,y,read,reserved,4,4,out reason);
     }
     public static bool ClearCursor(int x,int y,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved,int reserveRadius,out string reason) {
-        for(int dx=-4;dx<=4;dx++)for(int dy=-4;dy<=4;dy++) {
+        return ClearCursor(x,y,read,reserved,4,reserveRadius,out reason);
+    }
+    public static bool ClearCursor(int x,int y,Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> reserved,int envelopeRadius,int reserveRadius,out string reason) {
+        for(int dx=-envelopeRadius;dx<=envelopeRadius;dx++)for(int dy=-envelopeRadius;dy<=envelopeRadius;dy++) {
             int px=x+dx,py=y+dy;
             if(!GameWorld.ContainsCoordinate(px,py)) {reason="outside map";return false;}
             var t=read(px,py);
