@@ -134,7 +134,7 @@ namespace Crusader.Game
     // Verified Crusader DE 2.8.2 O(1) food/ration/tax/sell, variety, hunting, weapon/leather sourcing,
     // iron-for-gold cash crop, and grass-aware ranged composition policy.
     // Pure C# 5 / .NET 4.x with zero per-call heap allocations.
-    public static class EconomyPolicy
+    public static partial class EconomyPolicy
     {
         public const int MaxPopulation = 300;
         public const int RationLevels = 5;
@@ -192,6 +192,7 @@ namespace Crusader.Game
 
         // Verified DE 2.8.2 Goods enum IDs for pure data-only access without Assembly-CSharp references.
         public const int GoodIdWood = 2;
+        public const int GoodIdRawHops = 3;
         public const int GoodIdStone = 4;
         public const int GoodIdIron = 6;
         public const int GoodIdRawWheat = 9;
@@ -200,6 +201,7 @@ namespace Crusader.Game
         public const int GoodIdMeat = 12;
         public const int GoodIdFruit = 13;
         public const int GoodIdAle = 14;
+        public const int GoodIdFlour = 16;
         public const int GoodIdBows = 17;
         public const int GoodIdCrossbows = 18;
         public const int GoodIdSpears = 19;
@@ -315,6 +317,7 @@ namespace Crusader.Game
             switch (goodId)
             {
                 case GoodIdWood: return 20;
+                case GoodIdRawHops: return 75;
                 case GoodIdStone: return 70;
                 case GoodIdIron: return 225;
                 case GoodIdRawWheat: return 115;
@@ -323,6 +326,7 @@ namespace Crusader.Game
                 case GoodIdMeat:
                 case GoodIdFruit: return 40;
                 case GoodIdAle: return 100;
+                case GoodIdFlour: return 160;
                 case GoodIdBows: return 155;
                 case GoodIdCrossbows: return 290;
                 case GoodIdSpears: return 100;
