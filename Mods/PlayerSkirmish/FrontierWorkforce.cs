@@ -103,7 +103,7 @@ public sealed unsafe partial class Captain
             case Woodcutter: case OxTether: case Hunter: case MercenaryPost: case StoneBarracks:
             case Fletcher: case Blacksmith: case Poleturner: case Armourer: case Tanner:
             case Bakery: case Brewer: case Inn: case Well: case WheatFarm: case HopsFarm:
-            case Orchard: case DairyFarm: return 1;
+            case Orchard: case DairyFarm: case Chapel: case Church: case Cathedral: return 1;
             default: return 0;
         }
     }

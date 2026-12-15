@@ -115,6 +115,16 @@ internal static class PlayerOrdersChecks
             "StartMapAction(" + (int)Enums.eMappers.MAPPER_BALLISTA + ")",
             "MapAction(" + (int)Enums.eMappers.MAPPER_BALLISTA + ",350,360,0,2,1,0,1)");
 
+        var cessPit = new Building { Id = 77, Owner = 2, Type = (int)Enums.eStructs.STRUCT_CESS_PIT, X = 320, Y = 330 };
+        sink.NextMapActionResult = 1;
+        Require(orders.DeleteBuilding(cessPit) == 1, "DeleteBuilding return mismatch.");
+        Require(orders.DeleteBuilding(cessPit, 321, 331) == 1, "DeleteBuilding(x,y) return mismatch.");
+        RequireCalls(sink,
+            "StartMapAction(" + (int)Enums.eMappers.MAPPER_DELETE + ")",
+            "MapAction(" + (int)Enums.eMappers.MAPPER_DELETE + ",320,330,0,2,1,0,1)",
+            "StartMapAction(" + (int)Enums.eMappers.MAPPER_DELETE + ")",
+            "MapAction(" + (int)Enums.eMappers.MAPPER_DELETE + ",321,331,0,2,1,0,1)");
+
         orders.Recruit(Enums.eChimps.CHIMP_TYPE_ARCHER, 1);
         orders.Recruit(Enums.eChimps.CHIMP_TYPE_ARAB_BOW, 5);
         orders.Recruit(Enums.eChimps.CHIMP_TYPE_BEDOUIN_SAPPER, 1000);
@@ -235,6 +245,17 @@ internal static class PlayerOrdersChecks
         RequireThrows<ArgumentOutOfRangeException>(() => orders.StepMapTool(Enums.eMappers.MAPPER_WALL, 100, 100, 4), sink, "mouseState 4");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.PlaceMapTool(Enums.eMappers.MAPPER_WALL, GameWorld.NativeWidth, 10), sink, "place out of bounds");
 
+        var delOwn = new Building { Id = 77, Owner = 2, Type = (int)Enums.eStructs.STRUCT_CESS_PIT, X = 320, Y = 330 };
+        var delForeign = new Building { Id = 78, Owner = 1, Type = (int)Enums.eStructs.STRUCT_CESS_PIT, X = 320, Y = 330 };
+        var delKeep = new Building { Id = 12, Owner = 2, Type = (int)Enums.eStructs.STRUCT_KEEP_ONE, X = 320, Y = 330 };
+        var delBadSlot = new Building { Id = 0, Owner = 2, Type = (int)Enums.eStructs.STRUCT_CESS_PIT, X = 320, Y = 330 };
+        RequireThrows<ArgumentException>(() => orders.DeleteBuilding(null), sink, "delete null building");
+        RequireThrows<ArgumentException>(() => orders.DeleteBuilding(delForeign), sink, "delete foreign building");
+        RequireThrows<ArgumentException>(() => orders.DeleteBuilding(delKeep), sink, "delete keep");
+        RequireThrows<ArgumentException>(() => orders.DeleteBuilding(delBadSlot), sink, "delete slot 0");
+        RequireThrows<ArgumentOutOfRangeException>(() => orders.DeleteBuilding(delOwn, 326, 330), sink, "delete coord too far from building");
+        RequireThrows<ArgumentOutOfRangeException>(() => orders.DeleteBuilding(delOwn, -1, 330), sink, "delete coord out of bounds");
+
         RequireThrows<ArgumentOutOfRangeException>(() => orders.Recruit(Enums.eChimps.CHIMP_TYPE_ARCHER, 2), sink, "recruit count 2");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.Recruit(Enums.eChimps.CHIMP_TYPE_PEASANT, 1), sink, "recruit peasant");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.Recruit(Enums.eChimps.CHIMP_TYPE_ARAB_BALLISTA, 1), sink, "recruit arab ballista");
@@ -342,12 +363,22 @@ public sealed unsafe partial class Captain
         RequireEq(Orchard, 32, "Orchard");
         RequireEq(DairyFarm, 33, "DairyFarm");
         RequireEq(Mill, 34, "Mill");
+        RequireEq(Chapel, 36, "Chapel");
+        RequireEq(Church, 37, "Church");
+        RequireEq(Cathedral, 38, "Cathedral");
         RequireEq(KeepMin, 40, "KeepMin");
         RequireEq(KeepMax, 44, "KeepMax");
         RequireEq(InnerGate, 46, "InnerGate");
         RequireEq(Drawbridge, 49, "Drawbridge");
         RequireEq(Campground, 55, "Campground");
+        RequireEq(Gallows, 62, "Gallows");
+        RequireEq(Stocks, 63, "Stocks");
+        RequireEq(Maypole, 65, "Maypole");
         RequireEq(Garden, 66, "Garden");
+        RequireEq(CessPit, 91, "CessPit");
+        RequireEq(Dungeon, 94, "Dungeon");
+        RequireEq(DunkingStool, 98, "DunkingStool");
+        RequireEq(DancingBear, 103, "DancingBear");
         RequireEq(KeepDoorMin, 71, "KeepDoorMin");
         RequireEq(KeepDoorMax, 73, "KeepDoorMax");
         RequireEq(LookoutTower, 74, "LookoutTower");
@@ -444,6 +475,11 @@ public sealed unsafe partial class Captain
         RequireEq(bot.WorkplaceSlots(Quarry), 3, "Quarry slots");
         RequireEq(bot.WorkplaceSlots(IronMine), 2, "IronMine slots");
         RequireEq(bot.WorkplaceSlots(Fletcher), 1, "Fletcher slots");
+        RequireEq(bot.WorkplaceSlots(Chapel), 1, "Chapel slots");
+        RequireEq(bot.WorkplaceSlots(Church), 1, "Church slots");
+        RequireEq(bot.WorkplaceSlots(Cathedral), 1, "Cathedral slots");
+        RequireEq(bot.WorkplaceSlots(CessPit), 0, "CessPit slots");
+        RequireEq(bot.WorkplaceSlots(DancingBear), 0, "DancingBear slots");
 
         // 1. Allies: Gift, RequestGoods, InviteSiege
         bot.Gift(100, 2, GoodStone, 15);

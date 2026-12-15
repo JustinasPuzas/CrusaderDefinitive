@@ -21,10 +21,10 @@ public sealed unsafe partial class Captain
     {
         public int X, Y, Expires, RawStatus, GoldCost;
         public string Name, ServiceName;
-        public bool InitialRecruit, CopperOrchard, CopperInn, StoneHaul, StockpileExpansion, FertileFarm, WoodcutterSite;
+        public bool InitialRecruit, CopperOrchard, CopperInn, StoneHaul, StockpileExpansion, FertileFarm, WoodcutterSite, FearSite, ReligionSite;
         public HashSet<uint> Existing;
 
-        public bool AcceptsRawFailure { get { return InitialRecruit || CopperOrchard || CopperInn || StoneHaul || StockpileExpansion || FertileFarm || WoodcutterSite; } }
+        public bool AcceptsRawFailure { get { return InitialRecruit || CopperOrchard || CopperInn || StoneHaul || StockpileExpansion || FertileFarm || WoodcutterSite || FearSite || ReligionSite; } }
 
         public bool Matches(Building building, int type)
         {
@@ -37,6 +37,8 @@ public sealed unsafe partial class Captain
                         building.X == X - StoneHaulSurvey.IronMineOriginOffset && building.Y == Y - StoneHaulSurvey.IronMineOriginOffset :
                         building.X == X - StoneHaulSurvey.TetherOriginOffset && building.Y == Y - StoneHaulSurvey.TetherOriginOffset) :
                     FertileFarm ? Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= OrchardOriginOffset :
+                    type == Cathedral ? Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 7 :
+                    type == Church ? Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 5 :
                     Math.Max(Math.Abs(building.X - X), Math.Abs(building.Y - Y)) <= 4);
         }
     }
@@ -92,6 +94,10 @@ public sealed unsafe partial class Captain
                     RecordStockpileSiteRefusal(request.X, request.Y, hud->game_time);
                     lastStockpileExpansionFailed = true;
                 }
+                if (request.FearSite || IsFearStructure(type))
+                    RecordFearSiteRefusal(request.X, request.Y, hud->game_time);
+                if (request.ReligionSite || IsReligionStructure(type))
+                    RecordReligionSiteRefusal(request.X, request.Y, hud->game_time);
                 EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +
                     (request.AcceptsRawFailure ? " after raw status " + request.RawStatus : "") +
                     ((request.FertileFarm || IsFertileFarm(type)) && IsFarmSiteBlacklisted(type, request.X, request.Y)
@@ -110,6 +116,10 @@ public sealed unsafe partial class Captain
                     ClearStockpileSiteRefusal(request.X, request.Y);
                     lastStockpileExpansionFailed = false;
                 }
+                if (request.FearSite || IsFearStructure(type))
+                    ClearFearSiteRefusal(request.X, request.Y);
+                if (request.ReligionSite || IsReligionStructure(type))
+                    ClearReligionSiteRefusal(request.X, request.Y);
                 Log(tick,"Estate seat "+seat+" observed "+request.Name+" at native "+hud->game_time+
                     " for "+request.X+","+request.Y+" as structure "+built.Id+" serial "+built.Serial+
                     (request.AcceptsRawFailure ? ", submitted raw status " + request.RawStatus : "") + ".");
@@ -152,8 +162,17 @@ public sealed unsafe partial class Captain
         Battlefield board, int x, int y, string why, bool initialRecruit = false)
     {
         if (!CopperTimberBuildAllowed(plan, hud)) return false;
-        int goldCost = frontierName == "The Copper Rider" ? MapperGoldCost(plan.Building.Mapper) : 0;
-        if (goldCost > 0 && !CopperCanSpend(hud, goldCost)) return false;
+        bool fearSite = IsFearStructure(plan.Type);
+        bool religionSite = IsReligionStructure(plan.Type);
+        int mapperGold = MapperGoldCost(plan.Building.Mapper);
+        int goldCost = (frontierName == "The Copper Rider" || fearSite || religionSite) ? mapperGold : 0;
+        if (goldCost > 0) {
+            if (frontierName == "The Copper Rider" && !CopperCanSpend(hud, goldCost)) return false;
+            if ((fearSite || religionSite) && hud != null) {
+                int avail = hud->gold - PendingGoldDebits(hud->game_time);
+                if (avail - goldCost < WorkforceBudget.OperatingCashReserve) return false;
+            }
+        }
         // The human build menu calls the same managed availability check.
         bool permitted = (mapperAvailable ?? E.IsMapperAvailable)((int)plan.Building.Mapper);
         var recruitTrace = TraceCopperRecruitPlacement(plan,hud,own,board,x,y,permitted);
@@ -188,7 +207,7 @@ public sealed unsafe partial class Captain
             int key = StoneSiteKey(plan.Type, x, y);
             stoneSiteTries[key] = Count(stoneSiteTries, key) + 1;
         }
-        if (status < 0 && !initialRecruit && !copperOrchard && !copperInn && !stoneHaul && !stockpileExpansion && !fertileFarm && !woodcutterSite) {
+        if (status < 0 && !initialRecruit && !copperOrchard && !copperInn && !stoneHaul && !stockpileExpansion && !fertileFarm && !woodcutterSite && !fearSite && !religionSite) {
             EstateBuildMiss(plan,tick,hud,"native placement response "+status);
             return true;
         }
@@ -197,6 +216,7 @@ public sealed unsafe partial class Captain
             Name = plan.Name, ServiceName = plan.Building.Name,
             InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, StoneHaul = stoneHaul,
             StockpileExpansion = stockpileExpansion, FertileFarm = fertileFarm, WoodcutterSite = woodcutterSite,
+            FearSite = fearSite, ReligionSite = religionSite,
             RawStatus = status, GoldCost = goldCost
         };
         ReserveWorkplace(plan, hud->game_time);
