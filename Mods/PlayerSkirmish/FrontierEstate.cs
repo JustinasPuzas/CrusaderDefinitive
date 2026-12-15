@@ -18,6 +18,13 @@ public sealed unsafe partial class Captain
     private const int MaxFarmWalkSteps = 220, FarFarmAbsoluteMaxSteps = 315, FarFarmMinGold = 500;
     private const int FarmSiteBaseCooldown = 1200, FarmSiteBlacklistThreshold = 2;
     private const int WoodcutterSiteBaseCooldown = 1200, WoodcutterSiteBlacklistThreshold = 2;
+    private const int WoodcutterHazardRadius = 12;
+    private const int WoodcutterHazardCooldown = 3600;
+    private const int WoodcutterHazardBlacklistThreshold = 2;
+    private const int WoodcutterStallGraceTicks = 2400;
+    private const int WoodcutterStallZoneCooldown = 2400;
+    private const int WoodcutterEnemyProximityRadius = 20;
+    private const int WoodcutterZeroWoodStalledCap = 4;
     private const int WoodcutterFootprintRadius = 1;
     private const int OrchardLogicOpen = 0x8000, OrchardLogicAllowed = 0xB000;
     private const int OrchardGrassEdge = 0x01, OrchardLushGrass = 0x10, OrchardOasisGrass = 0x80;
@@ -37,6 +44,22 @@ public sealed unsafe partial class Captain
     private Dictionary<int,int> woodcutterSiteRefusalCounts;
     private Dictionary<int,int> woodcutterSiteRetryAfter;
     private HashSet<int> woodcutterBlacklistedSites;
+    private sealed class TrackedWoodcutter
+    {
+        public int Id, X, Y, FirstSeenClock, StalledTicks, LastWorkerX, LastWorkerY, LastWorkerClock;
+        public uint Serial;
+        public bool HasWorkerPos, StalledState3, CountedStall;
+    }
+    private sealed class WoodcutterZoneHazard
+    {
+        public int X, Y, ExpiresClock, Losses, StallFailures;
+        public bool Blacklisted;
+    }
+    private Dictionary<uint, TrackedWoodcutter> trackedWoodcutters;
+    private List<WoodcutterZoneHazard> woodcutterZoneHazards;
+    private int observedLocalWoodProduced, nextWoodcutterWorkerSurvey;
+    private bool woodcuttersStalledState3;
+    private Func<Battlefield, List<Building>, List<long[]>> readWoodcutterWorkers = null;
     private static readonly int[][] OrchardSteps = {
         new[]{0,-1,1,16}, new[]{1,0,4,64}, new[]{0,1,16,1}, new[]{-1,0,64,4}
     };
@@ -149,6 +172,250 @@ public sealed unsafe partial class Captain
         if (woodcutterSiteRefusalCounts != null) woodcutterSiteRefusalCounts.Remove(key);
         if (woodcutterSiteRetryAfter != null) woodcutterSiteRetryAfter.Remove(key);
         if (woodcutterBlacklistedSites != null) woodcutterBlacklistedSites.Remove(key);
+    }
+
+    private void ObserveLocalWoodProduction(int clock, int woodProduced)
+    {
+        if (woodProduced > observedLocalWoodProduced) {
+            observedLocalWoodProduced = woodProduced;
+            woodcuttersStalledState3 = false;
+            if (trackedWoodcutters != null) {
+                foreach (var tw in trackedWoodcutters.Values) {
+                    tw.StalledTicks = 0;
+                    tw.StalledState3 = false;
+                }
+            }
+        } else if (woodProduced < observedLocalWoodProduced) {
+            observedLocalWoodProduced = Math.Max(0, woodProduced);
+        }
+    }
+
+    private bool EnemyNearWoodcutterSite(int x, int y, int radius = WoodcutterEnemyProximityRadius)
+    {
+        if (observedEnemyTroops == null) return false;
+        for (int i = 0; i < observedEnemyTroops.Count; i++) {
+            var foe = observedEnemyTroops[i];
+            if (Math.Max(Math.Abs(foe.X - x), Math.Abs(foe.Y - y)) <= radius)
+                return true;
+        }
+        return false;
+    }
+
+    private bool IsUnderWoodcutterThreat(int x, int y)
+    {
+        return !peaceActive || frontierThreat > 0 || closeWorkforceThreat > 0 ||
+            EnemyNearWoodcutterSite(x, y, 28);
+    }
+
+    private WoodcutterZoneHazard FindOrAddWoodcutterZoneHazard(int x, int y)
+    {
+        if (woodcutterZoneHazards == null) woodcutterZoneHazards = new List<WoodcutterZoneHazard>();
+        WoodcutterZoneHazard best = null;
+        int bestDist = int.MaxValue;
+        for (int i = 0; i < woodcutterZoneHazards.Count; i++) {
+            var h = woodcutterZoneHazards[i];
+            int d = Math.Max(Math.Abs(h.X - x), Math.Abs(h.Y - y));
+            if (d <= WoodcutterHazardRadius && d < bestDist) {
+                best = h;
+                bestDist = d;
+            }
+        }
+        if (best == null) {
+            best = new WoodcutterZoneHazard { X = x, Y = y };
+            woodcutterZoneHazards.Add(best);
+        }
+        return best;
+    }
+
+    private void RecordWoodcutterZoneDestroyed(int x, int y, int clock)
+    {
+        var hazard = FindOrAddWoodcutterZoneHazard(x, y);
+        hazard.Losses++;
+        if (hazard.Losses >= WoodcutterHazardBlacklistThreshold) {
+            hazard.Blacklisted = true;
+            hazard.ExpiresClock = int.MaxValue;
+        } else {
+            int until = clock + WoodcutterHazardCooldown;
+            if (until > hazard.ExpiresClock) hazard.ExpiresClock = until;
+        }
+    }
+
+    private void RecordWoodcutterZoneStall(int x, int y, int clock)
+    {
+        var hazard = FindOrAddWoodcutterZoneHazard(x, y);
+        hazard.StallFailures++;
+        if (hazard.StallFailures >= WoodcutterHazardBlacklistThreshold) {
+            hazard.Blacklisted = true;
+            hazard.ExpiresClock = int.MaxValue;
+        } else {
+            int until = clock + WoodcutterStallZoneCooldown;
+            if (until > hazard.ExpiresClock) hazard.ExpiresClock = until;
+        }
+    }
+
+    private bool IsWoodcutterZoneHazardous(int x, int y, int clock)
+    {
+        if ((!peaceActive || frontierThreat > 0 || closeWorkforceThreat > 0) &&
+            EnemyNearWoodcutterSite(x, y, WoodcutterEnemyProximityRadius))
+            return true;
+        if (woodcutterZoneHazards == null || woodcutterZoneHazards.Count == 0) return false;
+        for (int i = 0; i < woodcutterZoneHazards.Count; i++) {
+            var hazard = woodcutterZoneHazards[i];
+            if (Math.Max(Math.Abs(x - hazard.X), Math.Abs(y - hazard.Y)) > WoodcutterHazardRadius)
+                continue;
+            if (hazard.StallFailures >= WoodcutterHazardBlacklistThreshold)
+                return true;
+            if (hazard.StallFailures > 0 && clock < hazard.ExpiresClock)
+                return true;
+            if (hazard.Losses > 0) {
+                bool underThreat = IsUnderWoodcutterThreat(hazard.X, hazard.Y);
+                if (hazard.Blacklisted && underThreat) return true;
+                if (clock < hazard.ExpiresClock) return true;
+                if (EnemyNearWoodcutterSite(hazard.X, hazard.Y, 28)) return true;
+            }
+        }
+        return false;
+    }
+
+    private bool HasZeroLocalWoodProduced()
+    {
+        return observedLocalWoodProduced <= 0 &&
+            (timberOutput == null || (!timberOutput.Delivered && timberOutput.LastTotal <= 0));
+    }
+
+    private bool ShouldCapStalledZeroWoodWoodcutters(int clock)
+    {
+        if (!HasZeroLocalWoodProduced()) return false;
+        int standing = counts != null ? Count(counts, Woodcutter) : 0;
+        if (standing <= 0 && (trackedWoodcutters == null || trackedWoodcutters.Count == 0)) return false;
+        if (woodcuttersStalledState3) return true;
+        if (workforce != null && workforce.TimberStaffed && timberOutput != null && timberOutput.Stalled(clock))
+            return true;
+        if (trackedWoodcutters != null) {
+            foreach (var tw in trackedWoodcutters.Values) {
+                if (tw.StalledState3 || clock - tw.FirstSeenClock >= WoodcutterStallGraceTicks)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<long[]> ReadNativeWoodcutterWorkers(Battlefield board, List<Building> huts)
+    {
+        if (board == null || huts == null || huts.Count == 0) return null;
+        var employers = new Dictionary<uint, int>();
+        board.WorkplaceStaff(huts, employers);
+        return board.WorkerRecords(employers);
+    }
+
+    private void ObserveFrontierWoodcutters(int tick, E.PlayStateReturnData* hud, Battlefield board, List<Building> own)
+    {
+        if (frontierName == null || hud == null || own == null) return;
+        int clock = hud->game_time;
+        var huts = own.Where(b => b.Type == Woodcutter).ToList();
+        var currentKeys = new HashSet<uint>();
+        for (int i = 0; i < huts.Count; i++) {
+            var h = huts[i];
+            currentKeys.Add(h.Serial != 0 ? h.Serial : (uint)h.Id);
+        }
+
+        if (trackedWoodcutters != null) {
+            foreach (uint key in trackedWoodcutters.Keys.ToArray()) {
+                if (currentKeys.Contains(key)) continue;
+                TrackedWoodcutter lost = trackedWoodcutters[key];
+                trackedWoodcutters.Remove(key);
+                if (IsUnderWoodcutterThreat(lost.X, lost.Y)) {
+                    RecordWoodcutterZoneDestroyed(lost.X, lost.Y, clock);
+                    if (events != null)
+                        Log(tick, "Estate seat " + seat + " recorded enemy-destroyed woodcutter zone near " +
+                            lost.X + "," + lost.Y + " at native " + clock + ".");
+                }
+            }
+        }
+
+        if (huts.Count == 0) {
+            woodcuttersStalledState3 = false;
+            return;
+        }
+
+        if (trackedWoodcutters == null) trackedWoodcutters = new Dictionary<uint, TrackedWoodcutter>();
+        var byId = new Dictionary<int, TrackedWoodcutter>();
+        for (int i = 0; i < huts.Count; i++) {
+            var h = huts[i];
+            uint key = h.Serial != 0 ? h.Serial : (uint)h.Id;
+            TrackedWoodcutter tw;
+            if (!trackedWoodcutters.TryGetValue(key, out tw)) {
+                tw = new TrackedWoodcutter {
+                    Id = h.Id, Serial = key, X = h.X + 1, Y = h.Y + 1, FirstSeenClock = clock
+                };
+                trackedWoodcutters[key] = tw;
+            }
+            byId[h.Id] = tw;
+        }
+
+        if (clock < nextWoodcutterWorkerSurvey) return;
+        nextWoodcutterWorkerSurvey = clock + 200;
+
+        bool noLocalWood = HasZeroLocalWoodProduced();
+        bool timberStalled = timberOutput != null && timberOutput.Stalled(clock);
+        if (!noLocalWood && !timberStalled) {
+            woodcuttersStalledState3 = false;
+            return;
+        }
+
+        if (readScore != null) {
+            var score = readScore();
+            ObserveLocalWoodProduction(clock, score.wood_produced[seat]);
+            noLocalWood = HasZeroLocalWoodProduced();
+            if (!noLocalWood && !timberStalled) {
+                woodcuttersStalledState3 = false;
+                return;
+            }
+        }
+
+        List<long[]> workers = readWoodcutterWorkers != null
+            ? readWoodcutterWorkers(board, huts)
+            : ReadNativeWoodcutterWorkers(board, huts);
+        if (workers != null) {
+            for (int i = 0; i < workers.Count; i++) {
+                var w = workers[i];
+                if (w == null || w.Length < 6) continue;
+                int owner = (int)w[0], type = (int)w[1], wx = (int)w[2], wy = (int)w[3], wp = (int)w[5];
+                if (owner != seat || type != WoodcutterWorker || wp <= 0) continue;
+                TrackedWoodcutter tw;
+                if (!byId.TryGetValue(wp, out tw)) continue;
+                int stateCode = w.Length > 6 ? (int)w[6] : 0;
+                int action = w.Length > 7 ? (int)w[7] : 0;
+                int carrying = w.Length > 8 ? (int)w[8] : 0;
+                int dt = tw.LastWorkerClock > 0 && clock > tw.LastWorkerClock ? clock - tw.LastWorkerClock : 200;
+                bool stationary = tw.HasWorkerPos && wx == tw.LastWorkerX && wy == tw.LastWorkerY && carrying == 0;
+                bool explicitState3 = carrying == 0 && (stateCode == 3 || (action == 3 && stationary));
+                if (stationary || explicitState3) {
+                    tw.StalledTicks += dt;
+                    if (tw.StalledTicks >= WoodcutterStallGraceTicks) tw.StalledState3 = true;
+                } else if (carrying > 0) {
+                    tw.StalledTicks = 0;
+                    tw.StalledState3 = false;
+                }
+                tw.HasWorkerPos = true;
+                tw.LastWorkerX = wx;
+                tw.LastWorkerY = wy;
+                tw.LastWorkerClock = clock;
+            }
+        }
+
+        bool anyStalled = false;
+        foreach (var tw in trackedWoodcutters.Values) {
+            bool ageStalled = noLocalWood && clock - tw.FirstSeenClock >= WoodcutterStallGraceTicks;
+            if (tw.StalledState3 || ageStalled) {
+                anyStalled = true;
+                if (!tw.CountedStall) {
+                    tw.CountedStall = true;
+                    RecordWoodcutterZoneStall(tw.X, tw.Y, clock);
+                }
+            }
+        }
+        woodcuttersStalledState3 = noLocalWood && anyStalled;
     }
 
     private static int EstateLastTimeout(Dictionary<int,int> timeouts,int cell)
@@ -1372,13 +1639,15 @@ public sealed unsafe partial class Captain
 
     private static bool OpeningTimberStartupBuildAllowed(int type, int existingCount, int stockpiles, int quarries,
         int woodCost, int workplaceSlots, bool localTimberFlowing, bool foodServed,
-        int wood, int totalFood, int idlePeasants)
+        int wood, int totalFood, int idlePeasants, bool zeroWoodStalled = false)
     {
         if (localTimberFlowing || stockpiles <= 0) return false;
         if (type == Woodcutter) {
             // Never let an undelivered, asleep, or grove-stalled Woodcutter block fresh hut recovery
-            // while on-hand wood can pay for another hut and an idle peasant is available.
-            return existingCount < 6 && wood >= Math.Max(3, woodCost) && idlePeasants >= 1;
+            // while on-hand wood can pay for another hut and an idle peasant is available,
+            // but stop spamming past <= 4 huts when local wood produced == 0 and existing huts are stalled.
+            int startupCap = zeroWoodStalled ? WoodcutterZeroWoodStalledCap : 6;
+            return existingCount < startupCap && wood >= Math.Max(3, woodCost) && idlePeasants >= 1;
         }
         if (!IsOpeningInfrastructureDuringTimberStartup(type, existingCount, quarries)) return false;
         // Align Quarry #1 and IronMine #1 with the 20-wood opening threshold; retain the +5 margin for other builds.
@@ -1400,6 +1669,8 @@ public sealed unsafe partial class Captain
             estateRetries.TryGetValue(plan.Type,out retry) && !retry.Ready(hud->game_time)) return false;
         if (plan.Type == Hovel || plan.Type == Granary || plan.Type == Market) return true;
         if (plan.Type == Woodcutter && Count(counts,Stockpile)==0) return false;
+        if (plan.Type == Woodcutter && Count(counts,Woodcutter) >= WoodcutterZeroWoodStalledCap &&
+            ShouldCapStalledZeroWoodWoodcutters(hud->game_time)) return false;
         if (workforce.FirstFoodOrTimber(plan.Type) && Count(counts,plan.Type)==0)
             return plan.Type == Woodcutter ? Count(counts,Stockpile)>0 : Count(counts,Granary)>0;
         if (closeWorkforceThreat >= 7 && (plan.Type == MercenaryPost || plan.Type == StoneBarracks || plan.Type == BedouinStockade) &&
@@ -1410,7 +1681,7 @@ public sealed unsafe partial class Captain
         return OpeningTimberStartupBuildAllowed(plan.Type, Count(counts,plan.Type), Count(counts,Stockpile),
             Count(counts,Quarry), MapperWoodCost(plan.Building.Mapper), WorkplaceSlots(plan.Type),
             localTimberFlowing, FrontierFoodServed(hud), hud->resources[GoodWood],
-            hud->total_food, hud->peasants_available_for_troops);
+            hud->total_food, hud->peasants_available_for_troops, ShouldCapStalledZeroWoodWoodcutters(hud->game_time));
     }
 
     private void EstateBuildMiss(Plan plan, int tick, E.PlayStateReturnData* hud, string why)
@@ -1514,7 +1785,8 @@ public sealed unsafe partial class Captain
         List<Building> own,List<Building> world,IEnumerable<int> closedGates,
         Dictionary<int,int> retryAfter,HashSet<int> blacklisted,
         Func<int,int,E.LogicDebugInfo> terrain,Func<int,int,bool> reserved,Func<int,int,bool> allowed,
-        out int x,out int y,out List<int> surveyedTrees,out int usedRadius)
+        out int x,out int y,out List<int> surveyedTrees,out int usedRadius,
+        Func<int,int,bool> treeHazardous = null)
     {
         x=y=usedRadius=0;
         var foundTrees=new List<int>();
@@ -1560,6 +1832,7 @@ public sealed unsafe partial class Captain
                         if(prevRadius>=0 && Math.Abs(tx-keep.X)<=prevRadius && Math.Abs(ty-keep.Y)<=prevRadius)continue;
                         if(!ChoppableWildTree(tx,ty,read(tx,ty),world))continue;
                         if(!WithinKeepEstate(keep,world,tx,ty))continue;
+                        if(treeHazardous!=null && treeHazardous(tx,ty))continue;
                         int cell=EstateCell(tx,ty);
                         if(seenTrees.Add(cell)) {
                             foundTrees.Add(cell);
@@ -1688,7 +1961,7 @@ public sealed unsafe partial class Captain
                     if(read(px,py).structure_layer==home.Id) { hasPaintedKeep=true; break; }
         }
         Func<int,int,bool> allowed=(px,py)=>{
-            if(IsWoodcutterSiteRejected(px,py,clock))return false;
+            if(IsWoodcutterSiteRejected(px,py,clock) || IsWoodcutterZoneHazardous(px,py,clock))return false;
             if(FrontierMineralReserved(Woodcutter,px,py) || StockpileExpansionBlocked(Woodcutter,px,py,world,stockpileReserve))return false;
             int lx=px, ly=py;
             if(!LayerPlacement(plan,world,ref lx,ref ly,null,stockpileReserve))return false;
@@ -1699,7 +1972,8 @@ public sealed unsafe partial class Captain
         List<int> trees;
         int usedRadius;
         bool found=SelectFrontierWoodcutterSite(home,plan.Radius,clock,own,world,closedWorkerGates.Keys,
-            woodcutterSiteRetryAfter,woodcutterBlacklistedSites,read,reserved,allowed,out x,out y,out trees,out usedRadius);
+            woodcutterSiteRetryAfter,woodcutterBlacklistedSites,read,reserved,allowed,out x,out y,out trees,out usedRadius,
+            (tx,ty)=>IsWoodcutterZoneHazardous(tx,ty,clock));
         estateTimberTrees=found ? trees : new List<int>();
         nextEstateTimberSurvey=tick+1200;
         if(!found)return false;

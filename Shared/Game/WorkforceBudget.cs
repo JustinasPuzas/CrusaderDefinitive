@@ -85,6 +85,7 @@ namespace Crusader.Game
     {
         private int lastOutput=-1, lastTotal;
         internal bool Delivered { get; private set; }
+        internal int LastTotal { get { return lastTotal; } }
 
         internal void Observe(int clock,int total,bool staffed)
         {

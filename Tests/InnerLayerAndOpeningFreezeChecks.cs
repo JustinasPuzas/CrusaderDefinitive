@@ -1142,7 +1142,7 @@ public sealed unsafe partial class Captain
         RequireIL(cap.FrontierSupplyGoal(new Plan("ox", 8, 40), 8) >= 3,
             "FrontierSupplyGoal should immediately supply Ox Tethers once Quarry #1 stands without 1,200-tick lag");
 
-        // 2. Pre-wall surplus stone selling during early peace once quarries actively deliver!
+        // 2. Pre-seal stone protection while Tier 1 perimeter is unsealed, and 60s pre-ring export floor:
         cap.SetPeaceMinutes(30); // peaceEndClock = 72001
         cap.shared = (TeamEnclosure)FormatterServices.GetUninitializedObject(typeof(TeamEnclosure));
         cap.ringStage = 1;
@@ -1159,24 +1159,33 @@ public sealed unsafe partial class Captain
         tradeHud.trade_sell_amounts[GoodStone] = 5;
         tradeHud.trade_buy_costs[GoodStone] = 70;
         tradeHud.trade_buy_amounts[GoodStone] = 5;
-        RequireIL(cap.TradeFrontierStone(10000, &tradeHud) && sink.Sold.Contains(Enums.Goods.STORED_STONE_BLOCKS),
-            "early peace with active quarry stone (45s) and 600g must export pre-wall surplus stone above 35s");
+        RequireIL(!cap.TradeFrontierStone(10000, &tradeHud) && sink.Sold.Count == 0,
+            "unsealed Tier 1 perimeter must protect early quarry stone (45s) instead of draining below the 60s curtain-start reserve");
 
-        // Keep barracks + tower reserve intact: 35s (with barracks) or 50s (without barracks) must NOT sell.
+        // Pre-ring (shared == null, ringStage == 0) still protects >= 60s (with barracks) / >= 75s (without barracks)
+        // so early quarries can reach CurtainWallStartDeferred's 60-stone threshold before selling excess.
+        cap.shared = null;
+        cap.ringStage = 0;
+        cap.nextStoneTrade = 0;
+        tradeHud.resources[GoodStone] = 65;
+        RequireIL(cap.TradeFrontierStone(10000, &tradeHud) && sink.Sold.Contains(Enums.Goods.STORED_STONE_BLOCKS),
+            "pre-ring early peace with active quarry stone (65s) and 600g may export surplus stone above 60s");
+
+        // Keep barracks + 60-stone curtain-start reserve intact: 60s (with barracks) or 75s (without barracks) must NOT sell.
         sink.Sold.Clear();
         cap.nextStoneTrade = 0;
-        tradeHud.resources[GoodStone] = 35;
+        tradeHud.resources[GoodStone] = 60;
         RequireIL(!cap.TradeFrontierStone(10400, &tradeHud) && sink.Sold.Count == 0,
-            "must retain 35-stone tower reserve before exporting pre-wall stone");
+            "must retain 60-stone curtain-start reserve before exporting pre-wall stone");
         cap.counts[StoneBarracks] = 0;
-        tradeHud.resources[GoodStone] = 50;
+        tradeHud.resources[GoodStone] = 75;
         RequireIL(!cap.TradeFrontierStone(10800, &tradeHud) && sink.Sold.Count == 0,
-            "must retain extra 15-stone barracks reserve (50s total) before exporting pre-wall stone");
+            "must retain extra 15-stone barracks reserve (75s total) before exporting pre-wall stone");
         cap.counts[StoneBarracks] = 1;
 
         // Once gold >= 1000g (or late peace <= 24000 ticks remaining, or curtain wall started), stop pre-wall
         // export so stone banks smoothly to seal the curtain!
-        tradeHud.resources[GoodStone] = 55;
+        tradeHud.resources[GoodStone] = 75;
         tradeHud.gold = 1050;
         RequireIL(!cap.TradeFrontierStone(11200, &tradeHud) && sink.Sold.Count == 0,
             "must stop pre-wall stone exports once gold >= 1000 so stone banks to seal the curtain");
@@ -1191,7 +1200,7 @@ public sealed unsafe partial class Captain
         cap.curtain.Clear();
 
         // QA Finding #5 + Standards: (a) Pre-ring peace with standing Inn, Orchard, Quarry, Barracks must NOT
-        // sell at 40s/600g and then rebuy at 35s/635g on successive 300-tick trade windows; (b) stale quarry
+        // sell at 65s/600g and then rebuy at 60s/635g on successive 300-tick trade windows; (b) stale quarry
         // output (>= QuarryHaulStallTicks = 6000 ticks since last delivery) must NOT export; (c) standing wall
         // observed via layerTerrain (even with Confirmed == false) must stop pre-wall stone export!
         OpeningOrderSink pingSink;
@@ -1220,22 +1229,22 @@ public sealed unsafe partial class Captain
         var pingHud = new E.PlayStateReturnData {
             game_time = 10000, gold = 600, total_food = 60, population = 32, popularity = 80
         };
-        pingHud.resources[GoodStone] = 40;
+        pingHud.resources[GoodStone] = 65;
         pingHud.trade_sell_amounts[GoodStone] = 5;
         pingHud.trade_buy_costs[GoodStone] = 70;
         pingHud.trade_buy_amounts[GoodStone] = 5;
         RequireIL(pingCap.TradeFrontierStone(10000, &pingHud) && pingSink.Sold.Count == 1 && pingSink.Bought.Count == 0,
-            "pre-ring active quarry with 40s/600g should export 5 surplus stone");
+            "pre-ring active quarry with 65s/600g should export 5 surplus stone");
         pingSink.Sold.Clear(); pingSink.Bought.Clear();
         pingHud.game_time = 10300;
-        pingHud.resources[GoodStone] = 35;
+        pingHud.resources[GoodStone] = 60;
         pingHud.gold = 635;
         RequireIL(!pingCap.TradeFrontierStone(10300, &pingHud) && pingSink.Bought.Count == 0 && pingSink.Sold.Count == 0,
-            "must NOT rebuy stone at 35s/635g on the next 300-tick window (sell-buy-sell ping-pong)");
+            "must NOT rebuy stone at 60s/635g on the next 300-tick window (sell-buy-sell ping-pong)");
         // 10,000 ticks after last quarry delivery (19,000 - 9,000 >= 6,000): stale quarry must NOT export!
         pingSink.Sold.Clear(); pingSink.Bought.Clear();
         pingHud.game_time = 19000;
-        pingHud.resources[GoodStone] = 45;
+        pingHud.resources[GoodStone] = 75;
         pingHud.gold = 600;
         pingCap.TradeFrontierStone(19000, &pingHud);
         RequireIL(pingSink.Sold.Count == 0,
@@ -1246,7 +1255,7 @@ public sealed unsafe partial class Captain
         pingCap.curtain.Add(new Site { Mapper = WallMapper, X = 630, Y = 448, Confirmed = false });
         pingTiles[ILKey(630, 448)] = ILWall(130);
         pingHud.game_time = 19600;
-        pingHud.resources[GoodStone] = 50;
+        pingHud.resources[GoodStone] = 75;
         pingHud.gold = 600;
         pingCap.TradeFrontierStone(19600, &pingHud);
         RequireIL(pingSink.Sold.Count == 0,

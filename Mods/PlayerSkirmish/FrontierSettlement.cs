@@ -125,6 +125,7 @@ public sealed unsafe partial class Captain
                     (request.AcceptsRawFailure ? ", submitted raw status " + request.RawStatus : "") + ".");
             }
         }
+        ObserveFrontierWoodcutters(tick, hud, board, own);
         if (hud->game_time >= nextWildlifeSurvey) {
             nextWildlifeSurvey = hud->game_time + 300;
             localDeer = CountSafeEstateDeer(board, buildings);

@@ -31,7 +31,7 @@ namespace Crusader.Game
         private static int Key(int x,int y) {return x*Width+y;}
         private static int Distance(int x,int y,int a,int b) {return Math.Max(Math.Abs(x-a),Math.Abs(y-b));}
         private TeamEnclosure(List<Building> keeps) {Keeps=keeps;}
-        public bool Reserved(int x,int y) {return reserved.Contains(Key(x,y));}
+        public bool Reserved(int x,int y) {return reserved!=null && reserved.Contains(Key(x,y));}
 
         // Preserve the surveyed roads and the tower's assigned builder when another
         // helper adopts a plan. Re-surveying after construction can change both.

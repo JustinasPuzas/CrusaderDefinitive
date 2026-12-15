@@ -100,7 +100,11 @@ internal static class StoneHaulSurveyRules
         Require(!survey().Quarry(x, y), "the quarry encroached on a reserved approach off center");
         reserved.Clear();
         tiles[key(x, y)] = plain;
-        Require(!survey().Quarry(x, y), "quarry accepted a cursor off stone");
+        int offStoneTiles, offSpread;
+        bool offCursorOnStone;
+        Require(survey().QuarryFootprint(x, y, out offStoneTiles, out offSpread, out offCursorOnStone) &&
+            offStoneTiles == 35 && !offCursorOnStone && survey().Quarry(x, y),
+            "quarry rejected valid 35/36 stone box when cursor tile had town_stone_value == 0");
         tiles[key(x, y)] = stone;
 
         // Cliff-edge false exit: footprint links severed to all perimeter tiles must reject even when perimeter is walkable.

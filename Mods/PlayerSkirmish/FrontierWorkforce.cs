@@ -74,6 +74,7 @@ public sealed unsafe partial class Captain
         if(hud->game_time<nextWorkforceLog)return;
         nextWorkforceLog=hud->game_time+600;
         var score=(readScore ?? GameWorld.ReadScore)();
+        ObserveLocalWoodProduction(hud->game_time,score.wood_produced[seat]);
         timberOutput.Observe(hud->game_time,score.wood_produced[seat],budget.TimberStaffed);
         foodOutput.Observe(hud->game_time,score.food_produced[seat],budget.FoodStaffed);
         ObserveQuarryStoneOutput(hud->game_time,score.stone_produced[seat],quarries);

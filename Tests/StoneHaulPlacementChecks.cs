@@ -478,7 +478,7 @@ public sealed unsafe partial class Captain
         RequireStone(!cap.StoneHaulPreSubmitValid(quarryPlan, own, buildings, qx, qy, read(qx, qy), out why),
             "pre-submit check allowed reserved quarry site");
         cap.curtain.Clear();
-        RequireStone(!cap.StoneHaulPreSubmitValid(quarryPlan, own, buildings, qx, qy, plain, out why),
+        RequireStone(!cap.StoneHaulPreSubmitValid(quarryPlan, own, buildings, 680, 466, plain, out why),
             "pre-submit check allowed off-stone quarry site");
         RequireStone(!cap.StoneHaulPreSubmitValid(quarryPlan, new List<Building> { keep }, buildings, qx, qy, read(qx, qy), out why),
             "pre-submit check allowed quarry without an owned stockpile");

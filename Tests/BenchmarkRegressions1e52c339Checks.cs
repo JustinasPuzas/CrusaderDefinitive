@@ -638,9 +638,18 @@ public sealed unsafe partial class Captain
             qx == 410 && qy == 336,
             "SelectQuarrySite must pick 0x0008-sloped Bow Ridge quarry (410,336) when no flatter quarry exists");
 
-        // Cliffs (0x0080), sea (0x0001), farm (0x0004), river (0x100000), ford (0x200000), marsh (0x20000000), moat must STILL fail!
+        // Non-rock cliffs (0x0080), sea (0x0001), farm (0x0004), river (0x100000), ford (0x200000), marsh (0x20000000), moat must STILL fail,
+        // while sloped rock 0x0080 within QuarryMaxHeightDelta = 32 is accepted!
         var orig = tiles[Key1e(412, 338)];
-        foreach (int badFlag in new[] { 0x0001, 0x0004, 0x0080, 0x4000, 0x100000, 0x200000, 0x20000000, 0x40000000 }) {
+        var slopedRock0x80 = orig; slopedRock0x80.logic_layer |= StoneHaulSurvey.CliffFlag;
+        tiles[Key1e(412, 338)] = slopedRock0x80;
+        Require1e(new StoneHaulSurvey(read, (px, py) => false, new[] { stockpile }, new Building[0]).Quarry(410, 336),
+            "Quarry must accept sloped rock 0x0080 within QuarryMaxHeightDelta = 32");
+        var nonRockCliff = orig; nonRockCliff.logic_layer = (nonRockCliff.logic_layer & ~StoneHaulSurvey.StoneFlag) | StoneHaulSurvey.CliffFlag;
+        tiles[Key1e(412, 338)] = nonRockCliff;
+        Require1e(!new StoneHaulSurvey(read, (px, py) => false, new[] { stockpile }, new Building[0]).Quarry(410, 336),
+            "Quarry must still reject non-rock 0x0080 cliff tile");
+        foreach (int badFlag in new[] { 0x0001, 0x0004, 0x4000, 0x100000, 0x200000, 0x20000000, 0x40000000 }) {
             var bad = orig;
             bad.logic_layer |= badFlag;
             tiles[Key1e(412, 338)] = bad;
