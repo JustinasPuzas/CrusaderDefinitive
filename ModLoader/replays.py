@@ -1135,7 +1135,12 @@ def _extract_comparison_side(replay_id, target, selected_records, file_meta, *, 
     if not world_records:
         world_records = ordered_records
     world_rec = next(
-        (r for r in world_records if isinstance((r.get("tactical") or {}).get("chunks"), list) and (r.get("tactical") or {}).get("chunks")),
+        (
+            r for r in world_records
+            if isinstance(r.get("tactical"), dict)
+            and isinstance(r["tactical"].get("chunks"), list)
+            and r["tactical"]["chunks"]
+        ),
         world_records[0],
     )
 
@@ -2330,7 +2335,7 @@ class ReplayLibrary:
             raise
         except ValueError:
             raise
-        except (TypeError, OverflowError, KeyError, IndexError, ArithmeticError, RecursionError) as exc:
+        except (AttributeError, TypeError, OverflowError, KeyError, IndexError, ArithmeticError, RecursionError) as exc:
             raise ReplayFormatError("Malformed replay comparison data.") from exc
 
         sum_a = side_a["summary"]

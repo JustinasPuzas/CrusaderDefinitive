@@ -312,7 +312,7 @@ dialog.has-page{width:min(700px,calc(100vw - 30px))}
 .readout-a{color:#efd59b;font-weight:600}
 .readout-b{color:#92e3d7;font-weight:600}
 .readout-tick{color:#c5c6b8}
-.compare-chart-svg{width:100%;height:auto;display:block;border-radius:4px;background:#161915;border:1px solid #2f322a;cursor:crosshair}
+.compare-chart-svg{width:100%;height:auto;display:block;border-radius:4px;background:#161915;border:1px solid #2f322a;cursor:crosshair;pointer-events:auto}
 .cmp-grid{stroke:#2d3028;stroke-width:1}
 .cmp-axis{stroke:#4a4d42;stroke-width:1}
 .cmp-axis-text{fill:#9e9f91;font-size:10.5px;font-family:Barlow,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;stroke:none}

@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -519,6 +520,14 @@ class ReplayCompareAndSkirmishTests(unittest.TestCase):
                 self.assertEqual(status, 422)
                 self.assertIn("error", err)
 
+        # Truthy non-dict tactical field must never raise AttributeError / HTTP 500.
+        non_dict_tactical = _v3_replay(match_id="2222" * 8)
+        non_dict_tactical["tactical"] = "bad"
+        path_b.write_text(json.dumps(non_dict_tactical), encoding="utf-8")
+        status_tact, data_tact = self.request("GET", f"{self.server.prefix}api/replays/compare?a={id_a}&b={id_b}")
+        self.assertEqual(status_tact, 200)
+        self.assertIn("series", data_tact["b"])
+
         # Oversized compare total -> HTTP 413.
         path_b.write_text(json.dumps(_v3_replay(match_id="2222" * 8)), encoding="utf-8")
         with patch.object(replays, "MAX_COMPARE_TOTAL_BYTES", 512):
@@ -681,11 +690,14 @@ class ReplayCompareAndSkirmishTests(unittest.TestCase):
         # Scratch run directory cleaned up after completion!
         self.assertFalse(captured["cwd"].exists())
 
-        # Published replay exists cleanly in live_replays_dir with zero leftover .pending files.
+        # Published replay exists cleanly in live_replays_dir with zero leftover .pending files,
+        # and the launcher run-ID suffix (_r<hex8>) is not misread as a git commit hash.
         live_files = list(self.live_replays_dir.iterdir())
         self.assertEqual(len(live_files), 1)
         self.assertEqual(live_files[0].name, pub["filename"])
+        self.assertRegex(pub["filename"], r"_r[0-9a-f]{8}\.html$")
         self.assertFalse(any(p.name.endswith(".pending") for p in live_files))
+        self.assertIsNone(replays._extract_commit_metadata([generated_payload], pub["filename"])[0])
 
         # Replays tab API lists the newly published replay and serves Replay Theater HTML (200).
         list_status, listing = self.request("GET", self.server.prefix + "api/replays")
@@ -837,6 +849,12 @@ class ReplayCompareAndSkirmishTests(unittest.TestCase):
             srv.server_close()
         self.assertTrue(killed.wait(timeout=3.0))
         self.assertEqual(mgr.status()["status"], "cancelled")
+
+    def test_compare_chart_svg_enables_pointer_events_in_stylesheet(self):
+        css = (Path(__file__).resolve().parent / "web" / "style.css").read_text(encoding="utf-8")
+        match = re.search(r"\.compare-chart-svg\{([^}]*)\}", css)
+        self.assertIsNotNone(match, ".compare-chart-svg rule missing from style.css")
+        self.assertIn("pointer-events:auto", match.group(1).replace(" ", ""))
 
     def test_idle_cancel_and_shutdown_do_not_deadlock(self):
         status, payload = self.action("skirmish-cancel")

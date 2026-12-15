@@ -196,7 +196,7 @@ def _build_publish_filename(config, run_id, *, now_utc=None):
     map_seg = _safe_filename_segment(config.map_name, "Skirmish")
     lord_seg = _safe_filename_segment(config.frontier_lord, "Lord")
     seed_seg = f"seed-{config.seed}"
-    return f"{stamp}_{map_seg}_{lord_seg}_{seed_seg}_{run_id[:8]}.html"
+    return f"{stamp}_{map_seg}_{lord_seg}_{seed_seg}_r{run_id[:8]}.html"
 
 
 def _infer_stage_from_line(line, current_stage):
@@ -348,6 +348,15 @@ class SkirmishManager:
             if avail is not None and avail < headless.RAM_FLOOR:
                 raise SkirmishError("Headless skirmish requires at least 2.5 GiB of free physical RAM.")
 
+        prev_thread = None
+        with self._lock:
+            if self._state in ("running", "cancelling"):
+                raise SkirmishBusyError("A local skirmish is already running. Wait for it to complete or cancel it first.")
+            if self._active_thread is not None and self._active_thread.is_alive():
+                prev_thread = self._active_thread
+        if prev_thread is not None:
+            prev_thread.join(timeout=1.0)
+
         with self._lock:
             if self._state in ("running", "cancelling") or (
                 self._active_thread is not None and self._active_thread.is_alive()
@@ -480,11 +489,15 @@ class SkirmishManager:
         scratch_report = run_dir / "report.json"
         timeout_timer = None
         output_tail = []
+        final_state = "failed"
+        final_stage = "Failed"
+        final_error = "Local skirmish ended unexpectedly."
+        final_published = None
 
         try:
             with self._lock:
                 if self._cancel_requested:
-                    self._finish_state_locked(run_id, state="cancelled", stage="Cancelled")
+                    final_state, final_stage, final_error = "cancelled", "Cancelled", None
                     return
 
             command = self._build_command(
@@ -541,37 +554,24 @@ class SkirmishManager:
                 timed_out = self._timed_out
 
             if cancelled:
-                self._finish_state(run_id, state="cancelled", stage="Cancelled cleanly")
+                final_state, final_stage, final_error = "cancelled", "Cancelled cleanly", None
                 return
             if timed_out:
-                self._finish_state(
-                    run_id,
-                    state="failed",
-                    stage="Timed out",
-                    error=f"Local skirmish exceeded the {int(self._timeout_seconds)}s time limit and was terminated.",
-                )
+                final_state = "failed"
+                final_stage = "Timed out"
+                final_error = f"Local skirmish exceeded the {int(self._timeout_seconds)}s time limit and was terminated."
                 return
             if returncode != 0:
                 detail = output_tail[-1] if output_tail else f"Headless skirmish exited with code {returncode}."
-                self._finish_state(
-                    run_id,
-                    state="failed",
-                    stage="Failed",
-                    error=detail,
-                )
+                final_state, final_stage, final_error = "failed", "Failed", detail
                 return
             if not scratch_replay.is_file():
-                self._finish_state(
-                    run_id,
-                    state="failed",
-                    stage="Failed",
-                    error="Skirmish finished without producing a replay file.",
-                )
+                final_state, final_stage, final_error = "failed", "Failed", "Skirmish finished without producing a replay file."
                 return
 
             with self._lock:
                 if self._cancel_requested:
-                    self._finish_state_locked(run_id, state="cancelled", stage="Cancelled cleanly")
+                    final_state, final_stage, final_error = "cancelled", "Cancelled cleanly", None
                     return
                 self._stage = "Publishing Replay Theater HTML"
 
@@ -591,23 +591,26 @@ class SkirmishManager:
                     "ticks": 0,
                     "durationSeconds": 0,
                 }
-            self._finish_state(
-                run_id,
-                state="completed",
-                stage="Replay published",
-                published=published_entry,
-            )
+            final_state = "completed"
+            final_stage = "Replay published"
+            final_error = None
+            final_published = published_entry
         except (ReplayError, SkirmishError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             with self._lock:
                 cancelled = self._cancel_requested
             if cancelled:
-                self._finish_state(run_id, state="cancelled", stage="Cancelled cleanly")
+                final_state, final_stage, final_error = "cancelled", "Cancelled cleanly", None
             else:
-                self._finish_state(run_id, state="failed", stage="Failed", error=str(exc))
+                final_state, final_stage, final_error = "failed", "Failed", str(exc)
         finally:
             if timeout_timer is not None:
                 timeout_timer.cancel()
-            with self._lock:
-                if self._run_id == run_id:
-                    self._active_proc = None
             shutil.rmtree(run_dir, ignore_errors=True)
+            with self._lock:
+                self._finish_state_locked(
+                    run_id,
+                    state=final_state,
+                    stage=final_stage,
+                    error=final_error,
+                    published=final_published,
+                )
