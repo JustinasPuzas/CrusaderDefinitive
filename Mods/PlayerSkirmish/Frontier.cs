@@ -127,16 +127,36 @@ public sealed unsafe partial class Captain
         if(IsPeaceEcoBoom(hud))return;
         string layerReason=null;
         if(shared==null || !InnerLayerReady(buildings,out layerReason)) {LayerStatus(tick,shared==null?"keep enclosure not planned":layerReason);return;}
-        if(ringStage>=2) {
-            if(hud->resources[GoodStone]>=100 && hud->gold>=2000 && shared.LayerFunctional(buildings,Terrain,closedWorkerGates.Keys,out layerReason) &&
-                LayerSlots(shared,buildings,2).Count(s=>Terrain(s.X,s.Y).structure_layer==0)<2 && seat==shared.Keeps.Min(k=>k.Owner)) {
-                var section=shared.ManufacturingSection(enemy,buildings,Terrain);
+        if(ringStage>=3) return;
+        var read=layerTerrain ?? Terrain;
+        if(ringStage==2) {
+            if(!shared.IsClosed(buildings,read) || !shared.LayerFunctional(buildings,read,closedWorkerGates.Keys,out layerReason))return;
+            if(hud->resources[GoodStone]>=40 || hud->gold>=800) {
+                var alliedR3=AlliedKeeps(buildings,hud).Where(k=>frontierBuilders.Contains(k.Owner)).ToList();
+                var clusterR3=TeamEnclosure.Cluster(home,alliedR3,sharedDistance);
+                var enemyR3=buildings.Where(b=>IsKeep(b.Type) && Opposes(b.Owner))
+                    .OrderBy(b=>clusterR3.Min(k=>Math.Max(Math.Abs(k.X-b.X),Math.Abs(k.Y-b.Y)))).ThenBy(b=>b.Owner).FirstOrDefault();
+                var ring3=FrontierWallPlan(clusterR3,enemyR3,buildings,shared,outerMargin+8*ringStage,3);
+                if(ring3!=null) {
+                    previousPerimeters.Add(shared);
+                    shared=ring3; reservedOuter=null; ringStage=3; enclosed=false;
+                    curtain=CurtainWork().Select(LocalSite).ToList();
+                    LayerSlots(shared,buildings,3);
+                    nextStoneReview=0;
+                    Log(tick,frontierName+" planning Ring 3 natural-barrier enclosure around seats "+String.Join(",",clusterR3.Select(k=>k.Owner))
+                        +" using "+ring3.NaturalTiles+" natural barriers and "+(ring3.Ring3Info!=null?ring3.Ring3Info.OverflowPads.Count:0)+" connected overflow pads.");
+                    return;
+                }
+            }
+            if(hud->resources[GoodStone]>=100 && hud->gold>=2000 &&
+                LayerSlots(shared,buildings,2).Count(s=>read(s.X,s.Y).structure_layer==0)<2 && seat==shared.Keeps.Min(k=>k.Owner)) {
+                var section=shared.ManufacturingSection(enemy,buildings,read);
                 if(section!=null) {shared=section;curtain=CurtainWork().Select(LocalSite).ToList();LayerSlots(shared,buildings,2);enclosed=false;nextStoneReview=0;if(wallPlanPath!=null)PublishFrontierWall();LayerStatus(tick,"manufacturing section expanded; new contour completion pending");}
                 else LayerStatus(tick,"no safe manufacturing section fits around minerals, roads and terrain");
             }
             return;
         }
-        if(!shared.IsClosed(buildings,Terrain))return;
+        if(!shared.IsClosed(buildings,read))return;
         if(hud->resources[GoodStone]<8 && hud->gold<320) return;
         var allied=AlliedKeeps(buildings,hud).Where(k=>frontierBuilders.Contains(k.Owner)).ToList();
         var cluster=TeamEnclosure.Cluster(home,allied,sharedDistance);

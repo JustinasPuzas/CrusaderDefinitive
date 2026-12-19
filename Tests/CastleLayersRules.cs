@@ -167,6 +167,21 @@ class CastleLayersRules {
  ClearancePolicy.ReportProblemBuild(ref sec,1700,15);
  Need(sec.DynamicExtra==4 && sec.TriggerRadius==19 && sec.ClearRadius==27 && sec.State==ClearanceState.Contested,"ReportProblemBuild must dynamically widen TriggerRadius/ClearRadius by +4");
 
- Console.WriteLine("PASS: centered service footprints, reservations, food-chain priority, barracks stone allocation, raised gate floors; capacity/corridors, six lookouts/four large towers, physical closure/access, closed gates, expansion tiers, resource rejection, constrained terrain, serialization, and Phase 1 data-only rules.");
+ // Phase 2 data-only rules (verified at both NativeWidth=800 and wide NativeWidth=1600):
+ // CastlePlanScratch, PlanRing2, PlanRing3, CRENAL=26 0x200 discrimination, and Import mapper allowlist.
+ var crenelInfo=new E.LogicDebugInfo{structure_layer=0,height_layer=106,default_height_layer=8,logic_layer=0x8300,wall_owner_layer=0};
+ var wallInfo=new E.LogicDebugInfo{structure_layer=0,height_layer=98,default_height_layer=8,logic_layer=0x8100,wall_owner_layer=0};
+ Need(TeamEnclosure.Wall(crenelInfo) && TeamEnclosure.Crenel(crenelInfo) && !TeamEnclosure.SolidWall(crenelInfo),"CRENAL=26 (0x200) must satisfy Wall&&Crenel&&!SolidWall");
+ Need(TeamEnclosure.Wall(wallInfo) && !TeamEnclosure.Crenel(wallInfo) && TeamEnclosure.SolidWall(wallInfo),"WALL=25 must satisfy Wall&&!Crenel&&SolidWall");
+ Need(TeamEnclosure.HalfStoneCost(9)==5 && TeamEnclosure.HalfStoneCost(10)==5,"0.5 stone/tile cost mismatch");
+ Need(TeamEnclosure.IsAllowedImportMapper(26) && TeamEnclosure.IsAllowedImportMapper(105) && TeamEnclosure.IsAllowedImportMapper(114) && TeamEnclosure.IsAllowedImportMapper(146) && TeamEnclosure.IsAllowedImportMapper(147) && !TeamEnclosure.IsAllowedImportMapper(35),"Import allowlist mismatch");
+ var scratchP2=new CastlePlanScratch();
+ var r2P2=TeamEnclosure.PlanRing2(new List<Building>{home},enemy,r1Buildings,r1Read,r1,scratchP2,GameWorld.NativeWidth);
+ Need(r2P2!=null && r2P2.Ring2Info!=null && r2P2.Ring2Info.ManufacturingPads.Count==12 && r2P2.Ring2Info.TowerCount>=3 && r2P2.Ring2Info.TowerCount<=5 && r2P2.Ring2Info.FordWallCount==0 && r2P2.Ring2Info.FailedDryRoutes==0,"data-only PlanRing2 failed at width "+GameWorld.NativeWidth);
+ var r3P2=TeamEnclosure.PlanRing3(new List<Building>{home},enemy,r1Buildings,r1Read,r1,r2P2,scratchP2,GameWorld.NativeWidth);
+ Need(r3P2!=null && r3P2.Ring3Info!=null && r3P2.Ring3Info.OverflowPads.Count>=8 && r3P2.Ring3Info.FordWallCount==0 && r3P2.Ring3Info.LostInteriorFreeTiles==0,"data-only PlanRing3 failed at width "+GameWorld.NativeWidth);
+ Need(TeamEnclosure.Import(r3P2.Export(),new List<Building>{home}).Export()==r3P2.Export(),"data-only min-cut Ring 3 Export/Import roundtrip failed");
+
+ Console.WriteLine("PASS: centered service footprints, reservations, food-chain priority, barracks stone allocation, raised gate floors; capacity/corridors, six lookouts/four large towers, physical closure/access, closed gates, expansion tiers, resource rejection, constrained terrain, serialization, Phase 1, and Phase 2 data-only rules.");
  }
 }

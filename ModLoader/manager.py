@@ -90,6 +90,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "4117ba7e9868f9ce8197c7105c647105cd1143dad1055c3e90293dadff4fd2a6",  # 02b3b13b fixes: post-peace Negative Fear hard-block, Fear dwell hysteresis, Dancing Bear (103) delete tile & bounded retries, raw hops buy/sell ping-pong guard release
         "90515ee2ed23d6a6b8e94a14dd9a4efc58fe52d5f1f300296566b55741e73372",  # frontier-2.5.0 release (PackageVersion 2.5.0 / FileVersion 2.5.0.0)
         "2f9478af201822ae5e5259fe1bb76877a05bb2fe6a45b9abd69f1b5f3b7e7be3",  # 5e705480: Castle Planning Phase 1 (All-A, PackageVersion 2.5.0) NaturalBarrierEx, PlanRing1, flushMoatBelt, PeacePhasePolicy, ClearancePolicy release
+        "81ce980ba408c8fc8e500f96dc2e88b94418f4aa43a38e875ba0ff7e84b417c7",  # 54be5049: Castle Planning Phase 2 (All-A, PackageVersion 2.5.0) CastlePlanScratch, PlanRing2/PlanRing3, 28-cycle overflow, 2-3 wall courses + CRENAL=26 release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -119,6 +120,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "1f2e3341fc6e2ce9e31e661969e0a0008b3ea02bf97f06a2633f320dea716952",  # frontier-2.5.0 release (PackageVersion 2.5.0 / FileVersion 2.5.0.0)
         "15569603d6662c0ab5779aadcd87e093cf0b669a7ed914ad08b5fe467e403f01",  # 5e705480: Castle Planning Phase 1 (All-A, PackageVersion 2.5.0) T0 Ring 1 lock, +2 projecting towers/stairs, Archers->Xbows, Peace P0/P1/P2, flush moat + inward walls, and 16x16 Clearance FSM release
         "545dc95077268fd379aaab065bab79fc7152e8b00d066b3e674b42f6aa77b438",  # 4928f48e: WarRoom 250v102 defend/1-catapult/Outnumbered/raid-vs-boom, replacements separate cooldown + open-breach Strike enemy lord, unsealed keep guard & wartime CombatSurge dwell release
+        "983ca2c5ddb30d7d4daa61a0c2fde8a19d546a333ce222a74040493a6620ca2e",  # 54be5049: Castle Planning Phase 2 (All-A, PackageVersion 2.5.0) CastlePlanScratch, PlanRing2/PlanRing3, 28-cycle overflow, 2-3 wall courses + CRENAL=26 release
     }),
 }
 

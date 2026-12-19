@@ -15,7 +15,7 @@ public sealed unsafe partial class Captain {
     private readonly Dictionary<TeamEnclosure,List<TeamEnclosure.CapacitySite>> layerCapacity=new Dictionary<TeamEnclosure,List<TeamEnclosure.CapacitySite>>();
     private readonly List<object> castleLayerChanges=new List<object>();
     private static readonly string[] LayerCore={"granary","armoury","barracks","market","stockpile","engineers"};
-    private static bool LayerManufacturing(string name) {return new[]{"fletcher","armourer","tanner","mill","bakery"}.Contains(name);}
+    private static bool LayerManufacturing(string name) {return new[]{"fletcher","armourer","tanner","mill","bakery","blacksmith","poleturner","brewer"}.Contains(name);}
     public int CastleLayerTier {get {return frontierName==null?0:ringStage;}}
     public string CastleLayerReason {get {return layerFailure;}}
     // Zero-gap flush moat (b1cba4cf verified 0-tile adjacency): 3x3 brush center at d=2 sits directly flush against outer wall (d=0).
@@ -39,9 +39,11 @@ public sealed unsafe partial class Captain {
         return Math.Min(18,lookouts*3+large*6);
     }
     private TeamEnclosure InnerLayer {get {return previousPerimeters.Count>0?previousPerimeters[0]:shared;}}
+    private TeamEnclosure Ring2Layer {get {return previousPerimeters.Count>=2?previousPerimeters[1]:(ringStage==2?shared:null);}}
+    private TeamEnclosure Ring3Layer {get {return ringStage>=3?shared:null;}}
     private void LayerStatus(int tick,string reason) {
         if(reason==layerFailure)return;layerFailure=reason;Log(tick,"Castle layers: "+reason);
-        if(recordMatch)castleLayerChanges.Add(new{tick,seat,tier=ringStage,purpose=ringStage<=1?"keep":"manufacturing",reason});
+        if(recordMatch)castleLayerChanges.Add(new{tick,seat,tier=ringStage,purpose=ringStage<=1?"keep":ringStage==2?"manufacturing":"outer overflow",reason});
     }
     private List<TeamEnclosure.CapacitySite> LayerSlots(TeamEnclosure plan,List<Building> buildings,int tier) {
         List<TeamEnclosure.CapacitySite> slots;
@@ -136,7 +138,7 @@ public sealed unsafe partial class Captain {
     private bool InnerLayerReady(List<Building> buildings,out string reason) {
         var inner=InnerLayer;
         if(inner==null) {reason="keep enclosure not planned";return false;}
-        if(!inner.LayerFunctional(buildings,Terrain,closedWorkerGates.Keys,out reason))return false;
+        if(!inner.LayerFunctional(buildings,layerTerrain ?? Terrain,closedWorkerGates.Keys,out reason))return false;
         var promises=LayerSlots(inner,buildings,1);
         if(promises.Count==0) {reason="no protected essential footprint can be reserved";return false;}
         reason="functional first course; essential footprints reserved; optional defenses remain incremental";return true;
@@ -382,7 +384,7 @@ public sealed unsafe partial class Captain {
     private TeamEnclosure LayerServiceRegion(string name) {
         if(frontierName==null || InnerLayer==null)return null;
         if(LayerCore.Contains(name))return InnerLayer;
-        return LayerManufacturing(name) || name=="post" ? (ringStage>=2?shared:InnerLayer) : null;
+        return LayerManufacturing(name) || name=="post" ? (ringStage>=2?(Ring2Layer ?? shared):InnerLayer) : null;
     }
     private HashSet<int> StockpileExpansionReserve(List<Building> buildings,TeamEnclosure region,Func<int,int,E.LogicDebugInfo> terrain=null) {
         var read=terrain ?? layerTerrain;
@@ -487,17 +489,20 @@ public sealed unsafe partial class Captain {
             FrontierResourceReserved(px,py) ||
             FrontierMoatGroundReserved(px,py) ||
             stockpileReserve.Contains(px*GameWorld.NativeWidth+py);
-        int reserveRadius=region!=InnerLayer ? 3 : 4;
+        int reserveRadius=region!=InnerLayer ? 2 : 4;
+        int regionMargin=region!=InnerLayer && region.Ring2Info!=null ? 3 : 4;
+        bool avoidRing1ForMfg=!core && region!=InnerLayer && (Ring3Layer!=null || region.Ring2Info!=null);
         int innerGeometric=0,innerBlacklisted=0,earliestRetry=int.MaxValue;
         foreach(var slot in candidates) {
             int sx=slot.X,sy=slot.Y,until;
-            if(!region.ContainsInterior(sx,sy,4))continue;
+            if(!region.ContainsInterior(sx,sy,regionMargin))continue;
+            if(avoidRing1ForMfg && InnerLayer.ContainsInterior(sx,sy,0))continue;
             if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
             if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
             if(Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy) || FrontierMineralReserved(plan.Type,sx,sy))continue;
             if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
             string reason;
-            if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,reserveRadius,out reason))continue;
+            if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,4,reserveRadius,out reason))continue;
             string estateWhy;
             if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,layerTerrain(sx,sy),out estateWhy))continue;
             if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
@@ -515,6 +520,36 @@ public sealed unsafe partial class Captain {
                 continue;
             }
             x=sx;y=sy;return true;
+        }
+        // Automatic Ring 3 connected 6x6 overflow pad spillover when Ring 2 fills up!
+        if(!core && Ring3Layer!=null && Ring3Layer!=region) {
+            foreach(var slot in LayerSlots(Ring3Layer,buildings,3)) {
+                int sx=slot.X,sy=slot.Y,until;
+                if(!Ring3Layer.ContainsInterior(sx,sy,3))continue;
+                if(InnerLayer.ContainsInterior(sx,sy,0) || (Ring2Layer!=null && Ring2Layer.ContainsInterior(sx,sy,0)))continue;
+                if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
+                if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
+                if(Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy) || FrontierMineralReserved(plan.Type,sx,sy))continue;
+                if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
+                string reason;
+                if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,4,2,out reason))continue;
+                string estateWhy;
+                if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,layerTerrain(sx,sy),out estateWhy))continue;
+                if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
+                if(IsLayerSiteBlacklisted(name,sx,sy))continue;
+                int coolUntil=0;
+                if(layerRejectedSites!=null && layerRejectedSites.TryGetValue(ServiceSite(name,sx,sy),out until) && layerPlacementTick<until)
+                    coolUntil=until;
+                if(externalCooldownUntil!=null) {
+                    int extUntil=externalCooldownUntil(sx,sy);
+                    if(extUntil>coolUntil)coolUntil=extUntil;
+                }
+                if(coolUntil>0) {
+                    if(coolUntil<earliestRetry)earliestRetry=coolUntil;
+                    continue;
+                }
+                x=sx;y=sy;return true;
+            }
         }
         bool allowFallback=
             innerGeometric==0 ||
@@ -813,14 +848,27 @@ public sealed unsafe partial class Captain {
     }
     private int LayerWidthBudget(List<Building> buildings) {
         var cells=new HashSet<int>();
-        foreach(var plan in previousPerimeters.Concat(new[]{shared}))foreach(var wall in plan.Sites.Where(p=>p.Mapper==WallMapper && !p.TowerAccess)) {
-            // Inward wall thickening: preserve zero-gap flush moat alignment on the outer wall face.
-            int ix=-Math.Sign(wall.X-home.X-3),iy=-Math.Sign(wall.Y-home.Y-3);
-            bool vertical=plan.Sites.Any(p=>p.Mapper==WallMapper && p.X==wall.X && p.Y==wall.Y+1);
-            if(vertical)iy=0;else ix=0;
-            for(int depth=1;depth<3;depth++) {int x=wall.X+depth*ix,y=wall.Y+depth*iy;if(!OwnWall(Terrain(x,y),seat) && WallCourseClear(x,y,buildings))cells.Add(x*800+y);}
+        var read=castleTerrain ?? layerTerrain ?? Terrain;
+        foreach(var plan in previousPerimeters.Concat(new[]{shared})) {
+            if(plan==null)continue;
+            if(plan.HasPlannedWallBelt && plan.BeltInfo!=null) {
+                foreach(var s in plan.BeltInfo.Course2Sites)
+                    if(!OwnWall(read(s.X,s.Y),seat))cells.Add(s.X*GameWorld.NativeWidth+s.Y);
+                foreach(var s in plan.BeltInfo.Course3Sites)
+                    if(!OwnWall(read(s.X,s.Y),seat))cells.Add(s.X*GameWorld.NativeWidth+s.Y);
+                foreach(var s in plan.BeltInfo.CrenelSites)
+                    if(!OwnCrenel(read(s.X,s.Y),seat))cells.Add(s.X*GameWorld.NativeWidth+s.Y);
+                continue;
+            }
+            foreach(var wall in plan.Sites.Where(p=>p.Mapper==WallMapper && !p.TowerAccess)) {
+                // Inward wall thickening: preserve zero-gap flush moat alignment on the outer wall face.
+                int ix=-Math.Sign(wall.X-home.X-3),iy=-Math.Sign(wall.Y-home.Y-3);
+                bool vertical=plan.Sites.Any(p=>p.Mapper==WallMapper && p.X==wall.X && p.Y==wall.Y+1);
+                if(vertical)iy=0;else ix=0;
+                for(int depth=1;depth<3;depth++) {int x=wall.X+depth*ix,y=wall.Y+depth*iy;if(!OwnWall(read(x,y),seat) && WallCourseClear(x,y,buildings))cells.Add(x*GameWorld.NativeWidth+y);}
+            }
         }
-        return (cells.Count+1)/2;
+        return TeamEnclosure.HalfStoneCost(cells.Count);
     }
     private void LayerSurplusTowers(int tick,E.PlayStateReturnData* hud,List<Building> buildings) {
         if(frontierName==null || shared==null || ringStage!=2 || peaceActive || tick<nextLayerExtra || drawing!=null)return;

@@ -90,13 +90,29 @@ public sealed unsafe partial class Captain
         SendWallUpdate(wallPlanPath,wallPlanStage+"\n"+wallRevision+"\n"+shared.Export());
     }
 
+    private TeamEnclosure PlanRingForStage(List<Building> group,Building opponent,List<Building> buildings,
+        TeamEnclosure previous,int stage)
+    {
+        var read=layerTerrain ?? Terrain;
+        int effectiveMapSize=mapMax>mapMin ? mapMax-mapMin : 800;
+        if(stage>=3 && previous!=null) {
+            return TeamEnclosure.PlanRing3(group,opponent,buildings,read,InnerLayer,previous,CastleScratch,effectiveMapSize);
+        }
+        if(stage==2 && previous!=null) {
+            var r2=TeamEnclosure.PlanRing2(group,opponent,buildings,read,previous,CastleScratch,effectiveMapSize);
+            if(r2!=null)return r2;
+        }
+        return TeamEnclosure.Layered(group,opponent,buildings,read,previous,previous==null?1:2);
+    }
+
     private TeamEnclosure FrontierWallPlan(List<Building> group,Building opponent,List<Building> buildings,
         TeamEnclosure previous,int radius,int stage)
     {
         string path=FrontierWallPath(group);
+        var read=layerTerrain ?? Terrain;
         if(path==null || group.Count==1) {
-            if(previous!=null && !previous.IsClosed(buildings,Terrain))return null;
-            var candidate=TeamEnclosure.Layered(group,opponent,buildings,Terrain,previous,previous==null?1:2);
+            if(previous!=null && !previous.IsClosed(buildings,read))return null;
+            var candidate=PlanRingForStage(group,opponent,buildings,previous,stage);
             return ConflictsWithResourceRoad(candidate) ? null : candidate;
         }
         try {
@@ -108,8 +124,8 @@ public sealed unsafe partial class Captain
                 return plan;
             }
             if(seat!=group.Min(k=>k.Owner) || published && existingStage+1!=stage ||
-                previous!=null && !previous.IsClosed(buildings,Terrain)) return null;
-            plan=TeamEnclosure.Layered(group,opponent,buildings,Terrain,previous,previous==null?1:2);
+                previous!=null && !previous.IsClosed(buildings,read)) return null;
+            plan=PlanRingForStage(group,opponent,buildings,previous,stage);
             if(plan==null || ConflictsWithResourceRoad(plan)) return null;
             string nextRevision=Guid.NewGuid().ToString("N");
             SendWallUpdate(path,stage+"\n"+nextRevision+"\n"+plan.Export());
@@ -215,10 +231,12 @@ public sealed unsafe partial class Captain
 
     private void DrawWall()
     {
-        // Wall dragging reads the tile last passed to RunTick as well as the mapper cursor.
+        // Wall, CRENAL=26, and stair dragging all use the exact 4-phase StepMapTool drag (mouse 0..3).
         int mouse=drawPhase==0 ? 0 : drawPhase==1 ? 1 : drawPhase==2 ? 2 : 3;
         playerOrders.StepMapTool((Enums.eMappers)drawing.Mapper,MouseX,MouseY,mouse,true);
-        if(drawing.Mapper==StairMapper && drawPhase==1) {MouseX=drawing.EndX;MouseY=drawing.EndY;}
+        if((drawing.Mapper==StairMapper || drawing.Mapper==CrenelMapper && (drawing.EndX!=0 || drawing.EndY!=0)) && drawPhase==1) {
+            MouseX=drawing.EndX;MouseY=drawing.EndY;
+        }
         if (++drawPhase==4) { drawing=null; MouseX=MouseY=-1; }
     }
 
@@ -663,17 +681,20 @@ public sealed unsafe partial class Captain
                 if(observedBreach && !observedRepair)continue;
                 int mapper=site.Mapper;
                 bool wall=mapper==WallMapper;
+                bool crenel=mapper==CrenelMapper;
                 if(sealingFallback && (observedRepair || !(wall && !site.TowerAccess || IsStoneGateMapper(mapper))))continue;
                 if(site.Next>tick && (!observedRepair || site.Tries>=2)) continue;
                 if(immediateOnly && (SupportDistance(site.X,site.Y,home.X,home.Y)>26 ||
                     wall && !site.TowerAccess))continue;
                 var tile=read(site.X,site.Y);
-                bool exists=mapper==StairMapper ? TeamEnclosure.Stair(tile) : wall ? (shared==null ? StandingWall(tile) :
-                    StandingWall(tile) && shared.Keeps.Any(k=>k.Owner==tile.wall_owner_layer+1) || friendlyForts.ContainsKey(tile.structure_layer)) :
+                bool exists=mapper==StairMapper ? TeamEnclosure.Stair(tile) :
+                    crenel ? OwnCrenel(tile,seat) :
+                    wall ? (shared==null ? StandingWall(tile) :
+                    TeamEnclosure.SolidWall(tile) && shared.Keeps.Any(k=>k.Owner==tile.wall_owner_layer+1) || friendlyForts.ContainsKey(tile.structure_layer)) :
                     CastleTowerMapper(mapper) ? own.Any(b=>b.Type==TowerStructureForMapper(mapper) && Math.Abs(b.X-site.X)<=3 && Math.Abs(b.Y-site.Y)<=3) : LayerGatePresent(site,buildings);
                 if (exists) {
                     if(!site.Confirmed && (!wall || !curtain.Any(s=>s.Mapper==WallMapper && s.Confirmed)))
-                        Log(tick,(wall?"Wall":CastleTowerMapper(mapper)?"Tower":mapper==StairMapper?"Stairs":"Gatehouse")+" standing at "+site.X+","+site.Y);
+                        Log(tick,(crenel?"Crenellation":wall?"Wall":CastleTowerMapper(mapper)?"Tower":mapper==StairMapper?"Stairs":"Gatehouse")+" standing at "+site.X+","+site.Y);
                     if(IsStoneGateMapper(mapper))LayerGateUsable(site.X,site.Y,mapper,buildings);
                     ObserveLayerSite(site);site.Confirmed=true; site.Tries=0; site.Next=tick+1200; continue;
                 }
@@ -759,7 +780,7 @@ public sealed unsafe partial class Captain
                     if(site.Tries>=4 || onStandingFarm)continue;
                 }
                 if (tile.path_connection_layer<=0 || tile.structure_layer!=0 || onStandingFarm || StandingWall(tile) || (shared==null && site.Tries>=6)) continue;
-                int cost=wall?1:mapper==StairMapper?6:mapper==SquareTowerMapper?35:mapper==RoundTowerMapper?40:10;
+                int cost=(wall || crenel)?1:mapper==StairMapper?6:mapper==SquareTowerMapper?35:mapper==RoundTowerMapper?40:10;
                 // Preserve the first barracks allocation from all new masonry.
                 // Previously observed curtain/gate repairs retain emergency priority.
                 bool actualRepair=observedRepair;
@@ -775,7 +796,7 @@ public sealed unsafe partial class Captain
                 }
                 LogEstateOrder(tick,hud,observedRepair ? "breach repair" : immediateOnly ? "close-threat fortification" : "curtain fortification",
                     mapper,site.X,site.Y,"assigned site at keep distance "+SupportDistance(site.X,site.Y,home.X,home.Y));
-                if(wall || mapper==StairMapper) {
+                if(wall || crenel || mapper==StairMapper) {
                     playerOrders.BeginMapTool((Enums.eMappers)mapper);
                     drawing=site; drawPhase=0; MouseX=site.X; MouseY=site.Y;
                 } else playerOrders.PlaceMapTool((Enums.eMappers)mapper,site.X,site.Y);
