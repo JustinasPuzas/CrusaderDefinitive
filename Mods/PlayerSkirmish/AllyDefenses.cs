@@ -105,7 +105,7 @@ public sealed unsafe partial class Captain
             foreach(int dx in new[]{0,-radius,radius}) foreach(int dy in new[]{0,-radius,radius}) {
                 if(dx==0 && dy==0) continue;
                 int x=keep.X+dx,y=keep.Y+dy;
-                var tile=Terrain(x,y);
+                var tile=SiegeTerrainRead()(x,y);
                 if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || TeamEnclosure.Wall(tile)) continue;
                 // A recalled soldier can still be at home with an outstanding order to leave.
                 var moving=recall ? troops : troops.Where(u=>u.Distance(x,y)>9).ToList();

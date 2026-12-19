@@ -109,6 +109,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "82341ad251163321990a72fab524edc9152b82b3568b1999819fe7335b6d5bce",  # 30b166e0 PR-3: 3-way dynamic Fear (-5/0/+5, combat neutralize) & Manhattan<=40 reach-gated Religion release
         "1fb7c85bfe68a3ee1fd42a66b37247c2b77d9d34b03d14232eac5d7bf9847141",  # 9cbec5dc fixes: Leather ping-pong, saturated-stockpile stone & pre-seal protection, Bow Ridge Quarry scan & state-3 Woodcutter cap release
         "5bfda038ff2f562aa7ef0e7ba75ddcdbc0841c54f18c57a81fb7a7b1c4a16c3f",  # 593ef555: Replay terrain trees (5), exact fertile farmland (2), stone (3), iron (4), natural water (9) & pitch (10) release
+        "45f8daa9c56128bfcb6313e4d9b8dfddac5d14dfeee8ba6c61574d89f0caedb4",  # b453bf9d: Offensive siege conversion (FindGateRoute gate/ford exit, breach-kill assault, unsealed-keep guard, tower ballista crew backoff, keep-guard cap) release
     }),
 }
 
