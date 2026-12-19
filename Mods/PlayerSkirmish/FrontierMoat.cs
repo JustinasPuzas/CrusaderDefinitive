@@ -47,34 +47,71 @@ public sealed unsafe partial class Captain
             Math.Abs((long)(x-ax)*dy-(long)(y-ay)*dx)<=width*length;
     }
 
+    private static bool InTowerFootprint(int x,int y,int tx,int ty,int mapper)
+    {
+        int lo=mapper==SquareTowerMapper || mapper==RoundTowerMapper ? -3 : -1;
+        int hi=mapper==SquareTowerMapper || mapper==RoundTowerMapper ? 2 : 1;
+        return x>=tx+lo && x<=tx+hi && y>=ty+lo && y<=ty+hi;
+    }
+
     private bool SafeMoatCell(int x,int y,List<Building> buildings,List<Site> masonry)
     {
-        if(!GameWorld.ContainsCoordinate(x,y) || FrontierResourceReserved(x,y) || SupportDistance(x,y,home.X,home.Y)<14)return false;
+        if(!GameWorld.ContainsCoordinate(x,y) || FrontierResourceReserved(x,y) || SupportDistance(x,y,home.X,home.Y)<12)return false;
         var tile=moatTerrain(x,y);
         // Native Crater Lake plateau height130 refuses the player moat tool;
         // Border Patrol height8 is verified. Lower, unverified ground may try it.
         if(tile.default_height_layer>=130)return false;
         if(tile.structure_layer!=0 || TeamEnclosure.Wall(tile) || (tile.logic_layer&MoatFlag)!=0 ||
             tile.path_connection_layer<=0 || tile.town_oasis>0 || tile.town_iron>0 || tile.town_stone_value>0)return false;
-        if(previousPerimeters.Any(p=>p.Reserved(x,y)) || shared!=null && shared.Reserved(x,y) ||
-            reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
+        // Never dig inside the castle interior, and allow zero-gap flush moats in each ring's exterior flush belt!
+        if(InnerLayer!=null && InnerLayer.ContainsInterior(x,y,0))return false;
+        if(shared!=null && shared.Reserved(x,y) && !shared.IsFlushMoatBelt(x,y))return false;
+        if(reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
+        if(previousPerimeters!=null && previousPerimeters.Any(p=>p.Reserved(x,y) && !p.IsFlushMoatBelt(x,y)))return false;
         foreach(var site in masonry) {
-            int margin=CastleTowerMapper(site.Mapper)?8:IsStoneGateMapper(site.Mapper)?7:4;
-            if(SupportDistance(x,y,site.X,site.Y)<=margin || site.Mapper==StairMapper &&
-                MoatLane(x,y,site.X,site.Y,site.EndX,site.EndY,4))return false;
-            if(IsStoneGateMapper(site.Mapper)) {
-                int dx=site.X-home.X,dy=site.Y-home.Y,span=Math.Max(1,Math.Max(Math.Abs(dx),Math.Abs(dy)));
-                if(MoatLane(x,y,home.X,home.Y,site.X+dx*28/span,site.Y+dy*28/span,7))return false;
+            if(CastleTowerMapper(site.Mapper)) {
+                // Zero-gap flush moat: only exclude the tower's actual masonry footprint.
+                if(InTowerFootprint(x,y,site.X,site.Y,site.Mapper))return false;
+                continue;
             }
+            if(IsStoneGateMapper(site.Mapper)) {
+                if(SupportDistance(x,y,site.X,site.Y)<=5)return false;
+                int dx=site.X-home.X,dy=site.Y-home.Y,span=Math.Max(1,Math.Max(Math.Abs(dx),Math.Abs(dy)));
+                if(MoatLane(x,y,home.X,home.Y,site.X+dx*28/span,site.Y+dy*28/span,5))return false;
+                continue;
+            }
+            if(site.Mapper==StairMapper) {
+                if(MoatLane(x,y,site.X,site.Y,site.EndX,site.EndY,2))return false;
+                continue;
+            }
+            if(site.TowerAccess) {
+                if(SupportDistance(x,y,site.X,site.Y)<=1)return false;
+                continue;
+            }
+            // Regular wall tile: allow flush moat directly adjacent (0-tile gap!), excluding only the wall itself.
+            if(x==site.X && y==site.Y)return false;
         }
         foreach(var building in buildings.Where(b=>b.Owner==seat || alliedLords.Contains(b.Owner))) {
-            if(SupportDistance(x,y,building.X,building.Y)<=9)return false;
-            if(!TeamEnclosure.Tower(building.Type) && !TeamEnclosure.Gate(building.Type) &&
-                MoatLane(x,y,home.X+3,home.Y+3,building.X+3,building.Y+3,4))return false;
-            if(TeamEnclosure.Gate(building.Type)) {
-                int dx=building.X-home.X,dy=building.Y-home.Y,span=Math.Max(1,Math.Max(Math.Abs(dx),Math.Abs(dy)));
-                if(MoatLane(x,y,home.X,home.Y,building.X+dx*28/span,building.Y+dy*28/span,7))return false;
+            if(TeamEnclosure.Tower(building.Type)) {
+                int span=building.Type==LookoutTower ? 2 : 5;
+                if(x>=building.X && x<=building.X+span && y>=building.Y && y<=building.Y+span)return false;
+                continue;
             }
+            if(TeamEnclosure.Gate(building.Type)) {
+                if(SupportDistance(x,y,building.X+2,building.Y+2)<=6)return false;
+                int dx=building.X-home.X,dy=building.Y-home.Y,span=Math.Max(1,Math.Max(Math.Abs(dx),Math.Abs(dy)));
+                if(MoatLane(x,y,home.X,home.Y,building.X+dx*28/span,building.Y+dy*28/span,5))return false;
+                continue;
+            }
+            // Do not reject an exterior flush-moat tile solely because a non-gate/non-tower building stands
+            // inside the walled enclosure on the opposite side of the curtain (e.g. West/North Ring 1 core pads).
+            bool buildingInsideShared=shared!=null && shared.ContainsInterior(building.X,building.Y,0);
+            bool buildingInsideInner=InnerLayer!=null && InnerLayer.ContainsInterior(building.X,building.Y,0);
+            bool tileOutsideShared=shared!=null && !shared.ContainsInterior(x,y,0) && shared.IsFlushMoatBelt(x,y);
+            bool tileOutsideInner=InnerLayer!=null && !InnerLayer.ContainsInterior(x,y,0) && InnerLayer.IsFlushMoatBelt(x,y);
+            if((buildingInsideShared && tileOutsideShared) || (buildingInsideInner && tileOutsideInner))continue;
+            if(SupportDistance(x,y,building.X,building.Y)<=8)return false;
+            if(MoatLane(x,y,home.X+3,home.Y+3,building.X+3,building.Y+3,4))return false;
         }
         // Do not replace a narrow land crossing with a moat.
         for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++) {
@@ -114,12 +151,13 @@ public sealed unsafe partial class Captain
 
     private MoatFrontage MoatWallFrontage(int x,int y)
     {
-        // Leave two protective wall courses and a dry work bank. The moat's
-        // nearest edge leaves a dry bank beyond the funded wall courses, never detached 10-16 tiles
-        // from the location of an unbuilt tower.
+        // Zero-gap flush moat (b1cba4cf verified 0-tile adjacency): with LayerMoatDistance == 2,
+        // the 3x3 moat brush [x-1..x+1] sits directly flush against the outermost wall face at wx = x - 2*ox.
         foreach(var outward in MoatDirections) {
             int ox=outward[0],oy=outward[1],wx=x-LayerMoatDistance*ox,wy=y-LayerMoatDistance*oy;
             if(ox!=0 && Math.Sign(wx-home.X-3)!=ox || oy!=0 && Math.Sign(wy-home.Y-3)!=oy)continue;
+            // Only anchor to the outermost masonry face (never overlap an exterior wall/crenellation course).
+            if(MoatStandingWall(wx+ox,wy+oy))continue;
             bool run=true;
             for(int d=-2;d<=2;d++)if(!MoatStandingWall(wx+d*Math.Abs(oy),wy+d*Math.Abs(ox))) {run=false;break;}
             if(run)return new MoatFrontage{X=x,Y=y,AlongX=Math.Abs(oy),AlongY=Math.Abs(ox),OutX=ox,OutY=oy};
@@ -170,7 +208,8 @@ public sealed unsafe partial class Captain
     private bool MoatDryAccess(List<MoatFrontage> chain,List<Building> buildings,HashSet<int> before)
     {
         var after=MoatDryGround(buildings,chain);
-        if(chain.Any(p=>!after.Contains((p.X-3*p.OutX)*800+p.Y-3*p.OutY)))return false;
+        // Flush moat diggers stand immediately outside the 3x3 brush (+2*Out) — zero dry bank between moat and wall.
+        if(chain.Any(p=>!after.Contains((p.X+2*p.OutX)*800+p.Y+2*p.OutY)))return false;
         return buildings.Where(b=>(b.Owner==seat || alliedLords.Contains(b.Owner)) && SupportDistance(b.X,b.Y,home.X,home.Y)<=100 &&
             (TeamEnclosure.Gate(b.Type) || new[]{Woodcutter,IronMine,Quarry,WheatFarm,Orchard,Mill}.Contains(b.Type)))
             .All(b=>!MoatReaches(before,b) || MoatReaches(after,b));
@@ -322,7 +361,7 @@ public sealed unsafe partial class Captain
     // while recruitment remains forbidden until the native peace timer expires.
     private bool RunFrontierMoat(int tick,E.PlayStateReturnData* hud,List<Soldier> troops,List<Building> buildings)
     {
-        if(frontierName==null || home==null || tick<500 || OnlineBuildUp)return false;
+        if(frontierName==null || home==null || tick<500 || OnlineBuildUp || IsPeaceEcoBoom(hud))return false;
         int wet=frontierMoat.Sum(p=>MoatPatchWater(p));
         if(wet>moatWetTiles) {moatWetTiles=wet;Log(tick,"Moat excavation confirmed: "+wet+" water tiles across "+frontierMoat.Count+" planned patches.");}
         foreach(var cell in frontierMoat.Where(p=>!p.Completed))if(MoatPatchWater(cell)==9) {
@@ -345,14 +384,16 @@ public sealed unsafe partial class Captain
         if(tick<nextMoatOrder || activeOrder!=null || drawing!=null || closeKeep>0 || markingMoat!=null || placementTick>0 || workshopOpened>0)return false;
         var masonry=MoatMasonry().ToList();
         var target=frontierMoat.FirstOrDefault(p=>!p.Completed && p.Attempts<4 && p.MarkAttempts<4 && tick>=p.Next &&
-            SafeMoatPatch(p.X,p.Y,buildings,masonry,true) && !troops.Any(u=>u.Owner!=seat && !Opposes(u.Owner) && u.Distance(p.X,p.Y)<=8));
+            SafeMoatPatch(p.X,p.Y,buildings,masonry,true) &&
+            !IsMoatSiteContestedByClearance(tick,p.X,p.Y,troops) &&
+            !troops.Any(u=>u.Owner!=seat && !Opposes(u.Owner) && u.Distance(p.X,p.Y)<=8));
         if(target==null){frontierDiggers.Clear();return false;}
         var engineerReserve=new HashSet<uint>();
         foreach(var gun in ours.Where(u=>IsDefensiveTowerMount(u.Type)))
             engineerReserve.UnionWith(ours.Where(u=>u.Type==Engineer && !engineerReserve.Contains(u.Serial))
                 .OrderBy(u=>u.Distance(gun.X,gun.Y)).ThenBy(u=>u.Serial).Take(2).Select(u=>u.Serial));
         var diggers=ours.Where(u=>(u.Type==Spearman || u.Type==Engineer && !engineerReserve.Contains(u.Serial) && !assignedTowerCrew.ContainsKey(u.Serial) && EngineerAvailable(u,tick)) && u.Distance(home.X,home.Y)<100 && !frontierHomeGuard.Contains(u.Serial) &&
-            !frontierColumn.Contains(u.Serial) && !reliefParty.Contains(u.Serial) && !FrontierSupportReserved(u) && !castleFlank.Contains(u.Serial))
+            !frontierColumn.Contains(u.Serial) && !reliefParty.Contains(u.Serial) && !FrontierSupportReserved(u) && !castleFlank.Contains(u.Serial) && !ClearancePartyReserved(u))
             .OrderBy(u=>u.Type==Spearman?0:1).ThenBy(u=>u.Distance(target.X,target.Y)).ThenBy(u=>u.Serial).Take(4).ToList();
         if(diggers.Count==0)return false;
         frontierDiggers.Clear();frontierDiggers.UnionWith(diggers.Select(u=>u.Serial));

@@ -214,6 +214,26 @@ public sealed unsafe partial class Captain
         SawPeaceTimer = true;
     }
 
+    internal PeaceMacroPhase CurrentPeacePhase(int clock)
+    {
+        return PeacePhasePolicy.Evaluate(peaceActive, peaceMinutes, peaceEndClock, clock);
+    }
+
+    internal PeaceMacroPhase CurrentPeacePhase(E.PlayStateReturnData* hud)
+    {
+        return CurrentPeacePhase(hud != null ? hud->game_time : observedClock);
+    }
+
+    private bool IsPeaceEcoBoom(E.PlayStateReturnData* hud)
+    {
+        return frontierName != null && PeacePhasePolicy.IsMasonryFrozen(CurrentPeacePhase(hud));
+    }
+
+    private bool IsPeacePreBellFortify(E.PlayStateReturnData* hud)
+    {
+        return frontierName != null && CurrentPeacePhase(hud) == PeaceMacroPhase.P1_PreBellFortify;
+    }
+
     private void Review(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Soldier> army,string stage)
     {
         var fighters=army.Where(u=>u.Owner==seat && !IsNonCombatSupportUnit(u.Type)).ToList();
@@ -337,6 +357,8 @@ public sealed unsafe partial class Captain
     private bool CanBuildEngineersGuild(int tick,E.PlayStateReturnData* hud,List<Building> own)
     {
         if(hud==null || hud->total_food<30)return false;
+        if(IsPeacePreBellFortify(hud) && Count(counts,Granary)>0 && Count(counts,Market)>0 && hud->gold>=300)
+            return true;
         bool hasArtilleryTower=own!=null && own.Any(SupportsBallista);
         bool siegePush=IsSiegeFocus(focus) || IsAggressivePosture(posture);
         if((hasArtilleryTower || siegePush) && Count(counts,Granary)>0 && Count(counts,Market)>0 &&
@@ -365,6 +387,9 @@ public sealed unsafe partial class Captain
         }
         if (frontierName != null) {
             lastSurveyOwn = own;
+            counts[LookoutTower] = own.Count(b => b.Type == LookoutTower);
+            counts[SquareTower] = own.Count(b => b.Type == SquareTower);
+            counts[RoundTower] = own.Count(b => b.Type == RoundTower);
             counts[Chapel] = own.Count(b => b.Type == Chapel);
             counts[Church] = own.Count(b => b.Type == Church);
             counts[Cathedral] = own.Count(b => b.Type == Cathedral);
@@ -389,11 +414,13 @@ public sealed unsafe partial class Captain
         ReconcileLayerSites(tick,buildings);
         FinalizePerimeterEnclosure(tick,buildings);
         RecordCastleLayers(tick,buildings);
+        bool peaceBoomP0=IsPeaceEcoBoom(hud);
+        bool peaceFortifyP1=IsPeacePreBellFortify(hud);
         if(frontierName!=null && NeutralizeFrontierNegativeFear(tick,hud,own,buildings))return;
         if(HasObservedLayerBreach(buildings) && BuildCurtain(tick,hud,own,buildings,false))return;
         if(BuildLayerServices(tick,hud,own,buildings,board))return;
         if(NeedsLayerRepair(buildings) && BuildCurtain(tick,hud,own,buildings,false))return;
-        if(estateReady)LayerSurplusTowers(tick,hud,buildings);
+        if(estateReady && !peaceBoomP0)LayerSurplusTowers(tick,hud,buildings);
         SyncFrontierWalls(tick,buildings);
         ReserveOuter(tick,buildings);
         if(shared==null && alliedLords.Count>0 && tick>=nextSharedSurvey && tick<=12000) {
@@ -405,19 +432,21 @@ public sealed unsafe partial class Captain
         bool crowded=housingReady && hud->resources[GoodWood]>=5 &&
             SettlementBuildPolicy.NeedsHousing(hud->population,hud->housing_cap);
         if(estateReady && !crowded) {
-            StartPeaceCurtain(tick,hud,buildings);
+            if(!peaceBoomP0) StartPeaceCurtain(tick,hud,buildings);
             if(FrontierGrowthReady(hud)) GrowFrontier(tick,hud,own,buildings);
         }
-        bool buildCastle=shared!=null ? tick>=1200 && (peaceActive || threatCount<8) :
+        bool buildCastle=shared!=null ? (peaceFortifyP1 || tick>=1200 && (peaceActive || threatCount<8)) :
             !BuildForRush && tick>=12000 && hud->resources[GoodStone]>=10;
-        if(frontierName!=null && Count(counts,Granary)>0 && Count(counts,Market)>0 && tick>=2400 &&
+        if(frontierName!=null && !peaceBoomP0 && Count(counts,Granary)>0 && Count(counts,Market)>0 &&
+            (peaceFortifyP1 || tick>=2400) &&
             hud->resources[GoodStone]>=6 && (frontierEarlyPost==null || frontierEarlyPost.Any(s=>!s.Confirmed))) buildCastle=true;
+        if(peaceBoomP0) buildCastle=false;
         bool needsGranary=frontierName!=null && hadGranary && Count(counts,Granary)==0;
         bool optionalDefenseFunded = estateReady && LayerOptionalDefenseFunded(hud,own);
-        if(optionalDefenseFunded && !needsGranary && !crowded && BuildFrontierResourcePerimeter(tick,hud,own,buildings))return;
-        if(!needsGranary && !crowded && (NeedsLayerRepair(buildings) || buildCastle && estateReady || closeWorkforceThreat>=7) &&
-            BuildCurtain(tick,hud,own,buildings,!estateReady)) return;
-        if(optionalDefenseFunded && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;
+        if(optionalDefenseFunded && !peaceBoomP0 && !needsGranary && !crowded && BuildFrontierResourcePerimeter(tick,hud,own,buildings))return;
+        if(!peaceBoomP0 && !needsGranary && !crowded && (NeedsLayerRepair(buildings) || buildCastle && (estateReady || peaceFortifyP1) || closeWorkforceThreat>=7) &&
+            BuildCurtain(tick,hud,own,buildings,!estateReady && !peaceFortifyP1)) return;
+        if(optionalDefenseFunded && !peaceBoomP0 && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;
         if(FrontierEconomyActive && estateReady && !needsGranary && !crowded && !HasObservedLayerBreach(buildings) &&
             Count(counts,Granary)>0 && Count(counts,Market)>0 && Count(counts,Stockpile)>0 && hud->total_food>=35) {
             if(ManageFrontierFearPosture(tick,hud,own,buildings,board))return;
@@ -432,12 +461,16 @@ public sealed unsafe partial class Captain
             .Where(p=>p.Type!=Bakery || Count(counts,Mill)>0 || hud->resources[GoodFlour]>3 || (FrontierEconomyActive && FrontierBakeryAllowedWithoutMill()))
             .Where(p=>p.Type!=Mill || Count(counts,WheatFarm)>0 || (FrontierEconomyActive && FrontierMillAllowedByBreadPlan()) || hud->resources[GoodWheat]>0)
             .Where(p => p.Type != Hovel || (frontierName!=null ? housingReady : hud->housing_cap-hud->population<12))
-            .OrderBy(p => needsGranary && p.Type==Granary ? -3 : crowded && p.Type==Hovel ? -2 : (crowded && hud->resources[GoodWood]<6 || stockpileSaturatedIron) && p.Type==Stockpile ? -1 : Count(counts,p.Type) == 0 && (p.Type==Granary || p.Type==Market || p.Type==MercenaryPost) ? 0 : 1)
+            .OrderBy(p => needsGranary && p.Type==Granary ? -3 : crowded && p.Type==Hovel ? -2 : (crowded && hud->resources[GoodWood]<6 || stockpileSaturatedIron) && p.Type==Stockpile ? -1 : peaceFortifyP1 && Count(counts,p.Type)==0 && (p.Type==StoneBarracks || p.Type==MercenaryPost || p.Type==Armoury || p.Type==EngineersGuild) ? -1 : Count(counts,p.Type) == 0 && (p.Type==Granary || p.Type==Market || p.Type==MercenaryPost) ? 0 : 1)
             .ThenBy(p => frontierName!=null && workforce.FirstFoodOrTimber(p.Type) ? 0 : 1)
             .ThenBy(p => EarlyQuarryBuildPriority(frontierName!=null, frontierStone, p.Type,
                 Count(counts,Granary), Count(counts,Market), Count(counts,Stockpile), Count(counts,Woodcutter),
                 foodProducers, Count(counts,Quarry), Count(counts,OxTether), hud->resources[GoodWood],
                 hud->peasants_available_for_troops, tick, Count(lastTrial,p.Type)))
+            .ThenBy(p => peaceBoomP0 && FrontierEconomyActive && frontierIron && p.Type==IronMine &&
+                frontierIronCrop.ShouldBuildIronMine &&
+                Count(counts,IronMine)<Math.Min(3,Math.Max(2,frontierIronCrop.TargetIronMines)) &&
+                tick-Count(lastTrial,p.Type)>=150 ? 0 : 1)
             .ThenBy(p => FrontierEconomyActive && peaceActive && p.Type==Inn && Count(counts,Inn)==0 &&
                 tick-Count(lastTrial,p.Type)>=150 && hud->resources[GoodWood]>=20 ? 0 : 1)
             .ThenBy(p => FrontierFoodBuildPriority(p.Type, hud))
@@ -697,6 +730,9 @@ public sealed unsafe partial class Captain
             peaceActive=false;
             openStart=frontierName==null && !prebuilt;
             peaceEndTick=tick;
+            // P2-Unlock: immediately unlock recruitment and tower roof staffing on the first legal war tick.
+            nextFrontierHire=0;
+            nextLayerStaff=0;
             if(home!=null) Review(tick,hud,board.Buildings().Where(b=>b.Owner==seat).ToList(),board.Army(),"Peace ended");
         }
         if(closeKeep>0) {

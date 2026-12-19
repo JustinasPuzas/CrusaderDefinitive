@@ -265,7 +265,7 @@ public sealed unsafe partial class Captain
         var available=ours.Where(u=>!reliefParty.Contains(u.Serial) && !FrontierSupportReserved(u) &&
             !frontierColumn.Contains(u.Serial) && !batteryScreen.Contains(u.Serial) && !breachParty.Contains(u.Serial) &&
             !resourcePatrol.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !GateApproachReserved(u) &&
-            !RiderManeuverReserved(u)).ToList();
+            !RiderManeuverReserved(u) && !ClearancePartyReserved(u)).ToList();
         // Never send every foot soldier out with the guns. Keep a blocking line
         // behind the gate, in addition to the shooters; leave a field escort too.
         var line=available.Where(u=>FormationHeavy(u) && u.Distance(home.X+3,home.Y+3)<=55)
@@ -567,15 +567,21 @@ public sealed unsafe partial class Captain
         if(WantCavalryHorseArcher(hud,fighters,shooters,melee,horses,funds) &&
             RecruitFrontierUnit(tick,hud,(Enums.eChimps)Horse))
             return;
-        if(crossbows && EffectiveFrontierCount(Crossbowman,tick)<guard &&
+        int towerGarrisonSlots=StandingTowerGarrisonSlots();
+        int rangedGuard=Math.Max(guard,towerGarrisonSlots);
+        if(crossbows && EffectiveFrontierCount(Crossbowman,tick)<rangedGuard &&
             (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_XBOWMAN);return;
         }
-        // On low-grass / zero-oasis maps (MajorityArchers), turn stocked Bows directly into
-        // zero-leather European Archers (12g) even when a Mercenary Post is present.
-        if(bows && (frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers || !crossbows) &&
-            shooters<guard && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud)) {
+        // Immediately recruit zero-leather European Archers (12g) to man tower roofs on early/0-peace
+        // and P2-Unlock starts (and on low-grass maps), progressively rotating to Crossbowmen as workshops mature.
+        if(bows && (frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers || !crossbows || towerGarrisonSlots>0) &&
+            shooters<rangedGuard && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud)) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER);return;
+        }
+        if(towerGarrisonSlots>0 && !crossbows && !bows && Count(counts,MercenaryPost)>0 &&
+            shooters<towerGarrisonSlots && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW,hud)) {
+            RecruitFrontierUnit(tick,hud,(Enums.eChimps)Bow);return;
         }
         if(Count(counts,BedouinStockade)>0 && frontierLord!=null && frontierLord.Health<frontierLord.MaxHealth &&
             Count(frontierRoster,BedouinHealer)<2 && funds>110) {
@@ -1437,7 +1443,7 @@ public sealed unsafe partial class Captain
         var patrol=ours.Where(u=>(Ranged(u.Type)||u.Type==Pikeman) && !frontierColumn.Contains(u.Serial) &&
                 !frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !castlePosting.Contains(u.Serial) &&
                 !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) && !towerWatch.Contains(u.Serial) &&
-                !batteryScreen.Contains(u.Serial) && !FrontierSupportReserved(u) && !GateApproachReserved(u) &&
+                !batteryScreen.Contains(u.Serial) && !FrontierSupportReserved(u) && !GateApproachReserved(u) && !ClearancePartyReserved(u) &&
                 !CastleOnTower(u,forts))
             .OrderByDescending(u=>resourcePatrol.Contains(u.Serial)).ThenByDescending(u=>u.Type==Horse)
             .ThenBy(u=>u.Distance(resourceAnchorX,resourceAnchorY)).ThenBy(u=>u.Serial)

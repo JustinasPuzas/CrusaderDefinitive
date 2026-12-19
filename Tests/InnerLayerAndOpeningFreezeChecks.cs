@@ -1285,7 +1285,8 @@ public sealed unsafe partial class Captain
         RequireIL(tier1 != null, "Tier 1 plan failed in initial-stone towers-first fixture");
         OpeningOrderSink fortSink;
         var fortCap = CreateILCaptain(home, enemy, read, tier1, out fortSink);
-        fortCap.SetPeaceMinutes(30);
+        // Owner Opening Rule: initial stone -> priority towers first on 0-peace / short-peace / P1 fortify starts.
+        fortCap.SetPeaceMinutes(0);
         fortCap.counts[Market] = 1;
         fortCap.curtain = tier1.Sites.Select(LocalSite).ToList();
         var own = buildings.Where(b => b.Owner == 1).ToList();

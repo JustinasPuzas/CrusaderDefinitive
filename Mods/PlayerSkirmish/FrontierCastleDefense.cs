@@ -224,7 +224,7 @@ public sealed unsafe partial class Captain
                 !frontierHomeGuard.Contains(u.Serial) && !castlePosting.Contains(u.Serial) &&
                 !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) &&
                 !towerWatch.Contains(u.Serial) && !FrontierSupportReserved(u) &&
-                !GateApproachReserved(u) && !FrontierMoatReserved(u) &&
+                !GateApproachReserved(u) && !FrontierMoatReserved(u) && !ClearancePartyReserved(u) &&
                 !batteryScreen.Contains(u.Serial) && !breachParty.Contains(u.Serial) &&
                 !resourcePatrol.Contains(u.Serial) && !CastleOnTower(u,forts) &&
                 (u.MaxHealth==0 || (double)u.Health/u.MaxHealth>=0.75))
@@ -281,14 +281,24 @@ public sealed unsafe partial class Captain
 
     private bool CastleHasStairs(Building tower)
     {
+        if(tower==null)return false;
         var read=castleTerrain ?? layerTerrain ?? Terrain;
-        if(curtain!=null) {
-            var access=frontierEarlyPost==null ? curtain : frontierEarlyPost.Concat(curtain);
-            if(firstCurtain!=null)access=access.Concat(firstCurtain);
-            if(resourceCurtain!=null)access=access.Concat(resourceCurtain);
-            if(access.Any(s=>s.Mapper==StairMapper && Math.Abs(s.X-tower.X)<=12 && Math.Abs(s.Y-tower.Y)<=12 &&
-                TeamEnclosure.Stair(read(s.X,s.Y))))return true;
+        IEnumerable<Site> access=Enumerable.Empty<Site>();
+        if(curtain!=null)access=access.Concat(curtain);
+        if(frontierEarlyPost!=null)access=access.Concat(frontierEarlyPost);
+        if(firstCurtain!=null)access=access.Concat(firstCurtain);
+        if(resourceCurtain!=null)access=access.Concat(resourceCurtain);
+        if(access.Any(s=>s.Mapper==StairMapper && Math.Abs(s.X-tower.X)<=12 && Math.Abs(s.Y-tower.Y)<=12 &&
+            TeamEnclosure.Stair(read(s.X,s.Y))))return true;
+        if(previousPerimeters!=null) {
+            foreach(var ring in previousPerimeters) {
+                if(ring==null || ring.Sites==null)continue;
+                if(ring.Sites.Any(s=>s.Mapper==StairMapper && Math.Abs(s.X-tower.X)<=12 && Math.Abs(s.Y-tower.Y)<=12 &&
+                    TeamEnclosure.Stair(read(s.X,s.Y))))return true;
+            }
         }
+        if(shared!=null && shared.Sites!=null && shared.Sites.Any(s=>s.Mapper==StairMapper &&
+            Math.Abs(s.X-tower.X)<=12 && Math.Abs(s.Y-tower.Y)<=12 && TeamEnclosure.Stair(read(s.X,s.Y))))return true;
         for(int dx=-4;dx<=9;dx++)for(int dy=-4;dy<=9;dy++) {
             int x=tower.X+dx,y=tower.Y+dy;
             if(GameWorld.ContainsCoordinate(x,y) && TeamEnclosure.Stair(read(x,y)))return true;
@@ -467,8 +477,9 @@ public sealed unsafe partial class Captain
         }
         if(castlePosting.Count>0 || tick<castleNextPost)return false;
         castleNextPost=tick+650;
-        var shooters=ours.Where(u=>CastleShooter(u) && !castleFlank.Contains(u.Serial))
-            .OrderByDescending(u=>u.Type==Crossbowman).ThenBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).ToList();
+        var shooters=ours.Where(u=>CastleShooter(u) && !castleFlank.Contains(u.Serial) && !ClearancePartyReserved(u))
+            .OrderBy(u=>u.Type==Crossbowman?0:u.Type==Archer?1:u.Type==Bow?2:3)
+            .ThenBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial).ToList();
         int keepReserve=prepareLookouts ? Math.Max(2,shooters.Count/3) : Math.Max(6,shooters.Count/3);
         if(shooters.Count<keepReserve+(prepareLookouts?1:3))return false;
         var outerPosts=curtain==null ? new List<Site>() : curtain.Where(p=>p.Mapper==LookoutTowerMapper && !p.KeepPost).ToList();

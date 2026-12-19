@@ -89,6 +89,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "b45646c12a610bc6b7f124f2d48b50011d24606445dfcc8796a2458004129508",  # 9cbec5dc fixes: Leather ping-pong, saturated-stockpile stone & pre-seal protection, Bow Ridge Quarry scan & state-3 Woodcutter cap release
         "4117ba7e9868f9ce8197c7105c647105cd1143dad1055c3e90293dadff4fd2a6",  # 02b3b13b fixes: post-peace Negative Fear hard-block, Fear dwell hysteresis, Dancing Bear (103) delete tile & bounded retries, raw hops buy/sell ping-pong guard release
         "90515ee2ed23d6a6b8e94a14dd9a4efc58fe52d5f1f300296566b55741e73372",  # frontier-2.5.0 release (PackageVersion 2.5.0 / FileVersion 2.5.0.0)
+        "2f9478af201822ae5e5259fe1bb76877a05bb2fe6a45b9abd69f1b5f3b7e7be3",  # 5e705480: Castle Planning Phase 1 (All-A, PackageVersion 2.5.0) NaturalBarrierEx, PlanRing1, flushMoatBelt, PeacePhasePolicy, ClearancePolicy release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -116,6 +117,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "4450608ae200813f27d64431e521a118503acd9bad25e7e77097ac3b99cd7ea2",  # a756d9ad: siege-engine counter-sniping sorties, defensive tower ballista/mangonel mounts, and enemy-gated auto wall/gate breach repair release
         "bd9cb2a98500bd8d67d2b217a62082bd95fd27eda4b89f799b4c9d7db1b2b9e6",  # 754d79f8: deterministic local WarRoom posture/focus director wired into FrontierSiege, FrontierSupport, and Frontier release
         "1f2e3341fc6e2ce9e31e661969e0a0008b3ea02bf97f06a2633f320dea716952",  # frontier-2.5.0 release (PackageVersion 2.5.0 / FileVersion 2.5.0.0)
+        "15569603d6662c0ab5779aadcd87e093cf0b669a7ed914ad08b5fe467e403f01",  # 5e705480: Castle Planning Phase 1 (All-A, PackageVersion 2.5.0) T0 Ring 1 lock, +2 projecting towers/stairs, Archers->Xbows, Peace P0/P1/P2, flush moat + inward walls, and 16x16 Clearance FSM release
     }),
 }
 

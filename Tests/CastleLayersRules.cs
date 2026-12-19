@@ -83,6 +83,90 @@ class CastleLayersRules {
  Func<int,int,E.LogicDebugInfo> spRead=(x,y)=>spMap.ContainsKey(x*GameWorld.NativeWidth+y)?spMap[x*GameWorld.NativeWidth+y]:new E.LogicDebugInfo{path_connection_layer=1,default_height_layer=8,height_layer=8};
  var spReserve=CastleServicePolicy.ReservedStockpileExpansionTiles(new[]{spAnchor},spRead,null,null);
  Need(spReserve.Count>0 && spReserve.Contains((spAnchor.X+6)*GameWorld.NativeWidth+(spAnchor.Y+1)),"data-only Stockpile #2 expansion pad reservation missing");
- Console.WriteLine("PASS: centered service footprints, reservations, food-chain priority, barracks stone allocation, raised gate floors; capacity/corridors, six lookouts/four large towers, physical closure/access, closed gates, expansion tiers, resource rejection, constrained terrain and serialization.");
+
+ // Phase 1 data-only rules: NaturalBarrierEx, WallRadiusCap400, PlanRing1, PeacePhasePolicy, ClearancePolicy.
+ Need(TeamEnclosure.NaturalBarrierMask==0x100431,"NaturalBarrierMask must equal 0x100431");
+ Need(TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x01}),"0x01 must be natural barrier");
+ Need(TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x10}),"0x10 map edge must be natural barrier");
+ Need(TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x20}),"0x20 map edge must be natural barrier");
+ Need(TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x400}),"0x400 rock must be natural barrier");
+ Need(TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x100000}),"0x100000 water must be natural barrier");
+ Need(TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x80,default_height_layer=16}),"0x80 cliff with dh>0 must be natural barrier");
+ Need(!TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x200000}),"Ford (0x200000) must remain open");
+ Need(!TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x100000|0x200000}),"Ford over water (0x300000) must remain open");
+ Need(!TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x1000}),"Trees (0x1000) must remain open");
+ Need(!TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x2000}),"Shrubs (0x2000) must remain open");
+ Need(!TeamEnclosure.NaturalBarrierEx(new E.LogicDebugInfo{logic_layer=0x1000|0x2000}),"Trees|Shrubs (0x3000) must remain open");
+ Need(!TeamEnclosure.IsBuildableTile(new E.LogicDebugInfo{path_connection_layer=1,logic_layer=0x20000000}),"Marsh (0x20000000) must be excluded from buildable tiles");
+ Need(!TeamEnclosure.IsBuildableTile(new E.LogicDebugInfo{path_connection_layer=1,logic_layer=0x8}),"Slope (0x8) must be excluded from buildable tiles");
+ Need(TeamEnclosure.IsBuildableTile(new E.LogicDebugInfo{path_connection_layer=1,logic_layer=0}),"flat open ground must be buildable");
+ var capKeep=new List<Building>{new Building{Id=1,Owner=1,Type=41,X=200,Y=200}};
+ Need(TeamEnclosure.MaxWallRadiusForMap(400)==73 && TeamEnclosure.WithinWallRadiusCap(273,200,capKeep,400) && !TeamEnclosure.WithinWallRadiusCap(274,200,capKeep,400),"400x400 wall radius cap must enforce dx<=73");
+
+ // PlanRing1: T0 blueprint lock, minimal Ring 1 (<=85 base / <=95 priority), SP2 6x6, 5 core pads with 3t aisles,
+ // 2 Lookout (110) + 1 Square (113) projecting +2 past outer curtain, verified stairs & BFS roof==P1, flush moat belt.
+ var r1Tiles=new Dictionary<int,E.LogicDebugInfo>();
+ for(int dx=0;dx<8;dx++)for(int dy=0;dy<8;dy++)r1Tiles[(home.X+dx)*GameWorld.NativeWidth+(home.Y+dy)]=new E.LogicDebugInfo{structure_layer=home.Id,path_connection_layer=1,path_linkage_layer=255,default_height_layer=8,height_layer=8};
+ Func<int,int,E.LogicDebugInfo> r1Read=(x,y)=>r1Tiles.ContainsKey(x*GameWorld.NativeWidth+y)?r1Tiles[x*GameWorld.NativeWidth+y]:new E.LogicDebugInfo{path_connection_layer=1,path_linkage_layer=255,default_height_layer=8,height_layer=8};
+ var r1Buildings=new List<Building>{home,enemy};
+ var r1=TeamEnclosure.PlanRing1(new List<Building>{home},enemy,r1Buildings,r1Read,800);
+ Need(r1!=null && r1.Ring1Info!=null,"PlanRing1 must produce a compact Ring 1 blueprint on open ground");
+ Need(r1.Ring1Info.BaseWallStone<=PeacePhasePolicy.Ring1BaseStoneBudget,"Ring 1 base wall stone must be <=85 (got "+r1.Ring1Info.BaseWallStone+")");
+ Need(r1.Ring1Info.PriorityTowerStone<=PeacePhasePolicy.Ring1PriorityStoneBudget,"Ring 1 priority stone must be <=95 (got "+r1.Ring1Info.PriorityTowerStone+")");
+ Need(r1.Ring1Info.ReservedStockpile2!=null && r1.Ring1Info.Stockpile2Tiles.Count==36,"PlanRing1 must lock contiguous 6x6 Stockpile #2 reserve");
+ Need(r1.Ring1Info.CorePads.Count==5,"PlanRing1 must lock 5 core facility pads (got "+r1.Ring1Info.CorePads.Count+")");
+ Need(r1.Ring1Info.PriorityLookouts==2 && r1.Ring1Info.PrioritySquares==1,"PlanRing1 must place 2 priority Lookouts (110) + 1 priority Square (113)");
+ Need(r1.Ring1Info.VerifiedRoofsP1==3,"All 3 priority +2 projecting towers must pass TeamEnclosure:502-520 stairs + final courtyard BFS P1 roof verification (got "+r1.Ring1Info.VerifiedRoofsP1+")");
+ Need(r1.Sites.Count(s=>s.Mapper==27)==3 && r1.Sites.Count(s=>s.TowerAccess)==3,"Each priority tower must have a wall landing (25) and 6-tile stair (27)");
+ foreach(var padA in r1.Ring1Info.CorePads)foreach(var padB in r1.Ring1Info.CorePads)if(padA!=padB)
+  Need(Math.Max(padA.X-(padB.X+padB.Size),padB.X-(padA.X+padA.Size))>=3 || Math.Max(padA.Y-(padB.Y+padB.Size),padB.Y-(padA.Y+padA.Size))>=3,"Ring 1 core pads must maintain >=3-tile aisles");
+ // Verify +2 outer projection for every priority tower past the curtain wall face.
+ var r1Walls=r1.Sites.Where(s=>s.Mapper==25 && !s.TowerAccess).ToList();
+ int r1MinX=r1Walls.Min(w=>w.X),r1MaxX=r1Walls.Max(w=>w.X),r1MinY=r1Walls.Min(w=>w.Y),r1MaxY=r1Walls.Max(w=>w.Y);
+ foreach(var tw in r1.Sites.Where(s=>s.Mapper==110 || s.Mapper==113)) {
+  int lo=tw.Mapper==113?-3:-1,hi=tw.Mapper==113?2:1;
+  bool projects2=(tw.X+hi==r1MaxX+2) || (tw.X+lo==r1MinX-2) || (tw.Y+hi==r1MaxY+2) || (tw.Y+lo==r1MinY-2);
+  Need(projects2,"Priority tower mapper "+tw.Mapper+" at "+tw.X+","+tw.Y+" must project +2 tiles past outer Ring 1 curtain ["+r1MinX+".."+r1MaxX+","+r1MinY+".."+r1MaxY+"]");
+ }
+ // Verify flush outward moat belt starts at d=1 (0-tile gap) outside the curtain wall face!
+ Need(r1.IsFlushMoatBelt(r1MaxX+1,(r1MinY+r1MaxY)/2) || r1.IsFlushMoatBelt(r1MinX-1,(r1MinY+r1MaxY)/2) || r1.IsFlushMoatBelt((r1MinX+r1MaxX)/2,r1MaxY+1) || r1.IsFlushMoatBelt((r1MinX+r1MaxX)/2,r1MinY-1),"PlanRing1 must reserve zero-gap flush outward moat belt at d=1");
+ Need(!r1.IsFlushMoatBelt(home.X+3,home.Y+3),"Keep interior must never be marked as flush moat belt");
+
+ // PeacePhasePolicy pure checks
+ Need(PeacePhasePolicy.ComputeFortifyLeadTicks(0)==0 && PeacePhasePolicy.ComputeFortifyLeadTicks(5)==3000 && PeacePhasePolicy.ComputeFortifyLeadTicks(10)==6000 && PeacePhasePolicy.ComputeFortifyLeadTicks(30)==7200,"FortifyLead must equal min(peaceMinutes*600, 7200)");
+ Need(PeacePhasePolicy.Evaluate(false,0,0,100)==PeaceMacroPhase.ZeroPeaceWar,"0-peace must evaluate to ZeroPeaceWar");
+ Need(PeacePhasePolicy.Evaluate(true,30,72001,10000)==PeaceMacroPhase.P0_EcoBoom,"Early 30m peace must evaluate to P0_EcoBoom");
+ Need(PeacePhasePolicy.Evaluate(true,30,72001,64801)==PeaceMacroPhase.P1_PreBellFortify,"Last 7200 ticks of 30m peace must evaluate to P1_PreBellFortify");
+ Need(PeacePhasePolicy.Evaluate(false,30,72001,72001)==PeaceMacroPhase.P2_WarUnlock,"Post-bell must evaluate to P2_WarUnlock");
+ Need(PeacePhasePolicy.IsMasonryFrozen(PeaceMacroPhase.P0_EcoBoom) && PeacePhasePolicy.IsMoatFrozen(PeaceMacroPhase.P0_EcoBoom) && PeacePhasePolicy.IsOutpostFrozen(PeaceMacroPhase.P0_EcoBoom) && PeacePhasePolicy.IsStoneBuyFrozen(PeaceMacroPhase.P0_EcoBoom) && !PeacePhasePolicy.IsRecruitUnlocked(PeaceMacroPhase.P0_EcoBoom),"P0 freeze flags mismatch");
+ Need(!PeacePhasePolicy.IsMasonryFrozen(PeaceMacroPhase.P1_PreBellFortify) && !PeacePhasePolicy.IsRecruitUnlocked(PeaceMacroPhase.P1_PreBellFortify) && PeacePhasePolicy.IsRecruitUnlocked(PeaceMacroPhase.P2_WarUnlock) && PeacePhasePolicy.IsRecruitUnlocked(PeaceMacroPhase.ZeroPeaceWar),"P1/P2/0-peace unlock flags mismatch");
+ Need(PeacePhasePolicy.ComputeP0StoneExportReserve(93,true,0)==95 && PeacePhasePolicy.ComputeP0StoneExportReserve(93,false,0)==110,"P0 stone export reserve mismatch");
+
+ // ClearancePolicy pure checks (b1cba4cf calibrated exact Euclidean 15.0 per footprint tile)
+ Need(ClearancePolicy.IsFootprintEnemyBlocked(200,200,25,0,214,200) && !ClearancePolicy.IsFootprintEnemyBlocked(200,200,25,0,215,200),"1x1 wall exact 15.0 Euclidean threshold mismatch");
+ Need(ClearancePolicy.IsFootprintEnemyBlocked(200,200,25,0,210,211) && !ClearancePolicy.IsFootprintEnemyBlocked(200,200,25,0,211,211),"1x1 wall diagonal Euclidean (221<225 vs 242>=225) mismatch");
+ Need(ClearancePolicy.IsFootprintEnemyBlocked(200,200,110,0,215,200) && !ClearancePolicy.IsFootprintEnemyBlocked(200,200,110,0,216,200),"3x3 lookout per-footprint-tile 15.0 threshold mismatch");
+ Need(ClearancePolicy.IsFootprintEnemyBlocked(200,200,145,0,216,200) && !ClearancePolicy.IsFootprintEnemyBlocked(200,200,145,0,217,200),"5x5 small gate per-footprint-tile 15.0 threshold mismatch");
+ Need(ClearancePolicy.IsFootprintEnemyBlocked(200,200,147,0,217,200) && !ClearancePolicy.IsFootprintEnemyBlocked(200,200,147,0,218,200),"7x7 large gate per-footprint-tile 15.0 threshold mismatch");
+ Need(ClearancePolicy.IsFootprintEnemyBlocked(200,200,51,3,202,200) && !ClearancePolicy.IsFootprintEnemyBlocked(200,200,51,3,203,200),"Woodcutter (51) exempt 2.0 threshold mismatch");
+ Need(ClearancePolicy.IsFootprintEnemyBlocked(200,200,87,9,224,200) && !ClearancePolicy.IsFootprintEnemyBlocked(200,200,87,9,225,200),"StoneBarracks (87) conservative 25 threshold mismatch");
+ Need(ClearancePolicy.IsEnemyWithinClearRadius(200,200,25,0,222,200) && !ClearancePolicy.IsEnemyWithinClearRadius(200,200,25,0,223,200),"R_clear = R_trigger + 8 hysteresis mismatch");
+ Need(ClearancePolicy.ComputeClearanceDispatchBudget(12,4)==0 && ClearancePolicy.ComputeClearanceDispatchBudget(12,20)==6 && ClearancePolicy.ComputeClearanceDispatchBudget(16,10)==4,"Clearance dispatch budget (<=40% surplus, homeReserve>=16) mismatch");
+ var sec=ClearancePolicy.CreateSector(200,200,25,0,false,false,1000);
+ Need(sec.State==ClearanceState.Clear,"new sector must start Clear");
+ ClearancePolicy.AdvanceSector(ref sec,1000,true,true,false,false);
+ Need(sec.State==ClearanceState.Contested,"enemyInTrigger must move Clear -> Contested");
+ ClearancePolicy.AdvanceSector(ref sec,1050,true,true,true,false);
+ Need(sec.State==ClearanceState.Clearing,"dispatchStarted must move Contested -> Clearing");
+ ClearancePolicy.AdvanceSector(ref sec,1300,false,false,false,false);
+ Need(sec.State==ClearanceState.VerifyClear && sec.VerifyUntilTick==1600,"!enemyInClear must move Clearing -> VerifyClear(300t)");
+ ClearancePolicy.AdvanceSector(ref sec,1599,false,false,false,false);
+ Need(sec.State==ClearanceState.VerifyClear,"VerifyClear must hold until +300t");
+ ClearancePolicy.AdvanceSector(ref sec,1600,false,false,false,false);
+ Need(sec.State==ClearanceState.Clear,"VerifyClear must transition to Clear at +300t");
+ ClearancePolicy.ReportProblemBuild(ref sec,1700,15);
+ Need(sec.DynamicExtra==4 && sec.TriggerRadius==19 && sec.ClearRadius==27 && sec.State==ClearanceState.Contested,"ReportProblemBuild must dynamically widen TriggerRadius/ClearRadius by +4");
+
+ Console.WriteLine("PASS: centered service footprints, reservations, food-chain priority, barracks stone allocation, raised gate floors; capacity/corridors, six lookouts/four large towers, physical closure/access, closed gates, expansion tiers, resource rejection, constrained terrain, serialization, and Phase 1 data-only rules.");
  }
 }

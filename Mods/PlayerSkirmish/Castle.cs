@@ -378,8 +378,10 @@ public sealed unsafe partial class Captain
         int unbuiltWalls,int stockpileQuadCount)
     {
         if(!isFrontier || observedRepair || curtainWallStarted)return false;
-        if(!peaceful || remainingPeace>0 && remainingPeace<=12000)return false;
-        int remainingSealCost=Math.Max(0,unbuiltGates)*10+Math.Max(0,unbuiltWalls);
+        // Owner Opening Rule (Initial Stone -> Priority Towers First, Never Incomplete Wall Stubs):
+        // On 0-peace starts AND at P1 fortify start (and peacetime generally), wait until enough stone
+        // is available to seal cleanly instead of laying an unsealed wall fragment that raiders walk around.
+        int remainingSealCost=Math.Max(0,unbuiltGates)*10+Math.Max(0,(unbuiltWalls+1)/2);
         if(remainingSealCost==0)return false;
         int stockpiles=Math.Max(1,(stockpileQuadCount+3)/4);
         int sealThreshold=Math.Min(remainingSealCost,stockpiles>=2 ? 60 : 36);
@@ -390,8 +392,8 @@ public sealed unsafe partial class Captain
         bool fullDefenseFunded=true,bool preferTowersFirst=false)
     {
         if(frontierName==null)return curtain;
-        // Complete a usable firing position before spending the same stone along
-        // the entire perimeter. Failed or obstructed posts yield to other sites.
+        // Complete a usable firing position before spending stone along the curtain; once the first
+        // climbable tower stands (or on Ring 1 seal), enforce: Gates -> Priority +2 Towers + Stairs -> C1 seal.
         var work=LayerRepairWork().Concat(frontierEarlyPost==null ? curtain : frontierEarlyPost.Concat(curtain)).ToList();
         bool prioritizeLookout=!fullDefenseFunded || preferTowersFirst || remainingPeace>0 && remainingPeace<=18000;
         var towers=work.Where(s=>CastleTowerMapper(s.Mapper) && s.Tries<6 &&
@@ -404,20 +406,34 @@ public sealed unsafe partial class Captain
         var first=towers.FirstOrDefault(s=>own.Any(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) &&
             Math.Abs(b.X-s.X)<=3 && Math.Abs(b.Y-s.Y)<=3) && work.Any(a=>a.Mapper==StairMapper &&
             SupportDistance(a.X,a.Y,s.X,s.Y)<=6 && !a.Confirmed && a.Tries<6)) ?? towers.FirstOrDefault(s=>!s.Confirmed) ?? towers.FirstOrDefault();
+        bool ring1Mode=shared!=null && shared.Ring1Info!=null;
         if(first==null)return work
             .OrderBy(s=>LayerRepairSite(s) && IsStoneGateMapper(s.Mapper) ? 0 :
                 LayerRepairSite(s) && s.Mapper==WallMapper && !s.TowerAccess ? 1 : 2)
             .ThenBy(s=>s.Tries>=6?1:0).ThenBy(s=>IsStoneGateMapper(s.Mapper)?0:1).ThenBy(s=>s.Tries);
         Func<Site,bool> isFirstCluster=s=>s==first ||
             (s.TowerAccess || s.Mapper==StairMapper) && SupportDistance(s.X,s.Y,first.X,first.Y)<=6;
-        Func<Site,int> rank=s=>s.Tries>=6 ? 9 : s==first ? 0 :
-            (s.TowerAccess || s.Mapper==StairMapper) && SupportDistance(s.X,s.Y,first.X,first.Y)<=6 ? s.Mapper==WallMapper?1:2 :
-            prioritizeLookout && s.Mapper==LookoutTowerMapper && !s.KeepPost ? 2 : CastleTowerMapper(s.Mapper) ? 3 : s.TowerAccess ? 4 : s.Mapper==StairMapper ? 5 : IsStoneGateMapper(s.Mapper) ? 6 : 7;
+        Func<Site,int> rank=s=>{
+            if(s.Tries>=6)return 9;
+            if(preferTowersFirst && s==first)return 0;
+            if(preferTowersFirst && isFirstCluster(s))return s.Mapper==WallMapper?1:2;
+            if(ring1Mode) {
+                // Ring 1 Phase 1 build order: Gates -> Priority +2 Towers + Stairs -> C1 seal.
+                if(IsStoneGateMapper(s.Mapper))return 1;
+                if(CastleTowerMapper(s.Mapper))return s.Mapper==LookoutTowerMapper ? 2 : 3;
+                if(s.TowerAccess)return 4;
+                if(s.Mapper==StairMapper)return 5;
+                return 6;
+            }
+            return s==first ? 0 :
+                (s.TowerAccess || s.Mapper==StairMapper) && SupportDistance(s.X,s.Y,first.X,first.Y)<=6 ? s.Mapper==WallMapper?1:2 :
+                prioritizeLookout && s.Mapper==LookoutTowerMapper && !s.KeepPost ? 2 : CastleTowerMapper(s.Mapper) ? 3 : s.TowerAccess ? 4 : s.Mapper==StairMapper ? 5 : IsStoneGateMapper(s.Mapper) ? 6 : 7;
+        };
         return work
             .OrderBy(s=>LayerRepairSite(s) && IsStoneGateMapper(s.Mapper) ? 0 :
                 LayerRepairSite(s) && s.Mapper==WallMapper && !s.TowerAccess ? 1 : 2)
             .ThenBy(s=>preferTowersFirst && isFirstCluster(s)?0:1)
-            .ThenBy(s=>shared!=null && (s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper))?0:1)
+            .ThenBy(s=>ring1Mode ? 0 : (shared!=null && (s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper))?0:1))
             .ThenBy(rank).ThenBy(s=>s.Tries);
     }
     private bool FrontierAccessReady(Site access,List<Building> own)
@@ -499,6 +515,20 @@ public sealed unsafe partial class Captain
             if(!GateFootprintAligned(gx,gy,mapper,b.Id))continue;
             if(closedWorkerGates!=null && closedWorkerGates.ContainsKey(b.Id) || observedBefore || (!peaceActive && b.Owner==seat))
                 return true;
+        }
+        return false;
+    }
+    private bool CurtainWallBlockedByUnbuiltTower(Site site,List<Building> buildings,bool observedRepair)
+    {
+        if(site==null || site.Mapper!=WallMapper || site.TowerAccess || observedRepair)return false;
+        if(curtain!=null) {
+            foreach(var tower in curtain) {
+                if(!CastleTowerMapper(tower.Mapper) || tower.Confirmed || tower.Tries>=6)continue;
+                if(buildings!=null && buildings.Any(b=>b.Owner==seat &&
+                    b.Type==TowerStructureForMapper(tower.Mapper) &&
+                    Math.Abs(b.X-tower.X)<=3 && Math.Abs(b.Y-tower.Y)<=3))continue;
+                if(InTowerFootprint(site.X,site.Y,tower.X,tower.Y,tower.Mapper))return true;
+            }
         }
         return false;
     }
@@ -603,6 +633,8 @@ public sealed unsafe partial class Captain
                 ", first sites "+String.Join(" ",pending.Take(3).Select(s=>s.X+","+s.Y+" ("+s.Tries+" attempts)"))+".");
         }
         bool initialBreach=HasObservedLayerBreach(buildings);
+        // Peace Boom (P0): freeze masonry/towers/gates (0 stone spent on walls while rem > FortifyLead).
+        if(!initialBreach && IsPeaceEcoBoom(hud)) return false;
         var read=layerTerrain ?? Terrain;
         int remainingPeace=peaceActive ? peaceEndClock-hud->game_time : 0;
         bool hasClimbableTower=HasCompletedClimbableTower(own);
@@ -646,6 +678,18 @@ public sealed unsafe partial class Captain
                     ObserveLayerSite(site);site.Confirmed=true; site.Tries=0; site.Next=tick+1200; continue;
                 }
                 site.Confirmed=false;
+                // Contested-Zone Clearance FSM (b1cba4cf calibrated Euclidean distance; headless-safe):
+                // pause normal builds through R_clear / VerifyClear(300t), and pause active breach repairs while
+                // enemies remain inside R_native_block_cal (registering the sector for clearance sortie dispatch).
+                if(frontierName!=null && IsBuildSiteContestedByClearance(tick,site.X,site.Y,site.Mapper,0,observedAllEnemyUnits ?? observedEnemyTroops,observedRepair)) {
+                    site.Next=0;
+                    enemyPausedBreach=true;
+                    if(tick>=nextBreachPauseLog) {
+                        Log(tick,"Contested-zone clearance paused build at "+site.X+","+site.Y+" (mapper "+site.Mapper+") while enemies remain inside R_clear / VerifyClear.");
+                        nextBreachPauseLog=tick+600;
+                    }
+                    continue;
+                }
                 if(observedRepair && BreachRepairBlockedByEnemies(site)) {
                     site.Next=0;
                     enemyPausedBreach=true;
@@ -660,9 +704,17 @@ public sealed unsafe partial class Captain
                     enemyPausedBreach=true;
                     continue;
                 }
+                if(frontierName!=null && site.Tries>=2 &&
+                    HasEnemyNearBuildProblemBand(site.X,site.Y,site.Mapper,observedAllEnemyUnits ?? observedEnemyTroops)) {
+                    ReportBuildSiteProblemBuild(tick,site.X,site.Y,site.Mapper,0);
+                    site.Next=0;
+                    enemyPausedBreach=true;
+                    continue;
+                }
                 if(wall && !site.TowerAccess && RepairWallWouldTrapInterior(site,buildings))continue;
                 if(!FrontierAccessReady(site,own))continue;
                 if(CurtainWallBlockedByUnbuiltGate(site,buildings,observedRepair))continue;
+                if(CurtainWallBlockedByUnbuiltTower(site,buildings,observedRepair))continue;
                 if(!observedRepair && curtainDeferred && (wall && !site.TowerAccess || IsStoneGateMapper(mapper)))continue;
                 // Once a priority climbable tower stands while saving stone to seal the curtain,
                 // do not drain stone below the seal threshold on additional unstarted towers.

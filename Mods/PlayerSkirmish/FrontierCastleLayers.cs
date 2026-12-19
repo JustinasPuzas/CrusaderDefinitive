@@ -18,7 +18,26 @@ public sealed unsafe partial class Captain {
     private static bool LayerManufacturing(string name) {return new[]{"fletcher","armourer","tanner","mill","bakery"}.Contains(name);}
     public int CastleLayerTier {get {return frontierName==null?0:ringStage;}}
     public string CastleLayerReason {get {return layerFailure;}}
-    private int LayerMoatDistance {get {return frontierName!=null && InnerLayer!=null?9:6;}}
+    // Zero-gap flush moat (b1cba4cf verified 0-tile adjacency): 3x3 brush center at d=2 sits directly flush against outer wall (d=0).
+    private int LayerMoatDistance {get {return 2;}}
+    private bool t0BlueprintLocked;
+    public bool T0BlueprintLocked {get {return t0BlueprintLocked;}}
+    private int StandingTowerGarrisonSlots() {
+        int lookouts=Count(counts,LookoutTower), large=Count(counts,SquareTower)+Count(counts,RoundTower);
+        var source=lastSurveyOwn ?? lastSurveyBuildings;
+        if(source!=null) {
+            int seenLookouts=0, seenLarge=0;
+            for(int i=0;i<source.Count;i++) {
+                var b=source[i];
+                if(b==null || b.Owner!=seat)continue;
+                if(b.Type==LookoutTower)seenLookouts++;
+                else if(b.Type==SquareTower || b.Type==RoundTower)seenLarge++;
+            }
+            if(seenLookouts>lookouts)lookouts=seenLookouts;
+            if(seenLarge>large)large=seenLarge;
+        }
+        return Math.Min(18,lookouts*3+large*6);
+    }
     private TeamEnclosure InnerLayer {get {return previousPerimeters.Count>0?previousPerimeters[0]:shared;}}
     private void LayerStatus(int tick,string reason) {
         if(reason==layerFailure)return;layerFailure=reason;Log(tick,"Castle layers: "+reason);
@@ -33,8 +52,15 @@ public sealed unsafe partial class Captain {
                 foreach(string purpose in LayerCore) {
                     int type=(int)BuildOption.Find(purpose).Structure;
                     var existing=buildings.FirstOrDefault(b=>b.Owner==seat && b.Type==type && plan.ContainsInterior(b.X,b.Y,4));
-                    if(existing!=null)slots.Add(new TeamEnclosure.CapacitySite{Purpose=purpose,X=existing.X,Y=existing.Y,Size=6});
-                    else if(free.Count>0) {var pad=free[0];free.RemoveAt(0);pad.Purpose=purpose;slots.Add(pad);}
+                    var matched=free.FirstOrDefault(p=>p.Purpose==purpose);
+                    if(existing!=null) {
+                        slots.Add(new TeamEnclosure.CapacitySite{Purpose=purpose,X=existing.X,Y=existing.Y,Size=6});
+                        if(matched!=null)free.Remove(matched);
+                    } else if(matched!=null) {
+                        free.Remove(matched);slots.Add(matched);
+                    } else if(free.Count>0) {
+                        var pad=free[0];free.RemoveAt(0);pad.Purpose=purpose;slots.Add(pad);
+                    }
                 }
                 foreach(var spare in free.Take(2)) {spare.Purpose="core reserve";slots.Add(spare);}
             }
@@ -45,15 +71,30 @@ public sealed unsafe partial class Captain {
     private void EnsureCastleLayers(int tick,List<Building> buildings) {
         if(frontierName==null || shared!=null || tick<nextLayerSurvey)return;
         nextLayerSurvey=tick+2400;
+        var read=layerTerrain ?? Terrain;
+        int effectiveMapSize=mapMax>mapMin ? mapMax-mapMin : 800;
         var keeps=buildings.Where(b=>IsKeep(b.Type) && frontierBuilders.Contains(b.Owner));
         var group=TeamEnclosure.Cluster(home,keeps,sharedDistance>0?sharedDistance:64);
-        if(group.Count>1 && seat!=group.Min(k=>k.Owner))return;
-        var plan=FrontierWallPlan(group,enemy,buildings,null,24,1);
+        // T0 Blueprint Lock (pre-eco): lock compact per-keep Ring 1 core + SP2 6x6 + 5 core pads (3t aisles)
+        // + priority +2 projecting towers + verified stairs + flush outward belt before early eco builds.
+        TeamEnclosure plan=null;
+        if(group.Count==1 || wallPlanPath==null) {
+            plan=TeamEnclosure.PlanRing1(new List<Building>{home},enemy,buildings,read,effectiveMapSize);
+        }
+        if(plan==null) {
+            if(group.Count>1 && seat!=group.Min(k=>k.Owner))return;
+            plan=FrontierWallPlan(group,enemy,buildings,null,24,1);
+        }
         if(plan==null) {LayerStatus(tick,"no safe keep-capacity enclosure fits; retaining early firing front");return;}
-        firstCurtain=curtain;shared=plan;reservedOuter=null;ringStage=1;enclosed=false;
+        firstCurtain=curtain;shared=plan;reservedOuter=null;ringStage=1;enclosed=false;t0BlueprintLocked=true;
         curtain=CurtainWork().Select(LocalSite).ToList();LayerSlots(plan,buildings,1);
         nextStoneReview=0;
-        LayerStatus(tick,"keep blueprint: "+plan.Sites.Count(p=>p.Mapper==LookoutTowerMapper)+" lookouts, "+plan.Sites.Count(p=>p.Mapper==SquareTowerMapper)+" large towers; physical completion pending");
+        string r1Detail=plan.Ring1Info!=null
+            ? "T0 Ring 1 locked: C1 "+plan.Ring1Info.BaseWallStone+"st, priority "+plan.Ring1Info.PriorityTowerStone+"st, "+
+              plan.Ring1Info.PriorityLookouts+" lookouts, "+plan.Ring1Info.PrioritySquares+" square, "+
+              plan.Ring1Info.VerifiedRoofsP1+" P1-verified stairs, SP2="+(plan.Ring1Info.ReservedStockpile2!=null)
+            : "keep blueprint: "+plan.Sites.Count(p=>p.Mapper==LookoutTowerMapper)+" lookouts, "+plan.Sites.Count(p=>p.Mapper==SquareTowerMapper)+" large towers; physical completion pending";
+        LayerStatus(tick,r1Detail);
     }
     private IEnumerable<Site> LayerRepairWork() {
         if(previousPerimeters==null || layerRepairSites==null)yield break;
@@ -79,7 +120,15 @@ public sealed unsafe partial class Captain {
         if(shared==null || frontierThreat>0 || curtain==null)return;
         foreach(var failed in curtain.Where(s=>CastleTowerMapper(s.Mapper) && s.Tries>=6 && !buildings.Any(b=>b.Owner==seat && b.Type==TowerStructureForMapper(s.Mapper) && SupportDistance(b.X,b.Y,s.X,s.Y)<=3)).ToArray()) {
             var post=shared.Sites.FirstOrDefault(s=>s.Mapper==failed.Mapper && s.X==failed.X && s.Y==failed.Y);if(post==null)continue;
-            shared.Sites.RemoveAll(s=>s==post || s.ForTower==post);RefreshCurtain();
+            shared.Sites.RemoveAll(s=>s==post || s.ForTower==post);
+            // If an abandoned tower cursor sat on the curtain boundary (e.g., East/South SquareTower 113),
+            // restore a plain curtain wall tile at that cursor so the perimeter can seal cleanly.
+            if(shared.IsOnBoundaryOutline(post.X,post.Y) &&
+                !shared.Sites.Any(s=>s.X==post.X && s.Y==post.Y) &&
+                !TeamEnclosure.NaturalBarrier(read(post.X,post.Y))) {
+                shared.Sites.Add(new TeamEnclosure.Site{X=post.X,Y=post.Y,Mapper=WallMapper});
+            }
+            RefreshCurtain();
             LayerStatus(tick,"constrained tower site refused six funded attempts at "+failed.X+","+failed.Y+"; retaining seal/access priority without a fixed tower-count lock");
             if(wallPlanPath!=null && seat==shared.Keeps.Min(k=>k.Owner))PublishFrontierWall();
         }
@@ -299,7 +348,7 @@ public sealed unsafe partial class Captain {
             hud->gold,hud->total_food,IsBasicLookoutDefenseSite(site,buildings));
     }
     private bool FundLayerServices(int tick,E.PlayStateReturnData* hud) {
-        if(frontierName==null || InnerLayer==null || Count(counts,Market)==0 || Count(counts,StoneBarracks)>0 || tick<nextLayerServiceStone || hud->resources[GoodStone]>=15 || hud->total_food<20)return false;
+        if(frontierName==null || InnerLayer==null || IsPeaceEcoBoom(hud) || Count(counts,Market)==0 || Count(counts,StoneBarracks)>0 || tick<nextLayerServiceStone || hud->resources[GoodStone]>=15 || hud->total_food<20)return false;
         int quote=hud->trade_buy_costs[GoodStone];
         if(quote<=0 || hud->gold<300+quote || !TryBuyFrontierGoods(hud,Enums.Goods.STORED_STONE_BLOCKS,300))return false;
         nextLayerServiceStone=tick+300;
@@ -346,6 +395,8 @@ public sealed unsafe partial class Captain {
         var reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,read,wallReserved,inRegion);
         if(reserved.Count==0 && region!=null)
             reserved=CastleServicePolicy.ReservedStockpileExpansionTiles(ownStockpiles,read,wallReserved,eligible);
+        if(ownStockpiles.Count<8 && InnerLayer!=null && InnerLayer.Ring1Info!=null && InnerLayer.Ring1Info.Stockpile2Tiles.Count>0)
+            reserved.UnionWith(InnerLayer.Ring1Info.Stockpile2Tiles);
         return reserved;
     }
     private bool StockpileExpansionBlocked(int type,int x,int y,List<Building> buildings,HashSet<int> reserve=null) {
@@ -693,24 +744,69 @@ public sealed unsafe partial class Captain {
             standing=plan.Sites.Count(p=>p.Mapper==WallMapper?StandingWall(Terrain(p.X,p.Y)) || buildings.Any(b=>b.Id==Terrain(p.X,p.Y).structure_layer && plan.Keeps.Any(k=>k.Owner==b.Owner) && (TeamEnclosure.Tower(b.Type) || TeamEnclosure.Gate(b.Type))):p.Mapper==StairMapper?TeamEnclosure.Stair(Terrain(p.X,p.Y)):buildings.Any(b=>plan.Keeps.Any(k=>k.Owner==b.Owner) && (p.Mapper==LookoutTowerMapper?b.Type==LookoutTower:p.Mapper==SquareTowerMapper?b.Type==SquareTower:TeamEnclosure.Gate(b.Type)) && SupportDistance(b.X,b.Y,p.X,p.Y)<=3)),
             capacity=LayerSlots(plan,buildings,tier==1?1:2).Select(p=>new{p.Purpose,p.X,p.Y,p.Size,observed=LayerCapacityObserved(p,buildings)}).ToArray(),sites=plan.Sites.Select(p=>new[]{p.Mapper,p.X,p.Y,p.EndX,p.EndY}).ToArray()});
     }
+    private static bool IsTowerGarrisonShooter(Soldier u) {
+        return u.Type==Crossbowman || u.Type==Archer || u.Type==Bow;
+    }
+    private static bool IsEarlyTowerArcher(Soldier u) {
+        return u.Type==Archer || u.Type==Bow;
+    }
     private bool LayerStaff(int tick,List<Soldier> troops,List<Soldier> foes,List<Building> sites) {
-        if(frontierName==null || peaceActive || activeOrder!=null || drawing!=null || tick<nextLayerStaff || foes.Any(u=>u.Distance(home.X,home.Y)<65) || allyDefenses.Values.Any(a=>a.Helping))return false;
+        if(frontierName==null || peaceActive || activeOrder!=null || drawing!=null || tick<nextLayerStaff ||
+            home==null || foes.Any(u=>u.Distance(home.X,home.Y)<65) ||
+            allyDefenses!=null && allyDefenses.Values.Any(a=>a.Helping))return false;
+        var read=castleTerrain ?? layerTerrain ?? Terrain;
         var towers=sites.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) && CastleHasStairs(b)).ToList();
-        var posted=new HashSet<uint>(troops.Where(u=>towers.Any(b=>Terrain(u.X,u.Y).structure_layer==b.Id)).Select(u=>u.Serial));
-        var free=troops.Where(u=>u.Owner==seat && (u.Type==Crossbowman || u.Type==Bow) && !posted.Contains(u.Serial) &&
-            !frontierHomeGuard.Contains(u.Serial) && !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) && !FrontierSupportReserved(u) && !frontierColumn.Contains(u.Serial) && !castlePosting.Contains(u.Serial))
-            .OrderBy(u=>u.Type==Crossbowman?0:1).ThenBy(u=>u.Serial).ToList();
+        if(towers.Count==0)return false;
+        var posted=new HashSet<uint>(troops.Where(u=>towers.Any(b=>read(u.X,u.Y).structure_layer==b.Id)).Select(u=>u.Serial));
+        Func<Soldier,bool> unreserved=u=>u.Owner==seat && IsTowerGarrisonShooter(u) && !posted.Contains(u.Serial) &&
+            (reliefParty==null || !reliefParty.Contains(u.Serial)) &&
+            (reliefHomeGuard==null || !reliefHomeGuard.Contains(u.Serial)) &&
+            !FrontierSupportReserved(u) &&
+            (frontierColumn==null || !frontierColumn.Contains(u.Serial)) &&
+            (castlePosting==null || !castlePosting.Contains(u.Serial)) &&
+            (castleFlank==null || !castleFlank.Contains(u.Serial)) &&
+            !ClearancePartyReserved(u);
+        var free=troops.Where(u=>unreserved(u) && (frontierHomeGuard==null || !frontierHomeGuard.Contains(u.Serial)))
+            .OrderBy(u=>u.Type==Crossbowman?0:u.Type==Archer?1:2).ThenBy(u=>u.Serial).ToList();
+        // Immediately after war bell (or when climbable towers stand completely empty),
+        // also allow recruiting surplus keep-guard ARCHER (12g)/ARAB_BOW/XBOWMAN while keeping >= 2 at the keep.
+        var guardShooters=troops.Where(u=>unreserved(u) && frontierHomeGuard!=null && frontierHomeGuard.Contains(u.Serial))
+            .OrderBy(u=>u.Type==Crossbowman?0:u.Type==Archer?1:2).ThenBy(u=>u.Serial).ToList();
+        var guardSurplus=guardShooters.Count>2 ? guardShooters.Take(guardShooters.Count-2).ToList() : new List<Soldier>();
+        var allReady=free.Concat(guardSurplus)
+            .OrderBy(u=>u.Type==Crossbowman?0:u.Type==Archer?1:2).ThenBy(u=>u.Serial).ToList();
+        bool postBellRush=peaceEndTick>0 && tick>=peaceEndTick && tick-peaceEndTick<=1800;
+        int cadence=postBellRush ? 300 : 1800;
         foreach(var tower in towers.OrderBy(b=>b.Id)) {
-            var roof=troops.Where(u=>u.Owner==seat && (u.Type==Crossbowman || u.Type==Bow) && Terrain(u.X,u.Y).structure_layer==tower.Id).ToList();
-            if(roof.Count<3 && free.Count>0) {
-                Order(tick,"Castle layer garrison",free.Take(3-roof.Count),tower.X+1,tower.Y+1,new int[0]);nextLayerStaff=tick+1800;return true;
+            var roof=troops.Where(u=>u.Owner==seat && IsTowerGarrisonShooter(u) && read(u.X,u.Y).structure_layer==tower.Id).ToList();
+            int desired=tower.Type==LookoutTower ? 3 : 6;
+            int maxCap=tower.Type==LookoutTower ? 5 : 18;
+            var pool=roof.Count<3 ? allReady : free;
+            if(roof.Count<desired && pool.Count>0) {
+                var squad=pool.Take(desired-roof.Count).ToList();
+                if(frontierHomeGuard!=null)foreach(var u in squad)frontierHomeGuard.Remove(u.Serial);
+                Order(tick,"Castle layer garrison",squad,tower.X+1,tower.Y+1,new int[0]);
+                nextLayerStaff=tick+(roof.Count==0 ? Math.Min(cadence,600) : cadence);
+                return true;
             }
-            // Replace one temporary archer at a time; at least three actual
-            // occupants remain before making space for an incoming crossbow.
-            if(roof.Count>=3 && roof.Count(u=>u.Type==Crossbowman)<3 && free.Any(u=>u.Type==Crossbowman)) {
-                if(roof.Count>=(tower.Type==LookoutTower?5:18) && roof.Count>3 && roof.Any(u=>u.Type==Bow))Order(tick,"Castle layer upgrade reserve",roof.Where(u=>u.Type==Bow).Take(1),home.X+3,home.Y+3,new int[0]);
-                else Order(tick,"Castle layer upgrade",free.Where(u=>u.Type==Crossbowman).Take(1),tower.X+1,tower.Y+1,new int[0]);
-                nextLayerStaff=tick+1800;return true;
+            // Progressively rotate early ARCHER (12g) / ARAB_BOW to XBOWMAN (20g) one shooter at a time,
+            // always keeping at least three actual occupants on the tower roof.
+            var freeXbows=allReady.Where(u=>u.Type==Crossbowman).ToList();
+            if(roof.Count>=3 && roof.Count(u=>u.Type==Crossbowman)<desired && freeXbows.Count>0 && roof.Any(IsEarlyTowerArcher)) {
+                if(roof.Count>=maxCap && roof.Count>3) {
+                    Order(tick,"Castle layer upgrade reserve",roof.Where(IsEarlyTowerArcher).OrderBy(u=>u.Type==Bow?0:1).ThenBy(u=>u.Serial).Take(1),home.X+3,home.Y+3,new int[0]);
+                } else {
+                    var upgrade=freeXbows.Take(1).ToList();
+                    if(frontierHomeGuard!=null)foreach(var u in upgrade)frontierHomeGuard.Remove(u.Serial);
+                    Order(tick,"Castle layer upgrade",upgrade,tower.X+1,tower.Y+1,new int[0]);
+                }
+                nextLayerStaff=tick+cadence;
+                return true;
+            }
+            if(roof.Count>desired && roof.Count(u=>u.Type==Crossbowman)>=3 && roof.Any(IsEarlyTowerArcher)) {
+                Order(tick,"Castle layer upgrade reserve",roof.Where(IsEarlyTowerArcher).OrderBy(u=>u.Type==Bow?0:1).ThenBy(u=>u.Serial).Take(1),home.X+3,home.Y+3,new int[0]);
+                nextLayerStaff=tick+cadence;
+                return true;
             }
         }
         return false;
@@ -718,10 +814,11 @@ public sealed unsafe partial class Captain {
     private int LayerWidthBudget(List<Building> buildings) {
         var cells=new HashSet<int>();
         foreach(var plan in previousPerimeters.Concat(new[]{shared}))foreach(var wall in plan.Sites.Where(p=>p.Mapper==WallMapper && !p.TowerAccess)) {
-            int ox=Math.Sign(wall.X-home.X-3),oy=Math.Sign(wall.Y-home.Y-3);
+            // Inward wall thickening: preserve zero-gap flush moat alignment on the outer wall face.
+            int ix=-Math.Sign(wall.X-home.X-3),iy=-Math.Sign(wall.Y-home.Y-3);
             bool vertical=plan.Sites.Any(p=>p.Mapper==WallMapper && p.X==wall.X && p.Y==wall.Y+1);
-            if(vertical)oy=0;else ox=0;
-            for(int depth=1;depth<5;depth++) {int x=wall.X+depth*ox,y=wall.Y+depth*oy;if(!OwnWall(Terrain(x,y),seat) && WallCourseClear(x,y,buildings))cells.Add(x*800+y);}
+            if(vertical)iy=0;else ix=0;
+            for(int depth=1;depth<3;depth++) {int x=wall.X+depth*ix,y=wall.Y+depth*iy;if(!OwnWall(Terrain(x,y),seat) && WallCourseClear(x,y,buildings))cells.Add(x*800+y);}
         }
         return (cells.Count+1)/2;
     }

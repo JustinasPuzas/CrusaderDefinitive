@@ -21,7 +21,7 @@ public sealed unsafe partial class Captain
 
     private sealed class SettlementRequest
     {
-        public int X, Y, Expires, RawStatus, GoldCost;
+        public int X, Y, Mapper, Expires, RawStatus, GoldCost;
         public string Name, ServiceName;
         public bool InitialRecruit, CopperOrchard, CopperInn, StoneHaul, StockpileExpansion, FertileFarm, WoodcutterSite, FearSite, ReligionSite;
         public HashSet<uint> Existing;
@@ -103,6 +103,9 @@ public sealed unsafe partial class Captain
                 }
                 if (request.ReligionSite || IsReligionStructure(type))
                     RecordReligionSiteRefusal(request.X, request.Y, hud->game_time);
+                var clearanceFoes = observedAllEnemyUnits ?? observedEnemyTroops;
+                if (HasEnemyNearBuildProblemBand(request.X, request.Y, request.Mapper, clearanceFoes, type))
+                    ReportBuildSiteProblemBuild(tick, request.X, request.Y, request.Mapper, type);
                 EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +
                     (request.AcceptsRawFailure ? " after raw status " + request.RawStatus : "") +
                     ((request.FertileFarm || IsFertileFarm(type)) && IsFarmSiteBlacklisted(type, request.X, request.Y)
@@ -196,6 +199,11 @@ public sealed unsafe partial class Captain
             EstateBuildMiss(plan,tick,hud,"native mapper unavailable");
             return false;
         }
+        var clearanceFoes = observedAllEnemyUnits ?? observedEnemyTroops;
+        if (IsBuildSiteContestedByClearance(tick, x, y, (int)plan.Building.Mapper, plan.Type, clearanceFoes)) {
+            EstateBuildMiss(plan,tick,hud,"contested build zone; awaiting clearance FSM");
+            return false;
+        }
 
         var existing = new HashSet<uint>(own.Where(b => b.Type == plan.Type).Select(b => b.Serial));
         int status = playerOrders.RequestBuild(plan.Building, x, y);
@@ -218,7 +226,7 @@ public sealed unsafe partial class Captain
             return true;
         }
         settlementRequests[plan.Type] = new SettlementRequest {
-            X = x, Y = y, Expires = hud->game_time + SettlementOrderWindow, Existing = existing,
+            X = x, Y = y, Mapper = (int)plan.Building.Mapper, Expires = hud->game_time + SettlementOrderWindow, Existing = existing,
             Name = plan.Name, ServiceName = plan.Building.Name,
             InitialRecruit = initialRecruit, CopperOrchard = copperOrchard, CopperInn = copperInn, StoneHaul = stoneHaul,
             StockpileExpansion = stockpileExpansion, FertileFarm = fertileFarm, WoodcutterSite = woodcutterSite,

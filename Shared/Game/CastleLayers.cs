@@ -5,7 +5,540 @@ using E=EngineInterface;
 namespace Crusader.Game {
 public sealed partial class TeamEnclosure {
     public sealed class CapacitySite { public string Purpose; public int X,Y,Size; }
+    public sealed class Ring1BlueprintInfo {
+        public CapacitySite ReservedStockpile2;
+        public readonly List<CapacitySite> CorePads = new List<CapacitySite>();
+        public readonly HashSet<int> CorePadTiles = new HashSet<int>();
+        public readonly HashSet<int> Stockpile2Tiles = new HashSet<int>();
+        public readonly HashSet<int> OutwardBeltReserve = new HashSet<int>();
+        public readonly HashSet<int> FlushMoatBelt = new HashSet<int>();
+        public readonly HashSet<int> GateApronTiles = new HashSet<int>();
+        public readonly HashSet<int> StairAisleTiles = new HashSet<int>();
+        public int BaseWallTiles;
+        public int BaseWallStone;
+        public int PriorityTowerStone;
+        public int PriorityLookouts;
+        public int PrioritySquares;
+        public int VerifiedStairs;
+        public int VerifiedRoofsP1;
+        public int CourtyardSeedX = -1, CourtyardSeedY = -1;
+    }
+    public Ring1BlueprintInfo Ring1Info { get; private set; }
     public bool ContainsInterior(int x,int y,int margin=1) {return x>=boundary.L+margin && x<=boundary.R-margin && y>=boundary.T+margin && y<=boundary.B-margin;}
+
+    private static bool Ring1PadClear(Survey survey, int ox, int oy, int size, HashSet<int> forbid, List<Building> keeps, int mapSize) {
+        for(int dx=0;dx<size;dx++)for(int dy=0;dy<size;dy++) {
+            int px=ox+dx,py=oy+dy;
+            if(!GameWorld.ContainsCoordinate(px,py) || !WithinWallRadiusCap(px,py,keeps,mapSize))return false;
+            int k=Key(px,py);
+            if(forbid.Contains(k) || !survey.Open(px,py))return false;
+        }
+        return true;
+    }
+    private static void MarkBox(HashSet<int> set, int ox, int oy, int size, int margin) {
+        for(int dx=-margin;dx<size+margin;dx++)for(int dy=-margin;dy<size+margin;dy++) {
+            int px=ox+dx,py=oy+dy;
+            if(GameWorld.ContainsCoordinate(px,py))set.Add(Key(px,py));
+        }
+    }
+    private static bool FindSpiralPad(Survey survey, int cx, int cy, int size, HashSet<int> forbid, int minR, int maxR,
+        List<Building> keeps, int mapSize, out int foundX, out int foundY) {
+        foundX=foundY=0;
+        for(int r=minR;r<=maxR;r++) {
+            for(int dx=-r;dx<=r;dx++) {
+                int stepY=Math.Abs(dx)<r ? 2*r : 1;
+                for(int dy=-r;dy<=r;dy+=stepY) {
+                    int px=cx+dx,py=cy+dy;
+                    if(Ring1PadClear(survey,px,py,size,forbid,keeps,mapSize)) {foundX=px;foundY=py;return true;}
+                    if(stepY==0)break;
+                }
+            }
+        }
+        return false;
+    }
+    private static bool FindContiguousStockpile2(Survey survey, IList<Building> buildings, Building keep,
+        int sp1X, int sp1Y, int sp1W, int sp1H, HashSet<int> spForbid, List<Building> keeps, int mapSize,
+        out int sp2X, out int sp2Y) {
+        sp2X=sp2Y=0;
+        var ownPiles=buildings.Where(b=>b.Owner==keep.Owner && b.Type==CastleServicePolicy.StockpileType).ToList();
+        if(ownPiles.Count>0) {
+            var cands=CastleServicePolicy.StockpileExpansionCandidates(ownPiles,survey.Tile,
+                (px,py)=>spForbid.Contains(Key(px,py)),
+                (px,py)=>WithinWallRadiusCap(px,py,keeps,mapSize));
+            foreach(var c in cands) {
+                int ox=c.X-3,oy=c.Y-3;
+                if(Ring1PadClear(survey,ox,oy,6,spForbid,keeps,mapSize)) {sp2X=ox;sp2Y=oy;return true;}
+            }
+        }
+        int[] shifts={0,1,-1,2,-2,3,-3};
+        var fallbackCands=new List<int[]>();
+        for(int face=0;face<4;face++) {
+            foreach(int off in shifts) {
+                int ox=face==0 ? sp1X+sp1W : face==1 ? sp1X-6 : sp1X+off;
+                int oy=face==2 ? sp1Y+sp1H : face==3 ? sp1Y-6 : sp1Y+off;
+                if(Ring1PadClear(survey,ox,oy,6,spForbid,keeps,mapSize))
+                    fallbackCands.Add(new[]{ox,oy,Distance(ox+3,oy+3,keep.X+4,keep.Y+4)});
+            }
+        }
+        if(fallbackCands.Count>0) {
+            fallbackCands.Sort((a,b)=>{
+                int cmp=a[2].CompareTo(b[2]);
+                if(cmp!=0)return cmp;
+                cmp=a[0].CompareTo(b[0]);
+                return cmp!=0 ? cmp : a[1].CompareTo(b[1]);
+            });
+            sp2X=fallbackCands[0][0]; sp2Y=fallbackCands[0][1];
+            return true;
+        }
+        return FindSpiralPad(survey,sp1X,sp1Y,6,spForbid,6,12,keeps,mapSize,out sp2X,out sp2Y);
+    }
+    private static void ProjectingTowerFootprintBounds(int mapper, out int lo, out int hi) {
+        if(mapper==113 || mapper==114) {lo=-3;hi=2;}
+        else {lo=-1;hi=1;}
+    }
+    private static void ComputeProjectingTowerCursor(int wx, int wy, int nx, int ny, int mapper, out int cx, out int cy) {
+        if(mapper==110) {
+            cx=wx+nx; cy=wy+ny;
+        } else {
+            cx=wx+(nx<0 ? 1 : 0);
+            cy=wy+(ny<0 ? 1 : 0);
+        }
+    }
+    private static bool TryPlaceRing1VerifiedStair(TeamEnclosure plan, Site post, Bounds box, Survey survey,
+        int nx, int ny, HashSet<int> forbidden, HashSet<int> ownTowerFootprint, out Site accessWall, out Site stair,
+        out int footX, out int footY, out HashSet<int> stairReserve, out HashSet<int> stairMasonry) {
+        accessWall=null; stair=null; footX=footY=0;
+        stairReserve=null; stairMasonry=null;
+        int inDx=-nx,inDy=-ny;
+        int edge=post.Mapper==113 ? ((inDx<0 || inDy<0) ? 4 : 3) : 2;
+        int wlX=post.X+inDx*edge,wlY=post.Y+inDy*edge;
+        if(wlX<=box.L || wlX>=box.R || wlY<=box.T || wlY>=box.B)return false;
+        int wlk=Key(wlX,wlY);
+        if(forbidden.Contains(wlk) || !survey.Open(wlX,wlY))return false;
+        int[][] dirs={ new[]{inDx,inDy}, new[]{-inDy,inDx}, new[]{inDy,-inDx} };
+        for(int d=0;d<dirs.Length;d++) {
+            int sdx=dirs[d][0],sdy=dirs[d][1];
+            var reserve=new HashSet<int>{wlk};
+            var masonry=new HashSet<int>{wlk};
+            bool ok=true;
+            for(int step=1;step<=7 && ok;step++) {
+                int sx=wlX+sdx*step,sy=wlY+sdy*step;
+                if(sx<=box.L || sx>=box.R || sy<=box.T || sy>=box.B) {ok=false;break;}
+                int sk=Key(sx,sy);
+                if(forbidden.Contains(sk) || !survey.Open(sx,sy)) {ok=false;break;}
+                if(step<=6)masonry.Add(sk);
+                // Reserve 3-tile stair aisle around steps 2..7 and clear 3x3 ground landing at step 7.
+                for(int rx=-1;rx<=1 && ok;rx++)for(int ry=-1;ry<=1;ry++) {
+                    int ax=sx+rx,ay=sy+ry;
+                    if(!GameWorld.ContainsCoordinate(ax,ay)) {ok=false;break;}
+                    int ak=Key(ax,ay);
+                    if(step==7) {
+                        if(ax<=box.L || ax>=box.R || ay<=box.T || ay>=box.B || forbidden.Contains(ak)) {ok=false;break;}
+                        var at=survey.Tile(ax,ay);
+                        if(at.path_connection_layer<=0 || at.structure_layer!=0 || Wall(at) || NaturalBarrier(at) ||
+                            (at.logic_layer&(PlannedMoatFlag|WetMoatFlag))!=0) {ok=false;break;}
+                    } else if(step>=2 && forbidden.Contains(ak) && (ownTowerFootprint==null || !ownTowerFootprint.Contains(ak))) {
+                        ok=false;break;
+                    }
+                    if(ownTowerFootprint==null || !ownTowerFootprint.Contains(ak))reserve.Add(ak);
+                }
+            }
+            if(!ok)continue;
+            accessWall=new Site{X=wlX,Y=wlY,Mapper=25,TowerAccess=true,ForTower=post};
+            stair=new Site{X=wlX+sdx,Y=wlY+sdy,EndX=wlX+6*sdx,EndY=wlY+6*sdy,Mapper=27,ForTower=post};
+            footX=wlX+7*sdx; footY=wlY+7*sdy;
+            stairReserve=reserve; stairMasonry=masonry;
+            return true;
+        }
+        return false;
+    }
+    private static HashSet<int> ComputeRing1CourtyardComponent(Bounds box, Survey survey, Building keep,
+        HashSet<int> solidObstacles, out int seedX, out int seedY) {
+        seedX=-1; seedY=-1;
+        var seeds=new List<int>();
+        for(int dx=-1;dx<=8;dx++)for(int dy=-1;dy<=8;dy++) {
+            if(dx>=0 && dx<=7 && dy>=0 && dy<=7)continue;
+            if((dx==-1 || dx==8) && (dy==-1 || dy==8))continue;
+            int px=keep.X+dx,py=keep.Y+dy;
+            if(px<=box.L || px>=box.R || py<=box.T || py>=box.B)continue;
+            int k=Key(px,py);
+            if(solidObstacles.Contains(k))continue;
+            var t=survey.Tile(px,py);
+            if(t.path_connection_layer>0 && !Wall(t) && !NaturalBarrier(t) &&
+                (t.logic_layer&(PlannedMoatFlag|WetMoatFlag))==0 &&
+                (t.structure_layer==0 || t.structure_layer==keep.Id || t.height_layer==t.default_height_layer))
+                seeds.Add(k);
+        }
+        var best=new HashSet<int>();
+        var examined=new HashSet<int>();
+        foreach(int start in seeds) {
+            if(examined.Contains(start))continue;
+            var comp=new HashSet<int>{start};
+            var q=new Queue<int>(); q.Enqueue(start);
+            while(q.Count>0 && comp.Count<25000) {
+                int cell=q.Dequeue(),cx=cell/Width,cy=cell%Width;
+                var cur=survey.Tile(cx,cy);
+                foreach(int step in Neighbours) {
+                    int next=cell+step,nx=next/Width,ny=next%Width;
+                    if(Math.Abs(nx-cx)+Math.Abs(ny-cy)!=1 || nx<=box.L || nx>=box.R || ny<=box.T || ny>=box.B)continue;
+                    if(comp.Contains(next) || solidObstacles.Contains(next))continue;
+                    var to=survey.Tile(nx,ny);
+                    if(to.path_connection_layer<=0 || Wall(to) || NaturalBarrier(to) ||
+                        (to.logic_layer&(PlannedMoatFlag|WetMoatFlag))!=0)continue;
+                    if(to.structure_layer!=0 && to.height_layer!=to.default_height_layer)continue;
+                    if(!StepLinked(cx,cy,nx,ny,cur,to))continue;
+                    comp.Add(next); q.Enqueue(next);
+                }
+            }
+            examined.UnionWith(comp);
+            if(comp.Count>best.Count) {best=comp; seedX=start/Width; seedY=start%Width;}
+        }
+        return best;
+    }
+    private static bool VerifyTowerStairReachesCourtyardP1(Site post, Site accessWall, Site stair, HashSet<int> p1Component) {
+        if(post==null || accessWall==null || stair==null || p1Component==null || p1Component.Count==0)return false;
+        int sdx=Math.Sign(stair.EndX-stair.X),sdy=Math.Sign(stair.EndY-stair.Y);
+        int len=Math.Max(Math.Abs(stair.EndX-stair.X),Math.Abs(stair.EndY-stair.Y));
+        if(len!=5 || Math.Abs(sdx)+Math.Abs(sdy)!=1)return false;
+        // High-wall landing must directly abut the tower footprint and the stair top.
+        int lo,hi; ProjectingTowerFootprintBounds(post.Mapper,out lo,out hi);
+        bool touchesTower=false;
+        foreach(int step in Neighbours) {
+            int tx=accessWall.X+(Math.Abs(step)==Width ? Math.Sign(step) : 0);
+            int ty=accessWall.Y+(Math.Abs(step)==Width ? 0 : step);
+            if(tx>=post.X+lo && tx<=post.X+hi && ty>=post.Y+lo && ty<=post.Y+hi) {touchesTower=true;break;}
+        }
+        if(!touchesTower)return false;
+        if(Math.Abs(stair.X-accessWall.X)+Math.Abs(stair.Y-accessWall.Y)!=1)return false;
+        // Ground landing immediately past stair bottom (EndX+sdx, EndY+sdy) must belong to Keep courtyard P1.
+        int footX=stair.EndX+sdx,footY=stair.EndY+sdy;
+        return GameWorld.ContainsCoordinate(footX,footY) && p1Component.Contains(Key(footX,footY));
+    }
+
+    // Phase 1 Minimal Ring 1 T0 Blueprint:
+    //   - Locks Keep (8x8) + SP1 + contiguous Stockpile #2 (6x6) + 5 core pads with 3-tile aisles.
+    //   - Minimal tight Ring 1 curtain (<= 85 stone base C1, <= 95 stone priority gates + 2 Lookouts + 1 Square + stairs).
+    //   - Priority +2 projecting towers with verified TeamEnclosure:502-520 stairs (25 + 6t 27 + 3x3 landing + 3t aisle)
+    //     and final-layout courtyard BFS confirming roof == P1.
+    //   - Zero-gap flush outward belt reserve (d = 1..3 immediately outside outer wall/tower face; 0 dry bank).
+    public static TeamEnclosure PlanRing1(List<Building> keeps, Building enemy, IList<Building> buildings,
+        Func<int,int,E.LogicDebugInfo> read, int mapSize = 800) {
+        if(keeps==null || keeps.Count==0 || enemy==null || buildings==null || read==null)return null;
+        var keep=keeps[0];
+        var survey=new Survey(read,buildings,keeps);
+        var info=new Ring1BlueprintInfo();
+        var padForbid=new HashSet<int>();
+        // Keep (8x8) with 3-tile perimeter aisle.
+        MarkBox(padForbid,keep.X,keep.Y,8,3);
+        MarkBox(info.CorePadTiles,keep.X,keep.Y,8,0);
+
+        // Locate existing SP1 or reserve a spiral 6x6 SP1, then lock contiguous 6x6 SP2.
+        var ownPiles=buildings.Where(b=>b.Owner==keep.Owner && b.Type==CastleServicePolicy.StockpileType &&
+            Distance(b.X,b.Y,keep.X,keep.Y)<=24).ToList();
+        int sp1X,sp1Y,sp1W=6,sp1H=6;
+        if(ownPiles.Count>0) {
+            sp1X=ownPiles.Min(b=>b.X); sp1Y=ownPiles.Min(b=>b.Y);
+            sp1W=Math.Max(6,ownPiles.Max(b=>b.X)-sp1X+2);
+            sp1H=Math.Max(6,ownPiles.Max(b=>b.Y)-sp1Y+2);
+        } else {
+            if(!FindSpiralPad(survey,keep.X+4,keep.Y+4,6,padForbid,8,18,keeps,mapSize,out sp1X,out sp1Y)) {
+                sp1X=keep.X+11; sp1Y=keep.Y;
+            }
+        }
+        var spForbid=new HashSet<int>();
+        MarkBox(spForbid,keep.X,keep.Y,8,3);
+        MarkBox(spForbid,sp1X,sp1Y,Math.Max(sp1W,sp1H),0);
+        int sp2X,sp2Y;
+        bool hasSp2=FindContiguousStockpile2(survey,buildings,keep,sp1X,sp1Y,sp1W,sp1H,spForbid,keeps,mapSize,out sp2X,out sp2Y);
+        MarkBox(padForbid,sp1X,sp1Y,Math.Max(sp1W,sp1H),3);
+        MarkBox(info.CorePadTiles,sp1X,sp1Y,Math.Max(sp1W,sp1H),0);
+        if(hasSp2) {
+            MarkBox(padForbid,sp2X,sp2Y,6,3);
+            MarkBox(info.Stockpile2Tiles,sp2X,sp2Y,6,0);
+            MarkBox(info.CorePadTiles,sp2X,sp2Y,6,0);
+            info.ReservedStockpile2=new CapacitySite{Purpose="stockpile",X=sp2X+3,Y=sp2Y+3,Size=6};
+        }
+
+        // Lock 5 core service pads with 3-tile internal circulation aisles.
+        string[] coreNames={"granary","market","barracks","armoury","engineers"};
+        int[] coreStructTypes={19,26,9,11,24};
+        int[] coreSizes={5,5,6,6,6};
+        for(int i=0;i<coreNames.Length;i++) {
+            var existing=buildings.FirstOrDefault(b=>b.Owner==keep.Owner && b.Type==coreStructTypes[i] &&
+                Distance(b.X,b.Y,keep.X,keep.Y)<=24);
+            int px,py,sz=coreSizes[i];
+            if(existing!=null) {
+                px=existing.X; py=existing.Y;
+                info.CorePads.Add(new CapacitySite{Purpose=coreNames[i],X=px+sz/2,Y=py+sz/2,Size=sz});
+                MarkBox(padForbid,px,py,sz,3);
+                MarkBox(info.CorePadTiles,px,py,sz,0);
+            } else if(FindSpiralPad(survey,keep.X+3,keep.Y+3,sz,padForbid,8,26,keeps,mapSize,out px,out py)) {
+                info.CorePads.Add(new CapacitySite{Purpose=coreNames[i],X=px+sz/2,Y=py+sz/2,Size=sz});
+                MarkBox(padForbid,px,py,sz,3);
+                MarkBox(info.CorePadTiles,px,py,sz,0);
+            }
+        }
+
+        // Tight Ring 1 bounding box around core pads (+7/+8 margin for 6-tile stairs + 3x3 landings).
+        int coreMinX=keep.X,coreMaxX=keep.X+7,coreMinY=keep.Y,coreMaxY=keep.Y+7;
+        foreach(int cell in info.CorePadTiles) {
+            int cx=cell/Width,cy=cell%Width;
+            if(cx<coreMinX)coreMinX=cx; if(cx>coreMaxX)coreMaxX=cx;
+            if(cy<coreMinY)coreMinY=cy; if(cy>coreMaxY)coreMaxY=cy;
+        }
+        int padMargin=7;
+        var box=new Bounds{
+            L=Math.Max(5,coreMinX-padMargin), R=Math.Min(Width-6,coreMaxX+padMargin),
+            T=Math.Max(5,coreMinY-padMargin), B=Math.Min(Width-6,coreMaxY+padMargin)
+        };
+        if(mapSize>0 && mapSize<=400) {
+            box.L=Math.Max(box.L,keep.X-WallRadiusCap400);
+            box.R=Math.Min(box.R,keep.X+WallRadiusCap400);
+            box.T=Math.Max(box.T,keep.Y-WallRadiusCap400);
+            box.B=Math.Min(box.B,keep.Y+WallRadiusCap400);
+        }
+        // Clear any unbuildable non-barrier edge tile with bounded expansion.
+        var minBox=box;
+        for(;;) {
+            if(box.L<5 || box.T<5 || box.R>=Width-5 || box.B>=Width-5 ||
+                minBox.L-box.L>12 || box.R-minBox.R>12 || minBox.T-box.T>12 || box.B-minBox.B>12)return null;
+            if(mapSize>0 && mapSize<=400 && (!WithinWallRadiusCap(box.L,box.T,keeps,mapSize) ||
+                !WithinWallRadiusCap(box.R,box.B,keeps,mapSize)))return null;
+            bool west=box.ClearSide(survey,0,box.L),east=box.ClearSide(survey,1,box.R);
+            bool north=box.ClearSide(survey,2,box.T),south=box.ClearSide(survey,3,box.B);
+            if(west && east && north && south)break;
+            if(!west)box.L--; if(!east)box.R++; if(!north)box.T--; if(!south)box.B++;
+        }
+        // Snap any side onto a nearby NaturalBarrierEx edge if it strictly reduces paid wall tiles.
+        for(int side=0;side<4;side++) {
+            var bestBox=box; int bestCost=Cost(box,survey);
+            for(int shift=1;shift<=6;shift++) {
+                var cand=box;
+                if(side==0)cand.L-=shift; else if(side==1)cand.R+=shift; else if(side==2)cand.T-=shift; else cand.B+=shift;
+                if(cand.L<5 || cand.T<5 || cand.R>=Width-5 || cand.B>=Width-5)break;
+                if(mapSize>0 && mapSize<=400 && (!WithinWallRadiusCap(cand.L,cand.T,keeps,mapSize) ||
+                    !WithinWallRadiusCap(cand.R,cand.B,keeps,mapSize)))break;
+                int c=Cost(cand,survey);
+                if(c<bestCost) {bestBox=cand;bestCost=c;}
+            }
+            box=bestBox;
+        }
+        if(buildings.Any(k=>k.Type>=40 && k.Type<=44 && !survey.Owners.Contains(k.Owner) &&
+            k.X>=box.L-5 && k.X<=box.R+5 && k.Y>=box.T-5 && k.Y<=box.B+5))return null;
+
+        var plan=new TeamEnclosure(keeps);
+        plan.boundary=box;
+        var line=box.Outline().ToArray();
+
+        // Place 2 Ring 1 gates: enemy-facing primary gate + opposite/economy worker gate.
+        var gateCands=new List<int>();
+        foreach(int p in line) {
+            int gx=p/Width,gy=p%Width;
+            if(!GateSiteValid(box,survey,gx,gy,true))continue;
+            int nx=gx==box.L?-1:gx==box.R?1:0,ny=gy==box.T?-1:gy==box.B?1:0;
+            int px=-ny,py=nx;
+            bool hitsCore=false;
+            for(int fwd=-5;fwd<=10 && !hitsCore;fwd++)for(int lat=-2;lat<=2;lat++) {
+                int ax=gx+nx*fwd+px*lat,ay=gy+ny*fwd+py*lat;
+                if(GameWorld.ContainsCoordinate(ax,ay) && info.CorePadTiles.Contains(Key(ax,ay))) {hitsCore=true;break;}
+            }
+            if(!hitsCore)gateCands.Add(p);
+        }
+        int ecoX=keep.X-(enemy.X-keep.X),ecoY=keep.Y-(enemy.Y-keep.Y);
+        int[][] gateTargets={ new[]{enemy.X,enemy.Y}, new[]{ecoX,ecoY} };
+        var placedGates=new List<Site>();
+        for(int gIdx=0;gIdx<gateTargets.Length;gIdx++) {
+            int tx=gateTargets[gIdx][0],ty=gateTargets[gIdx][1];
+            int firstSide=placedGates.Count>0 ? GateSide(box,placedGates[0].X,placedGates[0].Y) : -1;
+            var ordered=gateCands.Where(p=>{
+                int gx=p/Width,gy=p%Width;
+                if(placedGates.Any(g=>Distance(gx,gy,g.X,g.Y)<12))return false;
+                return gIdx==0 || GateSide(box,gx,gy)!=firstSide;
+            }).OrderBy(p=>Distance(p/Width,p%Width,tx,ty))
+              .ThenBy(p=>p/Width).ThenBy(p=>p%Width).ToList();
+            if(ordered.Count==0 && gIdx==1) {
+                ordered=gateCands.Where(p=>placedGates.All(g=>Distance(p/Width,p%Width,g.X,g.Y)>=12))
+                    .OrderByDescending(p=>Distance(p/Width,p%Width,enemy.X,enemy.Y))
+                    .ThenBy(p=>p/Width).ThenBy(p=>p%Width).ToList();
+            }
+            var disconnected=new HashSet<int>();
+            foreach(int p in ordered) {
+                int gx=p/Width,gy=p%Width;
+                int nx=gx==box.L?-1:gx==box.R?1:0,ny=gy==box.T?-1:gy==box.B?1:0;
+                int inside=Key(gx-3*nx,gy-3*ny);
+                if(disconnected.Contains(inside))continue;
+                var savedRes=new HashSet<int>(plan.reserved);
+                if(!plan.Approaches(box,survey,inside,disconnected,true)) {
+                    plan.reserved.Clear(); plan.reserved.UnionWith(savedRes);
+                    continue;
+                }
+                var gs=new Site{X=gx,Y=gy,Mapper=nx!=0?145:144};
+                plan.Sites.Add(gs);
+                placedGates.Add(gs);
+                int px=-ny,py=nx;
+                // Lock 5-tile-wide gate apron (-5..+10) so no tower, stair, or flush moat blocks the gate.
+                for(int fwd=-5;fwd<=10;fwd++)for(int lat=-2;lat<=2;lat++) {
+                    int ax=gx+nx*fwd+px*lat,ay=gy+ny*fwd+py*lat;
+                    if(GameWorld.ContainsCoordinate(ax,ay)) {
+                        int ak=Key(ax,ay);
+                        info.GateApronTiles.Add(ak);
+                        plan.reserved.Add(ak);
+                    }
+                }
+                break;
+            }
+        }
+        if(placedGates.Count==0)return null;
+
+        // Place priority +2 projecting towers (1 Square 113 + 2 Lookout 110) with verified TeamEnclosure:502-520 stairs.
+        var towerAndStairForbid=new HashSet<int>(info.CorePadTiles);
+        towerAndStairForbid.UnionWith(info.GateApronTiles);
+        var wallPoints=line.Where(p=>{
+            int wx=p/Width,wy=p%Width;
+            bool onCorner=(wx==box.L || wx==box.R) && (wy==box.T || wy==box.B);
+            return !onCorner && !NaturalBarrier(survey.Tile(wx,wy));
+        }).OrderBy(p=>Distance(p/Width,p%Width,enemy.X,enemy.Y)).ThenBy(p=>p/Width).ThenBy(p=>p%Width).ToList();
+
+        var placedTowers=new List<Tuple<Site,Site,Site,HashSet<int>,HashSet<int>,HashSet<int>>>();
+        int[] wantedTowers={113,110,110};
+        for(int ti=0;ti<wantedTowers.Length;ti++) {
+            int mapper=wantedTowers[ti];
+            int lo,hi; ProjectingTowerFootprintBounds(mapper,out lo,out hi);
+            foreach(int p in wallPoints) {
+                int wx=p/Width,wy=p%Width;
+                if(placedGates.Any(g=>Distance(wx,wy,g.X,g.Y)<8))continue;
+                int nx=wx==box.L?-1:wx==box.R?1:0,ny=wy==box.T?-1:wy==box.B?1:0;
+                int cx,cy; ComputeProjectingTowerCursor(wx,wy,nx,ny,mapper,out cx,out cy);
+                if(placedTowers.Any(t=>Distance(cx,cy,t.Item1.X,t.Item1.Y)<10))continue;
+                var footprint=new HashSet<int>();
+                bool fpOk=true;
+                for(int dx=lo;dx<=hi && fpOk;dx++)for(int dy=lo;dy<=hi;dy++) {
+                    int px=cx+dx,py=cy+dy;
+                    if(!GameWorld.ContainsCoordinate(px,py) || !WithinWallRadiusCap(px,py,keeps,mapSize)) {fpOk=false;break;}
+                    int fk=Key(px,py);
+                    if(towerAndStairForbid.Contains(fk) || !survey.Open(px,py) || ResourceFootprintNear(survey.Tile,px,py,3)) {fpOk=false;break;}
+                    footprint.Add(fk);
+                }
+                if(!fpOk)continue;
+                var post=new Site{X=cx,Y=cy,Mapper=mapper};
+                var stairForbid=new HashSet<int>(towerAndStairForbid);
+                stairForbid.UnionWith(footprint);
+                Site accessWall,stair; int footX,footY;
+                HashSet<int> stairReserve,stairMasonry;
+                if(!TryPlaceRing1VerifiedStair(plan,post,box,survey,nx,ny,stairForbid,footprint,
+                    out accessWall,out stair,out footX,out footY,out stairReserve,out stairMasonry))continue;
+                placedTowers.Add(Tuple.Create(post,accessWall,stair,footprint,stairReserve,stairMasonry));
+                towerAndStairForbid.UnionWith(footprint);
+                towerAndStairForbid.UnionWith(stairReserve);
+                break;
+            }
+        }
+
+        // Build C1 curtain wall sites along box.Outline(), skipping natural barriers and gate 5x5 apertures.
+        var c1Walls=new List<Site>();
+        var gateAperture=new HashSet<int>();
+        foreach(var g in placedGates) {
+            for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++)
+                if(GameWorld.ContainsCoordinate(g.X+dx,g.Y+dy))gateAperture.Add(Key(g.X+dx,g.Y+dy));
+        }
+        foreach(int p in line) {
+            int wx=p/Width,wy=p%Width;
+            var t=survey.Tile(wx,wy);
+            if(NaturalBarrier(t)) {plan.NaturalTiles++; continue;}
+            if(survey.Friendly(t)) plan.ExistingWallTiles++;
+            if(gateAperture.Contains(p))continue;
+            c1Walls.Add(new Site{X=wx,Y=wy,Mapper=25});
+        }
+
+        // Final-layout courtyard BFS confirmation: roof == P1 for EVERY placed tower + stair!
+        for(int pass=0;pass<4;pass++) {
+            var solids=new HashSet<int>(info.CorePadTiles);
+            foreach(var w in c1Walls)solids.Add(Key(w.X,w.Y));
+            foreach(var pt in placedTowers) {solids.UnionWith(pt.Item4); solids.UnionWith(pt.Item6);}
+            int seedX,seedY;
+            var p1=ComputeRing1CourtyardComponent(box,survey,keep,solids,out seedX,out seedY);
+            info.CourtyardSeedX=seedX; info.CourtyardSeedY=seedY;
+            int badIdx=-1;
+            for(int i=placedTowers.Count-1;i>=0;i--) {
+                if(!VerifyTowerStairReachesCourtyardP1(placedTowers[i].Item1,placedTowers[i].Item2,placedTowers[i].Item3,p1)) {
+                    badIdx=i; break;
+                }
+            }
+            if(badIdx<0)break;
+            placedTowers.RemoveAt(badIdx);
+        }
+
+        // Commit verified priority towers + stairs + C1 curtain walls.
+        foreach(var pt in placedTowers) {
+            pt.Item2.ForTower=pt.Item1;
+            pt.Item3.ForTower=pt.Item1;
+            plan.Sites.Add(pt.Item1);
+            plan.Sites.Add(pt.Item2);
+            plan.Sites.Add(pt.Item3);
+            foreach(int k in pt.Item4)plan.reserved.Add(k);
+            foreach(int k in pt.Item5) {plan.reserved.Add(k); info.StairAisleTiles.Add(k);}
+        }
+        foreach(var w in c1Walls) {
+            if(!plan.Sites.Any(s=>s.X==w.X && s.Y==w.Y))
+                plan.Sites.Add(w);
+        }
+
+        // Reserve C1 walls + zero-gap flush outward belt (d = 1..3 immediately outside outer wall/tower face, 0 dry bank).
+        var flushBelt=new HashSet<int>();
+        foreach(var w in c1Walls) {
+            plan.reserved.Add(Key(w.X,w.Y));
+            int nx=w.X==box.L?-1:w.X==box.R?1:0,ny=w.Y==box.T?-1:w.Y==box.B?1:0;
+            if(Math.Abs(nx)+Math.Abs(ny)==1) {
+                int inX=w.X-nx,inY=w.Y-ny;
+                if(GameWorld.ContainsCoordinate(inX,inY) && !info.CorePadTiles.Contains(Key(inX,inY)))
+                    plan.reserved.Add(Key(inX,inY));
+                for(int d=1;d<=3;d++) {
+                    int ox=w.X+d*nx,oy=w.Y+d*ny;
+                    if(!GameWorld.ContainsCoordinate(ox,oy))continue;
+                    int ok=Key(ox,oy);
+                    if(info.GateApronTiles.Contains(ok) || NaturalBarrier(survey.Tile(ox,oy)))continue;
+                    if(placedTowers.Any(t=>t.Item4.Contains(ok)))continue;
+                    flushBelt.Add(ok);
+                    info.OutwardBeltReserve.Add(ok);
+                    plan.reserved.Add(ok);
+                }
+            }
+        }
+        foreach(var pt in placedTowers) {
+            int lo,hi; ProjectingTowerFootprintBounds(pt.Item1.Mapper,out lo,out hi);
+            for(int dx=lo-3;dx<=hi+3;dx++)for(int dy=lo-3;dy<=hi+3;dy++) {
+                if(dx>=lo && dx<=hi && dy>=lo && dy<=hi)continue;
+                int ox=pt.Item1.X+dx,oy=pt.Item1.Y+dy;
+                if(!GameWorld.ContainsCoordinate(ox,oy))continue;
+                if(ox>=box.L && ox<=box.R && oy>=box.T && oy<=box.B)continue; // exterior flush belt only
+                int ok=Key(ox,oy);
+                if(info.GateApronTiles.Contains(ok) || NaturalBarrier(survey.Tile(ox,oy)))continue;
+                if(placedTowers.Any(t=>t.Item4.Contains(ok)))continue;
+                flushBelt.Add(ok);
+                info.OutwardBeltReserve.Add(ok);
+                plan.reserved.Add(ok);
+            }
+        }
+        // Keep core pads and SP2 unblocked in plan.reserved so core buildings & SP2 can build on their locked pads.
+        plan.reserved.ExceptWith(info.CorePadTiles);
+        info.FlushMoatBelt.UnionWith(flushBelt);
+        plan.flushMoatBelt=flushBelt;
+        plan.roadReserved=new HashSet<int>(plan.reserved);
+
+        // Record exact Ring 1 stone budget & verification counters.
+        int lkCount=placedTowers.Count(t=>t.Item1.Mapper==110);
+        int sqCount=placedTowers.Count(t=>t.Item1.Mapper==113);
+        int towerCount=placedTowers.Count;
+        info.BaseWallTiles=c1Walls.Count;
+        info.BaseWallStone=(c1Walls.Count+1)/2;
+        info.PriorityLookouts=lkCount;
+        info.PrioritySquares=sqCount;
+        info.PriorityTowerStone=placedGates.Count*10 + lkCount*10 + sqCount*35 + towerCount*6 + (towerCount+1)/2;
+        info.VerifiedStairs=towerCount;
+        info.VerifiedRoofsP1=towerCount;
+        plan.Ring1Info=info;
+        return plan;
+    }
     public static TeamEnclosure Layered(List<Building> keeps,Building enemy,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,TeamEnclosure previous,int tier) {
         // Two protected tiers. Further capacity belongs to sections of tier two.
         if(tier<1 || tier>2)return null;
@@ -56,6 +589,7 @@ public sealed partial class TeamEnclosure {
             next.Sites.RemoveAll(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==27 || p.TowerAccess);
             next.Sites.AddRange(Sites.Where(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==27 || p.TowerAccess));
             foreach(var site in next.Sites)next.Reserve(site.X,site.Y,3);
+            next.PopulateFlushMoatBelt();
             if(!ValidateOuterTierPlan(next,this,buildings,read,baseline))continue;
             var newSlots=next.Capacity(buildings,read,2).Where(p=>!ContainsInterior(p.X,p.Y)).ToList();
             if(newSlots.Count>=2)return next;
@@ -492,6 +1026,7 @@ public sealed partial class TeamEnclosure {
         }
         Sites.AddRange(walls.Where(w=>!Sites.Any(p=>p.X==w.X && p.Y==w.Y && (p.Mapper==25 || GateMapper(p.Mapper)))));
         foreach(var site in Sites)Reserve(site.X,site.Y,3);
+        PopulateFlushMoatBelt();
     }
     public bool AddSurplusLookout(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,
         IEnumerable<CapacitySite> reservedCapacity=null,IEnumerable<TeamEnclosure> innerRings=null) {
@@ -560,6 +1095,13 @@ public sealed partial class TeamEnclosure {
     }
     public List<CapacitySite> Capacity(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,int tier) {
         var result=new List<CapacitySite>();
+        if(tier==1 && Ring1Info!=null && Ring1Info.CorePads.Count>0) {
+            foreach(var pad in Ring1Info.CorePads)
+                result.Add(new CapacitySite{Purpose=pad.Purpose,X=pad.X,Y=pad.Y,Size=pad.Size});
+            if(Ring1Info.ReservedStockpile2!=null)
+                result.Add(new CapacitySite{Purpose="stockpile",X=Ring1Info.ReservedStockpile2.X,Y=Ring1Info.ReservedStockpile2.Y,Size=Ring1Info.ReservedStockpile2.Size});
+            return result;
+        }
         HashSet<int> stockpileReserve=null;
         if(tier==1) {
             stockpileReserve=new HashSet<int>();
@@ -584,7 +1126,7 @@ public sealed partial class TeamEnclosure {
             bool clear=true;
             for(int dx=-3;dx<=3 && clear;dx++)for(int dy=-3;dy<=3;dy++) {
                 var t=read(x+dx,y+dy);
-                if(Reserved(x+dx,y+dy) || stockpileReserve!=null && stockpileReserve.Contains(Key(x+dx,y+dy)) || t.path_connection_layer<=0 || t.structure_layer!=0 || Wall(t) || t.town_iron>0 || t.town_stone_value>0 || t.town_oasis>0 || (t.logic_layer&(0x1000|FarmPlotFlag))!=0 || standingFarms.Count>0 && OnStandingFarmFootprint(standingFarms,x+dx,y+dy)) {clear=false;break;}
+                if(Reserved(x+dx,y+dy) || stockpileReserve!=null && stockpileReserve.Contains(Key(x+dx,y+dy)) || t.path_connection_layer<=0 || t.structure_layer!=0 || Wall(t) || t.town_iron>0 || t.town_stone_value>0 || t.town_oasis>0 || (t.logic_layer&(0x1000|FarmPlotFlag|SlopeFlag|MarshFlag|MapEdgeFlag|RockFlag|PlannedMoatFlag|WetMoatFlag))!=0 || standingFarms.Count>0 && OnStandingFarmFootprint(standingFarms,x+dx,y+dy)) {clear=false;break;}
             }
             if(clear && Keeps.All(k=>Distance(x,y,k.X+3,k.Y+3)>9))result.Add(new CapacitySite{X=x,Y=y,Size=6,Purpose=tier==1?(result.Count<core.Length?core[result.Count]:"core reserve"):"manufacturing"});
         }

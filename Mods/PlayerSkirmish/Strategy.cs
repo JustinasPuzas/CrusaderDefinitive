@@ -90,11 +90,12 @@ public sealed unsafe partial class Captain
         if(shared==null || tick<nextTowerWatch) return false;
         nextTowerWatch=tick+200;
         towerWatch.Clear();
-        var ranged=ours.Where(u=>u.Type==Archer || u.Type==Crossbowman || u.Type==Bow || u.Type==Sling)
+        var ranged=ours.Where(u=>(u.Type==Archer || u.Type==Crossbowman || u.Type==Bow || u.Type==Sling) && !ClearancePartyReserved(u))
             .OrderBy(u=>u.Distance(home.X+3,home.Y+3)).ThenBy(u=>u.Serial).ToList();
         // Four nearest shooters stay with the lord. Only the surplus can be posted.
         var relief=ranged.Skip(4).ToList();
         if(relief.Count==0) return false;
+        var read=castleTerrain ?? layerTerrain ?? Terrain;
         var posts=from tower in buildings where tower.Owner==seat && TeamEnclosure.Tower(tower.Type)
             && curtain.Any(s=>s.Mapper==LookoutTowerMapper && Math.Abs(s.X-tower.X)<=3 && Math.Abs(s.Y-tower.Y)<=3)
             let pressure=foes.Count(u=>u.Distance(tower.X+1,tower.Y+1)<=28 && u.Type!=Engineer && u.Type!=Miner1 && u.Type!=Miner2)
@@ -105,7 +106,7 @@ public sealed unsafe partial class Captain
             var squad=relief.OrderBy(u=>u.Distance(x,y)).ThenBy(u=>u.Serial)
                 .Take(post.pressure>=3?6:2).ToList();
             foreach(var u in squad) {towerWatch.Add(u.Serial);relief.Remove(u);}
-            var moving=squad.Where(u=>Terrain(u.X,u.Y).structure_layer!=post.tower.Id).ToList();
+            var moving=squad.Where(u=>read(u.X,u.Y).structure_layer!=post.tower.Id).ToList();
             if(!sent && moving.Count>0) {
                 Order(tick,post.pressure>=3?"Reinforce threatened tower":"Post tower watch",moving,x,y,new int[0]);
                 sent=true;
@@ -134,16 +135,18 @@ public sealed unsafe partial class Captain
             ours=ours.Where(u=>!castleFlank.Contains(u.Serial) && !castlePosting.Contains(u.Serial) && !(CastleShooter(u) && CastleOnTower(u,firingTowers))).ToList();
         }
         var keeps = AlliedKeeps(buildings,hud);
-        var mobile=frontierName==null ? ours : ours.Where(u=>!frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !GateApproachReserved(u)).ToList();
+        var mobile=frontierName==null ? ours : ours.Where(u=>!frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !GateApproachReserved(u) && !ClearancePartyReserved(u)).ToList();
         if(TeamRelief(tick,mobile,foes,keeps)) return;
         if(reliefParty.Count>0) ours=ours.Where(u=>!reliefParty.Contains(u.Serial)).ToList();
         if(reliefHomeGuard.Count>0) ours=ours.Where(u=>!reliefHomeGuard.Contains(u.Serial)).ToList();
         if(frontierName!=null) {
             if(PostTowerWatch(tick,ours.Where(u=>!frontierHomeGuard.Contains(u.Serial) &&
-                !FrontierSupportReserved(u) && !GateApproachReserved(u) && !batteryScreen.Contains(u.Serial)).ToList(),foes,buildings))return;
+                !FrontierSupportReserved(u) && !GateApproachReserved(u) && !ClearancePartyReserved(u) && !batteryScreen.Contains(u.Serial)).ToList(),foes,buildings))return;
             if(towerWatch.Count>0)ours=ours.Where(u=>!towerWatch.Contains(u.Serial)).ToList();
             if(StationFrontierGuard(tick,ours)) return;
             ours=ours.Where(u=>!frontierHomeGuard.Contains(u.Serial)).ToList();
+            if(RunContestedBuildClearance(tick,ours,foes,buildings)) return;
+            ours=ours.Where(u=>!ClearancePartyReserved(u)).ToList();
             if(RunGateApproach(tick,ours,foes,buildings))return;
             ours=ours.Where(u=>!GateApproachReserved(u)).ToList();
             if(RunFrontierSupport(tick,ours,foes,buildings,hud,frontierMarching)) return;

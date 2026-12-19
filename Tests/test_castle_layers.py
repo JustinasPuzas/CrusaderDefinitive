@@ -36,7 +36,7 @@ class CastleLayerRules(unittest.TestCase):
                 stub = Path(temp) / "Rules.cs"
                 stub.write_text(source)
                 exe = Path(temp) / "Rules.exe"
-                _run([str(csc), "/nologo", "/out:" + str(exe), str(stub), str(ROOT / "Tests/CastleGroundRoutesRules.cs"), str(ROOT / "Tests/StoneHaulSurveyRules.cs"), str(ROOT / "Shared/Game/StoneHaulSurvey.cs"), str(ROOT / "Shared/Game/TeamEnclosure.cs"), str(ROOT / "Shared/Game/CastleLayers.cs"), str(ROOT / "Shared/Game/CastleServicePolicy.cs")])
+                _run([str(csc), "/nologo", "/out:" + str(exe), str(stub), str(ROOT / "Tests/CastleGroundRoutesRules.cs"), str(ROOT / "Tests/StoneHaulSurveyRules.cs"), str(ROOT / "Shared/Game/StoneHaulSurvey.cs"), str(ROOT / "Shared/Game/TeamEnclosure.cs"), str(ROOT / "Shared/Game/CastleLayers.cs"), str(ROOT / "Shared/Game/CastleServicePolicy.cs"), str(ROOT / "Shared/Game/CastlePhase1Policy.cs")])
                 _run([str(exe)], timeout=30)
 
     def test_frontier_integration_contract(self):
@@ -126,3 +126,20 @@ class CastleLayerRules(unittest.TestCase):
         self.assertIn("SiteOverlapsStandingFarm(", (ROOT / "Shared/Game/CastleLayers.cs").read_text())
         self.assertIn("ManufacturingSection", economy)
         self.assertIn('"FrontierCastleLayers"', (ROOT / "Mods/CaptainDuel/setup.py").read_text())
+        self.assertIn('"FrontierClearance"', (ROOT / "Mods/CaptainDuel/setup.py").read_text())
+        strategy = (ROOT / "Mods/PlayerSkirmish/Strategy.cs").read_text()
+        self.assertLess(strategy.index("if(StationFrontierGuard(tick,ours)) return;"),
+                        strategy.index("if(RunContestedBuildClearance(tick,ours,foes,buildings)) return;"))
+        self.assertIn("NaturalBarrierEx(", (ROOT / "Shared/Game/TeamEnclosure.cs").read_text())
+        self.assertIn("PlanRing1(", (ROOT / "Shared/Game/CastleLayers.cs").read_text())
+        self.assertIn("private int LayerMoatDistance {get {return 2;}}", layers)
+        self.assertIn("PeacePhasePolicy", captain)
+        self.assertIn("IsBuildSiteContestedByClearance(", castle)
+        self.assertIn("IsMoatSiteContestedByClearance(", (ROOT / "Mods/PlayerSkirmish/FrontierMoat.cs").read_text())
+        self.assertIn("previousPerimeters", (ROOT / "Mods/PlayerSkirmish/FrontierCastleDefense.cs").read_text())
+        self.assertIn("CurtainWallBlockedByUnbuiltTower(", castle)
+        self.assertIn("PopulateFlushMoatBelt(", (ROOT / "Shared/Game/TeamEnclosure.cs").read_text())
+        self.assertIn("!ClearancePartyReserved(unit)", (ROOT / "Mods/PlayerSkirmish/FrontierCavalry.cs").read_text())
+        self.assertIn("!ClearancePartyReserved(u)", (ROOT / "Mods/PlayerSkirmish/FrontierCastleDefense.cs").read_text())
+        self.assertIn("!ClearancePartyReserved(u)", (ROOT / "Mods/PlayerSkirmish/FrontierSiege.cs").read_text())
+        self.assertIn("!ClearancePartyReserved(u)", strategy)
