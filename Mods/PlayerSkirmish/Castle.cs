@@ -10,8 +10,10 @@ public sealed unsafe partial class Captain
     private sealed class Site
     {
         public int X,Y,EndX,EndY,Mapper,Tries,Next;
+        public int LastAttempt=-1;
         public bool Confirmed,TowerAccess,KeepPost;
     }
+    private const int TowerPlacementInFlightWindow=80;
     private List<Site> curtain;
     private List<Site> frontierEarlyPost;
     private int nextEarlyPostSurvey;
@@ -670,18 +672,31 @@ public sealed unsafe partial class Captain
     {
         if(tower==null || !CastleTowerMapper(tower.Mapper) || tower.Confirmed || tower.Tries>=6)return false;
         if(IsTowerStanding(tower,buildings))return false;
-        if(tower.Next>tick)return false;
         if(immediateOnly && SupportDistance(tower.X,tower.Y,home.X,home.Y)>26)return false;
-        if(!observedRepair && curtainDeferred && hasClimbableTower)return false;
         if(CurtainSiteBlockedByResourceRoad(tower))return false;
         if(IsPeaceOutpostBlockedSite(tower,foes))return false;
         if(IsTowerContestedByClearanceReadOnly(tower,foes))return false;
         if(!IsTowerFootprintClearToBuild(tower,read,buildings))return false;
+        // Keep a recently submitted tower placement reserved during the lockstep command settlement
+        // window (even on the final gap or if stone just dropped before the entity appears) so
+        // BuildCurtain never bricks its footprint or deletes its ForTower stair 20t after PlaceMapTool.
+        bool inFlight=tower.Tries>0 && tower.LastAttempt>=0 && tick>=tower.LastAttempt &&
+            tick-tower.LastAttempt<TowerPlacementInFlightWindow;
+        if(inFlight)return true;
+        if(!observedRepair && curtainDeferred && hasClimbableTower)return false;
         if(frontierName!=null && hud!=null && !LayerDefenseSiteFunded(tower,hud,own))return false;
         if(hud!=null) {
             int cost=CurtainSiteStoneCost(tower.Mapper);
             if(hud->resources[GoodStone]<cost+reserve)
                 return hasOtherCurtainWalls;
+        }
+        if(tower.Next>tick) {
+            // While cooling down after an early transient attempt (e.g. a walking unit crossed the
+            // footprint on Try #1), keep a funded clear-footprint tower reserved until repeated
+            // failures prove the site unbuildable: Tries < 3 while other walls remain, or Tries < 2
+            // on the final gap once the in-flight window has elapsed.
+            if(hasOtherCurtainWalls)return tower.Tries>0 && tower.Tries<3;
+            return tower.Tries==1;
         }
         return true;
     }
@@ -691,7 +706,7 @@ public sealed unsafe partial class Captain
     {
         var active=new HashSet<Site>();
         if(curtain==null)return active;
-        // Check whether any unbuilt curtain wall exists OUTSIDE every unbuilt tower's footprint.
+        // Check whether any buildable unbuilt curtain wall exists OUTSIDE every unbuilt tower's footprint.
         var unbuiltTowers=new List<Site>();
         for(int i=0;i<curtain.Count;i++) {
             var s=curtain[i];
@@ -703,8 +718,14 @@ public sealed unsafe partial class Captain
         for(int i=0;i<curtain.Count;i++) {
             var w=curtain[i];
             if(w.Mapper!=WallMapper || w.TowerAccess || w.Confirmed)continue;
+            if(w.Tries>=6 || w.Next>tick)continue;
+            if(immediateOnly && SupportDistance(w.X,w.Y,home.X,home.Y)>26)continue;
             var t=read(w.X,w.Y);
-            if(StandingWall(t) || TeamEnclosure.NaturalBarrier(t) || t.structure_layer!=0)continue;
+            if(StandingWall(t) || TeamEnclosure.NaturalBarrier(t) || t.structure_layer!=0 || t.path_connection_layer<=0)continue;
+            if((t.logic_layer & TeamEnclosure.FarmPlotFlag)!=0 || TeamEnclosure.OnStandingFarmFootprint(buildings,w.X,w.Y))continue;
+            if(IsPeaceOutpostBlockedSite(w,foes) || IsTowerContestedByClearanceReadOnly(w,foes))continue;
+            if(FrontierResourceReserved(w.X,w.Y) || CurtainSiteBlockedByResourceRoad(w))continue;
+            if(CurtainWallBlockedByUnbuiltGate(w,buildings,observedRepair))continue;
             bool insideAnyTower=false;
             for(int j=0;j<unbuiltTowers.Count;j++) {
                 if(InTowerFootprint(w.X,w.Y,unbuiltTowers[j].X,unbuiltTowers[j].Y,unbuiltTowers[j].Mapper)) {
@@ -862,6 +883,17 @@ public sealed unsafe partial class Captain
                     !FrontierResourceReserved(wlX,wlY);
                 if(!wlStanding && !wlBuildable)continue;
                 if(!wlStanding && peaceActive && foes!=null && ClearanceHasEnemy(wlX,wlY,WallMapper,0,0,false,false,false,foes))continue;
+                if(!wlStanding && curtain!=null) {
+                    bool wlConflict=false;
+                    for(int ci=0;ci<curtain.Count;ci++) {
+                        var other=curtain[ci];
+                        if(ownOldAccess.Contains(other.X*GameWorld.NativeWidth+other.Y))continue;
+                        if(other==curStair || other==failedSite)continue;
+                        if(other.Mapper==StairMapper && StairSiteCoversTile(other,wlX,wlY)) { wlConflict=true; break; }
+                        if(other.TowerAccess && other.X==wlX && other.Y==wlY) { wlConflict=true; break; }
+                    }
+                    if(wlConflict)continue;
+                }
                 int[][] dirs={ new[]{fdx,fdy}, new[]{-fdy,fdx}, new[]{fdy,-fdx} };
                 for(int d=0;d<dirs.Length;d++) {
                     int sdx=dirs[d][0],sdy=dirs[d][1];
@@ -896,7 +928,8 @@ public sealed unsafe partial class Captain
                                 if(other==curStair || other==failedSite)continue;
                                 if(CastleTowerMapper(other.Mapper) && InTowerFootprint(sx,sy,other.X,other.Y,other.Mapper)) { ok=false; break; }
                                 if(IsStoneGateMapper(other.Mapper) && SupportDistance(sx,sy,other.X,other.Y)<=3) { ok=false; break; }
-                                if(other.Mapper==WallMapper && !other.TowerAccess && other.X==sx && other.Y==sy) { ok=false; break; }
+                                if(other.Mapper==WallMapper && other.X==sx && other.Y==sy) { ok=false; break; }
+                                if(other.Mapper==StairMapper && StairSiteCoversTile(other,sx,sy)) { ok=false; break; }
                             }
                         }
                         if(shared!=null && shared.Ring1Info!=null && shared.Ring1Info.CorePadTiles.Contains(sx*GameWorld.NativeWidth+sy))
@@ -1290,6 +1323,7 @@ public sealed unsafe partial class Captain
                 if(observedRepair)
                     Log(tick,"Castle breach repair: "+(IsStoneGateMapper(mapper) ? "replacing destroyed gatehouse" : "re-sealing breached wall")+" at "+site.X+","+site.Y+".");
                 site.Tries++;
+                site.LastAttempt=tick;
                 site.Next=tick+(observedRepair ? (site.Tries<3 ? 240 : 1200) :
                     mapper==StairMapper && site.Tries>=3 ? 60 :
                     shared!=null && site.Tries>=3 ? 1800 : 360);

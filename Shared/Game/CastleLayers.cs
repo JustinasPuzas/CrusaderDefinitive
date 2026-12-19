@@ -1380,7 +1380,6 @@ public sealed partial class TeamEnclosure {
             if(cx==gateX && cy==gateY)continue;
             int candSide=GateSide(b,cx,cy);
             if(candSide<0)continue;
-            int candMapper=(candSide==0 || candSide==1) ? 145 : 144;
             if(tileBlocked!=null && tileBlocked(cx,cy))continue;
             if(!GateSiteValid(b,survey,cx,cy,true))continue;
             if(Sites.Any(s=>s!=gate && GateMapper(s.Mapper) && Distance(cx,cy,s.X,s.Y)<12))continue;
@@ -1417,6 +1416,7 @@ public sealed partial class TeamEnclosure {
             int oldPx=-oldNy,oldPy=oldNx;
             int newMapper=(nx!=0) ? 145 : 144;
             gate.X=cx; gate.Y=cy; gate.Mapper=newMapper;
+            if(gate.OutX!=0 || gate.OutY!=0) { gate.OutX=nx; gate.OutY=ny; }
             // Remove plain walls overlapping the new 5x5 gate aperture.
             Sites.RemoveAll(s=>s.Mapper==25 && !s.TowerAccess && Math.Abs(s.X-cx)<=2 && Math.Abs(s.Y-cy)<=2);
             // Restore plain outline walls across the vacated old gate aperture.

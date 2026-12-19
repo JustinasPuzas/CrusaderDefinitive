@@ -526,6 +526,90 @@ public sealed unsafe partial class Captain
             RequireA88(bought && sink.Bought.Contains(Enums.Goods.STORED_STONE_BLOCKS),
                 "TradeFrontierStone must buy stone during P1_PreBellFortify for a funded unbuilt curtain-blocking tower");
         }
+
+        // 2E: Lockstep settlement latency (tick+20..tick+80) & Try #1 transient retry MUST keep funded
+        //     clear-footprint SquareTower + its ForTower stair reserved (never deleted 20t after PlaceMapTool!),
+        //     while repeated failures (Tries >= 2 on final gap after 80t in-flight window) release cleanly!
+        var fInFlight = makeFixture(true);
+        {
+            var cap = fInFlight.Item1; var sink = fInFlight.Item2;
+            var buildings = fInFlight.Item3; var own = fInFlight.Item4;
+            var tiles = fInFlight.Item5; var sq = fInFlight.Item6;
+            Func<int, int, E.LogicDebugInfo> read = (x, y) => { E.LogicDebugInfo t; return tiles.TryGetValue(CellA88(x, y), out t) ? t : OpenA88(); };
+            var hud = default(E.PlayStateReturnData);
+            hud.gold = 900; hud.total_food = 80; hud.resources[GoodStone] = 95;
+            hud.game_time = 2000;
+            cap.nextCurtainBuild = 0;
+            sink.Clear();
+            // Step 1: PlaceMapTool(SquareTower) runs at t=2000 -> Tries=1, LastAttempt=2000, Next=2360.
+            //         Do NOT materialize tower yet (simulates lockstep command latency / Try #1 transient peasant walk).
+            RequireA88(cap.BuildCurtain(2000, &hud, own, buildings, false) &&
+                sink.Placed.Count == 1 && sink.Placed[0].Mapper == SquareTowerMapper,
+                "Expected PlaceMapTool(SquareTower) at t=2000");
+            // Step 2: Run BuildCurtain across t=2020..2100 while tower is in-flight / Try #1 cooling with other walls remaining.
+            int nextId = 700;
+            for (int tick = 2020; tick <= 2100; tick += 20)
+            {
+                hud.game_time = tick;
+                sink.Clear();
+                if (cap.BuildCurtain(tick, &hud, own, buildings, false))
+                {
+                    if (cap.drawing != null && cap.drawing.Mapper == WallMapper && !cap.drawing.TowerAccess)
+                    {
+                        RequireA88(!InTowerFootprint(cap.drawing.X, cap.drawing.Y, sq.X, sq.Y, SquareTowerMapper),
+                            "BuildCurtain at t=" + tick + " must NOT brick SquareTower footprint during in-flight/Try #1 retry");
+                    }
+                    MaterializePlacedCurtainOrderA88(cap, sink, buildings, own, tiles, ref nextId);
+                }
+                RequireA88(cap.shared.Sites.Contains(sq) &&
+                    cap.shared.Sites.Any(s => s.Mapper == StairMapper && s.ForTower == sq),
+                    "In-flight / Try #1 SquareTower and its ForTower stair must NOT be deleted from shared.Sites at t=" + tick);
+            }
+            // Step 3: Even on the FINAL GAP (all other walls standing) AND even if stone dropped to 5 right after
+            //         PlaceMapTool was sent, the 80t in-flight settlement window still protects the tower + stair!
+            foreach (var w in cap.curtain.Where(s => s.Mapper == WallMapper && !s.TowerAccess && !InTowerFootprint(s.X, s.Y, sq.X, sq.Y, SquareTowerMapper)))
+            {
+                tiles[CellA88(w.X, w.Y)] = WallA88(1);
+                w.Confirmed = true;
+            }
+            var sqSite = cap.curtain.First(s => s.Mapper == SquareTowerMapper && s.X == sq.X && s.Y == sq.Y);
+            sqSite.LastAttempt = 2200;
+            sqSite.Tries = 1;
+            sqSite.Next = 2560;
+            hud.resources[GoodStone] = 5; // stone just deducted on lockstep send before entity spawns
+            for (int tick = 2220; tick <= 2260; tick += 20)
+            {
+                hud.game_time = tick;
+                cap.nextCurtainBuild = 0;
+                sink.Clear();
+                cap.BuildCurtain(tick, &hud, own, buildings, false);
+                RequireA88(cap.drawing == null && cap.shared.Sites.Contains(sq) &&
+                    cap.shared.Sites.Any(s => s.Mapper == StairMapper && s.ForTower == sq),
+                    "Final-gap in-flight settlement window (<80t) must protect tower + stair even if stone dropped at t=" + tick);
+            }
+            // Step 4: Simulate Try #2 ALSO failing on final gap (Tries=2, LastAttempt=2600, Next=2960):
+            //         Protected during 2600..2679, then once in-flight window elapses at t=2680 -> releases & seals!
+            hud.resources[GoodStone] = 80;
+            sqSite.LastAttempt = 2600;
+            sqSite.Tries = 2;
+            sqSite.Next = 2960;
+            hud.game_time = 2660;
+            cap.nextCurtainBuild = 0;
+            cap.BuildCurtain(2660, &hud, own, buildings, false);
+            RequireA88(cap.shared.Sites.Contains(sq),
+                "Try #2 on final gap must stay protected while <80t in-flight window is active");
+            for (int tick = 2680; tick <= 3100; tick += 10)
+            {
+                hud.game_time = tick;
+                sink.Clear();
+                if (cap.BuildCurtain(tick, &hud, own, buildings, false))
+                    MaterializePlacedCurtainOrderA88(cap, sink, buildings, own, tiles, ref nextId);
+                cap.FinalizePerimeterEnclosure(tick, buildings);
+                if (cap.enclosed && cap.shared.LayerSealed(buildings, read)) break;
+            }
+            RequireA88(cap.enclosed && cap.shared.LayerSealed(buildings, read),
+                "After repeated failure (Tries=2 on final gap) and >80t in-flight expiry, SquareTower must release and seal cleanly");
+        }
     }
 
     // =========================================================================
