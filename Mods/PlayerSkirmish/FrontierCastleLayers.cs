@@ -120,7 +120,15 @@ public sealed unsafe partial class Captain {
         if(shared==null || frontierThreat>0 || curtain==null)return;
         foreach(var failed in curtain.Where(s=>CastleTowerMapper(s.Mapper) && s.Tries>=6 && !buildings.Any(b=>b.Owner==seat && b.Type==TowerStructureForMapper(s.Mapper) && SupportDistance(b.X,b.Y,s.X,s.Y)<=3)).ToArray()) {
             var post=shared.Sites.FirstOrDefault(s=>s.Mapper==failed.Mapper && s.X==failed.X && s.Y==failed.Y);if(post==null)continue;
-            shared.Sites.RemoveAll(s=>s==post || s.ForTower==post);RefreshCurtain();
+            shared.Sites.RemoveAll(s=>s==post || s.ForTower==post);
+            // If an abandoned tower cursor sat on the curtain boundary (e.g., East/South SquareTower 113),
+            // restore a plain curtain wall tile at that cursor so the perimeter can seal cleanly.
+            if(shared.IsOnBoundaryOutline(post.X,post.Y) &&
+                !shared.Sites.Any(s=>s.X==post.X && s.Y==post.Y) &&
+                !TeamEnclosure.NaturalBarrier(read(post.X,post.Y))) {
+                shared.Sites.Add(new TeamEnclosure.Site{X=post.X,Y=post.Y,Mapper=WallMapper});
+            }
+            RefreshCurtain();
             LayerStatus(tick,"constrained tower site refused six funded attempts at "+failed.X+","+failed.Y+"; retaining seal/access priority without a fixed tower-count lock");
             if(wallPlanPath!=null && seat==shared.Keeps.Min(k=>k.Owner))PublishFrontierWall();
         }
@@ -765,7 +773,8 @@ public sealed unsafe partial class Captain {
         var guardShooters=troops.Where(u=>unreserved(u) && frontierHomeGuard!=null && frontierHomeGuard.Contains(u.Serial))
             .OrderBy(u=>u.Type==Crossbowman?0:u.Type==Archer?1:2).ThenBy(u=>u.Serial).ToList();
         var guardSurplus=guardShooters.Count>2 ? guardShooters.Take(guardShooters.Count-2).ToList() : new List<Soldier>();
-        var allReady=free.Count>0 ? free : guardSurplus;
+        var allReady=free.Concat(guardSurplus)
+            .OrderBy(u=>u.Type==Crossbowman?0:u.Type==Archer?1:2).ThenBy(u=>u.Serial).ToList();
         bool postBellRush=peaceEndTick>0 && tick>=peaceEndTick && tick-peaceEndTick<=1800;
         int cadence=postBellRush ? 300 : 1800;
         foreach(var tower in towers.OrderBy(b=>b.Id)) {
@@ -774,7 +783,9 @@ public sealed unsafe partial class Captain {
             int maxCap=tower.Type==LookoutTower ? 5 : 18;
             var pool=roof.Count<3 ? allReady : free;
             if(roof.Count<desired && pool.Count>0) {
-                Order(tick,"Castle layer garrison",pool.Take(desired-roof.Count),tower.X+1,tower.Y+1,new int[0]);
+                var squad=pool.Take(desired-roof.Count).ToList();
+                if(frontierHomeGuard!=null)foreach(var u in squad)frontierHomeGuard.Remove(u.Serial);
+                Order(tick,"Castle layer garrison",squad,tower.X+1,tower.Y+1,new int[0]);
                 nextLayerStaff=tick+(roof.Count==0 ? Math.Min(cadence,600) : cadence);
                 return true;
             }
@@ -785,7 +796,9 @@ public sealed unsafe partial class Captain {
                 if(roof.Count>=maxCap && roof.Count>3) {
                     Order(tick,"Castle layer upgrade reserve",roof.Where(IsEarlyTowerArcher).OrderBy(u=>u.Type==Bow?0:1).ThenBy(u=>u.Serial).Take(1),home.X+3,home.Y+3,new int[0]);
                 } else {
-                    Order(tick,"Castle layer upgrade",freeXbows.Take(1),tower.X+1,tower.Y+1,new int[0]);
+                    var upgrade=freeXbows.Take(1).ToList();
+                    if(frontierHomeGuard!=null)foreach(var u in upgrade)frontierHomeGuard.Remove(u.Serial);
+                    Order(tick,"Castle layer upgrade",upgrade,tower.X+1,tower.Y+1,new int[0]);
                 }
                 nextLayerStaff=tick+cadence;
                 return true;

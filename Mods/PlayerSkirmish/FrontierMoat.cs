@@ -63,12 +63,11 @@ public sealed unsafe partial class Captain
         if(tile.default_height_layer>=130)return false;
         if(tile.structure_layer!=0 || TeamEnclosure.Wall(tile) || (tile.logic_layer&MoatFlag)!=0 ||
             tile.path_connection_layer<=0 || tile.town_oasis>0 || tile.town_iron>0 || tile.town_stone_value>0)return false;
-        // Never dig inside the castle interior, and allow digging in the T0 flush outward moat belt (0-tile gap!).
+        // Never dig inside the castle interior, and allow zero-gap flush moats in each ring's exterior flush belt!
         if(InnerLayer!=null && InnerLayer.ContainsInterior(x,y,0))return false;
-        bool inFlushBelt=(shared!=null && shared.IsFlushMoatBelt(x,y)) ||
-            (previousPerimeters!=null && previousPerimeters.Any(p=>p.IsFlushMoatBelt(x,y)));
-        if(!inFlushBelt && (previousPerimeters.Any(p=>p.Reserved(x,y)) || shared!=null && shared.Reserved(x,y) ||
-            reservedOuter!=null && reservedOuter.Reserved(x,y)))return false;
+        if(shared!=null && shared.Reserved(x,y) && !shared.IsFlushMoatBelt(x,y))return false;
+        if(reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
+        if(previousPerimeters!=null && previousPerimeters.Any(p=>p.Reserved(x,y) && !p.IsFlushMoatBelt(x,y)))return false;
         foreach(var site in masonry) {
             if(CastleTowerMapper(site.Mapper)) {
                 // Zero-gap flush moat: only exclude the tower's actual masonry footprint.
@@ -104,6 +103,13 @@ public sealed unsafe partial class Captain
                 if(MoatLane(x,y,home.X,home.Y,building.X+dx*28/span,building.Y+dy*28/span,5))return false;
                 continue;
             }
+            // Do not reject an exterior flush-moat tile solely because a non-gate/non-tower building stands
+            // inside the walled enclosure on the opposite side of the curtain (e.g. West/North Ring 1 core pads).
+            bool buildingInsideShared=shared!=null && shared.ContainsInterior(building.X,building.Y,0);
+            bool buildingInsideInner=InnerLayer!=null && InnerLayer.ContainsInterior(building.X,building.Y,0);
+            bool tileOutsideShared=shared!=null && !shared.ContainsInterior(x,y,0) && shared.IsFlushMoatBelt(x,y);
+            bool tileOutsideInner=InnerLayer!=null && !InnerLayer.ContainsInterior(x,y,0) && InnerLayer.IsFlushMoatBelt(x,y);
+            if((buildingInsideShared && tileOutsideShared) || (buildingInsideInner && tileOutsideInner))continue;
             if(SupportDistance(x,y,building.X,building.Y)<=8)return false;
             if(MoatLane(x,y,home.X+3,home.Y+3,building.X+3,building.Y+3,4))return false;
         }

@@ -470,6 +470,8 @@ public sealed partial class TeamEnclosure {
 
         // Commit verified priority towers + stairs + C1 curtain walls.
         foreach(var pt in placedTowers) {
+            pt.Item2.ForTower=pt.Item1;
+            pt.Item3.ForTower=pt.Item1;
             plan.Sites.Add(pt.Item1);
             plan.Sites.Add(pt.Item2);
             plan.Sites.Add(pt.Item3);
@@ -477,7 +479,7 @@ public sealed partial class TeamEnclosure {
             foreach(int k in pt.Item5) {plan.reserved.Add(k); info.StairAisleTiles.Add(k);}
         }
         foreach(var w in c1Walls) {
-            if(!plan.Sites.Any(s=>s.X==w.X && s.Y==w.Y && (s.Mapper==25 || GateMapper(s.Mapper))))
+            if(!plan.Sites.Any(s=>s.X==w.X && s.Y==w.Y))
                 plan.Sites.Add(w);
         }
 
@@ -587,6 +589,7 @@ public sealed partial class TeamEnclosure {
             next.Sites.RemoveAll(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==27 || p.TowerAccess);
             next.Sites.AddRange(Sites.Where(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==27 || p.TowerAccess));
             foreach(var site in next.Sites)next.Reserve(site.X,site.Y,3);
+            next.PopulateFlushMoatBelt();
             if(!ValidateOuterTierPlan(next,this,buildings,read,baseline))continue;
             var newSlots=next.Capacity(buildings,read,2).Where(p=>!ContainsInterior(p.X,p.Y)).ToList();
             if(newSlots.Count>=2)return next;
@@ -1023,6 +1026,7 @@ public sealed partial class TeamEnclosure {
         }
         Sites.AddRange(walls.Where(w=>!Sites.Any(p=>p.X==w.X && p.Y==w.Y && (p.Mapper==25 || GateMapper(p.Mapper)))));
         foreach(var site in Sites)Reserve(site.X,site.Y,3);
+        PopulateFlushMoatBelt();
     }
     public bool AddSurplusLookout(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,
         IEnumerable<CapacitySite> reservedCapacity=null,IEnumerable<TeamEnclosure> innerRings=null) {

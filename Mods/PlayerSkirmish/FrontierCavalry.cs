@@ -35,7 +35,7 @@ public sealed unsafe partial class Captain
         return unit.Owner==seat && unit.Type==Horse && !frontierHomeGuard.Contains(unit.Serial) &&
             !frontierColumn.Contains(unit.Serial) && !castleFlank.Contains(unit.Serial) && !castlePosting.Contains(unit.Serial) &&
             !towerWatch.Contains(unit.Serial) && !reliefParty.Contains(unit.Serial) && !reliefHomeGuard.Contains(unit.Serial) &&
-            !GateApproachReserved(unit) && !FrontierSupportReserved(unit) && !batteryScreen.Contains(unit.Serial) &&
+            !GateApproachReserved(unit) && !FrontierSupportReserved(unit) && !ClearancePartyReserved(unit) && !batteryScreen.Contains(unit.Serial) &&
             !resourcePatrol.Contains(unit.Serial);
     }
 

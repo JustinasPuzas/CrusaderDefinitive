@@ -352,6 +352,120 @@ public sealed unsafe partial class Captain
         RequireP1(cap.BuildCurtain(1280, &hud, own, buildings, false) && sink.PlacedMappers.Count == 1 &&
             IsStoneGateMapper(sink.PlacedMappers[0][0]),
             "once Ring 1 has enough stone to seal cleanly, build order must start with Gates");
+
+        // QA Blocker #1 Regression: PlanRing1 must not duplicate WallMapper at a tower cursor,
+        // and BuildCurtain must NEVER draw C1 walls across an unbuilt SquareTower (113) footprint
+        // when !LayerOptionalDefenseFunded or stone < 35, while still sealing cleanly if abandoned after 6 tries!
+        var sqSite = cap.shared.Sites.First(s => s.Mapper == SquareTowerMapper);
+        RequireP1(!cap.shared.Sites.Any(s => s.Mapper == WallMapper && !s.TowerAccess && s.X == sqSite.X && s.Y == sqSite.Y),
+            "PlanRing1 must not duplicate a plain WallMapper site at the exact SquareTower (113) cursor");
+        RequireP1(cap.shared.Sites.Any(s => s.Mapper == StairMapper && s.ForTower == sqSite) &&
+            cap.shared.Sites.Any(s => s.TowerAccess && s.ForTower == sqSite),
+            "PlanRing1 must bind ForTower on each tower's access wall and stair for clean abandonment");
+
+        // Materialize all Gates and both Lookouts + stairs, leaving SquareTower (113) unbuilt.
+        int buildId = 250;
+        foreach (var g in cap.shared.Sites.Where(s => IsStoneGateMapper(s.Mapper))) {
+            var gb = new Building { Id = buildId++, Owner = 1, Type = InnerGate, X = g.X - 2, Y = g.Y - 2 };
+            buildings.Add(gb); own.Add(gb);
+            bool ew = g.Mapper == GateEastWestMapper;
+            for (int dx = -2; dx <= 2; dx++) for (int dy = -2; dy <= 2; dy++) {
+                bool lane = ew ? dy == 0 : dx == 0;
+                tiles[P1Key(g.X + dx, g.Y + dy)] = new E.LogicDebugInfo {
+                    structure_layer = gb.Id, path_connection_layer = 1,
+                    path_linkage_layer = lane ? (ew ? (0x04 | 0x40) : (0x01 | 0x10)) : 0,
+                    height_layer = 98, default_height_layer = 8, wall_gfx_layer = 1, logic_layer = 0x8000
+                };
+            }
+        }
+        foreach (var lk in cap.shared.Sites.Where(s => s.Mapper == LookoutTowerMapper)) {
+            if (!own.Any(b => b.Type == LookoutTower && Math.Abs(b.X - lk.X) <= 3 && Math.Abs(b.Y - lk.Y) <= 3)) {
+                var lb = new Building { Id = buildId++, Owner = 1, Type = LookoutTower, X = lk.X - 1, Y = lk.Y - 1 };
+                buildings.Add(lb); own.Add(lb);
+                PaintBlock(tiles, lb.Id, lb.X, lb.Y, 3, 3);
+            }
+            foreach (var acc in cap.shared.Sites.Where(s => s.ForTower == lk)) {
+                tiles[P1Key(acc.X, acc.Y)] = acc.Mapper == StairMapper ? P1StairTile() : P1WallTile(1);
+            }
+        }
+
+        // Mode A: !LayerOptionalDefenseFunded (no Armoury, gold = 400 < 650) with 80 stone -> must NOT wall over SquareTower 6x6 footprint!
+        hud.gold = 400;
+        hud.total_food = 40;
+        hud.resources[GoodStone] = 80;
+        int simTick = 1400;
+        for (int step = 0; step < 30; step++) {
+            simTick += 70;
+            hud.game_time = simTick;
+            cap.drawing = null;
+            cap.nextCurtainBuild = 0;
+            sink.Clear();
+            if (!cap.BuildCurtain(simTick, &hud, own, buildings, false)) break;
+            if (cap.drawing != null && cap.drawing.Mapper == WallMapper && !cap.drawing.TowerAccess) {
+                RequireP1(!InTowerFootprint(cap.drawing.X, cap.drawing.Y, sqSite.X, sqSite.Y, SquareTowerMapper),
+                    "BuildCurtain drew C1 wall at " + cap.drawing.X + "," + cap.drawing.Y +
+                    " inside unbuilt SquareTower (113) 6x6 footprint while !LayerOptionalDefenseFunded");
+                tiles[P1Key(cap.drawing.X, cap.drawing.Y)] = P1WallTile(1);
+                cap.drawing.Confirmed = true;
+                cap.drawing = null;
+            }
+        }
+
+        // Mode B: LayerOptionalDefenseFunded == true (Armoury standing, gold = 900, food = 80) but stone = 25 (< 35) -> STILL must NOT wall over SquareTower footprint!
+        var armoury = new Building { Id = buildId++, Owner = 1, Type = Armoury, X = keep.X - 6, Y = keep.Y + 6 };
+        buildings.Add(armoury); own.Add(armoury);
+        cap.counts[Armoury] = 1;
+        hud.gold = 900;
+        hud.total_food = 80;
+        hud.resources[GoodStone] = 25;
+        for (int step = 0; step < 180; step++) {
+            simTick += 70;
+            hud.game_time = simTick;
+            cap.drawing = null;
+            cap.nextCurtainBuild = 0;
+            sink.Clear();
+            if (!cap.BuildCurtain(simTick, &hud, own, buildings, false)) break;
+            if (cap.drawing != null && cap.drawing.Mapper == WallMapper && !cap.drawing.TowerAccess) {
+                RequireP1(!InTowerFootprint(cap.drawing.X, cap.drawing.Y, sqSite.X, sqSite.Y, SquareTowerMapper),
+                    "BuildCurtain drew C1 wall at " + cap.drawing.X + "," + cap.drawing.Y +
+                    " inside unbuilt SquareTower (113) 6x6 footprint while stone=25 < 35");
+                tiles[P1Key(cap.drawing.X, cap.drawing.Y)] = P1WallTile(1);
+                cap.drawing.Confirmed = true;
+                cap.drawing = null;
+            }
+        }
+        // Verify SquareTower's 6x6 footprint has ZERO standing walls, and once stone reaches 40, BuildCurtain places SquareTower (113)!
+        for (int dx = -3; dx <= 2; dx++) for (int dy = -3; dy <= 2; dy++)
+            RequireP1(!StandingWall(read(sqSite.X + dx, sqSite.Y + dy)),
+                "SquareTower (113) footprint tile " + (sqSite.X + dx) + "," + (sqSite.Y + dy) + " was bricked by a C1 wall");
+        hud.resources[GoodStone] = 40;
+        simTick += 70;
+        hud.game_time = simTick;
+        cap.nextCurtainBuild = 0;
+        sink.Clear();
+        RequireP1(cap.BuildCurtain(simTick, &hud, own, buildings, false) &&
+            sink.PlacedMappers.Count == 1 && sink.PlacedMappers[0][0] == SquareTowerMapper &&
+            sink.PlacedMappers[0][1] == sqSite.X && sink.PlacedMappers[0][2] == sqSite.Y,
+            "once stone reaches 40 and Armoury stands, SquareTower (113) must place cleanly onto its unbricked 6x6 footprint");
+
+        // Verify abandonment fallback: if SquareTower fails 6 attempts, ReconcileLayerSites removes it and restores outline wall so C1 seals!
+        var sqCurtain = cap.curtain.First(s => s.Mapper == SquareTowerMapper && s.X == sqSite.X && s.Y == sqSite.Y);
+        sqCurtain.Tries = 6;
+        cap.drawing = null;
+        cap.ReconcileLayerSites(simTick + 50, buildings);
+        RequireP1(!cap.shared.Sites.Any(s => s.Mapper == SquareTowerMapper && s.X == sqSite.X && s.Y == sqSite.Y) &&
+            !cap.shared.Sites.Any(s => s.ForTower == sqSite),
+            "ReconcileLayerSites must remove abandoned SquareTower and its ForTower access/stair");
+        if (cap.shared.IsOnBoundaryOutline(sqSite.X, sqSite.Y))
+            RequireP1(cap.shared.Sites.Any(s => s.Mapper == WallMapper && !s.TowerAccess && s.X == sqSite.X && s.Y == sqSite.Y),
+                "ReconcileLayerSites must restore plain WallMapper site at abandoned SquareTower's outline cursor");
+        cap.nextCurtainBuild = 0;
+        hud.resources[GoodStone] = 40;
+        RequireP1(cap.BuildCurtain(simTick + 100, &hud, own, buildings, false) &&
+            cap.drawing != null && cap.drawing.Mapper == WallMapper && !cap.drawing.TowerAccess &&
+            InTowerFootprint(cap.drawing.X, cap.drawing.Y, sqSite.X, sqSite.Y, SquareTowerMapper),
+            "after SquareTower abandonment, BuildCurtain must seal the vacated footprint with C1 walls");
+        cap.drawing = null;
     }
 
     // =========================================================================
@@ -457,6 +571,24 @@ public sealed unsafe partial class Captain
             "LayerStaff must progressively rotate mature Crossbowmen onto tower roofs currently held by early Archers");
         RequireP1(cap.activeOrder != null && cap.orderName == "Castle layer upgrade",
             "expected 'Castle layer upgrade' rotation order, got '" + cap.orderName + "'");
+
+        // Non-Blocking Note #1 Regression: 1 free Archer must NOT mask guardSurplus Crossbowmen in LayerStaff,
+        // and dispatched guardSurplus units must be removed from frontierHomeGuard so StationFrontierGuard does not recall them!
+        var freeArcher = new Soldier { Id = 430, Serial = 430, Owner = 1, Type = Archer, X = keep.X + 3, Y = keep.Y + 3, Health = 1000, MaxHealth = 1000 };
+        var guardPool = new List<Soldier> { archers[0], archers[1], archers[2], freeArcher };
+        cap.frontierHomeGuard.Clear();
+        for (int i = 0; i < 5; i++) {
+            var gx = new Soldier { Id = 440 + i, Serial = (uint)(440 + i), Owner = 1, Type = Crossbowman, X = keep.X + 3, Y = keep.Y + 3, Health = 1000, MaxHealth = 1000 };
+            guardPool.Add(gx);
+            cap.frontierHomeGuard.Add(gx.Serial);
+        }
+        cap.nextLayerStaff = 0;
+        cap.activeOrder = null;
+        RequireP1(cap.LayerStaff(5200, guardPool, new List<Soldier>(), buildings) && cap.orderName == "Castle layer upgrade",
+            "LayerStaff must combine free + guardSurplus so 1 free Archer does not mask guardSurplus Crossbowmen");
+        RequireP1(cap.frontierHomeGuard.Count == 4,
+            "LayerStaff must remove dispatched guardSurplus shooter from frontierHomeGuard (remaining=" + cap.frontierHomeGuard.Count + ")");
+        cap.frontierHomeGuard.Clear();
     }
 
     // =========================================================================
@@ -681,6 +813,86 @@ public sealed unsafe partial class Captain
         RequireP1(cap.drawing.X > minX && cap.drawing.X < maxX && cap.drawing.Y > minY && cap.drawing.Y < maxY,
             "WidenFrontierWall must thicken strictly INWARD inside [" + minX + ".." + maxX + "," + minY + ".." + maxY + "] (got " + cap.drawing.X + "," + cap.drawing.Y + ") so flush moat never separates from outer wall");
         cap.drawing = null;
+
+        // QA Blocker #2A Regression: West & North Ring 1 flush moats at d = 2 MUST pass SafeMoatPatch even when
+        // standing interior core buildings sit on core pads 7 tiles inside the West/North curtain walls!
+        int padBId = 850;
+        foreach (var pad in cap.shared.Ring1Info.CorePads) {
+            int bType = pad.Purpose == "granary" ? Granary : pad.Purpose == "market" ? Market :
+                pad.Purpose == "barracks" ? StoneBarracks : pad.Purpose == "armoury" ? Armoury : MercenaryPost;
+            var cb = new Building { Id = padBId++, Owner = 1, Type = bType, X = pad.X, Y = pad.Y };
+            buildings.Add(cb);
+            PaintBlock(tiles, cb.Id, cb.X, cb.Y, 4, 4);
+        }
+        var ring1Masonry = cap.MoatMasonry().ToList();
+        bool westFlushOk = false, northFlushOk = false;
+        for (int cy = minY + 4; cy <= maxY - 4 && !westFlushOk; cy++) {
+            if (cap.MoatWallFrontage(minX - 2, cy) != null && cap.SafeMoatPatch(minX - 2, cy, buildings, ring1Masonry))
+                westFlushOk = true;
+        }
+        for (int cx = minX + 4; cx <= maxX - 4 && !northFlushOk; cx++) {
+            if (cap.MoatWallFrontage(cx, minY - 2) != null && cap.SafeMoatPatch(cx, minY - 2, buildings, ring1Masonry))
+                northFlushOk = true;
+        }
+        RequireP1(westFlushOk && northFlushOk,
+            "West and North Ring 1 flush moats at d=2 must pass SafeMoatPatch beside standing interior core pads (west=" + westFlushOk + ", north=" + northFlushOk + ")");
+
+        // Exterior building <= 8 tiles outside wall MUST still be protected by SafeMoatPatch!
+        var extHut = new Building { Id = padBId++, Owner = 1, Type = Woodcutter, X = maxX + 5, Y = testY };
+        buildings.Add(extHut);
+        RequireP1(!cap.SafeMoatPatch(maxX + 2, testY, buildings, ring1Masonry),
+            "SafeMoatPatch must still protect exterior buildings within <= 8 tiles of an exterior moat patch");
+        buildings.Remove(extHut);
+
+        // QA Blocker #2B Regression: Non-PlanRing1 enclosures (Tier 1/2 Layered & Import) MUST populate flushMoatBelt
+        // so SafeMoatPatch passes at LayerMoatDistance == 2 (0-tile flush gap) on Tier 2 / Allied / fallback castles!
+        var t2Tiles = new Dictionary<int, E.LogicDebugInfo>();
+        var t2Keep = new Building { Id = 1, Owner = 1, Type = 41, X = 300, Y = 300 };
+        var t2Enemy = new Building { Id = 2, Owner = 2, Type = 41, X = 560, Y = 300 };
+        PaintBlock(t2Tiles, t2Keep.Id, t2Keep.X, t2Keep.Y, 7, 7);
+        var t2Buildings = new List<Building> { t2Keep, t2Enemy };
+        Func<int, int, E.LogicDebugInfo> t2Read = (x, y) => {
+            E.LogicDebugInfo t;
+            return t2Tiles.TryGetValue(P1Key(x, y), out t) ? t : P1OpenGround();
+        };
+        var t1Layered = TeamEnclosure.Layered(new List<Building> { t2Keep }, t2Enemy, t2Buildings, t2Read, null, 1);
+        RequireP1(t1Layered != null, "Layered Tier 1 fixture failed");
+        int t2Id = 900;
+        foreach (var s in t1Layered.Sites) {
+            if (s.Mapper == WallMapper) t2Tiles[P1Key(s.X, s.Y)] = P1WallTile(1);
+            else if (IsStoneGateMapper(s.Mapper)) {
+                var gb = new Building { Id = t2Id++, Owner = 1, Type = InnerGate, X = s.X - 2, Y = s.Y - 2 };
+                t2Buildings.Add(gb);
+                bool ew = s.Mapper == GateEastWestMapper;
+                for (int dx = -2; dx <= 2; dx++) for (int dy = -2; dy <= 2; dy++) {
+                    bool lane = ew ? dy == 0 : dx == 0;
+                    t2Tiles[P1Key(s.X + dx, s.Y + dy)] = new E.LogicDebugInfo {
+                        structure_layer = gb.Id, path_connection_layer = 1,
+                        path_linkage_layer = lane ? (ew ? (0x04 | 0x40) : (0x01 | 0x10)) : 0,
+                        height_layer = 98, default_height_layer = 8, wall_gfx_layer = 1, logic_layer = 0x8000
+                    };
+                }
+            }
+        }
+        var t2Layered = TeamEnclosure.Layered(new List<Building> { t2Keep }, t2Enemy, t2Buildings, t2Read, t1Layered, 2);
+        RequireP1(t2Layered != null, "Layered Tier 2 fixture failed");
+        // Verify Import() also preserves flushMoatBelt on adopted shared plans!
+        var t2Imported = TeamEnclosure.Import(t2Layered.Export(), new List<Building> { t2Keep });
+        var t2Walls = t2Imported.Sites.Where(s => s.Mapper == WallMapper && !s.TowerAccess).ToList();
+        int t2MaxX = t2Walls.Max(w => w.X), t2MinY = t2Walls.Min(w => w.Y), t2MaxY = t2Walls.Max(w => w.Y);
+        foreach (var w in t2Walls) t2Tiles[P1Key(w.X, w.Y)] = P1WallTile(1);
+        Phase1OrderSink t2Sink;
+        var t2Cap = CreatePhase1Captain("The Copper Rider", t2Keep, t2Enemy, t2Read, out t2Sink);
+        t2Cap.previousPerimeters.Add(t1Layered);
+        t2Cap.shared = t2Imported;
+        t2Cap.ringStage = 2;
+        var t2Masonry = t2Cap.MoatMasonry().ToList();
+        bool t2FlushOk = false;
+        for (int cy = t2MinY + 4; cy <= t2MaxY - 4 && !t2FlushOk; cy++) {
+            if (t2Cap.MoatWallFrontage(t2MaxX + 2, cy) != null && t2Cap.SafeMoatPatch(t2MaxX + 2, cy, t2Buildings, t2Masonry))
+                t2FlushOk = true;
+        }
+        RequireP1(t2FlushOk, "SafeMoatPatch at LayerMoatDistance=2 must pass on Tier 2 Layered / Import enclosures");
     }
 
     // =========================================================================
@@ -769,6 +981,40 @@ public sealed unsafe partial class Captain
             "sector must transition Contested -> Clearing on dispatch");
         RequireP1(cap.ClearancePartyReserved(bigOurs.First(u => cap.ClearanceParty.Contains(u.Serial))),
             "dispatched clearance troops must be marked ClearancePartyReserved");
+
+        // QA Blocker #3 Regression: Pre-clearance Maneuver consumers (RiderAvailable, SelectSiegeSortieForce,
+        // ProtectEconomicSites, PostTowerWatch) MUST NOT steal units from an active clearanceParty!
+        var cHorse = new Soldier { Id = 881, Serial = 881, Owner = 1, Type = Horse, X = 290, Y = 260, Health = 1000, MaxHealth = 1000 };
+        var cArcher = new Soldier { Id = 882, Serial = 882, Owner = 1, Type = Archer, X = 290, Y = 261, Health = 1000, MaxHealth = 1000 };
+        var cXbow = new Soldier { Id = 883, Serial = 883, Owner = 1, Type = Crossbowman, X = 290, Y = 262, Health = 1000, MaxHealth = 1000 };
+        cap.ClearanceParty.Add(cHorse.Serial);
+        cap.ClearanceParty.Add(cArcher.Serial);
+        cap.ClearanceParty.Add(cXbow.Serial);
+        RequireP1(!cap.RiderAvailable(cHorse), "RiderAvailable must exclude active ClearancePartyReserved horse archers");
+        var sortiePool = new List<Soldier> { cHorse, cArcher, cXbow };
+        for (int i = 0; i < 16; i++)
+            sortiePool.Add(new Soldier { Id = 890 + i, Serial = (uint)(890 + i), Owner = 1, Type = Horse, X = 263, Y = 263, Health = 1000, MaxHealth = 1000 });
+        var sortiePicked = cap.SelectSiegeSortieForce(sortiePool, new List<Soldier>(), new List<Soldier>(), new List<Building>());
+        RequireP1(!sortiePicked.Any(u => cap.ClearancePartyReserved(u)),
+            "SelectSiegeSortieForce must exclude active ClearancePartyReserved troops");
+        // Verify PostTowerWatch with Strategy.Maneuver's !ClearancePartyReserved filter never steals clearance shooters!
+        var watchTower = new Building { Id = 885, Owner = 1, Type = LookoutTower, X = 280, Y = 260 };
+        cap.shared = (TeamEnclosure)FormatterServices.GetUninitializedObject(typeof(TeamEnclosure));
+        cap.curtain = new List<Site> { new Site { X = 281, Y = 261, Mapper = LookoutTowerMapper } };
+        cap.nextTowerWatch = 0;
+        var watchInput = new List<Soldier> { cArcher, cXbow };
+        for (int i = 0; i < 6; i++)
+            watchInput.Add(new Soldier { Id = 910 + i, Serial = (uint)(910 + i), Owner = 1, Type = Archer, X = 263, Y = 263, Health = 1000, MaxHealth = 1000 });
+        // Verify PostTowerWatch itself excludes active ClearancePartyReserved shooters (even without external pre-filtering)!
+        cap.PostTowerWatch(5160, watchInput, new List<Soldier>(), new List<Building> { keep, watchTower });
+        RequireP1(!cap.towerWatch.Contains(cArcher.Serial) && !cap.towerWatch.Contains(cXbow.Serial),
+            "PostTowerWatch must not steal active ClearancePartyReserved shooters");
+        cap.towerWatch.Clear();
+        cap.ClearanceParty.Remove(cHorse.Serial);
+        cap.ClearanceParty.Remove(cArcher.Serial);
+        cap.ClearanceParty.Remove(cXbow.Serial);
+        cap.shared = null;
+        cap.curtain = new List<Site>();
 
         //     Case 4: ProtectFrontierLord priority -> endangered lord aborts active clearance sortie immediately (Clearing -> Contested)!
         cap.frontierLord = new Soldier { Id = 999, Serial = 999, Owner = 1, Type = LordChimp, X = 263, Y = 263, Health = 500, MaxHealth = 1000 };

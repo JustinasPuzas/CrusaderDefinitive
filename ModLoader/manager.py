@@ -88,7 +88,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "76843e4c4670890e38addbc2c9774c63e6f6a041679a781bb8ef6e458f27ab3e",  # 30b166e0 PR-3: 3-way dynamic Fear (-5/0/+5, combat neutralize) & Manhattan<=40 reach-gated Religion release
         "b45646c12a610bc6b7f124f2d48b50011d24606445dfcc8796a2458004129508",  # 9cbec5dc fixes: Leather ping-pong, saturated-stockpile stone & pre-seal protection, Bow Ridge Quarry scan & state-3 Woodcutter cap release
         "4117ba7e9868f9ce8197c7105c647105cd1143dad1055c3e90293dadff4fd2a6",  # 02b3b13b fixes: post-peace Negative Fear hard-block, Fear dwell hysteresis, Dancing Bear (103) delete tile & bounded retries, raw hops buy/sell ping-pong guard release
-        "33146c3984638a1ee242fb06e90c2a1683c3ee91a35b7d1f9812f90759f72882",  # 5e705480: Castle Planning Phase 1 (All-A) NaturalBarrierEx, PlanRing1, PeacePhasePolicy, ClearancePolicy release
+        "b4b7dddb383fddec3d6d8335149d18f43e41131ac8aca4caf10617e2a9894e7d",  # 5e705480: Castle Planning Phase 1 (All-A) NaturalBarrierEx, PlanRing1, flushMoatBelt, PeacePhasePolicy, ClearancePolicy release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -115,7 +115,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "bdc251a708100fce1bc9c311fd584b557eeefe1827a8b0b2b382bab9a1ed753e",  # 02b3b13b fixes: post-peace Negative Fear hard-block, Fear dwell hysteresis, Dancing Bear (103) delete tile & bounded retries, raw hops buy/sell ping-pong guard release
         "4450608ae200813f27d64431e521a118503acd9bad25e7e77097ac3b99cd7ea2",  # a756d9ad: siege-engine counter-sniping sorties, defensive tower ballista/mangonel mounts, and enemy-gated auto wall/gate breach repair release
         "bd9cb2a98500bd8d67d2b217a62082bd95fd27eda4b89f799b4c9d7db1b2b9e6",  # 754d79f8: deterministic local WarRoom posture/focus director wired into FrontierSiege, FrontierSupport, and Frontier release
-        "43ffb91fd263096343d1b91973b25b541944e16d762ae09e1ab23229c9abfc71",  # 5e705480: Castle Planning Phase 1 (All-A) T0 Ring 1 lock, +2 projecting towers/stairs, Archers->Xbows, Peace P0/P1/P2, flush moat + inward walls, and 16x16 Clearance FSM release
+        "a0ffe1ba53c47b6163da923c1e3f6135c4e413ceeae313658b305b356587ab91",  # 5e705480: Castle Planning Phase 1 (All-A) T0 Ring 1 lock, +2 projecting towers/stairs, Archers->Xbows, Peace P0/P1/P2, flush moat + inward walls, and 16x16 Clearance FSM release
     }),
 }
 

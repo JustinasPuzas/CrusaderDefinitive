@@ -518,6 +518,20 @@ public sealed unsafe partial class Captain
         }
         return false;
     }
+    private bool CurtainWallBlockedByUnbuiltTower(Site site,List<Building> buildings,bool observedRepair)
+    {
+        if(site==null || site.Mapper!=WallMapper || site.TowerAccess || observedRepair)return false;
+        if(curtain!=null) {
+            foreach(var tower in curtain) {
+                if(!CastleTowerMapper(tower.Mapper) || tower.Confirmed || tower.Tries>=6)continue;
+                if(buildings!=null && buildings.Any(b=>b.Owner==seat &&
+                    b.Type==TowerStructureForMapper(tower.Mapper) &&
+                    Math.Abs(b.X-tower.X)<=3 && Math.Abs(b.Y-tower.Y)<=3))continue;
+                if(InTowerFootprint(site.X,site.Y,tower.X,tower.Y,tower.Mapper))return true;
+            }
+        }
+        return false;
+    }
     private bool CurtainWallBlockedByUnbuiltGate(Site site,List<Building> buildings,bool observedRepair)
     {
         if(shared==null || site.Mapper!=WallMapper || site.TowerAccess)return false;
@@ -700,6 +714,7 @@ public sealed unsafe partial class Captain
                 if(wall && !site.TowerAccess && RepairWallWouldTrapInterior(site,buildings))continue;
                 if(!FrontierAccessReady(site,own))continue;
                 if(CurtainWallBlockedByUnbuiltGate(site,buildings,observedRepair))continue;
+                if(CurtainWallBlockedByUnbuiltTower(site,buildings,observedRepair))continue;
                 if(!observedRepair && curtainDeferred && (wall && !site.TowerAccess || IsStoneGateMapper(mapper)))continue;
                 // Once a priority climbable tower stands while saving stone to seal the curtain,
                 // do not drain stone below the seal threshold on additional unstarted towers.

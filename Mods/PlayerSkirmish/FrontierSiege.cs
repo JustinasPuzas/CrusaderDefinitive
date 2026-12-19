@@ -1443,7 +1443,7 @@ public sealed unsafe partial class Captain
         var patrol=ours.Where(u=>(Ranged(u.Type)||u.Type==Pikeman) && !frontierColumn.Contains(u.Serial) &&
                 !frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !castlePosting.Contains(u.Serial) &&
                 !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) && !towerWatch.Contains(u.Serial) &&
-                !batteryScreen.Contains(u.Serial) && !FrontierSupportReserved(u) && !GateApproachReserved(u) &&
+                !batteryScreen.Contains(u.Serial) && !FrontierSupportReserved(u) && !GateApproachReserved(u) && !ClearancePartyReserved(u) &&
                 !CastleOnTower(u,forts))
             .OrderByDescending(u=>resourcePatrol.Contains(u.Serial)).ThenByDescending(u=>u.Type==Horse)
             .ThenBy(u=>u.Distance(resourceAnchorX,resourceAnchorY)).ThenBy(u=>u.Serial)

@@ -224,7 +224,7 @@ public sealed unsafe partial class Captain
                 !frontierHomeGuard.Contains(u.Serial) && !castlePosting.Contains(u.Serial) &&
                 !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) &&
                 !towerWatch.Contains(u.Serial) && !FrontierSupportReserved(u) &&
-                !GateApproachReserved(u) && !FrontierMoatReserved(u) &&
+                !GateApproachReserved(u) && !FrontierMoatReserved(u) && !ClearancePartyReserved(u) &&
                 !batteryScreen.Contains(u.Serial) && !breachParty.Contains(u.Serial) &&
                 !resourcePatrol.Contains(u.Serial) && !CastleOnTower(u,forts) &&
                 (u.MaxHealth==0 || (double)u.Health/u.MaxHealth>=0.75))

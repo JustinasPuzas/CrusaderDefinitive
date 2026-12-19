@@ -46,6 +46,80 @@ namespace Crusader.Game
         private TeamEnclosure(List<Building> keeps) {Keeps=keeps;}
         public bool Reserved(int x,int y) {return reserved!=null && reserved.Contains(Key(x,y));}
         public bool IsFlushMoatBelt(int x,int y) {return flushMoatBelt!=null && flushMoatBelt.Contains(Key(x,y));}
+        internal bool IsOnBoundaryOutline(int x,int y)
+        {
+            return (x==boundary.L || x==boundary.R) && y>=boundary.T && y<=boundary.B ||
+                   (y==boundary.T || y==boundary.B) && x>=boundary.L && x<=boundary.R;
+        }
+        internal void PopulateFlushMoatBelt()
+        {
+            var belt=new HashSet<int>();
+            var towerFootprints=new HashSet<int>();
+            var blocked=new HashSet<int>();
+            foreach(var s in Sites) {
+                if(s.Mapper==110 || s.Mapper==113) {
+                    int lo=s.Mapper==113?-3:-1,hi=s.Mapper==113?2:1;
+                    for(int dx=lo;dx<=hi;dx++)for(int dy=lo;dy<=hi;dy++)
+                        if(GameWorld.ContainsCoordinate(s.X+dx,s.Y+dy))towerFootprints.Add(Key(s.X+dx,s.Y+dy));
+                } else if(s.Mapper==144 || s.Mapper==145) {
+                    int nx=s.X<=boundary.L?-1:s.X>=boundary.R?1:0,ny=s.Y<=boundary.T?-1:s.Y>=boundary.B?1:0;
+                    if(nx==0 && ny==0) {
+                        for(int dx=-5;dx<=5;dx++)for(int dy=-5;dy<=5;dy++)
+                            if(GameWorld.ContainsCoordinate(s.X+dx,s.Y+dy))blocked.Add(Key(s.X+dx,s.Y+dy));
+                    } else {
+                        int px=-ny,py=nx;
+                        for(int fwd=-5;fwd<=10;fwd++)for(int lat=-2;lat<=2;lat++) {
+                            int ax=s.X+nx*fwd+px*lat,ay=s.Y+ny*fwd+py*lat;
+                            if(GameWorld.ContainsCoordinate(ax,ay))blocked.Add(Key(ax,ay));
+                        }
+                    }
+                } else if(s.Mapper==27) {
+                    int sx=Math.Sign(s.EndX-s.X),sy=Math.Sign(s.EndY-s.Y);
+                    int len=Math.Max(Math.Abs(s.EndX-s.X),Math.Abs(s.EndY-s.Y));
+                    for(int i=0;i<=len;i++)for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++) {
+                        int ax=s.X+i*sx+dx,ay=s.Y+i*sy+dy;
+                        if(GameWorld.ContainsCoordinate(ax,ay))blocked.Add(Key(ax,ay));
+                    }
+                }
+            }
+            foreach(var w in Sites) {
+                if(w.Mapper!=25 || w.TowerAccess)continue;
+                int nx=w.X<=boundary.L?-1:w.X>=boundary.R?1:0;
+                int ny=w.Y<=boundary.T?-1:w.Y>=boundary.B?1:0;
+                if(nx==0 && ny==0)continue;
+                if(nx!=0) {
+                    for(int d=1;d<=3;d++) {
+                        int ox=w.X+d*nx,oy=w.Y;
+                        if(!GameWorld.ContainsCoordinate(ox,oy))continue;
+                        if(ox>=boundary.L && ox<=boundary.R && oy>=boundary.T && oy<=boundary.B)continue;
+                        int ok=Key(ox,oy);
+                        if(!towerFootprints.Contains(ok) && !blocked.Contains(ok))belt.Add(ok);
+                    }
+                }
+                if(ny!=0) {
+                    for(int d=1;d<=3;d++) {
+                        int ox=w.X,oy=w.Y+d*ny;
+                        if(!GameWorld.ContainsCoordinate(ox,oy))continue;
+                        if(ox>=boundary.L && ox<=boundary.R && oy>=boundary.T && oy<=boundary.B)continue;
+                        int ok=Key(ox,oy);
+                        if(!towerFootprints.Contains(ok) && !blocked.Contains(ok))belt.Add(ok);
+                    }
+                }
+            }
+            foreach(var t in Sites) {
+                if(t.Mapper!=110 && t.Mapper!=113)continue;
+                int lo=t.Mapper==113?-3:-1,hi=t.Mapper==113?2:1;
+                for(int dx=lo-3;dx<=hi+3;dx++)for(int dy=lo-3;dy<=hi+3;dy++) {
+                    if(dx>=lo && dx<=hi && dy>=lo && dy<=hi)continue;
+                    int ox=t.X+dx,oy=t.Y+dy;
+                    if(!GameWorld.ContainsCoordinate(ox,oy))continue;
+                    if(ox>=boundary.L && ox<=boundary.R && oy>=boundary.T && oy<=boundary.B)continue;
+                    int ok=Key(ox,oy);
+                    if(!towerFootprints.Contains(ok) && !blocked.Contains(ok))belt.Add(ok);
+                }
+            }
+            flushMoatBelt=belt;
+        }
         public static int MaxWallRadiusForMap(int mapSize) {return mapSize>0 && mapSize<=400 ? WallRadiusCap400 : 105;}
         public static bool WithinWallRadiusCap(int x,int y,IList<Building> keeps,int mapSize)
         {
@@ -121,6 +195,7 @@ namespace Crusader.Game
                     result.reserved.Add(cell);
                 }
                 if(stream.Position!=stream.Length) throw new InvalidDataException("Trailing enclosure data.");
+                result.PopulateFlushMoatBelt();
                 return result;
             }
         }
@@ -803,6 +878,7 @@ namespace Crusader.Game
                 if(!AddTowerAccess(post,b,s)) Sites.Remove(post);
             Sites.AddRange(walls.Where(w=>!Sites.Any(p=>p.X==w.X && p.Y==w.Y)));
             foreach(var site in Sites) Reserve(site.X,site.Y,3);
+            PopulateFlushMoatBelt();
             return true;
         }
 
@@ -938,7 +1014,10 @@ namespace Crusader.Game
             var savedTowerAccess=Sites.Select(s=>s.TowerAccess).ToList();
             var savedReserved=new HashSet<int>(reserved);
             ReplaceWalls(replaced,bypass,original,survey);
-            if(ValidateBypassResult(innerRings,buildings,read,baseline)) return true;
+            if(ValidateBypassResult(innerRings,buildings,read,baseline)) {
+                PopulateFlushMoatBelt();
+                return true;
+            }
             Sites.Clear();
             for(int i=0;i<savedSites.Count;i++) {
                 savedSites[i].TowerAccess=savedTowerAccess[i];
