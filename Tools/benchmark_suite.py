@@ -27,6 +27,7 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import shlex
+import stat
 import struct
 import subprocess
 import sys
@@ -292,6 +293,27 @@ class SeatSpec:
     lord_type: Optional[int] = None
 
 
+# Stock maps known to contain pre-placed unit-spawning outposts (STRUCT_OUTPOST /
+# STRUCT_OUTPOST_ARAB) that inflate raw peakArmy above recruited troop counts.
+MAPS_WITH_PREPLACED_OUTPOSTS: frozenset[str] = frozenset({
+    "mp-two falls",
+})
+
+
+def _normalize_map_key(map_name: str) -> str:
+    cleaned = map_name.strip().replace("\\", "/")
+    base = cleaned.rsplit("/", 1)[-1]
+    if base.casefold().endswith(".map"):
+        base = base[:-4]
+    return base.strip().casefold()
+
+
+def _resolve_has_preplaced_outposts(map_name: str, explicit: Optional[bool] = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    return _normalize_map_key(map_name) in MAPS_WITH_PREPLACED_OUTPOSTS
+
+
 @dataclass(frozen=True)
 class ScenarioSpec:
     id: str
@@ -307,6 +329,7 @@ class ScenarioSpec:
     seed: int = DEFAULT_SEED
     team_rules: str = "default=local"
     description: str = ""
+    has_preplaced_outposts: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -387,6 +410,7 @@ CANONICAL_SCENARIOS: tuple[ScenarioSpec, ...] = (
         prebuilt=True,
         seed=DEFAULT_SEED,
         description="Baseline 30m peace duel: Copper Rider vs Iron Warden on Crater Lake.",
+        has_preplaced_outposts=False,
     ),
     ScenarioSpec(
         id="open_desert_rush_1v1",
@@ -403,6 +427,7 @@ CANONICAL_SCENARIOS: tuple[ScenarioSpec, ...] = (
         prebuilt=True,
         seed=DEFAULT_SEED,
         description="Zero-peace fast-rush stress test on open flat desert against The Kestrel.",
+        has_preplaced_outposts=False,
     ),
     ScenarioSpec(
         id="mountain_chokepoint_1v1",
@@ -419,6 +444,7 @@ CANONICAL_SCENARIOS: tuple[ScenarioSpec, ...] = (
         prebuilt=True,
         seed=DEFAULT_SEED,
         description="Mountain ridge chokepoint siege duel: Bellfounder vs Sapper.",
+        has_preplaced_outposts=False,
     ),
     ScenarioSpec(
         id="river_crossing_1v1",
@@ -435,6 +461,7 @@ CANONICAL_SCENARIOS: tuple[ScenarioSpec, ...] = (
         prebuilt=True,
         seed=DEFAULT_SEED,
         description="Water-crossing ford defense & assault: Salt Widow vs Iron Warden.",
+        has_preplaced_outposts=False,
     ),
     ScenarioSpec(
         id="orchard_vs_saladin_1v1",
@@ -451,6 +478,7 @@ CANONICAL_SCENARIOS: tuple[ScenarioSpec, ...] = (
         prebuilt=True,
         seed=DEFAULT_SEED,
         description="Alternative Frontier economy/ranged lord vs classic Firefly Saladin on Border Patrol.",
+        has_preplaced_outposts=False,
     ),
     ScenarioSpec(
         id="allied_2v2_skirmish",
@@ -470,6 +498,7 @@ CANONICAL_SCENARIOS: tuple[ScenarioSpec, ...] = (
         seed=DEFAULT_SEED,
         team_rules="default=local\nshared_distance=80",
         description="2v2 Frontier team coordination testing shared wall enclosures and allied relief.",
+        has_preplaced_outposts=True,
     ),
 )
 
@@ -634,11 +663,16 @@ def load_manifest(manifest_path: Optional[Path] = None) -> tuple[ScenarioSpec, .
         seed = row.get("seed", DEFAULT_SEED)
         prebuilt = row.get("prebuilt", True)
         war_chest = row.get("war_chest", row.get("warChest", False))
+        has_outposts_key = "has_preplaced_outposts" in row or "hasPreplacedOutposts" in row
+        has_outposts = row.get("has_preplaced_outposts", row.get("hasPreplacedOutposts"))
         if type(peace) is not int or type(ticks) is not int or type(seed) is not int:
             errors.append(f"{sid}: 'peace_minutes', 'ticks', and 'seed' must be integers.")
             continue
         if not isinstance(prebuilt, bool) or not isinstance(war_chest, bool):
             errors.append(f"{sid}: 'prebuilt' and 'war_chest' must be booleans.")
+            continue
+        if has_outposts_key and not isinstance(has_outposts, bool):
+            errors.append(f"{sid}: 'has_preplaced_outposts' must be a boolean when set.")
             continue
 
         specs.append(ScenarioSpec(
@@ -655,6 +689,7 @@ def load_manifest(manifest_path: Optional[Path] = None) -> tuple[ScenarioSpec, .
             seed=seed,
             team_rules=str(row.get("team_rules", row.get("teamRules", "default=local"))),
             description=str(row.get("description") or ""),
+            has_preplaced_outposts=has_outposts if has_outposts_key else None,
         ))
 
     if errors:
@@ -865,6 +900,7 @@ def validate_manifest(
             seed=effective_seed,
             team_rules=spec.team_rules,
             description=spec.description,
+            has_preplaced_outposts=spec.has_preplaced_outposts,
         )
 
         folded_id = effective_spec.id.casefold()
@@ -880,6 +916,11 @@ def validate_manifest(
             validate_scenario_id(effective_spec.id)
         except ValueError as exc:
             scenario_errors.append(str(exc))
+
+        if effective_spec.has_preplaced_outposts is not None and not isinstance(effective_spec.has_preplaced_outposts, bool):
+            scenario_errors.append(
+                f"{effective_spec.id}: has_preplaced_outposts must be a boolean or None, got {effective_spec.has_preplaced_outposts!r}."
+            )
 
         if not 0 <= effective_spec.peace_minutes <= 60:
             scenario_errors.append(f"{effective_spec.id}: peace_minutes must be 0..60, got {effective_spec.peace_minutes}.")
@@ -1374,8 +1415,31 @@ def compute_slot_plan(
 # Clean Pre/Post Host Audit (F:, LocalLow, HKCU, Residual Processes)
 # ---------------------------------------------------------------------------
 
-def snapshot_directory(root: Optional[Path]) -> dict[str, tuple[int, int]]:
-    """Capture relative paths -> (st_size, st_mtime_ns) without opening any file."""
+_DIR_METADATA_SENTINEL: tuple[int, int] = (-1, 0)
+
+
+def _is_plain_directory(info: os.stat_result) -> bool:
+    """Return True only for a real directory (not a symlink or Windows reparse point/junction)."""
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if getattr(info, "st_file_attributes", 0) & reparse_flag:
+        return False
+    return True
+
+
+def snapshot_directory(
+    root: Optional[Path],
+    *,
+    ignore_dir_metadata: bool = False,
+) -> dict[str, tuple[int, int]]:
+    """Capture relative paths -> (st_size, st_mtime_ns) without opening any file.
+
+    When ignore_dir_metadata is True, plain directories record a constant sentinel so
+    created/deleted directories and dir<->file/reparse replacements are still caught,
+    while transient NTFS metadata/mtime bumps on unchanged pre-existing directories do
+    not trigger false audit failures.
+    """
     if root is None:
         return {}
     root_path = _HOST_PATH(root)
@@ -1395,7 +1459,10 @@ def snapshot_directory(root: Optional[Path]) -> dict[str, tuple[int, int]]:
             except OSError as exc:
                 raise HostAuditError(f"Failed stat on audited path {full}: {exc}") from exc
             rel = full.relative_to(root_path).as_posix()
-            entries[rel] = (info.st_size, info.st_mtime_ns)
+            if ignore_dir_metadata and _is_plain_directory(info):
+                entries[rel] = _DIR_METADATA_SENTINEL
+            else:
+                entries[rel] = (info.st_size, info.st_mtime_ns)
     return entries
 
 
@@ -1769,11 +1836,16 @@ class HostAuditor:
             self._process_snapshot_fn = snapshot_watched_processes
 
     def capture(self) -> HostAuditSnapshot:
+        captain_files = (
+            snapshot_directory(self.captain_root, ignore_dir_metadata=True)
+            if self._dir_snapshot_fn is snapshot_directory
+            else self._dir_snapshot_fn(self.captain_root)
+        )
         return HostAuditSnapshot(
             captured_at=_utc_now_iso(),
             install_files=self._dir_snapshot_fn(self.install_root),
             local_low_files=self._dir_snapshot_fn(self.local_low_root),
-            captain_files=self._dir_snapshot_fn(self.captain_root),
+            captain_files=captain_files,
             hkcu_tree={} if self.is_linux_wine else self._hkcu_snapshot_fn(self.hkcu_subkey),
             watched_processes=self._process_snapshot_fn(),
             temp_files=self._temp_snapshot_fn(self.temp_root) if self.temp_root is not None else {},
@@ -2405,6 +2477,64 @@ def extract_scenario_metrics(
     }
 
 
+def _scenario_is_1v1(row: Mapping[str, Any]) -> bool:
+    mode = row.get("mode")
+    return isinstance(mode, str) and mode.strip().casefold() == "1v1"
+
+
+def _scenario_has_preplaced_outposts(row: Mapping[str, Any]) -> bool:
+    explicit = row.get("hasPreplacedOutposts")
+    if isinstance(explicit, bool):
+        return explicit
+    raw_map = row.get("map")
+    return isinstance(raw_map, str) and _normalize_map_key(raw_map) in MAPS_WITH_PREPLACED_OUTPOSTS
+
+
+def _avg_peak_army_for(rows: Sequence[Mapping[str, Any]]) -> Optional[float]:
+    completed_rows = [
+        r for r in rows
+        if isinstance(r, Mapping)
+        and r.get("status") == "completed"
+        and isinstance(r.get("metrics"), Mapping)
+    ]
+    if not completed_rows:
+        return None
+    total = sum(_safe_int(r["metrics"].get("peakArmy"), 0) for r in completed_rows)
+    return round(total / len(completed_rows), 1)
+
+
+def _resolve_aggregate_1v1_peak_army(suite: Mapping[str, Any]) -> Optional[float]:
+    agg = suite.get("aggregate")
+    if isinstance(agg, Mapping) and "avg1v1PeakArmy" in agg:
+        val = agg["avg1v1PeakArmy"]
+        if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val):
+            return float(val)
+        return None
+    raw_scenarios = suite.get("scenarios")
+    if not isinstance(raw_scenarios, list):
+        return None
+    return _avg_peak_army_for([
+        r for r in raw_scenarios
+        if isinstance(r, Mapping) and _scenario_is_1v1(r)
+    ])
+
+
+def _resolve_aggregate_non_outpost_peak_army(suite: Mapping[str, Any]) -> Optional[float]:
+    agg = suite.get("aggregate")
+    if isinstance(agg, Mapping) and "avgNonOutpostPeakArmy" in agg:
+        val = agg["avgNonOutpostPeakArmy"]
+        if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val):
+            return float(val)
+        return None
+    raw_scenarios = suite.get("scenarios")
+    if not isinstance(raw_scenarios, list):
+        return None
+    return _avg_peak_army_for([
+        r for r in raw_scenarios
+        if isinstance(r, Mapping) and not _scenario_has_preplaced_outposts(r)
+    ])
+
+
 def aggregate_suite_summary(
     *,
     scenario_results: Sequence[Mapping[str, Any]],
@@ -2422,9 +2552,16 @@ def aggregate_suite_summary(
     prebuilt_runner_sha256: Optional[str] = None,
 ) -> dict[str, Any]:
     """Assemble the unified machine-readable suite-summary.json structure."""
-    completed = [r for r in scenario_results if r.get("status") == "completed"]
-    failed = [r for r in scenario_results if r.get("status") == "failed"]
-    dry_items = [r for r in scenario_results if r.get("status") == "dry_run"]
+    normalized_scenarios: list[dict[str, Any]] = []
+    for row in scenario_results:
+        copied = dict(row)
+        if not isinstance(copied.get("hasPreplacedOutposts"), bool):
+            copied["hasPreplacedOutposts"] = _scenario_has_preplaced_outposts(row)
+        normalized_scenarios.append(copied)
+
+    completed = [r for r in normalized_scenarios if r.get("status") == "completed"]
+    failed = [r for r in normalized_scenarios if r.get("status") == "failed"]
+    dry_items = [r for r in normalized_scenarios if r.get("status") == "dry_run"]
 
     victories = sum(1 for r in completed if r.get("metrics", {}).get("outcome") == "victory")
     defeats = sum(1 for r in completed if r.get("metrics", {}).get("outcome") == "defeat")
@@ -2439,6 +2576,9 @@ def aggregate_suite_summary(
             return 0.0
         return round(_sum_metric(key) / len(completed), 1)
 
+    completed_1v1 = [r for r in completed if _scenario_is_1v1(r)]
+    completed_non_outpost = [r for r in completed if not _scenario_has_preplaced_outposts(r)]
+
     sealed_ticks = [
         r["metrics"]["wallSealTick"]
         for r in completed
@@ -2446,7 +2586,7 @@ def aggregate_suite_summary(
     ]
 
     aggregate = {
-        "totalScenarios": len(scenario_results),
+        "totalScenarios": len(normalized_scenarios),
         "completedScenarios": len(completed),
         "failedScenarios": len(failed),
         "dryRunScenarios": len(dry_items),
@@ -2456,6 +2596,8 @@ def aggregate_suite_summary(
         "winRate": win_rate,
         "avgSurvivalTick": _avg_metric("survivalTick"),
         "avgPeakArmy": _avg_metric("peakArmy"),
+        "avg1v1PeakArmy": _avg_peak_army_for(completed_1v1),
+        "avgNonOutpostPeakArmy": _avg_peak_army_for(completed_non_outpost),
         "totalRecruits": _sum_metric("totalRecruits"),
         "totalStoneMined": _sum_metric("stoneMined"),
         "totalIronMined": _sum_metric("ironMined"),
@@ -2465,7 +2607,7 @@ def aggregate_suite_summary(
         "suiteWallClockSeconds": round(float(suite_wall_clock_seconds), 3),
         "sumScenarioWallClockSeconds": round(
             sum(float(r.get("metrics", {}).get("wallClockSeconds", r.get("wallClockSeconds", 0.0)))
-                for r in scenario_results),
+                for r in normalized_scenarios),
             3,
         ),
     }
@@ -2474,7 +2616,7 @@ def aggregate_suite_summary(
         setup_error is None
         and len(failed) == 0
         and bool(host_audit.get("passed", False))
-        and (dry_run or len(completed) == len(scenario_results))
+        and (dry_run or len(completed) == len(normalized_scenarios))
     )
 
     summary: dict[str, Any] = {
@@ -2489,7 +2631,7 @@ def aggregate_suite_summary(
         "slots": slot_plan.to_dict(),
         "aggregate": aggregate,
         "hostAudit": dict(host_audit),
-        "scenarios": [dict(r) for r in scenario_results],
+        "scenarios": normalized_scenarios,
     }
     if run_dir is not None:
         summary["runDir"] = str(run_dir)
@@ -2887,6 +3029,7 @@ def compare_suite_summaries(
             "status": "matched",
             "comparable": True,
             "verdict": verdict,
+            "hasPreplacedOutposts": _scenario_has_preplaced_outposts(cur_row) or _scenario_has_preplaced_outposts(base_row),
             "baselineOutcome": b_out,
             "currentOutcome": c_out,
             "outcomeChanged": c_out != b_out,
@@ -2905,8 +3048,8 @@ def compare_suite_summaries(
                 "notes": ["Present in baseline but not in current run."],
             })
 
-    cur_agg = current.get("aggregate", {})
-    base_agg = baseline.get("aggregate", {})
+    cur_agg = current.get("aggregate") if isinstance(current.get("aggregate"), Mapping) else {}
+    base_agg = baseline.get("aggregate") if isinstance(baseline.get("aggregate"), Mapping) else {}
     aggregate_deltas = {
         "victories": _num_delta(cur_agg.get("victories"), base_agg.get("victories")),
         "defeats": _num_delta(cur_agg.get("defeats"), base_agg.get("defeats")),
@@ -2914,6 +3057,14 @@ def compare_suite_summaries(
         "winRate": _num_delta(cur_agg.get("winRate"), base_agg.get("winRate")),
         "avgSurvivalTick": _num_delta(cur_agg.get("avgSurvivalTick"), base_agg.get("avgSurvivalTick")),
         "avgPeakArmy": _num_delta(cur_agg.get("avgPeakArmy"), base_agg.get("avgPeakArmy")),
+        "avg1v1PeakArmy": _num_delta(
+            _resolve_aggregate_1v1_peak_army(current),
+            _resolve_aggregate_1v1_peak_army(baseline),
+        ),
+        "avgNonOutpostPeakArmy": _num_delta(
+            _resolve_aggregate_non_outpost_peak_army(current),
+            _resolve_aggregate_non_outpost_peak_army(baseline),
+        ),
         "totalRecruits": _num_delta(cur_agg.get("totalRecruits"), base_agg.get("totalRecruits")),
         "totalStoneMined": _num_delta(cur_agg.get("totalStoneMined"), base_agg.get("totalStoneMined")),
         "totalIronMined": _num_delta(cur_agg.get("totalIronMined"), base_agg.get("totalIronMined")),
@@ -2993,12 +3144,14 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
             f"- `{summary.get('setupError')}`",
         ])
 
+    avg_1v1_peak = _resolve_aggregate_1v1_peak_army(summary)
+    avg_1v1_cell = "n/a" if avg_1v1_peak is None else str(avg_1v1_peak)
     lines.extend([
         "",
         "## Executive Summary",
         "",
-        "| Completed | Failed | Victories | Defeats | Unresolved | Win Rate | Avg Survival | Avg Peak Army | Total Recruits | Stone Mined | Iron Mined | Bldgs Lost | Wall Clock |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Completed | Failed | Victories | Defeats | Unresolved | Win Rate | Avg Survival | Avg Peak Army | Avg 1v1 Peak Army | Total Recruits | Stone Mined | Iron Mined | Bldgs Lost | Wall Clock |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         (
             f"| {agg.get('completedScenarios', 0)}/{agg.get('totalScenarios', 0)} "
             f"| {agg.get('failedScenarios', 0)} "
@@ -3008,6 +3161,7 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
             f"| {agg.get('winRate', 0.0) * 100:.1f}% "
             f"| {agg.get('avgSurvivalTick', 0)} "
             f"| {agg.get('avgPeakArmy', 0)} "
+            f"| {avg_1v1_cell} "
             f"| {agg.get('totalRecruits', 0)} "
             f"| {agg.get('totalStoneMined', 0)} "
             f"| {agg.get('totalIronMined', 0)} "
@@ -3021,13 +3175,17 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
         "| --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
 
+    has_completed_outpost_scenario = False
     for row in scenarios:
         status = row.get("status", "unknown")
         metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+        row_has_outposts = isinstance(row, Mapping) and _scenario_has_preplaced_outposts(row)
         if status == "completed":
+            if row_has_outposts:
+                has_completed_outpost_scenario = True
             outcome_cell = str(metrics.get("outcome", "unresolved"))
             survival = str(metrics.get("survivalTick", 0))
-            peak = str(metrics.get("peakArmy", 0))
+            peak = f"{metrics.get('peakArmy', 0)}*" if row_has_outposts else str(metrics.get("peakArmy", 0))
             recruits = str(metrics.get("totalRecruits", 0))
             stone = str(metrics.get("stoneMined", 0))
             iron = str(metrics.get("ironMined", 0))
@@ -3044,6 +3202,14 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
             f"| {row.get('map', '')} | {row.get('peaceMinutes', 0)}m | {outcome_cell} "
             f"| {survival} | {peak} | {recruits} | {stone} | {iron} | {seal} | {lost} | {runtime} |"
         )
+
+    if has_completed_outpost_scenario:
+        avg_non_outpost = _resolve_aggregate_non_outpost_peak_army(summary)
+        non_outpost_cell = "n/a" if avg_non_outpost is None else str(avg_non_outpost)
+        lines.extend([
+            "",
+            f"> *`*` Indicates a scenario with pre-placed map outposts that inflate raw `Peak Army`; use `Avg 1v1 Peak Army` (`{avg_1v1_cell}`) or `avgNonOutpostPeakArmy` (`{non_outpost_cell}`) for unskewed aggregate comparisons.*",
+        ])
 
     allied_rows = [r for r in scenarios if r.get("mode") == "2v2" and r.get("status") == "completed"]
     if allied_rows:
@@ -3126,6 +3292,13 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
 
     comparison = summary.get("comparison")
     if isinstance(comparison, dict):
+        agg_deltas = comparison.get("aggregateDeltas") if isinstance(comparison.get("aggregateDeltas"), Mapping) else {}
+        peak_delta_parts = [
+            f"all `{_fmt_delta(agg_deltas.get('avgPeakArmy'))}`",
+            f"1v1 `{_fmt_delta(agg_deltas.get('avg1v1PeakArmy'))}`",
+        ]
+        if agg_deltas.get("avgNonOutpostPeakArmy") != agg_deltas.get("avg1v1PeakArmy"):
+            peak_delta_parts.append(f"non-outpost `{_fmt_delta(agg_deltas.get('avgNonOutpostPeakArmy'))}`")
         lines.extend([
             "",
             f"## Baseline Comparison (`{comparison.get('baseline', 'baseline')}`)",
@@ -3133,6 +3306,7 @@ def render_suite_report_markdown(summary: Mapping[str, Any]) -> str:
             f"- **Improved:** {comparison.get('improved', 0)} | **Regressed:** {comparison.get('regressed', 0)} "
             f"| **Mixed:** {comparison.get('mixed', 0)} | **Unchanged:** {comparison.get('unchanged', 0)} "
             f"| **Non-comparable:** {comparison.get('nonComparable', 0)}",
+            f"- **Aggregate Peak Army Δ:** {' | '.join(peak_delta_parts)}",
             "",
             "| Scenario | Verdict | Outcome | Survival Δ | Peak Army Δ | Recruits Δ | Stone Δ | Iron Δ | Wall Seal Δ | Bldgs Lost Δ | Runtime Δ |",
             "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -3255,6 +3429,10 @@ def _scenario_base_record(resolved: ResolvedScenario, *, lockstep: bool = False)
         "warChest": resolved.spec.war_chest,
         "lockstep": lockstep,
         "teamRules": resolved.spec.team_rules,
+        "hasPreplacedOutposts": _resolve_has_preplaced_outposts(
+            resolved.map_path.stem,
+            resolved.spec.has_preplaced_outposts,
+        ),
         "seats": seats_records,
     }
     map_hash = _file_sha256_short(resolved.map_path)
@@ -3785,6 +3963,7 @@ def scenario_spec_to_manifest_dict(
         "seed": spec.seed if seed_override is None else seed_override,
         "team_rules": spec.team_rules,
         "description": spec.description,
+        "has_preplaced_outposts": _resolve_has_preplaced_outposts(spec.map_name, spec.has_preplaced_outposts),
     }
 
 

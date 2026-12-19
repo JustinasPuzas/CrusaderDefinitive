@@ -747,6 +747,143 @@ class HostAuditTests(BenchmarkSuiteTestBase):
         self.assertFalse(tampered["passed"])
         self.assertIn("frontier-teams.ini", tampered["crusaderCaptain"]["modified"])
 
+    def test_host_audit_ignores_unchanged_captain_dir_metadata_but_flags_file_and_subdir_changes(self):
+        install_dir = self.root / "install-dir-meta"
+        local_low_dir = self.root / "locallow-dir-meta"
+        captain_dir = self.root / "captain-dir-meta"
+        install_sub = install_dir / "StreamingAssets"
+        adviser_dir = captain_dir / "adviser"
+        nested_dir = adviser_dir / "sub"
+        empty_dir = adviser_dir / "empty_dir"
+        for d in (install_sub, local_low_dir, nested_dir, empty_dir):
+            d.mkdir(parents=True)
+
+        plan_file = adviser_dir / "plan.json"
+        plan_file.write_text('{"mode":"local"}', encoding="utf-8")
+        note_file = nested_dir / "note.txt"
+        note_file.write_text("unchanged", encoding="utf-8")
+        teams_file = captain_dir / "frontier-teams.ini"
+        teams_file.write_text("default=local", encoding="utf-8")
+
+        auditor = bs.HostAuditor(
+            install_root=install_dir,
+            local_low_root=local_low_dir,
+            captain_root=captain_dir,
+            hkcu_snapshot_fn=lambda _sub: {},
+            process_snapshot_fn=lambda: (),
+        )
+        before = auditor.capture()
+
+        # 1. Benign NTFS directory mtime bumps on pre-existing dirs with 0 file changes MUST pass.
+        for target_dir in (adviser_dir, nested_dir, empty_dir):
+            bumped_ns = target_dir.stat().st_mtime_ns + 5_000_000_000
+            os.utime(target_dir, ns=(bumped_ns, bumped_ns))
+        after_dir_bump = auditor.capture()
+        dir_bump_report = auditor.compare(before, after_dir_bump)
+        self.assertTrue(dir_bump_report["passed"], dir_bump_report)
+        self.assertTrue(dir_bump_report["crusaderCaptain"]["clean"], dir_bump_report["crusaderCaptain"])
+        self.assertEqual(dir_bump_report["crusaderCaptain"]["modified"], [])
+
+        # 2. Adding a file inside adviser MUST fail hostAudit.
+        added_file = adviser_dir / "new.log"
+        added_file.write_text("hello", encoding="utf-8")
+        after_add_file = auditor.capture()
+        add_file_report = auditor.compare(before, after_add_file)
+        self.assertFalse(add_file_report["passed"])
+        self.assertIn("adviser/new.log", add_file_report["crusaderCaptain"]["added"])
+        added_file.unlink()
+
+        # 3. Modifying a file (both content/size edit AND mtime-only bump) MUST fail hostAudit.
+        orig_plan_stat = plan_file.lstat()
+        plan_file.write_text('{"mode":"changed-size"}', encoding="utf-8")
+        after_edit_file = auditor.capture()
+        edit_file_report = auditor.compare(before, after_edit_file)
+        self.assertFalse(edit_file_report["passed"])
+        self.assertIn("adviser/plan.json", edit_file_report["crusaderCaptain"]["modified"])
+
+        # Restore original content & size, bump only file mtime -> MUST still fail.
+        plan_file.write_text('{"mode":"local"}', encoding="utf-8")
+        os.utime(plan_file, ns=(orig_plan_stat.st_atime_ns, orig_plan_stat.st_mtime_ns + 2_000_000_000))
+        after_mtime_file = auditor.capture()
+        mtime_file_report = auditor.compare(before, after_mtime_file)
+        self.assertFalse(mtime_file_report["passed"])
+        self.assertIn("adviser/plan.json", mtime_file_report["crusaderCaptain"]["modified"])
+        os.utime(plan_file, ns=(orig_plan_stat.st_atime_ns, orig_plan_stat.st_mtime_ns))
+
+        # 4. Deleting a file inside adviser MUST fail hostAudit.
+        plan_file.unlink()
+        after_del_file = auditor.capture()
+        del_file_report = auditor.compare(before, after_del_file)
+        self.assertFalse(del_file_report["passed"])
+        self.assertIn("adviser/plan.json", del_file_report["crusaderCaptain"]["removed"])
+        plan_file.write_text('{"mode":"local"}', encoding="utf-8")
+        os.utime(plan_file, ns=(orig_plan_stat.st_atime_ns, orig_plan_stat.st_mtime_ns))
+
+        # 5. Creating an empty subdirectory MUST fail hostAudit.
+        extra_subdir = adviser_dir / "new_subdir"
+        extra_subdir.mkdir()
+        after_add_dir = auditor.capture()
+        add_dir_report = auditor.compare(before, after_add_dir)
+        self.assertFalse(add_dir_report["passed"])
+        self.assertIn("adviser/new_subdir", add_dir_report["crusaderCaptain"]["added"])
+        extra_subdir.rmdir()
+
+        # 6. Deleting a pre-existing empty subdirectory MUST fail hostAudit.
+        empty_dir.rmdir()
+        after_del_dir = auditor.capture()
+        del_dir_report = auditor.compare(before, after_del_dir)
+        self.assertFalse(del_dir_report["passed"])
+        self.assertIn("adviser/empty_dir", del_dir_report["crusaderCaptain"]["removed"])
+
+        # 7. Replacing a pre-existing directory with a regular file of the same name MUST fail hostAudit.
+        empty_dir.write_text("now-a-file", encoding="utf-8")
+        after_dir_to_file = auditor.capture()
+        dir_to_file_report = auditor.compare(before, after_dir_to_file)
+        self.assertFalse(dir_to_file_report["passed"])
+        self.assertIn("adviser/empty_dir", dir_to_file_report["crusaderCaptain"]["modified"])
+        empty_dir.unlink()
+        empty_dir.mkdir()
+
+        # 8. Replacing a pre-existing regular file with a directory of the same name MUST fail hostAudit.
+        orig_teams_stat = teams_file.lstat()
+        teams_file.unlink()
+        teams_file.mkdir()
+        after_file_to_dir = auditor.capture()
+        file_to_dir_report = auditor.compare(before, after_file_to_dir)
+        self.assertFalse(file_to_dir_report["passed"])
+        self.assertIn("frontier-teams.ini", file_to_dir_report["crusaderCaptain"]["modified"])
+        teams_file.rmdir()
+        teams_file.write_text("default=local", encoding="utf-8")
+        os.utime(teams_file, ns=(orig_teams_stat.st_atime_ns, orig_teams_stat.st_mtime_ns))
+
+        # 9. Reparse point / symlink replacing a pre-existing directory MUST fail hostAudit.
+        real_lstat = Path.lstat
+
+        def fake_reparse_lstat(path_self):
+            st = real_lstat(path_self)
+            if path_self == adviser_dir:
+                fake_st = MagicMock(wraps=st)
+                fake_st.st_mode = st.st_mode
+                fake_st.st_size = 0
+                fake_st.st_mtime_ns = st.st_mtime_ns
+                fake_st.st_file_attributes = getattr(st, "st_file_attributes", 0) | 0x0400
+                return fake_st
+            return st
+
+        with patch.object(Path, "lstat", fake_reparse_lstat):
+            after_reparse = auditor.capture()
+        reparse_report = auditor.compare(before, after_reparse)
+        self.assertFalse(reparse_report["passed"])
+        self.assertIn("adviser", reparse_report["crusaderCaptain"]["modified"])
+
+        # 10. gameInstall directory mtime bumps MUST remain strictly flagged (unchanged default behavior).
+        bumped_install_ns = install_sub.stat().st_mtime_ns + 5_000_000_000
+        os.utime(install_sub, ns=(bumped_install_ns, bumped_install_ns))
+        after_install_bump = auditor.capture()
+        install_bump_report = auditor.compare(before, after_install_bump)
+        self.assertFalse(install_bump_report["passed"])
+        self.assertIn("StreamingAssets", install_bump_report["gameInstall"]["modified"])
+
 
 class WorkerExecutionAndOrchestrationTests(BenchmarkSuiteTestBase):
     def _clean_auditor(self, game: Path, profile: Path) -> bs.HostAuditor:
@@ -2046,6 +2183,279 @@ class ScorecardAndComparisonTests(BenchmarkSuiteTestBase):
         self.assertTrue(any("provenance" in m for m in by_id["allied_2v2_skirmish"]["inputMismatches"]))
         self.assertEqual(by_id["orchard_vs_saladin_1v1"]["verdict"], "non_comparable")
         self.assertTrue(any("lordType" in m for m in by_id["orchard_vs_saladin_1v1"]["inputMismatches"]))
+
+    def test_aggregate_avg1v1_peak_army_separates_mp_two_falls_outposts_and_preserves_schema_v2_compare(self):
+        # Canonical 6-scenario suite annotates MP-Two Falls as having pre-placed outposts and 1v1 maps as False.
+        by_canonical_id = {sc.id: sc for sc in bs.CANONICAL_SCENARIOS}
+        self.assertTrue(by_canonical_id["allied_2v2_skirmish"].has_preplaced_outposts)
+        for sid in (
+            "crater_lake_1v1",
+            "open_desert_rush_1v1",
+            "mountain_chokepoint_1v1",
+            "river_crossing_1v1",
+            "orchard_vs_saladin_1v1",
+        ):
+            self.assertFalse(by_canonical_id[sid].has_preplaced_outposts, sid)
+
+        audit_ok = {
+            "passed": True,
+            "gameInstall": {"clean": True, "changeCount": 0},
+            "localLow": {"clean": True, "changeCount": 0},
+            "crusaderCaptain": {"clean": True, "changeCount": 0},
+            "hkcu": {"clean": True, "changeCount": 0},
+            "processes": {"clean": True, "residualCount": 0, "residual": []},
+        }
+        slot_plan = bs.compute_slot_plan(4, 16 * 1024 ** 3, 6)
+
+        def _make_row(
+            spec: bs.ScenarioSpec,
+            peak_army: int,
+            *,
+            include_outpost_flag: bool = True,
+            explicit_outpost_flag: bool | None = None,
+        ) -> dict:
+            seats_rows = []
+            next_custom = 30
+            for s in spec.seats:
+                if s.kind == "frontier":
+                    seats_rows.append({"seat": s.seat, "team": s.team, "kind": s.kind, "name": s.name, "lordType": -1})
+                elif s.kind == "custom":
+                    lt = s.lord_type if s.lord_type is not None else next_custom
+                    next_custom += 1
+                    seats_rows.append({
+                        "seat": s.seat, "team": s.team, "kind": s.kind, "name": s.name,
+                        "lordType": lt, "castle": s.castle_name or "Iron Gate",
+                    })
+                else:
+                    seats_rows.append({
+                        "seat": s.seat, "team": s.team, "kind": s.kind, "name": s.name,
+                        "lordType": s.lord_type if s.lord_type is not None else 4,
+                    })
+            row = {
+                "id": spec.id,
+                "mode": spec.mode,
+                "topology": spec.topology,
+                "map": spec.map_name,
+                "peaceMinutes": spec.peace_minutes,
+                "ticksLimit": spec.ticks,
+                "seed": spec.seed,
+                "seedVerified": True,
+                "prebuilt": spec.prebuilt,
+                "warChest": spec.war_chest,
+                "lockstep": True,
+                "teamRules": spec.team_rules,
+                "seats": seats_rows,
+                "status": "completed",
+                "metrics": bs.extract_scenario_metrics(
+                    make_benchmark_report(spec.id, outcome="victory", peak_army=peak_army, map_name=spec.map_name),
+                    wall_clock_seconds=40.0,
+                ),
+            }
+            if include_outpost_flag:
+                row["hasPreplacedOutposts"] = (
+                    explicit_outpost_flag
+                    if explicit_outpost_flag is not None
+                    else bool(spec.has_preplaced_outposts)
+                )
+            return row
+
+        # Full 6-scenario summary: 5 1v1 maps avg 80.0; MP-Two Falls inflated to 860 by 12 pre-placed outposts.
+        peaks_cur = {
+            "crater_lake_1v1": 72,
+            "open_desert_rush_1v1": 84,
+            "mountain_chokepoint_1v1": 68,
+            "river_crossing_1v1": 91,
+            "orchard_vs_saladin_1v1": 85,
+            "allied_2v2_skirmish": 860,
+        }
+        cur_rows = [_make_row(sc, peaks_cur[sc.id]) for sc in bs.CANONICAL_SCENARIOS]
+        cur_summary = bs.aggregate_suite_summary(
+            scenario_results=cur_rows,
+            slot_plan=slot_plan,
+            work_dir=self.root / "cur-6map",
+            game=self.root / "game",
+            lockstep=True,
+            dry_run=False,
+            publish_replays=False,
+            suite_wall_clock_seconds=120.0,
+            host_audit=audit_ok,
+        )
+        self.assertEqual(cur_summary["schemaVersion"], 2)
+        self.assertEqual(cur_summary["aggregate"]["avgPeakArmy"], 210.0)
+        self.assertEqual(cur_summary["aggregate"]["avg1v1PeakArmy"], 80.0)
+        self.assertEqual(cur_summary["aggregate"]["avgNonOutpostPeakArmy"], 80.0)
+        sc_by_id = {r["id"]: r for r in cur_summary["scenarios"]}
+        self.assertTrue(sc_by_id["allied_2v2_skirmish"]["hasPreplacedOutposts"])
+        self.assertFalse(sc_by_id["crater_lake_1v1"]["hasPreplacedOutposts"])
+
+        md_cur = bs.render_suite_report_markdown(cur_summary)
+        self.assertIn("Avg 1v1 Peak Army", md_cur)
+        self.assertIn("80.0", md_cur)
+        self.assertIn("860*", md_cur)
+        self.assertIn("pre-placed map outposts", md_cur)
+
+        # 2v2-only (outpost-only) suite yields None for avg1v1PeakArmy and avgNonOutpostPeakArmy.
+        only_2v2 = bs.aggregate_suite_summary(
+            scenario_results=[_make_row(by_canonical_id["allied_2v2_skirmish"], 860)],
+            slot_plan=bs.compute_slot_plan(1, 16 * 1024 ** 3, 1),
+            work_dir=self.root / "only-2v2",
+            game=self.root / "game",
+            lockstep=True,
+            dry_run=False,
+            publish_replays=False,
+            suite_wall_clock_seconds=60.0,
+            host_audit=audit_ok,
+        )
+        self.assertEqual(only_2v2["aggregate"]["avgPeakArmy"], 860.0)
+        self.assertIsNone(only_2v2["aggregate"]["avg1v1PeakArmy"])
+        self.assertIsNone(only_2v2["aggregate"]["avgNonOutpostPeakArmy"])
+        md_2v2 = bs.render_suite_report_markdown(only_2v2)
+        self.assertIn("n/a", md_2v2)
+
+        # Comparing two 2v2-only summaries cleanly sets avg1v1PeakArmy delta to None.
+        diff_2v2 = bs.compare_suite_summaries(only_2v2, only_2v2, baseline_label="2v2-base.json")
+        self.assertIsNone(diff_2v2["aggregateDeltas"]["avg1v1PeakArmy"])
+        self.assertIsNone(diff_2v2["aggregateDeltas"]["avgNonOutpostPeakArmy"])
+
+        # Schema v2 backward compatibility: compare new summary (1v1 avg 95.0, MP-Two Falls 600 -> avgPeakArmy 179.2)
+        # against a legacy schema v2 baseline (1v1 avg 80.0, MP-Two Falls 950 -> avgPeakArmy 225.0) lacking
+        # avg1v1PeakArmy, avgNonOutpostPeakArmy, and scenario hasPreplacedOutposts fields.
+        peaks_legacy = {
+            "crater_lake_1v1": 72,
+            "open_desert_rush_1v1": 84,
+            "mountain_chokepoint_1v1": 68,
+            "river_crossing_1v1": 91,
+            "orchard_vs_saladin_1v1": 85,
+            "allied_2v2_skirmish": 950,
+        }
+        legacy_v2_baseline = {
+            "schemaVersion": 2,
+            "generatedAt": "2026-12-18T10:00:00+00:00",
+            "passed": True,
+            "dryRun": False,
+            "lockstep": True,
+            "aggregate": {
+                "totalScenarios": 6,
+                "completedScenarios": 6,
+                "failedScenarios": 0,
+                "victories": 6,
+                "defeats": 0,
+                "unresolved": 0,
+                "winRate": 1.0,
+                "avgSurvivalTick": 85000.0,
+                "avgPeakArmy": 225.0,
+                "totalRecruits": 1260,
+                "totalStoneMined": 2640,
+                "totalIronMined": 1860,
+                "totalBuildingsLost": 24,
+                "suiteWallClockSeconds": 120.0,
+            },
+            "scenarios": [
+                _make_row(sc, peaks_legacy[sc.id], include_outpost_flag=False)
+                for sc in bs.CANONICAL_SCENARIOS
+            ],
+        }
+        peaks_improved = {
+            "crater_lake_1v1": 87,
+            "open_desert_rush_1v1": 99,
+            "mountain_chokepoint_1v1": 83,
+            "river_crossing_1v1": 106,
+            "orchard_vs_saladin_1v1": 100,
+            "allied_2v2_skirmish": 600,
+        }
+        improved_summary = bs.aggregate_suite_summary(
+            scenario_results=[_make_row(sc, peaks_improved[sc.id]) for sc in bs.CANONICAL_SCENARIOS],
+            slot_plan=slot_plan,
+            work_dir=self.root / "improved-6map",
+            game=self.root / "game",
+            lockstep=True,
+            dry_run=False,
+            publish_replays=False,
+            suite_wall_clock_seconds=115.0,
+            host_audit=audit_ok,
+        )
+        self.assertEqual(improved_summary["aggregate"]["avg1v1PeakArmy"], 95.0)
+        self.assertEqual(improved_summary["aggregate"]["avgPeakArmy"], 179.2)
+
+        cmp_v2 = bs.compare_suite_summaries(improved_summary, legacy_v2_baseline, baseline_label="legacy-v2.json")
+        self.assertEqual(cmp_v2["comparableScenarios"], 6)
+        self.assertEqual(cmp_v2["nonComparable"], 0)
+        # Raw 6-map avgPeakArmy drops (-45.8) due to MP-Two Falls outpost swing, while avg1v1PeakArmy shows true +15.0 gain.
+        self.assertEqual(cmp_v2["aggregateDeltas"]["avgPeakArmy"], -45.8)
+        self.assertEqual(cmp_v2["aggregateDeltas"]["avg1v1PeakArmy"], 15.0)
+        self.assertEqual(cmp_v2["aggregateDeltas"]["avgNonOutpostPeakArmy"], 15.0)
+        cmp_by_id = {d["id"]: d for d in cmp_v2["scenarios"]}
+        self.assertTrue(cmp_by_id["allied_2v2_skirmish"]["hasPreplacedOutposts"])
+        self.assertFalse(cmp_by_id["crater_lake_1v1"]["hasPreplacedOutposts"])
+
+        md_cmp = bs.render_suite_report_markdown(dict(improved_summary, comparison=cmp_v2))
+        self.assertIn("Aggregate Peak Army Δ:", md_cmp)
+        self.assertIn("1v1 `+15.00`", md_cmp)
+
+        # Custom manifest supports explicit boolean has_preplaced_outposts and distinguishes avg1v1PeakArmy vs avgNonOutpostPeakArmy.
+        custom_manifest = self.root / "outpost_manifest.json"
+        custom_manifest.write_text(json.dumps({
+            "scenarios": [
+                {
+                    "id": "outpost_1v1",
+                    "map": "Crater Lake",
+                    "has_preplaced_outposts": True,
+                    "seats": [
+                        {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider"},
+                        {"seat": 2, "team": 2, "kind": "classic", "name": "Saladin"},
+                    ],
+                },
+                {
+                    "id": "clean_2v2",
+                    "map": "Border Patrol",
+                    "has_preplaced_outposts": False,
+                    "seats": [
+                        {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider"},
+                        {"seat": 2, "team": 1, "kind": "frontier", "name": "The Bellfounder"},
+                        {"seat": 3, "team": 2, "kind": "classic", "name": "Saladin"},
+                        {"seat": 4, "team": 2, "kind": "classic", "name": "Wolf"},
+                    ],
+                },
+            ]
+        }), encoding="utf-8")
+        loaded_custom = bs.load_manifest(custom_manifest)
+        self.assertIs(loaded_custom[0].has_preplaced_outposts, True)
+        self.assertIs(loaded_custom[1].has_preplaced_outposts, False)
+        roundtrip_dict = bs.scenario_spec_to_manifest_dict(loaded_custom[0])
+        self.assertIs(roundtrip_dict["has_preplaced_outposts"], True)
+
+        mixed_summary = bs.aggregate_suite_summary(
+            scenario_results=[
+                _make_row(loaded_custom[0], 500, explicit_outpost_flag=True),
+                _make_row(loaded_custom[1], 110, explicit_outpost_flag=False),
+            ],
+            slot_plan=bs.compute_slot_plan(2, 16 * 1024 ** 3, 2),
+            work_dir=self.root / "mixed-custom",
+            game=self.root / "game",
+            lockstep=True,
+            dry_run=False,
+            publish_replays=False,
+            suite_wall_clock_seconds=50.0,
+            host_audit=audit_ok,
+        )
+        self.assertEqual(mixed_summary["aggregate"]["avgPeakArmy"], 305.0)
+        self.assertEqual(mixed_summary["aggregate"]["avg1v1PeakArmy"], 500.0)
+        self.assertEqual(mixed_summary["aggregate"]["avgNonOutpostPeakArmy"], 110.0)
+
+        bad_outpost_manifest = self.root / "bad_outpost_manifest.json"
+        bad_outpost_manifest.write_text(json.dumps({
+            "scenarios": [{
+                "id": "bad_flag",
+                "map": "Crater Lake",
+                "has_preplaced_outposts": "yes",
+                "seats": [
+                    {"seat": 1, "team": 1, "kind": "frontier", "name": "The Copper Rider"},
+                    {"seat": 2, "team": 2, "kind": "classic", "name": "Saladin"},
+                ],
+            }]
+        }), encoding="utf-8")
+        with self.assertRaises(bs.ManifestValidationError):
+            bs.load_manifest(bad_outpost_manifest)
 
 
 class OfflineCSharpCompilationTests(BenchmarkSuiteTestBase):
