@@ -404,14 +404,18 @@ public sealed unsafe partial class Captain
         var first=towers.FirstOrDefault(s=>own.Any(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) &&
             Math.Abs(b.X-s.X)<=3 && Math.Abs(b.Y-s.Y)<=3) && work.Any(a=>a.Mapper==StairMapper &&
             SupportDistance(a.X,a.Y,s.X,s.Y)<=6 && !a.Confirmed && a.Tries<6)) ?? towers.FirstOrDefault(s=>!s.Confirmed) ?? towers.FirstOrDefault();
-        if(first==null)return work.OrderBy(s=>s.Tries>=6?1:0).ThenBy(s=>s.Tries);
+        if(first==null)return work
+            .OrderBy(s=>LayerRepairSite(s) && IsStoneGateMapper(s.Mapper) ? 0 :
+                LayerRepairSite(s) && s.Mapper==WallMapper && !s.TowerAccess ? 1 : 2)
+            .ThenBy(s=>s.Tries>=6?1:0).ThenBy(s=>IsStoneGateMapper(s.Mapper)?0:1).ThenBy(s=>s.Tries);
         Func<Site,bool> isFirstCluster=s=>s==first ||
             (s.TowerAccess || s.Mapper==StairMapper) && SupportDistance(s.X,s.Y,first.X,first.Y)<=6;
         Func<Site,int> rank=s=>s.Tries>=6 ? 9 : s==first ? 0 :
             (s.TowerAccess || s.Mapper==StairMapper) && SupportDistance(s.X,s.Y,first.X,first.Y)<=6 ? s.Mapper==WallMapper?1:2 :
             prioritizeLookout && s.Mapper==LookoutTowerMapper && !s.KeepPost ? 2 : CastleTowerMapper(s.Mapper) ? 3 : s.TowerAccess ? 4 : s.Mapper==StairMapper ? 5 : IsStoneGateMapper(s.Mapper) ? 6 : 7;
         return work
-            .OrderBy(s=>LayerRepairSite(s) && (s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper))?0:1)
+            .OrderBy(s=>LayerRepairSite(s) && IsStoneGateMapper(s.Mapper) ? 0 :
+                LayerRepairSite(s) && s.Mapper==WallMapper && !s.TowerAccess ? 1 : 2)
             .ThenBy(s=>preferTowersFirst && isFirstCluster(s)?0:1)
             .ThenBy(s=>shared!=null && (s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper))?0:1)
             .ThenBy(rank).ThenBy(s=>s.Tries);
@@ -615,8 +619,10 @@ public sealed unsafe partial class Captain
             own.Count(b=>b.Type==Stockpile));
         bool preferTowersFirst=frontierName!=null && !hasClimbableTower;
         var orderedWork=FrontierCurtainWork(own,remainingPeace,fullDefenseFunded,preferTowersFirst).ToList();
-        // Prioritize actionable observed breaches first; if every breached site is obstructed or
-        // cooling down after repeated failed repairs, fall through to finish sealing unbuilt curtain walls/gates.
+        // Prioritize actionable observed breaches first; if every breached site is obstructed,
+        // paused by enemy proximity, or cooling down after repeated failed repairs, fall through
+        // to finish sealing unbuilt curtain walls/gates.
+        bool enemyPausedBreach=false;
         for(int pass=0;pass<(initialBreach ? 2 : 1);pass++) {
             bool observedBreach=pass==0 && initialBreach;
             bool sealingFallback=pass==1;
@@ -640,6 +646,21 @@ public sealed unsafe partial class Captain
                     ObserveLayerSite(site);site.Confirmed=true; site.Tries=0; site.Next=tick+1200; continue;
                 }
                 site.Confirmed=false;
+                if(observedRepair && BreachRepairBlockedByEnemies(site)) {
+                    site.Next=0;
+                    enemyPausedBreach=true;
+                    if(tick>=nextBreachPauseLog) {
+                        Log(tick,"Castle breach repair paused at "+site.X+","+site.Y+" while enemies are inside build-block proximity.");
+                        nextBreachPauseLog=tick+600;
+                    }
+                    continue;
+                }
+                if(observedRepair && BreachRepairBlockedByFriendlyUnit(site)) {
+                    site.Next=0;
+                    enemyPausedBreach=true;
+                    continue;
+                }
+                if(wall && !site.TowerAccess && RepairWallWouldTrapInterior(site,buildings))continue;
                 if(!FrontierAccessReady(site,own))continue;
                 if(CurtainWallBlockedByUnbuiltGate(site,buildings,observedRepair))continue;
                 if(!observedRepair && curtainDeferred && (wall && !site.TowerAccess || IsStoneGateMapper(mapper)))continue;
@@ -649,6 +670,7 @@ public sealed unsafe partial class Captain
                 if(CurtainAccessBlocksInnerOutlet(site)) { site.Next=tick+600; continue; }
                 // Never build a new outer wall tile across an existing inner-tier gatehouse outlet.
                 if(shared!=null && wall && !site.TowerAccess && previousPerimeters.Count>0 &&
+                    RingContainingSite(site)==shared &&
                     previousPerimeters.Any(p=>p.BlocksGateOutlet(site.X,site.Y,false))) {
                     if(tick>=nextBypass) {
                         if(BypassCurtain(site.X,site.Y,buildings))RefreshCurtain();
@@ -671,6 +693,7 @@ public sealed unsafe partial class Captain
                 bool onStandingFarm = wall && ((tile.logic_layer & TeamEnclosure.FarmPlotFlag) != 0 ||
                     TeamEnclosure.OnStandingFarmFootprint(buildings, site.X, site.Y));
                 if(shared!=null && wall && !site.TowerAccess && tick>=nextBypass &&
+                    RingContainingSite(site)==shared &&
                     (tile.structure_layer!=0 || tile.path_connection_layer<=0 || onStandingFarm || site.Tries>=4 && site.Tries%2==0)) {
                     if(BypassCurtain(site.X,site.Y,buildings)) {
                         Log(tick,"Linking the wall around blocked tile "+site.X+","+site.Y+".");
@@ -698,20 +721,22 @@ public sealed unsafe partial class Captain
                     }
                     continue;
                 }
-                LogEstateOrder(tick,hud,immediateOnly ? "close-threat fortification" : "curtain fortification",
+                LogEstateOrder(tick,hud,observedRepair ? "breach repair" : immediateOnly ? "close-threat fortification" : "curtain fortification",
                     mapper,site.X,site.Y,"assigned site at keep distance "+SupportDistance(site.X,site.Y,home.X,home.Y));
                 if(wall || mapper==StairMapper) {
                     playerOrders.BeginMapTool((Enums.eMappers)mapper);
                     drawing=site; drawPhase=0; MouseX=site.X; MouseY=site.Y;
                 } else playerOrders.PlaceMapTool((Enums.eMappers)mapper,site.X,site.Y);
+                if(observedRepair)
+                    Log(tick,"Castle breach repair: "+(IsStoneGateMapper(mapper) ? "replacing destroyed gatehouse" : "re-sealing breached wall")+" at "+site.X+","+site.Y+".");
                 site.Tries++;
                 site.Next=tick+(observedRepair ? (site.Tries<3 ? 240 : 1200) : shared!=null && site.Tries>=3 ? 1800 : 360);
-                nextCurtainBuild=tick+60;
+                nextCurtainBuild=tick+(observedRepair ? 20 : 60);
                 return true;
             }
         }
         FinalizePerimeterEnclosure(tick,buildings);
-        nextCurtainBuild=tick+60;
+        nextCurtainBuild=tick+(enemyPausedBreach ? 10 : 60);
         return false;
     }
 }

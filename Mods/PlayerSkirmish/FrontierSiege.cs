@@ -183,7 +183,7 @@ public sealed unsafe partial class Captain
         foreach(var group in ours.GroupBy(u=>u.Type)) frontierRoster[group.Key]=group.Count();
         ReconcileFrontierHireFloor(tick);
         frontierThreat=troops.Count(u=>Opposes(u.Owner) && (FieldSoldier(u) || Siege(u.Type)) && u.Distance(home.X,home.Y)<45);
-        var mounts=new HashSet<uint>(ours.Where(u=>u.Type==MountedBallista).Select(u=>u.Serial));
+        var mounts=new HashSet<uint>(ours.Where(u=>IsDefensiveTowerMount(u.Type)).Select(u=>u.Serial));
         freeFieldEngineers=ours.Count(u=>u.Type==Engineer && EngineerAvailable(u,tick) &&
             !(assignedTowerCrew.ContainsKey(u.Serial) && mounts.Contains(assignedTowerCrew[u.Serial])) &&
             !assignedSiegeCrew.ContainsKey(u.Serial) && !FrontierMoatReserved(u));
@@ -486,7 +486,9 @@ public sealed unsafe partial class Captain
             Count(frontierRoster,BedouinHealer)<2 && funds>110) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_HEALER);return;
         }
-        if(Count(counts,EngineersGuild)>0 && Count(frontierRoster,MountedBallista)>0 && Count(frontierRoster,Engineer)<2 &&
+        int towerMounts=EffectiveFrontierCount(MountedBallista,tick)+EffectiveFrontierCount(Mangonel,tick);
+        int wantedTowerEngineers=Math.Min(6,towerMounts*2);
+        if(Count(counts,EngineersGuild)>0 && towerMounts>0 && EffectiveFrontierCount(Engineer,tick)<wantedTowerEngineers &&
             funds>=35 && (frontierHomeGuard.Count>=4 || frontierThreat>=5)) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER);return;
         }
@@ -913,6 +915,22 @@ public sealed unsafe partial class Captain
             }
         }
         return best;
+    }
+
+    private bool FrontierLordEndangered(List<Soldier> foes)
+    {
+        if(frontierLord==null || foes==null)return false;
+        bool wounded=frontierLord.MaxHealth>0 && frontierLord.Health<=frontierLord.MaxHealth*3/4;
+        for(int i=0;i<foes.Count;i++) {
+            var u=foes[i];
+            if(!Opposes(u.Owner))continue;
+            if(!FieldSoldier(u) && !Siege(u.Type))continue;
+            int d=u.Distance(frontierLord.X,frontierLord.Y);
+            bool melee=!CastleShooter(u) && !Ranged(u.Type) && !Siege(u.Type);
+            if(melee && d<=14)return true;
+            if(wounded && d<=24)return true;
+        }
+        return false;
     }
 
     private bool ProtectFrontierLord(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings)
@@ -1615,7 +1633,8 @@ public sealed unsafe partial class Captain
         if(peaceActive || home==null || enemy==null || enemyLord==null)return false;
         if(frontierThreat>0 || closeWorkforceThreat>0 || castleDefenseStarted>0)return false;
         if(foes.Any(u=>(FieldSoldier(u) || Siege(u.Type)) && u.Distance(home.X,home.Y)<=75))return false;
-        var field=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial)).ToList();
+        if(DetectThreateningSiegeEngines(foes,sites).Count>0)return false;
+        var field=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial)).ToList();
         if(frontierMarching && field.Count>=12)return true;
         bool fortress=sites!=null && sites.Any(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)));
         if(!OwnKeepReadyForOffensiveSiege(sites,ours,frontierFoes,fortress))return false;
@@ -1625,7 +1644,7 @@ public sealed unsafe partial class Captain
     private bool RunFrontierSiege(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud)
     {
         if(peaceActive || enemyLord==null)return false;
-        var field=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial)).OrderByDescending(u=>frontierColumn.Contains(u.Serial))
+        var field=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial)).OrderByDescending(u=>frontierColumn.Contains(u.Serial))
             .ThenBy(u=>u.Distance(enemy.X,enemy.Y)).ThenBy(u=>u.Serial).ToList();
         bool danger=frontierThreat>=Math.Max(7,frontierHomeGuard.Count/2);
         if(danger) {

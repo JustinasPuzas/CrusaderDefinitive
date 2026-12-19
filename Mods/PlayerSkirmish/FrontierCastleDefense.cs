@@ -14,7 +14,7 @@ public sealed unsafe partial class Captain
     private readonly Dictionary<int,int> castleRejectedPosts=new Dictionary<int,int>();
     private readonly HashSet<uint> castleFlank=new HashSet<uint>(),castlePosting=new HashSet<uint>();
     private int castleFlankPhase,castleFlankStarted,castleFlankNext,castleFlankX,castleFlankY,castleFlankInitial;
-    private int castleFlankApproachX,castleFlankApproachY;
+    private int castleFlankApproachX,castleFlankApproachY,castleFlankCooldownUntil;
     private uint castleFlankTarget;
     private int castlePostId,castlePostTick,castlePostDistance;
     private int castleIncomingCount,castleIncomingTick;
@@ -85,20 +85,212 @@ public sealed unsafe partial class Captain
     private static bool CastleShooter(Soldier unit)
     {return GuardArcher(unit) || unit.Type==BedouinSkirmisher;}
 
+    private static bool IsEnemySiegeEngine(Soldier unit)
+    {return unit!=null && Siege(unit.Type);}
+
+    private static int SiegeEngineThreatRange(int type)
+    {
+        switch(type) {
+            case FieldTrebuchet: return 85;
+            case FireBallista:
+            case MountedBallista: return 70;
+            case FieldCatapult: return 65;
+            case BatteringRam:
+            case SiegeTowerUnit: return 55;
+            default: return 60;
+        }
+    }
+
+    private static bool SiegeSortieRangedMobile(Soldier unit)
+    {return unit.Type==Horse;}
+
+    private static bool SiegeSortieMounted(Soldier unit)
+    {return unit.Type==Horse || unit.Type==Knight || unit.Type==CamelLancer || unit.Type==BedouinHeavyCamel;}
+
+    private static bool SiegeSortieFastMelee(Soldier unit)
+    {return unit.Type==Assassin || unit.Type==Maceman || unit.Type==Sword;}
+
+    private static int SiegeSortieUnitTier(Soldier unit)
+    {
+        if(unit.Type==Horse)return 0;
+        if(unit.Type==Knight || unit.Type==CamelLancer || unit.Type==BedouinHeavyCamel)return 1;
+        if(unit.Type==Assassin || unit.Type==Maceman)return 2;
+        if(unit.Type==Sword)return 3;
+        if(unit.Type==BedouinSkirmisher || unit.Type==Bow)return 4;
+        return 99;
+    }
+
     private static bool CastleMobile(Soldier unit)
-    {return unit.Type==Horse || unit.Type==CamelLancer || unit.Type==Knight || unit.Type==BedouinHeavyCamel || unit.Type==BedouinSkirmisher || unit.Type==Bow;}
+    {return SiegeSortieUnitTier(unit)<99;}
 
     private bool CastleOwnFort(Building site)
     {return site.Owner==seat && (TeamEnclosure.Tower(site.Type) || TeamEnclosure.Gate(site.Type));}
 
+    private bool IsSiegeEngineThreateningCastle(Soldier engine,List<Building> forts)
+    {
+        if(home==null || engine==null || !Opposes(engine.Owner) || !IsEnemySiegeEngine(engine))return false;
+        int range=SiegeEngineThreatRange(engine.Type);
+        if(engine.Distance(home.X+3,home.Y+3)<=Math.Max(range+15,85))return true;
+        if(forts!=null && forts.Any(f=>CastleOwnFort(f) && engine.Distance(f.X+2,f.Y+2)<=range))return true;
+        if(curtain!=null && curtain.Any(s=>(s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper)) &&
+            s.Confirmed && engine.Distance(s.X,s.Y)<=range))return true;
+        return false;
+    }
+
+    private List<Soldier> DetectThreateningSiegeEngines(List<Soldier> foes,List<Building> sites)
+    {
+        var result=new List<Soldier>();
+        if(home==null || foes==null || foes.Count==0)return result;
+        var forts=sites==null ? null : sites.Where(CastleOwnFort).ToList();
+        for(int i=0;i<foes.Count;i++) {
+            var u=foes[i];
+            if(IsSiegeEngineThreateningCastle(u,forts))result.Add(u);
+        }
+        return result;
+    }
+
+    private static bool CanSortieEngageSiegeTarget(Soldier engine,List<Soldier> party)
+    {
+        if(engine==null || party==null || party.Count==0)return false;
+        if(engine.Type==MountedBallista && engine.Elevation>0)
+            return party.All(u=>u.Type==Horse || u.Type==Bow || u.Type==BedouinSkirmisher);
+        return true;
+    }
+
+    private double ScoreSiegeSortieTarget(Soldier engine,List<Soldier> party,List<Soldier> foes,List<Building> forts)
+    {
+        if(home==null || engine==null || party==null || party.Count==0 || !CanSortieEngageSiegeTarget(engine,party))
+            return double.NegativeInfinity;
+        double partyStrength=CastleStrength(party);
+        if(partyStrength<=0)return double.NegativeInfinity;
+        double screenStrength=CastleScreenStrength(
+            foes.Where(u=>u.Serial!=engine.Serial && !IsEnemySiegeEngine(u) && u.Distance(engine.X,engine.Y)<=18),party);
+        double maxScreenRatio=party.All(SiegeSortieRangedMobile) ? 0.80 : 0.65;
+        if(screenStrength>partyStrength*maxScreenRatio)return double.NegativeInfinity;
+        int wallDist=forts!=null && forts.Count>0
+            ? forts.Min(f=>engine.Distance(f.X+2,f.Y+2))
+            : engine.Distance(home.X+3,home.Y+3);
+        double typeScore;
+        switch(engine.Type) {
+            case FieldTrebuchet: typeScore=115.0; break;
+            case FieldCatapult: typeScore=110.0; break;
+            case BatteringRam: typeScore=100.0+(wallDist<=24 ? 30.0 : 0.0); break;
+            case SiegeTowerUnit: typeScore=95.0+(wallDist<=24 ? 25.0 : 0.0); break;
+            case FireBallista: typeScore=90.0; break;
+            case MountedBallista: typeScore=80.0; break;
+            default: typeScore=70.0; break;
+        }
+        double exposureRatio=Math.Min(1.0,screenStrength/partyStrength);
+        double hpFrac=engine.MaxHealth==0 ? 1.0 : Math.Min(1.0,(double)engine.Health/engine.MaxHealth);
+        return typeScore - exposureRatio*80.0 - Math.Min(80,wallDist)*0.6 + (1.0-hpFrac)*20.0;
+    }
+
+    private Soldier SelectSiegeSortieTarget(List<Soldier> party,List<Soldier> foes,List<Building> forts)
+    {
+        if(party==null || party.Count==0 || foes==null)return null;
+        Soldier best=null;
+        double bestScore=double.NegativeInfinity;
+        foreach(var engine in DetectThreateningSiegeEngines(foes,forts)) {
+            double score=ScoreSiegeSortieTarget(engine,party,foes,forts);
+            if(double.IsNegativeInfinity(score))continue;
+            if(best==null || score>bestScore+0.001 ||
+                Math.Abs(score-bestScore)<=0.001 && (engine.Distance(home.X,home.Y)<best.Distance(home.X,home.Y) ||
+                    engine.Distance(home.X,home.Y)==best.Distance(home.X,home.Y) && engine.Serial<best.Serial)) {
+                best=engine;
+                bestScore=score;
+            }
+        }
+        return best;
+    }
+
+    private int MinimumKeepGuardCount(List<Soldier> local,List<Soldier> incoming)
+    {
+        int baseGuard=Math.Max(8,frontierHomeGuard!=null ? frontierHomeGuard.Count : 0);
+        int closeFoes=incoming==null ? 0 : incoming.Count(u=>!IsEnemySiegeEngine(u) && u.Distance(home.X+3,home.Y+3)<=34);
+        int required=Math.Max(baseGuard,Math.Min(20,8+closeFoes));
+        return Math.Min(local.Count,required);
+    }
+
+    private List<Soldier> SelectSiegeSortieForce(List<Soldier> local,List<Soldier> incoming,List<Soldier> foes,List<Building> forts)
+    {
+        var empty=new List<Soldier>();
+        if(home==null || local==null || local.Count==0)return empty;
+        if(FrontierLordEndangered(foes))return empty;
+        if(incoming!=null && incoming.Count(u=>!IsEnemySiegeEngine(u) && u.Distance(home.X+3,home.Y+3)<14)>=5)return empty;
+        var available=local.Where(u=>CastleMobile(u) &&
+                !frontierHomeGuard.Contains(u.Serial) && !castlePosting.Contains(u.Serial) &&
+                !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) &&
+                !towerWatch.Contains(u.Serial) && !FrontierSupportReserved(u) &&
+                !GateApproachReserved(u) && !FrontierMoatReserved(u) &&
+                !batteryScreen.Contains(u.Serial) && !breachParty.Contains(u.Serial) &&
+                !resourcePatrol.Contains(u.Serial) && !CastleOnTower(u,forts) &&
+                (u.MaxHealth==0 || (double)u.Health/u.MaxHealth>=0.75))
+            .OrderBy(SiegeSortieUnitTier).ThenBy(u=>u.Distance(home.X+3,home.Y+3)).ThenBy(u=>u.Serial).ToList();
+        if(available.Count==0)return empty;
+        int minGuard=MinimumKeepGuardCount(local,incoming);
+        int surplus=Math.Max(0,local.Count-minGuard);
+        int bound=Math.Min(18,Math.Min(available.Count,Math.Min(surplus,Math.Max(4,local.Count/3))));
+        int minSortie=available.Take(Math.Min(3,available.Count)).All(SiegeSortieMounted) ? 3 : 4;
+        if(bound<minSortie)return empty;
+        var party=available.Take(bound).ToList();
+        var partyIds=new HashSet<uint>(party.Select(u=>u.Serial));
+        var remaining=local.Where(u=>!partyIds.Contains(u.Serial)).ToList();
+        if(remaining.Count<minGuard)return empty;
+        var closeKeepAttackers=incoming==null ? new List<Soldier>() : incoming.Where(u=>!IsEnemySiegeEngine(u) &&
+            (u.Distance(home.X+3,home.Y+3)<=34 || forts!=null && forts.Any(f=>u.Distance(f.X+2,f.Y+2)<=22))).ToList();
+        if(closeKeepAttackers.Count>0 && CastleStrength(remaining)<CastleStrength(closeKeepAttackers)*1.15)return empty;
+        if(castleEngaged && incoming!=null) {
+            double nonSiegePressure=CastleStrength(incoming.Where(u=>!IsEnemySiegeEngine(u)));
+            if(nonSiegePressure>0 && CastleStrength(remaining)<nonSiegePressure*0.85)return empty;
+        }
+        return party;
+    }
+
+    private bool ShouldAbortSiegeSortie(int tick,List<Soldier> men,Soldier target,List<Soldier> incoming,List<Soldier> foes,List<Building> forts,out string reason)
+    {
+        if(men==null || men.Count==0) {reason="no surviving sortie troops";return true;}
+        if(FrontierLordEndangered(foes)) {reason="lord endangered";return true;}
+        if(incoming!=null && incoming.Count(u=>!IsEnemySiegeEngine(u) && u.Distance(home.X+3,home.Y+3)<14)>=5) {
+            reason="keep inner perimeter under heavy assault";return true;
+        }
+        if(castleFlankInitial>0 && men.Count*3<castleFlankInitial*2) {reason="sortie sustained heavy casualties";return true;}
+        if(men.Average(u=>u.MaxHealth==0 ? 1.0 : (double)u.Health/u.MaxHealth)<0.60) {reason="sortie average health low";return true;}
+        if(tick-castleFlankStarted>5500) {reason="sortie duration limit reached";return true;}
+        if(target==null) {reason="target destroyed or gone";return true;}
+        double sortieStrength=CastleStrength(men);
+        double targetScreen=CastleScreenStrength(
+            foes.Where(u=>u.Serial!=target.Serial && !IsEnemySiegeEngine(u) && u.Distance(target.X,target.Y)<=18),men);
+        int cx=(int)men.Average(u=>u.X), cy=(int)men.Average(u=>u.Y);
+        double localPressure=CastleScreenStrength(
+            foes.Where(u=>!IsEnemySiegeEngine(u) && u.Distance(cx,cy)<=16),men);
+        double maxRatio=men.All(SiegeSortieRangedMobile) ? 0.90 : 0.85;
+        if(targetScreen>sortieStrength*maxRatio || localPressure>sortieStrength*maxRatio) {
+            reason="sortie overwhelmed by enemy screen";return true;
+        }
+        if(men.All(SiegeSortieRangedMobile)) {
+            double closeMelee=CastleScreenStrength(
+                foes.Where(u=>RiderMelee(u) && u.Distance(cx,cy)<=10),men);
+            if(closeMelee>sortieStrength*0.55) {reason="mounted sortie threatened by close melee";return true;}
+        }
+        reason=null;
+        return false;
+    }
+
     private bool CastleHasStairs(Building tower)
     {
-        if(curtain==null)return false;
-        var access=frontierEarlyPost==null ? curtain : frontierEarlyPost.Concat(curtain);
-        if(firstCurtain!=null)access=access.Concat(firstCurtain);
-        if(resourceCurtain!=null)access=access.Concat(resourceCurtain);
-        return access.Any(s=>s.Mapper==StairMapper && Math.Abs(s.X-tower.X)<=12 && Math.Abs(s.Y-tower.Y)<=12 &&
-            TeamEnclosure.Stair(castleTerrain(s.X,s.Y)));
+        var read=castleTerrain ?? layerTerrain ?? Terrain;
+        if(curtain!=null) {
+            var access=frontierEarlyPost==null ? curtain : frontierEarlyPost.Concat(curtain);
+            if(firstCurtain!=null)access=access.Concat(firstCurtain);
+            if(resourceCurtain!=null)access=access.Concat(resourceCurtain);
+            if(access.Any(s=>s.Mapper==StairMapper && Math.Abs(s.X-tower.X)<=12 && Math.Abs(s.Y-tower.Y)<=12 &&
+                TeamEnclosure.Stair(read(s.X,s.Y))))return true;
+        }
+        for(int dx=-4;dx<=9;dx++)for(int dy=-4;dy<=9;dy++) {
+            int x=tower.X+dx,y=tower.Y+dy;
+            if(GameWorld.ContainsCoordinate(x,y) && TeamEnclosure.Stair(read(x,y)))return true;
+        }
+        return false;
     }
 
     private bool DefendFrontierCastle(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites)
@@ -110,10 +302,18 @@ public sealed unsafe partial class Captain
         var forts=sites.Where(CastleOwnFort).Where(b=>SupportDistance(home.X,home.Y,b.X,b.Y)<=55).ToList();
         var threats=foes.Where(u=>FieldSoldier(u) || Siege(u.Type)).Where(u=>u.Distance(home.X,home.Y)<=90).ToList();
         var incoming=new List<Soldier>();
+        var incomingSerials=new HashSet<uint>();
         foreach(var unit in threats) {
             int distance=unit.Distance(home.X,home.Y),previous;
             bool advancing=castleApproach.TryGetValue(unit.Serial,out previous) && distance+2<previous;
-            if(distance<=52 || advancing || forts.Any(b=>unit.Distance(b.X,b.Y)<=32))incoming.Add(unit);
+            if(distance<=52 || advancing || forts.Any(b=>unit.Distance(b.X,b.Y)<=32)) {
+                incoming.Add(unit);
+                incomingSerials.Add(unit.Serial);
+            }
+        }
+        var threateningSiege=DetectThreateningSiegeEngines(foes,forts);
+        foreach(var engine in threateningSiege) {
+            if(incomingSerials.Add(engine.Serial))incoming.Add(engine);
         }
         castleIncomingCount=incoming.Count;
         castleIncomingTick=tick;
@@ -124,7 +324,7 @@ public sealed unsafe partial class Captain
         castleApproach.Clear();
         foreach(var unit in threats)castleApproach[unit.Serial]=unit.Distance(home.X,home.Y);
         double pressure=CastleStrength(incoming);
-        bool urgent=incoming.Count>=5 || incoming.Any(u=>Siege(u.Type)) && incoming.Count>=2;
+        bool urgent=incoming.Count>=5 || threateningSiege.Count>0 || incoming.Any(u=>Siege(u.Type)) && incoming.Count>=2;
         if(urgent) {
             castleLastPressure=tick;
             castlePeakPressure=Math.Max(castlePeakPressure,pressure);
@@ -132,10 +332,12 @@ public sealed unsafe partial class Captain
                 castleDefenseStarted=tick;
                 castleEngaged=false;
                 frontierMarching=false;frontierColumn.Clear();
-                Log(tick,"Castle defense: holding the garrison against "+incoming.Count+" approaching troops.");
+                Log(tick,"Castle defense: holding the garrison against "+incoming.Count+" approaching troops"+
+                    (threateningSiege.Count>0 ? " ("+threateningSiege.Count+" siege engines)" : "")+".");
             }
         }
         if(castleDefenseStarted==0) {
+            if(castleFlank.Count>0 && RunCastleFlank(tick,fighters,incoming,foes,forts,sites,pressure))return true;
             // The first online garrison may arrive as a handful of shooters.
             bool firstGarrison=onlineMatch && peaceEndTick>0 && tick-peaceEndTick<=2400;
             if(StationCastleShooters(tick,local,incoming,sites,forts,firstGarrison))return true;
@@ -145,13 +347,13 @@ public sealed unsafe partial class Captain
         if(close) {castleEngaged=true;castleLastContact=tick;}
         // A stationary army outside the defenses must not pin a whole settlement
         // indefinitely. Keep a short recovery interval after a real engagement.
-        bool ended=tick-castleLastPressure>1200 || !close && tick-castleLastContact>6500 && tick-castleDefenseStarted>6500;
+        bool ended=threateningSiege.Count==0 && (tick-castleLastPressure>1200 || !close && tick-castleLastContact>6500 && tick-castleDefenseStarted>6500);
         if(ended && castleFlank.Count==0) {
             Log(tick,"Castle defense: approaches cleared; releasing the field reserve.");
             castleDefenseStarted=castleLastContact=0;castlePeakPressure=0;castleEngaged=false;
             castlePosting.Clear();return false;
         }
-        if(RunCastleFlank(tick,fighters,incoming,foes,forts,pressure))return true;
+        if(RunCastleFlank(tick,fighters,incoming,foes,forts,sites,pressure))return true;
         if(tick<castleNextOrder)return true;
         if(StationCastleShooters(tick,local,incoming,sites,forts))return true;
         var reserve=fighters.Where(u=>!castleFlank.Contains(u.Serial) && !castlePosting.Contains(u.Serial) &&
@@ -281,65 +483,104 @@ public sealed unsafe partial class Captain
         return false;
     }
 
-    private bool RunCastleFlank(int tick,List<Soldier> ours,List<Soldier> incoming,List<Soldier> foes,List<Building> forts,double pressure)
+    private bool CastleDirectApproachClear(Soldier lead,Soldier target,List<Soldier> foes)
+    {
+        if(lead==null || target==null)return false;
+        var read=castleTerrain ?? Terrain;
+        int steps=Math.Max(1,lead.Distance(target.X,target.Y));
+        int risk=0;
+        for(int i=1;i<=6;i++) {
+            int sx=lead.X+(target.X-lead.X)*i/6, sy=lead.Y+(target.Y-lead.Y)*i/6;
+            if(!GameWorld.ContainsCoordinate(sx,sy))return false;
+            var tile=read(sx,sy);
+            if(tile.path_connection_layer<=0 || (tile.logic_layer&MoatFlag)!=0)return false;
+            risk+=foes.Count(u=>u.Serial!=target.Serial && !IsEnemySiegeEngine(u) && FieldSoldier(u) && u.Distance(sx,sy)<14);
+        }
+        return risk<=3 && steps<=85;
+    }
+
+    private bool RunCastleFlank(int tick,List<Soldier> ours,List<Soldier> incoming,List<Soldier> foes,List<Building> forts,List<Building> sites,double pressure)
     {
         var men=ours.Where(u=>castleFlank.Contains(u.Serial)).ToList();
-        var target=foes.FirstOrDefault(u=>u.Serial==castleFlankTarget && Siege(u.Type));
+        var target=foes.FirstOrDefault(u=>u.Serial==castleFlankTarget && IsEnemySiegeEngine(u));
         if(castleFlank.Count>0) {
-            bool wounded=men.Count>0 && men.Average(u=>u.MaxHealth==0?1:(double)u.Health/u.MaxHealth)<0.6;
-            double screen=target==null ? 0 : CastleScreenStrength(foes.Where(u=>!Siege(u.Type) && u.Distance(target.X,target.Y)<=18),men);
-            bool endangered=incoming.Count(u=>u.Distance(home.X,home.Y)<14)>=5;
-            bool recall=target==null || wounded || men.Count*3<castleFlankInitial*2 || screen>CastleStrength(men)*0.85 || endangered || tick-castleFlankStarted>5500;
+            if(men.Count==0) {castleFlank.Clear();castleFlankPhase=0;castleFlankTarget=0;return false;}
+            // If our target siege engine was destroyed and the sortie is still healthy and safe,
+            // seamlessly retarget an adjacent exposed threatening siege engine before recalling.
+            if(target==null && castleFlankPhase!=4 && !FrontierLordEndangered(foes)) {
+                int cx=(int)men.Average(u=>u.X), cy=(int)men.Average(u=>u.Y);
+                var nearbyEngines=DetectThreateningSiegeEngines(foes,forts)
+                    .Where(e=>e.Distance(cx,cy)<=35).ToList();
+                var nextTarget=SelectSiegeSortieTarget(men,nearbyEngines.Concat(foes.Where(u=>!IsEnemySiegeEngine(u))).ToList(),forts);
+                string nextAbort;
+                if(nextTarget!=null && !ShouldAbortSiegeSortie(tick,men,nextTarget,incoming,foes,forts,out nextAbort)) {
+                    target=nextTarget;
+                    castleFlankTarget=nextTarget.Serial;
+                    castleFlankPhase=3;
+                    castleFlankNext=0;
+                    Log(tick,"Castle defense: counter-sniping sortie retargeting exposed siege engine "+nextTarget.Type+" at "+nextTarget.X+","+nextTarget.Y+".");
+                }
+            }
+            string abortReason;
+            bool recall=ShouldAbortSiegeSortie(tick,men,target,incoming,foes,forts,out abortReason);
             if(recall && castleFlankPhase!=4) {
                 castleFlankPhase=4;castleFlankNext=0;
-                Log(tick,"Castle defense: recalling flank after losses, screening or pressure on the keep.");
+                if(target!=null)castleFlankCooldownUntil=tick+400;
+                Log(tick,"Castle defense: recalling counter-sniping sortie ("+abortReason+").");
             }
-            if(men.Count==0) {castleFlank.Clear();castleFlankPhase=0;return false;}
             if(tick<castleFlankNext)return false;
             if(castleFlankPhase==4) {
                 var away=men.Where(u=>u.Distance(home.X+3,home.Y+3)>10).ToList();
-                if(away.Count==0 || tick-castleFlankStarted>8500) {castleFlank.Clear();castleFlankPhase=0;return false;}
+                if(away.Count==0 || tick-castleFlankStarted>8500) {
+                    castleFlank.Clear();castleFlankPhase=0;castleFlankTarget=0;return false;
+                }
                 Order(tick,"Recall castle flank",away,home.X+3,home.Y+3,new int[0]);castleFlankNext=tick+1200;return true;
             }
             int arrived=men.Count(u=>u.Distance(castleFlankX,castleFlankY)<=10);
-            if(castleFlankPhase==1 && arrived>=Math.Max(3,men.Count*2/3)) {
+            if(castleFlankPhase==1 && arrived>=Math.Max(2,men.Count*2/3)) {
                 castleFlankPhase=2;
                 Log(tick,"Castle defense: flank reached the lateral staging point.");
                 castleFlankX=castleFlankApproachX;castleFlankY=castleFlankApproachY;
                 Order(tick,"Flank staging",men,castleFlankX,castleFlankY,new int[0]);
                 castleFlankNext=tick+500;return true;
             }
-            if(castleFlankPhase==2 && arrived>=Math.Max(3,men.Count*2/3))castleFlankPhase=3;
+            if(castleFlankPhase==2 && arrived>=Math.Max(2,men.Count*2/3))castleFlankPhase=3;
             if(castleFlankPhase==3 && target!=null) {
-                Order(tick,"Castle flank siege engine",men,target.X,target.Y,new[]{target.Id});castleFlankNext=tick+1200;return true;
+                Order(tick,"Castle flank siege engine",men,target.X,target.Y,new[]{target.Id});castleFlankNext=tick+900;return true;
             }
             // A staged march retains its order until arrival or a real recall.
             return false;
         }
-        var local=ours.Where(u=>u.Distance(home.X,home.Y)<=75).ToList();
-        if(!castleEngaged || tick-castleLastContact>2000 || pressure<=0 || local.Count<24 || forts.Count==0)return false;
-        var available=local.Where(u=>CastleMobile(u) && !frontierHomeGuard.Contains(u.Serial) && !castlePosting.Contains(u.Serial) &&
-            !CastleOnTower(u,forts) && (u.MaxHealth==0 || (double)u.Health/u.MaxHealth>=0.75)).OrderBy(u=>u.Type==Horse?0:1).ThenBy(u=>u.Serial).ToList();
-        int size=Math.Min(24,Math.Min(available.Count,local.Count/4));
-        if(size<5)return false;
-        var party=available.Take(size).ToList();
-        double reserve=CastleStrength(local.Where(u=>!party.Contains(u)));
-        bool weakened=pressure<castlePeakPressure*0.8;
-        if(reserve<pressure*(weakened?0.8:1.0))return false;
-        foreach(var gun in foes.Where(u=>Siege(u.Type) && u.Distance(home.X,home.Y)>25 && u.Distance(home.X,home.Y)<=90).OrderBy(u=>u.Distance(home.X,home.Y)).ThenBy(u=>u.Serial)) {
-            double screen=CastleScreenStrength(foes.Where(u=>!Siege(u.Type) && u.Distance(gun.X,gun.Y)<=18),party);
-            if(screen>CastleStrength(party)*0.65)continue;
-            int x,y,approachX,approachY;
-            if(!CastleFlankPoint(gun,foes,out x,out y,out approachX,out approachY))continue;
+        if(tick<castleFlankCooldownUntil)return false;
+        var threateningEngines=DetectThreateningSiegeEngines(foes,forts);
+        if(threateningEngines.Count==0)return false;
+        var local=ours.Where(u=>u.Distance(home.X,home.Y)<=85).ToList();
+        var party=SelectSiegeSortieForce(local,incoming,foes,forts);
+        if(party.Count==0)return false;
+        // Do not launch a ground sortie trapped behind our own closed gates.
+        if(sites!=null && OwnKeepSealed(sites) && shared!=null && shared.ContainsInterior(party[0].X,party[0].Y,0) &&
+            OwnPerimeterBlockedByClosedGates(party[0].X,party[0].Y,sites))return false;
+        var gun=SelectSiegeSortieTarget(party,foes,forts);
+        if(gun==null)return false;
+        int x,y,approachX,approachY;
+        bool directClear=CastleDirectApproachClear(party[0],gun,foes);
+        if(directClear) {
             castleFlank.Clear();castleFlank.UnionWith(party.Select(u=>u.Serial));
-            castleFlankTarget=gun.Serial;castleFlankPhase=1;castleFlankStarted=tick;castleFlankInitial=party.Count;
-            castleFlankX=x;castleFlankY=y;castleFlankNext=tick+1000;
-            castleFlankApproachX=approachX;castleFlankApproachY=approachY;
-            Order(tick,"Flank staging",party,x,y,new int[0]);
-            Log(tick,"Castle defense: sending "+party.Count+" troops around the engaged column toward a siege engine.");
+            castleFlankTarget=gun.Serial;castleFlankPhase=3;castleFlankStarted=tick;castleFlankInitial=party.Count;
+            castleFlankX=gun.X;castleFlankY=gun.Y;castleFlankApproachX=gun.X;castleFlankApproachY=gun.Y;
+            castleFlankNext=tick+900;
+            Order(tick,"Castle flank siege engine",party,gun.X,gun.Y,new[]{gun.Id});
+            Log(tick,"Castle defense: dispatching "+party.Count+" mobile counter-snipers directly against exposed siege engine "+gun.Type+" at "+gun.X+","+gun.Y+".");
             return true;
         }
-        return false;
+        if(!CastleFlankPoint(gun,foes,out x,out y,out approachX,out approachY))return false;
+        castleFlank.Clear();castleFlank.UnionWith(party.Select(u=>u.Serial));
+        castleFlankTarget=gun.Serial;castleFlankPhase=1;castleFlankStarted=tick;castleFlankInitial=party.Count;
+        castleFlankX=x;castleFlankY=y;castleFlankNext=tick+1000;
+        castleFlankApproachX=approachX;castleFlankApproachY=approachY;
+        Order(tick,"Flank staging",party,x,y,new int[0]);
+        Log(tick,"Castle defense: sending "+party.Count+" troops around the engaged column toward exposed siege engine "+gun.Type+".");
+        return true;
     }
 
     private static double CastleScreenStrength(IEnumerable<Soldier> screen,List<Soldier> flank)

@@ -20,20 +20,133 @@ public sealed unsafe partial class Captain
     private Dictionary<uint,Dictionary<uint,int>> towerCrewStartDist=new Dictionary<uint,Dictionary<uint,int>>();
     private Dictionary<uint,int> towerCrewFailures=new Dictionary<uint,int>();
 
+    private static bool IsDefensiveTowerMount(int type)
+    {
+        return type==MountedBallista || type==Mangonel;
+    }
+
     private static bool SupportsBallista(Building tower)
     {
-        return tower.Type==SquareTower || tower.Type==RoundTower;
+        return tower!=null && (tower.Type==SquareTower || tower.Type==RoundTower);
     }
 
     private static int BatteryPriority(Soldier unit)
     {return unit.Type==FieldCatapult ? 0 : unit.Type==FieldTrebuchet ? 1 : Siege(unit.Type) ? 2 : 3;}
 
-    private static Soldier TowerBatteryTarget(Soldier piece,IEnumerable<Soldier> enemies)
+    private static Soldier TowerBatteryTarget(Soldier piece,IEnumerable<Soldier> enemies,List<Soldier> ours=null)
     {
         // The native engine decides line of fire and actual weapon reach.
+        if(piece.Type==Mangonel) {
+            return enemies.Where(u=>u.Owner!=piece.Owner && (FieldSoldier(u) || Siege(u.Type)) &&
+                    u.Distance(piece.X,piece.Y)<=55 && u.Distance(piece.X,piece.Y)>=14 &&
+                    (ours==null || !ours.Any(f=>f.Owner==piece.Owner && f.Serial!=piece.Serial && f.Distance(u.X,u.Y)<=4)))
+                .OrderByDescending(u=>enemies.Count(o=>o.Owner!=piece.Owner && o.Distance(u.X,u.Y)<=5))
+                .ThenBy(BatteryPriority)
+                .ThenBy(u=>u.Distance(piece.X,piece.Y)).ThenBy(u=>u.Health).ThenBy(u=>u.Serial).FirstOrDefault();
+        }
         return enemies.Where(u=>u.Owner!=piece.Owner && (FieldSoldier(u) || Siege(u.Type)) && u.Distance(piece.X,piece.Y)<=65)
             .OrderBy(BatteryPriority)
             .ThenBy(u=>u.Distance(piece.X,piece.Y)).ThenBy(u=>u.Health).ThenBy(u=>u.Serial).FirstOrDefault();
+    }
+
+    private bool TryTowerMountPoint(Building tower,Func<int,int,E.LogicDebugInfo> read,out int mx,out int my)
+    {
+        mx=tower.X+3;my=tower.Y+3;
+        if(GameWorld.ContainsCoordinate(mx,my) && read(mx,my).structure_layer==tower.Id)return true;
+        int bestDist=int.MaxValue;
+        bool found=false;
+        for(int dx=0;dx<=6;dx++)for(int dy=0;dy<=6;dy++) {
+            int px=tower.X+dx,py=tower.Y+dy;
+            if(!GameWorld.ContainsCoordinate(px,py) || read(px,py).structure_layer!=tower.Id)continue;
+            int dist=Math.Abs(dx-3)+Math.Abs(dy-3);
+            if(dist<bestDist) {bestDist=dist;mx=px;my=py;found=true;}
+        }
+        return found;
+    }
+
+    private bool TowerHasSiegeMount(Building tower,List<Soldier> ours,Func<int,int,E.LogicDebugInfo> read)
+    {
+        if(tower==null || ours==null)return false;
+        return ours.Any(u=>u.Owner==seat && IsDefensiveTowerMount(u.Type) &&
+            (read(u.X,u.Y).structure_layer==tower.Id || SupportDistance(u.X,u.Y,tower.X+3,tower.Y+3)<=3));
+    }
+
+    private bool TowerMountOpeningEconomySafe(List<Building> sites,E.PlayStateReturnData* hud)
+    {
+        if(hud==null || hud->total_food<30)return false;
+        bool hasGranary=Count(counts,Granary)>0 || sites!=null && sites.Any(b=>b.Owner==seat && b.Type==Granary);
+        bool hasMarket=Count(counts,Market)>0 || sites!=null && sites.Any(b=>b.Owner==seat && b.Type==Market);
+        if(!hasGranary || !hasMarket)return false;
+        bool hasBarracks=Count(counts,StoneBarracks)>0 || sites!=null && sites.Any(b=>b.Owner==seat && b.Type==StoneBarracks);
+        bool hasArmoury=Count(counts,Armoury)>0 || sites!=null && sites.Any(b=>b.Owner==seat && b.Type==Armoury);
+        if(hasBarracks && hasArmoury)return true;
+        bool hasPost=Count(counts,MercenaryPost)>0 || sites!=null && sites.Any(b=>b.Owner==seat && b.Type==MercenaryPost);
+        return hasPost && hud->gold>=450;
+    }
+
+    private bool TowerMountBlockedByEnemy(int mx,int my,List<Soldier> foes)
+    {
+        if(foes!=null) {
+            for(int i=0;i<foes.Count;i++) {
+                var u=foes[i];
+                if(Opposes(u.Owner) && u.Distance(mx,my)<=16)return true;
+            }
+        }
+        var obs=observedAllEnemyUnits ?? observedEnemyTroops;
+        if(obs!=null) {
+            for(int i=0;i<obs.Count;i++) {
+                var u=obs[i];
+                if(Opposes(u.Owner) && u.Distance(mx,my)<=16)return true;
+            }
+        }
+        return false;
+    }
+
+    private Enums.eMappers ChooseDefensiveTowerMountMapper(Building tower,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud)
+    {
+        int ballistas=ours==null ? 0 : ours.Count(u=>u.Owner==seat && u.Type==MountedBallista);
+        int mangonels=ours==null ? 0 : ours.Count(u=>u.Owner==seat && u.Type==Mangonel);
+        if(ballistas==0)return Enums.eMappers.MAPPER_BALLISTA;
+        int enemySiege=foes==null ? 0 : foes.Count(u=>Opposes(u.Owner) &&
+            (u.Type==FieldCatapult || u.Type==FieldTrebuchet || u.Type==FireBallista || u.Type==BatteringRam || u.Type==SiegeTowerUnit));
+        if(enemySiege>=2 && ballistas<2)return Enums.eMappers.MAPPER_BALLISTA;
+        bool outerCandidate=tower.Type==RoundTower || ballistas>=2;
+        bool safeFireArc=sites==null || !sites.Any(b=>b.Owner==seat && !TeamEnclosure.Tower(b.Type) &&
+            !TeamEnclosure.Gate(b.Type) && !IsKeep(b.Type) && SupportDistance(b.X,b.Y,tower.X+3,tower.Y+3)<=10);
+        if(outerCandidate && mangonels*2<ballistas && hud->gold>=450 && hud->resources[GoodStone]>=25 && safeFireArc)
+            return Enums.eMappers.MAPPER_MANGONEL;
+        return Enums.eMappers.MAPPER_BALLISTA;
+    }
+
+    private bool CanMountTowerArtillery(int tick,Building tower,List<Soldier> ours,List<Soldier> foes,List<Building> sites,
+        E.PlayStateReturnData* hud,out int mx,out int my,out Enums.eMappers mapper,out string reason)
+    {
+        mx=my=0;mapper=Enums.eMappers.MAPPER_BALLISTA;
+        if(OnlineBuildUp) {reason="online buildup active";return false;}
+        if(!SupportsBallista(tower)) {reason="tower type does not support artillery mounts";return false;}
+        if(hud==null) {reason="hud unavailable";return false;}
+        int retry;
+        if(mountRetry.TryGetValue(tower.Id,out retry) && tick<retry) {reason="tower mount retry cooling down";return false;}
+        var read=castleTerrain ?? layerTerrain ?? Terrain;
+        if(TowerHasSiegeMount(tower,ours,read)) {reason="tower already has a siege mount";return false;}
+        if(!TryTowerMountPoint(tower,read,out mx,out my)) {reason="tower roof tile not observed";return false;}
+        if(!CastleHasStairs(tower)) {reason="tower has no climbable stair access";return false;}
+        if(TowerMountBlockedByEnemy(mx,my,foes)) {reason="enemy inside build-block proximity";return false;}
+        bool hasGuild=Count(counts,EngineersGuild)>0 || sites!=null && sites.Any(b=>b.Owner==seat && b.Type==EngineersGuild);
+        if(!hasGuild) {reason="EngineersGuild required";return false;}
+        if(!TowerMountOpeningEconomySafe(sites,hud)) {reason="opening economy safety floors not met";return false;}
+        int existingMounts=ours==null ? 0 : ours.Count(u=>u.Owner==seat && IsDefensiveTowerMount(u.Type));
+        int freeEng=ours==null ? 0 : ours.Count(u=>u.Owner==seat && u.Type==Engineer && EngineerAvailable(u,tick) &&
+            !assignedTowerCrew.ContainsKey(u.Serial) && !assignedSiegeCrew.ContainsKey(u.Serial) && !IsShieldCrew(u));
+        int goldFloor=existingMounts==0 ? (freeEng>=2 ? 220 : 280) : (freeEng>=2 ? 320 : 380);
+        if(hud->gold<goldFloor) {reason="gold reserve floor not met";return false;}
+        bool breach=sites!=null && HasObservedLayerBreach(sites);
+        int stoneFloor=breach ? 15 : (existingMounts==0 ? 10 : 20);
+        int cashOverride=breach ? 500 : 550;
+        if(hud->resources[GoodStone]<stoneFloor && hud->gold<cashOverride) {reason="stone reserve floor not met";return false;}
+        mapper=ChooseDefensiveTowerMountMapper(tower,ours,foes,sites,hud);
+        reason="eligible";
+        return true;
     }
 
     private int CountEngineersAtBallista(List<Soldier> ours,Soldier gun)
@@ -121,7 +234,7 @@ public sealed unsafe partial class Captain
     private bool RunTowerBattery(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud,bool allowCrewing=true)
     {
         if(frontierName==null || orderPhase!=0 || drawing!=null)return false;
-        var guns=ours.Where(u=>u.Owner==seat && u.Type==MountedBallista).OrderBy(u=>u.Serial).ToList();
+        var guns=ours.Where(u=>u.Owner==seat && IsDefensiveTowerMount(u.Type)).OrderBy(u=>u.Serial).ToList();
         ObserveTowerBallistaCrews(tick,ours,guns);
         // Home defense still needs the mobile battery while the main column
         // waits at the walls. Use its native ground bombardment against engines
@@ -148,7 +261,7 @@ public sealed unsafe partial class Captain
         bool preserveFieldEngineers=OffensiveSiegePriorityActive(tick,ours,foes,sites) &&
             ours.Count(u=>u.Owner==seat && (u.Type==FieldCatapult || u.Type==FieldTrebuchet))<2;
         foreach(var gun in guns) {
-            if(observedMounts.Add(gun.Serial))Log(tick,"Mounted tower ballista confirmed at "+gun.X+","+gun.Y+".");
+            if(observedMounts.Add(gun.Serial))Log(tick,"Mounted tower "+(gun.Type==Mangonel ? "mangonel" : "ballista")+" confirmed at "+gun.X+","+gun.Y+".");
             if(peaceActive)continue;
             int retry;
             int atGun=CountEngineersAtBallista(ours,gun);
@@ -169,7 +282,7 @@ public sealed unsafe partial class Captain
                     }
                     towerCrewDispatchTick[gun.Serial]=tick;
                     towerCrewStartDist[gun.Serial]=startMap;
-                    Order(tick,"Crew tower ballista",crew,gun.X,gun.Y,new[]{gun.Id});
+                    Order(tick,gun.Type==Mangonel ? "Crew tower mangonel" : "Crew tower ballista",crew,gun.X,gun.Y,new[]{gun.Id});
                     batteryCrewReview[gun.Serial]=tick+4500;
                     return true;
                 }
@@ -178,10 +291,12 @@ public sealed unsafe partial class Captain
                 int until;
                 return !batteryRetryTarget.TryGetValue(Tuple.Create(gun.Serial,u.Serial),out until) || tick>=until;
             }).ToList();
-            var target=TowerBatteryTarget(gun,available);
+            var target=TowerBatteryTarget(gun,available,ours);
             uint assigned;
+            int maxRange=gun.Type==Mangonel ? 55 : 65;
             if(target!=null && batteryTargets.TryGetValue(gun.Serial,out assigned)) {
-                var incumbent=available.FirstOrDefault(u=>u.Serial==assigned && u.Distance(gun.X,gun.Y)<=65);
+                var incumbent=available.FirstOrDefault(u=>u.Serial==assigned && u.Distance(gun.X,gun.Y)<=maxRange &&
+                    (gun.Type!=Mangonel || u.Distance(gun.X,gun.Y)>=14));
                 // Nearby infantry shuffle distance order each census. Keep an
                 // existing shot unless a higher-priority siege target appears.
                 if(incumbent!=null && BatteryPriority(incumbent)==BatteryPriority(target))target=incumbent;
@@ -204,19 +319,20 @@ public sealed unsafe partial class Captain
             }
             batteryTargetHealth[gun.Serial]=target.Health;
             if(same && batteryFireReview.TryGetValue(gun.Serial,out retry) && tick<retry)continue;
-            Order(tick,target.Type==FieldCatapult ? "Tower ballista target catapult" : "Tower ballista target",
+            Order(tick,gun.Type==Mangonel ? "Tower mangonel target" : target.Type==FieldCatapult ? "Tower ballista target catapult" : "Tower ballista target",
                 new[]{gun},target.X,target.Y,new[]{target.Id});
             batteryTargets[gun.Serial]=target.Serial;batteryFireReview[gun.Serial]=tick+650;
             return true;
         }
-        if(!allowCrewing || hud->gold<130 || hud->total_food<15)return false;
-        var read=castleTerrain ?? Terrain;
-        foreach(var tower in towers) {
-            int x=tower.X+3,y=tower.Y+3,retry;
-            if(guns.Any(u=>u.X==x && u.Y==y) || ours.Any(u=>u.Type==Mangonel && u.X==x && u.Y==y) ||
-                mountRetry.TryGetValue(tower.Id,out retry) && tick<retry || read(x,y).structure_layer!=tower.Id)continue;
-            LogEstateOrder(tick,hud,"tower battery",(int)Enums.eMappers.MAPPER_BALLISTA,x,y,"artillery mount on tower "+tower.Id);
-            playerOrders.PlaceMapTool(Enums.eMappers.MAPPER_BALLISTA,x,y);
+        if(!allowCrewing)return false;
+        var orderedTowers=towers.OrderBy(b=>enemy!=null ? Math.Abs(b.X+3-enemy.X)+Math.Abs(b.Y+3-enemy.Y) : b.Id)
+            .ThenBy(b=>b.Type==RoundTower ? 0 : 1).ThenBy(b=>b.Id).ToList();
+        foreach(var tower in orderedTowers) {
+            int x,y;Enums.eMappers mapper;string mountReason;
+            if(!CanMountTowerArtillery(tick,tower,ours,foes,sites,hud,out x,out y,out mapper,out mountReason))continue;
+            LogEstateOrder(tick,hud,"tower battery",(int)mapper,x,y,
+                (mapper==Enums.eMappers.MAPPER_MANGONEL ? "mangonel" : "ballista")+" mount on tower "+tower.Id);
+            playerOrders.PlaceMapTool(mapper,x,y);
             mountRetry[tower.Id]=tick+1200;
             return true;
         }

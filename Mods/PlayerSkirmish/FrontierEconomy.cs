@@ -37,10 +37,13 @@ public sealed unsafe partial class Captain
     {
         pending=curtain==null ? 0 : curtain.Where(p=>!p.Confirmed)
             .Sum(p=>p.Mapper==WallMapper ? 1 : p.Mapper==StairMapper ? 6 : p.Mapper==SquareTowerMapper ? 35 : 10);
+        pending+=LayerRepairWork().Where(p=>!p.Confirmed && LayerRepairSite(p) &&
+            (p.Mapper==WallMapper && !p.TowerAccess || IsStoneGateMapper(p.Mapper)))
+            .Sum(p=>IsStoneGateMapper(p.Mapper) ? 10 : 1);
         pending+=FrontierResourceStoneDemand;
         if(frontierEarlyPost!=null)pending+=frontierEarlyPost.Where(p=>!p.Confirmed)
             .Sum(p=>p.Mapper==SquareTowerMapper ? 35 : p.Mapper==StairMapper ? 6 : 1);
-        bool repairs=allyDefenses!=null && allyDefenses.Values.Any(a=>a.Helping);
+        bool repairs=layerBreachObserved || allyDefenses!=null && allyDefenses.Values.Any(a=>a.Helping);
         int engines=frontierRoster==null ? 0 : Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet);
         return StoneRequirement(pending,repairs,engines);
     }
@@ -1323,9 +1326,10 @@ public sealed unsafe partial class Captain
         int buyBatch=MarketBuyBatch(hud,GoodStone);
         // Use quarried stone for the next curtain once the first firing post is paid and
         // the initial perimeter is sealed or backed by viable quarry supply.
-        if(stone>=target-5 || hud->total_food<30 || hud->popularity<50 ||
+        bool breachStoneEmergency=layerBreachObserved && stone<15 && hud->total_food>=25 && hud->popularity>=50;
+        if(!breachStoneEmergency && (stone>=target-5 || hud->total_food<30 || hud->popularity<50) ||
             StockpileBlockedForStoneBuy(hud,buyBatch) ||
-            postPaid && !firstRingRescue && stone>=15 && hud->gold<1500)return false;
+            !breachStoneEmergency && postPaid && !firstRingRescue && stone>=15 && hud->gold<1500)return false;
         bool preQuarryCapActive=peaceActive && firstRingNeedsSeal && quarrySupplyViable && !quarryStoneDelivered;
         if(preQuarryCapActive && preQuarryFirstRingStoneBought+buyBatch>PreQuarryFirstRingStoneCap)return false;
         bool resourceDemand=resourcePerimeter!=null && FrontierResourceStoneDemand>0;
@@ -1334,6 +1338,7 @@ public sealed unsafe partial class Captain
             Count(counts,Inn),Count(counts,Bakery),Count(counts,Orchard),shared!=null,ringStage,enclosed,
             previousPerimeters.Count,postPaid,peaceEndClock,hud->game_time,resourceDemand,resourceReserve,
             quarrySupplyViable);
+        if(breachStoneEmergency)reserve=Math.Min(reserve,250);
         // Keep pre-wall stone exports (gold < 1000) and stone imports strictly disjoint while
         // quarries are actively delivering pre-wall stone, preventing sell-buy-sell ping-pong.
         if(recentPreWallQuarry)reserve=Math.Max(reserve,1200);

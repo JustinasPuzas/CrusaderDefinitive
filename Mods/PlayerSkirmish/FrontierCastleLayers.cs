@@ -9,7 +9,8 @@ public sealed unsafe partial class Captain {
     private static string LayerSiteKey(Site site) {return site.Mapper+":"+site.X+":"+site.Y;}
     private void ObserveLayerSite(Site site) {if(frontierName!=null)layerObservedSites.Add(LayerSiteKey(site));}
     private readonly Dictionary<TeamEnclosure,List<Site>> layerRepairSites=new Dictionary<TeamEnclosure,List<Site>>();
-    private int nextLayerSurvey,nextLayerStaff,nextLayerExtra;
+    private const int BreachWallEnemyBlockRadius=14,BreachGateEnemyBlockRadius=16;
+    private int nextLayerSurvey,nextLayerStaff,nextLayerExtra,nextBreachPauseLog;
     private string layerFailure;
     private readonly Dictionary<TeamEnclosure,List<TeamEnclosure.CapacitySite>> layerCapacity=new Dictionary<TeamEnclosure,List<TeamEnclosure.CapacitySite>>();
     private readonly List<object> castleLayerChanges=new List<object>();
@@ -55,20 +56,27 @@ public sealed unsafe partial class Captain {
         LayerStatus(tick,"keep blueprint: "+plan.Sites.Count(p=>p.Mapper==LookoutTowerMapper)+" lookouts, "+plan.Sites.Count(p=>p.Mapper==SquareTowerMapper)+" large towers; physical completion pending");
     }
     private IEnumerable<Site> LayerRepairWork() {
+        if(previousPerimeters==null || layerRepairSites==null)yield break;
         foreach(var ring in previousPerimeters) {
-            List<Site> work;if(!layerRepairSites.TryGetValue(ring,out work)) {work=ring.WorkFor(seat,frontierBuilders).Select(LocalSite).ToList();layerRepairSites[ring]=work;}
+            if(ring==null)continue;
+            List<Site> work;if(!layerRepairSites.TryGetValue(ring,out work)) {work=ring.WorkFor(seat,frontierBuilders ?? new[]{seat}).Select(LocalSite).ToList();layerRepairSites[ring]=work;}
             foreach(var site in work)yield return site;
         }
     }
-    private bool LayerRepairSite(Site site) {return layerObservedSites.Contains(LayerSiteKey(site));}
+    private bool LayerRepairSite(Site site) {return site!=null && layerObservedSites!=null && layerObservedSites.Contains(LayerSiteKey(site));}
     private bool NeedsLayerRepair(List<Building> buildings) {var read=layerTerrain ?? Terrain;return frontierName!=null && (previousPerimeters.Any(p=>!p.LayerSealed(buildings,read)) || shared!=null && !shared.LayerSealed(buildings,read));}
     private void ReconcileLayerSites(int tick,List<Building> buildings) {
-        if(frontierName==null || shared==null || drawing!=null || frontierThreat>0)return;
+        if(frontierName==null || drawing!=null)return;
         var read=layerTerrain ?? Terrain;
-        foreach(var site in curtain.Where(p=>p.Mapper==WallMapper || IsStoneGateMapper(p.Mapper))) {
+        var observePool=(curtain ?? Enumerable.Empty<Site>()).Concat(LayerRepairWork());
+        foreach(var site in observePool.Where(p=>p.Mapper==WallMapper && !p.TowerAccess || IsStoneGateMapper(p.Mapper))) {
             var t=read(site.X,site.Y);
-            if(StandingWall(t) || buildings.Any(b=>b.Id==t.structure_layer && (b.Owner==seat || alliedLords.Contains(b.Owner)) && (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))))ObserveLayerSite(site);
+            bool standing=site.Mapper==WallMapper
+                ? StandingWall(t) || buildings.Any(b=>b.Id==t.structure_layer && (b.Owner==seat || alliedLords.Contains(b.Owner)) && (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type)))
+                : LayerGatePresent(site,buildings) || buildings.Any(b=>b.Id==t.structure_layer && (b.Owner==seat || alliedLords.Contains(b.Owner)) && TeamEnclosure.Gate(b.Type));
+            if(standing)ObserveLayerSite(site);
         }
+        if(shared==null || frontierThreat>0 || curtain==null)return;
         foreach(var failed in curtain.Where(s=>CastleTowerMapper(s.Mapper) && s.Tries>=6 && !buildings.Any(b=>b.Owner==seat && b.Type==TowerStructureForMapper(s.Mapper) && SupportDistance(b.X,b.Y,s.X,s.Y)<=3)).ToArray()) {
             var post=shared.Sites.FirstOrDefault(s=>s.Mapper==failed.Mapper && s.X==failed.X && s.Y==failed.Y);if(post==null)continue;
             shared.Sites.RemoveAll(s=>s==post || s.ForTower==post);RefreshCurtain();
@@ -188,6 +196,88 @@ public sealed unsafe partial class Captain {
             PriorIds=new HashSet<int>(buildings.Select(b=>b.Id)),
             PriorSerials=new HashSet<uint>(buildings.Select(b=>b.Serial))});
         ServiceDiagnostic(tick,name,"requested","native build tool requested; awaiting a new matching structure identity",hud,x,y);
+    }
+    private bool BreachRepairBlockedByEnemies(Site site,List<Soldier> enemies=null) {
+        if(site==null)return false;
+        var hostile=enemies ?? observedAllEnemyUnits ?? observedEnemyTroops;
+        if(hostile==null || hostile.Count==0)return false;
+        int radius=IsStoneGateMapper(site.Mapper) ? BreachGateEnemyBlockRadius : BreachWallEnemyBlockRadius;
+        for(int i=0;i<hostile.Count;i++) {
+            var foe=hostile[i];
+            if(Opposes(foe.Owner) && foe.Distance(site.X,site.Y)<=radius)return true;
+        }
+        return false;
+    }
+    private bool BreachRepairBlockedByFriendlyUnit(Site site,List<Soldier> ownTroops=null) {
+        if(site==null)return false;
+        var friends=ownTroops ?? observedOwnTroops;
+        if(friends==null || friends.Count==0)return false;
+        int pad=IsStoneGateMapper(site.Mapper) ? 2 : 0;
+        for(int i=0;i<friends.Count;i++) {
+            var unit=friends[i];
+            if(unit.Owner==seat && unit.Elevation==0 && unit.Distance(site.X,site.Y)<=pad)return true;
+        }
+        return false;
+    }
+    private TeamEnclosure RingContainingSite(Site site) {
+        if(site==null)return null;
+        if(previousPerimeters!=null) {
+            foreach(var ring in previousPerimeters) {
+                if(ring!=null && ring.Sites!=null && ring.Sites.Any(p=>p.Mapper==site.Mapper && p.X==site.X && p.Y==site.Y))
+                    return ring;
+            }
+        }
+        if(shared!=null && shared.Sites!=null && shared.Sites.Any(p=>p.Mapper==site.Mapper && p.X==site.X && p.Y==site.Y))
+            return shared;
+        return null;
+    }
+    private bool RingHasStandingGate(TeamEnclosure ring,List<Building> buildings) {
+        if(ring==null || ring.Sites==null || buildings==null)return false;
+        foreach(var g in ring.Sites.Where(p=>IsStoneGateMapper(p.Mapper))) {
+            if(LayerGateUsable(g.X,g.Y,g.Mapper,buildings) || Tier1GateStandingDefensively(g.X,g.Y,g.Mapper,buildings))
+                return true;
+        }
+        return false;
+    }
+    private bool RepairWallWouldTrapInterior(Site site,List<Building> buildings) {
+        if(site==null || site.Mapper!=WallMapper || site.TowerAccess || buildings==null)return false;
+        var ring=RingContainingSite(site);
+        if(ring==null || ring.Sites==null)return false;
+        var ringGates=ring.Sites.Where(g=>IsStoneGateMapper(g.Mapper)).ToList();
+        if(ringGates.Count==0)return false;
+        var missingGates=ringGates.Where(g=>!LayerGatePresent(LocalSite(g),buildings)).ToList();
+        if(missingGates.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=3))return true;
+        if(RingHasStandingGate(ring,buildings))return false;
+        var read=layerTerrain ?? Terrain;
+        bool hasPassableMissingGateGap=missingGates.Any(g=>{
+            if(!GameWorld.ContainsCoordinate(g.X,g.Y))return false;
+            var t=read(g.X,g.Y);
+            return t.path_connection_layer>0 && t.structure_layer==0 && !StandingWall(t) && (t.logic_layer&MoatFlag)==0;
+        });
+        if(hasPassableMissingGateGap)return false;
+        bool hasOtherWallGap=ring.Sites.Any(w=>w.Mapper==WallMapper && !w.TowerAccess &&
+            !(w.X==site.X && w.Y==site.Y) &&
+            !StandingWall(read(w.X,w.Y)) && !TeamEnclosure.NaturalBarrier(read(w.X,w.Y)) &&
+            !buildings.Any(b=>b.Id==read(w.X,w.Y).structure_layer &&
+                (b.Owner==seat || alliedLords.Contains(b.Owner)) && (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))));
+        return !hasOtherWallGap;
+    }
+    private List<Site> ObservedBreachedSites(List<Building> buildings) {
+        var result=new List<Site>();
+        if(frontierName==null || buildings==null)return result;
+        var read=layerTerrain ?? Terrain;
+        var seen=new HashSet<string>();
+        foreach(var site in LayerRepairWork().Concat(curtain ?? Enumerable.Empty<Site>())) {
+            if(!(site.Mapper==WallMapper && !site.TowerAccess || IsStoneGateMapper(site.Mapper)))continue;
+            string key=LayerSiteKey(site);
+            if(!layerObservedSites.Contains(key) || !seen.Add(key))continue;
+            bool intact=site.Mapper==WallMapper
+                ? StandingWall(read(site.X,site.Y)) || buildings.Any(b=>b.Id==read(site.X,site.Y).structure_layer &&
+                    (b.Owner==seat || alliedLords.Contains(b.Owner)) && (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type)))
+                : LayerGatePresent(site,buildings);
+            if(!intact)result.Add(site);
+        }
+        return result;
     }
     private bool layerBreachObserved;
     private bool HasObservedLayerBreach(List<Building> buildings) {
@@ -599,7 +689,7 @@ public sealed unsafe partial class Captain {
         string reason;bool functional=plan.LayerFunctional(buildings,Terrain,closedWorkerGates.Keys,out reason);
         string optionalReason;bool access=plan.LayerAccessReady(buildings,Terrain,closedWorkerGates.Keys,out optionalReason);
         castleLayerChanges.Add(new{tick,seat,tier,purpose,functional,optionalReason,routeDiagnostics,gateDiagnostics,
-            garrisons=buildings.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type)).Select(b=>new{b.Id,b.X,b.Y,crossbows=army.Count(u=>u.Type==Crossbowman && Terrain(u.X,u.Y).structure_layer==b.Id),archers=army.Count(u=>u.Type==Bow && Terrain(u.X,u.Y).structure_layer==b.Id),staffedMounts=army.Count(u=>u.Type==MountedBallista && mannedMounts.Contains(u.Serial) && Terrain(u.X,u.Y).structure_layer==b.Id)}).ToArray(),gap=!plan.LayerSealed(buildings,Terrain),access,reason,planned=plan.Sites.Count,
+            garrisons=buildings.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type)).Select(b=>new{b.Id,b.X,b.Y,crossbows=army.Count(u=>u.Type==Crossbowman && Terrain(u.X,u.Y).structure_layer==b.Id),archers=army.Count(u=>u.Type==Bow && Terrain(u.X,u.Y).structure_layer==b.Id),staffedMounts=army.Count(u=>IsDefensiveTowerMount(u.Type) && mannedMounts.Contains(u.Serial) && Terrain(u.X,u.Y).structure_layer==b.Id)}).ToArray(),gap=!plan.LayerSealed(buildings,Terrain),access,reason,planned=plan.Sites.Count,
             standing=plan.Sites.Count(p=>p.Mapper==WallMapper?StandingWall(Terrain(p.X,p.Y)) || buildings.Any(b=>b.Id==Terrain(p.X,p.Y).structure_layer && plan.Keeps.Any(k=>k.Owner==b.Owner) && (TeamEnclosure.Tower(b.Type) || TeamEnclosure.Gate(b.Type))):p.Mapper==StairMapper?TeamEnclosure.Stair(Terrain(p.X,p.Y)):buildings.Any(b=>plan.Keeps.Any(k=>k.Owner==b.Owner) && (p.Mapper==LookoutTowerMapper?b.Type==LookoutTower:p.Mapper==SquareTowerMapper?b.Type==SquareTower:TeamEnclosure.Gate(b.Type)) && SupportDistance(b.X,b.Y,p.X,p.Y)<=3)),
             capacity=LayerSlots(plan,buildings,tier==1?1:2).Select(p=>new{p.Purpose,p.X,p.Y,p.Size,observed=LayerCapacityObserved(p,buildings)}).ToArray(),sites=plan.Sites.Select(p=>new[]{p.Mapper,p.X,p.Y,p.EndX,p.EndY}).ToArray()});
     }
