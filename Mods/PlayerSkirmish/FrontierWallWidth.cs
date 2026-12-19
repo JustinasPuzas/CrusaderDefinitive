@@ -354,24 +354,27 @@ public sealed unsafe partial class Captain
             pendingWallCourse=null;
             pendingTowerScreen=false;
         }
-        if(curtain.Any(s=>s.Mapper==WallMapper && !s.TowerAccess && !OwnWall(castleTerrain(s.X,s.Y),seat) && castleTerrain(s.X,s.Y).structure_layer==0))return false;
+        bool currentRingUnsealed=curtain.Any(s=>s.Mapper==WallMapper && !s.TowerAccess && !OwnWall(castleTerrain(s.X,s.Y),seat) && castleTerrain(s.X,s.Y).structure_layer==0);
         bool hasPlannedBelt=(shared!=null && shared.HasPlannedWallBelt) ||
             (previousPerimeters!=null && previousPerimeters.Any(p=>p!=null && p.HasPlannedWallBelt));
-        if(!hasPlannedBelt && ShieldFrontierTower(tick,hud,sites))return true;
+        if(!currentRingUnsealed && !hasPlannedBelt && ShieldFrontierTower(tick,hud,sites))return true;
         int stone=hud->resources[GoodStone];
-        if(stone<35 || hud->total_food<35 || hud->gold<650 || frontierThreat>=5 ||
+        // WALL=25 and CRENAL=26 cost 0 gold (stone only): never gate behind 650g wartime cash!
+        // Keep only starvation protection (food >= 10) and basic stone/fortification readiness.
+        if(stone<35 || hud->total_food<10 || frontierThreat>=5 ||
             !sites.Any(b=>b.Owner==seat && TeamEnclosure.Gate(b.Type)) ||
             !sites.Any(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) && CastleHasStairs(b)))return false;
-        bool surplus=stone>=65 || stone>=48 && hud->gold>=1800 && Count(counts,Quarry)>=3 &&
-            hud->total_food>=65 && (peaceActive || frontierThreat==0);
+        bool inwardSurplus=stone>=45;
 
         // 1. Single-owner planned wall belts (Ring 2 / Ring 3):
         //    d=0 C1 (sealed) -> d=1 C2 -> d=2 C3 (flush with +2 projecting tower wraps) -> d=3 CRENAL=26 (4-phase drag, 0.5 st/tile).
+        //    Evaluate every ring independently so already-sealed rings continue widening even when a newer outer ring exists.
         var allRings=(previousPerimeters ?? Enumerable.Empty<TeamEnclosure>())
             .Concat(shared==null ? Enumerable.Empty<TeamEnclosure>() : new[]{shared})
             .Where(r=>r!=null).ToList();
         foreach(var ring in allRings) {
             if(!ring.HasPlannedWallBelt || ring.BeltInfo==null)continue;
+            if(ring==shared && currentRingUnsealed && stone<55)continue;
             var belt=ring.BeltInfo;
             int c1Total=belt.Course1Sites.Count;
             if(c1Total==0)continue;
@@ -380,7 +383,7 @@ public sealed unsafe partial class Captain
                 if(FriendlyCourse(belt.Course1Sites[i].X,belt.Course1Sites[i].Y))c1Standing++;
             if(c1Standing*4<c1Total*3)continue;
 
-            // Stage A: d=1 Course 2 (WALL=25, 0.5 stone/tile)
+            // Stage A: d=1 Course 2 (WALL=25, 0.5 stone/tile, 0 gold)
             var c2Ordered=belt.Course2Sites
                 .OrderBy(s=>enemy!=null ? SupportDistance(s.X,s.Y,enemy.X,enemy.Y) : 0)
                 .ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
@@ -393,28 +396,29 @@ public sealed unsafe partial class Captain
                 LogEstateOrder(tick,hud,"wall widening",WallMapper,s.X,s.Y,"single-owner belt C2 (d=1)");
                 playerOrders.BeginMapTool(Enums.eMappers.MAPPER_WALL);
                 nextWidthTrial[id]=tick+7200;
+                nextWidthSurvey=tick+60;
                 return true;
             }
 
-            // Stage B: d=2 Course 3 (WALL=25, 0.5 stone/tile, flush with +2 projecting tower wraps)
-            if(surplus) {
-                var c3Ordered=belt.Course3Sites
-                    .OrderBy(s=>enemy!=null ? SupportDistance(s.X,s.Y,enemy.X,enemy.Y) : 0)
-                    .ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
-                foreach(var s in c3Ordered) {
-                    int id=s.X*w+s.Y,until;
-                    if(FriendlyCourse(s.X,s.Y) || nextWidthTrial.TryGetValue(id,out until) && tick<until)continue;
-                    if(!HasSolidWallNeighbor(s.X,s.Y) || !WallBeltCourseClear(s.X,s.Y,sites,ring,CastlePlanScratch.RoleCourse3))continue;
-                    pendingWallDepth=3; pendingWallCourse=new Site{X=s.X,Y=s.Y,Mapper=WallMapper};
-                    drawing=pendingWallCourse; drawPhase=0; MouseX=s.X; MouseY=s.Y;
-                    LogEstateOrder(tick,hud,"wall widening",WallMapper,s.X,s.Y,"single-owner belt C3 (d=2)");
-                    playerOrders.BeginMapTool(Enums.eMappers.MAPPER_WALL);
-                    nextWidthTrial[id]=tick+7200;
-                    return true;
-                }
+            // Stage B: d=2 Course 3 (WALL=25, 0.5 stone/tile, 0 gold, flush with +2 projecting tower wraps)
+            // Always unlocked on planned belts at stone >= 35 once adjacent C2 stands so C3 -> CRENAL=26 never deadlocks.
+            var c3Ordered=belt.Course3Sites
+                .OrderBy(s=>enemy!=null ? SupportDistance(s.X,s.Y,enemy.X,enemy.Y) : 0)
+                .ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
+            foreach(var s in c3Ordered) {
+                int id=s.X*w+s.Y,until;
+                if(FriendlyCourse(s.X,s.Y) || nextWidthTrial.TryGetValue(id,out until) && tick<until)continue;
+                if(!HasSolidWallNeighbor(s.X,s.Y) || !WallBeltCourseClear(s.X,s.Y,sites,ring,CastlePlanScratch.RoleCourse3))continue;
+                pendingWallDepth=3; pendingWallCourse=new Site{X=s.X,Y=s.Y,Mapper=WallMapper};
+                drawing=pendingWallCourse; drawPhase=0; MouseX=s.X; MouseY=s.Y;
+                LogEstateOrder(tick,hud,"wall widening",WallMapper,s.X,s.Y,"single-owner belt C3 (d=2)");
+                playerOrders.BeginMapTool(Enums.eMappers.MAPPER_WALL);
+                nextWidthTrial[id]=tick+7200;
+                nextWidthSurvey=tick+60;
+                return true;
             }
 
-            // Stage C: d=3 CRENAL=26 crenellated battlement course (0.5 stone/tile, 4-phase StepMapTool drag,
+            // Stage C: d=3 CRENAL=26 crenellated battlement course (0.5 stone/tile, 0 gold, 4-phase StepMapTool drag,
             // adjacent to C1-C3 wall / chained CRENAL=26 / Stone Gate, never adjacent to Lookout Tower 110).
             var crOrdered=belt.CrenelSites
                 .OrderBy(s=>enemy!=null ? SupportDistance(s.X,s.Y,enemy.X,enemy.Y) : 0)
@@ -428,63 +432,80 @@ public sealed unsafe partial class Captain
                 LogEstateOrder(tick,hud,"crenellation",CrenelMapper,s.X,s.Y,"single-owner belt CRENAL=26 (d=3)");
                 playerOrders.BeginMapTool(Enums.eMappers.MAPPER_CRENAL);
                 nextWidthTrial[id]=tick+7200;
+                nextWidthSurvey=tick+60;
                 return true;
             }
         }
 
         // 2. Inward wall thickening (Ring 1 / legacy rings without an outward planned belt):
         //    Keep the outermost wall face fixed so thickening C2/C3 inward NEVER separates the flush 0-gap moat!
+        //    Evaluate each inward ring independently so Ring 1 continues widening/crenelling after Ring 2/3 is planned.
         var inwardRings=allRings.Where(r=>!r.HasPlannedWallBelt).ToList();
-        var line=inwardRings.SelectMany(p=>p.Sites).Select(LocalSite)
-            .Concat(shared!=null && !shared.HasPlannedWallBelt ? curtain : Enumerable.Empty<Site>())
-            .Where(p=>p.Mapper==WallMapper && !p.TowerAccess && !p.DividerSite)
-            .GroupBy(p=>p.X*w+p.Y).Select(g=>g.First()).ToList();
-        foreach(var p in line)p.Confirmed=OwnWall(castleTerrain(p.X,p.Y),seat);
-        if(line.Count==0 || line.Count(p=>p.Confirmed)*4<line.Count*3)return false;
-        var keys=new HashSet<int>(line.Select(p=>p.X*w+p.Y));
+        var inwardGroups=new List<List<Site>>();
+        for(int ri=0;ri<inwardRings.Count;ri++) {
+            var ring=inwardRings[ri];
+            if(ring==shared && currentRingUnsealed && stone<55)continue;
+            var ringLine=ring.Sites.Select(LocalSite)
+                .Where(p=>p.Mapper==WallMapper && !p.TowerAccess && !p.DividerSite)
+                .GroupBy(p=>p.X*w+p.Y).Select(g=>g.First()).ToList();
+            if(ringLine.Count>0)inwardGroups.Add(ringLine);
+        }
+        if(inwardGroups.Count==0 && shared==null && !currentRingUnsealed) {
+            var legacyLine=curtain.Where(p=>p.Mapper==WallMapper && !p.TowerAccess && !p.DividerSite)
+                .GroupBy(p=>p.X*w+p.Y).Select(g=>g.First()).ToList();
+            if(legacyLine.Count>0)inwardGroups.Add(legacyLine);
+        }
         int centerX=shared==null ? home.X : (int)shared.Keeps.Average(k=>k.X);
         int centerY=shared==null ? home.Y : (int)shared.Keeps.Average(k=>k.Y);
-        var exposed=line.Where(s=>s.Confirmed)
-            .OrderBy(s=>SupportDistance(s.X,s.Y,enemy.X,enemy.Y)).ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
-        foreach(var site in exposed)for(int depth=2;depth<=(surplus?3:2);depth++) {
-            int key=site.X*w+site.Y;
-            bool vertical=keys.Contains(key-1) && keys.Contains(key+1);
-            bool horizontal=keys.Contains(key-w) && keys.Contains(key+w);
-            if(vertical==horizontal)continue;
-            int dx=vertical ? -Math.Sign(site.X-centerX) : 0,dy=horizontal ? -Math.Sign(site.Y-centerY) : 0;
-            if(dx==0 && dy==0)continue;
-            int x=site.X+(depth-1)*dx,y=site.Y+(depth-1)*dy;
-            if(!OwnWall(castleTerrain(x-dx,y-dy),seat) || !OwnWall(castleTerrain(site.X,site.Y),seat) ||
-                !OwnWall(castleTerrain(site.X+dy,site.Y+dx),seat) || !OwnWall(castleTerrain(site.X-dy,site.Y-dx),seat))continue;
-            int id=x*w+y,until;
-            if(nextWidthTrial.TryGetValue(id,out until) && tick<until || !WallCourseClear(x,y,sites))continue;
-            pendingWallDepth=depth;pendingWallCourse=new Site{X=x,Y=y,Mapper=WallMapper};
-            drawing=pendingWallCourse;drawPhase=0;MouseX=x;MouseY=y;
-            LogEstateOrder(tick,hud,"wall widening",drawing.Mapper,drawing.X,drawing.Y,"inward wall course");
-            playerOrders.BeginMapTool((Enums.eMappers)drawing.Mapper);
-            nextWidthTrial[id]=tick+7200;
-            return true;
-        }
-        // After inward C2 (and C3 when surplus) are built on Ring 1, place CRENAL=26 on the unmoated outer face
-        // (4-phase StepMapTool drag, honoring Lookout 110 adjacency exclusion and 0.5 st/tile cost).
-        foreach(var site in exposed) {
-            int key=site.X*w+site.Y;
-            bool vertical=keys.Contains(key-1) && keys.Contains(key+1);
-            bool horizontal=keys.Contains(key-w) && keys.Contains(key+w);
-            if(vertical==horizontal)continue;
-            int inDx=vertical ? -Math.Sign(site.X-centerX) : 0,inDy=horizontal ? -Math.Sign(site.Y-centerY) : 0;
-            if(inDx==0 && inDy==0)continue;
-            if(!OwnWall(castleTerrain(site.X+inDx,site.Y+inDy),seat))continue;
-            int cx=site.X-inDx,cy=site.Y-inDy;
-            int id=cx*w+cy,until;
-            if(FriendlyCrenel(cx,cy) || nextWidthTrial.TryGetValue(id,out until) && tick<until)continue;
-            if(!CrenelCourseClear(cx,cy,sites,null))continue;
-            pendingWallDepth=4; pendingWallCourse=new Site{X=cx,Y=cy,Mapper=CrenelMapper};
-            drawing=pendingWallCourse; drawPhase=0; MouseX=cx; MouseY=cy;
-            LogEstateOrder(tick,hud,"crenellation",CrenelMapper,cx,cy,"outer CRENAL=26 course");
-            playerOrders.BeginMapTool(Enums.eMappers.MAPPER_CRENAL);
-            nextWidthTrial[id]=tick+7200;
-            return true;
+        for(int gi=0;gi<inwardGroups.Count;gi++) {
+            var line=inwardGroups[gi];
+            foreach(var p in line)p.Confirmed=OwnWall(castleTerrain(p.X,p.Y),seat);
+            if(line.Count==0 || line.Count(p=>p.Confirmed)*4<line.Count*3)continue;
+            var keys=new HashSet<int>(line.Select(p=>p.X*w+p.Y));
+            var exposed=line.Where(s=>s.Confirmed)
+                .OrderBy(s=>enemy!=null ? SupportDistance(s.X,s.Y,enemy.X,enemy.Y) : 0).ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
+            foreach(var site in exposed)for(int depth=2;depth<=(inwardSurplus?3:2);depth++) {
+                int key=site.X*w+site.Y;
+                bool vertical=keys.Contains(key-1) && keys.Contains(key+1);
+                bool horizontal=keys.Contains(key-w) && keys.Contains(key+w);
+                if(vertical==horizontal)continue;
+                int dx=vertical ? -Math.Sign(site.X-centerX) : 0,dy=horizontal ? -Math.Sign(site.Y-centerY) : 0;
+                if(dx==0 && dy==0)continue;
+                int x=site.X+(depth-1)*dx,y=site.Y+(depth-1)*dy;
+                if(!OwnWall(castleTerrain(x-dx,y-dy),seat) || !OwnWall(castleTerrain(site.X,site.Y),seat) ||
+                    !OwnWall(castleTerrain(site.X+dy,site.Y+dx),seat) || !OwnWall(castleTerrain(site.X-dy,site.Y-dx),seat))continue;
+                int id=x*w+y,until;
+                if(nextWidthTrial.TryGetValue(id,out until) && tick<until || !WallCourseClear(x,y,sites))continue;
+                pendingWallDepth=depth;pendingWallCourse=new Site{X=x,Y=y,Mapper=WallMapper};
+                drawing=pendingWallCourse;drawPhase=0;MouseX=x;MouseY=y;
+                LogEstateOrder(tick,hud,"wall widening",drawing.Mapper,drawing.X,drawing.Y,"inward wall course");
+                playerOrders.BeginMapTool((Enums.eMappers)drawing.Mapper);
+                nextWidthTrial[id]=tick+7200;
+                nextWidthSurvey=tick+60;
+                return true;
+            }
+            // After inward C2 (and C3 when surplus) are built on Ring 1, place CRENAL=26 on the unmoated outer face
+            // (4-phase StepMapTool drag, honoring Lookout 110 adjacency exclusion and 0.5 st/tile cost).
+            foreach(var site in exposed) {
+                int key=site.X*w+site.Y;
+                bool vertical=keys.Contains(key-1) && keys.Contains(key+1);
+                bool horizontal=keys.Contains(key-w) && keys.Contains(key+w);
+                if(vertical==horizontal)continue;
+                int inDx=vertical ? -Math.Sign(site.X-centerX) : 0,inDy=horizontal ? -Math.Sign(site.Y-centerY) : 0;
+                if(inDx==0 && inDy==0)continue;
+                if(!OwnWall(castleTerrain(site.X+inDx,site.Y+inDy),seat))continue;
+                int cx=site.X-inDx,cy=site.Y-inDy;
+                int id=cx*w+cy,until;
+                if(FriendlyCrenel(cx,cy) || nextWidthTrial.TryGetValue(id,out until) && tick<until)continue;
+                if(!CrenelCourseClear(cx,cy,sites,null))continue;
+                pendingWallDepth=4; pendingWallCourse=new Site{X=cx,Y=cy,Mapper=CrenelMapper};
+                drawing=pendingWallCourse; drawPhase=0; MouseX=cx; MouseY=cy;
+                LogEstateOrder(tick,hud,"crenellation",CrenelMapper,cx,cy,"outer CRENAL=26 course");
+                playerOrders.BeginMapTool(Enums.eMappers.MAPPER_CRENAL);
+                nextWidthTrial[id]=tick+7200;
+                nextWidthSurvey=tick+60;
+                return true;
+            }
         }
         return false;
     }

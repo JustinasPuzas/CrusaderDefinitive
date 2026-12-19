@@ -452,8 +452,37 @@ public sealed unsafe partial class Captain {
         }
         return false;
     }
+    private bool IsValidHovelTile(int px,int py,List<Building> buildings,TeamEnclosure.CapacitySite[] capacity,HashSet<int> stockpileReserve) {
+        if(!GameWorld.ContainsCoordinate(px,py))return false;
+        if(Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py))return false;
+        if(shared!=null && shared.IsDividerExclusion(px,py) ||
+            previousPerimeters!=null && previousPerimeters.Any(p=>p.IsDividerExclusion(px,py)))return false;
+        if(FrontierMineralReserved(Hovel,px,py) || FrontierMoatGroundReserved(px,py))return false;
+        if(capacity!=null && capacity.Any(s=>Math.Abs(s.X-px)<7 && Math.Abs(s.Y-py)<7))return false;
+        if(StockpileExpansionBlocked(Hovel,px,py,buildings,stockpileReserve))return false;
+        if(FootprintHitsPlannedStairPad(Hovel,px,py))return false;
+        if(home!=null && !WithinKeepEstate(home,buildings,px,py))return false;
+        var read=layerTerrain ?? Terrain;
+        if(read!=null) {
+            var tile=read(px,py);
+            if(tile.structure_layer!=0 || tile.path_connection_layer<=0 || TeamEnclosure.Wall(tile) ||
+                (tile.logic_layer & (MoatFlag | PlannedMoatFlag | TeamEnclosure.NaturalBarrierMask | 0x80 | TeamEnclosure.MarshFlag))!=0)
+                return false;
+        }
+        return true;
+    }
+
     private bool LayerPlacement(Plan plan,List<Building> buildings,ref int x,ref int y,Func<int,int,bool> candidateAllowed=null,HashSet<int> existingStockpileReserve=null,bool respectRetryAfter=true,Func<int,int,int> externalCooldownUntil=null) {
-        if(frontierName==null || InnerLayer==null)return true;
+        if(frontierName==null)return true;
+        if(InnerLayer==null) {
+            if(plan.Type==Hovel && home!=null) {
+                var sr=existingStockpileReserve ?? StockpileExpansionReserve(buildings,null);
+                var emptyCap=new TeamEnclosure.CapacitySite[0];
+                if(IsValidHovelTile(x,y,buildings,emptyCap,sr))return true;
+                return FindLayerHousingSite(emptyCap,sr,buildings,ref x,ref y);
+            }
+            return true;
+        }
         bool core=LayerCore.Contains(plan.Building.Name);
         var region=LayerServiceRegion(plan.Building.Name);
         int retry;
@@ -463,11 +492,14 @@ public sealed unsafe partial class Captain {
         if(region==null) {
             var capacity = layerCapacity.Values.SelectMany(s=>s).ToArray();
             int px=x,py=y;
+            if(plan.Type==Hovel) {
+                if(IsValidHovelTile(px,py,buildings,capacity,stockpileReserve))return true;
+                return FindLayerHousingSite(capacity,stockpileReserve,buildings,ref x,ref y);
+            }
             bool free = !capacity.Any(s=>Math.Abs(s.X-px)<7 && Math.Abs(s.Y-py)<7) &&
                 !StockpileExpansionBlocked(plan.Type,px,py,buildings,stockpileReserve) &&
                 !FootprintHitsPlannedStairPad(plan.Type,px,py);
-            if (plan.Type != Hovel || free) return free;
-            return FindLayerHousingSite(capacity,stockpileReserve,ref x,ref y);
+            return free;
         }
         if(plan.Building.Name=="stockpile") {
             int px=x,py=y;
@@ -522,6 +554,7 @@ public sealed unsafe partial class Captain {
             if(FootprintHitsPlannedStairPad(plan.Type,sx,sy))continue;
             string reason;
             if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,4,reserveRadius,out reason))continue;
+            if(plan.Type==StoneBarracks && !CastleServicePolicy.FlatServiceFootprint(sx,sy,layerTerrain,-3,2))continue;
             string estateWhy;
             if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,layerTerrain(sx,sy),out estateWhy))continue;
             if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
@@ -651,6 +684,37 @@ public sealed unsafe partial class Captain {
             }
             return false;
         };
+        // Exact 6x6 [-3..+2] flat-terrace pass for StoneBarracks on narrow Bow Ridge shelves where
+        // a 7x7 ClearCursor envelope (+3 rim) clips an adjacent cliff/slope while the actual 6x6 footprint is flat & clear.
+        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,int[],bool> pickExact6x6Barracks=(pool,routesFilter,chosen)=>{
+            if(routesFilter==null || routesFilter.Count==0)return false;
+            foreach(var slot in pool) {
+                int sx=slot.X,sy=slot.Y;
+                if(!GameWorld.ContainsCoordinate(sx,sy) || IsLayerSiteRejected(name,sx,sy))continue;
+                if(externalCooldownUntil!=null && externalCooldownUntil(sx,sy)>0)continue;
+                if(!ServiceFootprintTouchesRoute(sx,sy,routesFilter))continue;
+                if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
+                if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
+                if(home!=null && !WithinKeepEstate(home,buildings,sx,sy))continue;
+                if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
+                if(FootprintHitsPlannedStairPad(plan.Type,sx,sy))continue;
+                if(!CastleServicePolicy.FlatServiceFootprint(sx,sy,cachedRead,-3,2))continue;
+                bool fpClear=true;
+                for(int dx=-3;dx<=2 && fpClear;dx++) for(int dy=-3;dy<=2;dy++) {
+                    int px=sx+dx, py=sy+dy;
+                    if(exteriorReserved(px,py) || FrontierMineralReserved(plan.Type,px,py)) { fpClear=false; break; }
+                    var t=cachedRead(px,py);
+                    if((t.logic_layer & 0x1000)!=0 || t.town_iron>0 || t.town_stone_value>0) { fpClear=false; break; }
+                }
+                if(!fpClear)continue;
+                string estateWhy;
+                if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,cachedRead(sx,sy),out estateWhy))continue;
+                if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
+                chosen[0]=sx;chosen[1]=sy;
+                return true;
+            }
+            return false;
+        };
         int[] chosenOut=new int[2];
         bool isBarracks=plan.Type==StoneBarracks;
         // Priority 1: protected Tier 2 interior (outside the exhausted InnerLayer).
@@ -716,23 +780,32 @@ public sealed unsafe partial class Captain {
             return true;
         }
         if(isBarracks) {
+            var barracksAnchors=own.Where(b=>b.Type==Granary || b.Type==Market || b.Type==Stockpile ||
+                b.Type==Mill || b.Type==Bakery || b.Type==Armoury || b.Type==MercenaryPost ||
+                b.Type==BedouinStockade || b.Type==Hovel || b.Type==Woodcutter ||
+                b.Type==Orchard || b.Type==WheatFarm || b.Type==DairyFarm)
+                .OrderBy(b=>SupportDistance(home.X,home.Y,b.X,b.Y)).Take(20).ToList();
             var barracksPool=new List<TeamEnclosure.CapacitySite>();
-            Action<int,int> addDense=(px,py)=>{
+            Action<int,int,int> addDense=(px,py,maxDist)=>{
                 if(GameWorld.ContainsCoordinate(px,py) && !region.ContainsInterior(px,py,4) &&
-                    SupportDistance(home.X,home.Y,px,py)<=68 &&
+                    SupportDistance(home.X,home.Y,px,py)<=maxDist &&
                     seenExt.Add(px*GameWorld.NativeWidth+py))
                     barracksPool.Add(new TeamEnclosure.CapacitySite{X=px,Y=py,Purpose="barracks dense fallback",Size=6});
             };
-            foreach(var anchor in serviceAnchors) {
+            foreach(var anchor in barracksAnchors) {
                 for(int d=5;d<=18;d++)for(int dx=-d;dx<=d;dx++)for(int dy=-d;dy<=d;dy++)
-                    if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(anchor.X+dx,anchor.Y+dy);
+                    if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(anchor.X+dx,anchor.Y+dy,68);
                 for(int d=20;d<=32;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
-                    if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(anchor.X+dx,anchor.Y+dy);
+                    if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(anchor.X+dx,anchor.Y+dy,68);
             }
             for(int d=8;d<=44;d++)for(int dx=-d;dx<=d;dx++)for(int dy=-d;dy<=d;dy++)
-                if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(home.X+dx,home.Y+dy);
+                if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(home.X+dx,home.Y+dy,68);
             if(pick(barracksPool,localRoutes,false,3,3,true,chosenOut) ||
                 pick(barracksPool,getWideRoutes(),false,3,3,true,chosenOut) ||
+                pickExact6x6Barracks(exteriorPool,localRoutes,chosenOut) ||
+                pickExact6x6Barracks(barracksPool,localRoutes,chosenOut) ||
+                pickExact6x6Barracks(exteriorPool,getWideRoutes(),chosenOut) ||
+                pickExact6x6Barracks(barracksPool,getWideRoutes(),chosenOut) ||
                 pick(exteriorPool,getWideRoutes(),false,3,3,false,chosenOut) ||
                 pick(barracksPool,getWideRoutes(),false,3,3,false,chosenOut)) {
                 x=chosenOut[0];y=chosenOut[1];
@@ -741,34 +814,62 @@ public sealed unsafe partial class Captain {
         }
         return false;
     }
-    private bool FindLayerHousingSite(TeamEnclosure.CapacitySite[] protectedPads,HashSet<int> stockpileReserve,ref int x,ref int y) {
+    private bool FindLayerHousingSite(TeamEnclosure.CapacitySite[] protectedPads,HashSet<int> stockpileReserve,
+        List<Building> buildings,ref int x,ref int y) {
         // Housing remains useful before the estate can reinforce the curtain.
         // Try nearby ordinary land without taking a promised service pad or reserved stockpile pad.
-        var available = new List<int[]>();
-        for (int radius=8;radius<=36;radius+=4) {
-            for (int dx=-radius;dx<=radius;dx+=4) {
-                for (int dy=-radius;dy<=radius;dy+=4) {
-                    if (Math.Max(Math.Abs(dx),Math.Abs(dy))!=radius) continue;
-                    int px=home.X+dx,py=home.Y+dy;
-                    if (protectedPads.Any(p=>Math.Abs(p.X-px)<7 && Math.Abs(p.Y-py)<7)) continue;
-                    string reason;
-                    if (!CastleServicePolicy.ClearCursor(px,py,layerTerrain,
-                        (tx,ty)=>Reserved(tx,ty) || reservedOuter!=null && reservedOuter.Reserved(tx,ty) ||
-                            stockpileReserve!=null && stockpileReserve.Contains(tx*GameWorld.NativeWidth+ty),
-                        out reason) || !EstateApproach(px,py,home.X,home.Y)) continue;
-                    available.Add(new[]{px,py});
-                    if (available.Count==4) {
-                        var best=available[Count(trials,Hovel)%available.Count];
-                        x=best[0];y=best[1];
-                        return true;
+        // Pass 0: roomy 9x9 envelope (radius 8..40, stride 4), preferring strict own Voronoi half first.
+        // Pass 1: compact 5x5 envelope (radius 8..56, stride 2) with allied-shared estate fallback for
+        //         cramped 2v2 / shared-union maps (e.g. MP-Two Falls S1).
+        var read=layerTerrain ?? Terrain;
+        if(home==null || read==null)return false;
+        Func<int,int,bool> isHovelReserved=(tx,ty)=>
+            Reserved(tx,ty) ||
+            reservedOuter!=null && reservedOuter.Reserved(tx,ty) ||
+            shared!=null && shared.IsDividerExclusion(tx,ty) ||
+            previousPerimeters!=null && previousPerimeters.Any(p=>p.IsDividerExclusion(tx,ty)) ||
+            FrontierMineralReserved(Hovel,tx,ty) ||
+            FrontierMoatGroundReserved(tx,ty) ||
+            stockpileReserve!=null && stockpileReserve.Contains(tx*GameWorld.NativeWidth+ty);
+        for(int pass=0;pass<2;pass++) {
+            int maxR=pass==0 ? 40 : 56;
+            int step=pass==0 ? 4 : 2;
+            int envR=pass==0 ? 4 : 2;
+            int resR=pass==0 ? 4 : 2;
+            var ownHalf=new List<int[]>();
+            var sharedAlly=new List<int[]>();
+            for(int radius=8;radius<=maxR;radius+=step) {
+                for(int dx=-radius;dx<=radius;dx+=step) {
+                    for(int dy=-radius;dy<=radius;dy+=step) {
+                        if(Math.Max(Math.Abs(dx),Math.Abs(dy))!=radius)continue;
+                        int px=home.X+dx,py=home.Y+dy;
+                        if(!GameWorld.ContainsCoordinate(px,py))continue;
+                        if(protectedPads!=null && protectedPads.Any(p=>Math.Abs(p.X-px)<7 && Math.Abs(p.Y-py)<7))continue;
+                        if(StockpileExpansionBlocked(Hovel,px,py,buildings,stockpileReserve))continue;
+                        if(FootprintHitsPlannedStairPad(Hovel,px,py))continue;
+                        if(!WithinKeepEstate(home,buildings,px,py))continue;
+                        string reason;
+                        if(!CastleServicePolicy.ClearCursor(px,py,read,isHovelReserved,envR,resR,out reason) ||
+                            !EstateApproach(px,py,home.X,home.Y))continue;
+                        bool strictOwn=WithinKeepEstate(home,buildings,px,py,null);
+                        var bucket=strictOwn ? ownHalf : sharedAlly;
+                        bucket.Add(new[]{px,py});
+                        if(ownHalf.Count==4) {
+                            var best=ownHalf[Count(trials,Hovel)%ownHalf.Count];
+                            x=best[0];y=best[1];
+                            return true;
+                        }
                     }
                 }
             }
+            var chosen=ownHalf.Count>0 ? ownHalf : sharedAlly;
+            if(chosen.Count>0) {
+                var pickSite=chosen[Count(trials,Hovel)%chosen.Count];
+                x=pickSite[0];y=pickSite[1];
+                return true;
+            }
         }
-        if (available.Count==0) return false;
-        var choice=available[Count(trials,Hovel)%available.Count];
-        x=choice[0];y=choice[1];
-        return true;
+        return false;
     }
     private void RecordCastleLayers(int tick,List<Building> buildings) {
         if(!recordMatch || tick%600!=0)return;

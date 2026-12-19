@@ -110,16 +110,25 @@ public sealed unsafe partial class Captain
         return ConflictsWithResourceRoad(updated) ? reservedOuter : updated;
     }
 
+    private bool CanSurveyOuterRingGrowth(E.PlayStateReturnData* hud)
+    {
+        return frontierName!=null && hud!=null && !IsPeaceEcoBoom(hud) && shared!=null &&
+            ringStage>=1 && ringStage<3 && hud->resources[GoodStone]>=40 &&
+            hud->total_food>=20 && hud->gold>=110;
+    }
+
     private void GrowFrontier(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings)
     {
         if(frontierName==null || tick<nextGrowthSurvey || tick<12000 || drawing!=null) return;
-        nextGrowthSurvey=tick+(frontierMilestone=="outer_wall" || IsFortifyFocus(focus) ? 450 : 1200);
+        bool ringSurveyFast=frontierMilestone=="outer_wall" || IsFortifyFocus(focus) ||
+            (ringStage==2 && shared!=null && hud->resources[GoodStone]>=40);
+        nextGrowthSurvey=tick+(ringSurveyFast ? 450 : 1200);
         if(!peaceActive && threatCount>=8 || own.Count<14 || hud->total_food<10 || hud->gold<110) return;
         // A productive settlement can expand repeatedly during long peace. A crowded
         // keep or an adviser request can bring the next stage forward.
         int local=own.Count(b=>Math.Max(Math.Abs(b.X-home.X),Math.Abs(b.Y-home.Y))<=20);
         int stage=Math.Min(5,1+(tick-12000)/20000);
-        if(growthStage<stage && (local>=14 || own.Count>=22 || frontierMilestone=="economy" || frontierMilestone=="outer_wall" ||
+        if(FrontierGrowthReady(hud) && growthStage<stage && (local>=14 || own.Count>=22 || frontierMilestone=="economy" || frontierMilestone=="outer_wall" ||
             IsBoomPosture(posture) || IsEconomyFocus(focus) || IsFortifyFocus(focus))) {
             growthStage++;
             Log(tick,frontierName+" expanding economy to stage "+growthStage);

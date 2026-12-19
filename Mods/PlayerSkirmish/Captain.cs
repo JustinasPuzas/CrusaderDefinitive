@@ -470,7 +470,7 @@ public sealed unsafe partial class Captain
             SettlementBuildPolicy.NeedsHousing(hud->population,hud->housing_cap);
         if(estateReady && !crowded) {
             if(!peaceBoomP0) StartPeaceCurtain(tick,hud,buildings);
-            if(FrontierGrowthReady(hud)) GrowFrontier(tick,hud,own,buildings);
+            if(FrontierGrowthReady(hud) || CanSurveyOuterRingGrowth(hud)) GrowFrontier(tick,hud,own,buildings);
         }
         bool buildCastle=shared!=null ? (peaceFortifyP1 || tick>=1200 && (peaceActive || threatCount<8)) :
             !BuildForRush && tick>=12000 && hud->resources[GoodStone]>=10;
@@ -483,15 +483,17 @@ public sealed unsafe partial class Captain
         if(optionalDefenseFunded && !peaceBoomP0 && !needsGranary && !crowded && BuildFrontierResourcePerimeter(tick,hud,own,buildings))return;
         if(!peaceBoomP0 && !needsGranary && !crowded && (NeedsLayerRepair(buildings) || buildCastle && (estateReady || peaceFortifyP1) || closeWorkforceThreat>=7) &&
             BuildCurtain(tick,hud,own,buildings,!estateReady && !peaceFortifyP1)) return;
-        if(optionalDefenseFunded && !peaceBoomP0 && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;
+        if(estateReady && !peaceBoomP0 && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;
+        bool wartimeLeanFearFood = !peaceActive && hud->total_food>=20 && CountFrontierCombatTroops(hud)>=20;
         if(FrontierEconomyActive && estateReady && !needsGranary && !crowded && !HasObservedLayerBreach(buildings) &&
-            Count(counts,Granary)>0 && Count(counts,Market)>0 && Count(counts,Stockpile)>0 && hud->total_food>=35) {
+            Count(counts,Granary)>0 && Count(counts,Market)>0 && Count(counts,Stockpile)>0 &&
+            (hud->total_food>=35 || wartimeLeanFearFood)) {
             if(ManageFrontierFearPosture(tick,hud,own,buildings,board))return;
-            if(ManageFrontierReligion(tick,hud,own,buildings,board))return;
+            if(hud->total_food>=35 && ManageFrontierReligion(tick,hud,own,buildings,board))return;
         }
         bool stockpileSaturatedIron = frontierName != null && StockpileSaturatedForIron(hud);
         int foodProducers = Count(counts,Orchard) + Count(counts,DairyFarm) + Count(counts,WheatFarm) + Count(counts,Hunter);
-        var priorities = buildPlans.Where(p => Count(counts,p.Type) < LayerGoal(p,FrontierSupplyGoal(p,p.Goal+ExtraCapacity(p)),own))
+        var priorities = buildPlans.Where(p => Count(counts,p.Type) < LayerGoal(p,FrontierSupplyGoal(p,p.Goal+ExtraCapacity(p),hud),own))
             .Where(p=>EstateBuildReady(p,hud) && WorkforceMayBuild(p,hud) && FrontierBuildAllowed(p,hud) && StoneIndustryAffordable(p,hud) && (p.Type!=EngineersGuild || CanBuildEngineersGuild(tick,hud,own)))
             .Where(p=>p.Type!=Garden || peaceMinutes>0 && tick>9000 && hud->gold>550)
             .Where(p=>p.Type!=OxTether || Count(counts,Quarry)>0)
@@ -520,6 +522,9 @@ public sealed unsafe partial class Captain
                 ((p.Type==Brewer && Count(counts,Brewer)<frontierAleDecision.TargetBreweries) ||
                  (p.Type==HopsFarm && Count(counts,HopsFarm)<frontierAleDecision.TargetHopsFarms)) &&
                 tick-Count(lastTrial,p.Type)>=150 ? 0 : 1)
+            .ThenBy(p => frontierName!=null && p.Type==Fletcher && Count(counts,Armoury)>0 &&
+                hud->resources[GoodWood]>=80 && RangedWeaponsDepleted(hud) &&
+                tick-Count(lastTrial,p.Type)>=120 ? 0 : 1)
             .ThenBy(p => Count(lastTrial,p.Type) + Count(counts,p.Type) * 32);
         foreach (var p in priorities)
         {

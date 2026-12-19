@@ -640,7 +640,10 @@ namespace Crusader.Game
             bool checkCash = snap.EnforceCashReserve || snap.Gold > 0;
             bool boomAffordable = !checkCash || capBoom == 0 || (snap.Gold - reserve >= capBoom) ||
                 (snap.CurrentPosture == FearPosture.EconomyBoom && snap.ExistingBadBuildings > 0);
-            bool combatAffordable = !checkCash || capCombat == 0 || (snap.Gold - reserve >= capCombat) ||
+            int minCombatStep = !snap.PeaceActive && snap.FightImminent && snap.CombatSurgeBonusGold > 0.0
+                ? (capCombat < GoodThingGoldCost ? capCombat : GoodThingGoldCost)
+                : capCombat;
+            bool combatAffordable = !checkCash || capCombat == 0 || (snap.Gold - reserve >= minCombatStep) ||
                 (snap.CurrentPosture == FearPosture.CombatSurge && snap.ExistingGoodBuildings > 0);
 
             bool boomAllowed = !fightGate && boomAffordable;

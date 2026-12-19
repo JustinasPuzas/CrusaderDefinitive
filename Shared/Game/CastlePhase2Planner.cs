@@ -453,84 +453,109 @@ namespace Crusader.Game
             for (int k = 0; k < builtCount; k++) builtMask[builtWall[k]] = 1;
 
             // 1. Place aligned gates on contour tiles (deterministic Score, X, Y tie-break, 0 inner gate-outlet obstruction).
-            for (int tg = 0; tg < targetGates.Count; tg++)
+            //    Pass 0 is strict (exact height, 0 trees, fwd -5..10); if 0 gates fit (e.g. Ring 3 curved/gently sloped/wooded
+            //    outer contour), Pass 1 relaxes height tolerance (<= 4), clearable trees/shrubs, and forward corridor (-3..6).
+            int relaxedBlockMask = NaturalBarrierMask | Cliff | MarshFlag | Ford | FarmPlotFlag | PlannedMoatFlag | WetMoatFlag;
+            for (int pass = 0; pass < 2; pass++)
             {
-                int tx = targetGates[tg][0], ty = targetGates[tg][1];
-                int bestWx = -1, bestWy = -1, bestNx = 0, bestNy = 0, bestScore = int.MaxValue;
-                for (int k = 0; k < builtCount; k++)
+                if (pass == 1 && res.Gates.Count > 0) break;
+                int maxHeightDelta = pass == 0 ? 0 : 4;
+                int fwdLo = pass == 0 ? -5 : -3;
+                int fwdHi = pass == 0 ? 10 : 6;
+                int probeIn = pass == 0 ? 4 : 3;
+                int probeOut = pass == 0 ? 5 : 4;
+                for (int tg = 0; tg < targetGates.Count; tg++)
                 {
-                    int wi = builtWall[k];
-                    int wx = win.X0 + (wi % win.W), wy = win.Y0 + (wi / win.W);
-                    bool tooClose = false;
-                    for (int g = 0; g < res.Gates.Count; g++)
-                        if (Distance(wx, wy, res.Gates[g].X, res.Gates[g].Y) < 12) { tooClose = true; break; }
-                    if (tooClose) continue;
-                    int nx, ny; scratch.OutwardNormal(win.W, win.H, wi, interiorMask, out nx, out ny);
-                    int inIdx = LocalIndex(wx - nx * 4, wy - ny * 4, win);
-                    int outIdx = LocalIndex(wx + nx * 5, wy + ny * 5, win);
-                    if (inIdx < 0 || outIdx < 0 ||
-                        (scratch.TerrainFlags[inIdx] & CastlePlanScratch.FlagConn) == 0 ||
-                        (scratch.TerrainFlags[outIdx] & CastlePlanScratch.FlagConn) == 0 ||
-                        interiorMask[inIdx] == 0 || interiorMask[outIdx] != 0)
-                        continue;
-
-                    int px = -ny, py = nx;
-                    int gateHeight = read(wx, wy).default_height_layer;
-                    bool gOk = true;
-                    for (int fwd = -2; fwd <= 2 && gOk; fwd++)
+                    int tx = targetGates[tg][0], ty = targetGates[tg][1];
+                    int bestWx = -1, bestWy = -1, bestNx = 0, bestNy = 0, bestScore = int.MaxValue;
+                    for (int k = 0; k < builtCount; k++)
                     {
-                        for (int lat = -2; lat <= 2; lat++)
+                        int wi = builtWall[k];
+                        int wx = win.X0 + (wi % win.W), wy = win.Y0 + (wi / win.W);
+                        bool tooClose = false;
+                        for (int g = 0; g < res.Gates.Count; g++)
+                            if (Distance(wx, wy, res.Gates[g].X, res.Gates[g].Y) < 12) { tooClose = true; break; }
+                        if (tooClose) continue;
+                        int nx, ny; scratch.OutwardNormal(win.W, win.H, wi, interiorMask, out nx, out ny);
+                        int inIdx = LocalIndex(wx - nx * probeIn, wy - ny * probeIn, win);
+                        int outIdx = LocalIndex(wx + nx * probeOut, wy + ny * probeOut, win);
+                        if (inIdx < 0 || outIdx < 0 ||
+                            (scratch.TerrainFlags[inIdx] & CastlePlanScratch.FlagConn) == 0 ||
+                            (scratch.TerrainFlags[outIdx] & CastlePlanScratch.FlagConn) == 0 ||
+                            interiorMask[inIdx] == 0 || interiorMask[outIdx] != 0)
+                            continue;
+
+                        int px = -ny, py = nx;
+                        int gateHeight = read(wx, wy).default_height_layer;
+                        bool gOk = true;
+                        for (int fwd = -2; fwd <= 2 && gOk; fwd++)
                         {
-                            int gx = wx + nx * fwd + px * lat, gy = wy + ny * fwd + py * lat;
-                            int gi = LocalIndex(gx, gy, win);
-                            if (gi < 0 || (scratch.TerrainFlags[gi] & CastlePlanScratch.FlagBuildableWall) == 0 ||
-                                walkBlock[gi] != 0 || !WithinWallRadiusCap(gx, gy, keeps, mapSize))
-                            { gOk = false; break; }
-                            if (read(gx, gy).default_height_layer != gateHeight) { gOk = false; break; }
-                            if (innerRings != null)
+                            for (int lat = -2; lat <= 2; lat++)
                             {
-                                for (int r = 0; r < innerRings.Count; r++)
-                                    if (innerRings[r] != null && innerRings[r].BlocksGateOutlet(gx, gy, true)) { gOk = false; break; }
+                                int gx = wx + nx * fwd + px * lat, gy = wy + ny * fwd + py * lat;
+                                int gi = LocalIndex(gx, gy, win);
+                                if (gi < 0 || walkBlock[gi] != 0 || !WithinWallRadiusCap(gx, gy, keeps, mapSize))
+                                { gOk = false; break; }
+                                var gTile = read(gx, gy);
+                                if (pass == 0)
+                                {
+                                    if ((scratch.TerrainFlags[gi] & CastlePlanScratch.FlagBuildableWall) == 0)
+                                    { gOk = false; break; }
+                                }
+                                else
+                                {
+                                    if ((scratch.TerrainFlags[gi] & CastlePlanScratch.FlagConn) == 0 ||
+                                        (scratch.TerrainFlags[gi] & (CastlePlanScratch.FlagBarrier | CastlePlanScratch.FlagResource)) != 0 ||
+                                        gTile.structure_layer != 0 || Wall(gTile) ||
+                                        (gTile.logic_layer & relaxedBlockMask) != 0)
+                                    { gOk = false; break; }
+                                }
+                                if (Math.Abs(gTile.default_height_layer - gateHeight) > maxHeightDelta) { gOk = false; break; }
+                                if (innerRings != null)
+                                {
+                                    for (int r = 0; r < innerRings.Count; r++)
+                                        if (innerRings[r] != null && innerRings[r].BlocksGateOutlet(gx, gy, true)) { gOk = false; break; }
+                                }
                             }
                         }
-                    }
-                    if (!gOk) continue;
+                        if (!gOk) continue;
 
-                    for (int fwd = -5; fwd <= 10 && gOk; fwd++)
-                    {
-                        for (int lat = -1; lat <= 1; lat++)
+                        for (int fwd = fwdLo; fwd <= fwdHi && gOk; fwd++)
                         {
-                            int gx = wx + nx * fwd + px * lat, gy = wy + ny * fwd + py * lat;
-                            int gi = LocalIndex(gx, gy, win);
-                            if (gi < 0 || (scratch.TerrainFlags[gi] & CastlePlanScratch.FlagConn) == 0 || walkBlock[gi] != 0)
-                            { gOk = false; break; }
-                            if ((fwd < -2 || fwd > 2) && builtMask[gi] != 0) { gOk = false; break; }
+                            for (int lat = -1; lat <= 1; lat++)
+                            {
+                                int gx = wx + nx * fwd + px * lat, gy = wy + ny * fwd + py * lat;
+                                int gi = LocalIndex(gx, gy, win);
+                                if (gi < 0 || (scratch.TerrainFlags[gi] & CastlePlanScratch.FlagConn) == 0 || walkBlock[gi] != 0)
+                                { gOk = false; break; }
+                                if ((fwd < -2 || fwd > 2) && builtMask[gi] != 0) { gOk = false; break; }
+                            }
+                        }
+                        if (!gOk) continue;
+
+                        int score = Distance(wx, wy, tx, ty);
+                        if (bestWx < 0 || CastlePlanScratch.DeterministicCompare(score, wx, wy, 0, bestScore, bestWx, bestWy, 0) < 0)
+                        {
+                            bestScore = score; bestWx = wx; bestWy = wy; bestNx = nx; bestNy = ny;
                         }
                     }
-                    if (!gOk) continue;
-
-                    int score = Distance(wx, wy, tx, ty);
-                    if (bestWx < 0 || CastlePlanScratch.DeterministicCompare(score, wx, wy, 0, bestScore, bestWx, bestWy, 0) < 0)
+                    if (bestWx >= 0)
                     {
-                        bestScore = score; bestWx = wx; bestWy = wy; bestNx = nx; bestNy = ny;
+                        res.Gates.Add(new Site { X = bestWx, Y = bestWy, Mapper = bestNx != 0 ? 145 : 144, OutX = bestNx, OutY = bestNy });
+                        int px = -bestNy, py = bestNx;
+                        for (int fwd = -2; fwd <= 2; fwd++)
+                            for (int lat = -2; lat <= 2; lat++)
+                                SetLocalBit(res.GateCutC1, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
+                        for (int fwd = -2; fwd <= 7; fwd++)
+                            for (int lat = -2; lat <= 2; lat++)
+                                SetLocalBit(res.GateCutBelt, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
+                        for (int fwd = -3; fwd <= 10; fwd++)
+                            for (int lat = -3; lat <= 3; lat++)
+                                SetLocalBit(res.GateLocal, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
+                        for (int fwd = -5; fwd <= 10; fwd++)
+                            for (int lat = -2; lat <= 2; lat++)
+                                SetLocalBit(res.GateAprons, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
                     }
-                }
-                if (bestWx >= 0)
-                {
-                    res.Gates.Add(new Site { X = bestWx, Y = bestWy, Mapper = bestNx != 0 ? 145 : 144, OutX = bestNx, OutY = bestNy });
-                    int px = -bestNy, py = bestNx;
-                    for (int fwd = -2; fwd <= 2; fwd++)
-                        for (int lat = -2; lat <= 2; lat++)
-                            SetLocalBit(res.GateCutC1, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
-                    for (int fwd = -2; fwd <= 7; fwd++)
-                        for (int lat = -2; lat <= 2; lat++)
-                            SetLocalBit(res.GateCutBelt, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
-                    for (int fwd = -3; fwd <= 10; fwd++)
-                        for (int lat = -3; lat <= 3; lat++)
-                            SetLocalBit(res.GateLocal, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
-                    for (int fwd = -5; fwd <= 10; fwd++)
-                        for (int lat = -2; lat <= 2; lat++)
-                            SetLocalBit(res.GateAprons, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
                 }
             }
 
