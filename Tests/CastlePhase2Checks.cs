@@ -507,12 +507,101 @@ public sealed unsafe partial class Captain
         var r1_400 = TeamEnclosure.PlanRing1(new List<Building> { keep400 }, enemy400, b400, read400, 400);
         var r2_400 = TeamEnclosure.PlanRing2(new List<Building> { keep400 }, enemy400, b400, read400, r1_400, scratch, 400);
         var r3_400 = TeamEnclosure.PlanRing3(new List<Building> { keep400 }, enemy400, b400, read400, r1_400, r2_400, scratch, 400);
-        RequireP2(r3_400 != null && r3_400.Ring3Info != null, "PlanRing3 must succeed on 400x400 map");
+        RequireP2(r3_400 != null && r3_400.Ring3Info != null && r3_400.BeltInfo != null, "PlanRing3 must succeed on 400x400 map");
         RequireP2(r3_400.Ring3Info.MaxRadiusUsed == 73,
             "400x400 R3_max must equal calibrated WallRadiusCap400=73 (got " + r3_400.Ring3Info.MaxRadiusUsed + ")");
         foreach (var s in r3_400.Sites)
             RequireP2(Math.Abs(s.X - keep400.X) <= 73 && Math.Abs(s.Y - keep400.Y) <= 73,
                 "400x400 R3 site at " + s.X + "," + s.Y + " exceeded calibrated radius cap 73 from keep " + keep400.X + "," + keep400.Y);
+        RequireP2(r3_400.BeltInfo.MasonryTiles.Count > 0, "400x400 R3 BeltInfo.MasonryTiles must be populated");
+        foreach (int mk in r3_400.BeltInfo.MasonryTiles)
+        {
+            int mx = mk / GameWorld.NativeWidth, my = mk % GameWorld.NativeWidth;
+            RequireP2(Math.Abs(mx - keep400.X) <= 73 && Math.Abs(my - keep400.Y) <= 73,
+                "400x400 R3 BeltInfo masonry tile at " + mx + "," + my + " (role=" + r3_400.WallBeltRoleAt(mx, my) +
+                ") exceeded calibrated WallRadiusCap400=73 from keep " + keep400.X + "," + keep400.Y);
+        }
+        if (r2_400 != null && r2_400.BeltInfo != null)
+        {
+            foreach (int mk in r2_400.BeltInfo.MasonryTiles)
+            {
+                int mx = mk / GameWorld.NativeWidth, my = mk % GameWorld.NativeWidth;
+                RequireP2(Math.Abs(mx - keep400.X) <= 73 && Math.Abs(my - keep400.Y) <= 73,
+                    "400x400 R2 BeltInfo masonry tile at " + mx + "," + my + " exceeded calibrated WallRadiusCap400=73");
+            }
+        }
+        RequireP2(r3_400.BeltInfo.FlushMoatTiles.Count > 0,
+            "400x400 R3 must retain flush moat tiles outside the <=73 masonry cap");
+
+        // 3C. Regression check: asymmetric 6x6 Square Tower (113, [-3..2]) outward wrap ordering on +x/-x/+y/-y
+        // MUST NEVER place RoleCrenel inside RoleCourse3, AND flush moat stays continuous past projecting wraps!
+        var seenSquareDirs = new HashSet<string>();
+        int flushMoatWrappedTowers = 0;
+        Action<TeamEnclosure, string> auditTowerWraps = (ring, tag) =>
+        {
+            RequireP2(ring != null && ring.BeltInfo != null, tag + " must have BeltInfo");
+            foreach (var tw in ring.Sites.Where(s => s.Mapper == SquareTowerMapper || s.Mapper == LookoutTowerMapper))
+            {
+                int ox = tw.OutX, oy = tw.OutY;
+                if (ox == 0 && oy == 0) continue;
+                int edge = tw.Mapper == LookoutTowerMapper ? 1 : ((ox > 0 || oy > 0) ? 2 : 3);
+                bool seenCrenel = false;
+                bool sawFlushMoat = false;
+                for (int step = 0; step <= edge + 6; step++)
+                {
+                    int px = tw.X + step * ox, py = tw.Y + step * oy;
+                    byte role = ring.WallBeltRoleAt(px, py);
+                    if (step <= edge)
+                    {
+                        RequireP2(role == CastlePlanScratch.RoleTower,
+                            tag + " tower " + tw.Mapper + " at " + tw.X + "," + tw.Y + " out=(" + ox + "," + oy +
+                            ") step=" + step + " expected RoleTower, got " + role);
+                    }
+                    else
+                    {
+                        if (role == CastlePlanScratch.RoleCrenel) seenCrenel = true;
+                        RequireP2(!(seenCrenel && role == CastlePlanScratch.RoleCourse3),
+                            tag + " tower " + tw.Mapper + " at " + tw.X + "," + tw.Y + " out=(" + ox + "," + oy +
+                            ") inverted RoleCrenel inside RoleCourse3 at step=" + step);
+                        if (role == CastlePlanScratch.RoleFlushMoat) sawFlushMoat = true;
+                    }
+                }
+                if (tw.Mapper == SquareTowerMapper)
+                {
+                    seenSquareDirs.Add(ox + "," + oy);
+                    // On open ground immediately past [lo..hi], step edge+1 must never be RoleCrenel!
+                    byte r1Step = ring.WallBeltRoleAt(tw.X + (edge + 1) * ox, tw.Y + (edge + 1) * oy);
+                    RequireP2(r1Step != CastlePlanScratch.RoleCrenel,
+                        tag + " Square Tower at " + tw.X + "," + tw.Y + " out=(" + ox + "," + oy +
+                        ") placed RoleCrenel directly against tower edge (step=" + (edge + 1) + ")");
+                }
+                if (sawFlushMoat) flushMoatWrappedTowers++;
+            }
+        };
+        auditTowerWraps(r2, "800w-East-R2");
+        auditTowerWraps(r3, "800w-East-R3");
+
+        // Second orientation (enemy to NW, open terrain on all 4 faces) to exercise all 4 cardinal directions (+x,-x,+y,-y)
+        var keepOpen = new Building { Id = 1, Owner = 1, Type = 41, X = 380, Y = 380 };
+        var enemyNW = new Building { Id = 2, Owner = 2, Type = 41, X = 120, Y = 120 };
+        var openTiles = new Dictionary<int, E.LogicDebugInfo>();
+        PaintP2Block(openTiles, keepOpen.Id, keepOpen.X, keepOpen.Y, 8, 8);
+        var bOpen = new List<Building> { keepOpen, enemyNW };
+        Func<int, int, E.LogicDebugInfo> readOpen = (x, y) => {
+            E.LogicDebugInfo t;
+            return openTiles.TryGetValue(P2Key(x, y), out t) ? t : P2Open();
+        };
+        var r1Open = TeamEnclosure.PlanRing1(new List<Building> { keepOpen }, enemyNW, bOpen, readOpen, 800);
+        var r2Open = TeamEnclosure.PlanRing2(new List<Building> { keepOpen }, enemyNW, bOpen, readOpen, r1Open, scratch, 800);
+        var r3Open = TeamEnclosure.PlanRing3(new List<Building> { keepOpen }, enemyNW, bOpen, readOpen, r1Open, r2Open, scratch, 800);
+        auditTowerWraps(r2Open, "800w-OpenNW-R2");
+        auditTowerWraps(r3Open, "800w-OpenNW-R3");
+        RequireP2(seenSquareDirs.Contains("1,0") || seenSquareDirs.Contains("0,1"),
+            "Regression must exercise +x/+y asymmetric Square Tower faces (seen: " + string.Join(";", seenSquareDirs.ToArray()) + ")");
+        RequireP2(seenSquareDirs.Contains("-1,0") || seenSquareDirs.Contains("0,-1"),
+            "Regression must exercise -x/-y asymmetric Square Tower faces (seen: " + string.Join(";", seenSquareDirs.ToArray()) + ")");
+        RequireP2(flushMoatWrappedTowers >= 4,
+            "Flush moat must remain continuous outside projecting tower wraps (got " + flushMoatWrappedTowers + ")");
     }
 
     // =========================================================================

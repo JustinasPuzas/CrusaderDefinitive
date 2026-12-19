@@ -795,7 +795,7 @@ namespace Crusader.Game
             {
                 int u = BfsQueue[qh++];
                 byte d = OutDist[u];
-                if (d >= 6) continue;
+                if (d >= 3) continue;
                 byte nd = (byte)(d + 1);
                 int lx = u % w, ly = u / w;
                 if (lx > 0 && OutDist[u - 1] == 255 && interiorMask[u - 1] == 0 && (TerrainFlags[u - 1] & FlagBarrier) == 0) { OutDist[u - 1] = nd; BfsQueue[qt++] = u - 1; }
@@ -856,7 +856,54 @@ namespace Crusader.Game
                 }
             }
 
-            // Pass 2: Atomic whole-3x3 zero-gap flush moat centers at d == 5 (brush covers d=4..6, flush against d=3 crenel!).
+            // Pass 2: 2-step outward Chebyshev BFS from finalized outermost belt masonry
+            // (Tower | C1 | C2 | C3 | Crenel) so zero-gap flush moat centers (OutDist == 2,
+            // 3x3 brush touching finalized masonry at d=1) remain continuous around regular
+            // curtains, clipped 400w wall caps, AND projecting tower wraps!
+            qh = 0; qt = 0;
+            for (int i = 0; i < tiles; i++)
+            {
+                byte role = BeltRole[i];
+                if (role == RoleTower || role == RoleCourse1 || role == RoleCourse2 ||
+                    role == RoleCourse3 || role == RoleCrenel)
+                {
+                    OutDist[i] = 0;
+                    BfsQueue[qt++] = i;
+                }
+                else
+                {
+                    OutDist[i] = 255;
+                }
+            }
+            while (qh < qt)
+            {
+                int u = BfsQueue[qh++];
+                byte d = OutDist[u];
+                if (d >= 2) continue;
+                byte nd = (byte)(d + 1);
+                int lx = u % w, ly = u / w;
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    int ny = ly + dy;
+                    if (ny < 0 || ny >= h) continue;
+                    int ro = ny * w;
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        if (dx == 0 && dy == 0) continue;
+                        int nx = lx + dx;
+                        if (nx < 0 || nx >= w) continue;
+                        int ni = ro + nx;
+                        if (OutDist[ni] == 255 && interiorMask[ni] == 0 &&
+                            (TerrainFlags[ni] & FlagBarrier) == 0 && BeltRole[ni] == RoleNone)
+                        {
+                            OutDist[ni] = nd;
+                            BfsQueue[qt++] = ni;
+                        }
+                    }
+                }
+            }
+
+            // Pass 3: Atomic whole-3x3 zero-gap flush moat centers at masonryDist == 2 (0-tile flush gap!).
             ushort digFlag = lushMap ? FlagDiggableAny : FlagDiggableDry;
             for (int ly = 1; ly < h - 1; ly++)
             {
@@ -864,7 +911,7 @@ namespace Crusader.Game
                 for (int lx = 1; lx < w - 1; lx++)
                 {
                     int i = ro + lx;
-                    if (OutDist[i] != 5) continue;
+                    if (OutDist[i] != 2) continue;
                     if (GlobalForbidMoat[i] != 0 || (gateLocal != null && gateLocal[i] != 0)) continue;
                     bool ok = true;
                     for (int dy = -1; dy <= 1 && ok; dy++)

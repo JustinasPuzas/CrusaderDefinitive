@@ -661,22 +661,28 @@ namespace Crusader.Game
                     for (int i = 0; i < stairM.Count; i++) res.StairMasonry[stairM[i]] = 1;
                     for (int i = 0; i < stairR.Count; i++) { res.StairReserve[stairR[i]] = 1; localForbid[stairR[i]] = 1; }
 
-                    // Mark tower exterior wraps (flush with +2 projecting towers) and Lookout (110) crenel exclusion!
-                    int rad = mapper == 110 ? 1 : 3;
-                    for (int dy = -(rad + 3); dy <= rad + 3; dy++)
+                    // Mark tower exterior wraps using exact [lo..hi] footprint bounds
+                    // (symmetric around 3x3 Lookout [-1..1] AND asymmetric 6x6 Square/Round Tower [-3..2]),
+                    // gated by WithinWallRadiusCap so 400x400 maps never emit belt masonry past dx=73!
+                    for (int dy = lo - 3; dy <= hi + 3; dy++)
                     {
-                        for (int dx = -(rad + 3); dx <= rad + 3; dx++)
+                        int gy = dy < lo ? lo - dy : (dy > hi ? dy - hi : 0);
+                        for (int dx = lo - 3; dx <= hi + 3; dx++)
                         {
+                            int gx = dx < lo ? lo - dx : (dx > hi ? dx - hi : 0);
+                            int dist = gx > gy ? gx : gy;
+                            if (dist < 1 || dist > 3) continue;
                             int tx = cx + dx, ty = cy + dy;
                             int ti = LocalIndex(tx, ty, win);
                             if (ti < 0 || interiorMask[ti] != 0 ||
                                 (scratch.TerrainFlags[ti] & CastlePlanScratch.FlagBarrier) != 0 ||
-                                res.GateCutBelt[ti] != 0)
+                                (scratch.TerrainFlags[ti] & CastlePlanScratch.FlagBuildableWall) == 0 ||
+                                res.GateCutBelt[ti] != 0 ||
+                                !WithinWallRadiusCap(tx, ty, keeps, mapSize))
                                 continue;
-                            int md = Math.Max(Math.Abs(dx), Math.Abs(dy));
-                            if (md > rad && md <= rad + 2 && (scratch.TerrainFlags[ti] & CastlePlanScratch.FlagBuildableWall) != 0)
+                            if (dist <= 2)
                                 res.TowerWrapWall[ti] = 1;
-                            else if (mapper != 110 && md == rad + 3 && (scratch.TerrainFlags[ti] & CastlePlanScratch.FlagBuildableWall) != 0)
+                            else if (mapper != 110)
                                 res.TowerWrapCrenel[ti] = 1;
                         }
                     }
@@ -715,7 +721,7 @@ namespace Crusader.Game
                 for (int lx = 1; lx < win.W - 1; lx++)
                 {
                     int ci = ro + lx;
-                    if (scratch.OutDist[ci] != 5 || scratch.BeltRole[ci] != CastlePlanScratch.RoleFlushMoat) continue;
+                    if (scratch.OutDist[ci] != 2 || scratch.BeltRole[ci] != CastlePlanScratch.RoleFlushMoat) continue;
                     bool conflict = false;
                     for (int dy = -1; dy <= 1 && !conflict; dy++)
                     {
@@ -1080,14 +1086,16 @@ namespace Crusader.Game
                 new[] { ring1 }, 14);
             if (placed.Gates.Count == 0) return null;
 
-            // Compute single-owner wall belt (d=0 C1, d=1 C2, d=2 C3 flush w/ +2 wraps, d=3 CRENAL=26, d=4..6 flush moat)
+            // Compute single-owner wall belt (d=0 C1, d=1 C2, d=2 C3 flush w/ +2 wraps, d=3 CRENAL=26, 0-gap flush moat)
             var forbidMasonry = new byte[tiles];
             for (int i = 0; i < tiles; i++)
             {
-                if (r1Masonry[i] != 0 || r1Pads[i] != 0 || r2PadMask[i] != 0 ||
-                    r1StairM[i] != 0 || placed.StairMasonry[i] != 0)
+                int wx = win.X0 + (i % win.W), wy = win.Y0 + (i / win.W);
+                bool baseForbid = r1Masonry[i] != 0 || r1Pads[i] != 0 || r2PadMask[i] != 0 ||
+                    r1StairM[i] != 0 || placed.StairMasonry[i] != 0;
+                if (baseForbid || !WithinWallRadiusCap(wx, wy, keeps, mapSize))
                     forbidMasonry[i] = 1;
-                if (forbidMasonry[i] != 0 || r1StairF[i] != 0 || placed.StairReserve[i] != 0 ||
+                if (baseForbid || r1StairF[i] != 0 || placed.StairReserve[i] != 0 ||
                     r1GateApr[i] != 0 || placed.GateAprons[i] != 0 ||
                     (scratch.TerrainFlags[i] & CastlePlanScratch.FlagResource) != 0)
                     scratch.GlobalForbidMoat[i] = 1;
@@ -1362,14 +1370,16 @@ namespace Crusader.Game
                 innerRings, 18);
             if (placed.Gates.Count == 0) return null;
 
-            // Compute single-owner wall belt (d=0 C1, d=1 C2, d=2 C3, d=3 CRENAL=26, d=4..6 zero-gap flush moat)
+            // Compute single-owner wall belt (d=0 C1, d=1 C2, d=2 C3, d=3 CRENAL=26, 0-gap flush moat)
             var forbidMasonry = new byte[tiles];
             for (int i = 0; i < tiles; i++)
             {
-                if (r1Masonry[i] != 0 || r2Masonry[i] != 0 || r1Pads[i] != 0 || r2Pads[i] != 0 ||
-                    r1StairM[i] != 0 || r2StairM[i] != 0 || placed.StairMasonry[i] != 0)
+                int wx = win.X0 + (i % win.W), wy = win.Y0 + (i / win.W);
+                bool baseForbid = r1Masonry[i] != 0 || r2Masonry[i] != 0 || r1Pads[i] != 0 || r2Pads[i] != 0 ||
+                    r1StairM[i] != 0 || r2StairM[i] != 0 || placed.StairMasonry[i] != 0;
+                if (baseForbid || !WithinWallRadiusCap(wx, wy, keeps, mapSize))
                     forbidMasonry[i] = 1;
-                if (forbidMasonry[i] != 0 || r1StairF[i] != 0 || r2StairF[i] != 0 || placed.StairReserve[i] != 0 ||
+                if (baseForbid || r1StairF[i] != 0 || r2StairF[i] != 0 || placed.StairReserve[i] != 0 ||
                     r1GateApr[i] != 0 || r2GateApr[i] != 0 || placed.GateAprons[i] != 0 ||
                     (scratch.TerrainFlags[i] & CastlePlanScratch.FlagResource) != 0)
                     scratch.GlobalForbidMoat[i] = 1;
