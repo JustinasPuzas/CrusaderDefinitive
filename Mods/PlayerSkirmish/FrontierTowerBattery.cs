@@ -6,6 +6,8 @@ using E = EngineInterface;
 
 public sealed unsafe partial class Captain
 {
+    // Phase 5 Tier B remote outpost ballistas sit up to ~115 tiles from the keep/guild.
+    private const int TowerBatteryCrewLookupRange=120;
     private readonly Dictionary<int,int> mountRetry=new Dictionary<int,int>();
     private readonly Dictionary<uint,int> batteryCrewReview=new Dictionary<uint,int>();
     private readonly Dictionary<uint,uint> batteryTargets=new Dictionary<uint,uint>();
@@ -109,6 +111,8 @@ public sealed unsafe partial class Captain
 
     private Enums.eMappers ChooseDefensiveTowerMountMapper(Building tower,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud)
     {
+        // Tier B remote resource outpost Square Tower (113) always mounts a precision Ballista (never splash Mangonel).
+        if(IsResourceOutpostTower(tower))return Enums.eMappers.MAPPER_BALLISTA;
         int ballistas=ours==null ? 0 : ours.Count(u=>u.Owner==seat && u.Type==MountedBallista);
         int mangonels=ours==null ? 0 : ours.Count(u=>u.Owner==seat && u.Type==Mangonel);
         if(ballistas==0)return Enums.eMappers.MAPPER_BALLISTA;
@@ -272,7 +276,7 @@ public sealed unsafe partial class Captain
             int retry;
             int atGun=CountEngineersAtBallista(ours,gun);
             if(allowCrewing && atGun<2 && (!batteryCrewReview.TryGetValue(gun.Serial,out retry) || tick>=retry)) {
-                var eligible=ours.Where(u=>u.Type==Engineer && EngineerAvailable(u,tick) && u.Distance(gun.X,gun.Y)>2 && u.Distance(gun.X,gun.Y)<=70 &&
+                var eligible=ours.Where(u=>u.Type==Engineer && EngineerAvailable(u,tick) && u.Distance(gun.X,gun.Y)>2 && u.Distance(gun.X,gun.Y)<=TowerBatteryCrewLookupRange &&
                         !assignedSiegeCrew.ContainsKey(u.Serial) &&
                         !guns.Any(other=>assignedTowerCrew.ContainsKey(u.Serial) && assignedTowerCrew[u.Serial]==other.Serial && u.Distance(other.X,other.Y)<=2) &&
                         (!assignedTowerCrew.ContainsKey(u.Serial) || assignedTowerCrew[u.Serial]==gun.Serial || guns.All(other=>other.Serial!=assignedTowerCrew[u.Serial])))

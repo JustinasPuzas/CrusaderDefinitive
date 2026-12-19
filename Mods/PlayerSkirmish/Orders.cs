@@ -45,7 +45,8 @@ public sealed unsafe partial class Captain
         bool fixedPost=orderName=="Post keep defenders" || orderName=="Bombard fortification" ||
             orderName.StartsWith("Castle ",StringComparison.Ordinal) || orderName.StartsWith("Flank staging",StringComparison.Ordinal) ||
             orderName.StartsWith("Recall castle flank",StringComparison.Ordinal) || orderName=="Screen battery site" ||
-            orderName=="Regroup siege column" || orderName=="Gate approach" || orderName=="Gate retreat";
+            orderName=="Regroup siege column" || orderName=="Gate approach" || orderName=="Gate retreat" ||
+            orderName.StartsWith("Patrol ",StringComparison.Ordinal);
         if(activeOrder.NextPhase==5 && orderName=="Bombard fortification" && previousConfirmed>0) {
             if(hud->troops_show_get_ammo>0 && hud->troops_show_attack_here_number_rocks<5 &&
                 hud->resources[GoodStone]>=10 && tick>=nextAmmoCheck) {

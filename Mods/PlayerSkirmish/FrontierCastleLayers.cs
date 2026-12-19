@@ -36,7 +36,8 @@ public sealed unsafe partial class Captain {
             if(seenLookouts>lookouts)lookouts=seenLookouts;
             if(seenLarge>large)large=seenLarge;
         }
-        return Math.Min(18,lookouts*3+large*6);
+        int cap=resourcePerimeter!=null ? 30 : 18;
+        return Math.Min(cap,lookouts*3+large*6);
     }
     private TeamEnclosure InnerLayer {get {return previousPerimeters.Count>0?previousPerimeters[0]:shared;}}
     private TeamEnclosure Ring2Layer {get {return previousPerimeters.Count>=2?previousPerimeters[1]:(ringStage==2?shared:null);}}
@@ -956,6 +957,8 @@ public sealed unsafe partial class Captain {
         bool postBellRush=peaceEndTick>0 && tick>=peaceEndTick && tick-peaceEndTick<=1800;
         int cadence=postBellRush ? 300 : 1800;
         foreach(var tower in towers.OrderBy(b=>b.Id)) {
+            if(IsResourceOutpostTower(tower) && foes!=null && foes.Any(u=>Opposes(u.Owner) && (FieldSoldier(u) || Siege(u.Type)) && u.Distance(tower.X+1,tower.Y+1)<12))
+                continue;
             var roof=troops.Where(u=>u.Owner==seat && IsTowerGarrisonShooter(u) && read(u.X,u.Y).structure_layer==tower.Id).ToList();
             int desired=tower.Type==LookoutTower ? 3 : 6;
             int maxCap=tower.Type==LookoutTower ? 5 : 18;
