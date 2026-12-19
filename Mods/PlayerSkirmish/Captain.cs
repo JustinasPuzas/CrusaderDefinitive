@@ -334,6 +334,17 @@ public sealed unsafe partial class Captain
         }
         return true;
     }
+    private bool CanBuildEngineersGuild(int tick,E.PlayStateReturnData* hud,List<Building> own)
+    {
+        if(hud==null || hud->total_food<30)return false;
+        bool hasArtilleryTower=own!=null && own.Any(SupportsBallista);
+        if(hasArtilleryTower && Count(counts,Granary)>0 && Count(counts,Market)>0 &&
+            Count(counts,StoneBarracks)>0 && Count(counts,Armoury)>0 && hud->gold>=350 &&
+            (tick>=4000 || !peaceActive))
+            return true;
+        return tick>=8000 && (hud->gold>750 || hasArtilleryTower && hud->gold>350);
+    }
+
     private void Build(int tick, E.PlayStateReturnData* hud, List<Building> own, List<Building> buildings, Battlefield board)
     {
         var buildPlans=FrontierEconomyActive ? FrontierBuildPlans(buildings) : BuildForRush ? openingPlans : StockCrossbows ? armedPlans : plans;
@@ -413,7 +424,7 @@ public sealed unsafe partial class Captain
         bool stockpileSaturatedIron = frontierName != null && StockpileSaturatedForIron(hud);
         int foodProducers = Count(counts,Orchard) + Count(counts,DairyFarm) + Count(counts,WheatFarm) + Count(counts,Hunter);
         var priorities = buildPlans.Where(p => Count(counts,p.Type) < LayerGoal(p,FrontierSupplyGoal(p,p.Goal+ExtraCapacity(p)),own))
-            .Where(p=>EstateBuildReady(p,hud) && WorkforceMayBuild(p,hud) && FrontierBuildAllowed(p,hud) && StoneIndustryAffordable(p,hud) && (p.Type!=EngineersGuild || tick>=8000 && (hud->gold>750 || own.Any(b=>SupportsBallista(b)) && hud->gold>350)))
+            .Where(p=>EstateBuildReady(p,hud) && WorkforceMayBuild(p,hud) && FrontierBuildAllowed(p,hud) && StoneIndustryAffordable(p,hud) && (p.Type!=EngineersGuild || CanBuildEngineersGuild(tick,hud,own)))
             .Where(p=>p.Type!=Garden || peaceMinutes>0 && tick>9000 && hud->gold>550)
             .Where(p=>p.Type!=OxTether || Count(counts,Quarry)>0)
             .Where(p=>p.Type!=Bakery || Count(counts,Mill)>0 || hud->resources[GoodFlour]>3 || (FrontierEconomyActive && FrontierBakeryAllowedWithoutMill()))
@@ -734,6 +745,8 @@ public sealed unsafe partial class Captain
             // replicas expose starting pieces earlier than the online player can use them.
             var troops=OnlineBuildUp ? new List<Soldier>() : figures.Where(u=>u.Type!=LordChimp).ToList();
             observedEnemyTroops=troops.Where(u=>Opposes(u.Owner) && !IsNonCombatSupportUnit(u.Type)).ToList();
+            observedAllEnemyUnits=OnlineBuildUp ? new List<Soldier>() : figures.Where(u=>Opposes(u.Owner)).ToList();
+            observedOwnTroops=OnlineBuildUp ? new List<Soldier>() : figures.Where(u=>u.Owner==seat).ToList();
             ManageFrontierGates(tick,figures,buildings,board);
             if(tick>=nextReview) {
                 Review(tick,hud,own,troops,peaceActive ? "Build-up" : "At war");

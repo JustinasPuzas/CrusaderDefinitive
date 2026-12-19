@@ -131,10 +131,10 @@ public sealed unsafe partial class Captain
         if(frontierName!=null && DefendFrontierCastle(tick,ours,foes,buildings))return;
         if(frontierName!=null) {
             var firingTowers=buildings.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type)).ToList();
-            ours=ours.Where(u=>!castlePosting.Contains(u.Serial) && !(CastleShooter(u) && CastleOnTower(u,firingTowers))).ToList();
+            ours=ours.Where(u=>!castleFlank.Contains(u.Serial) && !castlePosting.Contains(u.Serial) && !(CastleShooter(u) && CastleOnTower(u,firingTowers))).ToList();
         }
         var keeps = AlliedKeeps(buildings,hud);
-        var mobile=frontierName==null ? ours : ours.Where(u=>!frontierHomeGuard.Contains(u.Serial) && !GateApproachReserved(u)).ToList();
+        var mobile=frontierName==null ? ours : ours.Where(u=>!frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !GateApproachReserved(u)).ToList();
         if(TeamRelief(tick,mobile,foes,keeps)) return;
         if(reliefParty.Count>0) ours=ours.Where(u=>!reliefParty.Contains(u.Serial)).ToList();
         if(reliefHomeGuard.Count>0) ours=ours.Where(u=>!reliefHomeGuard.Contains(u.Serial)).ToList();

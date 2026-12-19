@@ -188,16 +188,25 @@ public sealed unsafe partial class Captain
             double strength=squad.Sum(u=>RiderHealth(u))+RiderCover(lead.X,lead.Y,friends,serials);
             bool retreat=contact || fire>strength*1.2 || fire>0 && squad.Average(u=>RiderHealth(u))<0.55;
             if(emergencyOnly && !retreat)continue;
+            if(!retreat && FrontierLordEndangered(foes))continue;
             var pending=riderMoves.FirstOrDefault(m=>m.Starts.ContainsKey(lead.Serial));
             // A successful march gets time to finish. Replan if its destination
             // itself comes under melee pressure or heavier ranged fire.
             if(pending!=null && RiderGap(pending.X,pending.Y,local)>=10 &&
                 RiderPressure(pending.X,pending.Y,local)<=RiderPressure(lead.X,lead.Y,local)+80)continue;
-            var target=local.Where(u=>u.Distance(lead.X,lead.Y)<=46)
-                .OrderByDescending(u=>(Siege(u.Type)?50:RiderReach(u)>0?12:0)-u.Distance(lead.X,lead.Y)-
-                    local.Count(v=>v.Serial!=u.Serial && RiderMelee(v) && v.Distance(u.X,u.Y)<=12)*8)
+            var target=local.Where(u=>Siege(u.Type) ? u.Distance(lead.X,lead.Y)<=70 : u.Distance(lead.X,lead.Y)<=46)
+                .OrderByDescending(u=>(Siege(u.Type) ? (u.Type==FieldTrebuchet || u.Type==FieldCatapult ? 90 : 75) : RiderReach(u)>0 ? 12 : 0)
+                    - u.Distance(lead.X,lead.Y)
+                    - local.Count(v=>v.Serial!=u.Serial && RiderMelee(v) && v.Distance(u.X,u.Y)<=12)*10)
                 .ThenBy(u=>u.Serial).FirstOrDefault();
             if(!retreat && target==null)continue;
+            if(!retreat && target!=null && Siege(target.Type) && lead.Distance(target.X,target.Y)<=32 &&
+                gap>=14 && fire<=strength*0.9 &&
+                local.Count(v=>v.Serial!=target.Serial && RiderMelee(v) && v.Distance(target.X,target.Y)<=12)<=Math.Max(1,squad.Count/3)) {
+                Order(tick,"Castle mounted siege snipe",squad,target.X,target.Y,new[]{target.Id});
+                foreach(var man in squad)riderReady[man.Serial]=tick+180;
+                return true;
+            }
             int bestX=lead.X,bestY=lead.Y;
             int startRisk=RiderPressure(lead.X,lead.Y,local);
             int best=RiderPositionScore(bestX,bestY,target,local,friends,serials,retreat)+12;

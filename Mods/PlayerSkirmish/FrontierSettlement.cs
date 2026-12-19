@@ -12,6 +12,8 @@ public sealed unsafe partial class Captain
     private int nextWildlifeSurvey, nextSettlementLog, localDeer;
     private List<Building> lastSurveyBuildings;
     private List<Soldier> observedEnemyTroops;
+    private List<Soldier> observedAllEnemyUnits;
+    private List<Soldier> observedOwnTroops;
     private bool hovelAvailable, hunterAvailable, surveyedSettlement;
     private Func<int, bool> mapperAvailable = E.IsMapperAvailable;
     private readonly Dictionary<int, SettlementRequest> settlementRequests =
