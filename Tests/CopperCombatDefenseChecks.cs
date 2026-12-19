@@ -1150,6 +1150,7 @@ public sealed unsafe partial class Captain
         // and EnsureCastleLayers sets shared != null, ringStage = 1, enclosed = false for the FIRST ring.
         RecordingOrderSink sink;
         var cap = CreateCombatCaptain("The Copper Rider", out sink);
+        // Evaluate orchard stone-buy thresholds in P1 Pre-Bell Fortify (rem <= 7200) where stone buying is unlocked.
         cap.SetPeaceMinutes(30); // peaceActive = true, peaceEndClock = 72001
         cap.counts[Market] = 1;
         cap.counts[Granary] = 1;
@@ -1158,17 +1159,17 @@ public sealed unsafe partial class Captain
         cap.counts[Orchard] = 5;
         cap.workforce.Observe(Woodcutter, 0, 1, 1);
         cap.workforce.Observe(Orchard, 0, 1, 1);
-        cap.timberOutput.Observe(18000, 100, true);
-        cap.timberOutput.Observe(19500, 110, true);
-        cap.foodOutput.Observe(18000, 80, true);
-        cap.foodOutput.Observe(19500, 96, true);
+        cap.timberOutput.Observe(64000, 100, true);
+        cap.timberOutput.Observe(65500, 110, true);
+        cap.foodOutput.Observe(64000, 80, true);
+        cap.foodOutput.Observe(65500, 96, true);
         cap.shared = (TeamEnclosure)FormatterServices.GetUninitializedObject(typeof(TeamEnclosure));
         cap.ringStage = 1;
         cap.enclosed = false;
         cap.frontierStoneTarget = 70;
 
         var hud = default(E.PlayStateReturnData);
-        hud.game_time = 20000;
+        hud.game_time = 66000;
         hud.gold = 650;
         hud.population = 40;
         hud.total_food = 50;
@@ -1177,25 +1178,26 @@ public sealed unsafe partial class Captain
         hud.trade_buy_costs[GoodStone] = 70;
         hud.trade_sell_amounts[GoodStone] = 5;
 
-        CheckCombat(cap.TradeFrontierStone(20000, &hud) &&
+        CheckCombat(cap.TradeFrontierStone(66000, &hud) &&
             sink.Bought.Count == 1 && sink.Bought[0] == Enums.Goods.STORED_STONE_BLOCKS,
             "allow orchard-economy Copper (0 bakeries, 5 orchards, healthy food, unsealed ringStage 1) to buy first-ring stone at 650g");
 
-        // Also allow first-ring stone when early firing post is confirmed and Inn == 0 if orchards/food are healthy.
+        // Also allow first-ring stone in P1 when Inn == 0 if orchards/food are healthy.
         sink.Bought.Clear();
         cap.counts[Inn] = 0;
-        cap.frontierEarlyPost = new List<Site> { new Site { X = 665, Y = 448, Mapper = SquareTowerMapper, Confirmed = true } };
         cap.nextStoneTrade = 0;
-        CheckCombat(cap.TradeFrontierStone(20400, &hud) &&
+        hud.game_time = 66400;
+        CheckCombat(cap.TradeFrontierStone(66400, &hud) &&
             sink.Bought.Count == 1 && sink.Bought[0] == Enums.Goods.STORED_STONE_BLOCKS,
-            "do not stall unsealed first-ring stone imports behind postPaid 1500g or missing-inn 900g gate when orchards/food are healthy");
+            "do not stall unsealed first-ring stone imports behind missing-inn 900g gate when orchards/food are healthy");
         cap.counts[Inn] = 1;
 
         // Negative 1: unhealthy food (< population) must still enforce the 900g gate.
         sink.Bought.Clear();
         cap.nextStoneTrade = 0;
+        hud.game_time = 66800;
         hud.total_food = 34; // < pop 40
-        CheckCombat(!cap.TradeFrontierStone(20800, &hud) && sink.Bought.Count == 0,
+        CheckCombat(!cap.TradeFrontierStone(66800, &hud) && sink.Bought.Count == 0,
             "retain 900g stone-import gate for orchard lords when food is below population");
         hud.total_food = 50;
 
@@ -1203,7 +1205,8 @@ public sealed unsafe partial class Captain
         sink.Bought.Clear();
         cap.counts[Orchard] = 2;
         cap.nextStoneTrade = 0;
-        CheckCombat(!cap.TradeFrontierStone(21200, &hud) && sink.Bought.Count == 0,
+        hud.game_time = 67200;
+        CheckCombat(!cap.TradeFrontierStone(67200, &hud) && sink.Bought.Count == 0,
             "retain 900g stone-import gate when fewer than 3 orchards and fewer than 2 bakeries exist");
         cap.counts[Orchard] = 5;
 
@@ -1212,33 +1215,37 @@ public sealed unsafe partial class Captain
         sink.Bought.Clear();
         cap.enclosed = true;
         cap.nextStoneTrade = 0;
+        hud.game_time = 67600;
         hud.gold = 1200;
-        CheckCombat(!cap.TradeFrontierStone(21600, &hud) && sink.Bought.Count == 0,
+        CheckCombat(!cap.TradeFrontierStone(67600, &hud) && sink.Bought.Count == 0,
             "retain 1500 + 6*pop reserve once the first ring is sealed");
         cap.enclosed = false;
         cap.ringStage = 2;
         cap.previousPerimeters.Add(cap.shared);
         cap.nextStoneTrade = 0;
-        CheckCombat(!cap.TradeFrontierStone(22000, &hud) && sink.Bought.Count == 0,
+        hud.game_time = 68000;
+        CheckCombat(!cap.TradeFrontierStone(68000, &hud) && sink.Bought.Count == 0,
             "retain 1500 + 6*pop reserve for outer ringStage 2");
         cap.previousPerimeters.Clear();
         cap.ringStage = 1;
 
-        // Negative 4: late peace (<= 9,000 ticks before peace bell) with confirmed early post still protects war-start army cash.
+        // Negative 4: late peace (<= 9,000 ticks before peace bell, in P1 Pre-Bell Fortify) with confirmed early post still protects war-start army cash.
         sink.Bought.Clear();
+        cap.frontierEarlyPost = new List<Site> { new Site { X = 665, Y = 448, Mapper = SquareTowerMapper, Confirmed = true } };
         cap.nextStoneTrade = 0;
-        hud.game_time = 65000; // 72001 - 65000 = 7001 <= 9000
+        hud.game_time = 65000; // 72001 - 65000 = 7001 <= 7200 (P1) and <= 9000
         hud.gold = 1200;
         CheckCombat(!cap.TradeFrontierStone(65000, &hud) && sink.Bought.Count == 0,
             "preserve war-start cash reserve in the last 9,000 ticks of peace when early post is confirmed");
 
         // Negative 5: respect pending gold debits via CopperCanSpend inside TryBuyFrontierGoods.
         sink.Bought.Clear();
+        cap.frontierEarlyPost = null;
         cap.nextStoneTrade = 0;
-        hud.game_time = 20000;
+        hud.game_time = 68400;
         hud.gold = 550; // reserve = 350, quote = 70, 550 > 450, but pending 150 -> 550 - 150 - 70 = 330 < 350
-        cap.pendingTrades.Add(new ReplayTrade { Kind = "buy", Issued = 20000, Good = GoodBread, Quantity = 5, QuotedGold = -150 });
-        CheckCombat(!cap.TradeFrontierStone(20000, &hud) && sink.Bought.Count == 0,
+        cap.pendingTrades.Add(new ReplayTrade { Kind = "buy", Issued = 68400, Good = GoodBread, Quantity = 5, QuotedGold = -150 });
+        CheckCombat(!cap.TradeFrontierStone(68400, &hud) && sink.Bought.Count == 0,
             "honor pending gold debits before approving Copper stone import");
         cap.pendingTrades.Clear();
     }
@@ -1347,12 +1354,12 @@ public sealed unsafe partial class Captain
                 "(batches=" + sink.Bought.Count + ", gold=" + hud.gold + ")");
         }
 
-        // High-gold pre-quarry opening (2,600g, quarry planned, no quarry deliveries yet):
-        // must still cap pre-quarry first-ring stone buys at <= 5 batches (25 stone).
+        // High-gold pre-quarry opening in P1 Pre-Bell Fortify (10m peace -> peaceEndClock 24001, FortifyLead 6000,
+        // P1 = 18001..24000 < QuarryOpeningStallClock): must still cap pre-quarry first-ring stone buys at <= 5 batches (25 stone).
         {
             RecordingOrderSink sink;
             var cap = CreateCombatCaptain("The Copper Rider", out sink);
-            cap.SetPeaceMinutes(30);
+            cap.SetPeaceMinutes(10);
             cap.counts[Market] = 1;
             cap.counts[Granary] = 1;
             cap.counts[Inn] = 1;
@@ -1360,10 +1367,10 @@ public sealed unsafe partial class Captain
             cap.frontierStone = true;
             cap.workforce.Observe(Woodcutter, 0, 1, 1);
             cap.workforce.Observe(Orchard, 0, 1, 1);
-            cap.timberOutput.Observe(1000, 80, true);
-            cap.timberOutput.Observe(1500, 90, true);
-            cap.foodOutput.Observe(1000, 60, true);
-            cap.foodOutput.Observe(1500, 70, true);
+            cap.timberOutput.Observe(16000, 80, true);
+            cap.timberOutput.Observe(17500, 90, true);
+            cap.foodOutput.Observe(16000, 60, true);
+            cap.foodOutput.Observe(17500, 70, true);
             cap.shared = (TeamEnclosure)FormatterServices.GetUninitializedObject(typeof(TeamEnclosure));
             cap.ringStage = 1;
             cap.enclosed = false;
@@ -1379,7 +1386,7 @@ public sealed unsafe partial class Captain
             hud.trade_buy_amounts[GoodStone] = 5;
             hud.trade_sell_amounts[GoodStone] = 5;
 
-            for (int tick = 200; tick <= 6000; tick += 300) {
+            for (int tick = 18100; tick <= 23800; tick += 300) {
                 hud.game_time = tick;
                 if (cap.TradeFrontierStone(tick, &hud)) {
                     hud.gold -= 70;
@@ -1427,12 +1434,12 @@ public sealed unsafe partial class Captain
                 "standing opening quarry at 1200g must not drain opening infrastructure cash");
         }
 
-        // Contrast: genuinely quarry-less orchard opening (frontierStone == false, 0 quarries)
+        // Contrast: genuinely quarry-less orchard opening in P1 Pre-Bell Fortify (frontierStone == false, 0 quarries)
         // must NOT be capped at 25 stone and continues importing stone to seal the first ring.
         {
             RecordingOrderSink sink;
             var cap = CreateCombatCaptain("The Copper Rider", out sink);
-            cap.SetPeaceMinutes(30);
+            cap.SetPeaceMinutes(10);
             cap.counts[Market] = 1;
             cap.counts[Granary] = 1;
             cap.counts[Inn] = 1;
@@ -1440,10 +1447,10 @@ public sealed unsafe partial class Captain
             cap.frontierStone = false;
             cap.workforce.Observe(Woodcutter, 0, 1, 1);
             cap.workforce.Observe(Orchard, 0, 1, 1);
-            cap.timberOutput.Observe(8000, 100, true);
-            cap.timberOutput.Observe(9500, 110, true);
-            cap.foodOutput.Observe(8000, 80, true);
-            cap.foodOutput.Observe(9500, 96, true);
+            cap.timberOutput.Observe(16000, 100, true);
+            cap.timberOutput.Observe(17500, 110, true);
+            cap.foodOutput.Observe(16000, 80, true);
+            cap.foodOutput.Observe(17500, 96, true);
             cap.shared = (TeamEnclosure)FormatterServices.GetUninitializedObject(typeof(TeamEnclosure));
             cap.ringStage = 1;
             cap.enclosed = false;
@@ -1459,7 +1466,7 @@ public sealed unsafe partial class Captain
             hud.trade_buy_amounts[GoodStone] = 5;
             hud.trade_sell_amounts[GoodStone] = 5;
 
-            for (int tick = 10000; tick <= 13000; tick += 300) {
+            for (int tick = 18100; tick <= 21100; tick += 300) {
                 hud.game_time = tick;
                 if (cap.TradeFrontierStone(tick, &hud)) {
                     hud.gold -= 70;
@@ -1471,11 +1478,11 @@ public sealed unsafe partial class Captain
                 sink.Bought.Count + ")");
         }
 
-        // PendingGoldDebits respected on quarry-backed openings (both Copper and other Frontier lords).
+        // PendingGoldDebits respected on quarry-backed openings in P1 Pre-Bell Fortify (both Copper and other Frontier lords).
         foreach (string lord in new[] { "The Copper Rider", "The Orchard Keeper" }) {
             RecordingOrderSink sink;
             var cap = CreateCombatCaptain(lord, out sink);
-            cap.SetPeaceMinutes(30);
+            cap.SetPeaceMinutes(10); // peaceEndClock=24001, FortifyLead=6000 -> P1=18001..24000
             cap.counts[Market] = 1;
             cap.counts[Granary] = 1;
             cap.counts[Inn] = 1;
@@ -1483,17 +1490,17 @@ public sealed unsafe partial class Captain
             cap.frontierStone = true;
             cap.workforce.Observe(Woodcutter, 0, 1, 1);
             cap.workforce.Observe(Orchard, 0, 1, 1);
-            cap.timberOutput.Observe(1000, 80, true);
-            cap.timberOutput.Observe(1500, 90, true);
-            cap.foodOutput.Observe(1000, 60, true);
-            cap.foodOutput.Observe(1500, 70, true);
+            cap.timberOutput.Observe(18000, 80, true);
+            cap.timberOutput.Observe(19500, 90, true);
+            cap.foodOutput.Observe(18000, 60, true);
+            cap.foodOutput.Observe(19500, 70, true);
             cap.shared = (TeamEnclosure)FormatterServices.GetUninitializedObject(typeof(TeamEnclosure));
             cap.ringStage = 1;
             cap.enclosed = false;
             cap.frontierStoneTarget = 80;
 
             var hud = default(E.PlayStateReturnData);
-            hud.game_time = 2000;
+            hud.game_time = 20000;
             hud.gold = 1800; // pop=8 -> reserve=1548, threshold=1648; pending=200 -> available=1600 <= 1648
             hud.population = 8;
             hud.total_food = 50;
@@ -1503,21 +1510,21 @@ public sealed unsafe partial class Captain
             hud.trade_buy_amounts[GoodStone] = 5;
             hud.trade_sell_amounts[GoodStone] = 5;
 
-            cap.pendingTrades.Add(new ReplayTrade { Kind = "buy", Issued = 2000, Good = GoodWood, Quantity = 5, QuotedGold = -200 });
-            CheckCombat(!cap.TradeFrontierStone(2000, &hud) && sink.Bought.Count == 0,
+            cap.pendingTrades.Add(new ReplayTrade { Kind = "buy", Issued = 20000, Good = GoodWood, Quantity = 5, QuotedGold = -200 });
+            CheckCombat(!cap.TradeFrontierStone(20000, &hud) && sink.Bought.Count == 0,
                 lord + " must respect PendingGoldDebits on quarry-backed stone import");
             cap.pendingTrades.Clear();
-            CheckCombat(cap.TradeFrontierStone(2000, &hud) && sink.Bought.Count == 1,
+            CheckCombat(cap.TradeFrontierStone(20000, &hud) && sink.Bought.Count == 1,
                 lord + " may buy pre-quarry opening stone once pending debits clear above 1500+6*pop reserve");
         }
 
         // Quarry placement failed: map had frontierStone == true, but real FrontierMineralSite fails
         // twice across its 1,200-tick cooldown (no valid quarry footprint/route) -> activates first-ring
-        // stone import rescue cleanly (and lifts the 25-stone pre-quarry cap even if 5 batches were bought earlier).
+        // stone import rescue cleanly in P1 (and lifts the 25-stone pre-quarry cap even if 5 batches were bought earlier).
         {
             RecordingOrderSink sink;
             var cap = CreateCombatCaptain("The Copper Rider", out sink);
-            cap.SetPeaceMinutes(30);
+            cap.SetPeaceMinutes(10); // peaceEndClock=24001, FortifyLead=6000 -> P1=18001..24000
             cap.counts[Market] = 1;
             cap.counts[Granary] = 1;
             cap.counts[Inn] = 1;
@@ -1526,10 +1533,10 @@ public sealed unsafe partial class Captain
             cap.preQuarryFirstRingStoneBought = 25; // already hit opening cap earlier
             cap.workforce.Observe(Woodcutter, 0, 1, 1);
             cap.workforce.Observe(Orchard, 0, 1, 1);
-            cap.timberOutput.Observe(12000, 100, true);
-            cap.timberOutput.Observe(13500, 110, true);
-            cap.foodOutput.Observe(12000, 80, true);
-            cap.foodOutput.Observe(13500, 96, true);
+            cap.timberOutput.Observe(17000, 100, true);
+            cap.timberOutput.Observe(18500, 110, true);
+            cap.foodOutput.Observe(17000, 80, true);
+            cap.foodOutput.Observe(18500, 96, true);
             cap.shared = (TeamEnclosure)FormatterServices.GetUninitializedObject(typeof(TeamEnclosure));
             cap.ringStage = 1;
             cap.enclosed = false;
@@ -1541,7 +1548,7 @@ public sealed unsafe partial class Captain
             int qx = 0, qy = 0;
 
             var hud = default(E.PlayStateReturnData);
-            hud.game_time = 14000;
+            hud.game_time = 19000;
             hud.gold = 650;
             hud.population = 40;
             hud.total_food = 50;
@@ -1552,33 +1559,33 @@ public sealed unsafe partial class Captain
             hud.trade_sell_amounts[GoodStone] = 5;
 
             // Single transient miss must not prematurely drop quarry protection.
-            cap.lastTrial[Quarry] = 14000;
+            cap.lastTrial[Quarry] = 19000;
             CheckCombat(!cap.FrontierMineralSite(quarryPlan, cells, buildings, ref qx, ref qy),
                 "precondition: first quarry survey fails on blocked rock");
-            CheckCombat(!cap.TradeFrontierStone(14000, &hud) && sink.Bought.Count == 0,
+            CheckCombat(!cap.TradeFrontierStone(19000, &hud) && sink.Bought.Count == 0,
                 "single transient quarry survey miss must not prematurely drop quarry protection");
 
             // Second survey miss after 1,200-tick cooldown confirms no viable quarry site -> rescue activates.
-            cap.lastTrial[Quarry] = 15300;
-            hud.game_time = 15300;
+            cap.lastTrial[Quarry] = 20300;
+            hud.game_time = 20300;
             CheckCombat(!cap.FrontierMineralSite(quarryPlan, cells, buildings, ref qx, ref qy),
                 "precondition: second quarry survey fails after cooldown");
-            CheckCombat(cap.TradeFrontierStone(15300, &hud) && sink.Bought.Count == 1,
+            CheckCombat(cap.TradeFrontierStone(20300, &hud) && sink.Bought.Count == 1,
                 "repeated quarry placement failure must activate first-ring stone import rescue even after 25 opening stone bought");
         }
 
-        // Quarry stalled past opening development (clock >= 24,000):
+        // Quarry stalled past opening development (clock >= 24,000, evaluated in P1 of 12m peace = 21,601..28,800):
         // (a) zero quarries built with no quarry build in flight -> rescue activates,
         // (b) quarry build currently in flight -> stays protected,
         // (c) standing quarry built at 14,000 with zero stone delivered by 24,500 -> rescue activates,
         // (d) standing quarry delivered at 18,400 then stalled by 24,500 -> rescue activates,
         // (e) standing quarry actively delivering at 23,000 -> stays protected,
         // (f) destroyed quarry rebuilt at 26,000 -> fresh grace window stays protected,
-        // (g) scanned quarry deposits empty -> rescue activates immediately.
+        // (g) scanned quarry deposits empty -> rescue activates immediately in P1.
         {
             RecordingOrderSink sink;
             var cap = CreateCombatCaptain("The Copper Rider", out sink);
-            cap.SetPeaceMinutes(30);
+            cap.SetPeaceMinutes(12); // peaceEndClock=28801, FortifyLead=7200 -> P1=21601..28800
             cap.counts[Market] = 1;
             cap.counts[Granary] = 1;
             cap.counts[Inn] = 1;
@@ -1629,8 +1636,8 @@ public sealed unsafe partial class Captain
                 "stalled-quarry rescue must preserve sealed-ring 1500+6*pop reserve");
             cap.enclosed = false;
             cap.frontierEarlyPost = new List<Site> { new Site { X = 665, Y = 448, Mapper = SquareTowerMapper, Confirmed = true } };
-            hud.game_time = 65000;
-            CheckCombat(!cap.TradeFrontierStone(65000, &hud) && sink.Bought.Count == 0,
+            hud.game_time = 24800; // 28801 - 24800 = 4001 <= 9000
+            CheckCombat(!cap.TradeFrontierStone(24800, &hud) && sink.Bought.Count == 0,
                 "stalled-quarry rescue must preserve late-peace war-start cash reserve");
             cap.frontierEarlyPost = null;
 
@@ -1684,8 +1691,9 @@ public sealed unsafe partial class Captain
             CheckCombat(!cap.TradeFrontierStone(27000, &hud) && sink.Bought.Count == 0,
                 "rebuilt quarry must receive fresh haul grace window");
 
-            // (g) Scanned quarry deposits empty -> rescue activates immediately at 10,000.
+            // (g) Scanned quarry deposits empty -> rescue activates immediately in P1 at 10,000 (5m peace: P1 = 9,001..12,000).
             sink.Bought.Clear();
+            cap.SetPeaceMinutes(5);
             cap.counts[Quarry] = 0;
             cap.ObserveQuarryStoneOutput(10000, 0, 0);
             cap.deposits[Quarry] = new List<int>();

@@ -1275,6 +1275,8 @@ public sealed unsafe partial class Captain
     private bool TradeFrontierStone(int tick,E.PlayStateReturnData* hud)
     {
         if(frontierName==null || Count(counts,Market)==0 || tick<nextStoneTrade)return false;
+        var peacePhase=CurrentPeacePhase(hud);
+        bool peaceBoomP0=PeacePhasePolicy.IsStoneBuyFrozen(peacePhase);
         int pendingStone;
         int stone=hud->resources[GoodStone],target=Math.Max(frontierStoneTarget,ComputeFrontierStoneTarget(out pendingStone));
         int quarries=Count(counts,Quarry);
@@ -1290,7 +1292,18 @@ public sealed unsafe partial class Captain
             RecentQuarryStoneDelivery(quarries,quarryStoneDelivered,lastQuarryStoneClock,hud->game_time) &&
             (peaceEndClock<=0 || peaceEndClock-hud->game_time>24000);
         int barracksStoneReserve=CastleServicePolicy.StoneReserve(Count(counts,StoneBarracks)>0);
-        if(!foodEmergency && (curtainDeferred || tier1Unsealed)) {
+        bool p0QuarrySurplusSale=false;
+        if(peaceBoomP0 && !foodEmergency && !layerBreachObserved && !curtainWallStarted &&
+            shared!=null && !enclosed && RecentQuarryStoneDelivery(quarries,quarryStoneDelivered,lastQuarryStoneClock,hud->game_time)) {
+            // Peace Boom (P0): keep the pre-bell Ring 1 + priority-tower stone reserve (~95 stone,
+            // or current R1 target) ready for P1 while exporting excess quarry stone (+35g / 5) to snowball eco!
+            int r1Target=shared.Ring1Info!=null
+                ? Math.Max(shared.Ring1Info.BaseWallStone,shared.Ring1Info.PriorityTowerStone)
+                : target;
+            int p0Reserve=PeacePhasePolicy.ComputeP0StoneExportReserve(r1Target,Count(counts,StoneBarracks)>0,marketRequests[GoodStone]);
+            exportReserve=p0Reserve;
+            p0QuarrySurplusSale=true;
+        } else if(!foodEmergency && (curtainDeferred || tier1Unsealed)) {
             // Protect at least the 60+ stone curtain-start reserve and full wall/tower target
             // while Tier 1 perimeter is unsealed or CurtainWallStartDeferred is active.
             int sealProtectedReserve=barracksStoneReserve+60+marketRequests[GoodStone];
@@ -1301,10 +1314,12 @@ public sealed unsafe partial class Captain
                 lastQuarryStoneClock,Count(counts,StoneBarracks)>0,hud->gold,marketRequests[GoodStone]);
             if(preWallReserve<exportReserve)exportReserve=preWallReserve;
         }
-        bool allowStoneExport=foodEmergency || (!curtainDeferred && (recentPreWallQuarry || stoneSupplySurveyed));
+        bool allowStoneExport=foodEmergency || p0QuarrySurplusSale || (!curtainDeferred && (recentPreWallQuarry || stoneSupplySurveyed));
         if(allowStoneExport && CanExport(hud,GoodStone,exportReserve)) {
             playerOrders.Sell(Goods.STORED_STONE_BLOCKS);nextStoneTrade=tick+300;return true;
         }
+        // Peace Boom (P0): freeze stone purchases (0 gold spent buying stone while rem > FortifyLead).
+        if(peaceBoomP0 && !layerBreachObserved)return false;
         if(quarries>0) {
             quarrySurveyMisses=0;
             if(!hasFirstQuarry) {
@@ -1773,6 +1788,10 @@ public sealed unsafe partial class Captain
                 tax=decStep;
             }
         }
+        // P1 Pre-Bell Readiness: ensure enough free peasants arrive before war bell for instant roof garrison recruitment.
+        if(IsPeacePreBellFortify(hud) && hud->peasants_available_for_troops<PeacePhasePolicy.PeaceReadinessMinPeasants &&
+            hud->popularity<85 && tax>3)
+            tax=3;
         if(hud->tax_rate==tax)return;
         playerOrders.OpenKeep(home);
         proposedTax=tax;closeKeep=tick+5;
@@ -2453,13 +2472,19 @@ public sealed unsafe partial class Captain
                 }
                 continue;
             }
+            int earlyTowerBowReserve=0;
+            if(good==GoodBows && Count(counts,Armoury)>0) {
+                int towerSlots=StandingTowerGarrisonSlots();
+                if(towerSlots>0 && (frontierRoster==null || Count(frontierRoster,Crossbowman)<towerSlots))
+                    earlyTowerBowReserve=towerSlots;
+            }
             int reserve;
             if(famine)
-                reserve=(crossbowSupply || (good==GoodBows && frontierRangedComp.BowStockReserve>0)) ? 5 : 0;
+                reserve=(crossbowSupply || (good==GoodBows && (frontierRangedComp.BowStockReserve>0 || earlyTowerBowReserve>0))) ? 5 : 0;
             else if(crossbowSupply)
                 reserve=bowReserve;
-            else if(good==GoodBows && frontierRangedComp.BowStockReserve>0)
-                reserve=Math.Max(frontierRangedComp.BowStockReserve,armed && Count(counts,Armoury)>0 ? 15 : 0);
+            else if(good==GoodBows && (frontierRangedComp.BowStockReserve>0 || earlyTowerBowReserve>0))
+                reserve=Math.Max(Math.Max(frontierRangedComp.BowStockReserve,earlyTowerBowReserve),armed && Count(counts,Armoury)>0 ? 15 : 0);
             else if((good==GoodPikes || good==GoodMetalArmour) && hasPoleOrArmour && Count(counts,Armoury)>0)
                 reserve=15;
             else if((good==GoodSwords || good==GoodMaces) && hasBlacksmith && Count(counts,Armoury)>0)

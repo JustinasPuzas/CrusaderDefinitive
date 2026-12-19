@@ -144,6 +144,8 @@ public sealed unsafe partial class Captain
             if(towerWatch.Count>0)ours=ours.Where(u=>!towerWatch.Contains(u.Serial)).ToList();
             if(StationFrontierGuard(tick,ours)) return;
             ours=ours.Where(u=>!frontierHomeGuard.Contains(u.Serial)).ToList();
+            if(RunContestedBuildClearance(tick,ours,foes,buildings)) return;
+            ours=ours.Where(u=>!ClearancePartyReserved(u)).ToList();
             if(RunGateApproach(tick,ours,foes,buildings))return;
             ours=ours.Where(u=>!GateApproachReserved(u)).ToList();
             if(RunFrontierSupport(tick,ours,foes,buildings,hud,frontierMarching)) return;

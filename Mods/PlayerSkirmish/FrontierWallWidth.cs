@@ -101,7 +101,8 @@ public sealed unsafe partial class Captain
     private bool TowerScreenClear(int x,int y,Building tower,List<Building> sites)
     {
         if(!GameWorld.ContainsCoordinate(x,y) || FrontierMoatGroundReserved(x,y) || FrontierResourceReserved(x,y) ||
-            reservedOuter!=null && reservedOuter.Reserved(x,y) || previousPerimeters.Any(p=>p.Reserved(x,y)))return false;
+            reservedOuter!=null && reservedOuter.Reserved(x,y) || previousPerimeters.Any(p=>p.Reserved(x,y)) ||
+            (shared!=null && shared.IsFlushMoatBelt(x,y)) || previousPerimeters.Any(p=>p.IsFlushMoatBelt(x,y)))return false;
         var tile=castleTerrain(x,y);
         if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || StandingWall(tile) ||
             (tile.logic_layer&(MoatFlag|PlannedMoatFlag|0x100000|0x200000|0x80|1))!=0 ||
@@ -196,6 +197,9 @@ public sealed unsafe partial class Captain
     {
         if(!GameWorld.ContainsCoordinate(x,y) || FrontierMoatGroundReserved(x,y) ||
             FrontierResourceReserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
+        if(InnerLayer!=null && InnerLayer.Ring1Info!=null &&
+            (InnerLayer.Ring1Info.CorePadTiles.Contains(x*GameWorld.NativeWidth+y) ||
+             InnerLayer.Ring1Info.Stockpile2Tiles.Contains(x*GameWorld.NativeWidth+y)))return false;
         var tile=castleTerrain(x,y);
         if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || StandingWall(tile) ||
             (tile.logic_layer&(MoatFlag|PlannedMoatFlag|0x100000|0x200000|0x80|1))!=0 ||
@@ -215,7 +219,7 @@ public sealed unsafe partial class Captain
 
     private bool WidenFrontierWall(int tick,E.PlayStateReturnData* hud,List<Building> sites)
     {
-        if(frontierName==null || curtain==null || drawing!=null || tick<nextWidthSurvey)return false;
+        if(frontierName==null || curtain==null || drawing!=null || tick<nextWidthSurvey || IsPeaceEcoBoom(hud))return false;
         nextWidthSurvey=tick+240;
         if(pendingWallCourse!=null) {
             var tile=castleTerrain(pendingWallCourse.X,pendingWallCourse.Y);
@@ -241,13 +245,14 @@ public sealed unsafe partial class Captain
             .OrderBy(s=>SupportDistance(s.X,s.Y,enemy.X,enemy.Y)).ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
         bool surplus=stone>=65 || stone>=48 && hud->gold>=1800 && Count(counts,Quarry)>=3 &&
             hud->total_food>=65 && (peaceActive || frontierThreat==0);
-        // Reinforce the best exposed run before covering the quiet rear walls.
-        foreach(var site in exposed)for(int depth=2;depth<=(surplus?5:2);depth++) {
+        // Inward wall thickening (2-3 courses): keep the outermost wall face fixed so
+        // thickening walls NEVER separates the flush 0-gap moat from the outer masonry face.
+        foreach(var site in exposed)for(int depth=2;depth<=(surplus?3:2);depth++) {
             int key=site.X*800+site.Y;
             bool vertical=keys.Contains(key-1) && keys.Contains(key+1);
             bool horizontal=keys.Contains(key-800) && keys.Contains(key+800);
             if(vertical==horizontal)continue;
-            int dx=vertical ? Math.Sign(site.X-centerX) : 0,dy=horizontal ? Math.Sign(site.Y-centerY) : 0;
+            int dx=vertical ? -Math.Sign(site.X-centerX) : 0,dy=horizontal ? -Math.Sign(site.Y-centerY) : 0;
             if(dx==0 && dy==0)continue;
             int x=site.X+(depth-1)*dx,y=site.Y+(depth-1)*dy;
             if(!OwnWall(castleTerrain(x-dx,y-dy),seat) || !OwnWall(castleTerrain(site.X,site.Y),seat) ||
@@ -256,7 +261,7 @@ public sealed unsafe partial class Captain
             if(nextWidthTrial.TryGetValue(id,out until) && tick<until || !WallCourseClear(x,y,sites))continue;
             pendingWallDepth=depth;pendingWallCourse=new Site{X=x,Y=y,Mapper=WallMapper};
             drawing=pendingWallCourse;drawPhase=0;MouseX=x;MouseY=y;
-            LogEstateOrder(tick,hud,"wall widening",drawing.Mapper,drawing.X,drawing.Y,"additional wall course");
+            LogEstateOrder(tick,hud,"wall widening",drawing.Mapper,drawing.X,drawing.Y,"inward wall course");
             playerOrders.BeginMapTool((Enums.eMappers)drawing.Mapper);
             nextWidthTrial[id]=tick+7200;
             return true;

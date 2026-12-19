@@ -217,7 +217,7 @@ public sealed unsafe partial class Captain
 
     private bool BuildFrontierResourcePerimeter(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings)
     {
-        if(frontierName==null || home==null || drawing!=null)return false;
+        if(frontierName==null || home==null || drawing!=null || IsPeaceEcoBoom(hud))return false;
         if(threatCount>=6 || frontierThreat>=4 || castleDefenseStarted!=0) {resourceHomeStable=0;return false;}
         SurveyResourcePerimeter(tick,hud,own,buildings);
         if(resourcePerimeter==null || tick<nextResourceBuild || tick%60!=0 || hud->gold<1000 || hud->total_food<40)return false;

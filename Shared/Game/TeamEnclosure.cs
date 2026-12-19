@@ -23,15 +23,37 @@ namespace Crusader.Game
         public int NaturalTiles, ExistingWallTiles;
         private readonly HashSet<int> reserved = new HashSet<int>();
         private HashSet<int> roadReserved;
+        private HashSet<int> flushMoatBelt;
         private Bounds boundary;
         private const int Width = GameWorld.NativeWidth;
         private const int River = 0x100000, Ford = 0x200000, Sea = 1, Cliff = 0x80;
+        public const int MapEdgeFlag = 0x0010 | 0x0020;
+        public const int RockFlag = 0x0400;
+        public const int NaturalBarrierMask = River | Sea | MapEdgeFlag | RockFlag; // 0x100431
+        public const int SlopeFlag = 0x0008;
+        public const int MarshFlag = 0x20000000;
+        public const int TreeFlag = 0x1000;
+        public const int ShrubFlag = 0x2000;
         public const int FarmPlotFlag = 0x0004;
+        public const int PlannedMoatFlag = 0x4000;
+        public const int WetMoatFlag = 0x40000000;
+        public const int UnbuildableTerrainMask =
+            River | Ford | Sea | Cliff | MapEdgeFlag | RockFlag | SlopeFlag | MarshFlag | TreeFlag | FarmPlotFlag | PlannedMoatFlag | WetMoatFlag;
+        public const int WallRadiusCap400 = 73;
         private static readonly int[] Neighbours = {-Width, Width, -1, 1};
         private static int Key(int x,int y) {return x*Width+y;}
         private static int Distance(int x,int y,int a,int b) {return Math.Max(Math.Abs(x-a),Math.Abs(y-b));}
         private TeamEnclosure(List<Building> keeps) {Keeps=keeps;}
         public bool Reserved(int x,int y) {return reserved!=null && reserved.Contains(Key(x,y));}
+        public bool IsFlushMoatBelt(int x,int y) {return flushMoatBelt!=null && flushMoatBelt.Contains(Key(x,y));}
+        public static int MaxWallRadiusForMap(int mapSize) {return mapSize>0 && mapSize<=400 ? WallRadiusCap400 : 105;}
+        public static bool WithinWallRadiusCap(int x,int y,IList<Building> keeps,int mapSize)
+        {
+            if(mapSize<=0 || mapSize>400 || keeps==null || keeps.Count==0)return true;
+            for(int i=0;i<keeps.Count;i++)
+                if(Math.Abs(x-keeps[i].X)<=WallRadiusCap400 && Math.Abs(y-keeps[i].Y)<=WallRadiusCap400)return true;
+            return false;
+        }
 
         // Preserve the surveyed roads and the tower's assigned builder when another
         // helper adopts a plan. Re-surveying after construction can change both.
@@ -159,7 +181,14 @@ namespace Crusader.Game
         public static bool NaturalBarrier(E.LogicDebugInfo t)
         {
             if(t.structure_layer!=0 || t.path_connection_layer!=0 || Wall(t) || (t.logic_layer&Ford)!=0) return false;
-            return (t.logic_layer&(River|Sea))!=0 || ((t.logic_layer&Cliff)!=0 && t.default_height_layer>0);
+            return (t.logic_layer&NaturalBarrierMask)!=0 || ((t.logic_layer&Cliff)!=0 && t.default_height_layer>0);
+        }
+        public static bool NaturalBarrierEx(E.LogicDebugInfo t) { return NaturalBarrier(t); }
+        public static bool IsBuildableTile(E.LogicDebugInfo t)
+        {
+            return t.path_connection_layer>0 && t.structure_layer==0 && !Wall(t) &&
+                (t.logic_layer&UnbuildableTerrainMask)==0 &&
+                t.town_stone_value==0 && t.town_iron==0;
         }
 
         private sealed class Survey
@@ -203,9 +232,7 @@ namespace Crusader.Game
             internal bool Open(int x,int y)
             {
                 var t=Tile(x,y);
-                return t.path_connection_layer>0 && t.structure_layer==0 && !Wall(t) &&
-                    (t.logic_layer&(River|Ford|Sea|Cliff|0x1000|FarmPlotFlag))==0 &&
-                    t.town_stone_value==0 && t.town_iron==0 && !FarmFootprint(x,y);
+                return IsBuildableTile(t) && !FarmFootprint(x,y);
             }
             internal bool Edge(int x,int y) {var t=Tile(x,y);return NaturalBarrier(t)||Friendly(t)||Open(x,y);}
             internal bool Footprint(int x,int y,int radius)

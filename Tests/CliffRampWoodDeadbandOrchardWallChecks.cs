@@ -759,10 +759,11 @@ public sealed unsafe partial class Captain
         var buildTower = new Building { Id = nid3++, Owner = 1, Type = LookoutTower, X = 630, Y = 430 };
         buildings3.Add(buildTower);
         buildCap.curtain.Add(new Site { Mapper = StairMapper, X = 633, Y = 430, EndX = 638, EndY = 430, Confirmed = true, Next = 999999 });
-        var buildHud = new E.PlayStateReturnData { game_time = 20000, gold = 1500, total_food = 80, population = 40 };
+        // Evaluate in P1 Pre-Bell Fortify (rem = 6001 <= 7200) where curtain fortification is active.
+        var buildHud = new E.PlayStateReturnData { game_time = 66000, gold = 1500, total_food = 80, population = 40 };
         buildHud.resources[GoodStone] = 80;
         var own3 = buildings3.Where(b => b.Owner == 1).ToList();
-        buildCap.BuildCurtain(20000, &buildHud, own3, buildings3, false);
+        buildCap.BuildCurtain(66000, &buildHud, own3, buildings3, false);
         RequireFix(buildCap.drawing == null && buildSink.PlacedMapTools.Count == 0,
             "BuildCurtain must bypass (not draw wall on) a non-shed Orchard plot tile");
         RequireFix(!t2c.Sites.Any(p => p.Mapper == 25 && !p.TowerAccess &&

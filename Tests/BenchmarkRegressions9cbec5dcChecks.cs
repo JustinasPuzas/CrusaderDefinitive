@@ -346,24 +346,25 @@ public sealed unsafe partial class Captain
             "Border Patrol saturated-stockpile stone buy/sell ping-pong detected (" + stoneFlips + " flips, stone=" + hud.resources[GoodStone] + ")");
 
         // Part C: TradeFrontierStone MUST block purchases whenever GoodsYardSlotsUsed >= totalSlots (even with IronMine == 0!).
+        // Evaluated in P1 Pre-Bell Fortify (rem = 6001 <= 7200) where stone buys are unlocked.
         cap.counts[IronMine] = 0;
         cap.nextStoneTrade = 0;
         cap.stockpileIronReliefUntil = 0;
-        hud.game_time = 20000;
+        hud.game_time = 66000;
         hud.gold = 2000;
         hud.resources[GoodWood] = 60;  // 2 slots
         hud.resources[GoodWheat] = 10; // 1 slot
         hud.resources[GoodStone] = 20; // 1 slot -> 4/4 slots used!
         hud.resources[GoodIron] = 0;
         sink.Clear();
-        Require9c(!cap.TradeFrontierStone(20000, &hud) && sink.Bought.Count == 0,
+        Require9c(!cap.TradeFrontierStone(66000, &hud) && sink.Bought.Count == 0,
             "TradeFrontierStone must block stone purchase when GoodsYardSlotsUsed (4) >= totalSlots (4)");
 
         // Freeing a slot (e.g. Stockpile expands to 8 quadrants) immediately unlocks stone purchase again!
         cap.counts[Stockpile] = 8;
         cap.nextStoneTrade = 0;
         sink.Clear();
-        Require9c(cap.TradeFrontierStone(20000, &hud) && sink.Bought.Contains(Enums.Goods.STORED_STONE_BLOCKS),
+        Require9c(cap.TradeFrontierStone(66000, &hud) && sink.Bought.Contains(Enums.Goods.STORED_STONE_BLOCKS),
             "TradeFrontierStone should resume buying stone once Stockpile has free Goods Yard slots (4/8)");
 
         // Part D: Crater Lake pre-seal stone selling protection (CurtainWallStartDeferred / unsealed Tier 1):

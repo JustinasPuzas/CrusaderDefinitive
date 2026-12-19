@@ -92,6 +92,7 @@ public sealed unsafe partial class Captain
     // Ordinary expansion has a much larger gold threshold to protect the wartime treasury.
     private void StartPeaceCurtain(int tick,E.PlayStateReturnData* hud,List<Building> buildings)
     {
+        if(IsPeaceEcoBoom(hud))return;
         if(!peaceActive || peaceMinutes<10 || reservedOuter==null || shared!=null || drawing!=null ||
             tick<peaceMinutes*800 || hud->resources[GoodStone]<35 || hud->total_food<45 || hud->gold<1600 ||
             Count(counts,Market)==0 || Count(counts,Granary)==0)return;
@@ -123,6 +124,7 @@ public sealed unsafe partial class Captain
             growthStage++;
             Log(tick,frontierName+" expanding economy to stage "+growthStage);
         }
+        if(IsPeaceEcoBoom(hud))return;
         string layerReason=null;
         if(shared==null || !InnerLayerReady(buildings,out layerReason)) {LayerStatus(tick,shared==null?"keep enclosure not planned":layerReason);return;}
         if(ringStage>=2) {

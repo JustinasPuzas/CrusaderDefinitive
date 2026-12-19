@@ -128,6 +128,7 @@ public sealed unsafe partial class Captain
     {
         mx=my=0;mapper=Enums.eMappers.MAPPER_BALLISTA;
         if(OnlineBuildUp) {reason="online buildup active";return false;}
+        if(IsPeaceEcoBoom(hud)) {reason="peace P0 eco boom active";return false;}
         if(!SupportsBallista(tower)) {reason="tower type does not support artillery mounts";return false;}
         if(hud==null) {reason="hud unavailable";return false;}
         int retry;
