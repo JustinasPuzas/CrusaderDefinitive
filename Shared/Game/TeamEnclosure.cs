@@ -86,6 +86,43 @@ namespace Crusader.Game
         private static int Distance(int x,int y,int a,int b) {return Math.Max(Math.Abs(x-a),Math.Abs(y-b));}
         private TeamEnclosure(List<Building> keeps) {Keeps=keeps;}
         public bool Reserved(int x,int y) {return reserved!=null && reserved.Contains(Key(x,y));}
+        public static bool StairSiteCoversTile(Site site,int x,int y,int pad=1)
+        {
+            if(site==null || site.Mapper!=27)return false;
+            int sdx=Math.Sign(site.EndX-site.X),sdy=Math.Sign(site.EndY-site.Y);
+            int endX=site.EndX+sdx,endY=site.EndY+sdy;
+            int minX=Math.Min(site.X,endX)-pad,maxX=Math.Max(site.X,endX)+pad;
+            int minY=Math.Min(site.Y,endY)-pad,maxY=Math.Max(site.Y,endY)+pad;
+            return x>=minX && x<=maxX && y>=minY && y<=maxY;
+        }
+        public bool IsStairPadTile(int x,int y,int pad=1)
+        {
+            if(!GameWorld.ContainsCoordinate(x,y))return false;
+            int key=Key(x,y);
+            if(Ring1Info!=null && Ring1Info.StairAisleTiles.Contains(key))return true;
+            if(Ring2Info!=null && Ring2Info.StairAisleTiles.Contains(key))return true;
+            if(Ring3Info!=null && Ring3Info.StairAisleTiles.Contains(key))return true;
+            for(int i=0;i<Sites.Count;i++)
+                if(StairSiteCoversTile(Sites[i],x,y,pad))return true;
+            return false;
+        }
+        public void ReserveStairAccess(Site accessWall,Site stair)
+        {
+            if(accessWall!=null)Reserve(accessWall.X,accessWall.Y,1);
+            if(stair==null || stair.Mapper!=27)return;
+            int sdx=Math.Sign(stair.EndX-stair.X),sdy=Math.Sign(stair.EndY-stair.Y);
+            int len=Math.Max(Math.Abs(stair.EndX-stair.X),Math.Abs(stair.EndY-stair.Y));
+            for(int i=0;i<=len+1;i++) {
+                int sx=stair.X+i*sdx,sy=stair.Y+i*sdy;
+                Reserve(sx,sy,1);
+                if(Ring1Info!=null)
+                    for(int dx=-1;dx<=1;dx++)for(int dy=-1;dy<=1;dy++)
+                        if(GameWorld.ContainsCoordinate(sx+dx,sy+dy))Ring1Info.StairAisleTiles.Add(Key(sx+dx,sy+dy));
+                if(Ring2Info!=null)
+                    for(int dx=-1;dx<=1;dx++)for(int dy=-1;dy<=1;dy++)
+                        if(GameWorld.ContainsCoordinate(sx+dx,sy+dy))Ring2Info.StairAisleTiles.Add(Key(sx+dx,sy+dy));
+            }
+        }
         public bool IsFlushMoatBelt(int x,int y) {return flushMoatBelt!=null && flushMoatBelt.Contains(Key(x,y));}
         public byte WallBeltRoleAt(int x,int y) {return BeltInfo==null || !GameWorld.ContainsCoordinate(x,y) ? CastlePlanScratch.RoleNone : BeltInfo.RoleAt(Key(x,y));}
         public bool IsWallBeltMasonry(int x,int y)

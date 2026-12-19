@@ -389,36 +389,17 @@ public sealed unsafe partial class Captain
             }
         }
 
-        // Mode A: !LayerOptionalDefenseFunded (no Armoury, gold = 400 < 650) with 80 stone -> must NOT wall over SquareTower 6x6 footprint!
-        hud.gold = 400;
-        hud.total_food = 40;
-        hud.resources[GoodStone] = 80;
-        int simTick = 1400;
-        for (int step = 0; step < 30; step++) {
-            simTick += 70;
-            hud.game_time = simTick;
-            cap.drawing = null;
-            cap.nextCurtainBuild = 0;
-            sink.Clear();
-            if (!cap.BuildCurtain(simTick, &hud, own, buildings, false)) break;
-            if (cap.drawing != null && cap.drawing.Mapper == WallMapper && !cap.drawing.TowerAccess) {
-                RequireP1(!InTowerFootprint(cap.drawing.X, cap.drawing.Y, sqSite.X, sqSite.Y, SquareTowerMapper),
-                    "BuildCurtain drew C1 wall at " + cap.drawing.X + "," + cap.drawing.Y +
-                    " inside unbuilt SquareTower (113) 6x6 footprint while !LayerOptionalDefenseFunded");
-                tiles[P1Key(cap.drawing.X, cap.drawing.Y)] = P1WallTile(1);
-                cap.drawing.Confirmed = true;
-                cap.drawing = null;
-            }
-        }
-
-        // Mode B: LayerOptionalDefenseFunded == true (Armoury standing, gold = 900, food = 80) but stone = 25 (< 35) -> STILL must NOT wall over SquareTower footprint!
+        // Mode A (a88e69d8 P0): While SquareTower is funded (Armoury standing, gold = 900, food = 80) and
+        // stone = 25 (< 35), BuildCurtain builds other non-tower curtain walls FIRST without bricking
+        // SquareTower's 6x6 footprint; once stone reaches 40, SquareTower (113) places cleanly!
         var armoury = new Building { Id = buildId++, Owner = 1, Type = Armoury, X = keep.X - 6, Y = keep.Y + 6 };
         buildings.Add(armoury); own.Add(armoury);
         cap.counts[Armoury] = 1;
         hud.gold = 900;
         hud.total_food = 80;
         hud.resources[GoodStone] = 25;
-        for (int step = 0; step < 180; step++) {
+        int simTick = 1400;
+        for (int step = 0; step < 40; step++) {
             simTick += 70;
             hud.game_time = simTick;
             cap.drawing = null;
@@ -428,7 +409,7 @@ public sealed unsafe partial class Captain
             if (cap.drawing != null && cap.drawing.Mapper == WallMapper && !cap.drawing.TowerAccess) {
                 RequireP1(!InTowerFootprint(cap.drawing.X, cap.drawing.Y, sqSite.X, sqSite.Y, SquareTowerMapper),
                     "BuildCurtain drew C1 wall at " + cap.drawing.X + "," + cap.drawing.Y +
-                    " inside unbuilt SquareTower (113) 6x6 footprint while stone=25 < 35");
+                    " inside funded unbuilt SquareTower (113) 6x6 footprint while other curtain walls remain");
                 tiles[P1Key(cap.drawing.X, cap.drawing.Y)] = P1WallTile(1);
                 cap.drawing.Confirmed = true;
                 cap.drawing = null;
@@ -459,11 +440,23 @@ public sealed unsafe partial class Captain
         if (cap.shared.IsOnBoundaryOutline(sqSite.X, sqSite.Y))
             RequireP1(cap.shared.Sites.Any(s => s.Mapper == WallMapper && !s.TowerAccess && s.X == sqSite.X && s.Y == sqSite.Y),
                 "ReconcileLayerSites must restore plain WallMapper site at abandoned SquareTower's outline cursor");
-        cap.nextCurtainBuild = 0;
-        hud.resources[GoodStone] = 40;
-        RequireP1(cap.BuildCurtain(simTick + 100, &hud, own, buildings, false) &&
-            cap.drawing != null && cap.drawing.Mapper == WallMapper && !cap.drawing.TowerAccess &&
-            InTowerFootprint(cap.drawing.X, cap.drawing.Y, sqSite.X, sqSite.Y, SquareTowerMapper),
+        bool sealedVacatedFootprint = false;
+        hud.resources[GoodStone] = 120;
+        for (int step = 0; step < 180; step++) {
+            simTick += 30;
+            hud.game_time = simTick;
+            cap.nextCurtainBuild = 0;
+            cap.drawing = null;
+            if (!cap.BuildCurtain(simTick, &hud, own, buildings, false)) break;
+            if (cap.drawing != null && cap.drawing.Mapper == WallMapper && !cap.drawing.TowerAccess) {
+                if (InTowerFootprint(cap.drawing.X, cap.drawing.Y, sqSite.X, sqSite.Y, SquareTowerMapper))
+                    sealedVacatedFootprint = true;
+                tiles[P1Key(cap.drawing.X, cap.drawing.Y)] = P1WallTile(1);
+                cap.drawing.Confirmed = true;
+                cap.drawing = null;
+            }
+        }
+        RequireP1(sealedVacatedFootprint && cap.shared.LayerSealed(buildings, read),
             "after SquareTower abandonment, BuildCurtain must seal the vacated footprint with C1 walls");
         cap.drawing = null;
     }

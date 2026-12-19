@@ -226,9 +226,16 @@ public sealed unsafe partial class Captain
         SawPeaceTimer = true;
     }
 
+    private int PlannedCurtainSiteCount()
+    {
+        if (curtain != null && curtain.Count > 0) return curtain.Count;
+        if (shared != null && shared.Sites != null) return shared.Sites.Count;
+        return 0;
+    }
+
     internal PeaceMacroPhase CurrentPeacePhase(int clock)
     {
-        return PeacePhasePolicy.Evaluate(peaceActive, peaceMinutes, peaceEndClock, clock);
+        return PeacePhasePolicy.Evaluate(peaceActive, peaceMinutes, peaceEndClock, clock, PlannedCurtainSiteCount());
     }
 
     internal PeaceMacroPhase CurrentPeacePhase(E.PlayStateReturnData* hud)
@@ -617,7 +624,8 @@ public sealed unsafe partial class Captain
                 continue;
             }
             if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y) ||
-                StockpileExpansionBlocked(p.Type,x,y,buildings)) {
+                StockpileExpansionBlocked(p.Type,x,y,buildings) ||
+                FootprintHitsPlannedStairPad(p.Type,x,y)) {
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site outside buildable bounds or reserved");
                 continue;
             }

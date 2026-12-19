@@ -133,10 +133,12 @@ class CastleLayersRules {
  Need(!r1.IsFlushMoatBelt(home.X+3,home.Y+3),"Keep interior must never be marked as flush moat belt");
 
  // PeacePhasePolicy pure checks
- Need(PeacePhasePolicy.ComputeFortifyLeadTicks(0)==0 && PeacePhasePolicy.ComputeFortifyLeadTicks(5)==3000 && PeacePhasePolicy.ComputeFortifyLeadTicks(10)==6000 && PeacePhasePolicy.ComputeFortifyLeadTicks(30)==7200,"FortifyLead must equal min(peaceMinutes*600, 7200)");
+ Need(PeacePhasePolicy.ComputeFortifyLeadTicks(0)==0 && PeacePhasePolicy.ComputeFortifyLeadTicks(5)==3000 && PeacePhasePolicy.ComputeFortifyLeadTicks(10)==6000 && PeacePhasePolicy.ComputeFortifyLeadTicks(15)==9000 && PeacePhasePolicy.ComputeFortifyLeadTicks(30)==10800,"FortifyLead must equal min(peaceMinutes*600, 10800)");
+ Need(PeacePhasePolicy.ComputeFortifyLeadTicks(5,12001,160)==6000 && PeacePhasePolicy.ComputeFortifyLeadTicks(10,24001,160)==8800 && PeacePhasePolicy.ComputeFortifyLeadTicks(15,36001,160)==9000 && PeacePhasePolicy.ComputeFortifyLeadTicks(30,72001,160)==10800,"Dynamic site-count FortifyLead must scale cleanly while preserving early P0 Eco Boom");
+ Need(PeacePhasePolicy.CurtainBuildCadenceTicks(false,true,false,PeaceMacroPhase.P1_PreBellFortify)==20 && PeacePhasePolicy.CurtainBuildCadenceTicks(false,true,false,PeaceMacroPhase.ZeroPeaceWar)==20 && PeacePhasePolicy.CurtainBuildCadenceTicks(false,true,true,PeaceMacroPhase.P2_WarUnlock)==60 && PeacePhasePolicy.CurtainBuildCadenceTicks(true,true,true,PeaceMacroPhase.P2_WarUnlock)==20,"Curtain build cadence must accelerate to 20t for unsealed/P1/repair and remain 60t once sealed");
  Need(PeacePhasePolicy.Evaluate(false,0,0,100)==PeaceMacroPhase.ZeroPeaceWar,"0-peace must evaluate to ZeroPeaceWar");
  Need(PeacePhasePolicy.Evaluate(true,30,72001,10000)==PeaceMacroPhase.P0_EcoBoom,"Early 30m peace must evaluate to P0_EcoBoom");
- Need(PeacePhasePolicy.Evaluate(true,30,72001,64801)==PeaceMacroPhase.P1_PreBellFortify,"Last 7200 ticks of 30m peace must evaluate to P1_PreBellFortify");
+ Need(PeacePhasePolicy.Evaluate(true,30,72001,61201)==PeaceMacroPhase.P1_PreBellFortify,"Last 10800 ticks of 30m peace must evaluate to P1_PreBellFortify");
  Need(PeacePhasePolicy.Evaluate(false,30,72001,72001)==PeaceMacroPhase.P2_WarUnlock,"Post-bell must evaluate to P2_WarUnlock");
  Need(PeacePhasePolicy.IsMasonryFrozen(PeaceMacroPhase.P0_EcoBoom) && PeacePhasePolicy.IsMoatFrozen(PeaceMacroPhase.P0_EcoBoom) && PeacePhasePolicy.IsOutpostFrozen(PeaceMacroPhase.P0_EcoBoom) && PeacePhasePolicy.IsStoneBuyFrozen(PeaceMacroPhase.P0_EcoBoom) && !PeacePhasePolicy.IsRecruitUnlocked(PeaceMacroPhase.P0_EcoBoom),"P0 freeze flags mismatch");
  Need(!PeacePhasePolicy.IsMasonryFrozen(PeaceMacroPhase.P1_PreBellFortify) && !PeacePhasePolicy.IsRecruitUnlocked(PeaceMacroPhase.P1_PreBellFortify) && PeacePhasePolicy.IsRecruitUnlocked(PeaceMacroPhase.P2_WarUnlock) && PeacePhasePolicy.IsRecruitUnlocked(PeaceMacroPhase.ZeroPeaceWar),"P1/P2/0-peace unlock flags mismatch");

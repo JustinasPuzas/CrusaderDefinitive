@@ -2131,12 +2131,17 @@ public sealed unsafe partial class Captain
 
     private bool StrictStockpileWallBlocked(int px, int py)
     {
-        if (FrontierResourceReserved(px, py) || FrontierMoatGroundReserved(px, py) || FrontierMineralReserved(Stockpile, px, py))
+        if (FrontierResourceReserved(px, py) || FrontierMoatGroundReserved(px, py) || FrontierMineralReserved(Stockpile, px, py) ||
+            IsPlannedTowerStairPad(px, py, 1))
             return true;
         if (previousPerimeters != null) {
             foreach (var ring in previousPerimeters) {
                 if (ring.BlocksGateOutlet(px, py, true)) return true;
                 foreach (var s in ring.Sites) {
+                    if (s.Mapper == StairMapper) {
+                        if (TeamEnclosure.StairSiteCoversTile(s, px, py, 1)) return true;
+                        continue;
+                    }
                     int r = s.Mapper == WallMapper ? 1 : (s.Mapper == SquareTowerMapper || s.Mapper == RoundTowerMapper) ? 3 : 2;
                     if (Math.Abs(s.X - px) <= r && Math.Abs(s.Y - py) <= r) return true;
                 }
@@ -2145,11 +2150,16 @@ public sealed unsafe partial class Captain
         if (shared != null) {
             if (shared.BlocksGateOutlet(px, py, true)) return true;
             foreach (var s in shared.Sites) {
+                if (s.Mapper == StairMapper) {
+                    if (TeamEnclosure.StairSiteCoversTile(s, px, py, 1)) return true;
+                    continue;
+                }
                 int r = s.Mapper == WallMapper ? 1 : (s.Mapper == SquareTowerMapper || s.Mapper == RoundTowerMapper) ? 3 : 2;
                 if (Math.Abs(s.X - px) <= r && Math.Abs(s.Y - py) <= r) return true;
             }
         }
-        if (frontierEarlyPost != null && frontierEarlyPost.Any(s => Math.Abs(s.X - px) <= 3 && Math.Abs(s.Y - py) <= 3))
+        if (frontierEarlyPost != null && frontierEarlyPost.Any(s =>
+            s.Mapper == StairMapper ? StairSiteCoversTile(s, px, py, 1) : (Math.Abs(s.X - px) <= 3 && Math.Abs(s.Y - py) <= 3)))
             return true;
         return false;
     }

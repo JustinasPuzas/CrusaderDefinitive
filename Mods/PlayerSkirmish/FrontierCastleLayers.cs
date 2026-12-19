@@ -119,7 +119,13 @@ public sealed unsafe partial class Captain {
                 : LayerGatePresent(site,buildings) || buildings.Any(b=>b.Id==t.structure_layer && (b.Owner==seat || alliedLords.Contains(b.Owner)) && TeamEnclosure.Gate(b.Type));
             if(standing)ObserveLayerSite(site);
         }
-        if(shared==null || frontierThreat>0 || curtain==null)return;
+        if(shared==null || (!peaceActive && frontierThreat>0) || curtain==null)return;
+        var ownBuildings=buildings.Where(b=>b.Owner==seat).ToList();
+        foreach(var failedStair in curtain.Where(s=>(s.Mapper==StairMapper || s.TowerAccess) && !s.Confirmed &&
+            FrontierAccessReady(s,ownBuildings) && IsStairSiteFailedOrObstructed(s,read,buildings) &&
+            (s.Mapper==StairMapper ? !TeamEnclosure.Stair(read(s.X,s.Y)) : !StandingWall(read(s.X,s.Y)))).ToArray()) {
+            if(TryRelocateFailedTowerStair(tick,failedStair,ownBuildings,buildings,read))break;
+        }
         foreach(var failed in curtain.Where(s=>CastleTowerMapper(s.Mapper) && s.Tries>=6 && !buildings.Any(b=>b.Owner==seat && b.Type==TowerStructureForMapper(s.Mapper) && SupportDistance(b.X,b.Y,s.X,s.Y)<=3)).ToArray()) {
             var post=shared.Sites.FirstOrDefault(s=>s.Mapper==failed.Mapper && s.X==failed.X && s.Y==failed.Y);if(post==null)continue;
             shared.Sites.RemoveAll(s=>s==post || s.ForTower==post);
@@ -344,10 +350,17 @@ public sealed unsafe partial class Captain {
     }
     private bool LayerDefenseSiteFunded(Site site,E.PlayStateReturnData* hud,List<Building> buildings) {
         if(frontierName==null)return true;
-        return CastleServicePolicy.OptionalDefenseFunded(
-            buildings.Any(b=>b.Owner==seat && b.Type==StoneBarracks),
-            buildings.Any(b=>b.Owner==seat && b.Type==Armoury),
-            hud->gold,hud->total_food,IsBasicLookoutDefenseSite(site,buildings));
+        bool hasBarracks=buildings.Any(b=>b.Owner==seat && b.Type==StoneBarracks);
+        bool hasArmoury=buildings.Any(b=>b.Owner==seat && b.Type==Armoury);
+        if(CastleServicePolicy.OptionalDefenseFunded(hasBarracks,hasArmoury,hud->gold,hud->total_food,IsBasicLookoutDefenseSite(site,buildings)))
+            return true;
+        // Prioritize funding curtain-blocking towers (e.g. Ring 1 SquareTower 113) when StoneBarracks + Armoury
+        // stand and stone/gold permits, ahead of non-blocking curtain/economy spend.
+        if(site!=null && IsCurtainBlockingTower(site) && hasBarracks && hasArmoury &&
+            hud->gold>=200 && hud->total_food>=20 &&
+            hud->resources[GoodStone]>=CurtainSiteStoneCost(site.Mapper))
+            return true;
+        return false;
     }
     private bool FundLayerServices(int tick,E.PlayStateReturnData* hud) {
         if(frontierName==null || InnerLayer==null || IsPeaceEcoBoom(hud) || Count(counts,Market)==0 || Count(counts,StoneBarracks)>0 || tick<nextLayerServiceStone || hud->resources[GoodStone]>=15 || hud->total_food<20)return false;
@@ -447,7 +460,8 @@ public sealed unsafe partial class Captain {
             var capacity = layerCapacity.Values.SelectMany(s=>s).ToArray();
             int px=x,py=y;
             bool free = !capacity.Any(s=>Math.Abs(s.X-px)<7 && Math.Abs(s.Y-py)<7) &&
-                !StockpileExpansionBlocked(plan.Type,px,py,buildings,stockpileReserve);
+                !StockpileExpansionBlocked(plan.Type,px,py,buildings,stockpileReserve) &&
+                !FootprintHitsPlannedStairPad(plan.Type,px,py);
             if (plan.Type != Hovel || free) return free;
             return FindLayerHousingSite(capacity,stockpileReserve,ref x,ref y);
         }
@@ -501,6 +515,7 @@ public sealed unsafe partial class Captain {
             if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
             if(Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy) || FrontierMineralReserved(plan.Type,sx,sy))continue;
             if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
+            if(FootprintHitsPlannedStairPad(plan.Type,sx,sy))continue;
             string reason;
             if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,4,reserveRadius,out reason))continue;
             string estateWhy;
@@ -531,6 +546,7 @@ public sealed unsafe partial class Captain {
                 if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
                 if(Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy) || FrontierMineralReserved(plan.Type,sx,sy))continue;
                 if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
+                if(FootprintHitsPlannedStairPad(plan.Type,sx,sy))continue;
                 string reason;
                 if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,4,2,out reason))continue;
                 string estateWhy;
@@ -775,9 +791,31 @@ public sealed unsafe partial class Captain {
         string reason;bool functional=plan.LayerFunctional(buildings,Terrain,closedWorkerGates.Keys,out reason);
         string optionalReason;bool access=plan.LayerAccessReady(buildings,Terrain,closedWorkerGates.Keys,out optionalReason);
         castleLayerChanges.Add(new{tick,seat,tier,purpose,functional,optionalReason,routeDiagnostics,gateDiagnostics,
-            garrisons=buildings.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type)).Select(b=>new{b.Id,b.X,b.Y,crossbows=army.Count(u=>u.Type==Crossbowman && Terrain(u.X,u.Y).structure_layer==b.Id),archers=army.Count(u=>u.Type==Bow && Terrain(u.X,u.Y).structure_layer==b.Id),staffedMounts=army.Count(u=>IsDefensiveTowerMount(u.Type) && mannedMounts.Contains(u.Serial) && Terrain(u.X,u.Y).structure_layer==b.Id)}).ToArray(),gap=!plan.LayerSealed(buildings,Terrain),access,reason,planned=plan.Sites.Count,
+            garrisons=BuildTowerGarrisonSnapshot(buildings,army,Terrain),gap=!plan.LayerSealed(buildings,Terrain),access,reason,planned=plan.Sites.Count,
             standing=plan.Sites.Count(p=>p.Mapper==WallMapper?StandingWall(Terrain(p.X,p.Y)) || buildings.Any(b=>b.Id==Terrain(p.X,p.Y).structure_layer && plan.Keeps.Any(k=>k.Owner==b.Owner) && (TeamEnclosure.Tower(b.Type) || TeamEnclosure.Gate(b.Type))):p.Mapper==StairMapper?TeamEnclosure.Stair(Terrain(p.X,p.Y)):buildings.Any(b=>plan.Keeps.Any(k=>k.Owner==b.Owner) && (p.Mapper==LookoutTowerMapper?b.Type==LookoutTower:p.Mapper==SquareTowerMapper?b.Type==SquareTower:TeamEnclosure.Gate(b.Type)) && SupportDistance(b.X,b.Y,p.X,p.Y)<=3)),
             capacity=LayerSlots(plan,buildings,tier==1?1:2).Select(p=>new{p.Purpose,p.X,p.Y,p.Size,observed=LayerCapacityObserved(p,buildings)}).ToArray(),sites=plan.Sites.Select(p=>new[]{p.Mapper,p.X,p.Y,p.EndX,p.EndY}).ToArray()});
+    }
+    internal sealed class TowerGarrisonSnapshotEntry {
+        public int Id,X,Y,crossbows,archers,staffedMounts;
+    }
+    internal TowerGarrisonSnapshotEntry[] BuildTowerGarrisonSnapshot(List<Building> buildings,List<Soldier> army,Func<int,int,E.LogicDebugInfo> read=null) {
+        return buildings.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type)).Select(b=>new TowerGarrisonSnapshotEntry {
+            Id=b.Id,X=b.X,Y=b.Y,
+            crossbows=army.Count(u=>u.Owner==seat && u.Type==Crossbowman && (read==null ? Terrain(u.X,u.Y).structure_layer==b.Id : read(u.X,u.Y).structure_layer==b.Id)),
+            archers=army.Count(u=>u.Owner==seat && IsEarlyTowerArcher(u) && (read==null ? Terrain(u.X,u.Y).structure_layer==b.Id : read(u.X,u.Y).structure_layer==b.Id)),
+            staffedMounts=army.Count(u=>u.Owner==seat && IsDefensiveTowerMount(u.Type) && mannedMounts!=null && mannedMounts.Contains(u.Serial) && (read==null ? Terrain(u.X,u.Y).structure_layer==b.Id : read(u.X,u.Y).structure_layer==b.Id))
+        }).ToArray();
+    }
+    internal bool HasSurplusTowerGarrisonReserve(List<Building> towers,List<Soldier> army,Func<int,int,E.LogicDebugInfo> read=null) {
+        if(towers.Any(b=>army.Count(u=>u.Owner==seat && IsTowerGarrisonShooter(u) && (read==null ? Terrain(u.X,u.Y).structure_layer==b.Id : read(u.X,u.Y).structure_layer==b.Id))<3))return false;
+        int freeReserve=army.Count(u=>u.Owner==seat && IsTowerGarrisonShooter(u) &&
+            (frontierHomeGuard==null || !frontierHomeGuard.Contains(u.Serial)) &&
+            (frontierColumn==null || !frontierColumn.Contains(u.Serial)) &&
+            (reliefParty==null || !reliefParty.Contains(u.Serial)) &&
+            (reliefHomeGuard==null || !reliefHomeGuard.Contains(u.Serial)) &&
+            !FrontierSupportReserved(u) &&
+            !towers.Any(b=>read==null ? Terrain(u.X,u.Y).structure_layer==b.Id : read(u.X,u.Y).structure_layer==b.Id));
+        return freeReserve>=3;
     }
     private static bool IsTowerGarrisonShooter(Soldier u) {
         return u.Type==Crossbowman || u.Type==Archer || u.Type==Bow;
@@ -877,8 +915,7 @@ public sealed unsafe partial class Captain {
         if(!InnerLayerReady(buildings,out reason) || !shared.LayerAccessReady(buildings,Terrain,closedWorkerGates.Keys,out reason) || hud->resources[GoodStone]<180 || hud->gold<1500 || hud->total_food<80 || frontierThreat>0)return;
         var army=new Battlefield().Army().Where(u=>u.Owner==seat).ToList();
         var towers=buildings.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type)).ToList();
-        if(towers.Any(b=>army.Count(u=>(u.Type==Crossbowman || u.Type==Bow) && Terrain(u.X,u.Y).structure_layer==b.Id)<3))return;
-        if(army.Count(u=>(u.Type==Crossbowman || u.Type==Bow) && !frontierHomeGuard.Contains(u.Serial) && !frontierColumn.Contains(u.Serial) && !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) && !FrontierSupportReserved(u) && !towers.Any(b=>Terrain(u.X,u.Y).structure_layer==b.Id))<3)return;
+        if(!HasSurplusTowerGarrisonReserve(towers,army,Terrain))return;
         if(seat!=shared.Keeps.Min(k=>k.Owner))return;
         if(shared.Sites.Any(p=>p.Mapper==WallMapper && !p.TowerAccess && !StandingWall(Terrain(p.X,p.Y)) && Terrain(p.X,p.Y).structure_layer==0))return;
         if(hud->resources[GoodStone]<LayerWidthBudget(buildings)+82)return;

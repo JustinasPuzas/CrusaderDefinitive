@@ -1362,5 +1362,84 @@ public sealed partial class TeamEnclosure {
         }
         reason="sealed with observed ground access";return true;
     }
+
+    public bool TryShiftBlockedGate(int gateX,int gateY,int mapper,IList<Building> buildings,
+        Func<int,int,E.LogicDebugInfo> read,Func<int,int,bool> tileBlocked,out int newX,out int newY) {
+        newX=gateX; newY=gateY;
+        if(!GateMapper(mapper) || buildings==null || read==null)return false;
+        var gate=Sites.FirstOrDefault(s=>s.Mapper==mapper && s.X==gateX && s.Y==gateY);
+        if(gate==null)return false;
+        var b=boundary;
+        int side=GateSide(b,gateX,gateY);
+        if(side<0)return false;
+        var survey=new Survey(read,buildings,Keeps);
+        var line=b.Outline().ToArray();
+        var cands=new List<int>();
+        foreach(int p in line) {
+            int cx=p/Width,cy=p%Width;
+            if(cx==gateX && cy==gateY)continue;
+            int candSide=GateSide(b,cx,cy);
+            if(candSide<0)continue;
+            if(tileBlocked!=null && tileBlocked(cx,cy))continue;
+            if(!GateSiteValid(b,survey,cx,cy,true))continue;
+            if(Sites.Any(s=>s!=gate && GateMapper(s.Mapper) && Distance(cx,cy,s.X,s.Y)<12))continue;
+            if(Sites.Any(s=>(s.Mapper==110 || s.Mapper==113 || s.Mapper==RoundTowerMapper) && Distance(cx,cy,s.X,s.Y)<8))continue;
+            int nx=cx==b.L?-1:cx==b.R?1:0,ny=cy==b.T?-1:cy==b.B?1:0;
+            int px=-ny,py=nx;
+            bool hitsCore=false;
+            if(Ring1Info!=null) {
+                for(int fwd=-5;fwd<=10 && !hitsCore;fwd++)for(int lat=-2;lat<=2;lat++) {
+                    int ax=cx+nx*fwd+px*lat,ay=cy+ny*fwd+py*lat;
+                    if(GameWorld.ContainsCoordinate(ax,ay) && Ring1Info.CorePadTiles.Contains(Key(ax,ay))) {hitsCore=true;break;}
+                }
+            }
+            if(hitsCore)continue;
+            cands.Add(p);
+        }
+        var ordered=cands
+            .OrderBy(p=>GateSide(b,p/Width,p%Width)==side ? 0 : 1)
+            .ThenBy(p=>Distance(p/Width,p%Width,gateX,gateY))
+            .ThenBy(p=>p/Width).ThenBy(p=>p%Width).ToList();
+        var disconnected=new HashSet<int>();
+        foreach(int p in ordered) {
+            int cx=p/Width,cy=p%Width;
+            int nx=cx==b.L?-1:cx==b.R?1:0,ny=cy==b.T?-1:cy==b.B?1:0;
+            int inside=Key(cx-3*nx,cy-3*ny);
+            if(disconnected.Contains(inside))continue;
+            var savedRes=new HashSet<int>(reserved);
+            if(!Approaches(b,survey,inside,disconnected,true)) {
+                reserved.Clear(); reserved.UnionWith(savedRes);
+                continue;
+            }
+            int oldX=gate.X,oldY=gate.Y;
+            int oldNx=oldX==b.L?-1:oldX==b.R?1:0,oldNy=oldY==b.T?-1:oldY==b.B?1:0;
+            int oldPx=-oldNy,oldPy=oldNx;
+            int newMapper=(nx!=0) ? 145 : 144;
+            gate.X=cx; gate.Y=cy; gate.Mapper=newMapper;
+            if(gate.OutX!=0 || gate.OutY!=0) { gate.OutX=nx; gate.OutY=ny; }
+            // Remove plain walls overlapping the new 5x5 gate aperture.
+            Sites.RemoveAll(s=>s.Mapper==25 && !s.TowerAccess && Math.Abs(s.X-cx)<=2 && Math.Abs(s.Y-cy)<=2);
+            // Restore plain outline walls across the vacated old gate aperture.
+            for(int lat=-2;lat<=2;lat++) {
+                int wx=oldX+oldPx*lat,wy=oldY+oldPy*lat;
+                if(!IsOnBoundaryOutline(wx,wy))continue;
+                if(!Sites.Any(s=>s.X==wx && s.Y==wy) && !NaturalBarrier(survey.Tile(wx,wy)))
+                    Sites.Add(new Site{X=wx,Y=wy,Mapper=25});
+            }
+            int px=-ny,py=nx;
+            for(int fwd=-5;fwd<=10;fwd++)for(int lat=-2;lat<=2;lat++) {
+                int ax=cx+nx*fwd+px*lat,ay=cy+ny*fwd+py*lat;
+                if(GameWorld.ContainsCoordinate(ax,ay)) {
+                    int ak=Key(ax,ay);
+                    if(Ring1Info!=null)Ring1Info.GateApronTiles.Add(ak);
+                    reserved.Add(ak);
+                }
+            }
+            PopulateFlushMoatBelt();
+            newX=cx; newY=cy;
+            return true;
+        }
+        return false;
+    }
 }
 }
