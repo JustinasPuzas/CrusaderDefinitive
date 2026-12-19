@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Serialization;
+using System.Threading;
 using Crusader.Game;
 using E = EngineInterface;
 
@@ -764,6 +765,58 @@ public sealed unsafe partial class Captain
         } finally {
             try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
         }
+
+        // 3C: QA Blocker 1 regression — PlanRing1 ally-halo loop MUST terminate cleanly without oscillating
+        //     when >=2 unbuildable tiles sit at safeR / safeR-1 on a close allied keep pair (200,200) & (232,200)!
+        var loopTiles = new Dictionary<int, E.LogicDebugInfo>();
+        Func<int, int, E.LogicDebugInfo> loopRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return loopTiles.TryGetValue(Cell82(x, y), out t) ? t : Open82();
+        };
+        var lk1 = new Building { Id = 10, Owner = 1, Type = 41, X = 200, Y = 200 };
+        var lk2 = new Building { Id = 11, Owner = 2, Type = 41, X = 232, Y = 200 };
+        var lFoe = new Building { Id = 20, Owner = 3, Type = 41, X = 100, Y = 200 };
+        var lBuildings = new List<Building>();
+        PaintKeepAndDoors82(loopTiles, lBuildings, lk1, 100);
+        PaintKeepAndDoors82(loopTiles, lBuildings, lk2, 110);
+        lBuildings.Add(lFoe);
+        // Exact QA repro: 2 slope tiles (0x0008) at (221,203) and (220,203) where safeR = 232 - 10 - 1 = 221!
+        var slopeTile = new E.LogicDebugInfo {
+            path_connection_layer = 1, path_linkage_layer = 255,
+            height_layer = 8, default_height_layer = 8, logic_layer = 0x8000 | 0x0008
+        };
+        loopTiles[Cell82(221, 203)] = slopeTile;
+        loopTiles[Cell82(220, 203)] = slopeTile;
+        TeamEnclosure loopPlan = null;
+        Exception loopErr = null;
+        var loopThread = new Thread(() => {
+            try {
+                loopPlan = TeamEnclosure.PlanRing1(
+                    new List<Building> { lk1 }, lFoe, lBuildings, loopRead, 800, new List<Building> { lk1, lk2 });
+            } catch (Exception ex) { loopErr = ex; }
+        });
+        loopThread.IsBackground = true;
+        loopThread.Start();
+        bool joined = loopThread.Join(1500);
+        Require82(joined && loopErr == null,
+            "3C: PlanRing1 with 2-tile obstacle at safeR/safeR-1 MUST terminate quickly without infinite oscillation (joined=" + joined + ")");
+        Require82(loopPlan != null && !loopPlan.Sites.Any(s => (s.X == 221 || s.X == 220) && s.Y == 203),
+            "3C: PlanRing1 must trim inward past 2-tile obstacle at safeR/safeR-1 cleanly");
+        int loopMaxX = loopPlan.Sites.Where(s => s.Mapper == WallMapper).Max(s => s.X);
+        Require82(loopMaxX < 220 && loopMaxX >= lk1.X + 11,
+            "3C: Trimmed East wall must clear (220,203)/(221,203) while respecting keep-core clearance (got maxX=" + loopMaxX + ")");
+
+        // Also verify solid slope band from safeR all the way to keep.X+10 terminates cleanly (returns null, never cuts keep!)
+        for (int sx = lk1.X + 10; sx <= 221; sx++) loopTiles[Cell82(sx, 203)] = slopeTile;
+        TeamEnclosure solidPlan = null;
+        var solidThread = new Thread(() => {
+            solidPlan = TeamEnclosure.PlanRing1(
+                new List<Building> { lk1 }, lFoe, lBuildings, loopRead, 800, new List<Building> { lk1, lk2 });
+        });
+        solidThread.IsBackground = true;
+        solidThread.Start();
+        Require82(solidThread.Join(1500) && solidPlan == null,
+            "3C: Solid unbuildable band from safeR into keep core must terminate cleanly and return null");
     }
 
     // -------------------------------------------------------------------------
@@ -975,6 +1028,119 @@ public sealed unsafe partial class Captain
             byTiles[Cell82(s.X, s.Y)] = Wall82(1);
         Require82(byPlan.LayerSealed(byBuildings, byRead),
             "4B: Bypassed Ring 1 around (436,388) + adjacent cliff must seal cleanly (LayerSealed=true)");
+
+        // 4B-2: QA Blocker 2 regression — outward West-wall TryBypass on rectangular Ring 1 MUST NOT mutate boundary,
+        //       MUST preserve West GateDirection == (-1, 0), IsOnBoundaryOutline == true, and clean TryShiftBlockedGate!
+        var wbTiles = new Dictionary<int, E.LogicDebugInfo>();
+        Func<int, int, E.LogicDebugInfo> wbRead = (x, y) => {
+            E.LogicDebugInfo t;
+            return wbTiles.TryGetValue(Cell82(x, y), out t) ? t : Open82();
+        };
+        var wbKeep = new Building { Id = 10, Owner = 1, Type = 41, X = 200, Y = 200 };
+        var wbEnemy = new Building { Id = 20, Owner = 2, Type = 41, X = 100, Y = 200 };
+        var wbBuildings = new List<Building>();
+        PaintKeepAndDoors82(wbTiles, wbBuildings, wbKeep, 100);
+        wbBuildings.Add(wbEnemy);
+
+        var wbPlan = TeamEnclosure.PlanRing1(new List<Building> { wbKeep }, wbEnemy, wbBuildings, wbRead, 800, new List<Building> { wbKeep });
+        Require82(wbPlan != null, "4B-2: PlanRing1 must succeed for West bypass check");
+        var westGate = wbPlan.Sites.FirstOrDefault(s => IsStoneGateMapper(s.Mapper) && s.X < wbKeep.X);
+        Require82(westGate != null, "4B-2: PlanRing1 facing West enemy must place a West gate");
+        int dirBeforeX, dirBeforeY;
+        wbPlan.GateDirection(westGate, out dirBeforeX, out dirBeforeY);
+        Require82(dirBeforeX == -1 && dirBeforeY == 0 && wbPlan.IsOnBoundaryOutline(westGate.X, westGate.Y),
+            "4B-2: West gate must start with GateDirection=(-1,0) and IsOnBoundaryOutline=true");
+
+        // Block a wall tile on the West face (far enough from gate & towers) with a non-barrier slope so TryBypass detours outward (x < westGate.X)!
+        var westWallSite = wbPlan.Sites
+            .Where(s => s.Mapper == WallMapper && !s.TowerAccess && s.X == westGate.X && Math.Abs(s.Y - westGate.Y) >= 5)
+            .OrderByDescending(s => Math.Abs(s.Y - westGate.Y))
+            .FirstOrDefault();
+        Require82(westWallSite != null, "4B-2: Must find West wall site to bypass");
+        int origWestX = westGate.X;
+        // Block the inward tile beside westWallSite as well so TryBypass is forced outward (x < origWestX)!
+        wbTiles[Cell82(westWallSite.X, westWallSite.Y)] = new E.LogicDebugInfo {
+            path_connection_layer = 1, path_linkage_layer = 255, height_layer = 8, default_height_layer = 8, logic_layer = 0x8000 | 0x0008
+        };
+        for (int dy = -2; dy <= 2; dy++)
+            wbTiles[Cell82(westWallSite.X + 1, westWallSite.Y + dy)] = new E.LogicDebugInfo {
+                path_connection_layer = 1, path_linkage_layer = 255, height_layer = 8, default_height_layer = 8, logic_layer = 0x8000 | 0x0008
+            };
+        bool wbBypassed = wbPlan.TryBypass(westWallSite.X, westWallSite.Y, wbBuildings, wbRead);
+        Require82(wbBypassed && wbPlan.Sites.Any(s => s.Mapper == WallMapper && s.X < origWestX),
+            "4B-2: West-wall TryBypass must detour strictly outward (x < origWestX)");
+        int dirAfterX, dirAfterY;
+        wbPlan.GateDirection(westGate, out dirAfterX, out dirAfterY);
+        Require82(dirAfterX == -1 && dirAfterY == 0,
+            "4B-2: Outward West bypass MUST preserve West GateDirection=(-1,0), got (" + dirAfterX + "," + dirAfterY + ")");
+        Require82(wbPlan.IsOnBoundaryOutline(westGate.X, westGate.Y),
+            "4B-2: Outward West bypass MUST preserve IsOnBoundaryOutline=true on West gate");
+
+        // Also test v1-imported rectangular Ring 1 (OutX==0, OutY==0!) so we verify the ReplaceWalls boundary guard directly!
+        var v1Sites = new List<TeamEnclosure.Site>();
+        int vL = 184, vR = 224, vT = 184, vB = 224, vGateY = 196;
+        for (int x = vL; x <= vR; x++) {
+            v1Sites.Add(new TeamEnclosure.Site { X = x, Y = vT, Mapper = WallMapper });
+            v1Sites.Add(new TeamEnclosure.Site { X = x, Y = vB, Mapper = WallMapper });
+        }
+        for (int y = vT + 1; y < vB; y++) {
+            if (Math.Abs(y - vGateY) > 2) v1Sites.Add(new TeamEnclosure.Site { X = vL, Y = y, Mapper = WallMapper });
+            v1Sites.Add(new TeamEnclosure.Site { X = vR, Y = y, Mapper = WallMapper });
+        }
+        v1Sites.Add(new TeamEnclosure.Site { X = vL, Y = vGateY, Mapper = GateEastWestMapper });
+        TeamEnclosure v1Plan;
+        using (var ms = new MemoryStream()) {
+            using (var bw = new BinaryWriter(ms)) {
+                bw.Write(1);
+                bw.Write(vL); bw.Write(vR); bw.Write(vT); bw.Write(vB);
+                bw.Write(0); bw.Write(0);
+                bw.Write(1);
+                bw.Write(wbKeep.Owner); bw.Write(wbKeep.X); bw.Write(wbKeep.Y);
+                bw.Write(v1Sites.Count);
+                foreach (var s in v1Sites) {
+                    bw.Write(s.X); bw.Write(s.Y); bw.Write(s.Mapper);
+                    bw.Write(s.EndX); bw.Write(s.EndY);
+                    bw.Write(s.KeepPost); bw.Write(s.TowerAccess);
+                    bw.Write(-1);
+                }
+                bw.Write(0);
+                bw.Flush();
+            }
+            v1Plan = TeamEnclosure.Import(Convert.ToBase64String(ms.ToArray()), new List<Building> { wbKeep });
+        }
+        var v1Tiles = new Dictionary<int, E.LogicDebugInfo>();
+        Func<int, int, E.LogicDebugInfo> v1Read = (x, y) => {
+            E.LogicDebugInfo t;
+            return v1Tiles.TryGetValue(Cell82(x, y), out t) ? t : Open82();
+        };
+        var v1Buildings = new List<Building>();
+        PaintKeepAndDoors82(v1Tiles, v1Buildings, wbKeep, 100);
+        v1Buildings.Add(wbEnemy);
+        v1Tiles[Cell82(vL, 212)] = new E.LogicDebugInfo {
+            path_connection_layer = 1, path_linkage_layer = 255, height_layer = 8, default_height_layer = 8, logic_layer = 0x8000 | 0x0008
+        };
+        for (int dy = -2; dy <= 2; dy++)
+            v1Tiles[Cell82(vL + 1, 212 + dy)] = new E.LogicDebugInfo {
+                path_connection_layer = 1, path_linkage_layer = 255, height_layer = 8, default_height_layer = 8, logic_layer = 0x8000 | 0x0008
+            };
+        var v1Gate = v1Plan.Sites.First(s => IsStoneGateMapper(s.Mapper));
+        Require82(v1Gate.OutX == 0 && v1Gate.OutY == 0, "4B-2 v1 setup: OutX/OutY must be 0");
+        Require82(v1Plan.TryBypass(vL, 212, v1Buildings, v1Read) && v1Plan.Sites.Any(s => s.Mapper == WallMapper && s.X < vL),
+            "4B-2 v1: Outward West bypass must succeed and step to x < vL");
+        int v1Dx, v1Dy;
+        v1Plan.GateDirection(v1Gate, out v1Dx, out v1Dy);
+        Require82(v1Dx == -1 && v1Dy == 0 && v1Plan.IsOnBoundaryOutline(v1Gate.X, v1Gate.Y),
+            "4B-2 v1: Even with OutX/OutY==0, outward West bypass MUST preserve GateDirection=(-1,0) and IsOnBoundaryOutline=true");
+        int shiftedX, shiftedY;
+        bool shifted = v1Plan.TryShiftBlockedGate(v1Gate.X, v1Gate.Y, v1Gate.Mapper, v1Buildings, v1Read,
+            (tx, ty) => tx == vL && Math.Abs(ty - vGateY) <= 2, out shiftedX, out shiftedY);
+        Require82(shifted && shiftedX == vL && v1Plan.IsOnBoundaryOutline(shiftedX, shiftedY),
+            "4B-2 v1: TryShiftBlockedGate after outward West bypass must stay on West boundary (got " + shiftedX + "," + shiftedY + ")");
+        // Verify vacated West gate aperture walls were restored so building everything seals cleanly!
+        int v1NextId = 800;
+        MaterializePlanSites82(v1Plan, 1, v1Tiles, v1Buildings, ref v1NextId);
+        Require82(v1Plan.LayerSealed(v1Buildings, v1Read),
+            "4B-2 v1: Shifted West gate + restored aperture walls + outward West bypass must seal cleanly (LayerSealed=true)");
 
         // 4C: Positive Fear +1 threshold (FrontierEconomy.cs)
         Require82(CombatSurgeGoodTarget(80, 0) >= 7,

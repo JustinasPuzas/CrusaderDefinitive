@@ -437,26 +437,60 @@ public sealed partial class TeamEnclosure {
         }
         // Clear any unbuildable non-barrier edge tile with bounded expansion (avoiding nearby ally keep halos).
         var minBox=box;
-        for(;;) {
+        int keepMinL=Math.Max(5,keep.X-4), keepMaxR=Math.Min(Width-6,keep.X+11);
+        int keepMinT=Math.Max(5,keep.Y-4), keepMaxB=Math.Min(Width-6,keep.Y+11);
+        Func<Bounds,int,bool> sideHitsAllyHalo=(cand,side)=>{
+            for(int ai=0;ai<nearbyAllies.Count;ai++) {
+                var ak=nearbyAllies[ai];
+                if(cand.R<ak.X-allyBoxHalo || cand.L>ak.X+7+allyBoxHalo ||
+                    cand.B<ak.Y-allyBoxHalo || cand.T>ak.Y+7+allyBoxHalo)continue;
+                if(side==0 && ak.X+7<keep.X && cand.L<=ak.X+7+allyBoxHalo)return true;
+                if(side==1 && ak.X>keep.X+7 && cand.R>=ak.X-allyBoxHalo)return true;
+                if(side==2 && ak.Y+7<keep.Y && cand.T<=ak.Y+7+allyBoxHalo)return true;
+                if(side==3 && ak.Y>keep.Y+7 && cand.B>=ak.Y-allyBoxHalo)return true;
+            }
+            return false;
+        };
+        bool trimL=false,trimR=false,trimT=false,trimB=false;
+        bool converged=false;
+        for(int iter=0;iter<48;iter++) {
             if(box.L<5 || box.T<5 || box.R>=Width-5 || box.B>=Width-5 ||
-                minBox.L-box.L>12 || box.R-minBox.R>12 || minBox.T-box.T>12 || box.B-minBox.B>12)return null;
+                minBox.L-box.L>12 || box.R-minBox.R>12 || minBox.T-box.T>12 || box.B-minBox.B>12 ||
+                box.R-box.L<16 || box.B-box.T<16 ||
+                box.L>keepMinL || box.R<keepMaxR || box.T>keepMinT || box.B<keepMaxB)return null;
             if(mapSize>0 && mapSize<=400 && (!WithinWallRadiusCap(box.L,box.T,keeps,mapSize) ||
                 !WithinWallRadiusCap(box.R,box.B,keeps,mapSize)))return null;
             bool west=box.ClearSide(survey,0,box.L),east=box.ClearSide(survey,1,box.R);
             bool north=box.ClearSide(survey,2,box.T),south=box.ClearSide(survey,3,box.B);
-            if(west && east && north && south)break;
+            if(west && east && north && south) {converged=true;break;}
             var nextBox=box;
-            if(!west)nextBox.L--; if(!east)nextBox.R++; if(!north)nextBox.T--; if(!south)nextBox.B++;
-            if(nearbyAllies.Count>0 && hitsAllyHalo(nextBox)) {
-                // If expanding outward would collide with a close ally's keep halo, trim inward 1 tile on the ally-facing side.
-                if(!west && nextBox.L<box.L && hitsAllyHalo(new Bounds{L=nextBox.L,R=box.R,T=box.T,B=box.B})) nextBox.L=box.L+1;
-                if(!east && nextBox.R>box.R && hitsAllyHalo(new Bounds{L=box.L,R=nextBox.R,T=box.T,B=box.B})) nextBox.R=box.R-1;
-                if(!north && nextBox.T<box.T && hitsAllyHalo(new Bounds{L=box.L,R=box.R,T=nextBox.T,B=box.B})) nextBox.T=box.T+1;
-                if(!south && nextBox.B>box.B && hitsAllyHalo(new Bounds{L=box.L,R=box.R,T=box.T,B=nextBox.B})) nextBox.B=box.B-1;
-                if(nextBox.R-nextBox.L<16 || nextBox.B-nextBox.T<16)return null;
+            if(!west) {
+                if(trimL) nextBox.L=box.L+1;
+                else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=box.L-1,R=box.R,T=box.T,B=box.B},0)) {
+                    trimL=true; nextBox.L=box.L+1;
+                } else nextBox.L=box.L-1;
+            }
+            if(!east) {
+                if(trimR) nextBox.R=box.R-1;
+                else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=box.L,R=box.R+1,T=box.T,B=box.B},1)) {
+                    trimR=true; nextBox.R=box.R-1;
+                } else nextBox.R=box.R+1;
+            }
+            if(!north) {
+                if(trimT) nextBox.T=box.T+1;
+                else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=box.L,R=box.R,T=box.T-1,B=box.B},2)) {
+                    trimT=true; nextBox.T=box.T+1;
+                } else nextBox.T=box.T-1;
+            }
+            if(!south) {
+                if(trimB) nextBox.B=box.B-1;
+                else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=box.L,R=box.R,T=box.T,B=box.B+1},3)) {
+                    trimB=true; nextBox.B=box.B-1;
+                } else nextBox.B=box.B+1;
             }
             box=nextBox;
         }
+        if(!converged)return null;
         // Snap any side onto a nearby NaturalBarrierEx edge if it strictly reduces paid wall tiles without hitting an ally halo.
         for(int side=0;side<4;side++) {
             var bestBox=box; int bestCost=Cost(box,survey);
@@ -527,7 +561,7 @@ public sealed partial class TeamEnclosure {
                     plan.reserved.Clear(); plan.reserved.UnionWith(savedRes);
                     continue;
                 }
-                var gs=new Site{X=gx,Y=gy,Mapper=nx!=0?145:144};
+                var gs=new Site{X=gx,Y=gy,Mapper=nx!=0?145:144,OutX=nx,OutY=ny};
                 plan.Sites.Add(gs);
                 placedGates.Add(gs);
                 int px=-ny,py=nx;
@@ -1511,7 +1545,7 @@ public sealed partial class TeamEnclosure {
         newX=gateX; newY=gateY;
         if(!GateMapper(mapper) || buildings==null || read==null)return false;
         var gate=Sites.FirstOrDefault(s=>s.Mapper==mapper && s.X==gateX && s.Y==gateY);
-        if(gate==null || gate.DividerSite)return false;
+        if(gate==null || gate.DividerSite || interiorDist!=null || !IsOnBoundaryOutline(gateX,gateY))return false;
         var b=boundary;
         int side=GateSide(b,gateX,gateY);
         if(side<0)return false;

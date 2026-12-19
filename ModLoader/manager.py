@@ -98,6 +98,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "8da97ae2d1206954b829a7b6d3bd8e63f6bc75d619ecb34385dda48d067c3d89",  # 62f675fe: Castle Planning Phase 4 (1A+5A) Adaptive Lush >=35% 240-tile farm reserve, atomic 3x3 zero-gap flush moats across 3 rings, dry R1 crossings, DRAWBRIDGE=105 & SetDrawbridgeRaised(1008) release
         "5b078fe58b71dd2e20b38c50f49993abf82f825b9dbf3a7db02a798494eb2804",  # 101bdb9f: Castle Planning Phase 5 (4A) Tier A 1:1 Horse+Shield paced patrol (4 pairs, cap 6, 4-state FSM) graduating to Tier B fortified resource outpost (4-5 Lookouts + 1 Square/Ballista + haul gates, TowerBattery 120 cap) release
         "29fb3ff1818983e9b3b35c4c248f5f6633b58423272871cec8cb50e924094205",  # 35c9097a: Wave 2 polish (wartime C2/C3/CRENAL=26 parity throttle + unsealed-ring guard, Ring 2 straddling CoreAccessReady + Border Patrol contour seal -> Ring 3, MP-Two Falls allied Ring 1 & Union Ring 2 unblock, Bow Ridge StoneBarracks/BypassCurtain/PosFear +1) release
+        "20e5f6e9ca28b252b53e9239705a876f9ca21429852ac7662c19ac017d6bad19",  # 35c9097a-r2: QA rework (PlanRing1 ally-halo trim latches + iteration/keep-core caps, ReplaceWalls Ring 1 boundary guard, OutX/OutY & TryShiftBlockedGate outline guard) release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -135,6 +136,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "f19dfe6bd2a421522dc5310ac4c1446c7af7865fc5152a89f4b455ee5649ed30",  # 62f675fe: Castle Planning Phase 4 (1A+5A) Adaptive Lush >=35% 240-tile farm reserve, atomic 3x3 zero-gap flush moats across 3 rings, dry R1 crossings, DRAWBRIDGE=105 & SetDrawbridgeRaised(1008) release
         "ef34693d367197e4e845b40893da5c5b5d77820851f5de01d798476c2ad3fbe7",  # 101bdb9f: Castle Planning Phase 5 (4A) Tier A 1:1 Horse+Shield paced patrol (4 pairs, cap 6, 4-state FSM) graduating to Tier B fortified resource outpost (4-5 Lookouts + 1 Square/Ballista + haul gates, TowerBattery 120 cap) release
         "6e4836ef033e5380032c1332da4df61ab5d19b311c432188e9b7c53366e02c5f",  # 35c9097a: Wave 2 polish (wartime C2/C3/CRENAL=26 parity throttle + unsealed-ring guard, Ring 2 straddling CoreAccessReady + Border Patrol contour seal -> Ring 3, MP-Two Falls allied Ring 1 & Union Ring 2 unblock, Bow Ridge StoneBarracks/BypassCurtain/PosFear +1) release
+        "6f32630530b3d4036f6f48d7b6adf6123e2eff9fbd5d0b78397a1dfa422de234",  # 35c9097a-r2: QA rework (PlanRing1 ally-halo trim latches + iteration/keep-core caps, ReplaceWalls Ring 1 boundary guard, OutX/OutY & TryShiftBlockedGate outline guard) release
     }),
 }
 

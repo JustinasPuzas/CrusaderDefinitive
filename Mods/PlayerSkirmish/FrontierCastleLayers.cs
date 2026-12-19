@@ -82,7 +82,9 @@ public sealed unsafe partial class Captain {
         // + priority +2 projecting towers + verified stairs + flush outward belt before early eco builds.
         TeamEnclosure plan=null;
         if(group.Count==1 || wallPlanPath==null) {
-            plan=TeamEnclosure.PlanRing1(new List<Building>{home},enemy,buildings,read,effectiveMapSize,group.Count>1 ? group : null);
+            var alliedR1Keeps=buildings.Where(b=>IsKeep(b.Type) &&
+                (b.Owner==seat || alliedLords.Contains(b.Owner) || frontierBuilders.Contains(b.Owner))).ToList();
+            plan=TeamEnclosure.PlanRing1(new List<Building>{home},enemy,buildings,read,effectiveMapSize,alliedR1Keeps);
         }
         if(plan==null) {
             if(group.Count>1 && seat!=group.Min(k=>k.Owner))return;

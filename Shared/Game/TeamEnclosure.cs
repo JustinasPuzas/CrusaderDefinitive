@@ -1761,10 +1761,12 @@ namespace Crusader.Game
                     BeltInfo.MasonryTiles.Add(p);
                     BeltInfo.RoleByKey[p]=CastlePlanScratch.RoleCourse1;
                 }
-                if(x<boundary.L)boundary.L=x;
-                if(x>boundary.R)boundary.R=x;
-                if(y<boundary.T)boundary.T=y;
-                if(y>boundary.B)boundary.B=y;
+                if(interiorDist!=null) {
+                    if(x<boundary.L)boundary.L=x;
+                    if(x>boundary.R)boundary.R=x;
+                    if(y<boundary.T)boundary.T=y;
+                    if(y>boundary.B)boundary.B=y;
+                }
                 Reserve(x,y,3);
             }
         }
