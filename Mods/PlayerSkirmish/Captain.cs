@@ -117,12 +117,15 @@ public sealed unsafe partial class Captain
 
     // Mapper IDs (Enums.eMappers)
     private const int WallMapper = (int)Enums.eMappers.MAPPER_WALL;
+    private const int CrenelMapper = (int)Enums.eMappers.MAPPER_CRENAL;
     private const int StairMapper = (int)Enums.eMappers.MAPPER_STAIR;
     private const int LookoutTowerMapper = (int)Enums.eMappers.MAPPER_TOWER1;
     private const int SquareTowerMapper = (int)Enums.eMappers.MAPPER_TOWER4;
     private const int RoundTowerMapper = (int)Enums.eMappers.MAPPER_TOWER5;
     private const int GateNorthSouthMapper = (int)Enums.eMappers.MAPPER_GATE_STONE1A;
     private const int GateEastWestMapper = (int)Enums.eMappers.MAPPER_GATE_STONE1B;
+    private const int LargeGateNorthSouthMapper = (int)Enums.eMappers.MAPPER_GATE_STONE2A;
+    private const int LargeGateEastWestMapper = (int)Enums.eMappers.MAPPER_GATE_STONE2B;
 
     // Resource/Goods IDs (Enums.Goods)
     private const int GoodWood = (int)Goods.STORED_WOOD_PLANKS;
@@ -148,7 +151,11 @@ public sealed unsafe partial class Captain
     // Shared ID predicates
     private static bool IsKeep(int type) { return type >= KeepMin && type <= KeepMax; }
     private static bool IsKeepDoor(int type) { return type >= KeepDoorMin && type <= KeepDoorMax; }
-    private static bool IsStoneGateMapper(int mapper) { return mapper == GateNorthSouthMapper || mapper == GateEastWestMapper; }
+    private static bool IsStoneGateMapper(int mapper)
+    {
+        return mapper == GateNorthSouthMapper || mapper == GateEastWestMapper ||
+            mapper == LargeGateNorthSouthMapper || mapper == LargeGateEastWestMapper;
+    }
     private static bool CastleTowerMapper(int mapper) { return mapper >= LookoutTowerMapper && mapper <= RoundTowerMapper; }
     private static int TowerStructureForMapper(int mapper) { return LookoutTower + mapper - LookoutTowerMapper; }
     private static bool IsNonCombatSupportUnit(int type) { return type == Engineer || type == Miner1 || type == Miner2 || type == PortableShield; }
@@ -168,6 +175,11 @@ public sealed unsafe partial class Captain
 
     private readonly int seat;
     private readonly HashSet<int> opponents;
+    private CastlePlanScratch castlePlanScratch;
+    internal CastlePlanScratch CastleScratch
+    {
+        get { return castlePlanScratch ?? (castlePlanScratch = new CastlePlanScratch()); }
+    }
     private bool Opposes(int owner) { return opponents.Contains(owner); }
     private readonly string rivalName;
     public int MouseX = -1, MouseY = -1;

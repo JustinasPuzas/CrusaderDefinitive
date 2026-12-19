@@ -4,7 +4,7 @@ using System.Linq;
 using E=EngineInterface;
 namespace Crusader.Game {
 public sealed partial class TeamEnclosure {
-    public sealed class CapacitySite { public string Purpose; public int X,Y,Size; }
+    public sealed class CapacitySite { public string Purpose; public int X,Y,Size,TopLeftX,TopLeftY; }
     public sealed class Ring1BlueprintInfo {
         public CapacitySite ReservedStockpile2;
         public readonly List<CapacitySite> CorePads = new List<CapacitySite>();
@@ -23,8 +23,65 @@ public sealed partial class TeamEnclosure {
         public int VerifiedRoofsP1;
         public int CourtyardSeedX = -1, CourtyardSeedY = -1;
     }
+    public sealed class Ring2BlueprintInfo {
+        public readonly List<CapacitySite> ManufacturingPads = new List<CapacitySite>();
+        public readonly HashSet<int> ManufacturingPadTiles = new HashSet<int>();
+        public readonly HashSet<int> DryCorridorTiles = new HashSet<int>();
+        public readonly HashSet<int> GateApronTiles = new HashSet<int>();
+        public readonly HashSet<int> StairAisleTiles = new HashSet<int>();
+        public int BuiltWallTiles;
+        public int NaturalBarrierTiles;
+        public int GateCount;
+        public int TowerCount;
+        public int LookoutCount;
+        public int SquareCount;
+        public int VerifiedStairs;
+        public int FordWallCount;
+        public int FailedDryRoutes;
+        public double PlanElapsedMs;
+    }
+    public sealed class Ring3BlueprintInfo {
+        public readonly List<CapacitySite> OverflowPads = new List<CapacitySite>();
+        public readonly HashSet<int> OverflowPadTiles = new HashSet<int>();
+        public readonly List<int[]> RejectedChokes = new List<int[]>();
+        public readonly HashSet<int> DryCorridorTiles = new HashSet<int>();
+        public readonly HashSet<int> GateApronTiles = new HashSet<int>();
+        public readonly HashSet<int> StairAisleTiles = new HashSet<int>();
+        public int MaxRadiusUsed;
+        public int BuiltWallTiles;
+        public int NaturalBarrierTiles;
+        public int GateCount;
+        public int TowerCount;
+        public int LookoutCount;
+        public int SquareCount;
+        public int VerifiedStairs;
+        public int FordWallCount;
+        public int FailedDryRoutes;
+        public int PinchBfsCalls;
+        public int LostInteriorFreeTiles;
+        public double PlanElapsedMs;
+    }
     public Ring1BlueprintInfo Ring1Info { get; private set; }
-    public bool ContainsInterior(int x,int y,int margin=1) {return x>=boundary.L+margin && x<=boundary.R-margin && y>=boundary.T+margin && y<=boundary.B-margin;}
+    public Ring2BlueprintInfo Ring2Info { get; private set; }
+    public Ring3BlueprintInfo Ring3Info { get; private set; }
+    public bool ContainsInterior(int x,int y,int margin=1) {
+        if(interiorDist!=null) {
+            if(margin<=0) {
+                int lx=x-interiorX0, ly=y-interiorY0;
+                if(lx>=0 && lx<interiorW && ly>=0 && ly<interiorH && interiorDist[ly*interiorW+lx]>0)return true;
+                if(margin==0)return false;
+                int expand=-margin;
+                for(int dx=-expand;dx<=expand;dx++)for(int dy=-expand;dy<=expand;dy++) {
+                    int nx=lx+dx, ny=ly+dy;
+                    if(nx>=0 && nx<interiorW && ny>=0 && ny<interiorH && interiorDist[ny*interiorW+nx]>0)return true;
+                }
+                return false;
+            }
+            int ix=x-interiorX0, iy=y-interiorY0;
+            return ix>=0 && ix<interiorW && iy>=0 && iy<interiorH && interiorDist[iy*interiorW+ix]>margin;
+        }
+        return x>=boundary.L+margin && x<=boundary.R-margin && y>=boundary.T+margin && y<=boundary.B-margin;
+    }
 
     private static bool Ring1PadClear(Survey survey, int ox, int oy, int size, HashSet<int> forbid, List<Building> keeps, int mapSize) {
         for(int dx=0;dx<size;dx++)for(int dy=0;dy<size;dy++) {
@@ -1048,7 +1105,7 @@ public sealed partial class TeamEnclosure {
         }
         return false;
     }
-    private static bool GateMapper(int mapper) {return mapper==144 || mapper==145;}
+    private static bool GateMapper(int mapper) {return mapper==144 || mapper==145 || mapper==LargeGateNSMapper || mapper==LargeGateEWMapper;}
     private bool AddLayerTower(int x,int y,int mapper,Survey survey,TeamEnclosure previous=null,
         IEnumerable<TeamEnclosure> innerRings=null,Func<bool> validate=null,List<Site> deferredWalls=null) {
         if(mapper==110) {x+=x==boundary.L?-3:x==boundary.R?3:0;y+=y==boundary.T?-3:y==boundary.B?3:0;}
@@ -1097,9 +1154,19 @@ public sealed partial class TeamEnclosure {
         var result=new List<CapacitySite>();
         if(tier==1 && Ring1Info!=null && Ring1Info.CorePads.Count>0) {
             foreach(var pad in Ring1Info.CorePads)
-                result.Add(new CapacitySite{Purpose=pad.Purpose,X=pad.X,Y=pad.Y,Size=pad.Size});
+                result.Add(new CapacitySite{Purpose=pad.Purpose,X=pad.X,Y=pad.Y,Size=pad.Size,TopLeftX=pad.TopLeftX,TopLeftY=pad.TopLeftY});
             if(Ring1Info.ReservedStockpile2!=null)
-                result.Add(new CapacitySite{Purpose="stockpile",X=Ring1Info.ReservedStockpile2.X,Y=Ring1Info.ReservedStockpile2.Y,Size=Ring1Info.ReservedStockpile2.Size});
+                result.Add(new CapacitySite{Purpose="stockpile",X=Ring1Info.ReservedStockpile2.X,Y=Ring1Info.ReservedStockpile2.Y,Size=Ring1Info.ReservedStockpile2.Size,TopLeftX=Ring1Info.ReservedStockpile2.TopLeftX,TopLeftY=Ring1Info.ReservedStockpile2.TopLeftY});
+            return result;
+        }
+        if(tier==2 && Ring2Info!=null && Ring2Info.ManufacturingPads.Count>0) {
+            foreach(var pad in Ring2Info.ManufacturingPads)
+                result.Add(new CapacitySite{Purpose=pad.Purpose,X=pad.X,Y=pad.Y,Size=pad.Size,TopLeftX=pad.TopLeftX,TopLeftY=pad.TopLeftY});
+            return result;
+        }
+        if(tier==3 && Ring3Info!=null && Ring3Info.OverflowPads.Count>0) {
+            foreach(var pad in Ring3Info.OverflowPads)
+                result.Add(new CapacitySite{Purpose=pad.Purpose,X=pad.X,Y=pad.Y,Size=pad.Size,TopLeftX=pad.TopLeftX,TopLeftY=pad.TopLeftY});
             return result;
         }
         HashSet<int> stockpileReserve=null;

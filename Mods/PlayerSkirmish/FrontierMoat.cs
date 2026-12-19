@@ -63,11 +63,12 @@ public sealed unsafe partial class Captain
         if(tile.default_height_layer>=130)return false;
         if(tile.structure_layer!=0 || TeamEnclosure.Wall(tile) || (tile.logic_layer&MoatFlag)!=0 ||
             tile.path_connection_layer<=0 || tile.town_oasis>0 || tile.town_iron>0 || tile.town_stone_value>0)return false;
-        // Never dig inside the castle interior, and allow zero-gap flush moats in each ring's exterior flush belt!
+        // Never dig inside the castle interior or over planned single-owner belt masonry (C1-C3/CRENAL=26/Towers),
+        // and allow zero-gap flush moats in each ring's exterior flush belt!
         if(InnerLayer!=null && InnerLayer.ContainsInterior(x,y,0))return false;
-        if(shared!=null && shared.Reserved(x,y) && !shared.IsFlushMoatBelt(x,y))return false;
+        if(shared!=null && (shared.IsWallBeltMasonry(x,y) || (shared.Reserved(x,y) && !shared.IsFlushMoatBelt(x,y))))return false;
         if(reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
-        if(previousPerimeters!=null && previousPerimeters.Any(p=>p.Reserved(x,y) && !p.IsFlushMoatBelt(x,y)))return false;
+        if(previousPerimeters!=null && previousPerimeters.Any(p=>p.IsWallBeltMasonry(x,y) || (p.Reserved(x,y) && !p.IsFlushMoatBelt(x,y))))return false;
         foreach(var site in masonry) {
             if(CastleTowerMapper(site.Mapper)) {
                 // Zero-gap flush moat: only exclude the tower's actual masonry footprint.
@@ -156,8 +157,11 @@ public sealed unsafe partial class Captain
         foreach(var outward in MoatDirections) {
             int ox=outward[0],oy=outward[1],wx=x-LayerMoatDistance*ox,wy=y-LayerMoatDistance*oy;
             if(ox!=0 && Math.Sign(wx-home.X-3)!=ox || oy!=0 && Math.Sign(wy-home.Y-3)!=oy)continue;
-            // Only anchor to the outermost masonry face (never overlap an exterior wall/crenellation course).
+            // Only anchor to the outermost masonry face (never overlap an exterior wall/crenellation course
+            // or dig ahead of an unbuilt planned single-owner belt course!).
             if(MoatStandingWall(wx+ox,wy+oy))continue;
+            if(shared!=null && shared.HasPlannedWallBelt && shared.IsWallBeltMasonry(wx+ox,wy+oy))continue;
+            if(previousPerimeters!=null && previousPerimeters.Any(p=>p.HasPlannedWallBelt && p.IsWallBeltMasonry(wx+ox,wy+oy)))continue;
             bool run=true;
             for(int d=-2;d<=2;d++)if(!MoatStandingWall(wx+d*Math.Abs(oy),wy+d*Math.Abs(ox))) {run=false;break;}
             if(run)return new MoatFrontage{X=x,Y=y,AlongX=Math.Abs(oy),AlongY=Math.Abs(ox),OutX=ox,OutY=oy};
