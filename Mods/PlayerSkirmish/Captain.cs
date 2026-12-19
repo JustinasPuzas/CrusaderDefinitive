@@ -481,7 +481,7 @@ public sealed unsafe partial class Captain
         if(peaceBoomP0) buildCastle=false;
         bool needsGranary=frontierName!=null && hadGranary && Count(counts,Granary)==0;
         bool optionalDefenseFunded = estateReady && LayerOptionalDefenseFunded(hud,own);
-        if(optionalDefenseFunded && !peaceBoomP0 && !needsGranary && !crowded && BuildFrontierResourcePerimeter(tick,hud,own,buildings))return;
+        if(optionalDefenseFunded && !peaceBoomP0 && !needsGranary && !crowded && BuildFrontierResourcePerimeter(tick,hud,own,buildings,observedAllEnemyUnits ?? observedEnemyTroops))return;
         if(!peaceBoomP0 && !needsGranary && !crowded && (NeedsLayerRepair(buildings) || buildCastle && (estateReady || peaceFortifyP1) || closeWorkforceThreat>=7) &&
             BuildCurtain(tick,hud,own,buildings,!estateReady && !peaceFortifyP1)) return;
         if(estateReady && !peaceBoomP0 && !needsGranary && !crowded && WidenFrontierWall(tick,hud,buildings))return;

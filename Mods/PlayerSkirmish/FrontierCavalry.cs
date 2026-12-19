@@ -36,7 +36,7 @@ public sealed unsafe partial class Captain
             !frontierColumn.Contains(unit.Serial) && !castleFlank.Contains(unit.Serial) && !castlePosting.Contains(unit.Serial) &&
             !towerWatch.Contains(unit.Serial) && !reliefParty.Contains(unit.Serial) && !reliefHomeGuard.Contains(unit.Serial) &&
             !GateApproachReserved(unit) && !FrontierSupportReserved(unit) && !ClearancePartyReserved(unit) && !batteryScreen.Contains(unit.Serial) &&
-            !resourcePatrol.Contains(unit.Serial);
+            (!resourcePatrol.Contains(unit.Serial) || IsPatrolRiderInMeleeBreakout(unit.Serial));
     }
 
     private bool RiderManeuverReserved(Soldier unit)
@@ -181,8 +181,10 @@ public sealed unsafe partial class Captain
             var serials=new HashSet<uint>(squad.Select(u=>u.Serial));
             surveyed.UnionWith(serials);
             int gap=squad.Min(u=>RiderGap(u.X,u.Y,local));
+            bool hasBreakout=squad.Any(u=>IsPatrolRiderInMeleeBreakout(u.Serial));
             bool contact=local.Any(f=>squad.Any(u=>f.Distance(u.X,u.Y)<=
-                (RiderMelee(f) ? f.Type==Knight || f.Type==CamelLancer || f.Type==BedouinHeavyCamel ? 14 : 10 : SupportFighter(f) ? 5 : 0)));
+                (RiderMelee(f) ? (hasBreakout ? TierAPatrolPolicy.MeleeBreakoutEnterDist-1 :
+                    f.Type==Knight || f.Type==CamelLancer || f.Type==BedouinHeavyCamel ? 14 : 10) : SupportFighter(f) ? 5 : 0)));
             double fire=local.Where(u=>RiderReach(u)>0 && u.Distance(lead.X,lead.Y)<RiderReach(u))
                 .Sum(u=>RiderHealth(u)*(u.Type==MountedBallista || u.Type==FireBallista ? 3 : 1));
             double strength=squad.Sum(u=>RiderHealth(u))+RiderCover(lead.X,lead.Y,friends,serials);

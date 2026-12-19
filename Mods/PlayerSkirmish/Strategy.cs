@@ -118,6 +118,7 @@ public sealed unsafe partial class Captain
     private void Maneuver(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings,E.PlayStateReturnData* hud)
     {
         ObserveRiders(tick,ours);
+        if(frontierName!=null && !peaceActive) RefreshTierAPatrolBreakouts(tick,ours,foes);
         var riderReserves=ours;
         if(frontierName!=null && !peaceActive && orderPhase==0 && drawing==null &&
             ProtectFrontierLord(tick,ours,foes,buildings))return;

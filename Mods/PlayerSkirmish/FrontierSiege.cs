@@ -577,8 +577,12 @@ public sealed unsafe partial class Captain
         // with shooters so a productive fletcher cannot starve melee protection.
         if(NeedHeavyMeleeScreen(guard,shooters,melee,false) && TryRecruitHeavyMeleeScreen(tick,hud,funds))return;
         // Train Copper's signature horse archers alongside crossbows once an initial
-        // shooter and keep-screen core is standing and funds/food permit.
-        if(WantCavalryHorseArcher(hud,fighters,shooters,melee,horses,funds) &&
+        // shooter and keep-screen core is standing and funds/food permit,
+        // letting active Tier A 1:1 patrol recruitment alternate Horse+Engineer cleanly.
+        bool tierAPatrolRecruiting=tierAPatrolActive && tick-lastTierAPatrolSurvey<=400 && frontierThreat<5 &&
+            (TierAPatrolRidersNeeded>0 || TierAPatrolEngineersNeeded>0) &&
+            TierAPatrolPolicy.CanFundTierAPatrol(Count(counts,MercenaryPost)>0,Count(counts,EngineersGuild)>0,hud->gold,hud->total_food);
+        if(!tierAPatrolRecruiting && WantCavalryHorseArcher(hud,fighters,shooters,melee,horses,funds) &&
             RecruitFrontierUnit(tick,hud,(Enums.eChimps)Horse))
             return;
         int towerGarrisonSlots=StandingTowerGarrisonSlots();
@@ -602,10 +606,28 @@ public sealed unsafe partial class Captain
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_BEDOUIN_HEALER);return;
         }
         int towerMounts=EffectiveFrontierCount(MountedBallista,tick)+EffectiveFrontierCount(Mangonel,tick);
-        int wantedTowerEngineers=Math.Min(6,towerMounts*2);
+        int wantedTowerEngineers=Math.Min(10,towerMounts*2);
         if(Count(counts,EngineersGuild)>0 && towerMounts>0 && EffectiveFrontierCount(Engineer,tick)<wantedTowerEngineers &&
             funds>=35 && (frontierHomeGuard.Count>=4 || frontierThreat>=5)) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER);return;
+        }
+        if(tierAPatrolRecruiting) {
+            if(TierAPatrolRidersNeeded>0 && TierAPatrolRidersNeeded>=TierAPatrolEngineersNeeded &&
+                funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN,hud)) {
+                if(RecruitFrontierUnit(tick,hud,(Enums.eChimps)Horse))
+                    TierAPatrolRidersNeeded--;
+                return;
+            }
+            if(TierAPatrolEngineersNeeded>0 && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ENGINEER,hud)) {
+                if(RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER))
+                    TierAPatrolEngineersNeeded--;
+                return;
+            }
+            if(TierAPatrolRidersNeeded>0 && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN,hud)) {
+                if(RecruitFrontierUnit(tick,hud,(Enums.eChimps)Horse))
+                    TierAPatrolRidersNeeded--;
+                return;
+            }
         }
         bool allowFieldSiegePrep=!IsDefensivePosture(posture) && !IsBoomPosture(posture);
         int wantedFieldEngineers=IsSiegeFocus(focus) ? 5 : IsAggressivePosture(posture) ? 4 : 3;
@@ -1466,13 +1488,15 @@ public sealed unsafe partial class Captain
                 .ThenBy(b=>b.site.Id).FirstOrDefault();
             if(hub!=null) {resourceAnchorX=hub.site.X;resourceAnchorY=hub.site.Y;resourceUndefended=hub.pressure;}
         }
-        if(resourceUndefended==0) {resourcePatrol.Clear();return false;}
+        if(resourceUndefended==0) {resourcePatrol.RemoveWhere(id=>!IsTierAPatrolRider(id));return false;}
+        if(tierAPatrolActive && patrolShieldByRider!=null && patrolShieldByRider.Count>0 && resourceUndefended<=patrolShieldByRider.Count*2)
+            return false;
         var forts=sites.Where(CastleOwnFort).ToList();
         var patrol=ours.Where(u=>(Ranged(u.Type)||u.Type==Pikeman) && !frontierColumn.Contains(u.Serial) &&
                 !frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !castlePosting.Contains(u.Serial) &&
                 !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) && !towerWatch.Contains(u.Serial) &&
                 !batteryScreen.Contains(u.Serial) && !FrontierSupportReserved(u) && !GateApproachReserved(u) && !ClearancePartyReserved(u) &&
-                !CastleOnTower(u,forts))
+                !IsTierAPatrolRider(u.Serial) && !CastleOnTower(u,forts))
             .OrderByDescending(u=>resourcePatrol.Contains(u.Serial)).ThenByDescending(u=>u.Type==Horse)
             .ThenBy(u=>u.Distance(resourceAnchorX,resourceAnchorY)).ThenBy(u=>u.Serial)
             .Take(Math.Min(ours.Count/3,Math.Min(40,Math.Max(10,resourceUndefended)))).ToList();
@@ -1481,14 +1505,14 @@ public sealed unsafe partial class Captain
         var fieldThreat=foes.Where(u=>(FieldSoldier(u)||Siege(u.Type)) && u.Distance(resourceAnchorX,resourceAnchorY)<35).ToList();
         if(homeReserve.Count<16 || CastleStrength(homeReserve)<CastleStrength(homeThreat)*1.25 ||
             CastleStrength(patrol)<CastleStrength(fieldThreat)*1.35) {
-            var returning=ours.Where(u=>resourcePatrol.Contains(u.Serial) && u.Distance(home.X,home.Y)>16).ToList();
-            resourcePatrol.Clear();
+            var returning=ours.Where(u=>resourcePatrol.Contains(u.Serial) && !IsTierAPatrolRider(u.Serial) && u.Distance(home.X,home.Y)>16).ToList();
+            resourcePatrol.RemoveWhere(id=>!IsTierAPatrolRider(id));
             if(returning.Count>=3 && tick>=nextOutpostGuard) {
                 Order(tick,"Recall resource defense",returning,home.X+3,home.Y+3,new int[0]);nextOutpostGuard=tick+1200;return true;
             }
             return false;
         }
-        resourcePatrol.Clear();resourcePatrol.UnionWith(patrol.Select(u=>u.Serial));
+        resourcePatrol.RemoveWhere(id=>!IsTierAPatrolRider(id));resourcePatrol.UnionWith(patrol.Select(u=>u.Serial));
         if(patrol.Count<4 || tick<nextOutpostGuard)return false;
         var threat=foes.Where(u=>(FieldSoldier(u)||Siege(u.Type)) && u.Distance(resourceAnchorX,resourceAnchorY)<35)
             .OrderByDescending(u=>Siege(u.Type)).ThenBy(u=>u.Distance(resourceAnchorX,resourceAnchorY)).FirstOrDefault();
@@ -2150,10 +2174,14 @@ public sealed unsafe partial class Captain
                 }
             }
         }
-        if(danger)resourcePatrol.Clear();
+        if(danger) {
+            if(FrontierLordEndangered(foes) || frontierThreat>=12) ReleaseTierAPatrol(tick,"keep under severe assault");
+            resourcePatrol.RemoveWhere(id=>!IsTierAPatrolRider(id));
+        }
         else if(ProtectEconomicSites(tick,ours,foes,sites)) return true;
         if(resourcePatrol.Count>0)field.RemoveAll(u=>resourcePatrol.Contains(u.Serial));
         if(!danger && RunFrontierShields(tick,ours,foes,sites,hud))return true;
+        if(resourcePatrol.Count>0)field.RemoveAll(u=>resourcePatrol.Contains(u.Serial));
         if(!danger && OperateBattery(tick,ours,foes,sites,hud))return true;
         if(ProtectOwnBattery(tick,ours,foes))return true;
         if(batteryScreen.Count>0)field.RemoveAll(u=>batteryScreen.Contains(u.Serial));

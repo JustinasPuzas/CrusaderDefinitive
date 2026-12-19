@@ -14,15 +14,43 @@ public sealed unsafe partial class Captain
     private int resourceVerifiedCount;
     private bool resourceClosed;
     private string resourceSurveyStatus;
+    private OutpostRecipeStatus resourceOutpostStatus;
+    private bool resourceOutpostFallback;
+    private bool resourceOutpostManned;
+    private int resourceOutpostLastBill;
+    internal OutpostRecipeStatus ResourceOutpostStatus {get {return resourceOutpostStatus;}}
 
     private static bool FrontierResourceBuilding(Building b)
-    {return b.Type==IronMine || b.Type==Quarry || b.Type==WheatFarm || b.Type==Orchard;}
+    {return b.Type==IronMine || b.Type==Quarry || b.Type==WheatFarm || b.Type==Orchard || b.Type==DairyFarm || b.Type==HopsFarm;}
 
     private bool FrontierResourceReserved(int x,int y)
     {return resourcePerimeter!=null && (resourcePerimeter.Reserved(x,y) || resourceRoads.Contains(x*800+y));}
 
+    private static int ResourceSiteStoneCost(int mapper)
+    {
+        if(mapper==WallMapper || mapper==CrenelMapper)return 1;
+        if(mapper==StairMapper)return 6;
+        if(mapper==LookoutTowerMapper)return 10;
+        if(mapper==SquareTowerMapper)return 35;
+        if(mapper==RoundTowerMapper)return 40;
+        if(mapper==LargeGateNorthSouthMapper || mapper==LargeGateEastWestMapper)return 20;
+        return 10;
+    }
+
     private int FrontierResourceStoneDemand
-    {get {return resourceCurtain==null ? 0 : resourceCurtain.Where(s=>!s.Confirmed && s.Tries<5).Sum(s=>s.Mapper==WallMapper?1:s.Mapper==StairMapper?6:10);}}
+    {
+        get {
+            if(resourceCurtain==null)return 0;
+            int walls=0, fixedStone=0;
+            for(int i=0;i<resourceCurtain.Count;i++) {
+                var s=resourceCurtain[i];
+                if(s.Confirmed || s.Tries>=5)continue;
+                if(s.Mapper==WallMapper || s.Mapper==CrenelMapper) walls++;
+                else fixedStone+=ResourceSiteStoneCost(s.Mapper);
+            }
+            return TeamEnclosure.HalfStoneCost(walls)+fixedStone;
+        }
+    }
 
     private int ResourceArmyCashReserve(E.PlayStateReturnData* hud)
     {
@@ -34,14 +62,11 @@ public sealed unsafe partial class Captain
 
     private bool ResourceDistrictAffordable(TeamEnclosure plan,E.PlayStateReturnData* hud,List<Building> own,bool supplied)
     {
-        if(hud->gold<2200 || hud->total_food<65 || hud->resources[GoodWood]<20 || hud->resources[GoodStone]<40)return false;
-        if(supplied || hud->resources[GoodStone]>=100)return true;
-        if(!own.Any(b=>b.Type==Market) || hud->trade_buy_costs[GoodStone]<=0)return false;
-        var gates=plan.Sites.Where(s=>IsStoneGateMapper(s.Mapper)).ToList();
-        int bill=35+plan.Sites.Sum(s=>s.Mapper==WallMapper ?
-            !s.TowerAccess && gates.Any(g=>SupportDistance(s.X,s.Y,g.X,g.Y)<=3) ? 0 : 1 : s.Mapper==StairMapper?6:10);
-        int purchases=(Math.Max(0,bill-hud->resources[GoodStone])+4)/5;
-        return (long)hud->gold-ResourceArmyCashReserve(hud)>=(long)purchases*hud->trade_buy_costs[GoodStone];
+        if(plan==null || hud==null)return false;
+        int bill=plan.OutpostInfo!=null && plan.OutpostInfo.StoneBill>0
+            ? plan.OutpostInfo.StoneBill
+            : TeamEnclosure.ComputeOutpostStoneBill(plan.Sites);
+        return TeamEnclosure.CanAffordTierBOutpost(true,hud->gold,hud->total_food,hud->resources[GoodStone],bill,true);
     }
 
     private void ResourceSurveyResult(int tick,string status)
@@ -51,10 +76,56 @@ public sealed unsafe partial class Captain
         Log(tick,"Resource perimeter survey: "+status+".");
     }
 
-    // The full team curtain may be waiting on distant terrain. A paid firing post,
-    // usable stairs, gate and anchored cover are also a defensible home position.
+    private bool IsBuildingProtectedByRings(Building b,List<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+    {
+        if(b==null)return false;
+        var rings=MoatAllRings();
+        for(int i=0;i<rings.Count;i++) {
+            var r=rings[i];
+            if(r!=null && r.ContainsInterior(b.X,b.Y,0))return true;
+        }
+        return false;
+    }
+
+    private List<List<Building>> FindExposedRemoteResourceClusters(List<Building> own,List<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+    {
+        var result=new List<List<Building>>();
+        if(home==null || own==null || own.Count==0)return result;
+        var remote=own.Where(b=>FrontierResourceBuilding(b) &&
+                SupportDistance(b.X,b.Y,home.X,home.Y)>=TeamEnclosure.OutpostMinClusterDist &&
+                SupportDistance(b.X,b.Y,home.X,home.Y)<=TeamEnclosure.OutpostMaxClusterDist &&
+                !IsBuildingProtectedByRings(b,buildings,read))
+            .OrderBy(b=>b.Id).ToList();
+        if(remote.Count==0)return result;
+
+        var seenKeys=new HashSet<string>();
+        var rankedSeeds=remote
+            .OrderByDescending(seed=>remote.Where(r=>SupportDistance(seed.X,seed.Y,r.X,r.Y)<=22)
+                .Sum(r=>(r.Type==IronMine || r.Type==Quarry) ? 4 : 1))
+            .ThenBy(seed=>SupportDistance(seed.X,seed.Y,home.X,home.Y))
+            .ThenBy(seed=>seed.Id).ToList();
+        foreach(var seed in rankedSeeds) {
+            var cluster=remote.Where(r=>SupportDistance(seed.X,seed.Y,r.X,r.Y)<=22).OrderBy(r=>r.Id).ToList();
+            if(cluster.Count<2 && !(cluster.Count==1 && (cluster[0].Type==IronMine || cluster[0].Type==Quarry)))continue;
+            string key=String.Join(",",cluster.Select(b=>b.Id));
+            if(seenKeys.Add(key)) result.Add(cluster);
+        }
+        return result;
+    }
+
+    private bool IsRing1SealedForOutpost(List<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+    {
+        var r1=InnerLayer;
+        if(r1==null)return false;
+        var reader=read ?? resourceTerrain ?? layerTerrain ?? Terrain;
+        return r1.LayerSealed(buildings,reader) || r1.IsClosed(buildings,reader);
+    }
+
+    // The full team curtain may be waiting on distant terrain. A sealed Ring 1
+    // (or paid firing post with stairs, gate and anchored cover) satisfies home readiness.
     private bool ResourceHomeReady(int tick,List<Building> buildings)
     {
+        if(IsRing1SealedForOutpost(buildings,resourceTerrain))return true;
         string layerReason;
         if(frontierName!=null && !InnerLayerReady(buildings,out layerReason))return false;
         bool ready=shared!=null && shared.IsClosed(buildings,resourceTerrain);
@@ -76,6 +147,120 @@ public sealed unsafe partial class Captain
         return tick-resourceHomeStable>=2400;
     }
 
+    private bool IsRemoteClusterContestedByClearance(int tick,List<Building> cluster,int cx,int cy,
+        List<Soldier> foes,bool mutateClearance=true)
+    {
+        if(peaceActive)return false;
+        var activeFoes=foes ?? observedAllEnemyUnits ?? observedEnemyTroops;
+        if(mutateClearance) {
+            bool contested=IsBuildSiteContestedByClearance(tick,cx,cy,SquareTowerMapper,SquareTower,activeFoes);
+            if(cluster!=null) {
+                for(int i=0;i<cluster.Count;i++) {
+                    var b=cluster[i];
+                    if(IsBuildSiteContestedByClearance(tick,b.X,b.Y,WallMapper,0,activeFoes)) contested=true;
+                }
+            }
+            return contested;
+        }
+        // Read-only query (used by Tier A to check whether Tier B is currently blocked by Clearance FSM).
+        if(ClearanceHasEnemy(cx,cy,SquareTowerMapper,SquareTower,0,false,false,true,activeFoes))return true;
+        if(clearanceSectors!=null) {
+            ClearanceSector sec;
+            if(clearanceSectors.TryGetValue(ClearancePolicy.SectorKey(cx,cy),out sec) &&
+                sec.Active && sec.State!=ClearanceState.Clear)
+                return true;
+        }
+        if(cluster!=null) {
+            for(int i=0;i<cluster.Count;i++) {
+                var b=cluster[i];
+                if(ClearanceHasEnemy(b.X,b.Y,WallMapper,0,0,false,false,true,activeFoes))return true;
+                if(clearanceSectors!=null) {
+                    ClearanceSector bsec;
+                    if(clearanceSectors.TryGetValue(ClearancePolicy.SectorKey(b.X,b.Y),out bsec) &&
+                        bsec.Active && bsec.State!=ClearanceState.Clear)
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private bool IsResourceOutpostTower(Building tower)
+    {
+        if(resourcePerimeter==null || resourcePerimeter.Sites==null || tower==null ||
+            tower.Owner!=seat || !TeamEnclosure.Tower(tower.Type))
+            return false;
+        return resourcePerimeter.Sites.Any(s=>CastleTowerMapper(s.Mapper) &&
+            SupportDistance(s.X,s.Y,tower.X,tower.Y)<=4);
+    }
+
+    // Tier B graduation predicate: once the fortified outpost stands (haul gates + closed curtain +
+    // >=4 Lookouts + 1 Square with climbable stairs), its Square Tower Ballista is mounted & manned,
+    // and its towers are manned by ARCHER/ARAB_BOW/XBOWMAN, release the Tier A patrol back to main army!
+    private bool IsTierBOutpostStandingAndManned(List<Building> buildings,List<Soldier> ours,Func<int,int,E.LogicDebugInfo> read=null)
+    {
+        if(resourcePerimeter==null || resourcePerimeter.Sites==null || buildings==null || ours==null) {
+            resourceOutpostManned=false;
+            return false;
+        }
+        var reader=read ?? resourceTerrain ?? castleTerrain ?? layerTerrain ?? Terrain;
+        if(!resourcePerimeter.IsClosed(buildings,reader)) {
+            resourceOutpostManned=false;
+            return false;
+        }
+        var plannedLookouts=resourcePerimeter.Sites.Where(s=>s.Mapper==LookoutTowerMapper).ToList();
+        var plannedSquares=resourcePerimeter.Sites.Where(s=>s.Mapper==SquareTowerMapper).ToList();
+        if(plannedLookouts.Count<TeamEnclosure.OutpostMinLookouts || plannedSquares.Count<TeamEnclosure.OutpostTargetSquares) {
+            resourceOutpostManned=false;
+            return false;
+        }
+        var standingLookouts=new List<Building>();
+        foreach(var pl in plannedLookouts) {
+            var b=buildings.FirstOrDefault(t=>t.Owner==seat && t.Type==LookoutTower &&
+                SupportDistance(t.X,t.Y,pl.X,pl.Y)<=4 && CastleHasStairs(t));
+            if(b!=null && !standingLookouts.Any(x=>x.Id==b.Id)) standingLookouts.Add(b);
+        }
+        var standingSquares=new List<Building>();
+        foreach(var ps in plannedSquares) {
+            var b=buildings.FirstOrDefault(t=>t.Owner==seat && t.Type==SquareTower &&
+                SupportDistance(t.X,t.Y,ps.X,ps.Y)<=4 && CastleHasStairs(t));
+            if(b!=null && !standingSquares.Any(x=>x.Id==b.Id)) standingSquares.Add(b);
+        }
+        if(standingLookouts.Count<TeamEnclosure.OutpostMinLookouts || standingSquares.Count<TeamEnclosure.OutpostTargetSquares) {
+            resourceOutpostManned=false;
+            return false;
+        }
+        // Verify Square Tower Ballista is mounted and manned (2 engineers on/at ballista or recorded in mannedMounts).
+        bool ballistaManned=false;
+        foreach(var sq in standingSquares) {
+            var mount=ours.FirstOrDefault(u=>u.Owner==seat && u.Type==MountedBallista &&
+                (reader(u.X,u.Y).structure_layer==sq.Id || SupportDistance(u.X,u.Y,sq.X+3,sq.Y+3)<=3));
+            if(mount!=null && ((mannedMounts!=null && mannedMounts.Contains(mount.Serial)) || CountEngineersAtBallista(ours,mount)>=2)) {
+                ballistaManned=true;
+                break;
+            }
+        }
+        if(!ballistaManned) {
+            resourceOutpostManned=false;
+            return false;
+        }
+        // Verify outpost tower roofs are manned with ARCHER/ARAB_BOW/XBOWMAN.
+        int totalRanged=0;
+        var allOutpostTowers=standingLookouts.Concat(standingSquares).ToList();
+        foreach(var tw in allOutpostTowers) {
+            int onRoof=ours.Count(u=>u.Owner==seat && IsTowerGarrisonShooter(u) &&
+                (reader(u.X,u.Y).structure_layer==tw.Id || SupportDistance(u.X,u.Y,tw.X+1,tw.Y+1)<=2 && u.Elevation>0));
+            if(onRoof<1) {
+                resourceOutpostManned=false;
+                return false;
+            }
+            totalRanged+=onRoof;
+        }
+        int minGarrison=standingLookouts.Count*2+standingSquares.Count*4;
+        resourceOutpostManned=totalRanged>=minGarrison;
+        return resourceOutpostManned;
+    }
+
     private bool ResourceProtected(int x,int y)
     {
         return FrontierMoatGroundReserved(x,y) || previousPerimeters.Any(p=>p.Reserved(x,y)) || shared!=null && shared.Reserved(x,y) ||
@@ -84,149 +269,135 @@ public sealed unsafe partial class Captain
             frontierEarlyPost!=null && frontierEarlyPost.Any(s=>SupportDistance(x,y,s.X,s.Y)<=3);
     }
 
+    private HashSet<int> CollectResourceOutpostForbidTiles(List<Building> buildings)
+    {
+        var forbid=new HashSet<int>();
+        int w=GameWorld.NativeWidth;
+        if(frontierMoat!=null) {
+            foreach(var patch in frontierMoat) {
+                if(patch.Completed || patch.Attempts>=4 || patch.MarkAttempts>=4)continue;
+                for(int dx=-3;dx<=3;dx++)for(int dy=-3;dy<=3;dy++)
+                    if(GameWorld.ContainsCoordinate(patch.X+dx,patch.Y+dy))
+                        forbid.Add((patch.X+dx)*w+(patch.Y+dy));
+            }
+        }
+        var lushFarms=ActiveLushFarmReserve(resourceTerrain,buildings);
+        if(lushFarms!=null) forbid.UnionWith(lushFarms);
+        if(curtain!=null) {
+            foreach(var s in curtain)
+                for(int dx=-3;dx<=3;dx++)for(int dy=-3;dy<=3;dy++)
+                    if(GameWorld.ContainsCoordinate(s.X+dx,s.Y+dy))
+                        forbid.Add((s.X+dx)*w+(s.Y+dy));
+        }
+        if(frontierEarlyPost!=null) {
+            foreach(var s in frontierEarlyPost)
+                for(int dx=-3;dx<=3;dx++)for(int dy=-3;dy<=3;dy++)
+                    if(GameWorld.ContainsCoordinate(s.X+dx,s.Y+dy))
+                        forbid.Add((s.X+dx)*w+(s.Y+dy));
+        }
+        return forbid;
+    }
+
     // A private resource district never changes shared wall ownership or stage.
-    // Its survey anchor is geometry only; it is not a new keep or a team member.
-    private TeamEnclosure PlanResourceDistrict(List<Building> cluster,List<Building> buildings,out HashSet<int> roads)
+    // Phase 5 Tier B Fortified Resource Outpost: haul gates + 4-5 +2 Lookouts (110) +
+    // 1 Square Tower (113, artillery=true) + verified stairs, or ConstrainedFallback -> Tier A!
+    private TeamEnclosure PlanResourceDistrict(List<Building> cluster,List<Building> buildings,
+        out TeamEnclosure.OutpostBlueprintInfo outpostInfo,out HashSet<int> roads)
     {
-        var read=resourceTerrain;var tiles=new Dictionary<int,E.LogicDebugInfo>();
-        resourceTerrain=(x,y)=>{
-            int key=x*800+y;E.LogicDebugInfo tile;
-            if(!GameWorld.ContainsCoordinate(x,y))return new E.LogicDebugInfo();
-            if(!tiles.TryGetValue(key,out tile)) {tile=read(x,y);tiles.Add(key,tile);}
-            return tile;
-        };
-        try {
-            foreach(bool workerGates in new[]{true,false})
-            foreach(int margin in new[]{10,14,18})foreach(int dx in new[]{0,-8,8})foreach(int dy in new[]{0,-8,8}) {
-                var plan=PlanResourceDistrictAt(cluster,buildings,dx,dy,margin,workerGates,out roads);
-                if(plan!=null)return plan;
-            }
-            roads=new HashSet<int>();return null;
-        } finally {resourceTerrain=read;}
+        int effectiveMapSize=mapMax>mapMin ? mapMax-mapMin : 800;
+        var extraForbid=CollectResourceOutpostForbidTiles(buildings);
+        var rings=MoatAllRings();
+        if(reservedOuter!=null && !rings.Contains(reservedOuter)) rings.Add(reservedOuter);
+        return TeamEnclosure.PlanResourceOutpost(home,cluster,enemy,buildings,resourceTerrain,
+            rings,out outpostInfo,out roads,extraForbid,CastleScratch,effectiveMapSize);
     }
 
-    private TeamEnclosure PlanResourceDistrictAt(List<Building> cluster,List<Building> buildings,int shiftX,int shiftY,int margin,bool workerGates,out HashSet<int> roads)
-    {
-        roads=new HashSet<int>();
-        int x=(cluster.Min(b=>b.X)+cluster.Max(b=>b.X))/2+shiftX,y=(cluster.Min(b=>b.Y)+cluster.Max(b=>b.Y))/2+shiftY;
-        int radius=cluster.Max(b=>SupportDistance(x,y,b.X,b.Y))+margin;
-        if(radius>32 || SupportDistance(x,y,home.X,home.Y)<radius+16)return null;
-        var anchor=new Building{Id=-1,Owner=seat,Type=home.Type,X=x,Y=y};
-        var plan=TeamEnclosure.Outer(new List<Building>{anchor},home,buildings,resourceTerrain,null,radius,false,workerGates);
-        if(plan==null || plan.Sites.Count>360)return null;
-        // Keep workers' crop/mining footprint well inside the paid contour. Using
-        // paid-site bounds is conservative when an entire side is natural terrain.
-        int left=plan.Sites.Min(s=>s.X),right=plan.Sites.Max(s=>s.X),top=plan.Sites.Min(s=>s.Y),bottom=plan.Sites.Max(s=>s.Y);
-        if(cluster.Any(b=>b.X-7<=left || b.X+7>=right || b.Y-7<=top || b.Y+7>=bottom))return null;
-        if(buildings.Any(b=>b.Owner!=seat && b.X>=left-7 && b.X<=right+7 && b.Y>=top-7 && b.Y<=bottom+7))return null;
-        foreach(var site in plan.Sites) {
-            int footprint=site.Mapper==WallMapper?1:3;
-            for(int dx=-footprint;dx<=footprint;dx++)for(int dy=-footprint;dy<=footprint;dy++)
-                if(ResourceProtected(site.X+dx,site.Y+dy))return null;
-        }
-        var gates=plan.Sites.Where(s=>IsStoneGateMapper(s.Mapper)).ToList();
-        if(workerGates && gates.Count<2)return null;
-        foreach(var gate in gates) {
-            int nx,ny;plan.GateDirection(gate,out nx,out ny);
-            if(!ResourcePaths(plan,cluster,buildings,gate.X-nx*5,gate.Y-ny*5,left,right,top,bottom,true,roads))return null;
-            if(!ResourcePaths(plan,new List<Building>{home},buildings,gate.X+nx*8,gate.Y+ny*8,
-                Math.Max(1,Math.Min(left,home.X)-18),Math.Min(798,Math.Max(right,home.X)+18),
-                Math.Max(1,Math.Min(top,home.Y)-18),Math.Min(798,Math.Max(bottom,home.Y)+18),false,roads))return null;
-        }
-        return plan;
-    }
-
-    private bool ResourcePaths(TeamEnclosure plan,List<Building> destinations,List<Building> buildings,
-        int startX,int startY,int left,int right,int top,int bottom,bool inside,HashSet<int> roads)
-    {
-        // An outside route must reach home independently, without slipping back
-        // through another district gate that could close under siege.
-        var blocked=new HashSet<int>(plan.Sites.Where(s=>s.Mapper==WallMapper && !s.TowerAccess)
-            .Select(s=>s.X*800+s.Y));
-        if(!inside)foreach(var gate in plan.Sites.Where(s=>IsStoneGateMapper(s.Mapper)))
-            for(int dx=-3;dx<=3;dx++)for(int dy=-3;dy<=3;dy++)blocked.Add((gate.X+dx)*800+gate.Y+dy);
-        foreach(var site in plan.Sites.Where(s=>CastleTowerMapper(s.Mapper)))
-            for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++)blocked.Add((site.X+dx)*800+site.Y+dy);
-        var forts=new HashSet<int>(buildings.Where(b=>b.Owner==seat || frontierBuilders!=null && frontierBuilders.Contains(b.Owner))
-            .Where(b=>TeamEnclosure.Gate(b.Type) || IsKeep(b.Type)).Select(b=>b.Id));
-        Func<int,int,bool> pass=(x,y)=>{
-            if(x<=left || x>=right || y<=top || y>=bottom || !GameWorld.ContainsCoordinate(x,y) || blocked.Contains(x*800+y))return false;
-            var tile=resourceTerrain(x,y);
-            return tile.path_connection_layer>0 && !TeamEnclosure.Wall(tile) && (tile.logic_layer&MoatFlag)==0 &&
-                (tile.structure_layer==0 || forts.Contains(tile.structure_layer));
-        };
-        if(!pass(startX,startY))return false;
-        int start=startX*800+startY;
-        var previous=new Dictionary<int,int>{{start,-1}};var queue=new Queue<int>();queue.Enqueue(start);
-        var remaining=new List<Building>(destinations);
-        while(queue.Count>0 && previous.Count<=45000) {
-            int cell=queue.Dequeue(),x=cell/800,y=cell%800;
-            foreach(var destination in remaining.Where(b=>SupportDistance(x,y,b.X,b.Y)<=7).ToArray()) {
-                remaining.Remove(destination);
-                for(int point=cell;point!=-1;point=previous[point])
-                    for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++)
-                        roads.Add((point/800+dx)*800+point%800+dy);
-            }
-            if(remaining.Count==0)return true;
-            foreach(int offset in new[]{-800,800,-1,1}) {
-                int next=cell+offset;
-                if(!previous.ContainsKey(next) && pass(next/800,next%800)) {previous[next]=cell;queue.Enqueue(next);}
-            }
-        }
-        return false;
-    }
-
-    private void SurveyResourcePerimeter(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings)
+    private void SurveyResourcePerimeter(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings,List<Soldier> foes=null)
     {
         if(tick<nextResourceSurvey)return;
         nextResourceSurvey=tick+1800;
-        bool supply=own.Count(b=>b.Type==Quarry)>=3 && own.Count(b=>b.Type==OxTether)>=6;
-        if(resourcePerimeter!=null || !ResourceHomeReady(tick,buildings) || tick<18000)return;
-        bool market=own.Any(b=>b.Type==Market) && hud->trade_buy_costs[GoodStone]>0;
-        if(hud->gold<2200 || hud->total_food<65 || hud->resources[GoodStone]<40 || hud->resources[GoodWood]<20 ||
-            !supply && hud->resources[GoodStone]<100 && !market) {
-            ResourceSurveyResult(tick,"waiting for operating reserves or a funded stone supply");return;
-        }
-        var resources=own.Where(FrontierResourceBuilding).Where(b=>SupportDistance(b.X,b.Y,home.X,home.Y)<=85 &&
-            SupportDistance(b.X,b.Y,home.X,home.Y)>=30).OrderBy(b=>b.Id).ToList();
-        var surveyed=new HashSet<string>();int attempts=0;bool eligible=false,feasible=false;
-        foreach(var seed in resources.OrderByDescending(b=>resources.Count(r=>SupportDistance(b.X,b.Y,r.X,r.Y)<=22)).ThenBy(b=>b.Id)) {
-            var cluster=resources.Where(b=>SupportDistance(b.X,b.Y,seed.X,seed.Y)<=22).ToList();
-            if(cluster.Count<3 && !(cluster.Count>=2 && cluster.All(b=>b.Type==IronMine || b.Type==Quarry)))continue;
-            if(!surveyed.Add(String.Join(",",cluster.Select(b=>b.Id))))continue;
-            if(attempts++>=4)break;
-            // Already protected resources do not justify another ring. A gate can
-            // connect the district to a standing inner wall, but cannot replace it.
-            if(shared!=null && shared.IsClosed(buildings,resourceTerrain) && cluster.All(b=>
-                b.X>shared.Sites.Min(s=>s.X) && b.X<shared.Sites.Max(s=>s.X) &&
-                b.Y>shared.Sites.Min(s=>s.Y) && b.Y<shared.Sites.Max(s=>s.Y)))continue;
-            eligible=true;
-            HashSet<int> roads;
-            var plan=PlanResourceDistrict(cluster,buildings,out roads);
-            if(plan==null)continue;
-            feasible=true;
-            if(!ResourceDistrictAffordable(plan,hud,own,supply))continue;
-            resourcePerimeter=plan;resourceCurtain=plan.WorkFor(seat,new[]{seat}).Select(LocalSite).ToList();
-            resourceRoads.UnionWith(roads);resourceLastProgress=tick;
-            Log(tick,"Resource perimeter: surveyed gated district for "+cluster.Count+" farms/mines with verified worker access.");
+        if(resourcePerimeter!=null || hud==null)return;
+        if(!IsRing1SealedForOutpost(buildings,resourceTerrain)) {
+            ResourceSurveyResult(tick,"waiting for Ring 1 seal before planning Tier B outpost");
             return;
         }
-        ResourceSurveyResult(tick,!eligible ? "no exposed eligible resource cluster" : !feasible ?
-            "no safe contour and worker route for the exposed clusters" : "waiting to fund the full district while preserving the army reserve");
+        var clusters=FindExposedRemoteResourceClusters(own,buildings,resourceTerrain);
+        int attempts=0;
+        bool eligible=false, contested=false, sawFallback=false, unaffordable=false;
+        TeamEnclosure.OutpostBlueprintInfo fallbackInfo=null;
+        foreach(var cluster in clusters) {
+            if(cluster.Count<3 && !(cluster.Count>=2 && cluster.Any(b=>b.Type==IronMine || b.Type==Quarry)))continue;
+            if(attempts++>=4)break;
+            eligible=true;
+            int cx=(cluster.Min(b=>b.X)+cluster.Max(b=>b.X))/2;
+            int cy=(cluster.Min(b=>b.Y)+cluster.Max(b=>b.Y))/2;
+            if(IsRemoteClusterContestedByClearance(tick,cluster,cx,cy,foes,true)) {
+                contested=true;
+                continue;
+            }
+            TeamEnclosure.OutpostBlueprintInfo info;
+            HashSet<int> roads;
+            var plan=PlanResourceDistrict(cluster,buildings,out info,out roads);
+            if(plan==null || info==null || info.Status!=OutpostRecipeStatus.FullRecipe) {
+                sawFallback=true;
+                if(fallbackInfo==null || (info!=null && info.LookoutCount>fallbackInfo.LookoutCount))
+                    fallbackInfo=info;
+                continue;
+            }
+            resourceOutpostLastBill=info.StoneBill;
+            if(!TeamEnclosure.CanAffordTierBOutpost(true,hud->gold,hud->total_food,hud->resources[GoodStone],info.StoneBill,true)) {
+                unaffordable=true;
+                continue;
+            }
+            resourcePerimeter=plan;
+            resourceCurtain=plan.WorkFor(seat,new[]{seat}).Select(LocalSite).ToList();
+            resourceRoads.UnionWith(roads);
+            resourceLastProgress=tick;
+            resourceOutpostStatus=OutpostRecipeStatus.FullRecipe;
+            resourceOutpostFallback=false;
+            resourceOutpostManned=false;
+            Log(tick,"Resource perimeter Tier B: surveyed fortified outpost for "+cluster.Count+" remote sites ("+info.Reason+").");
+            return;
+        }
+        if(sawFallback && !unaffordable && !contested) {
+            resourceOutpostStatus=OutpostRecipeStatus.ConstrainedFallback;
+            resourceOutpostFallback=true;
+            ResourceSurveyResult(tick,fallbackInfo!=null && !String.IsNullOrEmpty(fallbackInfo.Reason)
+                ? fallbackInfo.Reason
+                : "ConstrainedFallback: <4 Lookout sites fit; retaining Tier A patrol");
+            return;
+        }
+        if(contested) {
+            ResourceSurveyResult(tick,"remote cluster contested; waiting for Phase 1 Clearance FSM");
+            return;
+        }
+        if(unaffordable) {
+            resourceOutpostFallback=false;
+            ResourceSurveyResult(tick,"waiting for Tier B reserves (gold>=2200, food>=65, stone>=bill+40); Tier A patrol covers cluster");
+            return;
+        }
+        resourceOutpostFallback=false;
+        resourceOutpostStatus=OutpostRecipeStatus.None;
+        ResourceSurveyResult(tick,!eligible ? "no exposed eligible resource cluster" : "no feasible Tier B outpost contour");
     }
 
-    private bool BuildFrontierResourcePerimeter(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings)
+    private bool BuildFrontierResourcePerimeter(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings,List<Soldier> foes=null)
     {
         if(frontierName==null || home==null || drawing!=null || IsPeaceEcoBoom(hud))return false;
         if(threatCount>=6 || frontierThreat>=4 || castleDefenseStarted!=0) {resourceHomeStable=0;return false;}
-        SurveyResourcePerimeter(tick,hud,own,buildings);
+        var activeFoes=foes ?? observedAllEnemyUnits ?? observedEnemyTroops;
+        SurveyResourcePerimeter(tick,hud,own,buildings,activeFoes);
         if(resourcePerimeter==null || tick<nextResourceBuild || tick%60!=0 || hud->gold<1000 || hud->total_food<40)return false;
         nextResourceBuild=tick+180;
         bool closed=resourcePerimeter.IsClosed(buildings,resourceTerrain);
-        if(closed && !resourceClosed)Log(tick,"Resource perimeter: physical gated district complete; worker roads retained.");
+        if(closed && !resourceClosed)Log(tick,"Resource perimeter: physical Tier B fortified outpost complete; worker haul roads retained.");
         resourceClosed=closed;
         int verified=0;
-        foreach(var site in resourceCurtain.OrderBy(s=>IsStoneGateMapper(s.Mapper)?0:s.Mapper==WallMapper && !s.TowerAccess?1:2)) {
+        // Build order: haul gates (0) -> priority +2 towers (Square 113 then Lookouts 110) (1) -> verified stairs (2) -> curtain walls (3).
+        foreach(var site in resourceCurtain
+            .OrderBy(s=>IsStoneGateMapper(s.Mapper) ? 0 : s.Mapper==SquareTowerMapper ? 1 : s.Mapper==LookoutTowerMapper ? 2 :
+                (s.TowerAccess || s.Mapper==StairMapper) ? 3 : 4)
+            .ThenBy(s=>s.X).ThenBy(s=>s.Y)) {
             var tile=resourceTerrain(site.X,site.Y);
             bool wall=site.Mapper==WallMapper;
             bool exists=wall ? TeamEnclosure.NaturalBarrier(tile) || TeamEnclosure.Wall(tile) && tile.wall_owner_layer+1==seat ||
@@ -236,14 +407,17 @@ public sealed unsafe partial class Captain
             site.Confirmed=exists;
             if(exists) {verified++;continue;}
             if(site.Next>tick || site.Tries>=5 || tile.path_connection_layer<=0 || tile.structure_layer!=0 || TeamEnclosure.Wall(tile))continue;
-            // All planned exits must actually stand before walls can narrow traffic.
+            // All planned haul gates must actually stand before walls/towers narrow worker traffic.
             if(!IsStoneGateMapper(site.Mapper) && resourceCurtain.Any(s=>IsStoneGateMapper(s.Mapper) && !s.Confirmed))continue;
             if(site.Mapper==StairMapper || site.TowerAccess) {
                 if(!own.Any(b=>TeamEnclosure.Tower(b.Type) && SupportDistance(b.X,b.Y,site.X,site.Y)<=10))continue;
             }
-            int cost=wall?1:site.Mapper==StairMapper?6:10;
-            if(hud->resources[GoodStone]<cost+35)continue;
-            LogEstateOrder(tick,hud,"resource perimeter",site.Mapper,site.X,site.Y,"assigned work district site");
+            // Phase 1 Clearance FSM check before every outpost build order (avoid wasted tries / false bypasses).
+            if(IsBuildSiteContestedByClearance(tick,site.X,site.Y,site.Mapper,0,activeFoes))continue;
+            int cost=ResourceSiteStoneCost(site.Mapper);
+            int margin=(IsStoneGateMapper(site.Mapper) || CastleTowerMapper(site.Mapper)) ? 10 : 5;
+            if(hud->resources[GoodStone]<cost+margin)continue;
+            LogEstateOrder(tick,hud,"resource perimeter",site.Mapper,site.X,site.Y,"assigned Tier B outpost site");
             if(wall || site.Mapper==StairMapper) {
                 playerOrders.BeginMapTool((Enums.eMappers)site.Mapper);
                 drawing=site;drawPhase=0;MouseX=site.X;MouseY=site.Y;
