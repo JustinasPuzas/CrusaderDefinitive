@@ -68,6 +68,7 @@ public sealed unsafe partial class Captain
         CheckTierBOutpostBlueprintFullRecipeAndConstrainedFallback();
         CheckTierAToTierBGraduationClearanceGatingAndRelease();
         CheckTowerBatteryCrewCap120AndOutpostArchersToXbowsManning();
+        CheckLiveManeuverBreakoutAndTierBGraduationRelease();
     }
 
     private static void RequireP5(bool ok, string reason)
@@ -252,6 +253,14 @@ public sealed unsafe partial class Captain
         set("towerWatch", new HashSet<uint>());
         set("castleFlank", new HashSet<uint>());
         set("castlePosting", new HashSet<uint>());
+        set("castleApproach", new Dictionary<uint, int>());
+        set("castleRejectedPosts", new Dictionary<int, int>());
+        set("supportCounts", new Dictionary<int, int>());
+        set("eliminated", new Dictionary<int, int>());
+        set("charging", new HashSet<uint>());
+        set("expeditionMembers", new HashSet<uint>());
+        set("orderSerials", new Dictionary<int, uint>());
+        set("startDistances", new Dictionary<uint, int>());
         set("gateCompany", new HashSet<uint>());
         set("raidTroops", new HashSet<uint>());
         set("raidScreen", new HashSet<uint>());
@@ -275,6 +284,13 @@ public sealed unsafe partial class Captain
         set("crewedAt", new Dictionary<uint, int>());
         set("crewBusyUntil", new Dictionary<uint, int>());
         set("assignedSiegeCrew", new Dictionary<uint, uint>());
+        set("mobileBatteryLeg", new Dictionary<uint, int>());
+        set("mobileBatteryProgress", new Dictionary<uint, int[]>());
+        set("mobileBatteryRoute", new Dictionary<uint, List<int[]>>());
+        set("stalledBatteryTargets", new Dictionary<int, int>());
+        set("siegeFireReview", new Dictionary<uint, int>());
+        set("staffedSiegePieces", new HashSet<uint>());
+        set("trackedEnemyForts", new Dictionary<int, int[]>());
         set("assignedTowerCrew", new Dictionary<uint, uint>());
         set("mannedMounts", new HashSet<uint>());
         set("observedMounts", new HashSet<uint>());
@@ -1060,5 +1076,280 @@ public sealed unsafe partial class Captain
         bool upgradedXbow = cap.LayerStaff(30400, rotationTroops, new List<Soldier>(), new List<Building> { keep, outpostLk });
         RequireP5(upgradedXbow && cap.orderName == "Castle layer upgrade" && cap.orderX == outpostLk.X + 1 && cap.orderY == outpostLk.Y + 1,
             "LayerStaff must rotate outpost tower garrison ARCHER -> XBOWMAN (got " + cap.orderName + ")");
+    }
+
+    // =========================================================================
+    // 6. End-to-End Live Maneuver() Regression Checks:
+    //    (6A) MeleeBreakout: Riders() kites on tick 0, pair preserved while
+    //         RiderManeuverReserved strips rider on tick 1, shield pulls 12-16,
+    //         retreating non-patrol cavalry NOT hijacked, and > 20 re-binds cleanly.
+    //    (6B) Tier B Graduation Release through live Maneuver() when Strategy.cs:136
+    //         strips all outpost roof shooters from ours.
+    //    (6C) Build order TowerAccess landing wall strictly before StairMapper on
+    //         east/south outpost towers (stair.X < landing.X), and TeamRelief
+    //         never hijacking resourcePatrol Tier A riders.
+    // =========================================================================
+    private static void CheckLiveManeuverBreakoutAndTierBGraduationRelease()
+    {
+        // --- 6A: Live Maneuver() MeleeBreakout preservation, shield pull & re-bind ---
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => { E.LogicDebugInfo v; return tiles.TryGetValue(P5Key(x, y), out v) ? v : P5Open(); };
+        var keep = new Building { Id = 1, Owner = 1, Type = 41, X = 200, Y = 200 };
+        var enemyKeep = new Building { Id = 2, Owner = 2, Type = 41, X = 540, Y = 200 };
+        var mine1 = new Building { Id = 61, Owner = 1, Type = IronMine, X = 290, Y = 198 };
+        var mine2 = new Building { Id = 62, Owner = 1, Type = Quarry, X = 295, Y = 203 };
+        var merc = new Building { Id = 63, Owner = 1, Type = MercenaryPost, X = 190, Y = 200 };
+        var engGuild = new Building { Id = 64, Owner = 1, Type = EngineersGuild, X = 190, Y = 210 };
+        PaintP5Building(tiles, keep, 7);
+        PaintP5Building(tiles, mine1, 4);
+        PaintP5Building(tiles, mine2, 6);
+
+        var buildings = new List<Building> { keep, enemyKeep, mine1, mine2, merc, engGuild };
+        var sealedR1 = CreateP5BoxRing(1, keep, 178, 224, 178, 224, 224, 200, GateEastWestMapper, tiles, buildings, sealedRing: true);
+
+        Phase5OrderSink sink;
+        var cap = CreatePhase5Captain("The Copper Rider", keep, enemyKeep, read, out sink);
+        cap.shared = sealedR1;
+        cap.ringStage = 1;
+        cap.enemyLord = new Soldier { Id = 990, Serial = 9900, Owner = 2, Type = LordChimp, X = 543, Y = 203, Health = 4000, MaxHealth = 4000 };
+        cap.counts[MercenaryPost] = 1;
+        cap.counts[EngineersGuild] = 1;
+        var hud = MakePhase5Hud(gold: 900, food: 50, stone: 30);
+
+        // Pair 1 at remote cluster approach + an unpaired retreating non-patrol rider & spare crewed shield.
+        var rider1 = new Soldier { Id = 101, Serial = 11001, Owner = 1, Type = Horse, X = 269, Y = 200, Health = 1000, MaxHealth = 1000 };
+        var shield1 = new Soldier { Id = 201, Serial = 12001, Owner = 1, Type = PortableShield, X = 270, Y = 200, Health = 1000, MaxHealth = 1000 };
+        var eng1 = new Soldier { Id = 301, Serial = 13001, Owner = 1, Type = Engineer, X = 270, Y = 200, Health = 1000, MaxHealth = 1000 };
+        var nonPatrolRider = new Soldier { Id = 102, Serial = 11002, Owner = 1, Type = Horse, X = 240, Y = 215, Health = 1000, MaxHealth = 1000 };
+        var spareShield = new Soldier { Id = 202, Serial = 12002, Owner = 1, Type = PortableShield, X = 241, Y = 215, Health = 1000, MaxHealth = 1000 };
+        var spareEng = new Soldier { Id = 302, Serial = 13002, Owner = 1, Type = Engineer, X = 241, Y = 215, Health = 1000, MaxHealth = 1000 };
+
+        // Reserve nonPatrolRider with an active retreat RiderMove BEFORE pairing so Reconcile must not hijack it!
+        cap.riderMoves.Add(new RiderMove {
+            X = 225, Y = 215, Started = 5200, LastProgress = 5200, Retreat = true,
+            Starts = new Dictionary<uint, int> { { nonPatrolRider.Serial, 15 } },
+            Bests = new Dictionary<uint, int> { { nonPatrolRider.Serial, 15 } }
+        });
+        cap.riderReady[nonPatrolRider.Serial] = 5600;
+
+        // First Establish Pair 1 via live Maneuver() with ranged foe <= 34 (no melee yet).
+        var enemyArcher = new Soldier { Id = 501, Serial = 15001, Owner = 2, Type = Archer, X = 300, Y = 200, Health = 1000, MaxHealth = 1000 };
+        var troops = new List<Soldier> { rider1, shield1, eng1, nonPatrolRider, spareShield, spareEng };
+        cap.activeOrder = null;
+        cap.Maneuver(5250, troops, new List<Soldier> { enemyArcher }, buildings, &hud);
+        RequireP5(cap.PatrolShieldByRider.Count == 1 && cap.PatrolShieldByRider[rider1.Serial] == shield1.Serial &&
+            cap.PatrolRiderByShield[shield1.Serial] == rider1.Serial,
+            "Live Maneuver() must pair rider1 <-> shield1 1:1");
+        RequireP5(!cap.PatrolShieldByRider.ContainsKey(nonPatrolRider.Serial),
+            "Live Maneuver() must NOT hijack a retreating RiderManeuverReserved non-patrol rider into a new Tier A pair");
+
+        // Now enemy swordsman closes to dist 11 (< 14) -> MeleeBreakout!
+        var enemySword = new Soldier { Id = 502, Serial = 15002, Owner = 2, Type = Swordsman, X = shield1.X + 11, Y = shield1.Y, Health = 1000, MaxHealth = 1000 };
+        var meleeFoes = new List<Soldier> { enemyArcher, enemySword };
+        cap.PatrolPairs[rider1.Serial].NextShieldOrderTick = 0;
+        cap.activeOrder = null;
+
+        // Tick 0: RefreshTierAPatrolBreakouts enters MeleeBreakout, Strategy.cs:128 emergency Riders() fires Mounted retreat & returns early.
+        cap.Maneuver(5300, troops, meleeFoes, buildings, &hud);
+        RequireP5(cap.orderName == "Mounted retreat" && cap.orderSerials.ContainsValue(rider1.Serial),
+            "Live Maneuver() tick 0 on melee < 14 must dispatch Mounted retreat via emergency Riders() (got " + cap.orderName + ")");
+        RequireP5(cap.RiderManeuverReserved(rider1) && cap.IsPatrolRiderInMeleeBreakout(rider1.Serial) &&
+            cap.PatrolPairs[rider1.Serial].State == PatrolPairState.MeleeBreakout,
+            "Rider1 must be RiderManeuverReserved and in MeleeBreakout after tick 0");
+
+        // Tick 1 (next orderPhase == 0 tick while RiderManeuverReserved(rider1) == true and Strategy.cs:130 strips rider1 from ours!):
+        // Pair MUST remain intact, rider1 stays in resourcePatrol, and shield1 MUST receive its 12-16 tile breakout pull!
+        cap.activeOrder = null;
+        cap.Maneuver(5320, troops, meleeFoes, buildings, &hud);
+        RequireP5(cap.PatrolShieldByRider.ContainsKey(rider1.Serial) && cap.PatrolShieldByRider[rider1.Serial] == shield1.Serial &&
+            cap.PatrolRiderByShield[shield1.Serial] == rider1.Serial && cap.resourcePatrol.Contains(rider1.Serial),
+            "Live Maneuver() tick 1 while RiderManeuverReserved(rider1)==true must preserve 1:1 pair and resourcePatrol membership");
+        RequireP5(!cap.PatrolShieldByRider.ContainsKey(nonPatrolRider.Serial),
+            "Retreating non-patrol cavalry must still never be hijacked into a new Tier A pair");
+        RequireP5(cap.orderName == "Patrol shield breakout pull" && cap.orderSerials.ContainsValue(shield1.Serial),
+            "Live Maneuver() tick 1 must issue 12-16 tile breakout pull for paired shield (got " + cap.orderName + ")");
+        int livePullDist = TierAPatrolPolicy.Chebyshev(shield1.X, shield1.Y, cap.orderX, cap.orderY);
+        RequireP5(livePullDist >= TierAPatrolPolicy.BreakoutShieldPullMin && livePullDist <= TierAPatrolPolicy.BreakoutShieldPullMax &&
+            TierAPatrolPolicy.Chebyshev(cap.orderX, cap.orderY, enemySword.X, enemySword.Y) >
+            TierAPatrolPolicy.Chebyshev(shield1.X, shield1.Y, enemySword.X, enemySword.Y),
+            "Live Maneuver() shield breakout pull must retreat 12-16 tiles away from melee (got dist=" + livePullDist + ")");
+
+        // Move shield1 to its pulled spot and rider1 partway along its retreat (still > 3 tiles from retreat target
+        // so RiderManeuverReserved stays active until MeleeBreakout exits!); enemySword backs to dist 26 (> 20)
+        // while enemyArcher stays within ranged <= 34 -> clean re-bind into AnchorSkirmish!
+        shield1.X = cap.orderX; shield1.Y = cap.orderY; eng1.X = cap.orderX; eng1.Y = cap.orderY;
+        rider1.X = shield1.X + 2; rider1.Y = shield1.Y;
+        enemyArcher.X = shield1.X + 28;
+        enemySword.X = shield1.X + 26;
+        cap.PatrolPairs[rider1.Serial].NextShieldOrderTick = 0;
+        cap.PatrolPairs[rider1.Serial].NextRiderOrderTick = 0;
+        cap.activeOrder = null;
+        cap.Maneuver(5450, troops, meleeFoes, buildings, &hud);
+        RequireP5(cap.PatrolShieldByRider[rider1.Serial] == shield1.Serial &&
+            cap.PatrolPairs[rider1.Serial].State == PatrolPairState.AnchorSkirmish &&
+            !cap.IsPatrolRiderInMeleeBreakout(rider1.Serial) && !cap.RiderManeuverReserved(rider1),
+            "Live Maneuver() when melee > 20 must cleanly re-bind pair into AnchorSkirmish and clear stale RiderMove");
+
+        // --- 6C (Part 1): TeamRelief must NOT hijack resourcePatrol Tier A riders when ally genuinely needs relief ---
+        var allyKeep = new Building { Id = 77, Owner = 3, Type = 41, X = 120, Y = 200 };
+        var reliefBuildings = new List<Building>(buildings) { allyKeep };
+        cap.alliedLords.Add(3);
+        cap.allyDefenses[3] = new AllyDefenses { Helping = true };
+        var reliefHud = hud;
+        reliefHud.lord_alive[0] = 1;
+        reliefHud.lord_alive[2] = 1;
+        reliefHud.teams[0] = 1;
+        reliefHud.teams[2] = 1;
+        var reliefFoes = new List<Soldier>();
+        for (int i = 0; i < 8; i++)
+            reliefFoes.Add(new Soldier { Id = 700 + i, Serial = (uint)(17000 + i), Owner = 2, Type = Swordsman, X = 130 + i, Y = 200, Health = 1000, MaxHealth = 1000 });
+        var reliefTroops = new List<Soldier>(troops);
+        for (int i = 0; i < 14; i++)
+            reliefTroops.Add(new Soldier { Id = 750 + i, Serial = (uint)(17500 + i), Owner = 1, Type = Swordsman, X = 205, Y = 195 + (i % 6), Health = 1000, MaxHealth = 1000 });
+        cap.activeOrder = null;
+        cap.Maneuver(5800, reliefTroops, reliefFoes, reliefBuildings, &reliefHud);
+        RequireP5(cap.reliefHomeGuard.Count > 0 && cap.reliefParty.Count > 0,
+            "Test setup sanity: TeamRelief must genuinely activate and populate reliefHomeGuard + reliefParty");
+        RequireP5(!cap.reliefParty.Contains(rider1.Serial) && !cap.reliefHomeGuard.Contains(rider1.Serial) &&
+            cap.PatrolShieldByRider.ContainsKey(rider1.Serial),
+            "Live Maneuver() TeamRelief must never hijack resourcePatrol Tier A riders into reliefParty/reliefHomeGuard");
+        cap.alliedLords.Clear();
+        cap.allyDefenses.Clear();
+        cap.reliefParty.Clear();
+        cap.reliefHomeGuard.Clear();
+
+        // --- 6B: Live Maneuver() Tier B Graduation -> Tier A Release (with Strategy.cs:136 stripping roof shooters!) ---
+        var gTiles = new Dictionary<int, E.LogicDebugInfo>();
+        Func<int, int, E.LogicDebugInfo> gRead = (x, y) => { E.LogicDebugInfo v; return gTiles.TryGetValue(P5Key(x, y), out v) ? v : P5Open(); };
+        var gKeep = new Building { Id = 1, Owner = 1, Type = 41, X = 200, Y = 200 };
+        var gEnemyKeep = new Building { Id = 2, Owner = 2, Type = 41, X = 540, Y = 200 };
+        var gMine1 = new Building { Id = 81, Owner = 1, Type = IronMine, X = 290, Y = 198 };
+        var gMine2 = new Building { Id = 82, Owner = 1, Type = Quarry, X = 295, Y = 203 };
+        var gMerc = new Building { Id = 83, Owner = 1, Type = MercenaryPost, X = 190, Y = 200 };
+        var gEngGuild = new Building { Id = 84, Owner = 1, Type = EngineersGuild, X = 190, Y = 210 };
+        PaintP5Building(gTiles, gKeep, 7);
+        PaintP5Building(gTiles, gMine1, 4);
+        PaintP5Building(gTiles, gMine2, 6);
+        var gBuildings = new List<Building> { gKeep, gEnemyKeep, gMine1, gMine2, gMerc, gEngGuild };
+        var gSealedR1 = CreateP5BoxRing(1, gKeep, 178, 224, 178, 224, 224, 200, GateEastWestMapper, gTiles, gBuildings, sealedRing: true);
+
+        Phase5OrderSink gSink;
+        var gCap = CreatePhase5Captain("The Copper Rider", gKeep, gEnemyKeep, gRead, out gSink);
+        gCap.shared = gSealedR1;
+        gCap.ringStage = 1;
+        gCap.enemyLord = new Soldier { Id = 991, Serial = 9901, Owner = 2, Type = LordChimp, X = 543, Y = 203, Health = 4000, MaxHealth = 4000 };
+        gCap.counts[MercenaryPost] = 1;
+        gCap.counts[EngineersGuild] = 1;
+        var gOwn = new List<Building> { gKeep, gMine1, gMine2, gMerc, gEngGuild };
+        var richHud = MakePhase5Hud(gold: 2600, food: 80, stone: 350);
+
+        gCap.SurveyResourcePerimeter(20000, &richHud, gOwn, gBuildings, new List<Soldier>());
+        RequireP5(gCap.resourcePerimeter != null && gCap.ResourceOutpostStatus == OutpostRecipeStatus.FullRecipe,
+            "Tier B live-Maneuver graduation test must survey FullRecipe outpost");
+
+        // Establish 4 active Tier A pairs via live Maneuver() while outpost is still unbuilt.
+        var gTroops = new List<Soldier>();
+        for (int i = 0; i < 4; i++)
+        {
+            gTroops.Add(new Soldier { Id = 2100 + i, Serial = (uint)(21000 + i), Owner = 1, Type = Horse, X = 260, Y = 195 + i * 3, Health = 1000, MaxHealth = 1000 });
+            gTroops.Add(new Soldier { Id = 2200 + i, Serial = (uint)(22000 + i), Owner = 1, Type = PortableShield, X = 261, Y = 195 + i * 3, Health = 1000, MaxHealth = 1000 });
+            gTroops.Add(new Soldier { Id = 2300 + i, Serial = (uint)(23000 + i), Owner = 1, Type = Engineer, X = 261, Y = 195 + i * 3, Health = 1000, MaxHealth = 1000 });
+        }
+        gCap.activeOrder = null;
+        gCap.Maneuver(20100, gTroops, new List<Soldier>(), gBuildings, &richHud);
+        RequireP5(gCap.PatrolShieldByRider.Count == 4 && gCap.tierAPatrolActive,
+            "Live Maneuver() must establish 4 active Tier A pairs while Tier B outpost builds");
+
+        // --- 6C (Part 2): Build order must rank TowerAccess landing wall BEFORE StairMapper even when stair.X < landing.X ---
+        // Temporarily mark haul gates standing and verify east-facing tower (stair.X < landing.X) builds TowerAccess first.
+        var ordTiles = new Dictionary<int, E.LogicDebugInfo>();
+        Func<int, int, E.LogicDebugInfo> ordRead = (x, y) => { E.LogicDebugInfo v; return ordTiles.TryGetValue(P5Key(x, y), out v) ? v : P5Open(); };
+        var ordKeep = new Building { Id = 1, Owner = 1, Type = 41, X = 200, Y = 200 };
+        var ordGate = new Building { Id = 91, Owner = 1, Type = InnerGate, X = 278, Y = 198 };
+        var ordTower = new Building { Id = 92, Owner = 1, Type = LookoutTower, X = 311, Y = 199 };
+        PaintP5Building(ordTiles, ordKeep, 7);
+        PaintP5Gate(ordTiles, ordGate, true);
+        PaintP5Building(ordTiles, ordTower, 3, elevated: true);
+        Phase5OrderSink ordSink;
+        var ordCap = CreatePhase5Captain("The Copper Rider", ordKeep, gEnemyKeep, ordRead, out ordSink);
+        ordCap.resourcePerimeter = gCap.resourcePerimeter;
+        ordCap.resourceCurtain = new List<Site> {
+            new Site { X = 280, Y = 200, Mapper = GateEastWestMapper, Confirmed = true },
+            new Site { X = 312, Y = 200, Mapper = LookoutTowerMapper, Confirmed = true },
+            new Site { X = 304, Y = 200, EndX = 309, EndY = 200, Mapper = StairMapper }, // stair.X (304) < landing.X (310)!
+            new Site { X = 310, Y = 200, Mapper = WallMapper, TowerAccess = true }
+        };
+        var ordOwn = new List<Building> { ordKeep, ordGate, ordTower };
+        ordCap.nextResourceBuild = 0;
+        bool builtAccess = ordCap.BuildFrontierResourcePerimeter(20160, &richHud, ordOwn, new List<Building>(ordOwn) { gEnemyKeep }, new List<Soldier>());
+        RequireP5(builtAccess && ordCap.drawing != null && ordCap.drawing.Mapper == WallMapper && ordCap.drawing.TowerAccess,
+            "Outpost build order must place TowerAccess landing wall strictly before StairMapper even when stair.X < landing.X");
+
+        // Now complete Tier B outpost physically + mount & crew Ballista + man all roofs with Archers.
+        int gNextBldId = 600;
+        var gOutpostTowers = new List<Building>();
+        Building gOutpostSquare = null;
+        foreach (var s in gCap.resourcePerimeter.Sites)
+        {
+            if (s.Mapper == WallMapper)
+                gTiles[P5Key(s.X, s.Y)] = P5Wall(1);
+            else if (s.Mapper == StairMapper)
+            {
+                int sdx = Math.Sign(s.EndX - s.X), sdy = Math.Sign(s.EndY - s.Y);
+                for (int step = 0; step <= 5; step++)
+                    gTiles[P5Key(s.X + step * sdx, s.Y + step * sdy)] = P5Stair(1);
+            }
+            else if (IsStoneGateMapper(s.Mapper))
+            {
+                var g = new Building { Id = gNextBldId++, Owner = 1, Type = InnerGate, X = s.X - 2, Y = s.Y - 2 };
+                gBuildings.Add(g);
+                PaintP5Gate(gTiles, g, s.Mapper == GateEastWestMapper);
+            }
+            else if (s.Mapper == LookoutTowerMapper)
+            {
+                var lk = new Building { Id = gNextBldId++, Owner = 1, Type = LookoutTower, X = s.X - 1, Y = s.Y - 1 };
+                gBuildings.Add(lk);
+                PaintP5Building(gTiles, lk, 3, elevated: true);
+                gOutpostTowers.Add(lk);
+            }
+            else if (s.Mapper == SquareTowerMapper)
+            {
+                var sq = new Building { Id = gNextBldId++, Owner = 1, Type = SquareTower, X = s.X - 3, Y = s.Y - 3 };
+                gBuildings.Add(sq);
+                PaintP5Building(gTiles, sq, 6, elevated: true);
+                gOutpostTowers.Add(sq);
+                gOutpostSquare = sq;
+            }
+        }
+        var gBal = new Soldier { Id = 2400, Serial = 24000, Owner = 1, Type = MountedBallista, X = gOutpostSquare.X + 3, Y = gOutpostSquare.Y + 3, Health = 1000, MaxHealth = 1000, Elevation = 90 };
+        gTroops.Add(gBal);
+        gTroops.Add(new Soldier { Id = 2401, Serial = 24001, Owner = 1, Type = Engineer, X = gOutpostSquare.X + 3, Y = gOutpostSquare.Y + 3, Health = 1000, MaxHealth = 1000, Elevation = 90 });
+        gTroops.Add(new Soldier { Id = 2402, Serial = 24002, Owner = 1, Type = Engineer, X = gOutpostSquare.X + 3, Y = gOutpostSquare.Y + 3, Health = 1000, MaxHealth = 1000, Elevation = 90 });
+        var roofShooters = new List<Soldier>();
+        int gGarrId = 2500;
+        foreach (var tw in gOutpostTowers)
+        {
+            int count = tw.Type == SquareTower ? 4 : 2;
+            for (int k = 0; k < count; k++)
+            {
+                var shooter = new Soldier { Id = gGarrId, Serial = (uint)(25000 + gGarrId++), Owner = 1, Type = Archer, X = tw.X + 1, Y = tw.Y + 1, Health = 1000, MaxHealth = 1000, Elevation = 90 };
+                gTroops.Add(shooter);
+                roofShooters.Add(shooter);
+            }
+        }
+        // Confirm Strategy.cs:136 genuinely strips every single outpost roof shooter from ours in live Maneuver()!
+        var firingTowers = gBuildings.Where(b => b.Owner == gCap.seat && TeamEnclosure.Tower(b.Type)).ToList();
+        RequireP5(roofShooters.All(u => CastleShooter(u) && gCap.CastleOnTower(u, firingTowers)),
+            "Test setup sanity: every outpost roof shooter must match Strategy.cs:136 roof-strip predicate");
+
+        // Call live Maneuver() — Tier A patrol MUST graduate and release all 4 pairs back to main army!
+        gCap.activeOrder = null;
+        gCap.Maneuver(21500, gTroops, new List<Soldier>(), gBuildings, &richHud);
+        RequireP5(gCap.resourceOutpostManned && !gCap.tierAPatrolActive &&
+            gCap.PatrolShieldByRider.Count == 0 && gCap.PatrolRiderByShield.Count == 0 && gCap.resourcePatrol.Count == 0,
+            "Live Maneuver() must release Tier A patrol back to main army once Tier B outpost is standing & manned (even after Strategy.cs:136 strips roof shooters)");
+        for (int i = 0; i < 4; i++)
+            RequireP5(gCap.RiderAvailable(gTroops[i * 3]),
+                "Released Tier A horse archer #" + i + " must immediately return to RiderAvailable/main army");
     }
 }

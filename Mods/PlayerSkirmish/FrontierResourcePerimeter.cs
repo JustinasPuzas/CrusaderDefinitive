@@ -393,10 +393,10 @@ public sealed unsafe partial class Captain
         if(closed && !resourceClosed)Log(tick,"Resource perimeter: physical Tier B fortified outpost complete; worker haul roads retained.");
         resourceClosed=closed;
         int verified=0;
-        // Build order: haul gates (0) -> priority +2 towers (Square 113 then Lookouts 110) (1) -> verified stairs (2) -> curtain walls (3).
+        // Build order: haul gates (0) -> priority +2 towers (Square 113 then Lookouts 110) (1-2) -> tower-access landing walls (3) -> verified stairs (4) -> curtain walls (5).
         foreach(var site in resourceCurtain
             .OrderBy(s=>IsStoneGateMapper(s.Mapper) ? 0 : s.Mapper==SquareTowerMapper ? 1 : s.Mapper==LookoutTowerMapper ? 2 :
-                (s.TowerAccess || s.Mapper==StairMapper) ? 3 : 4)
+                s.TowerAccess ? 3 : s.Mapper==StairMapper ? 4 : 5)
             .ThenBy(s=>s.X).ThenBy(s=>s.Y)) {
             var tile=resourceTerrain(site.X,site.Y);
             bool wall=site.Mapper==WallMapper;

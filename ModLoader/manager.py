@@ -96,7 +96,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "e583fd295ee1dcd1655ca0c22154d26b934124d030b85c9f409e91ebcadcdcee",  # 8572b8ae-r2: Castle Planning Phase 3 (2A Allied Union R2+R3, standing Stage 2 divider preservation, follower solo fallback, wide-gate guards) release
         "57b923c5af3b714f6eaa6bc8ec124a2a04013a8d1ba5c0167595cc4da0e3dd11",  # 3ac5e3a2 fixes: breach ground path & 2100t stall watchdog, 0-gold C2/C3/CRENAL & PlanRing3/BypassCurtain, sector Clearance, terraced Barracks, MP-Two Falls S1 estate, wartime PosFear & Fletcher scaling release
         "8da97ae2d1206954b829a7b6d3bd8e63f6bc75d619ecb34385dda48d067c3d89",  # 62f675fe: Castle Planning Phase 4 (1A+5A) Adaptive Lush >=35% 240-tile farm reserve, atomic 3x3 zero-gap flush moats across 3 rings, dry R1 crossings, DRAWBRIDGE=105 & SetDrawbridgeRaised(1008) release
-        "fd65bdc699b048e3db61e8f99393d21e09789020fa6d6685f38c0d268171235c",  # 101bdb9f: Castle Planning Phase 5 (4A) Tier A 1:1 Horse+Shield paced patrol (4 pairs, cap 6, 4-state FSM) graduating to Tier B fortified resource outpost (4-5 Lookouts + 1 Square/Ballista + haul gates, TowerBattery 120 cap) release
+        "5b078fe58b71dd2e20b38c50f49993abf82f825b9dbf3a7db02a798494eb2804",  # 101bdb9f: Castle Planning Phase 5 (4A) Tier A 1:1 Horse+Shield paced patrol (4 pairs, cap 6, 4-state FSM) graduating to Tier B fortified resource outpost (4-5 Lookouts + 1 Square/Ballista + haul gates, TowerBattery 120 cap) release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -132,7 +132,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "52f2bdde960273e71e4a0e3b28d6b52102e49208f6f3f941f97bf0d4207c834c",  # 8572b8ae-r2: Castle Planning Phase 3 (2A Allied Union R2+R3, standing Stage 2 divider preservation, follower solo fallback, wide-gate guards) release
         "3f2caaf79a9bc7c285097842919530a6f730bdd73cb29a230e1370582f6bf212",  # 3ac5e3a2 fixes: breach ground path & 2100t stall watchdog, 0-gold C2/C3/CRENAL & PlanRing3/BypassCurtain, sector Clearance, terraced Barracks, MP-Two Falls S1 estate, wartime PosFear & Fletcher scaling release
         "f19dfe6bd2a421522dc5310ac4c1446c7af7865fc5152a89f4b455ee5649ed30",  # 62f675fe: Castle Planning Phase 4 (1A+5A) Adaptive Lush >=35% 240-tile farm reserve, atomic 3x3 zero-gap flush moats across 3 rings, dry R1 crossings, DRAWBRIDGE=105 & SetDrawbridgeRaised(1008) release
-        "276d771a4e4fde27263f5ba0f04d802bdc793dd28aa913b9db1f48d9dcb82cd5",  # 101bdb9f: Castle Planning Phase 5 (4A) Tier A 1:1 Horse+Shield paced patrol (4 pairs, cap 6, 4-state FSM) graduating to Tier B fortified resource outpost (4-5 Lookouts + 1 Square/Ballista + haul gates, TowerBattery 120 cap) release
+        "ef34693d367197e4e845b40893da5c5b5d77820851f5de01d798476c2ad3fbe7",  # 101bdb9f: Castle Planning Phase 5 (4A) Tier A 1:1 Horse+Shield paced patrol (4 pairs, cap 6, 4-state FSM) graduating to Tier B fortified resource outpost (4-5 Lookouts + 1 Square/Ballista + haul gates, TowerBattery 120 cap) release
     }),
 }
 

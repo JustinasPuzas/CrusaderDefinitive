@@ -416,11 +416,7 @@ namespace Crusader.Game
             int fixedStone = 0;
             foreach (var s in sites)
             {
-                if (s.Mapper == 25)
-                {
-                    if (!s.TowerAccess) wallCount++;
-                    else wallCount++;
-                }
+                if (s.Mapper == 25) wallCount++;
                 else if (s.Mapper == CrenelMapper) wallCount++;
                 else if (s.Mapper == 27) fixedStone += 6;
                 else if (s.Mapper == 110) fixedStone += 10;

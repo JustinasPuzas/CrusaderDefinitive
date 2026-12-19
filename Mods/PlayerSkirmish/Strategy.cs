@@ -136,7 +136,7 @@ public sealed unsafe partial class Captain
             ours=ours.Where(u=>!castleFlank.Contains(u.Serial) && !castlePosting.Contains(u.Serial) && !(CastleShooter(u) && CastleOnTower(u,firingTowers))).ToList();
         }
         var keeps = AlliedKeeps(buildings,hud);
-        var mobile=frontierName==null ? ours : ours.Where(u=>!frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !GateApproachReserved(u) && !ClearancePartyReserved(u)).ToList();
+        var mobile=frontierName==null ? ours : ours.Where(u=>!frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !GateApproachReserved(u) && !ClearancePartyReserved(u) && !resourcePatrol.Contains(u.Serial)).ToList();
         if(TeamRelief(tick,mobile,foes,keeps)) return;
         if(reliefParty.Count>0) ours=ours.Where(u=>!reliefParty.Contains(u.Serial)).ToList();
         if(reliefHomeGuard.Count>0) ours=ours.Where(u=>!reliefHomeGuard.Contains(u.Serial)).ToList();
@@ -152,7 +152,7 @@ public sealed unsafe partial class Captain
             ours=ours.Where(u=>!GateApproachReserved(u)).ToList();
             if(RunFrontierSupport(tick,ours,foes,buildings,hud,frontierMarching)) return;
             ours=ours.Where(u=>!FrontierSupportReserved(u)).ToList();
-            if(RunFrontierSiege(tick,ours,foes,buildings,hud)) return;
+            if(RunFrontierSiege(tick,ours,foes,buildings,hud,riderReserves)) return;
             if(deferBallistaCrew && RunTowerBattery(tick,riderReserves,foes,buildings,hud,true)) return;
             Riders(tick,ours,foes,riderReserves);
             return;

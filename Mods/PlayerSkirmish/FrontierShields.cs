@@ -150,14 +150,27 @@ public sealed unsafe partial class Captain
             pendingShieldBuilder=0;
     }
 
+    private void ClearPatrolRiderMove(uint riderSerial)
+    {
+        if(riderMoves==null)return;
+        for(int i=riderMoves.Count-1;i>=0;i--) {
+            var move=riderMoves[i];
+            if(move.Starts!=null && move.Starts.Remove(riderSerial)) {
+                if(move.Bests!=null) move.Bests.Remove(riderSerial);
+                if(move.Starts.Count==0) riderMoves.RemoveAt(i);
+            }
+        }
+    }
+
     // Maintain strict 1:1 bijection patrolShieldByRider <-> patrolRiderByShield (Owner Decision 4A: 4 pairs, cap 6).
-    private void ReconcileTierAPatrolPairs(int tick,List<Soldier> ours,List<Soldier> shields,int targetPairs,int anchorX,int anchorY)
+    private void ReconcileTierAPatrolPairs(int tick,List<Soldier> ours,List<Soldier> fullOurs,List<Soldier> shields,int targetPairs,int anchorX,int anchorY)
     {
         var byRider=PatrolShieldByRider;
         var byShield=PatrolRiderByShield;
         var pairs=PatrolPairs;
         var breakouts=PatrolBreakoutRiders;
-        var liveHorses=ours.Where(IsPatrolRiderEligible).ToDictionary(u=>u.Serial);
+        // Preserve already-paired riders from fullOurs while RiderManeuverReserved is active during MeleeBreakout.
+        var liveHorses=(fullOurs ?? ours).Where(IsPatrolRiderEligible).ToDictionary(u=>u.Serial);
         var crewedShields=shields.Where(s=>shieldOperators.ContainsKey(s.Serial)).ToDictionary(s=>s.Serial);
 
         // 1. Prune dead, uncrewed, or reassigned members while preserving strict bijection.
@@ -193,7 +206,9 @@ public sealed unsafe partial class Captain
         }
 
         // 3. Pair unpaired eligible ARAB_HORSEMAN with unpaired crewed PORTABLE_SHIELD 1:1.
-        var freeRiders=liveHorses.Values.Where(u=>!byRider.ContainsKey(u.Serial)).OrderBy(u=>u.Serial).ToList();
+        // Require !RiderManeuverReserved for newly paired riders so retreating non-patrol cavalry are never hijacked.
+        var freeRiders=ours.Where(u=>IsPatrolRiderEligible(u) && !byRider.ContainsKey(u.Serial) && !RiderManeuverReserved(u))
+            .OrderBy(u=>u.Serial).ToList();
         var freeShields=crewedShields.Values.Where(s=>!byShield.ContainsKey(s.Serial) &&
             (!frontierMarching || !movingShields.Contains(s.Serial))).OrderBy(s=>s.Serial).ToList();
         while(byRider.Count<cappedTarget && freeRiders.Count>0 && freeShields.Count>0) {
@@ -289,8 +304,10 @@ public sealed unsafe partial class Captain
             int pairDist=rider.Distance(shield.X,shield.Y);
             var next=TierAPatrolPolicy.NextState(ctx.State,pairDist,meleeDist,rangedDist,anyDist);
             if(next!=ctx.State) {
-                Log(tick,"Tier A pair (rider "+ctx.RiderSerial+", shield "+ctx.ShieldSerial+") transition "+ctx.State+" -> "+next+
+                var prev=ctx.State;
+                Log(tick,"Tier A pair (rider "+ctx.RiderSerial+", shield "+ctx.ShieldSerial+") transition "+prev+" -> "+next+
                     " (pairDist="+pairDist+", meleeDist="+meleeDist+", rangedDist="+rangedDist+").");
+                if(prev==PatrolPairState.MeleeBreakout) ClearPatrolRiderMove(ctx.RiderSerial);
                 if(next==PatrolPairState.AnchorSkirmish) {
                     ctx.SkirmishAnchorX=shield.X;
                     ctx.SkirmishAnchorY=shield.Y;
@@ -335,16 +352,18 @@ public sealed unsafe partial class Captain
     }
 
     private bool RunTierAResourcePatrol(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,
-        E.PlayStateReturnData* hud,List<Soldier> shields,List<Soldier> freeEngineers,int engineerReserve)
+        E.PlayStateReturnData* hud,List<Soldier> shields,List<Soldier> freeEngineers,int engineerReserve,List<Soldier> allOurs=null)
     {
         TierAPatrolRidersNeeded=0;
         TierAPatrolEngineersNeeded=0;
         lastTierAPatrolSurvey=tick;
         if(frontierName==null || peaceActive || home==null || sites==null)return false;
 
+        var fullOurs=allOurs ?? ours;
         var read=ShieldTerrainRead();
         // Graduate & release Tier A patrol back to main army once Tier B fortified outpost is standing & manned!
-        if(IsTierBOutpostStandingAndManned(sites,ours,read)) {
+        // Use unstripped fullOurs so tower-roof shooters removed by Strategy.cs:136 are counted accurately.
+        if(IsTierBOutpostStandingAndManned(sites,fullOurs,read)) {
             ReleaseTierAPatrol(tick,"Tier B fortified resource outpost standing and manned");
             return false;
         }
@@ -385,14 +404,14 @@ public sealed unsafe partial class Captain
         tierAPatrolAnchorY=anchorY;
         tierAPatrolTargetPairs=TierAPatrolPolicy.TargetPairCount(primaryCluster.Count,remoteThreats,resourceOutpostFallback,hud!=null ? hud->gold : 0);
 
-        ReconcileTierAPatrolPairs(tick,ours,shields,tierAPatrolTargetPairs,anchorX,anchorY);
+        ReconcileTierAPatrolPairs(tick,ours,fullOurs,shields,tierAPatrolTargetPairs,anchorX,anchorY);
 
         bool hasMerc=Count(counts,MercenaryPost)>0 || own.Any(b=>b.Type==MercenaryPost);
         bool hasEngGuild=Count(counts,EngineersGuild)>0 || own.Any(b=>b.Type==EngineersGuild);
         bool canFund=hud!=null && TierAPatrolPolicy.CanFundTierAPatrol(hasMerc,hasEngGuild,hud->gold,hud->total_food);
-        if(canFund && !IsTierBOutpostStandingAndManned(sites,ours,read)) {
+        if(canFund && !IsTierBOutpostStandingAndManned(sites,fullOurs,read)) {
             int paired=PatrolShieldByRider.Count;
-            int freeRiders=ours.Count(u=>IsPatrolRiderEligible(u) && !PatrolShieldByRider.ContainsKey(u.Serial));
+            int freeRiders=ours.Count(u=>IsPatrolRiderEligible(u) && !PatrolShieldByRider.ContainsKey(u.Serial) && !RiderManeuverReserved(u));
             int availableShields=shields.Count(s=>!PatrolRiderByShield.ContainsKey(s.Serial) && (!frontierMarching || !movingShields.Contains(s.Serial)))
                 + (pendingShieldBuilder!=0 ? 1 : 0);
             int uncrewedShields=shields.Count(s=>!shieldOperators.ContainsKey(s.Serial));
@@ -402,8 +421,8 @@ public sealed unsafe partial class Captain
             TierAPatrolEngineersNeeded=needEng==0 ? 0 : Math.Max(0,engineerReserve+needEng-freeEngineers.Count);
         }
 
-        var unitBySerial=new Dictionary<uint,Soldier>(ours.Count);
-        for(int i=0;i<ours.Count;i++) unitBySerial[ours[i].Serial]=ours[i];
+        var unitBySerial=new Dictionary<uint,Soldier>(fullOurs.Count);
+        for(int i=0;i<fullOurs.Count;i++) unitBySerial[fullOurs[i].Serial]=fullOurs[i];
         UpdateAllPatrolPairStates(tick,unitBySerial,foes);
 
         if(orderPhase!=0 || drawing!=null || siegeCrew!=null)return false;
@@ -466,7 +485,7 @@ public sealed unsafe partial class Captain
                     }
                 }
                 // Rider kites via Riders()!
-                if(!RiderManeuverReserved(rider) && Riders(tick,new List<Soldier>{rider},foes,ours,true))
+                if(!RiderManeuverReserved(rider) && Riders(tick,new List<Soldier>{rider},foes,fullOurs,true))
                     return true;
                 continue;
             }
@@ -567,19 +586,20 @@ public sealed unsafe partial class Captain
         return false;
     }
 
-    private bool RunFrontierShields(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud)
+    private bool RunFrontierShields(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud,List<Soldier> allOurs=null)
     {
         FrontierShieldCrewNeeded=0;
         lastShieldCrewSurvey=tick;
         if(frontierName==null || peaceActive || home==null)return false;
-        var shields=ours.Where(u=>u.Owner==seat && u.Type==PortableShield).OrderBy(u=>u.Serial).ToList();
-        SyncCrewedShieldOperators(tick,ours,shields);
+        var fullOurs=allOurs ?? ours;
+        var shields=fullOurs.Where(u=>u.Owner==seat && u.Type==PortableShield).OrderBy(u=>u.Serial).ToList();
+        SyncCrewedShieldOperators(tick,fullOurs,shields);
         var pieces=ours.Where(u=>u.Type==FieldCatapult || u.Type==FieldTrebuchet).ToList();
         var free=FreeShieldEngineers(tick,ours);
         int reserve=pieces.Sum(p=>p.Type==FieldTrebuchet?3:2)+Math.Max(0,ours.Count(u=>IsDefensiveTowerMount(u.Type))*2-assignedTowerCrew.Count);
 
         // Phase 5 Tier A 1:1 Horse+Shield remote resource patrol runs independently of offensive siege state.
-        if(RunTierAResourcePatrol(tick,ours,foes,sites,hud,shields,free,reserve))return true;
+        if(RunTierAResourcePatrol(tick,ours,foes,sites,hud,shields,free,reserve,fullOurs))return true;
 
         if(enemy==null)return false;
         var siegeShields=shields.Where(s=>!IsTierAPatrolShield(s.Serial)).ToList();

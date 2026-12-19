@@ -1586,7 +1586,8 @@ public sealed unsafe partial class Captain
     private bool ProtectOwnBattery(int tick,List<Soldier> ours,List<Soldier> foes)
     {
         if(peaceActive)return false;
-        var train=ours.Where(u=>(u.Type==Engineer || u.Type==FieldCatapult || u.Type==FieldTrebuchet) && u.Distance(home.X,home.Y)>55)
+        var train=ours.Where(u=>(u.Type==FieldCatapult || u.Type==FieldTrebuchet ||
+            u.Type==Engineer && !assignedTowerCrew.ContainsKey(u.Serial) && !IsShieldCrew(u) && u.Elevation==0) && u.Distance(home.X,home.Y)>55)
             .OrderByDescending(u=>u.Type!=Engineer).ThenBy(u=>u.Distance(enemy.X,enemy.Y)).ThenBy(u=>u.Serial).FirstOrDefault();
         if(frontierThreat>=8 || coverOwner>0) {batteryScreen.Clear();screeningUntil=0;batteryFormationReady=false;return false;}
         if(train==null) {
@@ -2153,7 +2154,7 @@ public sealed unsafe partial class Captain
         return true;
     }
 
-    private bool RunFrontierSiege(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud)
+    private bool RunFrontierSiege(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud,List<Soldier> allOurs=null)
     {
         if(peaceActive || enemyLord==null)return false;
         var field=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial)).OrderByDescending(u=>frontierColumn.Contains(u.Serial))
@@ -2180,7 +2181,7 @@ public sealed unsafe partial class Captain
         }
         else if(ProtectEconomicSites(tick,ours,foes,sites)) return true;
         if(resourcePatrol.Count>0)field.RemoveAll(u=>resourcePatrol.Contains(u.Serial));
-        if(!danger && RunFrontierShields(tick,ours,foes,sites,hud))return true;
+        if(!danger && RunFrontierShields(tick,ours,foes,sites,hud,allOurs))return true;
         if(resourcePatrol.Count>0)field.RemoveAll(u=>resourcePatrol.Contains(u.Serial));
         if(!danger && OperateBattery(tick,ours,foes,sites,hud))return true;
         if(ProtectOwnBattery(tick,ours,foes))return true;
