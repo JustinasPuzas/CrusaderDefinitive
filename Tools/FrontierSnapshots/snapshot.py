@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -434,29 +435,90 @@ def capture(args, lease):
 CHOICES = {"posture": ("balanced", "fortify", "raid", "assault"),
            "focus": ("balanced", "mobile", "ranged", "heavy"),
            "milestone": ("automatic", "economy", "outer_wall", "muster", "relief")}
+POLICY_WEIGHT_COUNT = 52
+
+
+def canonicalize_policy_weights(weights):
+    """Validate and round-trip a diagnostic policyWeights vector to IEEE-754 float32."""
+    if not isinstance(weights, list) or len(weights) != POLICY_WEIGHT_COUNT:
+        raise ValueError(f"policyWeights must be a JSON list of exactly {POLICY_WEIGHT_COUNT} finite numbers")
+    canonical = []
+    for index, raw in enumerate(weights):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"policyWeights[{index}] must be a finite number")
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"policyWeights[{index}] must be finite")
+        try:
+            packed = struct.pack("<f", val)
+        except OverflowError as error:
+            raise ValueError(f"policyWeights[{index}] overflows float32") from error
+        f32 = struct.unpack("<f", packed)[0]
+        if not math.isfinite(f32):
+            raise ValueError(f"policyWeights[{index}] overflows float32")
+        canonical.append(0.0 if f32 == 0.0 else f32)
+    return canonical
+
+
+def policy_weights_sha256(weights):
+    """Compute canonical SHA-256 hex digest over packed little-endian IEEE-754 float32 weights."""
+    canonical = canonicalize_policy_weights(weights)
+    payload = struct.pack("<" + "f" * POLICY_WEIGHT_COUNT, *canonical)
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _load_policy_weights_file(path):
+    raw = read(path)
+    if isinstance(raw, dict):
+        if "policyWeights" not in raw:
+            raise ValueError("Policy weights JSON object must contain a 'policyWeights' array")
+        raw = raw["policyWeights"]
+    return canonicalize_policy_weights(raw)
 
 
 def variants(args, manifest):
+    default_folder, default_pin = args.snapshot, manifest["files"]["controller.json"]
+    cli_build = getattr(args, "build", None)
+    cli_build_sha = getattr(args, "build_sha256", None)
+    if bool(cli_build) != bool(cli_build_sha):
+        raise ValueError("Pass both --build and --build-sha256 together")
+    if cli_build and cli_build_sha:
+        default_folder, default_pin = Path(cli_build).resolve(), cli_build_sha
+        controller(default_folder, default_pin)
     if args.command == "resume":
         rows = [dict(name="resume", **{k: getattr(args, k) for k in CHOICES})]
-        if args.build or args.build_sha256:
-            rows[0].update(build=str(args.build), buildSha256=args.build_sha256)
+        policy_file = getattr(args, "policy_weights", None)
+        if policy_file is not None:
+            rows[0]["policyWeights"] = _load_policy_weights_file(policy_file)
     else:
         rows = read(args.variants)
     if not isinstance(rows, list) or not rows:
         raise ValueError("Provide a non-empty JSON list of strategies")
     seen = set()
+    allowed_keys = {"name", "build", "buildSha256", "policyWeights", *CHOICES}
     for row in rows:
-        if (not isinstance(row, dict) or set(row) - {"name", "build", "buildSha256", *CHOICES}
+        if (not isinstance(row, dict) or set(row) - allowed_keys
                 or not isinstance(row.get("name"), str) or not row["name"].strip() or row["name"] in seen
                 or any(row.get(k) not in choices for k, choices in CHOICES.items())):
             raise ValueError("Invalid strategy or duplicate name")
         seen.add(row["name"])
-        folder, pin = args.snapshot, manifest["files"]["controller.json"]
+        folder, pin = default_folder, default_pin
         if "build" in row or "buildSha256" in row:
+            if not row.get("build") or not row.get("buildSha256"):
+                raise ValueError("Variant must specify both build and buildSha256")
             folder, pin = Path(row["build"]).resolve(), row["buildSha256"]
         controller(folder, pin)
-        yield {key: row[key] for key in ("name", *CHOICES)}, folder, pin
+        raw_weights = row.get("policyWeights")
+        if raw_weights is not None:
+            canon_weights = canonicalize_policy_weights(raw_weights)
+            weights_sha = policy_weights_sha256(canon_weights)
+        else:
+            canon_weights = None
+            weights_sha = None
+        strategy = {key: row[key] for key in ("name", *CHOICES)}
+        if weights_sha is not None:
+            strategy["policyWeightsSha256"] = weights_sha
+        yield strategy, folder, pin, canon_weights, weights_sha
 
 
 def report_iteration(work, out, number, request, pin, strategy, seconds):
@@ -516,7 +578,7 @@ def sweep(args, lease):
     jobs = list(variants(args, manifest))
     results = []
     with publish(args.out) as out:
-        for number, (strategy, folder, pin) in enumerate(jobs, 1):
+        for number, (strategy, folder, pin, canon_weights, weights_sha) in enumerate(jobs, 1):
             with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
                 work = Path(tmp)
                 for name, value in manifest["files"].items():
@@ -527,11 +589,15 @@ def sweep(args, lease):
                         check(work / name, value)
                 identity = controller(work, pin)
                 request = dict(manifest["scenario"], mode="resume", ticks=args.ticks,
-                               captureClock=capture_clock, **strategy)
+                               captureClock=capture_clock,
+                               **{key: strategy[key] for key in ("name", *CHOICES)})
+                if canon_weights is not None:
+                    request["policyWeights"] = canon_weights
                 seconds = run(work, args, request, lease)
                 verify(frozen, args.sha256, args.data)
                 row = report_iteration(work, out, number, request, args.sha256, strategy, seconds)
-                row.update(buildSha256=pin, controllerSha256=identity["exe"])
+                row.update(buildSha256=pin, controllerSha256=identity["exe"],
+                           policyWeightsSha256=weights_sha)
                 results.append(row)
         write(out / "comparison.json", dict(version=1, diagnosticOnly=True, progressionEligible=False,
               device=lease["device"], host=lease["host"], slot=lease["slot"], snapshotSha256=args.sha256,
@@ -553,7 +619,7 @@ def main(argv=None):
             parser.add_argument("--sha256", required=True)
         if name in ("capture", "resume", "sweep"):
             parser.add_argument("--reservation", type=Path, required=True)
-        if name in ("capture", "resume"):
+        if name in ("capture", "resume", "sweep"):
             parser.add_argument("--build", type=Path, required=name == "capture")
             parser.add_argument("--build-sha256", required=name == "capture")
         if name in ("resume", "sweep"):
@@ -561,6 +627,8 @@ def main(argv=None):
         if name == "resume":
             for key, choices in CHOICES.items():
                 parser.add_argument("--" + key, choices=choices, default=choices[0])
+            parser.add_argument("--policy-weights", type=Path, default=None,
+                                help="Optional JSON file containing diagnostic policyWeights array")
         if name == "sweep":
             parser.add_argument("--variants", type=Path, required=True)
         if name == "capture":
