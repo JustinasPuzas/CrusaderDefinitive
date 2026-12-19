@@ -568,8 +568,9 @@ public sealed unsafe partial class Captain
         Require3a(r2 != null && r2.HasPlannedWallBelt && r2.BeltInfo != null, "PlanRing2 fixture failed");
         materialize(r2);
 
-        // 2A: WidenFrontierWall MUST place C2 -> C3 -> CRENAL=26 at wartime gold (~180g < 650g),
-        // food=15 (>= 10), stone=40 (>= 35), with 60t cadence, even when an unsealed outer Ring 3 exists!
+        // 2A: WidenFrontierWall MUST place C2 -> C3 -> CRENAL=26 at wartime parity gold (260g < 650g),
+        // food=15 (>= 10), stone=65 (>= 65 surplus) with 60t cadence on sealed Ring 2 even while an unsealed
+        // outer Ring 3 exists, while throttling cash-short/low-stone wartime widening (stone=40, gold=180)!
         Reg3aOrderSink sink;
         var cap = CreateCaptain3a("The Copper Rider", keep, enemy, read, r2, out sink);
         cap.peaceActive = false;
@@ -588,9 +589,18 @@ public sealed unsafe partial class Captain
 
         var hud = default(E.PlayStateReturnData);
         hud.game_time = 85000;
-        hud.gold = 180; // wartime gold (< 650g!)
+        hud.gold = 180;
         hud.total_food = 15; // >= 10 starvation guard, < 35 old gate!
-        hud.resources[GoodStone] = 40; // >= 35, < 65 old surplus gate!
+        hud.resources[GoodStone] = 40;
+
+        // Wartime stone-burn throttle: stone=40 (< 65) & gold=180 (< 260) blocks wartime widening.
+        cap.nextWidthSurvey = 0;
+        Require3a(!cap.WidenFrontierWall(85000, &hud, buildings),
+            "WidenFrontierWall must throttle wartime stone=40/gold=180 widening to avoid starving recruitment");
+
+        // Wartime parity budget: stone=65, gold=260 (< 650 old gate!), food=15.
+        hud.gold = 260;
+        hud.resources[GoodStone] = 65;
 
         // Starvation negative control: food = 9 (< 10) blocks widening.
         hud.total_food = 9;
@@ -599,29 +609,31 @@ public sealed unsafe partial class Captain
             "WidenFrontierWall must still respect starvation protection (food < 10)");
         hud.total_food = 15;
 
-        // Place C2 at gold=180g, stone=40, food=15 (and verify 60-tick responsive cadence!).
+        // Place C2 at gold=260g, stone=65, food=15 (and verify 60-tick responsive cadence!).
         cap.nextWidthSurvey = 0;
         Require3a(cap.WidenFrontierWall(85000, &hud, buildings) &&
             cap.drawing != null && cap.drawing.Mapper == WallMapper && cap.pendingWallDepth == 2 &&
             cap.nextWidthSurvey == 85060,
-            "WidenFrontierWall must place belt C2 at 180g wartime gold, 40 stone, 15 food with 60t cadence (got depth=" +
+            "WidenFrontierWall must place belt C2 at 260g wartime parity gold, 65 stone, 15 food with 60t cadence (got depth=" +
             cap.pendingWallDepth + ", next=" + cap.nextWidthSurvey + ")");
-        // Materialize all C2 tiles on Ring 2 -> Stage B (C3) MUST unlock immediately at stone=40, gold=180g!
+        // Materialize all C2 tiles on Ring 2 -> Stage B (C3) MUST unlock immediately at stone=65, gold=260g!
         foreach (var s in r2.BeltInfo.Course2Sites) tiles[Cell3a(s.X, s.Y)] = Wall3a(1);
         cap.drawing = null;
         cap.nextWidthSurvey = 0;
         Require3a(cap.WidenFrontierWall(85060, &hud, buildings) &&
             cap.drawing != null && cap.drawing.Mapper == WallMapper && cap.pendingWallDepth == 3 &&
             cap.nextWidthSurvey == 85120,
-            "WidenFrontierWall must place belt C3 at 180g wartime gold & 40 stone so CRENAL=26 never deadlocks");
-        // Materialize all C3 tiles on Ring 2 -> Stage C (CRENAL=26) MUST execute immediately at 180g wartime gold!
+            "WidenFrontierWall must place belt C3 at 260g wartime parity gold & 65 stone so CRENAL=26 never deadlocks");
+        // Materialize all C3 tiles on Ring 2 -> Stage C (CRENAL=26) MUST execute immediately at stone=95 overflow (even at 180g)!
         foreach (var s in r2.BeltInfo.Course3Sites) tiles[Cell3a(s.X, s.Y)] = Wall3a(1);
+        hud.gold = 180;
+        hud.resources[GoodStone] = 95;
         cap.drawing = null;
         cap.nextWidthSurvey = 0;
         Require3a(cap.WidenFrontierWall(85120, &hud, buildings) &&
             cap.drawing != null && cap.drawing.Mapper == CrenelMapper && cap.pendingWallDepth == 4 &&
             cap.nextWidthSurvey == 85180,
-            "WidenFrontierWall must place CRENAL=26 at 180g wartime gold & 40 stone even while outer ring is unsealed");
+            "WidenFrontierWall must place CRENAL=26 at stone=95 overflow (even at 180g) while outer ring is unsealed");
         cap.drawing = null;
 
         // 2B: GrowFrontier + PlanRing3 at wartime gold (~200g < FrontierGrowthReady), stone=45,

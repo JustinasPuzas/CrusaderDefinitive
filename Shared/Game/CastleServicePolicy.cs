@@ -10,9 +10,19 @@ public static class CastleServicePolicy {
     public const int StockpileReserveRadius = 3;
     public const int StockpileRelaxedMaxHeightDelta = 12;
     public const int StockpileRelaxedMaxPadSpread = 8;
+    // Verified DE 2.8.2 (CrusaderDE.dll 0x6a190 / 0x77e60 / 0x7b060):
+    //   - MAPPER_BARRACKS_STONE (87, STRUCT_BARRACKS_STONE=9) uses a 5x5 footprint [cx-2..cx+2, cy-2..cy+2]
+    //     with max tile elevation <= 200, max footprint spread <= 12, organism_layer == 0,
+    //     and strict rejection of slope (0x08), cliff/edge (0x01|0x04|0x10|0x20|0x80|0x0f000000|0x10000000|0x40000000),
+    //     rock (0x0400), trees/shrubs (0x1000|0x2000), moat/water/ford/marsh (0x4000|0x100000|0x200000|0x20000000).
+    public const int MaxNativeServiceElevation = 200;
+    public const int StoneBarracksMinOffset = -2;
+    public const int StoneBarracksMaxOffset = 2;
     private const int StockpileSlopeFlag = 0x0008;
     private const int UnbuildableStockpileLogic =
         0x0001 | 0x0004 | 0x0008 | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
+    public const int UnbuildableServiceLogic =
+        UnbuildableStockpileLogic | 0x0010 | 0x0020 | 0x0400 | 0x1000 | 0x2000 | 0x0f000000 | 0x10000000;
     private const int RelaxedUnbuildableStockpileLogic = UnbuildableStockpileLogic & ~StockpileSlopeFlag;
 
     public sealed class StockpilePad {
@@ -44,10 +54,20 @@ public static class CastleServicePolicy {
             if(!GameWorld.ContainsCoordinate(px,py))return false;
             var t=read(px,py);
             if(t.structure_layer!=0 || t.path_connection_layer<=0 || TeamEnclosure.Wall(t) ||
-                t.occupancy_layer!=0 || t.height_layer!=t.default_height_layer ||
-                (t.logic_layer&UnbuildableStockpileLogic)!=0)return false;
+                t.occupancy_layer!=0 || t.organism_layer!=0 || t.height_layer!=t.default_height_layer ||
+                t.default_height_layer>MaxNativeServiceElevation ||
+                (t.logic_layer&UnbuildableServiceLogic)!=0)return false;
             if(baseHeight<0)baseHeight=t.default_height_layer;
             else if(t.default_height_layer!=baseHeight)return false;
+        }
+        return true;
+    }
+    public static bool StoneBarracksFootprintValid(int x,int y,Func<int,int,E.LogicDebugInfo> read,
+        int minOffset=StoneBarracksMinOffset,int maxOffset=StoneBarracksMaxOffset) {
+        if(!FlatServiceFootprint(x,y,read,minOffset,maxOffset))return false;
+        for(int dx=minOffset;dx<=maxOffset;dx++)for(int dy=minOffset;dy<=maxOffset;dy++) {
+            var t=read(x+dx,y+dy);
+            if(t.town_iron>0 || t.town_stone_value>0)return false;
         }
         return true;
     }

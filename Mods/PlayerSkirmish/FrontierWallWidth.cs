@@ -341,6 +341,45 @@ public sealed unsafe partial class Captain
             !TeamEnclosure.Gate(b.Type) && SupportDistance(x,y,b.X+2,b.Y+2)<=5) && WallCoursePassage(x,y);
     }
 
+    private static bool WartimeWallWideningAllowed(bool peaceActive,int stone,int gold,int ownArmy,int enemyArmy)
+    {
+        if(peaceActive)return stone>=35;
+        if(stone<65)return false;
+        if(stone>=95)return true;
+        bool armyParity=ownArmy>=75 || (long)ownArmy*100L>=(long)enemyArmy*85L;
+        return armyParity && gold>=260;
+    }
+
+    private int CountObservedEnemyArmyForParity()
+    {
+        int enemyArmy=0;
+        if(observedEnemyTroops!=null && observedEnemyTroops.Count>0) {
+            if(enemy!=null) {
+                int primary=0;
+                for(int i=0;i<observedEnemyTroops.Count;i++) {
+                    var u=observedEnemyTroops[i];
+                    if(u.Owner==enemy.Owner && u.Type!=SupportSlave && u.Type!=BedouinHealer)
+                        primary++;
+                }
+                enemyArmy=primary;
+            }
+            if(enemyArmy==0) {
+                var byOwner=new Dictionary<int,int>();
+                for(int i=0;i<observedEnemyTroops.Count;i++) {
+                    var u=observedEnemyTroops[i];
+                    if(u.Type==SupportSlave || u.Type==BedouinHealer)continue;
+                    int count;
+                    byOwner.TryGetValue(u.Owner,out count);
+                    byOwner[u.Owner]=count+1;
+                }
+                foreach(var kv in byOwner)if(kv.Value>enemyArmy)enemyArmy=kv.Value;
+            }
+        }
+        if(frontierFoes>enemyArmy)enemyArmy=frontierFoes;
+        if(frontierThreat>enemyArmy)enemyArmy=frontierThreat;
+        return enemyArmy;
+    }
+
     private bool WidenFrontierWall(int tick,E.PlayStateReturnData* hud,List<Building> sites)
     {
         if(frontierName==null || curtain==null || drawing!=null || tick<nextWidthSurvey || IsPeaceEcoBoom(hud))return false;
@@ -358,27 +397,49 @@ public sealed unsafe partial class Captain
             pendingWallCourse=null;
             pendingTowerScreen=false;
         }
-        bool currentRingUnsealed=curtain.Any(s=>s.Mapper==WallMapper && !s.TowerAccess && !OwnWall(castleTerrain(s.X,s.Y),seat) && castleTerrain(s.X,s.Y).structure_layer==0);
+        int stone=hud->resources[GoodStone];
+        int ownArmy=CountFrontierCombatTroops(hud);
+        if(ownArmy==0 && observedOwnTroops!=null && observedOwnTroops.Count>0) {
+            for(int i=0;i<observedOwnTroops.Count;i++) {
+                var u=observedOwnTroops[i];
+                if(!IsNonCombatSupportUnit(u.Type) && u.Type!=SupportSlave && u.Type!=BedouinHealer)
+                    ownArmy++;
+            }
+        }
+        int enemyArmy=CountObservedEnemyArmyForParity();
+        bool wideningBudgetOk=WartimeWallWideningAllowed(peaceActive,stone,hud->gold,ownArmy,enemyArmy);
+        bool currentRingUnsealed=shared!=null
+            ? !shared.LayerSealed(sites,castleTerrain)
+            : curtain.Any(s=>s.Mapper==WallMapper && !s.TowerAccess && !OwnWall(castleTerrain(s.X,s.Y),seat) && castleTerrain(s.X,s.Y).structure_layer==0);
         bool hasPlannedBelt=(shared!=null && shared.HasPlannedWallBelt) ||
             (previousPerimeters!=null && previousPerimeters.Any(p=>p!=null && p.HasPlannedWallBelt));
-        if(!currentRingUnsealed && !hasPlannedBelt && ShieldFrontierTower(tick,hud,sites))return true;
-        int stone=hud->resources[GoodStone];
-        // WALL=25 and CRENAL=26 cost 0 gold (stone only): never gate behind 650g wartime cash!
-        // Keep only starvation protection (food >= 10) and basic stone/fortification readiness.
-        if(stone<35 || hud->total_food<10 || frontierThreat>=5 ||
+        if(wideningBudgetOk && !currentRingUnsealed && !hasPlannedBelt && ShieldFrontierTower(tick,hud,sites))return true;
+        // During peace (P1_PreBellFortify after Ring 1 seals), thicken walls at stone >= 35.
+        // During wartime (!peaceActive), throttle C2/C3/CRENAL=26 widening behind genuine stone surplus
+        // (>= 65) + army/gold parity (or >= 95 stone overflow) so stone export & recruitment are never starved.
+        if(!wideningBudgetOk || hud->total_food<10 || frontierThreat>=5 ||
             !sites.Any(b=>b.Owner==seat && TeamEnclosure.Gate(b.Type)) ||
             !sites.Any(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) && CastleHasStairs(b)))return false;
-        bool inwardSurplus=stone>=45;
+        bool inwardSurplus=peaceActive ? stone>=45 : stone>=75;
 
         // 1. Single-owner planned wall belts (Ring 2 / Ring 3):
         //    d=0 C1 (sealed) -> d=1 C2 -> d=2 C3 (flush with +2 projecting tower wraps) -> d=3 CRENAL=26 (4-phase drag, 0.5 st/tile).
-        //    Evaluate every ring independently so already-sealed rings continue widening even when a newer outer ring exists.
+        //    Hard invariant: NEVER widen C2/C3 or place CRENAL=26 on any ring that is not currently sealed.
         var allRings=(previousPerimeters ?? Enumerable.Empty<TeamEnclosure>())
             .Concat(shared==null ? Enumerable.Empty<TeamEnclosure>() : new[]{shared})
             .Where(r=>r!=null).ToList();
+        var sealedCache=new Dictionary<TeamEnclosure,bool>();
+        Func<TeamEnclosure,bool> ringSealed=ring=>{
+            bool s;
+            if(!sealedCache.TryGetValue(ring,out s)) {
+                s=ring.LayerSealed(sites,castleTerrain);
+                sealedCache[ring]=s;
+            }
+            return s;
+        };
         foreach(var ring in allRings) {
             if(!ring.HasPlannedWallBelt || ring.BeltInfo==null)continue;
-            if(ring==shared && currentRingUnsealed && stone<55)continue;
+            if(!ringSealed(ring))continue;
             var belt=ring.BeltInfo;
             int c1Total=belt.Course1Sites.Count;
             if(c1Total==0)continue;
@@ -405,7 +466,7 @@ public sealed unsafe partial class Captain
             }
 
             // Stage B: d=2 Course 3 (WALL=25, 0.5 stone/tile, 0 gold, flush with +2 projecting tower wraps)
-            // Always unlocked on planned belts at stone >= 35 once adjacent C2 stands so C3 -> CRENAL=26 never deadlocks.
+            // Always unlocked on sealed planned belts once adjacent C2 stands so C3 -> CRENAL=26 never deadlocks.
             var c3Ordered=belt.Course3Sites
                 .OrderBy(s=>enemy!=null ? SupportDistance(s.X,s.Y,enemy.X,enemy.Y) : 0)
                 .ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
@@ -443,12 +504,12 @@ public sealed unsafe partial class Captain
 
         // 2. Inward wall thickening (Ring 1 / legacy rings without an outward planned belt):
         //    Keep the outermost wall face fixed so thickening C2/C3 inward NEVER separates the flush 0-gap moat!
-        //    Evaluate each inward ring independently so Ring 1 continues widening/crenelling after Ring 2/3 is planned.
+        //    Hard invariant: NEVER widen C2/C3 or place CRENAL=26 on any ring that is not currently sealed.
         var inwardRings=allRings.Where(r=>!r.HasPlannedWallBelt).ToList();
         var inwardGroups=new List<List<Site>>();
         for(int ri=0;ri<inwardRings.Count;ri++) {
             var ring=inwardRings[ri];
-            if(ring==shared && currentRingUnsealed && stone<55)continue;
+            if(!ringSealed(ring))continue;
             var ringLine=ring.Sites.Select(LocalSite)
                 .Where(p=>p.Mapper==WallMapper && !p.TowerAccess && !p.DividerSite)
                 .GroupBy(p=>p.X*w+p.Y).Select(g=>g.First()).ToList();

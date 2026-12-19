@@ -202,7 +202,7 @@ namespace Crusader.Game
                     }
                 }
                 if (found == null)
-                    found = PlanRing1(new List<Building> { k }, enemy, buildings, read, mapSize);
+                    found = PlanRing1(new List<Building> { k }, enemy, buildings, read, mapSize, orderedKeeps);
                 result[i] = found;
             }
             return result;
