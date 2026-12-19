@@ -112,7 +112,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "5bfda038ff2f562aa7ef0e7ba75ddcdbc0841c54f18c57a81fb7a7b1c4a16c3f",  # 593ef555: Replay terrain trees (5), exact fertile farmland (2), stone (3), iron (4), natural water (9) & pitch (10) release
         "45f8daa9c56128bfcb6313e4d9b8dfddac5d14dfeee8ba6c61574d89f0caedb4",  # b453bf9d: Offensive siege conversion (FindGateRoute gate/ford exit, breach-kill assault, unsealed-keep guard, tower ballista crew backoff, keep-guard cap) release
         "bdc251a708100fce1bc9c311fd584b557eeefe1827a8b0b2b382bab9a1ed753e",  # 02b3b13b fixes: post-peace Negative Fear hard-block, Fear dwell hysteresis, Dancing Bear (103) delete tile & bounded retries, raw hops buy/sell ping-pong guard release
-        "7bc7ee5e89dcdff5d359f8e78d89760a196022035ac182276deb9cb2d6ece5f3",  # a756d9ad: siege-engine counter-sniping sorties, defensive tower ballista/mangonel mounts, and enemy-gated auto wall/gate breach repair release
+        "4450608ae200813f27d64431e521a118503acd9bad25e7e77097ac3b99cd7ea2",  # a756d9ad: siege-engine counter-sniping sorties, defensive tower ballista/mangonel mounts, and enemy-gated auto wall/gate breach repair release
     }),
 }
 

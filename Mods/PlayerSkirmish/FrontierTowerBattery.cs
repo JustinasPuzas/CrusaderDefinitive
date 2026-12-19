@@ -33,13 +33,18 @@ public sealed unsafe partial class Captain
     private static int BatteryPriority(Soldier unit)
     {return unit.Type==FieldCatapult ? 0 : unit.Type==FieldTrebuchet ? 1 : Siege(unit.Type) ? 2 : 3;}
 
+    private static bool MangonelTargetSafe(Soldier piece,Soldier candidate,List<Soldier> ours)
+    {
+        if(candidate.Distance(piece.X,piece.Y)<14)return false;
+        return ours==null || !ours.Any(f=>f.Owner==piece.Owner && f.Serial!=piece.Serial && f.Distance(candidate.X,candidate.Y)<=4);
+    }
+
     private static Soldier TowerBatteryTarget(Soldier piece,IEnumerable<Soldier> enemies,List<Soldier> ours=null)
     {
         // The native engine decides line of fire and actual weapon reach.
         if(piece.Type==Mangonel) {
             return enemies.Where(u=>u.Owner!=piece.Owner && (FieldSoldier(u) || Siege(u.Type)) &&
-                    u.Distance(piece.X,piece.Y)<=55 && u.Distance(piece.X,piece.Y)>=14 &&
-                    (ours==null || !ours.Any(f=>f.Owner==piece.Owner && f.Serial!=piece.Serial && f.Distance(u.X,u.Y)<=4)))
+                    u.Distance(piece.X,piece.Y)<=55 && MangonelTargetSafe(piece,u,ours))
                 .OrderByDescending(u=>enemies.Count(o=>o.Owner!=piece.Owner && o.Distance(u.X,u.Y)<=5))
                 .ThenBy(BatteryPriority)
                 .ThenBy(u=>u.Distance(piece.X,piece.Y)).ThenBy(u=>u.Health).ThenBy(u=>u.Serial).FirstOrDefault();
@@ -296,7 +301,7 @@ public sealed unsafe partial class Captain
             int maxRange=gun.Type==Mangonel ? 55 : 65;
             if(target!=null && batteryTargets.TryGetValue(gun.Serial,out assigned)) {
                 var incumbent=available.FirstOrDefault(u=>u.Serial==assigned && u.Distance(gun.X,gun.Y)<=maxRange &&
-                    (gun.Type!=Mangonel || u.Distance(gun.X,gun.Y)>=14));
+                    (gun.Type!=Mangonel || MangonelTargetSafe(gun,u,ours)));
                 // Nearby infantry shuffle distance order each census. Keep an
                 // existing shot unless a higher-priority siege target appears.
                 if(incumbent!=null && BatteryPriority(incumbent)==BatteryPriority(target))target=incumbent;

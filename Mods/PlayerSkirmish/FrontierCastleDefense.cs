@@ -7,7 +7,7 @@ using E=EngineInterface;
 public sealed unsafe partial class Captain
 {
     private Func<int,int,E.LogicDebugInfo> castleTerrain=Terrain;
-    private int castleDefenseStarted,castleLastPressure,castleNextOrder,castleNextPost,castleLastContact;
+    private int castleDefenseStarted,castleLastPressure,castleNextOrder,castleNextPost,castleLastContact,castlePinReleaseUntil;
     private double castlePeakPressure;
     private bool castleEngaged;
     private readonly Dictionary<uint,int> castleApproach=new Dictionary<uint,int>();
@@ -129,21 +129,24 @@ public sealed unsafe partial class Captain
     private bool IsSiegeEngineThreateningCastle(Soldier engine,List<Building> forts)
     {
         if(home==null || engine==null || !Opposes(engine.Owner) || !IsEnemySiegeEngine(engine))return false;
-        int range=SiegeEngineThreatRange(engine.Type);
-        if(engine.Distance(home.X+3,home.Y+3)<=Math.Max(range+15,85))return true;
+        bool elevatedTowerBallista=engine.Type==MountedBallista && engine.Elevation>0;
+        int range=elevatedTowerBallista ? 65 : SiegeEngineThreatRange(engine.Type);
+        int keepRange=elevatedTowerBallista ? 65 : Math.Max(range+15,85);
+        if(engine.Distance(home.X+3,home.Y+3)<=keepRange)return true;
         if(forts!=null && forts.Any(f=>CastleOwnFort(f) && engine.Distance(f.X+2,f.Y+2)<=range))return true;
         if(curtain!=null && curtain.Any(s=>(s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper)) &&
             s.Confirmed && engine.Distance(s.X,s.Y)<=range))return true;
         return false;
     }
 
-    private List<Soldier> DetectThreateningSiegeEngines(List<Soldier> foes,List<Building> sites)
+    private List<Soldier> DetectThreateningSiegeEngines(List<Soldier> foes,List<Building> sites,bool includeElevatedTowerBallistas=true)
     {
         var result=new List<Soldier>();
         if(home==null || foes==null || foes.Count==0)return result;
         var forts=sites==null ? null : sites.Where(CastleOwnFort).ToList();
         for(int i=0;i<foes.Count;i++) {
             var u=foes[i];
+            if(!includeElevatedTowerBallistas && u.Type==MountedBallista && u.Elevation>0)continue;
             if(IsSiegeEngineThreateningCastle(u,forts))result.Add(u);
         }
         return result;
@@ -312,7 +315,8 @@ public sealed unsafe partial class Captain
             }
         }
         var threateningSiege=DetectThreateningSiegeEngines(foes,forts);
-        foreach(var engine in threateningSiege) {
+        var activeFieldSiege=threateningSiege.Where(u=>u.Type!=MountedBallista || u.Elevation==0).ToList();
+        foreach(var engine in activeFieldSiege) {
             if(incomingSerials.Add(engine.Serial))incoming.Add(engine);
         }
         castleIncomingCount=incoming.Count;
@@ -324,8 +328,10 @@ public sealed unsafe partial class Captain
         castleApproach.Clear();
         foreach(var unit in threats)castleApproach[unit.Serial]=unit.Distance(home.X,home.Y);
         double pressure=CastleStrength(incoming);
-        bool urgent=incoming.Count>=5 || threateningSiege.Count>0 || incoming.Any(u=>Siege(u.Type)) && incoming.Count>=2;
-        if(urgent) {
+        bool close=incoming.Any(u=>u.Distance(home.X,home.Y)<=29 || forts.Any(b=>u.Distance(b.X,b.Y)<=22));
+        bool urgent=incoming.Count>=5 || activeFieldSiege.Count>0 && incoming.Count>=2;
+        if(close)castlePinReleaseUntil=0;
+        if(urgent && (close || castleDefenseStarted>0 || tick>=castlePinReleaseUntil)) {
             castleLastPressure=tick;
             castlePeakPressure=Math.Max(castlePeakPressure,pressure);
             if(castleDefenseStarted==0) {
@@ -333,24 +339,28 @@ public sealed unsafe partial class Captain
                 castleEngaged=false;
                 frontierMarching=false;frontierColumn.Clear();
                 Log(tick,"Castle defense: holding the garrison against "+incoming.Count+" approaching troops"+
-                    (threateningSiege.Count>0 ? " ("+threateningSiege.Count+" siege engines)" : "")+".");
+                    (activeFieldSiege.Count>0 ? " ("+activeFieldSiege.Count+" siege engines)" : "")+".");
             }
         }
         if(castleDefenseStarted==0) {
-            if(castleFlank.Count>0 && RunCastleFlank(tick,fighters,incoming,foes,forts,sites,pressure))return true;
+            // Check and dispatch counter-sniping sorties against exposed siege engines without
+            // permanently pinning the entire field reserve when engines are distant or heavily screened.
+            if((castleFlank.Count>0 || threateningSiege.Count>0) &&
+                RunCastleFlank(tick,fighters,incoming,foes,forts,sites,pressure))return true;
             // The first online garrison may arrive as a handful of shooters.
             bool firstGarrison=onlineMatch && peaceEndTick>0 && tick-peaceEndTick<=2400;
             if(StationCastleShooters(tick,local,incoming,sites,forts,firstGarrison))return true;
             return false;
         }
-        bool close=incoming.Any(u=>u.Distance(home.X,home.Y)<=29 || forts.Any(b=>u.Distance(b.X,b.Y)<=22));
         if(close) {castleEngaged=true;castleLastContact=tick;}
-        // A stationary army outside the defenses must not pin a whole settlement
-        // indefinitely. Keep a short recovery interval after a real engagement.
-        bool ended=threateningSiege.Count==0 && (tick-castleLastPressure>1200 || !close && tick-castleLastContact>6500 && tick-castleDefenseStarted>6500);
+        // A stationary army or screened distant siege outside the defenses must not pin a whole
+        // settlement indefinitely. Preserve the 6500-tick anti-pinning release when !close.
+        bool standoffRelease=!close && tick-castleLastContact>6500 && tick-castleDefenseStarted>6500;
+        bool ended=tick-castleLastPressure>1200 || standoffRelease;
         if(ended && castleFlank.Count==0) {
             Log(tick,"Castle defense: approaches cleared; releasing the field reserve.");
             castleDefenseStarted=castleLastContact=0;castlePeakPressure=0;castleEngaged=false;
+            if(standoffRelease)castlePinReleaseUntil=tick+1200;
             castlePosting.Clear();return false;
         }
         if(RunCastleFlank(tick,fighters,incoming,foes,forts,sites,pressure))return true;

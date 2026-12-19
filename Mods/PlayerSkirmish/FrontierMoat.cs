@@ -303,7 +303,7 @@ public sealed unsafe partial class Captain
             !frontierMoat.Any(p=>!p.Completed && p.Attempts<4 && p.MarkAttempts<4) ||
             frontierHomeGuard.Count<12 ||
             hud->peasants_available_for_troops<3 || hud->total_food<40 || hud->gold<350)return false;
-        int engineers=Count(frontierRoster,Engineer),crewReserve=Count(frontierRoster,MountedBallista)*2;
+        int engineers=Count(frontierRoster,Engineer),crewReserve=(Count(frontierRoster,MountedBallista)+Count(frontierRoster,Mangonel))*2;
         if(Count(frontierRoster,Spearman)+Math.Max(0,engineers-crewReserve)>=3)return false;
         // Engineers also dig in the supported native build. Keep two engineers
         // for each mounted ballista; those crews never join the excavation party.
@@ -348,7 +348,7 @@ public sealed unsafe partial class Captain
             SafeMoatPatch(p.X,p.Y,buildings,masonry,true) && !troops.Any(u=>u.Owner!=seat && !Opposes(u.Owner) && u.Distance(p.X,p.Y)<=8));
         if(target==null){frontierDiggers.Clear();return false;}
         var engineerReserve=new HashSet<uint>();
-        foreach(var gun in ours.Where(u=>u.Type==MountedBallista))
+        foreach(var gun in ours.Where(u=>IsDefensiveTowerMount(u.Type)))
             engineerReserve.UnionWith(ours.Where(u=>u.Type==Engineer && !engineerReserve.Contains(u.Serial))
                 .OrderBy(u=>u.Distance(gun.X,gun.Y)).ThenBy(u=>u.Serial).Take(2).Select(u=>u.Serial));
         var diggers=ours.Where(u=>(u.Type==Spearman || u.Type==Engineer && !engineerReserve.Contains(u.Serial) && !assignedTowerCrew.ContainsKey(u.Serial) && EngineerAvailable(u,tick)) && u.Distance(home.X,home.Y)<100 && !frontierHomeGuard.Contains(u.Serial) &&

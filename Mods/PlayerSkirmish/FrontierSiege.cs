@@ -1106,7 +1106,7 @@ public sealed unsafe partial class Captain
             else crewBusyUntil[serial]=tick+3000;
         }
         var crew=ours.Where(u=>u.Type==Engineer && !assignedSiegeCrew.ContainsKey(u.Serial) && EngineerAvailable(u,tick) &&
-            (!assignedTowerCrew.ContainsKey(u.Serial) || !ours.Any(g=>g.Type==MountedBallista && g.Serial==assignedTowerCrew[u.Serial]))).ToList();
+            (!assignedTowerCrew.ContainsKey(u.Serial) || !ours.Any(g=>IsDefensiveTowerMount(g.Type) && g.Serial==assignedTowerCrew[u.Serial]))).ToList();
         if(designatedEngineer>0 && designatedEngineer!=seat && guns.Count==0)return false;
         if(tick<nextSiteReview && guns.Count==0)return false;
         if(crew.Count<2 && guns.Count==0)return false;
@@ -1633,7 +1633,7 @@ public sealed unsafe partial class Captain
         if(peaceActive || home==null || enemy==null || enemyLord==null)return false;
         if(frontierThreat>0 || closeWorkforceThreat>0 || castleDefenseStarted>0)return false;
         if(foes.Any(u=>(FieldSoldier(u) || Siege(u.Type)) && u.Distance(home.X,home.Y)<=75))return false;
-        if(DetectThreateningSiegeEngines(foes,sites).Count>0)return false;
+        if(DetectThreateningSiegeEngines(foes,sites,false).Count>0)return false;
         var field=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial)).ToList();
         if(frontierMarching && field.Count>=12)return true;
         bool fortress=sites!=null && sites.Any(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)));

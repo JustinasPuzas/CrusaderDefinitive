@@ -53,7 +53,7 @@ public sealed unsafe partial class Captain
         if(frontierThreat>=5 || !activeSiege || !arrowThreat || field.Count<12)return false;
         int desired=Math.Max(1,(field.Count+23)/24);
         var free=FreeShieldEngineers(tick,ours);
-        int reserve=pieces.Sum(p=>p.Type==FieldTrebuchet?3:2)+Math.Max(0,ours.Count(u=>u.Type==MountedBallista)*2-assignedTowerCrew.Count);
+        int reserve=pieces.Sum(p=>p.Type==FieldTrebuchet?3:2)+Math.Max(0,ours.Count(u=>IsDefensiveTowerMount(u.Type))*2-assignedTowerCrew.Count);
         int uncrewed=shields.Count(s=>!shieldOperators.ContainsKey(s.Serial));
         int missing=Math.Max(0,desired-shields.Count-(pendingShieldBuilder==0?0:1))+uncrewed;
         FrontierShieldCrewNeeded=missing==0?0:Math.Max(0,reserve+missing-free.Count);

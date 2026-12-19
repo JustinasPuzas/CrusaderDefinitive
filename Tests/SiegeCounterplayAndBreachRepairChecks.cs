@@ -134,6 +134,7 @@ public sealed unsafe partial class Captain
         set("riderTerrain", read);
         set("formationTerrain", read);
         set("mineralTerrain", read);
+        set("moatTerrain", read);
         set("shared", enclosure);
         set("ringStage", enclosure == null ? 0 : 1);
         set("counts", new Dictionary<int, int>());
@@ -175,6 +176,8 @@ public sealed unsafe partial class Captain
         set("raidScreen", new HashSet<uint>());
         set("siegeCoverTroops", new HashSet<uint>());
         set("frontierDiggers", new HashSet<uint>());
+        set("frontierMoat", new List<MoatCell>());
+        set("moatRejectedUntil", new Dictionary<int, int>());
         set("shieldOperators", new Dictionary<uint, uint>());
         set("observedShields", new HashSet<uint>());
         set("movingShields", new HashSet<uint>());
@@ -574,10 +577,57 @@ public sealed unsafe partial class Captain
         for (int i = 0; i < 4; i++)
             lateralFoes.Add(new Soldier { Id = (int)serial, Serial = serial++, Owner = 2, Type = Swordsman, X = 226, Y = 200, Health = 1000, MaxHealth = 1000 });
         cap.castleDefenseStarted = 0; cap.castleFlank.Clear(); cap.castleFlankPhase = 0;
-        cap.castleFlankCooldownUntil = 0; cap.activeOrder = null;
+        cap.castleFlankCooldownUntil = 0; cap.castlePinReleaseUntil = 0; cap.activeOrder = null;
         bool stagedFlank = cap.DefendFrontierCastle(53000, meleeOurs, lateralFoes, sites);
         RequireSC(stagedFlank && cap.castleFlank.Count >= 4 && cap.castleFlankPhase == 1 && cap.orderName == "Flank staging",
             "enemy infantry blocking direct lane to catapult must route sortie via lateral Flank staging (phase=" + cap.castleFlankPhase + ", order=" + cap.orderName + ")");
+
+        // 2H. QA Finding 1: Screened distant siege engines and stationary elevated enemy tower ballistae
+        //     must NOT permanently pin DefendFrontierCastle or shadow Riders / RunFrontierSiege / OffensiveSiegePriorityActive.
+        cap.castleDefenseStarted = 0; cap.castleLastContact = 0; cap.castleLastPressure = 0;
+        cap.castlePinReleaseUntil = 0; cap.castleFlank.Clear(); cap.castleFlankPhase = 0;
+        cap.castleFlankCooldownUntil = 0; cap.activeOrder = null;
+        var screenedStandoff = new List<Soldier> {
+            new Soldier { Id = 230, Serial = 230, Owner = 2, Type = FieldCatapult, X = 256, Y = 200, Health = 1000, MaxHealth = 1000 }
+        };
+        for (int i = 0; i < 8; i++)
+            screenedStandoff.Add(new Soldier { Id = (int)serial, Serial = serial++, Owner = 2, Type = Pikeman, X = 252, Y = 196 + i, Health = 1000, MaxHealth = 1000 });
+        bool pinnedSingle = cap.DefendFrontierCastle(60000, meleeOurs, screenedStandoff, sites);
+        RequireSC(!pinnedSingle && cap.castleDefenseStarted == 0,
+            "heavily screened catapult at 56-76 tiles with no close threat must not pin DefendFrontierCastle (pinned=" + pinnedSingle + ", started=" + cap.castleDefenseStarted + ")");
+
+        // Two heavily screened catapults activate initial readiness, then release cleanly after 6500 ticks (!close)
+        // and stay released during cooldown so Riders / RunFrontierSiege can operate unblocked.
+        var screenedPair = new List<Soldier>(screenedStandoff) {
+            new Soldier { Id = 231, Serial = 231, Owner = 2, Type = FieldTrebuchet, X = 266, Y = 200, Health = 1000, MaxHealth = 1000 }
+        };
+        cap.DefendFrontierCastle(60000, meleeOurs, screenedPair, sites);
+        RequireSC(cap.castleDefenseStarted == 60000, "precondition: two active siege engines start castle defense readiness");
+        cap.activeOrder = null;
+        cap.castleNextOrder = 0;
+        bool stillPinnedAfter6500 = cap.DefendFrontierCastle(66600, meleeOurs, screenedPair, sites);
+        RequireSC(!stillPinnedAfter6500 && cap.castleDefenseStarted == 0,
+            "6500-tick anti-pinning release must release screened non-contact siege standoff (pinned=" + stillPinnedAfter6500 + ", started=" + cap.castleDefenseStarted + ")");
+        bool rePinnedImmediately = cap.DefendFrontierCastle(66650, meleeOurs, screenedPair, sites);
+        RequireSC(!rePinnedImmediately && cap.castleDefenseStarted == 0,
+            "released standoff must not immediately re-latch castleDefenseStarted on the next tick");
+
+        // Elevated enemy tower MountedBallista: constrained to <=65 firing range (not 85 from keep),
+        // and even within 60 tiles of an outer fort does NOT lock OffensiveSiegePriorityActive or pin DefendFrontierCastle.
+        var farRoofBal = new Soldier { Id = 232, Serial = 232, Owner = 2, Type = MountedBallista, X = 282, Y = 200, Elevation = 90, Health = 1000, MaxHealth = 1000 }; // 99 from keep, 68 from tower
+        RequireSC(!cap.IsSiegeEngineThreateningCastle(farRoofBal, forts),
+            "elevated enemy tower ballista beyond 65-tile range must not be detected as threatening");
+        var compactRoofBal = new Soldier { Id = 233, Serial = 233, Owner = 2, Type = MountedBallista, X = 266, Y = 200, Elevation = 90, Health = 1000, MaxHealth = 1000 }; // 83 from keep, 52 from tower
+        cap.castleDefenseStarted = 0; cap.castlePinReleaseUntil = 0; cap.activeOrder = null;
+        cap.enemyLord = new Soldier { Id = 11, Serial = 11, Owner = 2, Type = LordChimp, X = 463, Y = 203, Health = 120000, MaxHealth = 120000 };
+        var bigArmy = new List<Soldier>();
+        for (int i = 0; i < 60; i++)
+            bigArmy.Add(new Soldier { Id = (int)serial, Serial = serial++, Owner = 1, Type = Crossbowman, X = 183, Y = 203, Health = 1000, MaxHealth = 1000 });
+        RequireSC(cap.OffensiveSiegePriorityActive(67000, bigArmy, new List<Soldier> { compactRoofBal }, sites),
+            "stationary elevated enemy tower ballista must not permanently lock OffensiveSiegePriorityActive");
+        bool roofBalPinned = cap.DefendFrontierCastle(67000, meleeOurs, new List<Soldier> { compactRoofBal }, sites);
+        RequireSC(!roofBalPinned && cap.castleDefenseStarted == 0,
+            "stationary elevated enemy tower ballista must not pin DefendFrontierCastle");
     }
 
     // =========================================================================
@@ -751,6 +801,94 @@ public sealed unsafe partial class Captain
             "Mangonel must skip too-close enemy (<14 tiles) and target enemy at safe range");
         RequireSC(TowerBatteryTarget(mango1, new[] { tooCloseEnemy }, ours) == null,
             "Mangonel must not fire at enemies within 14 tiles of its own tower");
+
+        // 3J-2. QA Finding 3: Mangonel incumbent target retention MUST enforce <=4 friendly-proximity splash guard!
+        //       When a friendly sortie unit closes within 4 tiles of the mangonel's current target, drop the incumbent.
+        e3.X = mango1.X; e3.Y = mango1.Y;
+        e4.X = mango1.X; e4.Y = mango1.Y;
+        var safeBackupEnemy = new Soldier { Id = 342, Serial = 342, Owner = 2, Type = Swordsman, X = mango1.X + 38, Y = mango1.Y + 6, Health = 1000, MaxHealth = 1000 };
+        var friendlyCloseToIncumbent = new Soldier { Id = 343, Serial = 343, Owner = 1, Type = Knight, X = safeClusterEnemy.X - 3, Y = safeClusterEnemy.Y, Health = 1000, MaxHealth = 1000 };
+        var mangoOurs = new List<Soldier> { mango1, e3, e4, friendlyCloseToIncumbent };
+        cap.batteryTargets[mango1.Serial] = safeClusterEnemy.Serial;
+        cap.batteryFireReview.Clear();
+        cap.activeOrder = null;
+        bool retargetedSafe = cap.RunTowerBattery(20500, mangoOurs, new List<Soldier> { safeClusterEnemy, safeBackupEnemy }, fullSites, &hud, true);
+        RequireSC(retargetedSafe && cap.batteryTargets.ContainsKey(mango1.Serial) && cap.batteryTargets[mango1.Serial] == safeBackupEnemy.Serial,
+            "Mangonel must drop incumbent target once a friendly unit closes within 4 tiles and switch to safe target (got " +
+            (cap.batteryTargets.ContainsKey(mango1.Serial) ? cap.batteryTargets[mango1.Serial].ToString() : "none") + ")");
+        // If no other safe target exists, mangonel must hold fire and clear its incumbent target rather than shelling friendlies.
+        cap.batteryTargets[mango1.Serial] = safeClusterEnemy.Serial;
+        cap.batteryFireReview.Clear();
+        cap.activeOrder = null;
+        cap.RunTowerBattery(20600, mangoOurs, new List<Soldier> { safeClusterEnemy }, fullSites, &hud, true);
+        RequireSC(!cap.batteryTargets.ContainsKey(mango1.Serial) && cap.activeOrder == null,
+            "Mangonel must clear unsafe incumbent target and hold fire when friendly unit is within 4 tiles");
+
+        // 3J-3. QA Finding 2: RunFrontierSiege / OperateBattery must NOT steal engineers assigned to a standing tower Mangonel
+        //       after crewBusyUntil expires!
+        cap.assignedTowerCrew[e3.Serial] = mango1.Serial;
+        cap.assignedTowerCrew[e4.Serial] = mango1.Serial;
+        cap.crewBusyUntil.Clear(); // simulate busy window expiry while still manning the roof mangonel
+        var enemyTower = new Building { Id = 99, Owner = 2, Type = SquareTower, X = 390, Y = 200 };
+        var siegeSites = new List<Building>(fullSites) { enemyTower };
+        var mangoOnlyOurs = new List<Soldier> { mango1, e3, e4 };
+        for (int i = 0; i < 6; i++)
+            mangoOnlyOurs.Add(new Soldier { Id = 360 + i, Serial = (uint)(360 + i), Owner = 1, Type = Crossbowman, X = 185, Y = 203, Health = 1000, MaxHealth = 1000 });
+        cap.activeOrder = null;
+        cap.nextBattery = 0;
+        cap.nextSiteReview = 0;
+        cap.pendingSiegeBuilders = null;
+        cap.siegeCrew = null;
+        hud.gold = 600;
+        bool stoleMangonelCrew = cap.OperateBattery(25000, mangoOnlyOurs, new List<Soldier>(), siegeSites, &hud);
+        RequireSC(!stoleMangonelCrew && cap.pendingSiegeBuilders == null && cap.assignedSiegeCrew.Count == 0 &&
+            cap.assignedTowerCrew.ContainsKey(e3.Serial) && cap.assignedTowerCrew.ContainsKey(e4.Serial),
+            "OperateBattery / RunFrontierSiege must NOT steal engineers assigned to a standing tower Mangonel");
+
+        // Also verify FrontierShields reserves engineers for standing Mangonel mounts identically to MountedBallista.
+        cap.assignedTowerCrew.Clear();
+        var shieldReserveOurs = new List<Soldier> { mango1, e3, e4 };
+        for (int i = 0; i < 16; i++)
+            shieldReserveOurs.Add(new Soldier { Id = 380 + i, Serial = (uint)(380 + i), Owner = 1, Type = Crossbowman, X = 230, Y = 200, Health = 1000, MaxHealth = 1000 });
+        cap.frontierHomeGuard.Clear();
+        cap.frontierMarching = true;
+        cap.nextShieldBuild = 0;
+        cap.activeOrder = null;
+        cap.RunFrontierShields(25500, shieldReserveOurs, new List<Soldier>(), siegeSites, &hud);
+        RequireSC(cap.FrontierShieldCrewNeeded >= 1 && cap.pendingShieldBuilder == 0,
+            "RunFrontierShields must reserve 2 engineers per standing tower Mangonel (needed=" + cap.FrontierShieldCrewNeeded + ", pending=" + cap.pendingShieldBuilder + ")");
+        cap.frontierMarching = false;
+
+        // Also verify RecruitFrontierMoat and RunFrontierMoat reserve 2 engineers per standing Mangonel.
+        cap.frontierRoster.Clear();
+        cap.frontierRoster[Mangonel] = 1;
+        cap.frontierRoster[Engineer] = 2;
+        cap.frontierMoat.Clear();
+        cap.frontierMoat.Add(new MoatCell { X = 225, Y = 200 });
+        for (uint g = 1; g <= 12; g++) cap.frontierHomeGuard.Add(9100 + g);
+        sink.Clear();
+        cap.nextFrontierHire = 0;
+        hud.gold = 500;
+        hud.total_food = 50;
+        hud.peasants_available_for_troops = 6;
+        bool hiredMoatEng = cap.RecruitFrontierMoat(25600, &hud);
+        RequireSC(hiredMoatEng && sink.Recruited.Count == 1 && sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_ENGINEER,
+            "RecruitFrontierMoat must reserve 2 engineers for standing Mangonel rather than counting them as spare diggers");
+        cap.nextMoatSurvey = 999999;
+        cap.nextMoatOrder = 0;
+        cap.activeOrder = null;
+        cap.markingMoat = null;
+        cap.frontierDiggers.Clear();
+        bool dugWithReservedOnly = cap.RunFrontierMoat(25700, &hud, new List<Soldier> { mango1, e3, e4 }, fullSites);
+        RequireSC(!dugWithReservedOnly && cap.frontierDiggers.Count == 0,
+            "RunFrontierMoat must not pull the 2 engineers reserved for a standing tower Mangonel onto moat digging");
+        var e5 = new Soldier { Id = 334, Serial = 334, Owner = 1, Type = Engineer, X = 188, Y = 200, Health = 1000, MaxHealth = 1000 };
+        cap.RunFrontierMoat(25800, &hud, new List<Soldier> { mango1, e3, e4, e5 }, fullSites);
+        RequireSC(cap.frontierDiggers.Contains(e5.Serial) && !cap.frontierDiggers.Contains(e3.Serial) && !cap.frontierDiggers.Contains(e4.Serial),
+            "RunFrontierMoat may assign a 3rd spare engineer while keeping the 2 Mangonel engineers reserved");
+        cap.frontierMoat.Clear();
+        cap.frontierDiggers.Clear();
+        cap.markingMoat = null;
 
         // 3K. Captain.CanBuildEngineersGuild respects opening economy safety and unlocks with standing artillery tower.
         var guildHud = default(E.PlayStateReturnData);
