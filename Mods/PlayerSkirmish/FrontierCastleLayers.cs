@@ -82,7 +82,7 @@ public sealed unsafe partial class Captain {
         // + priority +2 projecting towers + verified stairs + flush outward belt before early eco builds.
         TeamEnclosure plan=null;
         if(group.Count==1 || wallPlanPath==null) {
-            plan=TeamEnclosure.PlanRing1(new List<Building>{home},enemy,buildings,read,effectiveMapSize);
+            plan=TeamEnclosure.PlanRing1(new List<Building>{home},enemy,buildings,read,effectiveMapSize,group.Count>1 ? group : null);
         }
         if(plan==null) {
             if(group.Count>1 && seat!=group.Min(k=>k.Owner))return;
@@ -130,13 +130,9 @@ public sealed unsafe partial class Captain {
         foreach(var failed in curtain.Where(s=>CastleTowerMapper(s.Mapper) && s.Tries>=6 && !buildings.Any(b=>b.Owner==seat && b.Type==TowerStructureForMapper(s.Mapper) && SupportDistance(b.X,b.Y,s.X,s.Y)<=3)).ToArray()) {
             var post=shared.Sites.FirstOrDefault(s=>s.Mapper==failed.Mapper && s.X==failed.X && s.Y==failed.Y);if(post==null)continue;
             shared.Sites.RemoveAll(s=>s==post || s.ForTower==post);
-            // If an abandoned tower cursor sat on the curtain boundary (e.g., East/South SquareTower 113),
-            // restore a plain curtain wall tile at that cursor so the perimeter can seal cleanly.
-            if(shared.IsOnBoundaryOutline(post.X,post.Y) &&
-                !shared.Sites.Any(s=>s.X==post.X && s.Y==post.Y) &&
-                !TeamEnclosure.NaturalBarrier(read(post.X,post.Y))) {
-                shared.Sites.Add(new TeamEnclosure.Site{X=post.X,Y=post.Y,Mapper=WallMapper});
-            }
+            // Restore ALL missing Ring 1 outline OR Ring 2/3 min-cut contour wall tiles across the
+            // abandoned tower's footprint so the perimeter seals physically without a 3-6 tile hole.
+            shared.RestoreContourWallsForRemovedTower(post,read);
             RefreshCurtain();
             LayerStatus(tick,"constrained tower site refused six funded attempts at "+failed.X+","+failed.Y+"; retaining seal/access priority without a fixed tower-count lock");
             if(wallPlanPath!=null && seat==shared.Keeps.Min(k=>k.Owner))PublishFrontierWall();
@@ -555,7 +551,7 @@ public sealed unsafe partial class Captain {
             if(FootprintHitsPlannedStairPad(plan.Type,sx,sy))continue;
             string reason;
             if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,4,reserveRadius,out reason))continue;
-            if(plan.Type==StoneBarracks && !CastleServicePolicy.FlatServiceFootprint(sx,sy,layerTerrain,-3,2))continue;
+            if(plan.Type==StoneBarracks && !CastleServicePolicy.StoneBarracksFootprintValid(sx,sy,layerTerrain))continue;
             string estateWhy;
             if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,layerTerrain(sx,sy),out estateWhy))continue;
             if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
@@ -685,9 +681,11 @@ public sealed unsafe partial class Captain {
             }
             return false;
         };
-        // Exact 6x6 [-3..+2] flat-terrace pass for StoneBarracks on narrow Bow Ridge shelves where
-        // a 7x7 ClearCursor envelope (+3 rim) clips an adjacent cliff/slope while the actual 6x6 footprint is flat & clear.
-        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,int[],bool> pickExact6x6Barracks=(pool,routesFilter,chosen)=>{
+        // Exact flat-terrace pass for StoneBarracks on narrow Bow Ridge shelves:
+        // verifies DE 2.8.2 MAPPER_BARRACKS_STONE (87) native footprint (rocks/shrubs/trees/elevation<=200/organism/slope)
+        // and native enemy-proximity rules (15t enemy unit / 20t enemy building) when a 7x7 envelope clips a nearby cliff.
+        var barracksFoes=observedAllEnemyUnits ?? observedEnemyTroops;
+        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,int,int,int[],bool> pickExactBarracks=(pool,routesFilter,minOff,maxOff,chosen)=>{
             if(routesFilter==null || routesFilter.Count==0)return false;
             foreach(var slot in pool) {
                 int sx=slot.X,sy=slot.Y;
@@ -699,15 +697,16 @@ public sealed unsafe partial class Captain {
                 if(home!=null && !WithinKeepEstate(home,buildings,sx,sy))continue;
                 if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
                 if(FootprintHitsPlannedStairPad(plan.Type,sx,sy))continue;
-                if(!CastleServicePolicy.FlatServiceFootprint(sx,sy,cachedRead,-3,2))continue;
+                if(!CastleServicePolicy.StoneBarracksFootprintValid(sx,sy,cachedRead,minOff,maxOff))continue;
                 bool fpClear=true;
-                for(int dx=-3;dx<=2 && fpClear;dx++) for(int dy=-3;dy<=2;dy++) {
+                for(int dx=minOff;dx<=maxOff && fpClear;dx++) for(int dy=minOff;dy<=maxOff;dy++) {
                     int px=sx+dx, py=sy+dy;
                     if(exteriorReserved(px,py) || FrontierMineralReserved(plan.Type,px,py)) { fpClear=false; break; }
-                    var t=cachedRead(px,py);
-                    if((t.logic_layer & 0x1000)!=0 || t.town_iron>0 || t.town_stone_value>0) { fpClear=false; break; }
                 }
                 if(!fpClear)continue;
+                if(barracksFoes!=null && barracksFoes.Count>0 &&
+                    ClearanceHasEnemy(sx,sy,ClearancePolicy.MapperStoneBarracks,StoneBarracks,0,false,false,false,barracksFoes))continue;
+                if(buildings!=null && buildings.Any(b=>b!=null && Opposes(b.Owner) && SupportDistance(b.X,b.Y,sx,sy)<=20))continue;
                 string estateWhy;
                 if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,cachedRead(sx,sy),out estateWhy))continue;
                 if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
@@ -803,12 +802,14 @@ public sealed unsafe partial class Captain {
                 if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(home.X+dx,home.Y+dy,68);
             if(pick(barracksPool,localRoutes,false,3,3,true,chosenOut) ||
                 pick(barracksPool,getWideRoutes(),false,3,3,true,chosenOut) ||
-                pickExact6x6Barracks(exteriorPool,localRoutes,chosenOut) ||
-                pickExact6x6Barracks(barracksPool,localRoutes,chosenOut) ||
-                pickExact6x6Barracks(exteriorPool,getWideRoutes(),chosenOut) ||
-                pickExact6x6Barracks(barracksPool,getWideRoutes(),chosenOut) ||
-                pick(exteriorPool,getWideRoutes(),false,3,3,false,chosenOut) ||
-                pick(barracksPool,getWideRoutes(),false,3,3,false,chosenOut)) {
+                pickExactBarracks(exteriorPool,localRoutes,-3,2,chosenOut) ||
+                pickExactBarracks(barracksPool,localRoutes,-3,2,chosenOut) ||
+                pickExactBarracks(exteriorPool,getWideRoutes(),-3,2,chosenOut) ||
+                pickExactBarracks(barracksPool,getWideRoutes(),-3,2,chosenOut) ||
+                pickExactBarracks(exteriorPool,localRoutes,-2,2,chosenOut) ||
+                pickExactBarracks(barracksPool,localRoutes,-2,2,chosenOut) ||
+                pickExactBarracks(exteriorPool,getWideRoutes(),-2,2,chosenOut) ||
+                pickExactBarracks(barracksPool,getWideRoutes(),-2,2,chosenOut)) {
                 x=chosenOut[0];y=chosenOut[1];
                 return true;
             }

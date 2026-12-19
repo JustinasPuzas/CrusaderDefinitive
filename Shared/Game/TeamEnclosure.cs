@@ -581,6 +581,66 @@ namespace Crusader.Game
             }
         }
 
+        public bool IsContourTile(int x,int y)
+        {
+            if(!GameWorld.ContainsCoordinate(x,y))return false;
+            if(interiorDist!=null) {
+                int lx=x-interiorX0, ly=y-interiorY0;
+                if(lx<0 || lx>=interiorW || ly<0 || ly>=interiorH)return false;
+                if(interiorDist[ly*interiorW+lx]!=1)return false;
+                return lx==0 || lx==interiorW-1 || ly==0 || ly==interiorH-1 ||
+                    interiorDist[ly*interiorW+lx-1]==0 || interiorDist[ly*interiorW+lx+1]==0 ||
+                    interiorDist[(ly-1)*interiorW+lx]==0 || interiorDist[(ly+1)*interiorW+lx]==0;
+            }
+            return IsOnBoundaryOutline(x,y);
+        }
+
+        public bool TowerCoversContourGap(int cx,int cy,int mapper,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+        {
+            if(mapper!=110 && mapper!=113 && mapper!=RoundTowerMapper)return false;
+            int lo,hi; ProjectingTowerFootprintBounds(mapper,out lo,out hi);
+            var survey=buildings!=null && read!=null ? new Survey(read,buildings,Keeps) : null;
+            for(int dx=lo;dx<=hi;dx++)for(int dy=lo;dy<=hi;dy++) {
+                int tx=cx+dx, ty=cy+dy;
+                if(!IsContourTile(tx,ty))continue;
+                if(Sites.Any(s=>(s.Mapper==25 && !s.TowerAccess && s.X==tx && s.Y==ty) ||
+                    (GateMapper(s.Mapper) && Distance(s.X,s.Y,tx,ty)<=GateHalfExtent(s.Mapper))))continue;
+                if(read!=null) {
+                    var t=read(tx,ty);
+                    if(NaturalBarrier(t) || (survey!=null && survey.Friendly(t)))continue;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        public int RestoreContourWallsForRemovedTower(Site post,Func<int,int,E.LogicDebugInfo> read)
+        {
+            if(post==null || (post.Mapper!=110 && post.Mapper!=113 && post.Mapper!=RoundTowerMapper))return 0;
+            int lo,hi; ProjectingTowerFootprintBounds(post.Mapper,out lo,out hi);
+            int restored=0;
+            for(int dx=lo;dx<=hi;dx++)for(int dy=lo;dy<=hi;dy++) {
+                int tx=post.X+dx, ty=post.Y+dy;
+                if(!GameWorld.ContainsCoordinate(tx,ty))continue;
+                bool onContour=IsContourTile(tx,ty) || (tx==post.X && ty==post.Y && IsOnBoundaryOutline(tx,ty));
+                if(!onContour)continue;
+                if(Sites.Any(s=>(s.Mapper==25 && !s.TowerAccess && s.X==tx && s.Y==ty) ||
+                    (GateMapper(s.Mapper) && Distance(s.X,s.Y,tx,ty)<=GateHalfExtent(s.Mapper))))continue;
+                if(read!=null && NaturalBarrier(read(tx,ty)))continue;
+                var wallSite=new Site{X=tx,Y=ty,Mapper=25,BeltRole=BeltInfo!=null ? CastlePlanScratch.RoleCourse1 : (byte)0};
+                Sites.Add(wallSite);
+                if(BeltInfo!=null) {
+                    int k=Key(tx,ty);
+                    BeltInfo.TowerTiles.Remove(k);
+                    if(BeltInfo.Course1Tiles.Add(k)) BeltInfo.Course1Sites.Add(wallSite);
+                    BeltInfo.MasonryTiles.Add(k);
+                    BeltInfo.RoleByKey[k]=CastlePlanScratch.RoleCourse1;
+                }
+                restored++;
+            }
+            return restored;
+        }
+
         public bool IsClosed(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
         {
             return SitesClosed(Sites.Where(p=>!p.TowerAccess && (p.Mapper==25 || GateMapper(p.Mapper))),buildings,read);
@@ -1417,6 +1477,36 @@ namespace Crusader.Game
             return true;
         }
 
+        private bool TouchesKeepCoreForBypass(int px,int py)
+        {
+            for(int i=0;i<Keeps.Count;i++) {
+                var k=Keeps[i];
+                // Keep 8x8 body [k.X..k.X+7, k.Y..k.Y+7] plus 2-tile doorway clearance ring.
+                if(px>=k.X-2 && px<=k.X+9 && py>=k.Y-2 && py<=k.Y+9)return true;
+            }
+            return false;
+        }
+
+        private bool BlocksOwnGateForBypass(int px,int py)
+        {
+            for(int i=0;i<Sites.Count;i++) {
+                var g=Sites[i];
+                if(!GateMapper(g.Mapper))continue;
+                int half=GateHalfExtent(g.Mapper);
+                if(Distance(g.X,g.Y,px,py)<=half+1)return true;
+                int gdx,gdy;
+                GateDirection(g,out gdx,out gdy);
+                if(gdx!=0 || gdy!=0) {
+                    int along=(px-g.X)*gdx+(py-g.Y)*gdy;
+                    int across=Math.Abs((px-g.X)*gdy-(py-g.Y)*gdx);
+                    if(across<=2 && Math.Abs(along)<=7)return true;
+                } else if(Distance(g.X,g.Y,px,py)<6) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public bool TryBypass(int x,int y,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,
             IEnumerable<TeamEnclosure> innerRings,HashSet<int> failedWallKeys)
         {
@@ -1446,11 +1536,11 @@ namespace Crusader.Game
                             for(int i=-left;i<=right;i++)bypass.Add(Key(x+i*dy+depth*dx,y+i*dx+depth*dy));
                             for(int j=0;j<n;j++)foreach(int end in new[]{-left,right})
                                 bypass.Add(Key(x+end*dy+j*dx*sign,y+end*dx+j*dy*sign));
-                            if(sign<0 && bypass.Any(p=>Keeps.Any(k=>Distance(p/Width,p%Width,k.X,k.Y)<=9)))continue;
+                            if(sign<0 && bypass.Any(p=>TouchesKeepCoreForBypass(p/Width,p%Width)))continue;
                             if(bypass.Any(p=>!GameWorld.ContainsCoordinate(p/Width,p%Width) ||
                                 !BypassCellClear(survey,p/Width,p%Width,innerGates,failedWallKeys,targetKey))) continue;
-                            // Do not draw across the outer approach of our gate, any inner gate outlet, or into an existing bypass.
-                            if(bypass.Any(p=>Sites.Any(g=>GateMapper(g.Mapper) && Distance(g.X,g.Y,p/Width,p%Width)<6)) ||
+                            // Do not draw across our gate's body/passage lane, any inner gate outlet, or into an existing bypass.
+                            if(bypass.Any(p=>BlocksOwnGateForBypass(p/Width,p%Width)) ||
                                 bypass.Any(p=>original.Contains(p) && p!=Key(x-left*dy,y-left*dx) && p!=Key(x+right*dy,y+right*dx)))continue;
                             if(TryApplyValidatedBypass(replaced,bypass,original,survey,rings,buildings,read,bypassBaseline))
                                 return true;
@@ -1487,8 +1577,11 @@ namespace Crusader.Game
                 }
             }
 
-            // 2. Collect clear anchor wall endpoints touching blockedRun on the contour.
+            // 2. Collect clear anchor endpoints touching blockedRun on the contour.
+            //    Prefer planned wall tiles in original; if blockedRun abuts a NaturalBarrier, standing Tower,
+            //    or Gate on one side (e.g. Bow Ridge cliff abutment at 436,388), allow those as anchors too!
             var anchors=new List<int>();
+            var barrierAnchors=new List<int>();
             foreach(int bk in blockedRun) {
                 int bx=bk/Width, by=bk%Width;
                 for(int ddx=-1;ddx<=1;ddx++) for(int ddy=-1;ddy<=1;ddy++) {
@@ -1496,9 +1589,19 @@ namespace Crusader.Game
                     int nx=bx+ddx, ny=by+ddy;
                     if(!GameWorld.ContainsCoordinate(nx,ny))continue;
                     int nk=Key(nx,ny);
-                    if(!original.Contains(nk) || blockedRun.Contains(nk) || anchors.Contains(nk))continue;
-                    if(BypassCellClear(survey,nx,ny,innerGates,failedWallKeys,targetKey)) anchors.Add(nk);
+                    if(blockedRun.Contains(nk))continue;
+                    if(original.Contains(nk)) {
+                        if(!anchors.Contains(nk) && BypassCellClear(survey,nx,ny,innerGates,failedWallKeys,targetKey))
+                            anchors.Add(nk);
+                    } else if(Math.Abs(ddx)+Math.Abs(ddy)==1 && !barrierAnchors.Contains(nk)) {
+                        var nt=survey.Tile(nx,ny);
+                        if(NaturalBarrier(nt) || survey.Friendly(nt)) barrierAnchors.Add(nk);
+                    }
                 }
+            }
+            if(anchors.Count<2) {
+                foreach(int ba in barrierAnchors)
+                    if(!anchors.Contains(ba)) anchors.Add(ba);
             }
             if(anchors.Count<2)return false;
 
@@ -1518,6 +1621,7 @@ namespace Crusader.Game
 
             // Allow stepping anchors up to 4 clear tiles outward along the contour if tight detour fails.
             Func<int,HashSet<int>,int> stepOutward=(anchor,excluded)=>{
+                if(!original.Contains(anchor))return -1;
                 int ax=anchor/Width, ay=anchor%Width;
                 int bestNext=-1;
                 for(int pass=0;pass<2 && bestNext<0;pass++) {
@@ -1557,7 +1661,7 @@ namespace Crusader.Game
                 minY=Math.Max(0,Math.Min(minY,Math.Min(ay,by))-12);
                 maxY=Math.Min(Width-1,Math.Max(maxY,Math.Max(ay,by))+12);
 
-                // Bounded 4-way BFS from endA to endB avoiding blockedRun, gates, keeps, inner-ring interiors, and slopes.
+                // Bounded 4-way BFS from endA to endB avoiding blockedRun, gate bodies/lanes, keep cores, inner rings, and slopes.
                 var prev=new Dictionary<int,int>();
                 var bfs=new Queue<int>();
                 prev[endA]=-1;
@@ -1576,8 +1680,8 @@ namespace Crusader.Game
                             if(original.Contains(nk))continue;
                             if(!BypassCellClear(survey,nx,ny,innerGates,failedWallKeys,targetKey))continue;
                             if(IsDividerExclusion(nx,ny))continue;
-                            if(Keeps.Any(k=>Distance(nx,ny,k.X,k.Y)<=9))continue;
-                            if(Sites.Any(g=>GateMapper(g.Mapper) && Distance(g.X,g.Y,nx,ny)<6))continue;
+                            if(TouchesKeepCoreForBypass(nx,ny))continue;
+                            if(BlocksOwnGateForBypass(nx,ny))continue;
                             if(rings.Any(r=>r.ContainsInterior(nx,ny,0)))continue;
                         }
                         prev[nk]=cur;
@@ -1587,6 +1691,12 @@ namespace Crusader.Game
                 if(!reached)continue;
                 var bypass=new HashSet<int>();
                 for(int cur=endB;cur!=-1;cur=prev[cur]) bypass.Add(cur);
+                if(bypass.Count<=2 && (!original.Contains(endA) || !original.Contains(endB))) {
+                    // Direct 1-tile barrier-to-wall bridge: allow if virtual PhysicalContour stays sealed!
+                    if(TryApplyValidatedBypass(replaced,bypass,original,survey,rings,buildings,read,baseline))
+                        return true;
+                    continue;
+                }
                 if(bypass.Count<=2)continue;
                 if(TryApplyValidatedBypass(replaced,bypass,original,survey,rings,buildings,read,baseline))
                     return true;
@@ -1599,6 +1709,7 @@ namespace Crusader.Game
             var savedSites=Sites.ToList();
             var savedTowerAccess=Sites.Select(s=>s.TowerAccess).ToList();
             var savedReserved=new HashSet<int>(reserved);
+            var savedBoundary=boundary;
             List<Site> savedBeltC1Sites=BeltInfo!=null ? BeltInfo.Course1Sites.ToList() : null;
             HashSet<int> savedBeltC1Tiles=BeltInfo!=null ? new HashSet<int>(BeltInfo.Course1Tiles) : null;
             HashSet<int> savedBeltMasonry=BeltInfo!=null ? new HashSet<int>(BeltInfo.MasonryTiles) : null;
@@ -1614,6 +1725,7 @@ namespace Crusader.Game
                 Sites.Add(savedSites[i]);
             }
             reserved.Clear(); reserved.UnionWith(savedReserved);
+            boundary=savedBoundary;
             if(BeltInfo!=null) {
                 BeltInfo.Course1Sites.Clear(); BeltInfo.Course1Sites.AddRange(savedBeltC1Sites);
                 BeltInfo.Course1Tiles.Clear(); BeltInfo.Course1Tiles.UnionWith(savedBeltC1Tiles);
@@ -1649,6 +1761,10 @@ namespace Crusader.Game
                     BeltInfo.MasonryTiles.Add(p);
                     BeltInfo.RoleByKey[p]=CastlePlanScratch.RoleCourse1;
                 }
+                if(x<boundary.L)boundary.L=x;
+                if(x>boundary.R)boundary.R=x;
+                if(y<boundary.T)boundary.T=y;
+                if(y>boundary.B)boundary.B=y;
                 Reserve(x,y,3);
             }
         }
@@ -1673,7 +1789,7 @@ namespace Crusader.Game
                 for(int i=-d;i<=b;i++)path.Add(Key(cx-d*ix,cy+i*iy));
                 for(int i=-d;i<=0;i++) {path.Add(Key(cx+a*ix,cy+i*iy)); path.Add(Key(cx+i*ix,cy+b*iy));}
                 if(path.Any(p=> !BypassCellClear(s,p/Width,p%Width,innerGates,failedWallKeys,targetKey) || (p!=start && p!=end && original.Contains(p)) ||
-                    Sites.Any(g=>GateMapper(g.Mapper) && Distance(p/Width,p%Width,g.X,g.Y)<6)))continue;
+                    BlocksOwnGateForBypass(p/Width,p%Width)))continue;
                 if(TryApplyValidatedBypass(replaced,path,original,s,innerRings,buildings,read,baseline)) return true;
             }
             return false;

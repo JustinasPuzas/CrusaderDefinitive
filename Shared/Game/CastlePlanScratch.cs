@@ -672,7 +672,7 @@ namespace Crusader.Game
             for (int ly = 0; ly < h; ly++) { interiorMask[ly * w] = 0; interiorMask[ly * w + (w - 1)] = 0; }
 
             // Iterative peeling: trim spurs (deg<=1) and open-edge unbuildable/ford tiles until convergence.
-            for (int pass = 0; pass < 16; pass++)
+            for (int pass = 0; pass < 32; pass++)
             {
                 int remCount = 0;
                 for (int ly = 1; ly < h - 1; ly++)
@@ -707,6 +707,62 @@ namespace Crusader.Game
                             continue;
                         }
                         if (adjOpen && (tf & FlagBuildableWall) == 0 && (tf & FlagBarrier) == 0)
+                            BfsQueue[remCount++] = i;
+                    }
+                }
+                if (remCount == 0) break;
+                for (int r = 0; r < remCount; r++) interiorMask[BfsQueue[r]] = 0;
+            }
+
+            // Closure repair for open-edge unbuildable protected tiles (e.g. trees/slopes/standing buildings
+            // straddling the ProtectedMask rim): first try wrapping 1..3 tiles outward onto buildable DomainMask
+            // ground (zero allocations; stays off fords/barriers & within WallRadiusCap), then peel any remaining
+            // unbuildable open-edge non-seed tiles so ExtractContour NEVER silently drops a contour hole!
+            for (int wrap = 0; wrap < 3; wrap++)
+            {
+                int addCount = 0;
+                for (int ly = 2; ly < h - 2; ly++)
+                {
+                    int ro = ly * w;
+                    for (int lx = 2; lx < w - 2; lx++)
+                    {
+                        int i = ro + lx;
+                        if (interiorMask[i] == 0) continue;
+                        ushort tf = TerrainFlags[i];
+                        if ((tf & FlagBuildableWall) != 0 || (tf & FlagBarrier) != 0) continue;
+                        int ni = i - 1;
+                        if (interiorMask[ni] == 0 && DomainMask[ni] != 0 && (TerrainFlags[ni] & (FlagBarrier | FlagFord)) == 0 && (TerrainFlags[ni] & FlagBuildableWall) != 0 && addCount < MaxTiles) BfsQueue[addCount++] = ni;
+                        ni = i + 1;
+                        if (interiorMask[ni] == 0 && DomainMask[ni] != 0 && (TerrainFlags[ni] & (FlagBarrier | FlagFord)) == 0 && (TerrainFlags[ni] & FlagBuildableWall) != 0 && addCount < MaxTiles) BfsQueue[addCount++] = ni;
+                        ni = i - w;
+                        if (interiorMask[ni] == 0 && DomainMask[ni] != 0 && (TerrainFlags[ni] & (FlagBarrier | FlagFord)) == 0 && (TerrainFlags[ni] & FlagBuildableWall) != 0 && addCount < MaxTiles) BfsQueue[addCount++] = ni;
+                        ni = i + w;
+                        if (interiorMask[ni] == 0 && DomainMask[ni] != 0 && (TerrainFlags[ni] & (FlagBarrier | FlagFord)) == 0 && (TerrainFlags[ni] & FlagBuildableWall) != 0 && addCount < MaxTiles) BfsQueue[addCount++] = ni;
+                    }
+                }
+                if (addCount == 0) break;
+                for (int a = 0; a < addCount; a++) interiorMask[BfsQueue[a]] = 1;
+            }
+            for (int pass = 0; pass < 32; pass++)
+            {
+                int remCount = 0;
+                for (int ly = 1; ly < h - 1; ly++)
+                {
+                    int ro = ly * w;
+                    for (int lx = 1; lx < w - 1; lx++)
+                    {
+                        int i = ro + lx;
+                        if (interiorMask[i] == 0) continue;
+                        bool isSeed = false;
+                        for (int s = 0; s < seedCount; s++) if (seedIndices[s] == i) { isSeed = true; break; }
+                        if (isSeed) continue;
+                        ushort tf = TerrainFlags[i];
+                        bool adjOpen =
+                            (interiorMask[i - 1] == 0 && (TerrainFlags[i - 1] & FlagBarrier) == 0) ||
+                            (interiorMask[i + 1] == 0 && (TerrainFlags[i + 1] & FlagBarrier) == 0) ||
+                            (interiorMask[i - w] == 0 && (TerrainFlags[i - w] & FlagBarrier) == 0) ||
+                            (interiorMask[i + w] == 0 && (TerrainFlags[i + w] & FlagBarrier) == 0);
+                        if (adjOpen && ((tf & FlagFord) != 0 || ((tf & FlagBuildableWall) == 0 && (tf & FlagBarrier) == 0)))
                             BfsQueue[remCount++] = i;
                     }
                 }
@@ -1024,7 +1080,6 @@ namespace Crusader.Game
                     GlobalForbidMoat[i] = 1;
                     continue;
                 }
-                if (forbidMasonry != null && forbidMasonry[i] != 0) continue;
                 byte d = OutDist[i];
                 ushort tf = TerrainFlags[i];
                 bool buildable = (tf & FlagBuildableWall) != 0 && (tf & FlagFord) == 0;
@@ -1036,12 +1091,15 @@ namespace Crusader.Game
                     }
                     else if (buildable)
                     {
+                        // Never silently drop a primary d=0 C1 contour wall via forbidMasonry
+                        // (which would bake a physical breach into a closed Ring 2/3 plan).
                         BeltRole[i] = RoleCourse1;
                         GlobalForbidMoat[i] = 1;
                         c1Count++;
                     }
                     continue;
                 }
+                if (forbidMasonry != null && forbidMasonry[i] != 0) continue;
                 if (gateCutBelt != null && gateCutBelt[i] != 0) continue;
                 if (!buildable) continue;
                 if (d == 1)

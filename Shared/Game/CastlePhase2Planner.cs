@@ -1047,7 +1047,11 @@ namespace Crusader.Game
             {
                 if (r1Int[i] != 0 || (r1BeltPlus5[i] != 0 && (scratch.TerrainFlags[i] & CastlePlanScratch.FlagBarrier) == 0 &&
                     (scratch.TerrainFlags[i] & CastlePlanScratch.FlagFord) == 0))
-                    scratch.SourceMask[i] = 1;
+                {
+                    int wx = win.X0 + (i % win.W), wy = win.Y0 + (i / win.W);
+                    if (r1Int[i] != 0 || WithinWallRadiusCap(wx, wy, keeps, mapSize))
+                        scratch.SourceMask[i] = 1;
+                }
             }
             foreach (var pad in info.ManufacturingPads)
             {
@@ -1055,9 +1059,11 @@ namespace Crusader.Game
                 {
                     for (int dx = -5; dx < 10; dx++)
                     {
-                        int li = LocalIndex(pad.TopLeftX + dx, pad.TopLeftY + dy, win);
+                        int gx = pad.TopLeftX + dx, gy = pad.TopLeftY + dy;
+                        int li = LocalIndex(gx, gy, win);
                         if (li >= 0 && (scratch.TerrainFlags[li] & CastlePlanScratch.FlagBarrier) == 0 &&
-                            (scratch.TerrainFlags[li] & CastlePlanScratch.FlagFord) == 0)
+                            (scratch.TerrainFlags[li] & CastlePlanScratch.FlagFord) == 0 &&
+                            WithinWallRadiusCap(gx, gy, keeps, mapSize))
                             scratch.SourceMask[li] = 1;
                     }
                 }

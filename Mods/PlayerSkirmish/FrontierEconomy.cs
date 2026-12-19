@@ -3360,14 +3360,49 @@ public sealed unsafe partial class Captain
 
     private static void FearFootprintBounds(int structureType, out int minOff, out int maxOff)
     {
-        if (structureType == Dungeon)
+        // Verified DE 2.8.2 (CrusaderDE.dll 0x6a190):
+        //   - Dungeon (307), Cess Pit (301..304), Dancing Bear (324): 5x5 [-2..+2]
+        //   - Maypole (175): 3x3 [-1..+1]
+        //   - Garden (160): 2x2 [-1..0]
+        if (structureType == Dungeon || structureType == DancingBear || IsBadFearStructure(structureType))
         {
             minOff = -2;
             maxOff = 2;
             return;
         }
+        if (structureType == Garden)
+        {
+            minOff = -1;
+            maxOff = 0;
+            return;
+        }
         minOff = -1;
         maxOff = 1;
+    }
+
+    private static int CombatSurgeGoodTarget(int population, int currentFearFactor)
+    {
+        int baseNeeded = EconomyPolicy.FearBuildingCount(population);
+        if (currentFearFactor >= 1) return baseNeeded;
+        // DE 2.8.2 requires enough Good Fear structures relative to population to cross hud->fear_factor >= +1
+        // (1-2 Dancing Bears leave fear_factor == 0!). Expand target boundedly until +1 registers live.
+        int minForPlusOne = Math.Max(baseNeeded + 3, (population > 0 ? population / 12 : 0) + 3);
+        return Math.Min(14, minForPlusOne);
+    }
+
+    private List<BuildOption> OrderedFearOptions(FearPosture posture)
+    {
+        var check = mapperAvailable ?? E.IsMapperAvailable;
+        string[] keys = posture == FearPosture.EconomyBoom
+            ? new[] { "cesspit", "dunkingstool", "dungeon", "gallows" }
+            : new[] { "dancingbear", "maypole", "garden" };
+        var result = new List<BuildOption>();
+        for (int i = 0; i < keys.Length; i++)
+        {
+            BuildOption opt = BuildOption.Find(keys[i]);
+            if (opt != null && check((int)opt.Mapper)) result.Add(opt);
+        }
+        return result;
     }
 
     private static void ReligionFootprintBounds(ReligionTier tier, out int minOff, out int maxOff)
@@ -3764,32 +3799,42 @@ public sealed unsafe partial class Captain
         }
         int goodRebuildCooldown = (!peaceActive && lastGoodFearDemolishWasWartime) ? WartimeCombatSurgeDwellTicks : FearPostureDwellTicks;
         bool goodRebuildCooling = hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < goodRebuildCooldown;
-        if (!goodRebuildCooling && dec.Posture == FearPosture.CombatSurge &&
-            ownBad.Count == 0 && effectiveGood < needed &&
+        int goodTarget = CombatSurgeGoodTarget(hud->population, hud->fear_factor);
+        bool keepBuildingGood = dec.Posture == FearPosture.CombatSurge || (hud->fear_factor < 1 && ownBad.Count == 0);
+        if (!goodRebuildCooling && keepBuildingGood &&
+            ownBad.Count == 0 && effectiveGood < goodTarget &&
             hud->fear_factor < 5 && tick >= nextFearActionTick)
         {
-            BuildOption opt = SelectCostOptimalFearOption(FearPosture.CombatSurge);
-            if (opt == null) return false;
-            int structType = (int)opt.Structure;
-            if (settlementRequests != null && settlementRequests.ContainsKey(structType)) return false;
-            int cost = MapperGoldCost(opt.Mapper);
-            if (frontierFearSpendGold + cost > MaxFearMatchSpendGold) return false;
+            var options = OrderedFearOptions(FearPosture.CombatSurge);
+            if (options.Count == 0) return false;
             int availGold = LiveAvailableGold(hud, PendingGoldDebits(clock), 0);
-            if (availGold - cost < GoodFearCashReserve(hud)) return false;
-            int x, y;
-            string why;
-            if (!FindSafeFearPlacementSite(opt, clock, own, buildings, out x, out y, out why))
+            int cashReserve = GoodFearCashReserve(hud);
+            bool anyInFlight = false;
+            for (int oi = 0; oi < options.Count; oi++)
             {
-                nextFearActionTick = tick + 300;
-                return false;
+                BuildOption opt = options[oi];
+                int structType = (int)opt.Structure;
+                if (settlementRequests != null && settlementRequests.ContainsKey(structType))
+                {
+                    anyInFlight = true;
+                    continue;
+                }
+                int cost = MapperGoldCost(opt.Mapper);
+                if (frontierFearSpendGold + cost > MaxFearMatchSpendGold) continue;
+                if (availGold - cost < cashReserve) continue;
+                int x, y;
+                string why;
+                if (!FindSafeFearPlacementSite(opt, clock, own, buildings, out x, out y, out why))
+                    continue;
+                var plan = new Plan(opt.Name, goodTarget, 34);
+                if (TryFrontierSettlementBuild(plan, tick, hud, own, board, x, y, why))
+                {
+                    frontierFearSpendGold += cost;
+                    nextFearActionTick = tick + FearBuildCadenceTicks;
+                    return true;
+                }
             }
-            var plan = new Plan(opt.Name, needed, 34);
-            if (TryFrontierSettlementBuild(plan, tick, hud, own, board, x, y, why))
-            {
-                frontierFearSpendGold += cost;
-                nextFearActionTick = tick + FearBuildCadenceTicks;
-                return true;
-            }
+            if (!anyInFlight) nextFearActionTick = tick + 300;
         }
         return false;
     }

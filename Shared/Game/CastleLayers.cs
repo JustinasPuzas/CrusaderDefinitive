@@ -306,7 +306,7 @@ public sealed partial class TeamEnclosure {
     //     and final-layout courtyard BFS confirming roof == P1.
     //   - Zero-gap flush outward belt reserve (d = 1..3 immediately outside outer wall/tower face; 0 dry bank).
     public static TeamEnclosure PlanRing1(List<Building> keeps, Building enemy, IList<Building> buildings,
-        Func<int,int,E.LogicDebugInfo> read, int mapSize = 800) {
+        Func<int,int,E.LogicDebugInfo> read, int mapSize = 800, IList<Building> alliedKeeps = null) {
         if(keeps==null || keeps.Count==0 || enemy==null || buildings==null || read==null)return null;
         var keep=keeps[0];
         var survey=new Survey(read,buildings,keeps);
@@ -315,6 +315,31 @@ public sealed partial class TeamEnclosure {
         // Keep (8x8) with 3-tile perimeter aisle.
         MarkBox(padForbid,keep.X,keep.Y,8,3);
         MarkBox(info.CorePadTiles,keep.X,keep.Y,8,0);
+
+        // Identify nearby allied/neighbor keeps (<= 72 tiles, e.g. MP-Two Falls dist=44.6) so solo Ring 1
+        // core pads, SP2, bounding outline, and gates NEVER collide with an allied teammate's keep/estate halo.
+        var nearbyAllies=new List<Building>();
+        if(alliedKeeps!=null) {
+            foreach(var ak in alliedKeeps)
+                if(ak!=null && ak.Owner!=keep.Owner && Distance(keep.X,keep.Y,ak.X,ak.Y)<=AlliedUnionMaxKeepDistance)
+                    nearbyAllies.Add(ak);
+        } else {
+            foreach(var b in buildings)
+                if(b!=null && b.Type>=40 && b.Type<=44 && b.Owner!=keep.Owner && b.Owner!=enemy.Owner &&
+                    Distance(keep.X,keep.Y,b.X,b.Y)<=AlliedUnionMaxKeepDistance)
+                    nearbyAllies.Add(b);
+        }
+        foreach(var ak in nearbyAllies) {
+            MarkBox(padForbid,ak.X,ak.Y,8,12);
+            // Also forbid placing solo Ring 1 core pads past the midpoint into the ally's Voronoi half.
+            int minPx=Math.Max(0,keep.X-30), maxPx=Math.Min(Width-1,keep.X+38);
+            int minPy=Math.Max(0,keep.Y-30), maxPy=Math.Min(Width-1,keep.Y+38);
+            for(int px=minPx;px<=maxPx;px++)for(int py=minPy;py<=maxPy;py++) {
+                int dOwn=Distance(px,py,keep.X+3,keep.Y+3);
+                int dAlly=Distance(px,py,ak.X+3,ak.Y+3);
+                if(dAlly<dOwn+4)padForbid.Add(Key(px,py));
+            }
+        }
 
         // Locate existing SP1 or reserve a spiral 6x6 SP1, then lock contiguous 6x6 SP2.
         var ownPiles=buildings.Where(b=>b.Owner==keep.Owner && b.Type==CastleServicePolicy.StockpileType &&
@@ -332,6 +357,7 @@ public sealed partial class TeamEnclosure {
         var spForbid=new HashSet<int>();
         MarkBox(spForbid,keep.X,keep.Y,8,3);
         MarkBox(spForbid,sp1X,sp1Y,Math.Max(sp1W,sp1H),0);
+        foreach(var ak in nearbyAllies)MarkBox(spForbid,ak.X,ak.Y,8,12);
         int sp2X,sp2Y;
         bool hasSp2=FindContiguousStockpile2(survey,buildings,keep,sp1X,sp1Y,sp1W,sp1H,spForbid,keeps,mapSize,out sp2X,out sp2Y);
         MarkBox(padForbid,sp1X,sp1Y,Math.Max(sp1W,sp1H),3);
@@ -363,7 +389,8 @@ public sealed partial class TeamEnclosure {
             }
         }
 
-        // Tight Ring 1 bounding box around core pads (+7/+8 margin for 6-tile stairs + 3x3 landings).
+        // Tight Ring 1 bounding box around core pads (+7 margin for 6-tile stairs + 3x3 landings),
+        // trimmed on ally-facing sides so close allied keeps (<= 72t) never overlap each other's keep/estate halo.
         int coreMinX=keep.X,coreMaxX=keep.X+7,coreMinY=keep.Y,coreMaxY=keep.Y+7;
         foreach(int cell in info.CorePadTiles) {
             int cx=cell/Width,cy=cell%Width;
@@ -375,13 +402,40 @@ public sealed partial class TeamEnclosure {
             L=Math.Max(5,coreMinX-padMargin), R=Math.Min(Width-6,coreMaxX+padMargin),
             T=Math.Max(5,coreMinY-padMargin), B=Math.Min(Width-6,coreMaxY+padMargin)
         };
+        const int allyBoxHalo=10;
+        Func<Bounds,bool> hitsAllyHalo=cand=>{
+            for(int ai=0;ai<nearbyAllies.Count;ai++) {
+                var ak=nearbyAllies[ai];
+                if(cand.R>=ak.X-allyBoxHalo && cand.L<=ak.X+7+allyBoxHalo &&
+                    cand.B>=ak.Y-allyBoxHalo && cand.T<=ak.Y+7+allyBoxHalo)
+                    return true;
+            }
+            return false;
+        };
+        foreach(var ak in nearbyAllies) {
+            // Trim ally-facing side(s) back clear of ak's keep+estate halo (keeping at least 4 tiles past keep/core).
+            int safeL=ak.X+7+allyBoxHalo+1, safeR=ak.X-allyBoxHalo-1;
+            int safeT=ak.Y+7+allyBoxHalo+1, safeB=ak.Y-allyBoxHalo-1;
+            int minAllowedL=Math.Min(keep.X-4,coreMinX-4);
+            int maxAllowedR=Math.Max(keep.X+11,coreMaxX+4);
+            int minAllowedT=Math.Min(keep.Y-4,coreMinY-4);
+            int maxAllowedB=Math.Max(keep.Y+11,coreMaxY+4);
+            bool overlapX=box.R>=ak.X-allyBoxHalo && box.L<=ak.X+7+allyBoxHalo;
+            bool overlapY=box.B>=ak.Y-allyBoxHalo && box.T<=ak.Y+7+allyBoxHalo;
+            if(overlapX && overlapY) {
+                if(ak.X>keep.X+7 && box.R>safeR) box.R=Math.Max(maxAllowedR,safeR);
+                else if(ak.X+7<keep.X && box.L<safeL) box.L=Math.Min(minAllowedL,safeL);
+                if(ak.Y>keep.Y+7 && box.B>safeB) box.B=Math.Max(maxAllowedB,safeB);
+                else if(ak.Y+7<keep.Y && box.T<safeT) box.T=Math.Min(minAllowedT,safeT);
+            }
+        }
         if(mapSize>0 && mapSize<=400) {
             box.L=Math.Max(box.L,keep.X-WallRadiusCap400);
             box.R=Math.Min(box.R,keep.X+WallRadiusCap400);
             box.T=Math.Max(box.T,keep.Y-WallRadiusCap400);
             box.B=Math.Min(box.B,keep.Y+WallRadiusCap400);
         }
-        // Clear any unbuildable non-barrier edge tile with bounded expansion.
+        // Clear any unbuildable non-barrier edge tile with bounded expansion (avoiding nearby ally keep halos).
         var minBox=box;
         for(;;) {
             if(box.L<5 || box.T<5 || box.R>=Width-5 || box.B>=Width-5 ||
@@ -391,9 +445,19 @@ public sealed partial class TeamEnclosure {
             bool west=box.ClearSide(survey,0,box.L),east=box.ClearSide(survey,1,box.R);
             bool north=box.ClearSide(survey,2,box.T),south=box.ClearSide(survey,3,box.B);
             if(west && east && north && south)break;
-            if(!west)box.L--; if(!east)box.R++; if(!north)box.T--; if(!south)box.B++;
+            var nextBox=box;
+            if(!west)nextBox.L--; if(!east)nextBox.R++; if(!north)nextBox.T--; if(!south)nextBox.B++;
+            if(nearbyAllies.Count>0 && hitsAllyHalo(nextBox)) {
+                // If expanding outward would collide with a close ally's keep halo, trim inward 1 tile on the ally-facing side.
+                if(!west && nextBox.L<box.L && hitsAllyHalo(new Bounds{L=nextBox.L,R=box.R,T=box.T,B=box.B})) nextBox.L=box.L+1;
+                if(!east && nextBox.R>box.R && hitsAllyHalo(new Bounds{L=box.L,R=nextBox.R,T=box.T,B=box.B})) nextBox.R=box.R-1;
+                if(!north && nextBox.T<box.T && hitsAllyHalo(new Bounds{L=box.L,R=box.R,T=nextBox.T,B=box.B})) nextBox.T=box.T+1;
+                if(!south && nextBox.B>box.B && hitsAllyHalo(new Bounds{L=box.L,R=box.R,T=box.T,B=nextBox.B})) nextBox.B=box.B-1;
+                if(nextBox.R-nextBox.L<16 || nextBox.B-nextBox.T<16)return null;
+            }
+            box=nextBox;
         }
-        // Snap any side onto a nearby NaturalBarrierEx edge if it strictly reduces paid wall tiles.
+        // Snap any side onto a nearby NaturalBarrierEx edge if it strictly reduces paid wall tiles without hitting an ally halo.
         for(int side=0;side<4;side++) {
             var bestBox=box; int bestCost=Cost(box,survey);
             for(int shift=1;shift<=6;shift++) {
@@ -402,6 +466,7 @@ public sealed partial class TeamEnclosure {
                 if(cand.L<5 || cand.T<5 || cand.R>=Width-5 || cand.B>=Width-5)break;
                 if(mapSize>0 && mapSize<=400 && (!WithinWallRadiusCap(cand.L,cand.T,keeps,mapSize) ||
                     !WithinWallRadiusCap(cand.R,cand.B,keeps,mapSize)))break;
+                if(nearbyAllies.Count>0 && hitsAllyHalo(cand))break;
                 int c=Cost(cand,survey);
                 if(c<bestCost) {bestBox=cand;bestCost=c;}
             }
@@ -414,20 +479,26 @@ public sealed partial class TeamEnclosure {
         plan.boundary=box;
         var line=box.Outline().ToArray();
 
-        // Place 2 Ring 1 gates: enemy-facing primary gate + opposite/economy worker gate.
+        // Place 2 Ring 1 gates: enemy-facing primary gate + opposite/economy worker gate (avoiding nearby ally keep halos).
         var gateCands=new List<int>();
+        var gateCandsFallback=new List<int>();
         foreach(int p in line) {
             int gx=p/Width,gy=p%Width;
             if(!GateSiteValid(box,survey,gx,gy,true))continue;
             int nx=gx==box.L?-1:gx==box.R?1:0,ny=gy==box.T?-1:gy==box.B?1:0;
             int px=-ny,py=nx;
-            bool hitsCore=false;
+            bool hitsCore=false, hitsAlly=false;
             for(int fwd=-5;fwd<=10 && !hitsCore;fwd++)for(int lat=-2;lat<=2;lat++) {
                 int ax=gx+nx*fwd+px*lat,ay=gy+ny*fwd+py*lat;
                 if(GameWorld.ContainsCoordinate(ax,ay) && info.CorePadTiles.Contains(Key(ax,ay))) {hitsCore=true;break;}
+                if(fwd>=0 && nearbyAllies.Any(ak=>ax>=ak.X-8 && ax<=ak.X+15 && ay>=ak.Y-8 && ay<=ak.Y+15)) hitsAlly=true;
             }
-            if(!hitsCore)gateCands.Add(p);
+            if(!hitsCore) {
+                gateCandsFallback.Add(p);
+                if(!hitsAlly) gateCands.Add(p);
+            }
         }
+        if(gateCands.Count==0) gateCands=gateCandsFallback;
         int ecoX=keep.X-(enemy.X-keep.X),ecoY=keep.Y-(enemy.Y-keep.Y);
         int[][] gateTargets={ new[]{enemy.X,enemy.Y}, new[]{ecoX,ecoY} };
         var placedGates=new List<Site>();
@@ -932,6 +1003,7 @@ public sealed partial class TeamEnclosure {
     }
     private sealed class BypassBaseline {
         internal bool HasObservedIngress;
+        internal bool VirtualContourSealed;
         internal List<Tuple<TeamEnclosure,OuterTierBaseline>> InnerBaselines=new List<Tuple<TeamEnclosure,OuterTierBaseline>>();
         internal Dictionary<int,int> FoodStepsBefore=new Dictionary<int,int>();
         internal Dictionary<int,int> ResourceStepsBefore=new Dictionary<int,int>();
@@ -940,6 +1012,9 @@ public sealed partial class TeamEnclosure {
         var b=new BypassBaseline();
         var preSurvey=SurveyGroundRoutes(buildings,read);
         b.HasObservedIngress=preSurvey.AllKeepsConnected;
+        List<Building> preVirtualBuildings;Func<int,int,E.LogicDebugInfo> preVirtualRead;
+        BuildVirtualPlanOverlay(this,buildings,read,out preVirtualBuildings,out preVirtualRead);
+        b.VirtualContourSealed=PhysicalContour(preVirtualBuildings,preVirtualRead);
         foreach(var ring in innerRings) {
             if(ring!=null)b.InnerBaselines.Add(Tuple.Create(ring,CaptureOuterBaseline(ring,buildings,read)));
         }
@@ -984,11 +1059,13 @@ public sealed partial class TeamEnclosure {
             foreach(var site in Sites.Where(p=>p.Mapper==25 || p.Mapper==110 || p.Mapper==113 || p.Mapper==27))
                 if(SiteBlocksInnerOutlet(ring,site))return false;
         }
+        List<Building> virtualBuildings;Func<int,int,E.LogicDebugInfo> virtualRead;
+        BuildVirtualPlanOverlay(this,buildings,read,out virtualBuildings,out virtualRead);
+        if(baseline.VirtualContourSealed && !PhysicalContour(virtualBuildings,virtualRead))
+            return false;
         if(!baseline.HasObservedIngress && baseline.FoodStepsBefore.Count==0 && baseline.ResourceStepsBefore.Count==0 &&
             baseline.InnerBaselines.All(ib=>!ib.Item2.HasObservedIngress))
             return true;
-        List<Building> virtualBuildings;Func<int,int,E.LogicDebugInfo> virtualRead;
-        BuildVirtualPlanOverlay(this,buildings,read,out virtualBuildings,out virtualRead);
         if(baseline.HasObservedIngress) {
             var postOuter=SurveyGroundRoutes(virtualBuildings,virtualRead);
             if(!postOuter.AllKeepsConnected)return false;
@@ -1354,15 +1431,26 @@ public sealed partial class TeamEnclosure {
         return CoreAccessReady(buildings,read,survey.Cells,types,out reason,owner);
     }
     private bool CoreAccessReady(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,HashSet<int> routes,IEnumerable<int> types,out string reason,int owner=0) {
+        bool outerRing=PlanStage>=2 || Ring2Info!=null || Ring3Info!=null || interiorDist!=null;
         foreach(int type in types) {
             bool found=false;
-            foreach(var b in buildings.Where(b=>(owner==0?Keeps.Any(k=>k.Owner==b.Owner):b.Owner==owner) && b.Type==type && ContainsInterior(b.X,b.Y,2))) {
-                bool inside=true,door=false,observed=false;
-                for(int x=b.X-2;x<=b.X+12;x++)for(int y=b.Y-2;y<=b.Y+12;y++)if(read(x,y).structure_layer==b.Id) {
-                    observed=true;if(!ContainsInterior(x,y))inside=false;
+            foreach(var b in buildings.Where(b=>(owner==0?Keeps.Any(k=>k.Owner==b.Owner):b.Owner==owner) && b.Type==type &&
+                (ContainsInterior(b.X,b.Y,2) || (outerRing && ContainsInterior(b.X,b.Y,-2))))) {
+                bool insideStrict=true,anyInsideOrEdge=false,anyNearPerimeter=false,door=false,observed=false;
+                for(int x=b.X-2;x<=b.X+12;x++)for(int y=b.Y-2;y<=b.Y+12;y++) {
+                    if(!GameWorld.ContainsCoordinate(x,y) || read(x,y).structure_layer!=b.Id)continue;
+                    observed=true;
+                    if(!ContainsInterior(x,y))insideStrict=false;
+                    if(ContainsInterior(x,y,0))anyInsideOrEdge=true;
+                    if(ContainsInterior(x,y,-3))anyNearPerimeter=true;
                     foreach(int step in Neighbours)if(routes.Contains(Key(x,y)+step))door=true;
                 }
-                if(inside && observed && door) {found=true;break;}
+                // Pre-existing protected facilities (e.g. Ring 1/pre-Ring-2 Engineers Guild type 24)
+                // whose footprint straddles Ring 2's strict margin=1 border or sits immediately adjacent
+                // to the perimeter while remaining reachable from keep via open routes must NOT mark a
+                // sealed Ring 2 non-functional and deadlock Ring 3 progression.
+                bool footprintOk=outerRing ? (insideStrict || anyInsideOrEdge || anyNearPerimeter) : insideStrict;
+                if(footprintOk && observed && door) {found=true;break;}
             }
             if(!found) {reason="protected facility type "+type+" footprint or observed route missing";return false;}
         }

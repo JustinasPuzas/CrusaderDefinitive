@@ -117,32 +117,56 @@ public sealed unsafe partial class Captain
             hud->total_food>=20 && hud->gold>=110;
     }
 
+    private bool CloseAlliedUnionStage2Ready(List<Building> cluster,List<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+    {
+        if(ringStage!=1 || shared==null || cluster==null || cluster.Count<2 || seat!=cluster.Min(k=>k.Owner))return false;
+        int keepDist,gap;
+        if(!TeamEnclosure.CanFormAlliedUnion(cluster,null,out keepDist,out gap))return false;
+        if(shared.IsClosed(buildings,read))return true;
+        // For close allied clusters (<= 72 tiles, e.g. MP-Two Falls dist=44.6), allow the architect to
+        // plan & publish Shared Allied Union Ring 2 once peace ends OR once all clustered allies have
+        // Ring 1 towers standing, without waiting indefinitely on ally-facing/Clearance-blocked solo Ring 1.
+        if(!peaceActive)return true;
+        return cluster.All(k=>buildings.Any(b=>b.Owner==k.Owner && TeamEnclosure.Tower(b.Type) &&
+            SupportDistance(b.X,b.Y,k.X,k.Y)<=32));
+    }
+
     private void GrowFrontier(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings)
     {
-        if(frontierName==null || tick<nextGrowthSurvey || tick<12000 || drawing!=null) return;
+        if(frontierName==null || tick<nextGrowthSurvey || (tick<12000 && peaceActive) || drawing!=null) return;
         bool ringSurveyFast=frontierMilestone=="outer_wall" || IsFortifyFocus(focus) ||
             (ringStage==2 && shared!=null && hud->resources[GoodStone]>=40);
         nextGrowthSurvey=tick+(ringSurveyFast ? 450 : 1200);
-        if(!peaceActive && threatCount>=8 || own.Count<14 || hud->total_food<10 || hud->gold<110) return;
+        if(hud->total_food<10 || hud->gold<110) return;
+        int effectiveSharedDist=sharedDistance>0 ? sharedDistance : TeamEnclosure.AlliedUnionMaxKeepDistance;
+        var alliedForUnion=AlliedKeeps(buildings,hud).Where(k=>frontierBuilders.Contains(k.Owner)).ToList();
+        var unionCluster=TeamEnclosure.Cluster(home,alliedForUnion,effectiveSharedDist);
+        var read=layerTerrain ?? Terrain;
+        bool closeUnionReady=CloseAlliedUnionStage2Ready(unionCluster,buildings,read);
+        if(!closeUnionReady && (!peaceActive && threatCount>=8 || own.Count<14)) return;
         // A productive settlement can expand repeatedly during long peace. A crowded
         // keep or an adviser request can bring the next stage forward.
         int local=own.Count(b=>Math.Max(Math.Abs(b.X-home.X),Math.Abs(b.Y-home.Y))<=20);
-        int stage=Math.Min(5,1+(tick-12000)/20000);
-        if(FrontierGrowthReady(hud) && growthStage<stage && (local>=14 || own.Count>=22 || frontierMilestone=="economy" || frontierMilestone=="outer_wall" ||
+        int stage=Math.Min(5,1+Math.Max(0,tick-12000)/20000);
+        if(tick>=12000 && own.Count>=14 && (!peaceActive ? threatCount<8 : true) &&
+            FrontierGrowthReady(hud) && growthStage<stage && (local>=14 || own.Count>=22 || frontierMilestone=="economy" || frontierMilestone=="outer_wall" ||
             IsBoomPosture(posture) || IsEconomyFocus(focus) || IsFortifyFocus(focus))) {
             growthStage++;
             Log(tick,frontierName+" expanding economy to stage "+growthStage);
         }
         if(IsPeaceEcoBoom(hud))return;
         string layerReason=null;
-        if(shared==null || !InnerLayerReady(buildings,out layerReason)) {LayerStatus(tick,shared==null?"keep enclosure not planned":layerReason);return;}
+        if(shared==null) {LayerStatus(tick,"keep enclosure not planned");return;}
+        if(ringStage<2 && !closeUnionReady && !InnerLayerReady(buildings,out layerReason)) {LayerStatus(tick,layerReason);return;}
         if(ringStage>=3) return;
-        var read=layerTerrain ?? Terrain;
         if(ringStage==2) {
-            if(!shared.IsClosed(buildings,read) || !shared.LayerFunctional(buildings,read,closedWorkerGates.Keys,out layerReason))return;
+            if(!shared.IsClosed(buildings,read) || !shared.LayerFunctional(buildings,read,closedWorkerGates.Keys,out layerReason)) {
+                if(!String.IsNullOrEmpty(layerReason))LayerStatus(tick,layerReason);
+                return;
+            }
             if(hud->resources[GoodStone]>=40 || hud->gold>=800) {
                 var alliedR3=AlliedKeeps(buildings,hud).Where(k=>frontierBuilders.Contains(k.Owner)).ToList();
-                var clusterR3=TeamEnclosure.Cluster(home,alliedR3,sharedDistance);
+                var clusterR3=TeamEnclosure.Cluster(home,alliedR3,effectiveSharedDist);
                 var enemyR3=buildings.Where(b=>IsKeep(b.Type) && Opposes(b.Owner))
                     .OrderBy(b=>clusterR3.Min(k=>Math.Max(Math.Abs(k.X-b.X),Math.Abs(k.Y-b.Y)))).ThenBy(b=>b.Owner).FirstOrDefault();
                 var ring3=FrontierWallPlan(clusterR3,enemyR3,buildings,shared,outerMargin+8*ringStage,3);
@@ -165,21 +189,19 @@ public sealed unsafe partial class Captain
             }
             return;
         }
-        if(!shared.IsClosed(buildings,read))return;
+        if(!closeUnionReady && !shared.IsClosed(buildings,read))return;
         if(hud->resources[GoodStone]<8 && hud->gold<320) return;
-        var allied=AlliedKeeps(buildings,hud).Where(k=>frontierBuilders.Contains(k.Owner)).ToList();
-        var cluster=TeamEnclosure.Cluster(home,allied,sharedDistance);
         var enemyKeep=buildings.Where(b=>IsKeep(b.Type) && Opposes(b.Owner))
-            .OrderBy(b=>cluster.Min(k=>Math.Max(Math.Abs(k.X-b.X),Math.Abs(k.Y-b.Y)))).ThenBy(b=>b.Owner).FirstOrDefault();
-        var ring=cluster.Count==1 && shared==null && reservedOuter!=null ? ReservedWorkerRing(buildings) :
-            FrontierWallPlan(cluster,enemyKeep,buildings,shared,outerMargin+8*ringStage,ringStage+1);
+            .OrderBy(b=>unionCluster.Min(k=>Math.Max(Math.Abs(k.X-b.X),Math.Abs(k.Y-b.Y)))).ThenBy(b=>b.Owner).FirstOrDefault();
+        var ring=unionCluster.Count==1 && shared==null && reservedOuter!=null ? ReservedWorkerRing(buildings) :
+            FrontierWallPlan(unionCluster,enemyKeep,buildings,shared,outerMargin+8*ringStage,ringStage+1,closeUnionReady);
         if(ring==null) return;
         if(shared!=null) previousPerimeters.Add(shared);
         else if(firstCurtain==null)firstCurtain=curtain;
         shared=ring; reservedOuter=null; ringStage++; enclosed=false;
         curtain=CurtainWork().Select(LocalSite).ToList();
         nextStoneReview=0;
-        Log(tick,frontierName+" planning outer wall "+ringStage+" around seats "+String.Join(",",cluster.Select(k=>k.Owner))
+        Log(tick,frontierName+" planning outer wall "+ringStage+" around seats "+String.Join(",",unionCluster.Select(k=>k.Owner))
             +" using "+ring.NaturalTiles+" impassable tiles and "+ring.ExistingWallTiles+" standing defenses.");
     }
 }
