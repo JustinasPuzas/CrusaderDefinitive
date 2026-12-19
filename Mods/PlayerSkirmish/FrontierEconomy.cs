@@ -2574,6 +2574,7 @@ public sealed unsafe partial class Captain
     private const int CivicSiteCooldownTicks = 1200;
     private const int CivicSiteBlacklistThreshold = 2;
     private const int FearPostureDwellTicks = 1600;
+    private const int WartimeCombatSurgeDwellTicks = 4800;
     private const int FearBuildCadenceTicks = 80;
     private const int FearDeleteSettleTicks = 40;
     private const int MaxFearDeleteRetries = 6;
@@ -2944,8 +2945,13 @@ public sealed unsafe partial class Captain
             return dec;
         }
 
-        // Emergency 2: Decisive battle CombatSurge (+5) immediately preempts Neutral when justified by combat bonus.
-        if (snap.FightImminent && snap.CombatSurgeBonusGold > 0.0 &&
+        // Emergency 2: Decisive battle CombatSurge (+5) immediately preempts Neutral when justified by combat bonus,
+        // unless we recently tore down Good Fear structures or exited CombatSurge within the wartime dwell window.
+        bool recentWartimeCombatSurgeChurn = !peaceActive &&
+            ((hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < WartimeCombatSurgeDwellTicks) ||
+             (hasFearSwitchClock && frontierActiveFearTarget == FearPosture.Neutral &&
+              clock - lastFearPostureSwitchClock < WartimeCombatSurgeDwellTicks));
+        if (!recentWartimeCombatSurgeChurn && snap.FightImminent && snap.CombatSurgeBonusGold > 0.0 &&
             dec.Posture == FearPosture.CombatSurge && frontierActiveFearTarget != FearPosture.CombatSurge)
         {
             frontierActiveFearTarget = FearPosture.CombatSurge;
@@ -2968,7 +2974,11 @@ public sealed unsafe partial class Captain
                 : frontierActiveFearTarget == FearPosture.CombatSurge ? dec.TargetMetCombat : dec.TargetMetNeutral;
             bool newMet = dec.Posture == FearPosture.EconomyBoom ? dec.TargetMetBoom
                 : dec.Posture == FearPosture.CombatSurge ? dec.TargetMetCombat : dec.TargetMetNeutral;
-            bool dwellPassed = !hasFearSwitchClock || clock - lastFearPostureSwitchClock >= FearPostureDwellTicks;
+            int requiredDwell = (!peaceActive &&
+                (frontierActiveFearTarget == FearPosture.CombatSurge || dec.Posture == FearPosture.CombatSurge))
+                ? WartimeCombatSurgeDwellTicks
+                : FearPostureDwellTicks;
+            bool dwellPassed = !hasFearSwitchClock || clock - lastFearPostureSwitchClock >= requiredDwell;
             bool popularityEmergency = !curMet && newMet && hud != null && hud->popularity < 65;
 
             bool allowSwitch = false;
@@ -2978,9 +2988,10 @@ public sealed unsafe partial class Captain
             }
             else if (dwellPassed)
             {
+                int goodRebuildCooldown = peaceActive ? FearPostureDwellTicks : WartimeCombatSurgeDwellTicks;
                 bool rebuildBlocked =
                     (dec.Posture == FearPosture.EconomyBoom && hasBadFearDemolishClock && clock - lastBadFearDemolishClock < FearPostureDwellTicks) ||
-                    (dec.Posture == FearPosture.CombatSurge && hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < FearPostureDwellTicks);
+                    (dec.Posture == FearPosture.CombatSurge && hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < goodRebuildCooldown);
                 if (!rebuildBlocked)
                 {
                     bool curLosingPopularity = !curMet && newMet && (hud == null || hud->popularity < 75);
@@ -3572,7 +3583,8 @@ public sealed unsafe partial class Captain
                 }
             }
             bool badRebuildCooling = hasBadFearDemolishClock && clock - lastBadFearDemolishClock < FearPostureDwellTicks;
-            if (!boomBlocked && !badRebuildCooling && ownGood.Count == 0 && effectiveBad < needed &&
+            if (!boomBlocked && !badRebuildCooling && dec.Posture == FearPosture.EconomyBoom &&
+                ownGood.Count == 0 && effectiveBad < needed &&
                 hud->fear_factor > -5 && tick >= nextFearActionTick)
             {
                 BuildOption opt = SelectCostOptimalFearOption(FearPosture.EconomyBoom);
@@ -3610,9 +3622,10 @@ public sealed unsafe partial class Captain
                 return true;
             }
         }
-        bool goodRebuildCooling = !FrontierCombatImminent(tick, hud) &&
-            hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < FearPostureDwellTicks;
-        if (!goodRebuildCooling && ownBad.Count == 0 && effectiveGood < needed &&
+        int goodRebuildCooldown = peaceActive ? FearPostureDwellTicks : WartimeCombatSurgeDwellTicks;
+        bool goodRebuildCooling = hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < goodRebuildCooldown;
+        if (!goodRebuildCooling && dec.Posture == FearPosture.CombatSurge &&
+            ownBad.Count == 0 && effectiveGood < needed &&
             hud->fear_factor < 5 && tick >= nextFearActionTick)
         {
             BuildOption opt = SelectCostOptimalFearOption(FearPosture.CombatSurge);

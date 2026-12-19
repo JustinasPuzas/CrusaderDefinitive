@@ -136,6 +136,8 @@ public sealed unsafe partial class Captain
         public double EnemyArmyPower;
         public int HomeThreatCount;
         public double HomeThreatPower;
+        public int HomeGuardCount;
+        public double HomeGuardPower;
         public int EnemySiegeThreatCount;
         public bool HasHomeBreach;
         public bool CastleDefenseActive;
@@ -319,6 +321,10 @@ public sealed unsafe partial class Captain
             t.HomeThreatCount=Math.Max(ActiveHomeThreat(),nearHomeFoes.Count);
             t.HomeThreatPower=CastleStrength(nearHomeFoes);
             t.EnemySiegeThreatCount=DetectThreateningSiegeEngines(foes,buildings,false).Count;
+            var nearHomeOurs=ours.Where(u=>(FieldSoldier(u) || (IsDefensiveTowerMount(u.Type) && mannedMounts!=null && mannedMounts.Contains(u.Serial))) &&
+                (frontierHomeGuard.Contains(u.Serial) || u.Distance(home.X,home.Y)<=55)).ToList();
+            t.HomeGuardCount=nearHomeOurs.Count;
+            t.HomeGuardPower=CastleStrength(nearHomeOurs)+nearHomeOurs.Count(u=>u.Type==Mangonel)*4.0;
         }
         bool homeBreach=layerBreachObserved;
         if(!homeBreach && buildings!=null && previousPerimeters!=null && layerObservedSites!=null)
@@ -346,10 +352,43 @@ public sealed unsafe partial class Captain
         return t;
     }
 
+    private static double EffectiveHomeGuardPower(LocalStrategyTelemetry t)
+    {
+        if(t.HomeGuardPower>0) return t.HomeGuardPower;
+        if(t.OwnArmyCount<=0 || t.OwnArmyPower<=0) return 0;
+        if(!t.FrontierMarching) return t.OwnArmyPower;
+        int estGuard=Math.Min(t.OwnArmyCount,18);
+        return t.OwnArmyPower*estGuard/Math.Max(1,t.OwnArmyCount);
+    }
+
+    private static double EffectiveHomeThreatPower(LocalStrategyTelemetry t)
+    {
+        if(t.HomeThreatPower>0) return t.HomeThreatPower;
+        if(t.HomeThreatCount<=0 && t.EnemySiegeThreatCount<=0) return 0;
+        return t.HomeThreatCount*2.5+t.EnemySiegeThreatCount*4.0;
+    }
+
+    internal static bool HasArmyAdvantage(LocalStrategyTelemetry t)
+    {
+        return t.OwnArmyCount>=28 &&
+            (t.EnemyArmyCount<=10 || t.OwnArmyPower>=Math.Max(1.0,t.EnemyArmyPower)*1.25);
+    }
+
     internal static bool IsAcuteDefenseCondition(LocalStrategyTelemetry t)
     {
-        return t.LordEndangered ||
-            t.EnemySiegeThreatCount>0 ||
+        if(t.LordEndangered) return true;
+        double guardPower=EffectiveHomeGuardPower(t);
+        double threatPower=EffectiveHomeThreatPower(t);
+        if(t.HasHomeBreach && t.HomeThreatCount>=3) return true;
+        if(t.HomeThreatCount>=10) return true;
+        if(t.HomeThreatCount>=3 && (guardPower<=0 || threatPower>=guardPower*0.75)) return true;
+        if(t.EnemySiegeThreatCount>=2 && (t.HomeThreatCount>=4 || guardPower<=0 || threatPower>=guardPower*0.50)) return true;
+        if(HasArmyAdvantage(t)) {
+            // Superior army (>= 1.25x): home garrison, tower mounts, and counter-snipe sorties
+            // handle minor harassment (2-5 stray raiders or 1 single catapult) without turtling.
+            return false;
+        }
+        return t.EnemySiegeThreatCount>0 ||
             t.HomeThreatCount>=6 ||
             (t.HasHomeBreach && t.HomeThreatCount>=2) ||
             t.CastleDefenseActive;
@@ -359,7 +398,7 @@ public sealed unsafe partial class Captain
     {
         string cur=NormalizeFocus(currentFocus);
         if(targetPosture=="defend") {
-            if(!t.OwnKeepSealed || t.HasHomeBreach || t.EnemySiegeThreatCount>0 || t.HomeThreatCount>=6)
+            if(!t.OwnKeepSealed || (t.HasHomeBreach && t.HomeThreatCount>0) || t.EnemySiegeThreatCount>0 || t.HomeThreatCount>=6)
                 return "fortify";
             return "army";
         }
@@ -412,10 +451,13 @@ public sealed unsafe partial class Captain
         switch(chosenPosture) {
             case "defend":
                 if(t.LordEndangered) return "Lord endangered; prioritizing close defense";
-                if(t.HasHomeBreach) return String.Format(inv,"Castle breach detected (threat {0}); fortifying and repairing",t.HomeThreatCount);
+                if(t.HasHomeBreach && t.HomeThreatCount>0) return String.Format(inv,"Castle breach detected (threat {0}); fortifying and repairing",t.HomeThreatCount);
                 if(t.EnemySiegeThreatCount>0) return String.Format(inv,"Hostile siege engines near keep ({0}); defending",t.EnemySiegeThreatCount);
                 if(t.HomeThreatCount>=3) return String.Format(inv,"Home keep threatened ({0} hostiles); holding defense",t.HomeThreatCount);
-                return String.Format(inv,"Outnumbered ({0} vs {1}, {2:0.00}x); consolidating defense",t.OwnArmyCount,t.EnemyArmyCount,ratio);
+                if(ratio<1.0) return String.Format(inv,"Outnumbered ({0} vs {1}, {2:0.00}x); consolidating defense",t.OwnArmyCount,t.EnemyArmyCount,ratio);
+                if(t.HomeThreatCount>0) return String.Format(inv,"Holding keep defense against {0} hostiles ({1} vs {2}, {3:0.00}x)",t.HomeThreatCount,t.OwnArmyCount,t.EnemyArmyCount,ratio);
+                if(t.HasHomeBreach) return "Repairing castle breach; holding defensive posture";
+                return String.Format(inv,"Holding defensive dwell ({0} vs {1}, {2:0.00}x); consolidating keep",t.OwnArmyCount,t.EnemyArmyCount,ratio);
             case "boom":
                 if(t.PeaceActive) return String.Format(inv,"Peacetime {0} build-up (food {1}, gold {2})",chosenFocus,t.Food,t.Gold);
                 return String.Format(inv,"Quiet wartime recovery (food {0}, gold {1}, army {2})",t.Food,t.Gold,t.OwnArmyCount);
@@ -441,27 +483,36 @@ public sealed unsafe partial class Captain
     {
         string curPosture=NormalizePosture(currentPosture);
         string curFocus=NormalizeFocus(currentFocus);
+        bool advantage=HasArmyAdvantage(t);
+        double guardPower=EffectiveHomeGuardPower(t);
+        double threatPower=EffectiveHomeThreatPower(t);
+        bool activeBreachInvasion=t.HasHomeBreach && t.HomeThreatCount>=3;
+        bool activeBreachThreat=activeBreachInvasion || (t.HasHomeBreach && !advantage && t.HomeThreatCount>=1);
         bool acuteDefense=IsAcuteDefenseCondition(t);
 
         bool enterDefend=acuteDefense ||
-            t.HasHomeBreach ||
-            (t.HomeThreatCount>=3 && t.OwnArmyPower<t.HomeThreatPower*1.40) ||
+            activeBreachThreat ||
+            (t.HomeThreatCount>=3 && (guardPower<=0 || threatPower>=guardPower*0.75)) ||
+            (!advantage && t.HomeThreatCount>=3 && t.OwnArmyPower<threatPower*1.40) ||
             (!t.PeaceActive && t.EnemyArmyCount>=12 && t.OwnArmyCount<40 && t.EnemyArmyPower>=Math.Max(1.0,t.OwnArmyPower)*1.50);
         bool stayDefend=acuteDefense ||
-            t.HasHomeBreach ||
-            t.HomeThreatCount>=2 ||
-            (t.HomeThreatCount>=1 && t.OwnArmyPower<t.HomeThreatPower*1.75) ||
+            activeBreachThreat ||
+            (advantage
+                ? (t.HomeThreatCount>=7 || (t.HomeThreatCount>=2 && (guardPower<=0 || threatPower>=guardPower*0.60)))
+                : (t.HomeThreatCount>=3 || (t.HomeThreatCount>=1 && t.OwnArmyPower<threatPower*1.75))) ||
             (!t.PeaceActive && t.EnemyArmyCount>=10 && t.OwnArmyCount<44 && t.EnemyArmyPower>=Math.Max(1.0,t.OwnArmyPower)*1.25);
         bool wantDefend=curPosture=="defend" ? stayDefend : enterDefend;
 
         bool peaceBoom=t.PeaceActive && t.PeaceTicksRemaining>(curPosture=="boom" ? 2400 : 3600);
 
-        bool counterpushSafe=!t.PeaceActive && !acuteDefense && !t.HasHomeBreach;
-        bool enterCounterpush=counterpushSafe && t.HomeThreatCount<4 && t.Food>=18 && (
+        bool counterpushSafe=!t.PeaceActive && !acuteDefense && !activeBreachThreat;
+        int counterpushThreatEnter=advantage ? 6 : 4;
+        int counterpushThreatStay=advantage ? 8 : 6;
+        bool enterCounterpush=counterpushSafe && t.HomeThreatCount<counterpushThreatEnter && t.Food>=18 && (
             (t.OwnArmyCount>=32 && (t.OwnArmyPower>=t.EnemyArmyPower*1.35 || t.EnemyArmyCount<=10) && (t.OwnKeepSealed || t.OwnArmyCount>=56 || t.EnemyArmyCount<=6)) ||
             (t.EnemyBreachOpen && t.OwnArmyCount>=28 && t.OwnArmyPower>=t.EnemyArmyPower*1.15) ||
             (t.RecentDefenseCleared && t.OwnArmyCount>=24 && t.OwnArmyPower>=t.EnemyArmyPower*1.20));
-        bool stayCounterpush=counterpushSafe && t.HomeThreatCount<6 && t.Food>=12 && (
+        bool stayCounterpush=counterpushSafe && t.HomeThreatCount<counterpushThreatStay && t.Food>=12 && (
             (t.OwnArmyCount>=24 && (t.OwnArmyPower>=t.EnemyArmyPower*1.12 || t.EnemyArmyCount<=12)) ||
             (t.EnemyBreachOpen && t.OwnArmyCount>=20 && t.OwnArmyPower>=t.EnemyArmyPower*1.00) ||
             (t.FrontierMarching && t.OwnArmyCount>=24 && t.OwnArmyPower>=t.EnemyArmyPower*1.05));
@@ -470,18 +521,29 @@ public sealed unsafe partial class Captain
         int raidMinEnter=t.Specialty==FrontierLords.Specialty.Cavalry ? 14 : 18;
         int raidMinStay=t.Specialty==FrontierLords.Specialty.Cavalry ? 10 : 14;
         double raidRatioEnter=t.Specialty==FrontierLords.Specialty.Cavalry ? 0.72 : 0.80;
-        bool enterRaid=!t.PeaceActive && !acuteDefense && !t.HasHomeBreach && t.HomeThreatCount<3 &&
+        int raidThreatEnter=advantage ? 5 : 3;
+        int raidThreatStay=advantage ? 7 : 5;
+        bool enterRaid=!t.PeaceActive && !acuteDefense && !activeBreachThreat && t.HomeThreatCount<raidThreatEnter &&
             t.Food>=22 && t.HasRaidOpportunity && t.OwnArmyCount>=raidMinEnter &&
             t.OwnArmyPower>=t.EnemyArmyPower*raidRatioEnter;
-        bool stayRaid=!t.PeaceActive && !acuteDefense && !t.HasHomeBreach && t.HomeThreatCount<5 &&
+        bool stayRaid=!t.PeaceActive && !acuteDefense && !activeBreachThreat && t.HomeThreatCount<raidThreatStay &&
             t.Food>=15 && (t.HasRaidOpportunity || t.RaidActive) && t.OwnArmyCount>=raidMinStay &&
             t.OwnArmyPower>=t.EnemyArmyPower*0.65;
         bool wantRaid=curPosture=="raid" ? stayRaid : enterRaid;
 
-        bool quietWartime=!t.PeaceActive && t.HomeThreatCount==0 && !t.HasHomeBreach && !t.LordEndangered &&
+        bool quietWartime=!t.PeaceActive && t.HomeThreatCount==0 && !activeBreachThreat && !t.LordEndangered &&
             t.EnemySiegeThreatCount==0 && !t.FrontierMarching;
-        bool enterWartimeBoom=quietWartime && (!t.HasEconomy || t.Food<22 || t.Gold<180 || (t.OwnArmyCount<20 && t.EnemyArmyCount<16));
-        bool stayWartimeBoom=quietWartime && (!t.HasEconomy || t.Food<35 || t.Gold<280 || (t.OwnArmyCount<28 && t.EnemyArmyCount<20));
+        bool safeDefensiveSurplus=t.HasEconomy && t.Food>=22 && t.OwnArmyCount>=20;
+        bool enterWartimeBoom=quietWartime && (
+            !t.HasEconomy ||
+            t.Food<22 ||
+            (t.Gold<180 && !safeDefensiveSurplus) ||
+            (t.OwnArmyCount<20 && t.EnemyArmyCount<16));
+        bool stayWartimeBoom=quietWartime && (
+            !t.HasEconomy ||
+            t.Food<35 ||
+            (t.Gold<280 && !safeDefensiveSurplus) ||
+            (t.OwnArmyCount<28 && t.EnemyArmyCount<20));
         bool wantWartimeBoom=curPosture=="boom" ? stayWartimeBoom : enterWartimeBoom;
 
         string candidatePosture;
@@ -527,32 +589,34 @@ public sealed unsafe partial class Captain
             tick-localStrategyEvaluatedTick>=LocalWarRoomCadenceTicks;
 
         // Track serious threats on every WarRoom census so post-defense counterpush windows
-        // and acute defense preemptions never miss a sudden siege wave between cadences.
-        int quickThreat=ActiveHomeThreat();
-        int liveNearHome=0;
-        bool lordDanger=false;
-        bool siegeThreat=false;
-        if(troops!=null) {
-            var foes=troops.Where(u=>Opposes(u.Owner)).ToList();
-            lordDanger=FrontierLordEndangered(foes);
-            if(home!=null) liveNearHome=foes.Count(u=>(FieldSoldier(u) || Siege(u.Type)) && u.Distance(home.X,home.Y)<=55);
-            if(!peaceActive) siegeThreat=DetectThreateningSiegeEngines(foes,buildings,false).Count>0;
+        // and acute defense preemptions never miss a sudden siege wave between cadences,
+        // while ignoring trivial 1-catapult or minor raider harassment when holding army advantage.
+        bool checkAcute=cadenceDue || peaceChanged;
+        if(!checkAcute) {
+            int quickThreat=ActiveHomeThreat();
+            int liveNearHome=0;
+            bool lordDanger=false;
+            bool siegeThreat=false;
+            if(troops!=null) {
+                var foes=troops.Where(u=>Opposes(u.Owner)).ToList();
+                lordDanger=FrontierLordEndangered(foes);
+                if(home!=null) liveNearHome=foes.Count(u=>(FieldSoldier(u) || Siege(u.Type)) && u.Distance(home.X,home.Y)<=55);
+                if(!peaceActive) siegeThreat=DetectThreateningSiegeEngines(foes,buildings,false).Count>0;
+            }
+            int effectiveThreat=Math.Max(quickThreat,liveNearHome);
+            checkAcute=lordDanger || (!peaceActive && (effectiveThreat>=3 || castleDefenseStarted>0 || siegeThreat || (layerBreachObserved && effectiveThreat>=2)));
         }
-        int effectiveThreat=Math.Max(quickThreat,liveNearHome);
-        bool quickEmergency=lordDanger || (!peaceActive && (effectiveThreat>=6 || castleDefenseStarted>0 || siegeThreat || (layerBreachObserved && effectiveThreat>=2)));
-        if(quickEmergency) {
-            localSawSignificantThreat=true;
-            localLastSignificantThreatTick=tick;
-        }
-        bool preemptForDefense=quickEmergency && NormalizePosture(posture)!="defend";
-        if(!cadenceDue && !peaceChanged && !preemptForDefense) return;
+        if(!checkAcute) return;
 
         var telemetry=CollectLocalStrategyTelemetry(tick,hud,buildings,troops);
-        if(IsAcuteDefenseCondition(telemetry)) {
+        bool acuteNow=IsAcuteDefenseCondition(telemetry);
+        if(acuteNow) {
             localSawSignificantThreat=true;
             localLastSignificantThreatTick=tick;
             telemetry.RecentDefenseCleared=false;
         }
+        bool preemptForDefense=acuteNow && NormalizePosture(posture)!="defend";
+        if(!cadenceDue && !peaceChanged && !preemptForDefense) return;
         var decision=EvaluateLocalStrategy(telemetry,posture,focus,localStrategyInitialized,
             localPostureChangedTick,localFocusChangedTick,peaceChanged);
 

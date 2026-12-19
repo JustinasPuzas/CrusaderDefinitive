@@ -338,8 +338,16 @@ public sealed unsafe partial class Captain
         castleApproach.Clear();
         foreach(var unit in threats)castleApproach[unit.Serial]=unit.Distance(home.X,home.Y);
         double pressure=CastleStrength(incoming);
+        double homeGuardPower=CastleStrength(local);
         bool close=incoming.Any(u=>u.Distance(home.X,home.Y)<=29 || forts.Any(b=>u.Distance(b.X,b.Y)<=22));
-        bool urgent=incoming.Count>=5 || activeFieldSiege.Count>0 && incoming.Count>=2;
+        bool lordDanger=FrontierLordEndangered(foes);
+        bool seriousHomeDanger=lordDanger ||
+            incoming.Count>=10 ||
+            (layerBreachObserved && incoming.Count>=3) ||
+            (incoming.Count>=5 && homeGuardPower>0 && pressure>=homeGuardPower*0.75) ||
+            (frontierMarching && incoming.Count>=3 && (homeGuardPower<=0 || pressure>=homeGuardPower*0.75));
+        bool urgent=seriousHomeDanger ||
+            (!frontierMarching && (activeFieldSiege.Count>=2 || (incoming.Count>=5 && (homeGuardPower<=0 || pressure>=homeGuardPower*0.30 || local.Count<48))));
         if(close)castlePinReleaseUntil=0;
         if(urgent && (close || castleDefenseStarted>0 || tick>=castlePinReleaseUntil)) {
             castleLastPressure=tick;
@@ -347,7 +355,7 @@ public sealed unsafe partial class Captain
             if(castleDefenseStarted==0) {
                 castleDefenseStarted=tick;
                 castleEngaged=false;
-                frontierMarching=false;frontierColumn.Clear();
+                if(seriousHomeDanger) {frontierMarching=false;frontierColumn.Clear();nextReplacementMarch=0;}
                 Log(tick,"Castle defense: holding the garrison against "+incoming.Count+" approaching troops"+
                     (activeFieldSiege.Count>0 ? " ("+activeFieldSiege.Count+" siege engines)" : "")+".");
             }

@@ -118,6 +118,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "bd9cb2a98500bd8d67d2b217a62082bd95fd27eda4b89f799b4c9d7db1b2b9e6",  # 754d79f8: deterministic local WarRoom posture/focus director wired into FrontierSiege, FrontierSupport, and Frontier release
         "1f2e3341fc6e2ce9e31e661969e0a0008b3ea02bf97f06a2633f320dea716952",  # frontier-2.5.0 release (PackageVersion 2.5.0 / FileVersion 2.5.0.0)
         "15569603d6662c0ab5779aadcd87e093cf0b669a7ed914ad08b5fe467e403f01",  # 5e705480: Castle Planning Phase 1 (All-A, PackageVersion 2.5.0) T0 Ring 1 lock, +2 projecting towers/stairs, Archers->Xbows, Peace P0/P1/P2, flush moat + inward walls, and 16x16 Clearance FSM release
+        "545dc95077268fd379aaab065bab79fc7152e8b00d066b3e674b42f6aa77b438",  # 4928f48e: WarRoom 250v102 defend/1-catapult/Outnumbered/raid-vs-boom, replacements separate cooldown + open-breach Strike enemy lord, unsealed keep guard & wartime CombatSurge dwell release
     }),
 }
 
