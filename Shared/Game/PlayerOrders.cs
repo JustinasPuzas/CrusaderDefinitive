@@ -319,6 +319,22 @@ namespace Crusader.Game
             DispatchGameAction(Enums.GameActionCommand.GateHouseState,gate.Id,(int)state,0);
         }
 
+        // Verified DE 2.8.2 (b1cba4cf): GameAction(DrawbridgeState=1008, id, RAISE_DRAWBRIDGE=10 | LOWER_DRAWBRIDGE=11, 0).
+        public void SetDrawbridgeRaised(int id, bool raised)
+        {
+            if (!IsValidBuildingSlot(id)) throw new ArgumentOutOfRangeException("id");
+            var state = raised ? Enums.GameActionValues.RAISE_DRAWBRIDGE : Enums.GameActionValues.LOWER_DRAWBRIDGE;
+            DispatchGameAction(Enums.GameActionCommand.DrawbridgeState, id, (int)state, 0);
+        }
+
+        public void SetDrawbridgeRaised(Building drawbridge, bool raised)
+        {
+            if (drawbridge == null || drawbridge.Owner != LocalSeat ||
+                drawbridge.Type != (int)Structure.STRUCT_DRAWBRIDGE || !IsValidBuildingSlot(drawbridge.Id))
+                throw new ArgumentException("Expected a drawbridge owned by the local seat.", "drawbridge");
+            SetDrawbridgeRaised(drawbridge.Id, raised);
+        }
+
         private void Trade(Enums.GameActionCommand action, Enums.Goods goods)
         {
             CheckGoods(goods);

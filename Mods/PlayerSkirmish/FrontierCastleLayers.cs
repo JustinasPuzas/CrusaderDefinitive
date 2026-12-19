@@ -457,7 +457,7 @@ public sealed unsafe partial class Captain {
         if(Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py))return false;
         if(shared!=null && shared.IsDividerExclusion(px,py) ||
             previousPerimeters!=null && previousPerimeters.Any(p=>p.IsDividerExclusion(px,py)))return false;
-        if(FrontierMineralReserved(Hovel,px,py) || FrontierMoatGroundReserved(px,py))return false;
+        if(FrontierMineralReserved(Hovel,px,py) || FrontierMoatGroundReserved(px,py) || IsLushFarmReserved(px,py))return false;
         if(capacity!=null && capacity.Any(s=>Math.Abs(s.X-px)<7 && Math.Abs(s.Y-py)<7))return false;
         if(StockpileExpansionBlocked(Hovel,px,py,buildings,stockpileReserve))return false;
         if(FootprintHitsPlannedStairPad(Hovel,px,py))return false;

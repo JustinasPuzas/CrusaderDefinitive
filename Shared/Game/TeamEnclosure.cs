@@ -54,6 +54,7 @@ namespace Crusader.Game
         public string DividerTag { get; internal set; }
         public bool IsAlliedUnion { get { return Keeps != null && Keeps.Count >= 2 && !String.IsNullOrEmpty(UnionGroup); } }
         public bool HasDivider { get { return !String.IsNullOrEmpty(DividerTag) || Sites.Any(s => s.DividerSite); } }
+        public bool IsLushMap { get; internal set; }
         public WallBeltInfo BeltInfo { get; private set; }
         public bool HasPlannedWallBelt
         {
@@ -63,6 +64,11 @@ namespace Crusader.Game
         private HashSet<int> roadReserved;
         private HashSet<int> flushMoatBelt;
         private HashSet<int> dividerExclusion;
+        private HashSet<int> innerFarmReserve;
+        public HashSet<int> InnerFarmReserve
+        {
+            get { return innerFarmReserve ?? (innerFarmReserve = new HashSet<int>()); }
+        }
         private Bounds boundary;
         private byte[] interiorDist;
         private int interiorX0, interiorY0, interiorW, interiorH;
@@ -70,8 +76,15 @@ namespace Crusader.Game
         private const int River = 0x100000, Ford = 0x200000, Sea = 1, Cliff = 0x80;
         public const int WallLogicFlag = 0x0100;
         public const int CrenelFlag = 0x0200;
+        public const int FordFlag = Ford;
         public const int CrenelMapper = 26;
         public const int DrawbridgeMapper = 105;
+        public const int DrawbridgeStructureType = 49;
+        public const int DrawbridgeWoodCost = 10;
+        public const int DrawbridgeFootprintHalf = 2;
+        public const int DrawbridgeRaisedLogicFlag = 0x40000000;
+        public const int LushOasisThresholdPercent = 35;
+        public const int LushInnerFarmReserveTarget = 240;
         public const int RoundTowerMapper = 114;
         public const int LargeGateNSMapper = 146;
         public const int LargeGateEWMapper = 147;
@@ -136,6 +149,94 @@ namespace Crusader.Game
             }
         }
         public bool IsFlushMoatBelt(int x,int y) {return flushMoatBelt!=null && flushMoatBelt.Contains(Key(x,y));}
+        public bool IsInnerFarmReserved(int x,int y) {return innerFarmReserve!=null && GameWorld.ContainsCoordinate(x,y) && innerFarmReserve.Contains(Key(x,y));}
+        public static bool IsLushOasisFraction(int oasisWalkableTiles,int totalWalkableTiles)
+        {
+            return totalWalkableTiles>0 && (long)oasisWalkableTiles*100L>=(long)totalWalkableTiles*LushOasisThresholdPercent;
+        }
+        public static bool IsLargeGateMapper(int mapper) {return mapper==LargeGateNSMapper || mapper==LargeGateEWMapper;}
+        public static int GateHalfExtent(int mapper) {return IsLargeGateMapper(mapper) ? 3 : 2;}
+        public static int GateStructureHalfExtent(int structType) {return (structType==45 || structType==133 || structType==134) ? 3 : 2;}
+
+        // Verified DE 2.8.2 (b1cba4cf) DRAWBRIDGE=105 (STRUCT=49, 5x5, 10 wood) cursor offset:
+        //   cur = gateCenter +/- (halfGate + 3) on gate axis:
+        //   - Small 5x5 Gates 144 (N/S) / 145 (E/W): (0, +/-5) / (+/-5, 0)
+        //   - Large 7x7 Gates 146 (N/S) / 147 (E/W): (0, +/-6) / (+/-6, 0)
+        public static bool TryComputeDrawbridgeCursor(int gateCenterX,int gateCenterY,int gateMapper,
+            int outX,int outY,out int bridgeX,out int bridgeY)
+        {
+            bridgeX=gateCenterX; bridgeY=gateCenterY;
+            if(!GateMapper(gateMapper) || Math.Abs(outX)+Math.Abs(outY)!=1)return false;
+            bool ew=gateMapper==145 || gateMapper==LargeGateEWMapper;
+            if(ew ? (outX==0 || outY!=0) : (outY==0 || outX!=0))return false;
+            int offset=GateHalfExtent(gateMapper)+3;
+            bridgeX=gateCenterX+outX*offset;
+            bridgeY=gateCenterY+outY*offset;
+            return GameWorld.ContainsCoordinate(bridgeX,bridgeY);
+        }
+
+        // Ring 1 (PlanStage <= 1) crossings stay dry; outer non-divider Ring 2/3 gates attach DRAWBRIDGE=105.
+        public bool TryGetGateDrawbridgeCursor(Site gateSite,out int bridgeX,out int bridgeY,out int outX,out int outY)
+        {
+            bridgeX=0; bridgeY=0; outX=0; outY=0;
+            if(gateSite==null || !GateMapper(gateSite.Mapper) || gateSite.DividerSite || PlanStage<=1)return false;
+            GateDirection(gateSite,out outX,out outY);
+            return TryComputeDrawbridgeCursor(gateSite.X,gateSite.Y,gateSite.Mapper,outX,outY,out bridgeX,out bridgeY);
+        }
+
+        public static bool SurveyLushEstate(IList<Building> keeps,Func<int,int,E.LogicDebugInfo> read,int radius=95,int stride=2)
+        {
+            if(keeps==null || keeps.Count==0 || read==null)return false;
+            int step=stride<1 ? 1 : stride;
+            int minX=Math.Max(2,keeps.Min(k=>k.X)-radius), maxX=Math.Min(Width-3,keeps.Max(k=>k.X)+radius);
+            int minY=Math.Max(2,keeps.Min(k=>k.Y)-radius), maxY=Math.Min(Width-3,keeps.Max(k=>k.Y)+radius);
+            int walkTot=0, oasisTot=0;
+            for(int wy=minY;wy<=maxY;wy+=step) {
+                for(int wx=minX;wx<=maxX;wx+=step) {
+                    var t=read(wx,wy);
+                    if(!IsBuildableTile(t))continue;
+                    walkTot++;
+                    if(t.town_oasis>0)oasisTot++;
+                }
+            }
+            return IsLushOasisFraction(oasisTot,walkTot);
+        }
+
+        public static HashSet<int> ReserveLushFarmTilesFromSurvey(IList<Building> keeps,Func<int,int,E.LogicDebugInfo> read,
+            HashSet<int> forbidKeys,HashSet<int> preferExcludeKeys=null,int radius=85,int target=LushInnerFarmReserveTarget)
+        {
+            var result=new HashSet<int>();
+            if(keeps==null || keeps.Count==0 || read==null || target<=0)return result;
+            int minX=Math.Max(2,keeps.Min(k=>k.X)-radius), maxX=Math.Min(Width-3,keeps.Max(k=>k.X)+radius);
+            int minY=Math.Max(2,keeps.Min(k=>k.Y)-radius), maxY=Math.Min(Width-3,keeps.Max(k=>k.Y)+radius);
+            var cands=new List<long>();
+            for(int wy=minY;wy<=maxY;wy++) {
+                for(int wx=minX;wx<=maxX;wx++) {
+                    int k=Key(wx,wy);
+                    if(forbidKeys!=null && forbidKeys.Contains(k))continue;
+                    var t=read(wx,wy);
+                    if(t.town_oasis<=0 || !IsBuildableTile(t))continue;
+                    int minDist=int.MaxValue;
+                    for(int ki=0;ki<keeps.Count;ki++) {
+                        int d=Distance(wx,wy,keeps[ki].X,keeps[ki].Y);
+                        if(d<minDist)minDist=d;
+                    }
+                    if(minDist<12)continue;
+                    long tier=(preferExcludeKeys!=null && preferExcludeKeys.Contains(k)) ? 1L : 0L;
+                    // Pack deterministic sort key: (tier, minDist, wx, wy)
+                    long packed=(tier<<44) | ((long)(uint)(minDist & 0x3FFF)<<28) | ((long)(uint)(wx & 0x3FFF)<<14) | (long)(uint)(wy & 0x3FFF);
+                    cands.Add(packed);
+                }
+            }
+            cands.Sort();
+            int take=Math.Min(target,cands.Count);
+            for(int i=0;i<take;i++) {
+                long p=cands[i];
+                int wx=(int)((p>>14) & 0x3FFF), wy=(int)(p & 0x3FFF);
+                result.Add(Key(wx,wy));
+            }
+            return result;
+        }
         public bool IsDividerExclusion(int x,int y)
         {
             if(!GameWorld.ContainsCoordinate(x,y))return false;
@@ -159,9 +260,40 @@ namespace Crusader.Game
         public void ExcludeFlushMoatTiles(HashSet<int> forbidden)
         {
             if(forbidden==null || forbidden.Count==0)return;
-            if(flushMoatBelt!=null)flushMoatBelt.ExceptWith(forbidden);
-            if(Ring1Info!=null)Ring1Info.FlushMoatBelt.ExceptWith(forbidden);
-            if(BeltInfo!=null) {
+            if(BeltInfo!=null && BeltInfo.FlushMoatCenters.Count>0) {
+                // Atomic whole-3x3 drop: if ANY of a center's 9 tiles touches forbidden, drop ALL 9 tiles!
+                var droppedCenters=new List<int>();
+                foreach(int ck in BeltInfo.FlushMoatCenters) {
+                    int cx=ck/Width, cy=ck%Width;
+                    bool hit=false;
+                    for(int dx=-1;dx<=1 && !hit;dx++)for(int dy=-1;dy<=1;dy++) {
+                        int tx=cx+dx, ty=cy+dy;
+                        if(!GameWorld.ContainsCoordinate(tx,ty) || forbidden.Contains(Key(tx,ty))) {hit=true;break;}
+                    }
+                    if(hit)droppedCenters.Add(ck);
+                }
+                if(droppedCenters.Count>0) {
+                    for(int i=0;i<droppedCenters.Count;i++) BeltInfo.FlushMoatCenters.Remove(droppedCenters[i]);
+                    var rebuilt=new HashSet<int>();
+                    foreach(int ck in BeltInfo.FlushMoatCenters) {
+                        int cx=ck/Width, cy=ck%Width;
+                        for(int dx=-1;dx<=1;dx++)for(int dy=-1;dy<=1;dy++)
+                            if(GameWorld.ContainsCoordinate(cx+dx,cy+dy)) rebuilt.Add(Key(cx+dx,cy+dy));
+                    }
+                    foreach(int oldTile in BeltInfo.FlushMoatTiles) {
+                        if(!rebuilt.Contains(oldTile)) {
+                            byte role;
+                            if(BeltInfo.RoleByKey.TryGetValue(oldTile,out role) && role==CastlePlanScratch.RoleFlushMoat)
+                                BeltInfo.RoleByKey.Remove(oldTile);
+                        }
+                    }
+                    BeltInfo.FlushMoatTiles.Clear();
+                    BeltInfo.FlushMoatTiles.UnionWith(rebuilt);
+                    if(flushMoatBelt!=null) {
+                        flushMoatBelt.Clear();
+                        flushMoatBelt.UnionWith(rebuilt);
+                    }
+                }
                 BeltInfo.FlushMoatTiles.ExceptWith(forbidden);
                 foreach(int fk in forbidden) {
                     byte role;
@@ -169,6 +301,8 @@ namespace Crusader.Game
                         BeltInfo.RoleByKey.Remove(fk);
                 }
             }
+            if(flushMoatBelt!=null)flushMoatBelt.ExceptWith(forbidden);
+            if(Ring1Info!=null)Ring1Info.FlushMoatBelt.ExceptWith(forbidden);
         }
         public static string FormatUnionGroup(IEnumerable<Building> keeps)
         {
@@ -293,10 +427,11 @@ namespace Crusader.Game
         // helper adopts a plan. Re-surveying after construction can change both.
         public string Export()
         {
-            bool useV3 = PlanStage > 0 || !String.IsNullOrEmpty(UnionGroup) || !String.IsNullOrEmpty(DividerTag) ||
-                Sites.Any(s => s.DividerSite || s.AssignedOwner != 0);
-            bool useV2 = !useV3 && (interiorDist != null || Sites.Any(s => s.OutX != 0 || s.OutY != 0 || s.BeltRole != 0));
-            int version = useV3 ? 3 : (useV2 ? 2 : 1);
+            bool useV4 = IsLushMap || (innerFarmReserve != null && innerFarmReserve.Count > 0);
+            bool useV3 = !useV4 && (PlanStage > 0 || !String.IsNullOrEmpty(UnionGroup) || !String.IsNullOrEmpty(DividerTag) ||
+                Sites.Any(s => s.DividerSite || s.AssignedOwner != 0));
+            bool useV2 = !useV4 && !useV3 && (interiorDist != null || Sites.Any(s => s.OutX != 0 || s.OutY != 0 || s.BeltRole != 0));
+            int version = useV4 ? 4 : (useV3 ? 3 : (useV2 ? 2 : 1));
             using(var stream=new MemoryStream()) {
                 using(var output=new BinaryWriter(stream)) {
                     output.Write(version);
@@ -340,6 +475,13 @@ namespace Crusader.Game
                         output.Write(UnionGroup ?? "");
                         output.Write(DividerTag ?? "");
                     }
+                    if(version>=4) {
+                        output.Write(IsLushMap);
+                        int farmCount = innerFarmReserve != null ? innerFarmReserve.Count : 0;
+                        output.Write(farmCount);
+                        if(farmCount > 0)
+                            foreach(int cell in innerFarmReserve.OrderBy(p=>p)) output.Write(cell);
+                    }
                     output.Flush();
                     return Convert.ToBase64String(stream.ToArray());
                 }
@@ -352,7 +494,7 @@ namespace Crusader.Game
             using(var stream=new MemoryStream(Convert.FromBase64String(text)))
             using(var input=new BinaryReader(stream)) {
                 int version=input.ReadInt32();
-                if(version!=1 && version!=2 && version!=3) throw new InvalidDataException("Unknown enclosure format.");
+                if(version!=1 && version!=2 && version!=3 && version!=4) throw new InvalidDataException("Unknown enclosure format.");
                 var result=new TeamEnclosure(keeps.OrderBy(k=>k.Owner).ToList());
                 result.boundary=new Bounds{L=input.ReadInt32(),R=input.ReadInt32(),T=input.ReadInt32(),B=input.ReadInt32()};
                 var b=result.boundary;
@@ -420,9 +562,21 @@ namespace Crusader.Game
                     result.UnionGroup=uGroup;
                     result.DividerTag=dTag;
                 }
+                if(version>=4) {
+                    result.IsLushMap=input.ReadBoolean();
+                    int farmCount=input.ReadInt32();
+                    if(farmCount<0 || farmCount>2000) throw new InvalidDataException("Invalid enclosure farm reserve.");
+                    for(int i=0;i<farmCount;i++) {
+                        int cell=input.ReadInt32();
+                        if(cell<0 || cell>=Width*Width) throw new InvalidDataException("Invalid enclosure farm tile.");
+                        result.InnerFarmReserve.Add(cell);
+                    }
+                }
                 if(stream.Position!=stream.Length) throw new InvalidDataException("Trailing enclosure data.");
                 result.PopulateDividerExclusion();
                 result.PopulateFlushMoatBelt();
+                if(result.innerFarmReserve!=null && result.innerFarmReserve.Count>0)
+                    result.ExcludeFlushMoatTiles(result.innerFarmReserve);
                 return result;
             }
         }
