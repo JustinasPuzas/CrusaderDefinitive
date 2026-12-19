@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using Crusader.Game;
 using E = EngineInterface;
 
@@ -204,16 +205,96 @@ public sealed unsafe partial class Captain
         }
     }
 
+    internal delegate bool TerrainTileReader(int x, int y, out E.LogicDebugInfo tile);
+    private static readonly TerrainTileReader NativeTerrainTileReader = GameWorld.TryReadTile;
+
+    private const int TerrainCodeUnobserved = -1;
+    private const int TerrainCodeOpen = 0;
+    private const int TerrainCodeBlocked = 1;
+    private const int TerrainCodeFertile = 2;
+    private const int TerrainCodeStone = 3;
+    private const int TerrainCodeIron = 4;
+    private const int TerrainCodeTrees = 5;
+    private const int TerrainCodeBuilding = 6;
+    private const int TerrainCodeMasonry = 7;
+    private const int TerrainCodeMoat = 8;
+    private const int TerrainCodeWater = 9;
+    private const int TerrainCodePitch = 10;
+
+    // Native Crusader DE 2.8.2 logic_layer terrain flags:
+    // Sea (MAPPER_SEA=4 -> 0x1), Cliff (MAPPER_ROCKY=10 -> 0x80), Stone (MAPPER_BOULDERS=12 -> 0x20000),
+    // Iron (MAPPER_IRON=16 -> 0x80000), River (MAPPER_RIVER=14 -> 0x100000), Ford (MAPPER_FORD=15 -> 0x200000),
+    // Marsh (MAPPER_MARSH=17 -> 0x20000000), Moat (MAPPER_DUGMOAT=45 -> 0x40000000), Pitch oil (MAPPER_OIL=49 -> 0x80000000).
+    private const int TerrainSeaFlag = 0x00000001;
+    private const int TerrainCliffFlag = 0x00000080;
+    private const int TerrainRiverFlag = 0x00100000;
+    private const int TerrainFordFlag = 0x00200000;
+    private const int TerrainMarshFlag = 0x20000000;
+    private const int TerrainPitchFlag = unchecked((int)0x80000000);
+    private const int TerrainNaturalWaterFlags = TerrainSeaFlag | TerrainRiverFlag | TerrainFordFlag | TerrainMarshFlag;
+
+    private static bool TerrainIron(E.LogicDebugInfo tile)
+    {
+        return (tile.logic_layer & StoneHaulSurvey.IronFlag) != 0 ||
+            tile.logic_layer == 0 && tile.town_iron > 0;
+    }
+
+    private static bool TerrainStone(E.LogicDebugInfo tile)
+    {
+        return (tile.logic_layer & StoneHaulSurvey.StoneFlag) != 0 ||
+            tile.logic_layer == 0 && tile.town_stone_value > 0;
+    }
+
+    private static bool TerrainPitch(E.LogicDebugInfo tile)
+    {
+        return (tile.logic_layer & TerrainPitchFlag) != 0;
+    }
+
+    private static bool TerrainWater(E.LogicDebugInfo tile)
+    {
+        return (tile.logic_layer & TerrainNaturalWaterFlags) != 0;
+    }
+
+    private static bool TerrainFertile(E.LogicDebugInfo tile)
+    {
+        if (tile.path_connection_layer <= 0 ||
+            (tile.logic_layer & (TerrainNaturalWaterFlags | TerrainCliffFlag)) != 0)
+            return false;
+        int ground = tile.logic2_layer & 0xFF;
+        if (OrchardOasisTile(ground)) return true;
+        return tile.logic_layer == 0 && ground == 0 && tile.town_oasis > 0;
+    }
+
+    internal static int ClassifyTerrainTile(bool observed, E.LogicDebugInfo tile)
+    {
+        if (!observed) return TerrainCodeUnobserved;
+        if (tile.structure_layer != 0) return TerrainCodeBuilding;
+        if (MasonryKind(tile) != 0) return TerrainCodeMasonry;
+        if ((tile.logic_layer & MoatFlag) != 0) return TerrainCodeMoat;
+        if (TerrainIron(tile)) return TerrainCodeIron;
+        if (TerrainStone(tile)) return TerrainCodeStone;
+        if (TerrainPitch(tile)) return TerrainCodePitch;
+        if (EstateTree(tile)) return TerrainCodeTrees;
+        if (TerrainFertile(tile)) return TerrainCodeFertile;
+        if (TerrainWater(tile)) return TerrainCodeWater;
+        return tile.path_connection_layer <= 0 ? TerrainCodeBlocked : TerrainCodeOpen;
+    }
+
     private void RecordTerrainRow(int nativeTick, int y, int left, int right)
     {
+        RecordTerrainRow(nativeTick, y, left, right, NativeTerrainTileReader);
+    }
+
+    internal void RecordTerrainRow(int nativeTick, int y, int left, int right, TerrainTileReader readTile)
+    {
+        if (right <= left) return;
+        var reader = readTile ?? NativeTerrainTileReader;
         var runs = new List<int[]>();
         int start = left, previousKind = Int32.MinValue, previousHeight = -1, previousStructure = -1, observedStart = -1;
         for (int x = left; x < right; x++) {
             E.LogicDebugInfo tile;
-            bool observed = GameWorld.TryReadTile(x, y, out tile);
-            int kind = !observed ? -1 : tile.town_iron > 0 ? 4 : tile.town_stone_value > 0 ? 3 : tile.town_oasis > 0 ? 2 :
-                tile.structure_layer != 0 ? 6 : MasonryKind(tile) != 0 ? 7 : (tile.logic_layer & MoatFlag) != 0 ? 8 :
-                tile.path_connection_layer <= 0 ? 1 : 0;
+            bool observed = reader(x, y, out tile);
+            int kind = ClassifyTerrainTile(observed, tile);
             int height = observed ? tile.default_height_layer : -1;
             int structure = observed ? tile.structure_layer : -1;
             if (x > left && (kind != previousKind || height != previousHeight || structure != previousStructure)) {
@@ -230,8 +311,14 @@ public sealed unsafe partial class Captain
             }
         }
         if(observedStart>=0)terrainCoverage.Add(new[]{nativeTick,y,observedStart,right});
-        if(right>left)runs.Add(new[]{nativeTick,y,start,right,previousKind,previousHeight,previousStructure});
-        string signature=String.Join(";",runs.Select(r=>r[2]+","+r[3]+","+r[4]+","+r[5]+","+r[6]));
+        runs.Add(new[]{nativeTick,y,start,right,previousKind,previousHeight,previousStructure});
+        var sigBuilder = new StringBuilder(runs.Count * 16);
+        for (int i = 0; i < runs.Count; i++) {
+            if (i > 0) sigBuilder.Append(';');
+            var r = runs[i];
+            sigBuilder.Append(r[2]).Append(',').Append(r[3]).Append(',').Append(r[4]).Append(',').Append(r[5]).Append(',').Append(r[6]);
+        }
+        string signature = sigBuilder.ToString();
         string before;
         if(!terrainRowSignatures.TryGetValue(y,out before) || before!=signature) {
             terrainRuns.AddRange(runs);
@@ -249,8 +336,11 @@ public sealed unsafe partial class Captain
     private object ReplayTerrainPayload()
     {
         return new { runs = terrainRuns.ToArray(), coverage = terrainCoverage.ToArray(),
-            legend = new Dictionary<string,string> { { "-1", "Unobserved" }, { "0", "Open ground" }, { "1", "Blocked ground" },
-                { "2", "Oasis" }, { "3", "Stone" }, { "4", "Iron" }, { "6", "Building footprint" },
-                { "7", "Masonry" }, { "8", "Moat" } } };
+            legend = new Dictionary<string,string> {
+                { "-1", "Unobserved" }, { "0", "Open ground" }, { "1", "Blocked ground" },
+                { "2", "Fertile farmland (oasis)" }, { "3", "Stone" }, { "4", "Iron" },
+                { "5", "Trees" }, { "6", "Building footprint" }, { "7", "Masonry" },
+                { "8", "Moat" }, { "9", "Water" }, { "10", "Pitch" }
+            } };
     }
 }
