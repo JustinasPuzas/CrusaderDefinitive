@@ -59,6 +59,7 @@ unsafe partial class Captain
     public int MouseX=0, MouseY=0;
     private int peaceEndTick=0, peaceEndClock=0;
     private bool peaceActive;
+    private float[] policyWeights;
     public bool SawPeaceTimer { get; private set; }
     public Captain(int seat, string name, bool online, int[] rivals) {}
     public void SetFrontier(string lord, int[] party, int team) {}
@@ -66,6 +67,16 @@ unsafe partial class Captain
     public void SetPeaceMinutes(int minutes) { peaceActive=minutes>0; peaceEndClock=minutes*2400+1; }
     public void ConfigureArena(string map, bool built) {}
     public bool ApplyFrontierAdvice(string posture, string focus, string milestone) { return true; }
+    public void SetFrontierRecruitPolicyWeights(float[] weights)
+    {
+        if (weights == null || weights.Length == 0) { policyWeights = null; return; }
+        if (weights.Length != 52)
+            throw new ArgumentException("Expected 52 policy weights.");
+        for (int i = 0; i < weights.Length; i++)
+            if (float.IsNaN(weights[i]) || float.IsInfinity(weights[i]))
+                throw new ArgumentException("Non-finite policy weight.");
+        policyWeights = (float[])weights.Clone();
+    }
     public void ConfigureRecording(string session, int seat, int size) {}
     public void StartRecording(string[] names, string data) {}
     public void ObservePeaceTimer(int clock, int remaining) {}
@@ -79,6 +90,13 @@ unsafe partial class Captain
     { throw new Exception("Issued orders after elimination"); }
     public void Finish(int tick, int seed, E.PlayStateReturnData* hud, int* score, string path, bool stop, int gold)
     {
+        if (policyWeights != null) {
+            File.WriteAllText(path, new JavaScriptSerializer().Serialize(new {
+                tick, clock=hud->game_time, survivors=Battlefield.army.Length, peaceEndTick, peaceEndClock, peaceActive,
+                policyWeightCount=policyWeights.Length, policyWeight0=policyWeights[0], policyWeightLast=policyWeights[policyWeights.Length - 1]
+            }));
+            return;
+        }
         File.WriteAllText(path, new JavaScriptSerializer().Serialize(new {
             tick, clock=hud->game_time, survivors=Battlefield.army.Length, peaceEndTick, peaceEndClock, peaceActive
         }));

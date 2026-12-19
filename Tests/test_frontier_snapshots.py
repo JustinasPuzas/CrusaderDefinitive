@@ -58,6 +58,31 @@ class RestoreTest(unittest.TestCase):
                              dict(tick=101, clock=102, survivors=0,
                                   peaceEndTick=90, peaceEndClock=91, peaceActive=False))
 
+            # Diagnostic policyWeights plumbing: valid 52-float array passes cleanly; empty / wrong-length rejected.
+            weights = [round((i - 26) * 0.05, 4) for i in range(snapshot.POLICY_WEIGHT_COUNT)]
+            write(folder / "request.json", dict(mode="resume", frontier="The Copper Rider",
+                                                tick=100, rivals=1, ticks=20, peaceMinutes=1,
+                                                policyWeights=weights))
+            subprocess.run([str(exe), "Data"], cwd=folder, check=True, timeout=10)
+            diag = json.loads((folder / "diagnostic.json").read_text())
+            self.assertEqual(diag["policyWeightCount"], snapshot.POLICY_WEIGHT_COUNT)
+            self.assertAlmostEqual(diag["policyWeight0"], weights[0], places=5)
+            self.assertAlmostEqual(diag["policyWeightLast"], weights[-1], places=5)
+
+            for bad_weights in ([], [0.1] * 10):
+                write(folder / "request.json", dict(mode="resume", frontier="The Copper Rider",
+                                                    tick=100, rivals=1, ticks=20, peaceMinutes=1,
+                                                    policyWeights=bad_weights))
+                bad_pw = subprocess.run([str(exe), "Data"], cwd=folder, capture_output=True, timeout=10)
+                self.assertNotEqual(bad_pw.returncode, 0)
+
+            write(folder / "request.json", dict(mode="capture", frontier="The Copper Rider",
+                                                tick=100, rivals=1, peaceMinutes=1,
+                                                policyWeights=weights))
+            bad_cap = subprocess.run([str(exe), "Data"], cwd=folder, capture_output=True, timeout=10)
+            self.assertNotEqual(bad_cap.returncode, 0)
+            self.assertIn(b"policyWeights", bad_cap.stderr)
+
     @unittest.skipUnless(os.name == "nt", "Windows .NET Framework required")
     def test_native_identity_contract_without_loading_engine(self):
         fw = snapshot.framework_dir()
@@ -342,6 +367,60 @@ console.log(JSON.stringify(probe(html)));
         with self.assertRaisesRegex(ValueError, "clock"):
             self.resume()
         self.assertFalse((self.root / "results").exists())
+
+    def test_sweep_policy_weights_plumbing_records_sha256_and_reuses_single_controller(self):
+        self.capture()
+        w1 = [float(i) * 0.01 for i in range(snapshot.POLICY_WEIGHT_COUNT)]
+        w2 = [-float(i) * 0.02 for i in range(snapshot.POLICY_WEIGHT_COUNT)]
+        seen_requests = []
+
+        def capture_req(*args, **kwargs):
+            seen_requests.append(json.loads((kwargs["cwd"] / "request.json").read_text(encoding="utf-8")))
+            return self.process(*args, **kwargs)
+
+        self.launch.side_effect = capture_req
+        variants = self.root / "policy-variants.json"
+        write(variants, [
+            dict(name="baseline", posture="balanced", focus="balanced", milestone="automatic"),
+            dict(name="cand1", posture="balanced", focus="balanced", milestone="automatic", policyWeights=w1),
+            dict(name="cand2", posture="raid", focus="mobile", milestone="muster", policyWeights=w2),
+        ])
+        out = self.root / "policy-results"
+        self.cli("sweep", *self.run_args, *self.inputs,
+                 "--build", self.build, "--build-sha256", sha(self.build / "controller.json"),
+                 "--out", out, "--ticks", 20, "--variants", variants)
+        comparison = json.loads((out / "comparison.json").read_text(encoding="utf-8"))
+        rows = comparison["iterations"]
+        self.assertEqual(len(rows), 3)
+        self.assertIsNone(rows[0]["policyWeightsSha256"])
+        self.assertEqual(rows[1]["policyWeightsSha256"], snapshot.policy_weights_sha256(w1))
+        self.assertEqual(rows[2]["policyWeightsSha256"], snapshot.policy_weights_sha256(w2))
+        self.assertNotEqual(rows[1]["policyWeightsSha256"], rows[2]["policyWeightsSha256"])
+        # Single controller build reused across all three variants
+        self.assertEqual({row["controllerSha256"] for row in rows}, {sha(self.build / "controller.exe")})
+        self.assertNotIn("policyWeights", seen_requests[0])
+        self.assertEqual(seen_requests[1]["policyWeights"], snapshot.canonicalize_policy_weights(w1))
+        self.assertEqual(seen_requests[2]["policyWeights"], snapshot.canonicalize_policy_weights(w2))
+
+        # Resume CLI --policy-weights support
+        pw_file = self.root / "single-weights.json"
+        write(pw_file, {"policyWeights": w1})
+        out_single = self.root / "resume-policy"
+        self.resume("--policy-weights", pw_file, out=out_single)
+        single_cmp = json.loads((out_single / "comparison.json").read_text(encoding="utf-8"))
+        self.assertEqual(single_cmp["iterations"][0]["policyWeightsSha256"], snapshot.policy_weights_sha256(w1))
+
+        # Invalid policyWeights rejected before launching native process
+        before_calls = self.launch.call_count
+        for bad in ([0.0] * 10, [True] + [0.0] * 51, ["bad"] + [0.0] * 51):
+            bad_variants = self.root / "bad-variants.json"
+            write(bad_variants, [
+                dict(name="bad", posture="balanced", focus="balanced", milestone="automatic", policyWeights=bad),
+            ])
+            with self.assertRaises(ValueError):
+                self.cli("sweep", *self.run_args, *self.inputs, "--out", self.root / "bad-out",
+                         "--ticks", 20, "--variants", bad_variants)
+        self.assertEqual(self.launch.call_count, before_calls)
 
 
 class LinuxReservationTest(unittest.TestCase):

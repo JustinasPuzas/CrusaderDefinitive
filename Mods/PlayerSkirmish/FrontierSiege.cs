@@ -60,6 +60,59 @@ public sealed unsafe partial class Captain
     private const int BreachStallTimeoutTicks=2100;
     private const int BreachBlockedTerrainMask=TeamEnclosure.NaturalBarrierMask | 0x80 | TeamEnclosure.MarshFlag | TeamEnclosure.WetMoatFlag;
     private List<int[]> breachBlacklistedPoints;
+    private float[] frontierRecruitPolicyWeights;
+
+    internal void SetFrontierRecruitPolicyWeights(float[] weights)
+    {
+        if(weights==null || weights.Length==0) {
+            frontierRecruitPolicyWeights=null;
+            return;
+        }
+        frontierRecruitPolicyWeights=FrontierRecruitPolicy.ValidateAndClone(weights);
+    }
+
+    internal float[] GetFrontierRecruitPolicyWeights()
+    {
+        return frontierRecruitPolicyWeights;
+    }
+
+    internal void BuildDiscretionaryRecruitInput(int tick,E.PlayStateReturnData* hud,int fighters,int guard,
+        int shooters,int melee,int horses,int funds,int paidSupplyReserve,bool crossbows,bool bows,
+        bool allowFieldSiegePrep,out FrontierRecruitFeatures features,out uint legalMask)
+    {
+        bool hasBarracks=Count(counts,StoneBarracks)>0;
+        int stockedCrossbowPairs=hasBarracks
+            ? Math.Min(hud->resources[GoodCrossbows],hud->resources[GoodLeatherArmour])
+            : 0;
+        int stockedBows=hasBarracks ? hud->resources[GoodBows] : 0;
+        int camelLancers=EffectiveFrontierCount(CamelLancer,tick);
+        int activeHomeThreat=ActiveHomeThreat();
+        int enemyForts=trackedEnemyForts!=null ? trackedEnemyForts.Count : 0;
+        FrontierRecruitFocus recruitFocus=FrontierRecruitPolicy.ParseFocus(focus);
+        FrontierRecruitPolicy.ExtractFeatures(
+            funds,hud->total_food,stockedCrossbowPairs,stockedBows,
+            fighters,guard,shooters,melee,horses,camelLancers,
+            activeHomeThreat,enemyCount,heavyEnemies,rangedEnemies,siegeEngines,enemyForts,
+            PostureAggression(),recruitFocus,assassinOpening,peaceActive,tick,
+            out features);
+        legalMask=FrontierRecruitPolicy.BuildLegalMask(
+            funds,hud->gold,paidSupplyReserve,shooters,guard,activeHomeThreat,
+            crossbows,bows,Count(counts,MercenaryPost)>0,Count(counts,BedouinStockade)>0,
+            allowFieldSiegePrep,assassinOpening,specialty,horses,
+            EffectiveFrontierCount(Sapper,tick),EffectiveFrontierCount(BedouinDemolisher,tick),
+            EffectiveFrontierCount(Assassin,tick),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW,hud),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SLINGER,hud),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN,hud),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_SWORDSMAN,hud),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_CAMEL_LANCER,hud),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_SKIRMISHER,hud),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_SAPPER,hud),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_BEDOUIN_DEMOLISHER,hud),
+            UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_ASSASIN,hud));
+    }
 
     private static int SiegeCrewSize(Soldier piece) {return piece.Type==FieldTrebuchet ? 3 : 2;}
     private static int ShotDistance(int x,int y,int a,int b)
@@ -689,6 +742,16 @@ public sealed unsafe partial class Captain
             type=Maceman;
         // The strategic director's posture and focus bias discretionary recruits after the
         // keep, engineer crew, stocked barracks weapons, and allied siege escort have had first call.
+        if(type==0 && frontierRecruitPolicyWeights!=null) {
+            FrontierRecruitFeatures features;
+            uint legalMask;
+            BuildDiscretionaryRecruitInput(tick,hud,fighters,guard,shooters,melee,horses,
+                funds,paidSupplyReserve,crossbows,bows,allowFieldSiegePrep,out features,out legalMask);
+            FrontierRecruitAction chosen=FrontierRecruitPolicy.SelectAction(
+                ref features,specialty,FrontierRecruitPolicy.ParseFocus(focus),legalMask,frontierRecruitPolicyWeights);
+            if(chosen==FrontierRecruitAction.Hold) return;
+            type=FrontierRecruitPolicy.ActionToChimpType(chosen);
+        }
         if(type==0) {
             int biased=SelectPostureDiscretionaryRecruit(tick,hud,fighters,guard,shooters,melee,horses,funds,paidSupplyReserve,crossbows,bows);
             if(biased<0) return;

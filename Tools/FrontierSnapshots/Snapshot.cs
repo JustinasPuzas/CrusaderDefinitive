@@ -47,6 +47,7 @@ internal static unsafe class Snapshot
         public bool prebuilt { get; set; }
         public bool warChest { get; set; }
         public uint[] track { get; set; }
+        public float[] policyWeights { get; set; }
     }
 
     internal sealed class State
@@ -113,6 +114,10 @@ internal static unsafe class Snapshot
         if ((!resume && job.mode != "capture") || job.rivals < 1 || job.rivals > 3 ||
             job.tick < 1 || job.tick > int.MaxValue - 40001 || (resume && (job.ticks < 1 || job.ticks > 40000)))
             throw new InvalidDataException("Invalid snapshot request.");
+        if (!resume && job.policyWeights != null)
+            throw new InvalidDataException("policyWeights is only supported in resume mode.");
+        if (resume && job.policyWeights != null && job.policyWeights.Length == 0)
+            throw new InvalidDataException("policyWeights must not be empty.");
         string work = Environment.CurrentDirectory, assets = Path.Combine(data, "StreamingAssets");
         var setup = OfflineSimulation.BeginSetup(assets, work, resume);
         var names = Match.Register(setup, work, job.rivals, job.warChest, job.peaceMinutes, job.prebuilt, job.frontier);
@@ -141,6 +146,13 @@ internal static unsafe class Snapshot
             captain.RestorePeace(state);
             if (!captain.ApplyFrontierAdvice(job.posture, job.focus, job.milestone))
                 throw new InvalidDataException("Unknown Frontier strategy.");
+            if (job.policyWeights != null) {
+                try {
+                    captain.SetFrontierRecruitPolicyWeights(job.policyWeights);
+                } catch (ArgumentException error) {
+                    throw new InvalidDataException("Invalid policyWeights: " + error.Message, error);
+                }
+            }
             captain.ConfigureRecording(Guid.NewGuid().ToString("N"), 1, size);
             captain.StartRecording(names.Take(job.rivals + 1).ToArray(), data);
         }

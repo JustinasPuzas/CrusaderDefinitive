@@ -137,6 +137,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "ef34693d367197e4e845b40893da5c5b5d77820851f5de01d798476c2ad3fbe7",  # 101bdb9f: Castle Planning Phase 5 (4A) Tier A 1:1 Horse+Shield paced patrol (4 pairs, cap 6, 4-state FSM) graduating to Tier B fortified resource outpost (4-5 Lookouts + 1 Square/Ballista + haul gates, TowerBattery 120 cap) release
         "6e4836ef033e5380032c1332da4df61ab5d19b311c432188e9b7c53366e02c5f",  # 35c9097a: Wave 2 polish (wartime C2/C3/CRENAL=26 parity throttle + unsealed-ring guard, Ring 2 straddling CoreAccessReady + Border Patrol contour seal -> Ring 3, MP-Two Falls allied Ring 1 & Union Ring 2 unblock, Bow Ridge StoneBarracks/BypassCurtain/PosFear +1) release
         "6f32630530b3d4036f6f48d7b6adf6123e2eff9fbd5d0b78397a1dfa422de234",  # 35c9097a-r2: QA rework (PlanRing1 ally-halo trim latches + iteration/keep-core caps, ReplaceWalls Ring 1 boundary guard, OutX/OutY & TryShiftBlockedGate outline guard) release
+        "f25b1e1d52c2f47ef88b937aeb4be6d0c3d2f2aa2bed0678d10de08957f8ee96",  # 7002474c: Option A Part 1 (FrontierRecruitPolicy pure-C# 5 zero-alloc discretionary recruitment seam in FrontierSiege, policy=off default) release
     }),
 }
 
