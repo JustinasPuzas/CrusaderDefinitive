@@ -208,7 +208,10 @@ public sealed unsafe partial class Captain
             int length=Math.Max(Math.Abs(site.EndX-x),Math.Abs(site.EndY-y));
             for(int i=0;i<=length;i++)plans.Add(ReplaySite(seat,ReplayStair,x+i*dx,y+i*dy));
         } else if(mapper==WallMapper)plans.Add(ReplaySite(seat,ReplayWall,x,y));
-        else if(IsStoneGateMapper(mapper))plans.Add(ReplaySite(seat,InnerGate,x-2,y-2));
+        else if(IsStoneGateMapper(mapper)) {
+            int gh=GateFootprintHalf(mapper);
+            plans.Add(ReplaySite(seat,IsLargeStoneGateMapper(mapper) ? MainGate : InnerGate,x-gh,y-gh));
+        }
         else if(CastleTowerMapper(mapper)) {
             // The tower tool's cursor is inside the footprint. Map to the
             // native building origin used in the observed building census.

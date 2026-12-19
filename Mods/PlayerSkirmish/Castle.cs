@@ -11,7 +11,7 @@ public sealed unsafe partial class Captain
     {
         public int X,Y,EndX,EndY,Mapper,Tries,Next;
         public int LastAttempt=-1;
-        public bool Confirmed,TowerAccess,KeepPost;
+        public bool Confirmed,TowerAccess,KeepPost,DividerSite;
     }
     private const int TowerPlacementInFlightWindow=80;
     private List<Site> curtain;
@@ -30,7 +30,7 @@ public sealed unsafe partial class Captain
     private Site drawing;
     private int drawPhase;
     private int frontX, frontY;
-    private string wallPlanPath, wallRevision;
+    private string wallPlanPath, wallRevision, wallUnionGroup, wallDividerTag;
     private int wallPlanStage;
     private readonly Dictionary<int,string> wallRequests=new Dictionary<int,string>();
     private static bool WallOrBuilding(E.LogicDebugInfo cell)
@@ -38,9 +38,33 @@ public sealed unsafe partial class Captain
     private static bool StandingWall(E.LogicDebugInfo cell)
     { return TeamEnclosure.Wall(cell); }
 
+    private static string SanitizeWallToken(string value)
+    {
+        if(String.IsNullOrEmpty(value))return "";
+        var chars=new char[value.Length];
+        int len=0;
+        for(int i=0;i<value.Length;i++) {
+            char c=value[i];
+            if((c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c=='-' || c=='_')
+                chars[len++]=c;
+        }
+        return new string(chars,0,len);
+    }
+
     private string FrontierWallPath(List<Building> group)
     {
-        return councilFile==null ? null : councilFile+".walls-"+String.Join("-",group.OrderBy(k=>k.Owner).Select(k=>k.Owner));
+        return FrontierWallPath(group,0,null,null);
+    }
+
+    private string FrontierWallPath(List<Building> group,int stage,string unionGroup,string dividerTag)
+    {
+        if(councilFile==null || group==null || group.Count==0)return null;
+        string basePath=councilFile+".walls-"+String.Join("-",group.OrderBy(k=>k.Owner).Select(k=>k.Owner));
+        if(stage<=0 && String.IsNullOrEmpty(unionGroup) && String.IsNullOrEmpty(dividerTag))
+            return basePath;
+        string uTag=SanitizeWallToken(String.IsNullOrEmpty(unionGroup) ? TeamEnclosure.FormatUnionGroup(group) : unionGroup);
+        string dTag=SanitizeWallToken(dividerTag);
+        return basePath+".s"+stage+"."+(String.IsNullOrEmpty(uTag) ? "solo" : uTag)+(String.IsNullOrEmpty(dTag) ? "" : "."+dTag);
     }
 
 #if HEADLESS_LOCKSTEP
@@ -68,7 +92,14 @@ public sealed unsafe partial class Captain
 
     private bool ReadFrontierWall(string path,List<Building> group,out int stage,out string revision,out TeamEnclosure plan)
     {
-        stage=0; revision=null; plan=null;
+        string unionGroup,dividerTag;
+        return ReadFrontierWall(path,group,out stage,out revision,out unionGroup,out dividerTag,out plan);
+    }
+
+    private bool ReadFrontierWall(string path,List<Building> group,out int stage,out string revision,
+        out string unionGroup,out string dividerTag,out TeamEnclosure plan)
+    {
+        stage=0; revision=null; unionGroup=""; dividerTag=""; plan=null;
         if(path==null) return false;
         string value=null;
 #if HEADLESS_LOCKSTEP
@@ -78,11 +109,35 @@ public sealed unsafe partial class Captain
         if(value==null && !File.Exists(path)) return false;
         string[] parts=(value ?? File.ReadAllText(path)).Split('\n');
         Guid id;
-        if(parts.Length!=3 || !int.TryParse(parts[0],out stage) || stage<0 || stage>3 || !Guid.TryParse(parts[1],out id))
-            throw new InvalidDataException("Invalid Frontier enclosure publication.");
-        revision=parts[1];
-        plan=TeamEnclosure.Import(parts[2],group);
-        return true;
+        if(parts.Length==3) {
+            if(!int.TryParse(parts[0],out stage) || stage<0 || stage>3 || !Guid.TryParse(parts[1],out id))
+                throw new InvalidDataException("Invalid Frontier enclosure publication.");
+            revision=parts[1];
+            plan=TeamEnclosure.Import(parts[2],group);
+            unionGroup=plan.UnionGroup ?? "";
+            dividerTag=plan.DividerTag ?? "";
+            return true;
+        }
+        if(parts.Length==5) {
+            if(!int.TryParse(parts[0],out stage) || stage<0 || stage>3 || !Guid.TryParse(parts[1],out id))
+                throw new InvalidDataException("Invalid Frontier enclosure publication.");
+            revision=parts[1];
+            unionGroup=parts[2].Trim();
+            dividerTag=parts[3].Trim();
+            plan=TeamEnclosure.Import(parts[4],group);
+            string expectedGroup=TeamEnclosure.FormatUnionGroup(group);
+            if(!String.IsNullOrEmpty(unionGroup) && !String.IsNullOrEmpty(expectedGroup) &&
+                !String.Equals(unionGroup,expectedGroup,StringComparison.Ordinal))
+                throw new InvalidDataException("Frontier enclosure union group mismatch.");
+            if(!String.IsNullOrEmpty(unionGroup) && !String.IsNullOrEmpty(plan.UnionGroup) &&
+                !String.Equals(unionGroup,plan.UnionGroup,StringComparison.Ordinal))
+                throw new InvalidDataException("Frontier enclosure payload union group mismatch.");
+            if(!String.IsNullOrEmpty(dividerTag) && !String.IsNullOrEmpty(plan.DividerTag) &&
+                !String.Equals(dividerTag,plan.DividerTag,StringComparison.Ordinal))
+                throw new InvalidDataException("Frontier enclosure divider tag mismatch.");
+            return true;
+        }
+        throw new InvalidDataException("Invalid Frontier enclosure publication.");
     }
 
     private bool ConflictsWithResourceRoad(TeamEnclosure plan)
@@ -94,7 +149,40 @@ public sealed unsafe partial class Captain
     private void PublishFrontierWall()
     {
         wallRevision=Guid.NewGuid().ToString("N");
-        SendWallUpdate(wallPlanPath,wallPlanStage+"\n"+wallRevision+"\n"+shared.Export());
+        wallUnionGroup=!String.IsNullOrEmpty(shared.UnionGroup) ? shared.UnionGroup : TeamEnclosure.FormatUnionGroup(shared.Keeps);
+        wallDividerTag=!String.IsNullOrEmpty(shared.DividerTag) ? shared.DividerTag : TeamEnclosure.FormatDividerTag(shared.Keeps,wallPlanStage,shared.HasDivider);
+        string payload=wallPlanStage+"\n"+wallRevision+"\n"+wallUnionGroup+"\n"+wallDividerTag+"\n"+shared.Export();
+        SendWallUpdate(wallPlanPath,payload);
+        if(councilFile!=null && wallPlanStage>=1 && wallPlanStage<=3 && shared.Keeps!=null && shared.Keeps.Count>=2) {
+            string stagePath=FrontierWallPath(shared.Keeps,wallPlanStage,wallUnionGroup,wallDividerTag);
+            if(!String.IsNullOrEmpty(stagePath) && !String.Equals(stagePath,wallPlanPath,StringComparison.Ordinal))
+                SendWallUpdate(stagePath,payload);
+        }
+    }
+
+    private TeamEnclosure PlanSoloRingForStage(Building opponent,List<Building> buildings,TeamEnclosure previous,int stage)
+    {
+        if(home==null || previous==null)return null;
+        var read=layerTerrain ?? Terrain;
+        int effectiveMapSize=mapMax>mapMin ? mapMax-mapMin : 800;
+        var soloGroup=new List<Building>{home};
+        if(stage>=3)
+            return TeamEnclosure.PlanRing3(soloGroup,opponent,buildings,read,InnerLayer,previous,CastleScratch,effectiveMapSize);
+        if(stage==2)
+            return TeamEnclosure.PlanRing2(soloGroup,opponent,buildings,read,previous,CastleScratch,effectiveMapSize);
+        return null;
+    }
+
+    private TeamEnclosure TryPlanAlliedUnionForStage(List<Building> group,Building opponent,List<Building> buildings,
+        TeamEnclosure previous,int stage)
+    {
+        if(group==null || group.Count<2 || previous==null || stage<2)return null;
+        var read=layerTerrain ?? Terrain;
+        int effectiveMapSize=mapMax>mapMin ? mapMax-mapMin : 800;
+        var r1Hints=InnerLayer!=null ? (IList<TeamEnclosure>)new[]{InnerLayer} : null;
+        if(stage>=3)
+            return TeamEnclosure.PlanAlliedUnionRing3(group,opponent,buildings,read,r1Hints,previous,CastleScratch,effectiveMapSize);
+        return TeamEnclosure.PlanAlliedUnionRing2(group,opponent,buildings,read,r1Hints,CastleScratch,effectiveMapSize);
     }
 
     private TeamEnclosure PlanRingForStage(List<Building> group,Building opponent,List<Building> buildings,
@@ -102,12 +190,18 @@ public sealed unsafe partial class Captain
     {
         var read=layerTerrain ?? Terrain;
         int effectiveMapSize=mapMax>mapMin ? mapMax-mapMin : 800;
-        if(stage>=3 && previous!=null) {
-            return TeamEnclosure.PlanRing3(group,opponent,buildings,read,InnerLayer,previous,CastleScratch,effectiveMapSize);
-        }
-        if(stage==2 && previous!=null) {
-            var r2=TeamEnclosure.PlanRing2(group,opponent,buildings,read,previous,CastleScratch,effectiveMapSize);
-            if(r2!=null)return r2;
+        if(stage>=2 && previous!=null) {
+            if(group!=null && group.Count>=2) {
+                var unionPlan=TryPlanAlliedUnionForStage(group,opponent,buildings,previous,stage);
+                if(unionPlan!=null && !ConflictsWithResourceRoad(unionPlan))return unionPlan;
+                var soloFallback=PlanSoloRingForStage(opponent,buildings,previous,stage);
+                if(soloFallback!=null)return soloFallback;
+            } else {
+                var soloPlan=stage>=3
+                    ? TeamEnclosure.PlanRing3(group,opponent,buildings,read,InnerLayer,previous,CastleScratch,effectiveMapSize)
+                    : TeamEnclosure.PlanRing2(group,opponent,buildings,read,previous,CastleScratch,effectiveMapSize);
+                if(soloPlan!=null)return soloPlan;
+            }
         }
         return TeamEnclosure.Layered(group,opponent,buildings,read,previous,previous==null?1:2);
     }
@@ -123,20 +217,40 @@ public sealed unsafe partial class Captain
             return ConflictsWithResourceRoad(candidate) ? null : candidate;
         }
         try {
-            int existingStage; string revision; TeamEnclosure plan;
-            bool published=ReadFrontierWall(path,group,out existingStage,out revision,out plan);
+            int existingStage; string revision,uGroup,dTag; TeamEnclosure plan;
+            bool published=ReadFrontierWall(path,group,out existingStage,out revision,out uGroup,out dTag,out plan);
             if(published && existingStage>=stage) {
                 if(existingStage!=stage) return null;
                 wallPlanPath=path; wallPlanStage=stage; wallRevision=revision;
+                wallUnionGroup=uGroup; wallDividerTag=dTag;
                 return plan;
             }
-            if(seat!=group.Min(k=>k.Owner) || published && existingStage+1!=stage ||
-                previous!=null && !previous.IsClosed(buildings,read)) return null;
+            if(seat!=group.Min(k=>k.Owner)) {
+                // Non-architect cluster members wait for the architect's published union whenever
+                // allied fusion is eligible for this stage, and fall back cleanly to solo Ring 2/3
+                // when fusion is ineligible (e.g. >16-tile gap or impassable river split).
+                if(stage<2 || previous==null || !previous.IsClosed(buildings,read)) return null;
+                var unionProbe=TryPlanAlliedUnionForStage(group,opponent,buildings,previous,stage);
+                if(unionProbe!=null && !ConflictsWithResourceRoad(unionProbe)) return null;
+                var soloFallback=PlanSoloRingForStage(opponent,buildings,previous,stage);
+                return soloFallback==null || ConflictsWithResourceRoad(soloFallback) ? null : soloFallback;
+            }
+            if(published && existingStage+1!=stage || previous!=null && !previous.IsClosed(buildings,read)) return null;
             plan=PlanRingForStage(group,opponent,buildings,previous,stage);
             if(plan==null || ConflictsWithResourceRoad(plan)) return null;
+            if(plan.Keeps.Count<2)return plan;
             string nextRevision=Guid.NewGuid().ToString("N");
-            SendWallUpdate(path,stage+"\n"+nextRevision+"\n"+plan.Export());
+            string nextUnionGroup=!String.IsNullOrEmpty(plan.UnionGroup) ? plan.UnionGroup : TeamEnclosure.FormatUnionGroup(group);
+            string nextDividerTag=!String.IsNullOrEmpty(plan.DividerTag) ? plan.DividerTag : TeamEnclosure.FormatDividerTag(group,stage,plan.HasDivider);
+            string payload=stage+"\n"+nextRevision+"\n"+nextUnionGroup+"\n"+nextDividerTag+"\n"+plan.Export();
+            SendWallUpdate(path,payload);
+            if(stage>=1 && stage<=3) {
+                string stagePath=FrontierWallPath(group,stage,nextUnionGroup,nextDividerTag);
+                if(!String.IsNullOrEmpty(stagePath) && !String.Equals(stagePath,path,StringComparison.Ordinal))
+                    SendWallUpdate(stagePath,payload);
+            }
             wallPlanPath=path; wallPlanStage=stage; wallRevision=nextRevision;
+            wallUnionGroup=nextUnionGroup; wallDividerTag=nextDividerTag;
             return plan;
         } catch(IOException) {return null;}
         catch(FormatException) {return null;}
@@ -150,17 +264,19 @@ public sealed unsafe partial class Captain
         if(group.Count<2) return;
         string path=FrontierWallPath(group);
         try {
-            int stage; string revision; TeamEnclosure plan;
-            if(!ReadFrontierWall(path,group,out stage,out revision,out plan) || stage<ringStage) return;
+            int stage; string revision,uGroup,dTag; TeamEnclosure plan;
+            if(!ReadFrontierWall(path,group,out stage,out revision,out uGroup,out dTag,out plan) || stage<ringStage) return;
             if(wallPlanPath!=path || wallRevision!=revision) {
                 bool next=shared==null || stage>ringStage || wallPlanPath!=path;
                 if(next && shared!=null) previousPerimeters.Add(shared);
                 shared=plan; wallPlanPath=path; wallPlanStage=stage; wallRevision=revision;
+                wallUnionGroup=uGroup; wallDividerTag=dTag;
                 ringStage=stage;
                 if(next || curtain==null) curtain=CurtainWork().Select(LocalSite).ToList();
                 else RefreshCurtain();
                 enclosed=false;
-                Log(tick,"Adopted team enclosure "+stage+" for seats "+String.Join(",",group.Select(k=>k.Owner))+".");
+                Log(tick,"Adopted team enclosure "+stage+" for seats "+String.Join(",",group.Select(k=>k.Owner))+
+                    (String.IsNullOrEmpty(uGroup) ? "" : " ["+uGroup+(String.IsNullOrEmpty(dTag) ? "" : "/"+dTag)+"]")+".");
             }
             if(seat!=group.Min(k=>k.Owner)) return;
             foreach(int member in group.Select(k=>k.Owner).Where(owner=>owner!=seat)) {
@@ -214,7 +330,7 @@ public sealed unsafe partial class Captain
         return true;
     }
     private static Site LocalSite(TeamEnclosure.Site p)
-    {return new Site{X=p.X,Y=p.Y,EndX=p.EndX,EndY=p.EndY,Mapper=p.Mapper,TowerAccess=p.TowerAccess,KeepPost=p.KeepPost};}
+    {return new Site{X=p.X,Y=p.Y,EndX=p.EndX,EndY=p.EndY,Mapper=p.Mapper,TowerAccess=p.TowerAccess,KeepPost=p.KeepPost,DividerSite=p.DividerSite};}
 
     private IEnumerable<TeamEnclosure.Site> CurtainWork()
     {
@@ -533,19 +649,20 @@ public sealed unsafe partial class Captain
     private bool GatePassageOpen(int gx,int gy,int mapper,int gateId)
     {
         if(!IsStoneGateMapper(mapper) || !GameWorld.ContainsCoordinate(gx,gy))return false;
-        int dx=mapper==GateEastWestMapper?1:0,dy=1-dx;
+        int dx=IsEastWestGateMapper(mapper)?1:0,dy=1-dx;
+        int half=GateFootprintHalf(mapper);
         int forward=dx==1?0x04:0x10,back=dx==1?0x40:0x01;
-        // Native small gatehouses keep path_connection_layer > 0 even when locked (or locked by an ally).
+        // Native gatehouses keep path_connection_layer > 0 even when locked (or locked by an ally).
         // Require the standing gate footprint at the planned center/orientation and both reciprocal doorway links.
-        for(int step=-3;step<=3;step++) {
+        for(int step=-(half+1);step<=half+1;step++) {
             int px=gx+dx*step,py=gy+dy*step;
             if(!GameWorld.ContainsCoordinate(px,py))return false;
             var t=layerTerrain(px,py);
             if(t.path_connection_layer<=0 || (t.logic_layer&MoatFlag)!=0 ||
                 t.structure_layer!=0 && t.structure_layer!=gateId ||
                 t.structure_layer!=gateId && TeamEnclosure.Wall(t))return false;
-            if((step==-2 || step==0 || step==2) && t.structure_layer!=gateId)return false;
-            if(step<3 && (t.path_linkage_layer&forward)==0 || step>-3 && (t.path_linkage_layer&back)==0)return false;
+            if((step==-half || step==0 || step==half) && t.structure_layer!=gateId)return false;
+            if(step<half+1 && (t.path_linkage_layer&forward)==0 || step>-(half+1) && (t.path_linkage_layer&back)==0)return false;
         }
         return true;
     }
@@ -561,14 +678,15 @@ public sealed unsafe partial class Captain
     {
         if(!IsStoneGateMapper(mapper) || !GameWorld.ContainsCoordinate(gx,gy))return false;
         var read=layerTerrain ?? Terrain;
-        int dx=mapper==GateEastWestMapper?1:0,dy=1-dx;
+        int dx=IsEastWestGateMapper(mapper)?1:0,dy=1-dx;
+        int half=GateFootprintHalf(mapper);
         int wrongMask=dx==1?(0x01|0x10):(0x04|0x40);
-        for(int step=-2;step<=2;step+=2) {
+        for(int step=-half;step<=half;step+=half) {
             int px=gx+dx*step,py=gy+dy*step;
             if(!GameWorld.ContainsCoordinate(px,py) || read(px,py).structure_layer!=gateId)return false;
         }
         // Reject a gatehouse whose open passage links run along the perpendicular axis.
-        int px1=gx+dy*2,py1=gy+dx*2,px2=gx-dy*2,py2=gy-dx*2;
+        int px1=gx+dy*half,py1=gy+dx*half,px2=gx-dy*half,py2=gy-dx*half;
         if(GameWorld.ContainsCoordinate(px1,py1) && read(px1,py1).structure_layer==gateId &&
             (read(px1,py1).path_linkage_layer & wrongMask)!=0)return false;
         if(GameWorld.ContainsCoordinate(px2,py2) && read(px2,py2).structure_layer==gateId &&
@@ -577,11 +695,13 @@ public sealed unsafe partial class Captain
     }
     private bool LayerGateUsable(int gx,int gy,int mapper,List<Building> buildings)
     {
+        int siteHalf=GateFootprintHalf(mapper);
         foreach(var b in buildings) {
             if(!(b.Owner==seat || alliedLords.Contains(b.Owner) ||
                 shared!=null && shared.Keeps.Any(k=>k.Owner==b.Owner)))continue;
             if(!TeamEnclosure.Gate(b.Type) || closedWorkerGates.ContainsKey(b.Id))continue;
-            if(SupportDistance(b.X+2,b.Y+2,gx,gy)>1 && SupportDistance(b.X,b.Y,gx,gy)>3)continue;
+            int half=GateStructureHalf(b.Type);
+            if(SupportDistance(b.X+half,b.Y+half,gx,gy)>1 && SupportDistance(b.X,b.Y,gx,gy)>siteHalf+1)continue;
             if(GatePassageOpen(gx,gy,mapper,b.Id)) {
                 ObservedOpenGates.Add(GateSiteKey(gx,gy,mapper));
                 return true;
@@ -592,11 +712,13 @@ public sealed unsafe partial class Captain
     private bool Tier1GateStandingDefensively(int gx,int gy,int mapper,List<Building> buildings)
     {
         bool observedBefore=layerObservedOpenGates!=null && layerObservedOpenGates.Contains(GateSiteKey(gx,gy,mapper));
+        int siteHalf=GateFootprintHalf(mapper);
         foreach(var b in buildings) {
             if(!(b.Owner==seat || alliedLords!=null && alliedLords.Contains(b.Owner) ||
                 shared!=null && shared.Keeps.Any(k=>k.Owner==b.Owner)))continue;
             if(!TeamEnclosure.Gate(b.Type))continue;
-            if(SupportDistance(b.X+2,b.Y+2,gx,gy)>1 && SupportDistance(b.X,b.Y,gx,gy)>3)continue;
+            int half=GateStructureHalf(b.Type);
+            if(SupportDistance(b.X+half,b.Y+half,gx,gy)>1 && SupportDistance(b.X,b.Y,gx,gy)>siteHalf+1)continue;
             if(!GateFootprintAligned(gx,gy,mapper,b.Id))continue;
             if(closedWorkerGates!=null && closedWorkerGates.ContainsKey(b.Id) || observedBefore || (!peaceActive && b.Owner==seat))
                 return true;
@@ -608,7 +730,8 @@ public sealed unsafe partial class Captain
         return (mapper==WallMapper || mapper==CrenelMapper) ? 1 :
             mapper==StairMapper ? 6 :
             mapper==SquareTowerMapper ? 35 :
-            mapper==RoundTowerMapper ? 40 : 10;
+            mapper==RoundTowerMapper ? 40 :
+            IsLargeStoneGateMapper(mapper) ? TeamEnclosure.LargeGateStoneCost : TeamEnclosure.SmallGateStoneCost;
     }
     private bool IsTowerStanding(Site tower,List<Building> buildings)
     {
@@ -1006,22 +1129,25 @@ public sealed unsafe partial class Captain
     {
         if(shared==null || site.Mapper!=WallMapper || site.TowerAccess)return false;
         var allGates=shared.Sites.Where(g=>IsStoneGateMapper(g.Mapper)).ToList();
-        var unbuilt=allGates.Where(g=>!LayerGateUsable(g.X,g.Y,g.Mapper,buildings)).ToList();
+        var unbuiltAll=allGates.Where(g=>!LayerGateUsable(g.X,g.Y,g.Mapper,buildings)).ToList();
+        if(unbuiltAll.Count==0)return false;
+        if(unbuiltAll.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=GateFootprintHalf(g.Mapper)+1))return true;
+        var sameKindGates=allGates.Where(g=>g.DividerSite==site.DividerSite).ToList();
+        var unbuilt=unbuiltAll.Where(g=>g.DividerSite==site.DividerSite).ToList();
         if(unbuilt.Count==0)return false;
-        // Tier 2 (outer ring) strictly requires all planned replacement gates to be physically
-        // standing and open before closing outer crossings.
+        // Tier 2+ (outer ring) strictly requires all planned replacement gates of the same kind
+        // (outer gates for outer walls, wide friendly divider gates for divider walls) to be standing
+        // and open before closing wall crossings.
         if(previousPerimeters.Count>0) {
-            if(unbuilt.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=3))return true;
             return !observedRepair;
         }
-        // Tier 1: never draw wall tiles inside an unbuilt/misoriented gate's 5x5 footprint,
+        // Tier 1: never draw wall tiles inside an unbuilt/misoriented gate's footprint,
         // but do not let a standing aligned defensive gate (closed under combat or previously
         // observed open) freeze completion of the remaining curtain walls.
         var blocking=unbuilt.Where(g=>!Tier1GateStandingDefensively(g.X,g.Y,g.Mapper,buildings)).ToList();
         if(blocking.Count==0)return false;
-        if(blocking.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=3))return true;
         if(observedRepair)return false;
-        bool hasWorkingGate=allGates.Any(g=>LayerGateUsable(g.X,g.Y,g.Mapper,buildings) ||
+        bool hasWorkingGate=sameKindGates.Any(g=>LayerGateUsable(g.X,g.Y,g.Mapper,buildings) ||
             Tier1GateStandingDefensively(g.X,g.Y,g.Mapper,buildings));
         Func<TeamEnclosure.Site,bool> redundantFailed=g=>hasWorkingGate && curtain!=null &&
             curtain.Any(c=>IsStoneGateMapper(c.Mapper) && c.X==g.X && c.Y==g.Y && c.Tries>=6);
@@ -1168,7 +1294,7 @@ public sealed unsafe partial class Captain
                 // unattackable peace-time map outposts (with 0 troops). Respect native R=15.0 refusal
                 // cleanly via gate shift, wall bypass, stair relocation, or cooldown/blacklist.
                 if(frontierName!=null && IsPeaceOutpostBlockedSite(site,clearanceFoes)) {
-                    if(IsStoneGateMapper(mapper) && shared!=null && !observedRepair) {
+                    if(IsStoneGateMapper(mapper) && !site.DividerSite && shared!=null && !observedRepair) {
                         int shiftedX,shiftedY;
                         if(shared.TryShiftBlockedGate(site.X,site.Y,mapper,buildings,read,
                             (cx,cy)=>ClearanceHasEnemy(cx,cy,mapper,0,0,false,false,false,clearanceFoes),out shiftedX,out shiftedY)) {

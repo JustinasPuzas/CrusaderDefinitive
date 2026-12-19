@@ -126,7 +126,7 @@ namespace Crusader.Game
                     }
 
                     bool isFriendlyGate = t.structure_layer != 0 && friendlyGateIds.Contains(t.structure_layer);
-                    if ((t.structure_layer != 0 && !isFriendlyGate) || isWall)
+                    if ((t.structure_layer != 0 && !isFriendlyGate) || (isWall && !isFriendlyGate))
                         flags |= CastlePlanScratch.FlagSolidObs;
 
                     if (t.path_connection_layer > 0 && t.structure_layer == 0 && !isWall && !onFarm &&
@@ -862,6 +862,11 @@ namespace Crusader.Game
         {
             if (keeps == null || keeps.Count == 0 || enemy == null || buildings == null || read == null || ring1 == null)
                 return null;
+            if (keeps.Count >= 2)
+            {
+                var unionR2 = PlanAlliedUnionRing2(keeps, enemy, buildings, read, new[] { ring1 }, scratch, mapSize);
+                if (unionR2 != null) return unionR2;
+            }
             var sw = Stopwatch.StartNew();
             if (scratch == null) scratch = new CastlePlanScratch();
 
@@ -1217,6 +1222,7 @@ namespace Crusader.Game
             info.FailedDryRoutes = failedRoutes;
             info.PlanElapsedMs = sw.Elapsed.TotalMilliseconds;
             plan.Ring2Info = info;
+            plan.PlanStage = 2;
             return plan;
         }
 
@@ -1233,6 +1239,12 @@ namespace Crusader.Game
         {
             if (keeps == null || keeps.Count == 0 || enemy == null || buildings == null || read == null)
                 return null;
+            if (keeps.Count >= 2)
+            {
+                var r1List = ring1 != null ? (IList<TeamEnclosure>)new[] { ring1 } : null;
+                var unionR3 = PlanAlliedUnionRing3(keeps, enemy, buildings, read, r1List, ring2, scratch, mapSize);
+                if (unionR3 != null) return unionR3;
+            }
             var sw = Stopwatch.StartNew();
             if (scratch == null) scratch = new CastlePlanScratch();
 
@@ -1576,6 +1588,7 @@ namespace Crusader.Game
             info.LostInteriorFreeTiles = lostFree;
             info.PlanElapsedMs = sw.Elapsed.TotalMilliseconds;
             plan.Ring3Info = info;
+            plan.PlanStage = 3;
             return plan;
         }
     }

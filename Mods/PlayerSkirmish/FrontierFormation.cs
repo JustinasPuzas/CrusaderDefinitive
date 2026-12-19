@@ -135,7 +135,7 @@ public sealed unsafe partial class Captain
         if(sites.Any(b=>(b.Owner==seat || alliedLords.Contains(b.Owner)) && TeamEnclosure.Gate(b.Type) &&
             SupportDistance(x,y,b.X+3,b.Y+3)<=10))return false;
         foreach(var site in MoatMasonry()) {
-            if(IsStoneGateMapper(site.Mapper) && NearGateRoad(x,y,site.X,site.Y,site.Mapper==GateEastWestMapper))return false;
+            if(IsStoneGateMapper(site.Mapper) && NearGateRoad(x,y,site.X,site.Y,IsEastWestGateMapper(site.Mapper)))return false;
             if(site.Mapper==StairMapper && MoatLane(x,y,site.X,site.Y,site.EndX,site.EndY,2))return false;
         }
         return true;

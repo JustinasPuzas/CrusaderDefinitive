@@ -42,6 +42,7 @@ public sealed unsafe partial class Captain
     private const int Cathedral = (int)Enums.eStructs.STRUCT_CHURCH3;
     private const int KeepMin = (int)Enums.eStructs.STRUCT_KEEP_ONE;
     private const int KeepMax = (int)Enums.eStructs.STRUCT_KEEP_FIVE;
+    private const int MainGate = (int)Enums.eStructs.STRUCT_GATE_MAIN;
     private const int InnerGate = (int)Enums.eStructs.STRUCT_GATE_INNER;
     private const int Drawbridge = (int)Enums.eStructs.STRUCT_DRAWBRIDGE;
     private const int Campground = (int)Enums.eStructs.STRUCT_CAMPGROUND;
@@ -155,6 +156,23 @@ public sealed unsafe partial class Captain
     {
         return mapper == GateNorthSouthMapper || mapper == GateEastWestMapper ||
             mapper == LargeGateNorthSouthMapper || mapper == LargeGateEastWestMapper;
+    }
+    private static bool IsLargeStoneGateMapper(int mapper)
+    {
+        return mapper == LargeGateNorthSouthMapper || mapper == LargeGateEastWestMapper;
+    }
+    private static bool IsEastWestGateMapper(int mapper)
+    {
+        return mapper == GateEastWestMapper || mapper == LargeGateEastWestMapper;
+    }
+    private static int GateFootprintHalf(int mapper)
+    {
+        return IsLargeStoneGateMapper(mapper) ? 3 : 2;
+    }
+    private static int GateStructureHalf(int structType)
+    {
+        return (structType == MainGate || structType == (int)Enums.eStructs.STRUCT_GATE_STONE2A ||
+            structType == (int)Enums.eStructs.STRUCT_GATE_STONE2B) ? 3 : 2;
     }
     private static bool CastleTowerMapper(int mapper) { return mapper >= LookoutTowerMapper && mapper <= RoundTowerMapper; }
     private static int TowerStructureForMapper(int mapper) { return LookoutTower + mapper - LookoutTowerMapper; }

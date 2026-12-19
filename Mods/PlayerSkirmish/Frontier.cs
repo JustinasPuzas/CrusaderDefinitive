@@ -27,7 +27,7 @@ public sealed unsafe partial class Captain
         leaderSeat=rules.Leader(team,frontierBuilders);
         frontierLeader=seat==leaderSeat;
         frontierAdviser=frontierLeader ? rules.Adviser(team,leaderSeat) : "local";
-        sharedDistance=rules.Number("shared_distance",64,20,96);
+        sharedDistance=rules.Number("shared_distance",TeamEnclosure.AlliedUnionMaxKeepDistance,20,96);
         outerMargin=rules.Number("outer_margin",30,18,48);
         Guid session;
         if(Guid.TryParse(Environment.GetEnvironmentVariable("FRONTIER_SESSION"),out session)) {

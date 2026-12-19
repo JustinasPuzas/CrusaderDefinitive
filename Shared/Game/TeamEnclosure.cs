@@ -17,6 +17,8 @@ namespace Crusader.Game
             public int EndX,EndY;
             public int OutX, OutY;
             public byte BeltRole;
+            public bool DividerSite;
+            public int AssignedOwner;
             internal Site ForTower;
         }
 
@@ -47,6 +49,11 @@ namespace Crusader.Game
         public readonly List<Site> Sites = new List<Site>();
         public readonly List<Building> Keeps;
         public int NaturalTiles, ExistingWallTiles;
+        public int PlanStage { get; internal set; }
+        public string UnionGroup { get; internal set; }
+        public string DividerTag { get; internal set; }
+        public bool IsAlliedUnion { get { return Keeps != null && Keeps.Count >= 2 && !String.IsNullOrEmpty(UnionGroup); } }
+        public bool HasDivider { get { return !String.IsNullOrEmpty(DividerTag) || Sites.Any(s => s.DividerSite); } }
         public WallBeltInfo BeltInfo { get; private set; }
         public bool HasPlannedWallBelt
         {
@@ -55,6 +62,7 @@ namespace Crusader.Game
         private readonly HashSet<int> reserved = new HashSet<int>();
         private HashSet<int> roadReserved;
         private HashSet<int> flushMoatBelt;
+        private HashSet<int> dividerExclusion;
         private Bounds boundary;
         private byte[] interiorDist;
         private int interiorX0, interiorY0, interiorW, interiorH;
@@ -67,6 +75,10 @@ namespace Crusader.Game
         public const int RoundTowerMapper = 114;
         public const int LargeGateNSMapper = 146;
         public const int LargeGateEWMapper = 147;
+        public const int SmallGateStoneCost = 10;
+        public const int LargeGateStoneCost = 20;
+        public const int AlliedUnionMaxKeepDistance = 72;
+        public const int AlliedUnionMaxTerritoryGap = 16;
         public const int MapEdgeFlag = 0x0010 | 0x0020;
         public const int RockFlag = 0x0400;
         public const int NaturalBarrierMask = River | Sea | MapEdgeFlag | RockFlag; // 0x100431
@@ -124,6 +136,52 @@ namespace Crusader.Game
             }
         }
         public bool IsFlushMoatBelt(int x,int y) {return flushMoatBelt!=null && flushMoatBelt.Contains(Key(x,y));}
+        public bool IsDividerExclusion(int x,int y)
+        {
+            if(!GameWorld.ContainsCoordinate(x,y))return false;
+            int k=Key(x,y);
+            if(dividerExclusion!=null && dividerExclusion.Contains(k))return true;
+            if(UnionInfo!=null && UnionInfo.DividerExclusionTiles.Contains(k))return true;
+            return false;
+        }
+        internal void PopulateDividerExclusion()
+        {
+            var excl=new HashSet<int>();
+            foreach(var s in Sites) {
+                if(!s.DividerSite)continue;
+                int pad=GateMapper(s.Mapper) ? 4 : 1;
+                for(int dx=-pad;dx<=pad;dx++)for(int dy=-pad;dy<=pad;dy++)
+                    if(GameWorld.ContainsCoordinate(s.X+dx,s.Y+dy))excl.Add(Key(s.X+dx,s.Y+dy));
+            }
+            if(UnionInfo!=null)excl.UnionWith(UnionInfo.DividerExclusionTiles);
+            dividerExclusion=excl.Count>0 ? excl : null;
+        }
+        public void ExcludeFlushMoatTiles(HashSet<int> forbidden)
+        {
+            if(forbidden==null || forbidden.Count==0)return;
+            if(flushMoatBelt!=null)flushMoatBelt.ExceptWith(forbidden);
+            if(Ring1Info!=null)Ring1Info.FlushMoatBelt.ExceptWith(forbidden);
+            if(BeltInfo!=null) {
+                BeltInfo.FlushMoatTiles.ExceptWith(forbidden);
+                foreach(int fk in forbidden) {
+                    byte role;
+                    if(BeltInfo.RoleByKey.TryGetValue(fk,out role) && role==CastlePlanScratch.RoleFlushMoat)
+                        BeltInfo.RoleByKey.Remove(fk);
+                }
+            }
+        }
+        public static string FormatUnionGroup(IEnumerable<Building> keeps)
+        {
+            if(keeps==null)return "";
+            var seats=keeps.Select(k=>k.Owner).Distinct().OrderBy(o=>o).ToArray();
+            return seats.Length<2 ? "" : "union-"+String.Join("-",seats);
+        }
+        public static string FormatDividerTag(IEnumerable<Building> keeps,int stage,bool hasDivider)
+        {
+            if(!hasDivider || keeps==null)return "";
+            var seats=keeps.Select(k=>k.Owner).Distinct().OrderBy(o=>o).ToArray();
+            return seats.Length<2 ? "" : "div-s"+stage+"-"+String.Join("-",seats);
+        }
         public byte WallBeltRoleAt(int x,int y) {return BeltInfo==null || !GameWorld.ContainsCoordinate(x,y) ? CastlePlanScratch.RoleNone : BeltInfo.RoleAt(Key(x,y));}
         public bool IsWallBeltMasonry(int x,int y)
         {
@@ -151,12 +209,19 @@ namespace Crusader.Game
             var belt=new HashSet<int>();
             var towerFootprints=new HashSet<int>();
             var blocked=new HashSet<int>();
+            if(dividerExclusion!=null)blocked.UnionWith(dividerExclusion);
             foreach(var s in Sites) {
-                if(s.Mapper==110 || s.Mapper==113) {
-                    int lo=s.Mapper==113?-3:-1,hi=s.Mapper==113?2:1;
+                if(s.DividerSite) {
+                    int pad=GateMapper(s.Mapper) ? 4 : 2;
+                    for(int dx=-pad;dx<=pad;dx++)for(int dy=-pad;dy<=pad;dy++)
+                        if(GameWorld.ContainsCoordinate(s.X+dx,s.Y+dy))blocked.Add(Key(s.X+dx,s.Y+dy));
+                    continue;
+                }
+                if(s.Mapper==110 || s.Mapper==113 || s.Mapper==RoundTowerMapper) {
+                    int lo=(s.Mapper==113 || s.Mapper==RoundTowerMapper)?-3:-1,hi=(s.Mapper==113 || s.Mapper==RoundTowerMapper)?2:1;
                     for(int dx=lo;dx<=hi;dx++)for(int dy=lo;dy<=hi;dy++)
                         if(GameWorld.ContainsCoordinate(s.X+dx,s.Y+dy))towerFootprints.Add(Key(s.X+dx,s.Y+dy));
-                } else if(s.Mapper==144 || s.Mapper==145) {
+                } else if(GateMapper(s.Mapper)) {
                     int nx=s.X<=boundary.L?-1:s.X>=boundary.R?1:0,ny=s.Y<=boundary.T?-1:s.Y>=boundary.B?1:0;
                     if(nx==0 && ny==0) {
                         for(int dx=-5;dx<=5;dx++)for(int dy=-5;dy<=5;dy++)
@@ -178,7 +243,7 @@ namespace Crusader.Game
                 }
             }
             foreach(var w in Sites) {
-                if(w.Mapper!=25 || w.TowerAccess)continue;
+                if(w.Mapper!=25 || w.TowerAccess || w.DividerSite)continue;
                 int nx=w.X<=boundary.L?-1:w.X>=boundary.R?1:0;
                 int ny=w.Y<=boundary.T?-1:w.Y>=boundary.B?1:0;
                 if(nx==0 && ny==0)continue;
@@ -228,10 +293,13 @@ namespace Crusader.Game
         // helper adopts a plan. Re-surveying after construction can change both.
         public string Export()
         {
-            bool useV2 = interiorDist != null || Sites.Any(s => s.OutX != 0 || s.OutY != 0 || s.BeltRole != 0);
+            bool useV3 = PlanStage > 0 || !String.IsNullOrEmpty(UnionGroup) || !String.IsNullOrEmpty(DividerTag) ||
+                Sites.Any(s => s.DividerSite || s.AssignedOwner != 0);
+            bool useV2 = !useV3 && (interiorDist != null || Sites.Any(s => s.OutX != 0 || s.OutY != 0 || s.BeltRole != 0));
+            int version = useV3 ? 3 : (useV2 ? 2 : 1);
             using(var stream=new MemoryStream()) {
                 using(var output=new BinaryWriter(stream)) {
-                    output.Write(useV2 ? 2 : 1);
+                    output.Write(version);
                     output.Write(boundary.L); output.Write(boundary.R);
                     output.Write(boundary.T); output.Write(boundary.B);
                     output.Write(NaturalTiles); output.Write(ExistingWallTiles);
@@ -245,15 +313,19 @@ namespace Crusader.Game
                         output.Write(site.EndX); output.Write(site.EndY);
                         output.Write(site.KeepPost); output.Write(site.TowerAccess);
                         output.Write(site.ForTower==null ? -1 : Sites.IndexOf(site.ForTower));
-                        if(useV2) {
+                        if(version>=2) {
                             output.Write((sbyte)site.OutX);
                             output.Write((sbyte)site.OutY);
                             output.Write(site.BeltRole);
                         }
+                        if(version>=3) {
+                            output.Write(site.DividerSite);
+                            output.Write(site.AssignedOwner);
+                        }
                     }
                     output.Write(reserved.Count);
                     foreach(int cell in reserved.OrderBy(p=>p)) output.Write(cell);
-                    if(useV2) {
+                    if(version>=2) {
                         bool hasInterior = interiorDist != null;
                         output.Write(hasInterior);
                         if(hasInterior) {
@@ -262,6 +334,11 @@ namespace Crusader.Game
                             output.Write(interiorDist.Length);
                             output.Write(interiorDist);
                         }
+                    }
+                    if(version>=3) {
+                        output.Write(PlanStage);
+                        output.Write(UnionGroup ?? "");
+                        output.Write(DividerTag ?? "");
                     }
                     output.Flush();
                     return Convert.ToBase64String(stream.ToArray());
@@ -275,7 +352,7 @@ namespace Crusader.Game
             using(var stream=new MemoryStream(Convert.FromBase64String(text)))
             using(var input=new BinaryReader(stream)) {
                 int version=input.ReadInt32();
-                if(version!=1 && version!=2) throw new InvalidDataException("Unknown enclosure format.");
+                if(version!=1 && version!=2 && version!=3) throw new InvalidDataException("Unknown enclosure format.");
                 var result=new TeamEnclosure(keeps.OrderBy(k=>k.Owner).ToList());
                 result.boundary=new Bounds{L=input.ReadInt32(),R=input.ReadInt32(),T=input.ReadInt32(),B=input.ReadInt32()};
                 var b=result.boundary;
@@ -293,10 +370,16 @@ namespace Crusader.Game
                     var site=new Site{X=input.ReadInt32(),Y=input.ReadInt32(),Mapper=input.ReadInt32(),
                         EndX=input.ReadInt32(),EndY=input.ReadInt32(),KeepPost=input.ReadBoolean(),TowerAccess=input.ReadBoolean()};
                     anchors[i]=input.ReadInt32();
-                    if(version==2) {
+                    if(version>=2) {
                         site.OutX=input.ReadSByte();
                         site.OutY=input.ReadSByte();
                         site.BeltRole=input.ReadByte();
+                    }
+                    if(version>=3) {
+                        site.DividerSite=input.ReadBoolean();
+                        site.AssignedOwner=input.ReadInt32();
+                        if(site.AssignedOwner<0 || site.AssignedOwner>8)
+                            throw new InvalidDataException("Invalid enclosure site owner.");
                     }
                     if(!GameWorld.ContainsCoordinate(site.X,site.Y) || anchors[i]<-1 || anchors[i]>=count ||
                         !IsAllowedImportMapper(site.Mapper))
@@ -311,7 +394,7 @@ namespace Crusader.Game
                     if(cell<0 || cell>=Width*Width) throw new InvalidDataException("Invalid enclosure road.");
                     result.reserved.Add(cell);
                 }
-                if(version==2) {
+                if(version>=2) {
                     bool hasInterior=input.ReadBoolean();
                     if(hasInterior) {
                         result.interiorX0=input.ReadInt32();
@@ -327,7 +410,18 @@ namespace Crusader.Game
                             throw new InvalidDataException("Truncated enclosure interior mask.");
                     }
                 }
+                if(version>=3) {
+                    int stage=input.ReadInt32();
+                    if(stage<0 || stage>3) throw new InvalidDataException("Invalid enclosure stage.");
+                    string uGroup=input.ReadString();
+                    string dTag=input.ReadString();
+                    if(uGroup.Length>64 || dTag.Length>64) throw new InvalidDataException("Invalid enclosure metadata.");
+                    result.PlanStage=stage;
+                    result.UnionGroup=uGroup;
+                    result.DividerTag=dTag;
+                }
                 if(stream.Position!=stream.Length) throw new InvalidDataException("Trailing enclosure data.");
+                result.PopulateDividerExclusion();
                 result.PopulateFlushMoatBelt();
                 return result;
             }
@@ -335,14 +429,32 @@ namespace Crusader.Game
 
         public bool IsClosed(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
         {
+            return SitesClosed(Sites.Where(p=>!p.TowerAccess && (p.Mapper==25 || GateMapper(p.Mapper))),buildings,read);
+        }
+        public bool IsOuterClosed(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+        {
+            return SitesClosed(Sites.Where(p=>!p.TowerAccess && !p.DividerSite && (p.Mapper==25 || GateMapper(p.Mapper))),buildings,read);
+        }
+        public bool IsDividerClosed(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+        {
+            var divSites=Sites.Where(p=>p.DividerSite && !p.TowerAccess && (p.Mapper==25 || GateMapper(p.Mapper))).ToList();
+            return divSites.Count>0 && SitesClosed(divSites,buildings,read);
+        }
+        private bool SitesClosed(IEnumerable<Site> targetSites,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+        {
             var survey=new Survey(read,buildings,Keeps);
-            foreach(var site in Sites.Where(p=>!p.TowerAccess && (p.Mapper==25 || GateMapper(p.Mapper)))) {
+            bool sawGate=false;
+            foreach(var site in targetSites) {
                 if(site.Mapper==25) {
                     var tile=survey.Tile(site.X,site.Y);
                     if(!NaturalBarrier(tile) && !survey.Friendly(tile)) return false;
-                } else if(!survey.Forts.Values.Any(f=>Gate(f.Type) && Distance(f.X,f.Y,site.X,site.Y)<=3)) return false;
+                } else {
+                    sawGate=true;
+                    int maxDist=(site.Mapper==LargeGateNSMapper || site.Mapper==LargeGateEWMapper) ? 4 : 3;
+                    if(!survey.Forts.Values.Any(f=>Gate(f.Type) && Distance(f.X,f.Y,site.X,site.Y)<=maxDist)) return false;
+                }
             }
-            return Sites.Any(p=>GateMapper(p.Mapper));
+            return sawGate;
         }
         // Only pass seats which actually run a wall-building controller. A native CPU
         // contributes its existing castle but cannot consume a player build order.
@@ -352,6 +464,11 @@ namespace Crusader.Game
             var builders=Keeps.Where(k=>active.Contains(k.Owner)).OrderBy(k=>k.Owner).ToList();
             if(!builders.Any(k=>k.Owner==seat)) yield break;
             foreach(var site in Sites) {
+                if(site.AssignedOwner>0 && active.Contains(site.AssignedOwner) &&
+                    builders.Any(k=>k.Owner==site.AssignedOwner)) {
+                    if(site.AssignedOwner==seat) yield return site;
+                    continue;
+                }
                 var anchor=site.ForTower ?? site;
                 var builder=builders.OrderBy(k=>Distance(k.X,k.Y,anchor.X,anchor.Y)).First();
                 if(builder.Owner==seat) yield return site;

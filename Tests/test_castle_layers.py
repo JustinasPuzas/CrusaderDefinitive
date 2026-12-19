@@ -36,7 +36,7 @@ class CastleLayerRules(unittest.TestCase):
                 stub = Path(temp) / "Rules.cs"
                 stub.write_text(source)
                 exe = Path(temp) / "Rules.exe"
-                _run([str(csc), "/nologo", "/out:" + str(exe), str(stub), str(ROOT / "Tests/CastleGroundRoutesRules.cs"), str(ROOT / "Tests/StoneHaulSurveyRules.cs"), str(ROOT / "Shared/Game/StoneHaulSurvey.cs"), str(ROOT / "Shared/Game/TeamEnclosure.cs"), str(ROOT / "Shared/Game/CastleLayers.cs"), str(ROOT / "Shared/Game/CastleServicePolicy.cs"), str(ROOT / "Shared/Game/CastlePhase1Policy.cs"), str(ROOT / "Shared/Game/CastlePlanScratch.cs"), str(ROOT / "Shared/Game/CastlePhase2Planner.cs")])
+                _run([str(csc), "/nologo", "/out:" + str(exe), str(stub), str(ROOT / "Tests/CastleGroundRoutesRules.cs"), str(ROOT / "Tests/StoneHaulSurveyRules.cs"), str(ROOT / "Shared/Game/StoneHaulSurvey.cs"), str(ROOT / "Shared/Game/TeamEnclosure.cs"), str(ROOT / "Shared/Game/CastleLayers.cs"), str(ROOT / "Shared/Game/CastleServicePolicy.cs"), str(ROOT / "Shared/Game/CastlePhase1Policy.cs"), str(ROOT / "Shared/Game/CastlePlanScratch.cs"), str(ROOT / "Shared/Game/CastlePhase2Planner.cs"), str(ROOT / "Shared/Game/CastlePhase3AlliedUnion.cs")])
                 _run([str(exe)], timeout=30)
 
     def test_frontier_integration_contract(self):

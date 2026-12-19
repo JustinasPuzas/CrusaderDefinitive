@@ -76,7 +76,7 @@ public sealed unsafe partial class Captain {
         var read=layerTerrain ?? Terrain;
         int effectiveMapSize=mapMax>mapMin ? mapMax-mapMin : 800;
         var keeps=buildings.Where(b=>IsKeep(b.Type) && frontierBuilders.Contains(b.Owner));
-        var group=TeamEnclosure.Cluster(home,keeps,sharedDistance>0?sharedDistance:64);
+        var group=TeamEnclosure.Cluster(home,keeps,sharedDistance>0?sharedDistance:TeamEnclosure.AlliedUnionMaxKeepDistance);
         // T0 Blueprint Lock (pre-eco): lock compact per-keep Ring 1 core + SP2 6x6 + 5 core pads (3t aisles)
         // + priority +2 projecting towers + verified stairs + flush outward belt before early eco builds.
         TeamEnclosure plan=null;
@@ -244,7 +244,10 @@ public sealed unsafe partial class Captain {
         }
     }
     private bool LayerGatePresent(Site site,List<Building> buildings) {
-        return buildings.Any(b=>(b.Owner==seat || alliedLords.Contains(b.Owner)) && TeamEnclosure.Gate(b.Type) && SupportDistance(b.X,b.Y,site.X,site.Y)<=3);
+        int maxDist=GateFootprintHalf(site.Mapper)+1;
+        return buildings.Any(b=>(b.Owner==seat || alliedLords.Contains(b.Owner)) && TeamEnclosure.Gate(b.Type) &&
+            (SupportDistance(b.X+GateStructureHalf(b.Type),b.Y+GateStructureHalf(b.Type),site.X,site.Y)<=1 ||
+             SupportDistance(b.X,b.Y,site.X,site.Y)<=maxDist));
     }
     private void TrackLayerServiceRequest(int tick,Plan plan,List<Building> buildings,E.PlayStateReturnData* hud,int x,int y) {
         string name=plan.Building.Name;
@@ -300,10 +303,11 @@ public sealed unsafe partial class Captain {
         if(site==null || site.Mapper!=WallMapper || site.TowerAccess || buildings==null)return false;
         var ring=RingContainingSite(site);
         if(ring==null || ring.Sites==null)return false;
-        var ringGates=ring.Sites.Where(g=>IsStoneGateMapper(g.Mapper)).ToList();
+        var ringGates=ring.Sites.Where(g=>IsStoneGateMapper(g.Mapper) && g.DividerSite==site.DividerSite).ToList();
         if(ringGates.Count==0)return false;
         var missingGates=ringGates.Where(g=>!LayerGatePresent(LocalSite(g),buildings)).ToList();
-        if(missingGates.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=3))return true;
+        if(missingGates.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=GateFootprintHalf(g.Mapper)+1))return true;
+        if(site.DividerSite)return false;
         if(RingHasStandingGate(ring,buildings))return false;
         var read=layerTerrain ?? Terrain;
         bool hasPassableMissingGateGap=missingGates.Any(g=>{
@@ -496,9 +500,9 @@ public sealed unsafe partial class Captain {
         Func<int,int,bool> baseReserved=(px,py)=>
             region.Reserved(px,py) ||
             InnerLayer.Reserved(px,py) ||
-            shared!=null && shared.Reserved(px,py) ||
+            shared!=null && (shared.Reserved(px,py) || shared.IsDividerExclusion(px,py)) ||
             reservedOuter!=null && reservedOuter.Reserved(px,py) ||
-            previousPerimeters!=null && previousPerimeters.Any(p=>p.Reserved(px,py)) ||
+            previousPerimeters!=null && previousPerimeters.Any(p=>p.Reserved(px,py) || p.IsDividerExclusion(px,py)) ||
             FrontierMineralReserved(plan.Type,px,py) ||
             FrontierResourceReserved(px,py) ||
             FrontierMoatGroundReserved(px,py) ||
@@ -783,8 +787,8 @@ public sealed unsafe partial class Captain {
         Func<int,int,object> routeTile=(x,y)=>{var t=Terrain(x,y);return new{x,y,structure=t.structure_layer,connection=t.path_connection_layer,linkage=t.path_linkage_layer,height=t.height_layer,ground=t.default_height_layer,wall=t.wall_gfx_layer};};
         var routeDiagnostics=new{routeSurvey.Reason,routeSurvey.AllKeepsConnected,routeSurvey.Components,reachableCells=routes.Count,seed=routeSurvey.SeedX<0?null:routeTile(routeSurvey.SeedX,routeSurvey.SeedY),candidates=routeSurvey.Seeds.Select(s=>new{s.KeepId,s.Owner,s.Reached,tile=routeTile(s.X,s.Y),s.ViaId,s.ViaType,via=routeTile(s.ViaX,s.ViaY)}).ToArray(),keeps=plan.Keeps.Select(k=>new{k.Id,k.Owner,k.X,k.Y,legacyRoof=routeTile(k.X+3,k.Y+3),campgrounds=buildings.Where(b=>b.Owner==k.Owner && b.Type==Campground && SupportDistance(b.X,b.Y,k.X+3,k.Y+3)<=12).Select(b=>new{b.Id,b.Type,b.X,b.Y,tile=routeTile(b.X,b.Y)}).ToArray(),entries=buildings.Where(b=>b.Owner==k.Owner && IsKeepDoor(b.Type) && SupportDistance(b.X,b.Y,k.X+3,k.Y+3)<=10).Select(b=>new{b.Id,b.Type,b.X,b.Y,tile=routeTile(b.X,b.Y),nearby=Enumerable.Range(-2,5).SelectMany(dx=>Enumerable.Range(-2,5).Select(dy=>routeTile(b.X+dx,b.Y+dy))).ToArray()}).ToArray()}).ToArray()};
         var gateDiagnostics=plan.Sites.Where(p=>IsStoneGateMapper(p.Mapper)).Select(p=>{
-            var gate=buildings.FirstOrDefault(b=>plan.Keeps.Any(k=>k.Owner==b.Owner) && TeamEnclosure.Gate(b.Type) && SupportDistance(b.X,b.Y,p.X,p.Y)<=3);
-            int dx=p.Mapper==GateEastWestMapper?1:0,dy=p.Mapper==GateNorthSouthMapper?1:0;
+            var gate=FindStandingGateForSite(p,buildings);
+            int dx=IsEastWestGateMapper(p.Mapper)?1:0,dy=IsEastWestGateMapper(p.Mapper)?0:1;
             var samples=Enumerable.Range(-7,15).Select(d=>{int x=p.X+d*dx,y=p.Y+d*dy;var t=Terrain(x,y);return new{x,y,d,reached=routes.Contains(x*GameWorld.NativeWidth+y),structure=t.structure_layer,connection=t.path_connection_layer,linkage=t.path_linkage_layer,height=t.height_layer,ground=t.default_height_layer,wall=t.wall_gfx_layer};}).ToArray();
             return new{mapper=p.Mapper,cursorX=p.X,cursorY=p.Y,gateId=gate==null?0:gate.Id,originX=gate==null?0:gate.X,originY=gate==null?0:gate.Y,closed=gate!=null && closedWorkerGates.ContainsKey(gate.Id),negativeOutlet=samples.First().reached,positiveOutlet=samples.Last().reached,reason=gate==null?"native gate missing":closedWorkerGates.ContainsKey(gate.Id)?"known closed gate":samples.First().reached && samples.Last().reached?"both outlets reached":"inspect observed outlet tiles/linkage",samples};
         }).ToArray();
