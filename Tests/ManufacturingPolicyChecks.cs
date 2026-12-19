@@ -147,6 +147,15 @@ internal static class ManufacturingPolicyChecks
             preWarDec.Posture == FearPosture.Neutral,
             "PeaceRemainingMonths <= 1.0m must neutralize EconomyBoom (-5) to Neutral (0) before war");
 
+        var postPeaceSnap = boomSnap;
+        postPeaceSnap.PeaceActive = false;
+        postPeaceSnap.PeaceRemainingMonths = 0.0;
+        postPeaceSnap.FightImminent = false;
+        var postPeaceDec = EconomyPolicy.SelectFearPosture3Way(postPeaceSnap);
+        Require(postPeaceDec.EconomyBoomForbidden && postPeaceDec.NeutralizeBeforeFight &&
+            postPeaceDec.Posture != FearPosture.EconomyBoom,
+            "PeaceActive == false must strictly forbid EconomyBoom (-5) even with FightImminent == false");
+
         var surgeFightSnap = fightSnap;
         surgeFightSnap.HorizonMonths = 2.0;
         surgeFightSnap.CombatSurgeBonusGold = 900.0; // Decisive combat value of +25% troop attack

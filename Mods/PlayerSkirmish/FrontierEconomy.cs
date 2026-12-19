@@ -93,8 +93,11 @@ public sealed unsafe partial class Captain
     private FearPostureDecision frontierFearDecision;
     private FearPosture frontierActiveFearTarget;
     private int nextFearActionTick, lastFearPostureSwitchClock;
-    private bool hasFearSwitchClock;
+    private int lastBadFearDemolishClock, lastGoodFearDemolishClock, frontierFearSpendGold;
+    private bool hasFearSwitchClock, hasBadFearDemolishClock, hasGoodFearDemolishClock;
     private Dictionary<uint, int> pendingFearDeletes;
+    private Dictionary<uint, int> fearDeleteAttempts;
+    private HashSet<uint> unDeletableFearStructures;
     private Dictionary<int, int> fearSiteRefusalCounts, fearSiteRetryAfter;
     private HashSet<int> fearBlacklistedSites;
     private ReligionColdStartDecision frontierReligionDecision;
@@ -107,6 +110,10 @@ public sealed unsafe partial class Captain
     private bool hasObservedWheatFarm, hasObservedHopsFarm, hasObservedDairyFarm, hasObservedIronMine;
     private int firstWheatFarmClock, firstHopsFarmClock, firstDairyFarmClock, firstIronMineClock;
     private int nextFlourPurchase, nextAlePurchase, nextHopsPurchase, nextWoodTopUp, nextIronTopUp, nextLeatherTopUp;
+    private const int HopsTradeCooldownTicks = 1200;
+    private AleSupplyMode lastAleMode;
+    private bool hasLastAleMode, hasHopsBuyClock, hasHopsSellClock, hasHopsNeededClock;
+    private int lastHopsBuyClock, lastHopsSellClock, lastHopsNeededClock;
 
     private void ObserveFoodProduction(int clock, int foodProduced)
     {
@@ -366,7 +373,33 @@ public sealed unsafe partial class Captain
         int oasisTiles = FrontierEffectiveOasisTiles();
         frontierFoodMix = EconomyPolicy.EvaluateFoodMix(targetPop, targetRat, oasisTiles, localDeer);
         frontierBreadPlan = EvaluateFrontierBreadPlan(hud);
+        bool prevRequiredHops = hasLastAleMode &&
+            (lastAleMode == AleSupplyMode.BuyRawHopsAndBrew || lastAleMode == AleSupplyMode.Hybrid);
         frontierAleDecision = EvaluateFrontierAleMode(hud);
+        bool curRequiresHops = frontierAleDecision.Mode == AleSupplyMode.BuyRawHopsAndBrew ||
+            frontierAleDecision.Mode == AleSupplyMode.Hybrid;
+        if (curRequiresHops)
+        {
+            lastAleMode = frontierAleDecision.Mode;
+            hasLastAleMode = true;
+            lastHopsNeededClock = hud->game_time;
+            hasHopsNeededClock = true;
+        }
+        else if (!prevRequiredHops || !hasHopsNeededClock ||
+            hud->game_time - lastHopsNeededClock >= HopsTradeCooldownTicks ||
+            counts == null || Count(counts, Inn) == 0)
+        {
+            if (counts != null && Count(counts, Inn) > 0)
+            {
+                lastAleMode = frontierAleDecision.Mode;
+                hasLastAleMode = true;
+            }
+            else if (!hasHopsNeededClock || hud->game_time - lastHopsNeededClock >= HopsTradeCooldownTicks)
+            {
+                lastAleMode = frontierAleDecision.Mode;
+                hasLastAleMode = false;
+            }
+        }
         frontierRangedComp = EvaluateFrontierRangedComposition(hud);
         frontierLeatherSupply = EvaluateFrontierLeatherSupply(hud, frontierRangedComp);
         frontierIronCrop = EvaluateFrontierIronCashCrop(hud);
@@ -957,7 +990,8 @@ public sealed unsafe partial class Captain
         return false;
     }
 
-    private int TryRelieveSaturatedStockpileForIron(E.PlayStateReturnData* hud, bool ironExported, bool woodExported)
+    private int TryRelieveSaturatedStockpileForIron(E.PlayStateReturnData* hud, bool ironExported, bool woodExported,
+        bool boughtHopsThisTick = false)
     {
         lastStockpileRelievedGood = 0;
         if (frontierName == null || hud == null || counts == null || Count(counts, Market) == 0) return 0;
@@ -987,7 +1021,13 @@ public sealed unsafe partial class Captain
         int stoneFloor = layerBreachObserved
             ? Math.Max(24, Math.Min(48, pendingStone))
             : Math.Max(CastleServicePolicy.StoneReserve(Count(counts, StoneBarracks) > 0), Math.Min(20, pendingStone));
-        bool hopsUnused = Count(counts, Brewer) == 0 && frontierAleDecision.TargetBreweries == 0;
+        bool hopsProtected = RawHopsProtectedFromSale(hud, boughtHopsThisTick);
+        bool hopsUnused = !hopsProtected;
+        int openInns = Count(counts, Inn);
+        int aleCapForHopsRelief = Math.Max(10, openInns * 4);
+        bool hopsReliefSafe = !boughtHopsThisTick &&
+            (!hasHopsBuyClock || hud->game_time - lastHopsBuyClock >= HopsTradeCooldownTicks) &&
+            (openInns == 0 || (!hopsProtected && ale >= 4) || ale >= aleCapForHopsRelief);
         bool foodSafe = hud->total_food >= 25;
 
         int pitchBatch = MarketBatch(hud, (int)Goods.STORED_PITCH_RAW);
@@ -1026,7 +1066,7 @@ public sealed unsafe partial class Captain
             pick = GoodWheat;
         else if (stoneCanRelieveNow)
             pick = GoodStone;
-        else if (hops > 0 && hops <= hopsBatch && (Count(counts, Inn) == 0 || ale >= 4))
+        else if (hops > 0 && hops <= hopsBatch && hopsReliefSafe)
             pick = GoodHops;
 
         // Pass 2: Drain the multi-tile stack closest to releasing its extra tile, or else the smallest
@@ -1055,7 +1095,7 @@ public sealed unsafe partial class Captain
                     if (flour > 0 && (wheat <= 0 || flour <= wheat)) pick = GoodFlour;
                     else if (wheat > 0) pick = GoodWheat;
                 }
-                if (pick == 0 && hopsSlots > 0 && (Count(counts, Inn) == 0 || ale >= 4))
+                if (pick == 0 && hopsSlots > 0 && hopsReliefSafe)
                     pick = GoodHops;
                 if (pick == 0 && pitchSlots > 0)
                     pick = (int)Goods.STORED_PITCH_RAW;
@@ -1066,11 +1106,16 @@ public sealed unsafe partial class Captain
         playerOrders.Sell((Goods)pick);
         lastStockpileRelievedGood = pick;
         stockpileIronReliefUntil = hud->game_time + 400;
+        if (pick == GoodHops) {
+            lastHopsSellClock = hud->game_time;
+            hasHopsSellClock = true;
+        }
         return pick;
     }
 
     private bool ExportFrontierSurplus(E.PlayStateReturnData* hud, int sellFloorOverride = -1,
-        bool allowFoodExport = true, int buyTriggerFloor = -1, int breadBuyTarget = -1, int breadPendingDebits = 0)
+        bool allowFoodExport = true, int buyTriggerFloor = -1, int breadBuyTarget = -1, int breadPendingDebits = 0,
+        bool boughtHopsThisTick = false)
     {
         if(frontierName==null || Count(counts,Market)==0)return false;
         frontierIronCrop=EvaluateFrontierIronCashCrop(hud);
@@ -1084,7 +1129,7 @@ public sealed unsafe partial class Captain
             playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
             woodExported=true;
         }
-        TryRelieveSaturatedStockpileForIron(hud,ironExported,woodExported);
+        TryRelieveSaturatedStockpileForIron(hud,ironExported,woodExported,boughtHopsThisTick);
         if(!allowFoodExport)return false;
         int effectiveSellFloor=sellFloorOverride;
         if(buyTriggerFloor>=0) {
@@ -1895,11 +1940,50 @@ public sealed unsafe partial class Captain
             flourQuote, wheatQuote, ActiveObservedFearPosture(hud));
     }
 
-    private void RunFrontierAleSupply(int tick, E.PlayStateReturnData* hud,
+    private bool RawHopsProtectedFromSale(E.PlayStateReturnData* hud, bool boughtHopsThisTick)
+    {
+        if (boughtHopsThisTick) return true;
+        if (hud != null && hasHopsBuyClock && hud->game_time - lastHopsBuyClock < HopsTradeCooldownTicks)
+            return true;
+        if (hud != null && hasHopsNeededClock && hud->game_time - lastHopsNeededClock < HopsTradeCooldownTicks)
+            return true;
+        if (counts != null && Count(counts, Brewer) > 0) return true;
+        if (frontierAleDecision.TargetBreweries > 0) return true;
+        if (settlementRequests != null && settlementRequests.ContainsKey(Brewer)) return true;
+        if (frontierAleDecision.Mode == AleSupplyMode.BuyRawHopsAndBrew ||
+            frontierAleDecision.Mode == AleSupplyMode.Hybrid)
+            return true;
+        if (hasLastAleMode &&
+            (lastAleMode == AleSupplyMode.BuyRawHopsAndBrew || lastAleMode == AleSupplyMode.Hybrid) &&
+            counts != null && Count(counts, Inn) > 0)
+            return true;
+        if (counts != null && Count(counts, HopsFarm) > 0 && Count(counts, Inn) > 0)
+            return true;
+        return false;
+    }
+
+    private bool CanSellFrontierRawHops(E.PlayStateReturnData* hud, bool boughtHopsThisTick)
+    {
+        if (hud == null || hud->resources[GoodHops] <= 0) return false;
+        if (boughtHopsThisTick) return false;
+        if (hasHopsBuyClock && hud->game_time - lastHopsBuyClock < HopsTradeCooldownTicks)
+            return false;
+        if (!RawHopsProtectedFromSale(hud, boughtHopsThisTick))
+            return true;
+        bool localOnlyStable = frontierAleDecision.Mode == AleSupplyMode.LocalOnly &&
+            (!hasLastAleMode || lastAleMode == AleSupplyMode.LocalOnly);
+        if (localOnlyStable && counts != null &&
+            CanExport(hud, GoodHops, Math.Max(15, Count(counts, Brewer) * 5) + marketRequests[GoodHops]))
+            return true;
+        return false;
+    }
+
+    private bool RunFrontierAleSupply(int tick, E.PlayStateReturnData* hud,
         int basePendingDebits, ref int runSpentGold)
     {
+        bool boughtHopsThisTick = false;
         int openInns = Count(counts, Inn);
-        if (openInns <= 0) return;
+        if (openInns <= 0) return false;
 
         AleModeDecision aleDec = frontierAleDecision;
         int stockAle = hud->resources[GoodAle];
@@ -1933,7 +2017,11 @@ public sealed unsafe partial class Captain
             bool needHopsForMode = aleDec.Mode == AleSupplyMode.BuyRawHopsAndBrew ||
                 aleDec.HopsLotsToBuy > 0 || stockAle <= Math.Max(2, openInns);
             int aleStockCap = Math.Max(10, openInns * 4);
-            if (needHopsForMode && hopsDeficitMo > 1e-9 && stockAle < aleStockCap)
+            bool hopsCooldownBlocked = hasHopsSellClock && hud->game_time - lastHopsSellClock < HopsTradeCooldownTicks;
+            bool hopsSlotHeldForIron = lastStockpileRelievedGood == GoodHops || StockpileIronSlotReserved(hud) ||
+                (StockpileSaturatedForIron(hud) && stockHops == 0 && stockAle >= Math.Max(2, openInns));
+            if (needHopsForMode && hopsDeficitMo > 1e-9 && stockAle < aleStockCap &&
+                !hopsCooldownBlocked && !hopsSlotHeldForIron)
             {
                 int avail = LiveAvailableGold(hud, basePendingDebits, runSpentGold);
                 lastHopsTopUp = EconomyPolicy.ComputeHybridDeficitTopUpLot5(
@@ -1943,9 +2031,13 @@ public sealed unsafe partial class Captain
                         basePendingDebits, ref runSpentGold))
                 {
                     nextHopsPurchase = tick + 250;
+                    lastHopsBuyClock = hud->game_time;
+                    hasHopsBuyClock = true;
+                    boughtHopsThisTick = true;
                 }
             }
         }
+        return boughtHopsThisTick;
     }
 
     private HybridTopUpDecision EvaluateFrontierLeatherHybridTopUp(
@@ -2251,7 +2343,7 @@ public sealed unsafe partial class Captain
 
         // 4-Way Ale / Brewery switcher (A: LocalOnly, B: BuyRawHops+Brew, C: Hybrid, D: BuyAle)
         // with bridging Ale protection so Inns never run dry during the 8m Hops Farm ramp.
-        RunFrontierAleSupply(tick,hud,basePendingDebits,ref runSpentGold);
+        bool boughtHopsThisTick=RunFrontierAleSupply(tick,hud,basePendingDebits,ref runSpentGold);
 
         bool famine=hud->total_food<15;
         bool missingGranary=hadGranary && Count(counts,Granary)==0;
@@ -2266,7 +2358,7 @@ public sealed unsafe partial class Captain
             workforce.TimberStaffed,timberOutput.Delivered,timberOutput.Stalled(hud->game_time),
             CopperTimberProtected(hud->game_time),wood,gold,hud->total_food,hud->population,
             needsFirstPost,woodQuote,woodPendingDebits,openingTimberStartup,needCoreIronMineWood);
-        bool soldFood=ExportFrontierSurplus(hud,effectiveSellFloor,dec.Mode==FoodTradeMode.Sell,buyTriggerFloor,foodTarget,pendingDebits);
+        bool soldFood=ExportFrontierSurplus(hud,effectiveSellFloor,dec.Mode==FoodTradeMode.Sell,buyTriggerFloor,foodTarget,pendingDebits,boughtHopsThisTick);
 
         // After the granary is destroyed there is nowhere to store purchased bread.
         // The replacement costs five wood. The market and stockpile can still work.
@@ -2415,12 +2507,12 @@ public sealed unsafe partial class Captain
                 }
             }
         }
-        // Only liquidate raw hops when no Brewery is active or planned (or huge LocalOnly surplus).
-        if(Count(counts,Brewer)==0 && frontierAleDecision.TargetBreweries==0) {
-            if(hud->resources[GoodHops]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
-        } else if(frontierAleDecision.Mode==AleSupplyMode.LocalOnly &&
-            CanExport(hud,GoodHops,Math.Max(15,Count(counts,Brewer)*5)+marketRequests[GoodHops])) {
+        // Guard raw hops liquidation against BuyRawHopsAndBrew / Hybrid / standing or planned Brewery /
+        // lastAleMode / same-tick & cooldown buy hysteresis so raw hops never buy/sell ping-pong.
+        if(CanSellFrontierRawHops(hud,boughtHopsThisTick)) {
             playerOrders.Sell(Goods.STORED_RAW_HOPS);
+            lastHopsSellClock=hud->game_time;
+            hasHopsSellClock=true;
         }
         if(hud->resources[(int)Goods.STORED_PITCH_RAW]>0) playerOrders.Sell(Goods.STORED_PITCH_RAW);
         if(buyBread) {
@@ -2454,15 +2546,25 @@ public sealed unsafe partial class Captain
     private const int FearPostureDwellTicks = 1600;
     private const int FearBuildCadenceTicks = 80;
     private const int FearDeleteSettleTicks = 40;
+    private const int MaxFearDeleteRetries = 6;
+    private const int MaxFearMatchSpendGold = 1200;
     private const int ReligionCheckCadenceTicks = 200;
     private const double FearSwitchHysteresisGold = 40.0;
 
     private static FearPosture ActiveObservedFearPosture(E.PlayStateReturnData* hud)
     {
         if (hud == null) return FearPosture.Neutral;
-        if (hud->fear_factor <= -3) return FearPosture.EconomyBoom;
-        if (hud->fear_factor >= 3) return FearPosture.CombatSurge;
+        if (hud->fear_factor < 0) return FearPosture.EconomyBoom;
+        if (hud->fear_factor > 0) return FearPosture.CombatSurge;
         return FearPosture.Neutral;
+    }
+
+    private bool FrontierPeaceBoomBlocked(E.PlayStateReturnData* hud)
+    {
+        if (!peaceActive) return true;
+        if (hud != null && peaceEndClock > 0 && peaceEndClock - hud->game_time <= EconomyPolicy.TicksPerMonth)
+            return true;
+        return false;
     }
 
     private bool IsFearSiteRejected(int x, int y, int clock)
@@ -2549,11 +2651,12 @@ public sealed unsafe partial class Captain
         int pendingDebits = PendingGoldDebits(clock);
         int availGold = Math.Max(0, hud->gold - pendingDebits);
         double horizonMo = FrontierEconomyHorizonMonths(hud);
-        double peaceRemMo = peaceActive
+        int peaceRemTicks = peaceActive
             ? (peaceEndClock > 0
-                ? Math.Max(0.0, (peaceEndClock - clock) / (double)EconomyPolicy.TicksPerMonth)
-                : Math.Max(0.0, peaceMinutes * 3.0))
-            : 0.0;
+                ? Math.Max(0, peaceEndClock - clock)
+                : Math.Max(0, peaceMinutes * EconomyPolicy.TicksPerPeaceMinute))
+            : 0;
+        double peaceRemMo = peaceRemTicks / (double)EconomyPolicy.TicksPerMonth;
 
         int ownBad = own != null ? own.Count(b => IsBadFearStructure(b.Type)) : 0;
         int ownGood = own != null ? own.Count(b => IsGoodFearStructure(b.Type)) : 0;
@@ -2564,8 +2667,10 @@ public sealed unsafe partial class Captain
         if (currentPosture == FearPosture.Neutral)
         {
             int req = EconomyPolicy.FearBuildingCount(pop);
-            if (ownBad >= req && ownGood == 0) currentPosture = FearPosture.EconomyBoom;
-            else if (ownGood >= req && ownBad == 0) currentPosture = FearPosture.CombatSurge;
+            if ((existBad >= req || (frontierActiveFearTarget == FearPosture.EconomyBoom && existBad > 0)) && existGood == 0)
+                currentPosture = FearPosture.EconomyBoom;
+            else if ((existGood >= req || (frontierActiveFearTarget == FearPosture.CombatSurge && existGood > 0)) && existBad == 0)
+                currentPosture = FearPosture.CombatSurge;
         }
 
         bool fightImminent = FrontierCombatImminent(tick, hud);
@@ -2795,33 +2900,65 @@ public sealed unsafe partial class Captain
         FearPostureDecision dec = EconomyPolicy.SelectFearPosture3Way(snap);
         frontierFearDecision = dec;
         int clock = hud != null ? hud->game_time : tick;
+        bool boomBlocked = dec.EconomyBoomForbidden || dec.NeutralizeBeforeFight || FrontierPeaceBoomBlocked(hud);
 
-        // Combat / peace-end neutralization overrides all dwell hysteresis with zero delay.
-        if (dec.NeutralizeBeforeFight || dec.EconomyBoomForbidden)
+        // Emergency 1: Immediately exit Negative Fear (EconomyBoom) whenever forbidden (post-peace, <=800t peace left, or combat).
+        if (boomBlocked && frontierActiveFearTarget == FearPosture.EconomyBoom)
         {
-            if (frontierActiveFearTarget != dec.Posture)
-            {
-                frontierActiveFearTarget = dec.Posture;
-                lastFearPostureSwitchClock = clock;
-                hasFearSwitchClock = true;
-            }
+            FearPosture exitTarget = (snap.FightImminent && snap.CombatSurgeBonusGold > 0.0 && dec.Posture == FearPosture.CombatSurge)
+                ? FearPosture.CombatSurge
+                : FearPosture.Neutral;
+            frontierActiveFearTarget = exitTarget;
+            lastFearPostureSwitchClock = clock;
+            hasFearSwitchClock = true;
             return dec;
         }
 
+        // Emergency 2: Decisive battle CombatSurge (+5) immediately preempts Neutral when justified by combat bonus.
+        if (snap.FightImminent && snap.CombatSurgeBonusGold > 0.0 &&
+            dec.Posture == FearPosture.CombatSurge && frontierActiveFearTarget != FearPosture.CombatSurge)
+        {
+            frontierActiveFearTarget = FearPosture.CombatSurge;
+            lastFearPostureSwitchClock = clock;
+            hasFearSwitchClock = true;
+            return dec;
+        }
+
+        // Hard safety gate: never enter EconomyBoom once peace ends or within 800 ticks of peace end.
+        if (dec.Posture == FearPosture.EconomyBoom && boomBlocked)
+            return dec;
+
         if (dec.Posture != frontierActiveFearTarget)
         {
-            bool allowSwitch = frontierActiveFearTarget == FearPosture.Neutral;
-            if (!allowSwitch)
+            double curScore = frontierActiveFearTarget == FearPosture.EconomyBoom ? dec.ScoreBoom
+                : frontierActiveFearTarget == FearPosture.CombatSurge ? dec.ScoreCombat : dec.ScoreNeutral;
+            double newScore = dec.Posture == FearPosture.EconomyBoom ? dec.ScoreBoom
+                : dec.Posture == FearPosture.CombatSurge ? dec.ScoreCombat : dec.ScoreNeutral;
+            bool curMet = frontierActiveFearTarget == FearPosture.EconomyBoom ? dec.TargetMetBoom
+                : frontierActiveFearTarget == FearPosture.CombatSurge ? dec.TargetMetCombat : dec.TargetMetNeutral;
+            bool newMet = dec.Posture == FearPosture.EconomyBoom ? dec.TargetMetBoom
+                : dec.Posture == FearPosture.CombatSurge ? dec.TargetMetCombat : dec.TargetMetNeutral;
+            bool dwellPassed = !hasFearSwitchClock || clock - lastFearPostureSwitchClock >= FearPostureDwellTicks;
+            bool popularityEmergency = !curMet && newMet && hud != null && hud->popularity < 65;
+
+            bool allowSwitch = false;
+            if (popularityEmergency)
             {
-                double curScore = frontierActiveFearTarget == FearPosture.EconomyBoom ? dec.ScoreBoom
-                    : frontierActiveFearTarget == FearPosture.CombatSurge ? dec.ScoreCombat : dec.ScoreNeutral;
-                double newScore = dec.Posture == FearPosture.EconomyBoom ? dec.ScoreBoom
-                    : dec.Posture == FearPosture.CombatSurge ? dec.ScoreCombat : dec.ScoreNeutral;
-                bool curMet = frontierActiveFearTarget == FearPosture.EconomyBoom ? dec.TargetMetBoom
-                    : frontierActiveFearTarget == FearPosture.CombatSurge ? dec.TargetMetCombat : dec.TargetMetNeutral;
-                bool dwellPassed = !hasFearSwitchClock || clock - lastFearPostureSwitchClock >= FearPostureDwellTicks;
-                allowSwitch = !curMet || (dwellPassed && newScore > curScore + FearSwitchHysteresisGold);
+                allowSwitch = true;
             }
+            else if (dwellPassed)
+            {
+                bool rebuildBlocked =
+                    (dec.Posture == FearPosture.EconomyBoom && hasBadFearDemolishClock && clock - lastBadFearDemolishClock < FearPostureDwellTicks) ||
+                    (dec.Posture == FearPosture.CombatSurge && hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < FearPostureDwellTicks);
+                if (!rebuildBlocked)
+                {
+                    bool curLosingPopularity = !curMet && newMet && (hud == null || hud->popularity < 75);
+                    if (curLosingPopularity || newScore > curScore + FearSwitchHysteresisGold)
+                        allowSwitch = true;
+                }
+            }
+
             if (allowSwitch)
             {
                 frontierActiveFearTarget = dec.Posture;
@@ -2834,77 +2971,195 @@ public sealed unsafe partial class Captain
 
     private void ResolveDeleteTile(Building target, out int tx, out int ty)
     {
+        ResolveDeleteTile(target, 0, out tx, out ty);
+    }
+
+    private void ResolveDeleteTile(Building target, int attempt, out int tx, out int ty)
+    {
         tx = target.X;
         ty = target.Y;
         var read = layerTerrain ?? Terrain;
         if (read == null || !GameWorld.ContainsCoordinate(target.X, target.Y)) return;
-        if (read(target.X, target.Y).structure_layer == target.Id) return;
-        for (int dx = 0; dx <= 3; dx++)
+
+        var candidates = new List<int>();
+        var seen = new HashSet<int>();
+        Action<int, int> addCandidate = (px, py) => {
+            if (!GameWorld.ContainsCoordinate(px, py)) return;
+            if (Math.Abs(px - target.X) > 5 || Math.Abs(py - target.Y) > 5) return;
+            int cell = EstateCell(px, py);
+            if (seen.Add(cell)) candidates.Add(cell);
+        };
+
+        // Scan [-3..4, -3..4] around native origin (covers 1x1..5x5 footprints including Dancing Bear 103 and Dungeon).
+        var solidMatches = new List<int>();
+        var otherMatches = new List<int>();
+        int minX = int.MaxValue, maxX = int.MinValue, minY = int.MaxValue, maxY = int.MinValue;
+        for (int dx = -3; dx <= 4; dx++)
         {
-            for (int dy = 0; dy <= 3; dy++)
+            for (int dy = -3; dy <= 4; dy++)
             {
                 int px = target.X + dx, py = target.Y + dy;
-                if (GameWorld.ContainsCoordinate(px, py) && read(px, py).structure_layer == target.Id)
-                {
-                    tx = px;
-                    ty = py;
-                    return;
-                }
+                if (!GameWorld.ContainsCoordinate(px, py)) continue;
+                var info = read(px, py);
+                if (info.structure_layer != target.Id) continue;
+                if (px < minX) minX = px;
+                if (px > maxX) maxX = px;
+                if (py < minY) minY = py;
+                if (py > maxY) maxY = py;
+                int cell = EstateCell(px, py);
+                if (info.path_connection_layer == 0) solidMatches.Add(cell);
+                else otherMatches.Add(cell);
             }
         }
+
+        if (solidMatches.Count > 0 || otherMatches.Count > 0)
+        {
+            int midX = (minX + maxX) / 2;
+            int midY = (minY + maxY) / 2;
+            bool preferCenter = target.Type == DancingBear || target.Type == Maypole || target.Type == Dungeon;
+            Comparison<int> rankCell = (a, b) => {
+                int ax = a / GameWorld.NativeWidth, ay = a % GameWorld.NativeWidth;
+                int bx = b / GameWorld.NativeWidth, by = b % GameWorld.NativeWidth;
+                if (preferCenter)
+                {
+                    int da = Math.Abs(ax - midX) + Math.Abs(ay - midY);
+                    int db = Math.Abs(bx - midX) + Math.Abs(by - midY);
+                    if (da != db) return da.CompareTo(db);
+                }
+                else
+                {
+                    bool aOrigin = ax == target.X && ay == target.Y;
+                    bool bOrigin = bx == target.X && by == target.Y;
+                    if (aOrigin != bOrigin) return aOrigin ? -1 : 1;
+                }
+                int distA = Math.Abs(ax - midX) + Math.Abs(ay - midY);
+                int distB = Math.Abs(bx - midX) + Math.Abs(by - midY);
+                if (distA != distB) return distA.CompareTo(distB);
+                return ax != bx ? ax.CompareTo(bx) : ay.CompareTo(by);
+            };
+            solidMatches.Sort(rankCell);
+            otherMatches.Sort(rankCell);
+            if (preferCenter && solidMatches.Count > 0)
+            {
+                // Probe center first, then distinct inner/origin/corner tiles within the bounded retry budget.
+                addCandidate(solidMatches[0] / GameWorld.NativeWidth, solidMatches[0] % GameWorld.NativeWidth);
+                if (solidMatches.Contains(EstateCell(target.X + 1, target.Y + 1)))
+                    addCandidate(target.X + 1, target.Y + 1);
+                if (solidMatches.Contains(EstateCell(target.X, target.Y)))
+                    addCandidate(target.X, target.Y);
+                if (solidMatches.Contains(EstateCell(maxX, maxY)))
+                    addCandidate(maxX, maxY);
+            }
+            for (int i = 0; i < solidMatches.Count; i++)
+                addCandidate(solidMatches[i] / GameWorld.NativeWidth, solidMatches[i] % GameWorld.NativeWidth);
+            for (int i = 0; i < otherMatches.Count; i++)
+                addCandidate(otherMatches[i] / GameWorld.NativeWidth, otherMatches[i] % GameWorld.NativeWidth);
+        }
+
+        int[][] fallbackOffsets = target.Type == DancingBear
+            ? new[] {
+                new[] { 2, 2 }, new[] { 1, 1 }, new[] { 0, 0 },
+                new[] { 2, 1 }, new[] { 1, 2 }, new[] { 1, 0 },
+                new[] { 0, 1 }, new[] { -1, -1 }, new[] { 3, 3 }
+            }
+            : target.Type == Maypole || target.Type == Dungeon
+            ? new[] {
+                new[] { 1, 1 }, new[] { 2, 2 }, new[] { 0, 0 },
+                new[] { 1, 0 }, new[] { 0, 1 }, new[] { -1, -1 }
+            }
+            : new[] {
+                new[] { 0, 0 }, new[] { 1, 1 }, new[] { 1, 0 },
+                new[] { 0, 1 }, new[] { 2, 2 }, new[] { -1, -1 }
+            };
+        for (int i = 0; i < fallbackOffsets.Length; i++)
+            addCandidate(target.X + fallbackOffsets[i][0], target.Y + fallbackOffsets[i][1]);
+
+        if (candidates.Count == 0) return;
+        int idx = attempt >= 0 ? attempt % candidates.Count : 0;
+        tx = candidates[idx] / GameWorld.NativeWidth;
+        ty = candidates[idx] % GameWorld.NativeWidth;
     }
 
     private bool TryDemolishFearBuilding(int tick, int clock, List<Building> candidates, string reason)
     {
         if (candidates == null || candidates.Count == 0 || playerOrders == null) return false;
         if (pendingFearDeletes == null) pendingFearDeletes = new Dictionary<uint, int>();
+        if (fearDeleteAttempts == null) fearDeleteAttempts = new Dictionary<uint, int>();
+        if (unDeletableFearStructures == null) unDeletableFearStructures = new HashSet<uint>();
 
         // Pass 1: Prefer a building never yet sent a delete command so every structure gets a turn before any retry.
-        // Pass 2: Otherwise retry the oldest expired pending delete.
+        // Pass 2: Otherwise retry the oldest expired pending delete up to MaxFearDeleteRetries, rotating footprint offsets
+        // and blacklisting un-deletable serials so failed deletes never loop forever.
         Building chosen = null;
+        int chosenAttempt = 0;
         int oldestExpiry = int.MaxValue;
         for (int i = 0; i < candidates.Count; i++)
         {
             Building b = candidates[i];
             if (b == null || b.Owner != seat || IsKeep(b.Type)) continue;
+            if (unDeletableFearStructures.Contains(b.Serial)) continue;
+            int attempts;
+            fearDeleteAttempts.TryGetValue(b.Serial, out attempts);
             int exp;
             if (!pendingFearDeletes.TryGetValue(b.Serial, out exp))
             {
+                if (attempts >= MaxFearDeleteRetries)
+                {
+                    unDeletableFearStructures.Add(b.Serial);
+                    Log(tick, "Fear posture: blacklisting un-deletable structure " + b.Type +
+                        " (id " + b.Id + ", serial " + b.Serial + ") after " + attempts + " attempts.");
+                    continue;
+                }
                 chosen = b;
+                chosenAttempt = attempts;
                 break;
             }
-            if (clock >= exp && exp < oldestExpiry)
+            if (clock >= exp)
             {
-                oldestExpiry = exp;
-                chosen = b;
+                if (attempts >= MaxFearDeleteRetries)
+                {
+                    unDeletableFearStructures.Add(b.Serial);
+                    Log(tick, "Fear posture: blacklisting un-deletable structure " + b.Type +
+                        " (id " + b.Id + ", serial " + b.Serial + ") after " + attempts + " attempts.");
+                    continue;
+                }
+                if (exp < oldestExpiry)
+                {
+                    oldestExpiry = exp;
+                    chosen = b;
+                    chosenAttempt = attempts;
+                }
             }
         }
         if (chosen == null) return false;
 
         int tx, ty;
-        ResolveDeleteTile(chosen, out tx, out ty);
+        ResolveDeleteTile(chosen, chosenAttempt, out tx, out ty);
         playerOrders.DeleteBuilding(chosen, tx, ty);
         pendingFearDeletes[chosen.Serial] = clock + FearDeleteSettleTicks;
+        fearDeleteAttempts[chosen.Serial] = chosenAttempt + 1;
         Log(tick, "Fear posture: demolishing structure " + chosen.Type + " (id " + chosen.Id + ") at " +
-            tx + "," + ty + " for " + reason + ".");
+            tx + "," + ty + " (attempt " + (chosenAttempt + 1) + "/" + MaxFearDeleteRetries + ") for " + reason + ".");
         return true;
     }
 
     private bool NeutralizeFrontierNegativeFear(int tick, E.PlayStateReturnData* hud, List<Building> own, List<Building> buildings)
     {
         if (frontierName == null || home == null || own == null) return false;
+        bool economyBoomBlocked = FrontierPeaceBoomBlocked(hud);
         bool combatImminent = FrontierCombatImminent(tick, hud);
         if (hud != null)
         {
             EvaluateFrontierFearPosture(tick, hud, own);
             combatImminent |= frontierFearDecision.NeutralizeBeforeFight || frontierFearDecision.EconomyBoomForbidden;
         }
-        if (!combatImminent) return false;
+        if (!combatImminent && !economyBoomBlocked) return false;
 
         var ownBad = own.Where(b => IsBadFearStructure(b.Type)).OrderBy(b => b.Id).ToList();
         if (frontierActiveFearTarget == FearPosture.EconomyBoom)
         {
-            frontierActiveFearTarget = hud != null && frontierFearDecision.Posture == FearPosture.CombatSurge
+            frontierActiveFearTarget = hud != null && frontierFearDecision.Posture == FearPosture.CombatSurge &&
+                FrontierCombatImminent(tick, hud)
                 ? FearPosture.CombatSurge
                 : FearPosture.Neutral;
         }
@@ -3234,9 +3489,13 @@ public sealed unsafe partial class Captain
         int needed = EconomyPolicy.FearBuildingCount(hud->population);
         var ownBad = own.Where(b => IsBadFearStructure(b.Type)).OrderBy(b => b.Id).ToList();
         var ownGood = own.Where(b => IsGoodFearStructure(b.Type)).OrderBy(b => b.Id).ToList();
+        int effectiveBad = Math.Max(ownBad.Count, Math.Max(0, hud->bad_things));
+        int effectiveGood = Math.Max(ownGood.Count, Math.Max(0, hud->good_things));
+        bool boomBlocked = dec.NeutralizeBeforeFight || dec.EconomyBoomForbidden ||
+            FrontierPeaceBoomBlocked(hud) || FrontierCombatImminent(tick, hud);
 
-        // Hard safety invariant: never allow Bad Fear structures during imminent battle or peace-end lead window.
-        if (dec.NeutralizeBeforeFight || dec.EconomyBoomForbidden || FrontierCombatImminent(tick, hud))
+        // Hard safety invariant: never allow Bad Fear structures post-peace, during imminent battle, or <=800t peace-end window.
+        if (boomBlocked)
         {
             if (ownBad.Count > 0)
                 return TryDemolishFearBuilding(tick, clock, ownBad, "imminent battle neutralization (prevent -25% combat penalty)");
@@ -3246,11 +3505,16 @@ public sealed unsafe partial class Captain
 
         if (target == FearPosture.Neutral)
         {
-            if (ownBad.Count > 0 && (dec.NeutralizeBeforeFight || tick >= nextFearActionTick))
+            if (ownBad.Count > 0 && (boomBlocked || tick >= nextFearActionTick))
             {
                 if (TryDemolishFearBuilding(tick, clock, ownBad, "switching Fear posture to Neutral (0)"))
                 {
-                    if (!dec.NeutralizeBeforeFight) nextFearActionTick = tick + FearBuildCadenceTicks;
+                    if (!boomBlocked)
+                    {
+                        nextFearActionTick = tick + FearBuildCadenceTicks;
+                        lastBadFearDemolishClock = clock;
+                        hasBadFearDemolishClock = true;
+                    }
                     return true;
                 }
             }
@@ -3259,6 +3523,8 @@ public sealed unsafe partial class Captain
                 if (TryDemolishFearBuilding(tick, clock, ownGood, "removing +5 slack penalty for Neutral (0)"))
                 {
                     nextFearActionTick = tick + FearBuildCadenceTicks;
+                    lastGoodFearDemolishClock = clock;
+                    hasGoodFearDemolishClock = true;
                     return true;
                 }
             }
@@ -3275,13 +3541,16 @@ public sealed unsafe partial class Captain
                     return true;
                 }
             }
-            if (ownGood.Count == 0 && ownBad.Count < needed && hud->fear_factor > -5 && tick >= nextFearActionTick)
+            bool badRebuildCooling = hasBadFearDemolishClock && clock - lastBadFearDemolishClock < FearPostureDwellTicks;
+            if (!boomBlocked && !badRebuildCooling && ownGood.Count == 0 && effectiveBad < needed &&
+                hud->fear_factor > -5 && tick >= nextFearActionTick)
             {
                 BuildOption opt = SelectCostOptimalFearOption(FearPosture.EconomyBoom);
                 if (opt == null) return false;
                 int structType = (int)opt.Structure;
                 if (settlementRequests != null && settlementRequests.ContainsKey(structType)) return false;
                 int cost = MapperGoldCost(opt.Mapper);
+                if (frontierFearSpendGold + cost > MaxFearMatchSpendGold) return false;
                 int availGold = LiveAvailableGold(hud, PendingGoldDebits(clock), 0);
                 if (availGold - cost < WorkforceBudget.OperatingCashReserve) return false;
                 int x, y;
@@ -3294,6 +3563,7 @@ public sealed unsafe partial class Captain
                 var plan = new Plan(opt.Name, needed, 34);
                 if (TryFrontierSettlementBuild(plan, tick, hud, own, board, x, y, why))
                 {
+                    frontierFearSpendGold += cost;
                     nextFearActionTick = tick + FearBuildCadenceTicks;
                     return true;
                 }
@@ -3306,17 +3576,21 @@ public sealed unsafe partial class Captain
         {
             if (TryDemolishFearBuilding(tick, clock, ownBad, "clearing Bad structures before +5 CombatSurge"))
             {
-                if (!dec.NeutralizeBeforeFight) nextFearActionTick = tick + FearBuildCadenceTicks;
+                if (!boomBlocked) nextFearActionTick = tick + FearBuildCadenceTicks;
                 return true;
             }
         }
-        if (ownBad.Count == 0 && ownGood.Count < needed && hud->fear_factor < 5 && tick >= nextFearActionTick)
+        bool goodRebuildCooling = !FrontierCombatImminent(tick, hud) &&
+            hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < FearPostureDwellTicks;
+        if (!goodRebuildCooling && ownBad.Count == 0 && effectiveGood < needed &&
+            hud->fear_factor < 5 && tick >= nextFearActionTick)
         {
             BuildOption opt = SelectCostOptimalFearOption(FearPosture.CombatSurge);
             if (opt == null) return false;
             int structType = (int)opt.Structure;
             if (settlementRequests != null && settlementRequests.ContainsKey(structType)) return false;
             int cost = MapperGoldCost(opt.Mapper);
+            if (frontierFearSpendGold + cost > MaxFearMatchSpendGold) return false;
             int availGold = LiveAvailableGold(hud, PendingGoldDebits(clock), 0);
             if (availGold - cost < WorkforceBudget.OperatingCashReserve) return false;
             int x, y;
@@ -3329,6 +3603,7 @@ public sealed unsafe partial class Captain
             var plan = new Plan(opt.Name, needed, 34);
             if (TryFrontierSettlementBuild(plan, tick, hud, own, board, x, y, why))
             {
+                frontierFearSpendGold += cost;
                 nextFearActionTick = tick + FearBuildCadenceTicks;
                 return true;
             }

@@ -603,7 +603,11 @@ public sealed unsafe partial class Captain
         // goods so newly purchased stone and construction timber can arrive.
         bool timberShortage=frontierName!=null && wood<16 && hud->housing_cap-hud->population<6;
         if((shared!=null && !enclosed || growthStage>0 || timberShortage) && (hud->resources[GoodStone]<10 || wood<16)) {
-            if(Count(counts,Brewer)==0 && hud->resources[GoodHops]>0) playerOrders.Sell(Goods.STORED_RAW_HOPS);
+            if(frontierName==null ? (Count(counts,Brewer)==0 && hud->resources[GoodHops]>0) : CanSellFrontierRawHops(hud,false)) {
+                playerOrders.Sell(Goods.STORED_RAW_HOPS);
+                lastHopsSellClock=hud->game_time;
+                hasHopsSellClock=true;
+            }
             if(hud->resources[(int)Goods.STORED_PITCH_RAW]>0) playerOrders.Sell(Goods.STORED_PITCH_RAW);
         }
         if(BuildForRush && tick>7000 && tick<28000 && opponents.Count>=3 && gold<130) {
