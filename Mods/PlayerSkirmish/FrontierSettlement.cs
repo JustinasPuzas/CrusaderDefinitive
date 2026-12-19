@@ -94,8 +94,11 @@ public sealed unsafe partial class Captain
                     RecordStockpileSiteRefusal(request.X, request.Y, hud->game_time);
                     lastStockpileExpansionFailed = true;
                 }
-                if (request.FearSite || IsFearStructure(type))
+                if (request.FearSite || IsFearStructure(type)) {
                     RecordFearSiteRefusal(request.X, request.Y, hud->game_time);
+                    if (request.GoldCost > 0)
+                        frontierFearSpendGold = Math.Max(0, frontierFearSpendGold - request.GoldCost);
+                }
                 if (request.ReligionSite || IsReligionStructure(type))
                     RecordReligionSiteRefusal(request.X, request.Y, hud->game_time);
                 EstateBuildMiss(type, request.Name, tick, hud, "native placement unconfirmed" +

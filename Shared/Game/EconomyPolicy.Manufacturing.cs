@@ -620,8 +620,8 @@ namespace Crusader.Game
             int capNeutral = 0;
             int capCombat = FearCapex(FearPosture.CombatSurge, snap.Population, snap.ExistingBadBuildings, snap.ExistingGoodBuildings);
 
-            bool fightGate = snap.FightImminent ||
-                (snap.PeaceActive && snap.PeaceRemainingMonths <= FearNeutralizeLeadMonths);
+            bool peaceAllowsBoom = snap.PeaceActive && snap.PeaceRemainingMonths > FearNeutralizeLeadMonths + 1e-9;
+            bool fightGate = snap.FightImminent || !peaceAllowsBoom;
 
             int taxBoom, taxNeutral, taxCombat;
             bool metBoom, metNeutral, metCombat;
@@ -638,8 +638,10 @@ namespace Crusader.Game
             double scoreCombat = h * cashCombat + combatBonus - capCombat;
 
             bool checkCash = snap.EnforceCashReserve || snap.Gold > 0;
-            bool boomAffordable = !checkCash || capBoom == 0 || (snap.Gold - reserve >= capBoom);
-            bool combatAffordable = !checkCash || capCombat == 0 || (snap.Gold - reserve >= capCombat);
+            bool boomAffordable = !checkCash || capBoom == 0 || (snap.Gold - reserve >= capBoom) ||
+                (snap.CurrentPosture == FearPosture.EconomyBoom && snap.ExistingBadBuildings > 0);
+            bool combatAffordable = !checkCash || capCombat == 0 || (snap.Gold - reserve >= capCombat) ||
+                (snap.CurrentPosture == FearPosture.CombatSurge && snap.ExistingGoodBuildings > 0);
 
             bool boomAllowed = !fightGate && boomAffordable;
             bool combatAllowed = combatAffordable;

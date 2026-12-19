@@ -87,6 +87,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "5aa26bca83a031907b16bb74555db6f51d4321bfc6cbb002b63ab816e9233d3f",  # 1e52c339 fixes: bread hysteresis, stockpile/iron relief, quarry slope 0x0008, reachable oasis & peace leather release
         "76843e4c4670890e38addbc2c9774c63e6f6a041679a781bb8ef6e458f27ab3e",  # 30b166e0 PR-3: 3-way dynamic Fear (-5/0/+5, combat neutralize) & Manhattan<=40 reach-gated Religion release
         "b45646c12a610bc6b7f124f2d48b50011d24606445dfcc8796a2458004129508",  # 9cbec5dc fixes: Leather ping-pong, saturated-stockpile stone & pre-seal protection, Bow Ridge Quarry scan & state-3 Woodcutter cap release
+        "4117ba7e9868f9ce8197c7105c647105cd1143dad1055c3e90293dadff4fd2a6",  # 02b3b13b fixes: post-peace Negative Fear hard-block, Fear dwell hysteresis, Dancing Bear (103) delete tile & bounded retries, raw hops buy/sell ping-pong guard release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -110,6 +111,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "1fb7c85bfe68a3ee1fd42a66b37247c2b77d9d34b03d14232eac5d7bf9847141",  # 9cbec5dc fixes: Leather ping-pong, saturated-stockpile stone & pre-seal protection, Bow Ridge Quarry scan & state-3 Woodcutter cap release
         "5bfda038ff2f562aa7ef0e7ba75ddcdbc0841c54f18c57a81fb7a7b1c4a16c3f",  # 593ef555: Replay terrain trees (5), exact fertile farmland (2), stone (3), iron (4), natural water (9) & pitch (10) release
         "45f8daa9c56128bfcb6313e4d9b8dfddac5d14dfeee8ba6c61574d89f0caedb4",  # b453bf9d: Offensive siege conversion (FindGateRoute gate/ford exit, breach-kill assault, unsealed-keep guard, tower ballista crew backoff, keep-guard cap) release
+        "bdc251a708100fce1bc9c311fd584b557eeefe1827a8b0b2b382bab9a1ed753e",  # 02b3b13b fixes: post-peace Negative Fear hard-block, Fear dwell hysteresis, Dancing Bear (103) delete tile & bounded retries, raw hops buy/sell ping-pong guard release
     }),
 }
 
