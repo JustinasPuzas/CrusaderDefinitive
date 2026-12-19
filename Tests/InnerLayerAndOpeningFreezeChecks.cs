@@ -330,14 +330,14 @@ public sealed unsafe partial class Captain
         int nextId = 300;
         MaterializeILEnclosure(tier1, tiles, buildings, read, ref nextId);
 
-        // Fill all OTHER interior tiles of Tier 1 with structures EXCEPT the 9x9 envelope around (645, 439),
+        // Fill all OTHER interior tiles of Tier 1 with structures EXCEPT the StoneBarracks envelope [-4..+7] around (645, 439),
         // the keep/doors/campground, Stockpile #1, and Stockpile #2's East reserve [665..671, 449..455],
         // so (645, 439) is literally the SOLE clear inner StoneBarracks cursor!
         for (int px = 630; px <= 682; px++) {
             for (int py = 424; py <= 476; py++) {
                 if (!tier1.ContainsInterior(px, py, 3)) continue;
                 if (tiles.ContainsKey(ILKey(px, py))) continue;
-                if (Math.Abs(px - 645) <= 4 && Math.Abs(py - 439) <= 4) continue; // sole clear inner pad (645,439)
+                if (px >= 645 - 4 && px <= 645 + 7 && py >= 439 - 4 && py <= 439 + 7) continue; // sole clear inner pad (645,439) for DE 2.8.2 10x10 [-2..+7]
                 if (px >= 665 && px <= 671 && py >= 449 && py <= 455) continue; // Stockpile #2 East pad
                 if (px >= 653 && px <= 661 && py >= 454 && py <= 462) continue; // keep door ingress
                 if (tier1.BlocksGateOutlet(px, py, true)) continue; // keep gate passages open

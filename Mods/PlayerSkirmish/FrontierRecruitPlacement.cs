@@ -63,10 +63,20 @@ public sealed unsafe partial class Captain
         var stockpileReserve = StockpileExpansionReserve(buildings, InnerLayer);
         Func<int,int,bool> reserved = (x,y) => Reserved(x,y) || reservedOuter != null && reservedOuter.Reserved(x,y) ||
             stockpileReserve.Contains(RecruitSiteKey(x,y));
+        bool isStoneBarracks = plan.Type == (int)Structure.STRUCT_BARRACKS_STONE;
+        int rtMin = isStoneBarracks ? CastleServicePolicy.StoneBarracksMinOffset : -RecruitFootprintRadius;
+        int rtMax = isStoneBarracks ? CastleServicePolicy.StoneBarracksMaxOffset : RecruitFootprintRadius;
         Func<int,int,E.LogicDebugInfo,string> geometricAllowed = (x,y,tile) => {
             if (FrontierMineralReserved(plan.Type,x,y) ||
                 StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve))
                 return null;
+            if (isStoneBarracks) {
+                if (!CastleServicePolicy.StoneBarracksFootprintValid(x,y,layerTerrain)) return null;
+                for (int dx = rtMin; dx <= rtMax; dx++)
+                    for (int dy = rtMin; dy <= rtMax; dy++)
+                        if (reserved(x+dx,y+dy) || FrontierMineralReserved(plan.Type,x+dx,y+dy))
+                            return null;
+            }
             string why;
             return EstatePlacement(plan,own,buildings,x,y,tile,out why) ? why : null;
         };
@@ -105,10 +115,10 @@ public sealed unsafe partial class Captain
             // instead of falling back prematurely before the 2nd refusal blacklists the site.
             string why = geometricAllowed(x,y,layerTerrain(x,y));
             if (why == null) return false;
-            bool reaches = InitialRecruitTouchesRoute(x,y,routes);
+            bool reaches = InitialRecruitTouchesRoute(x,y,routes,rtMin,rtMax);
             if (!reaches) {
                 var wider = getWideRoutes();
-                reaches = wider != null && InitialRecruitTouchesRoute(x,y,wider);
+                reaches = wider != null && InitialRecruitTouchesRoute(x,y,wider,rtMin,rtMax);
             }
             if (!reaches) return false;
             int rim = InitialRecruitRim(x,y,layerTerrain,reserved);
@@ -145,13 +155,14 @@ public sealed unsafe partial class Captain
         return findOutsideSite();
     }
 
-    private static bool InitialRecruitTouchesRoute(int x, int y, HashSet<int> routes)
+    private static bool InitialRecruitTouchesRoute(int x, int y, HashSet<int> routes,
+        int minOff = -RecruitFootprintRadius, int maxOff = RecruitFootprintRadius)
     {
-        const int edge = RecruitFootprintRadius + 1;
+        int negEdge = minOff - 1, posEdge = maxOff + 1;
         Func<int,int,bool> reached = (px,py) => GameWorld.ContainsCoordinate(px,py) && routes.Contains(RecruitSiteKey(px,py));
-        for (int offset = -RecruitFootprintRadius; offset <= RecruitFootprintRadius; offset++) {
-            if (reached(x+offset,y-edge) || reached(x+offset,y+edge) ||
-                reached(x-edge,y+offset) || reached(x+edge,y+offset)) return true;
+        for (int offset = minOff; offset <= maxOff; offset++) {
+            if (reached(x+offset,y+negEdge) || reached(x+offset,y+posEdge) ||
+                reached(x+negEdge,y+offset) || reached(x+posEdge,y+offset)) return true;
         }
         return false;
     }

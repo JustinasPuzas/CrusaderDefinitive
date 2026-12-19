@@ -213,7 +213,7 @@ public sealed unsafe partial class Captain
     }
 
     private TeamEnclosure FrontierWallPlan(List<Building> group,Building opponent,List<Building> buildings,
-        TeamEnclosure previous,int radius,int stage,bool allowUnsealedCloseUnion=false)
+        TeamEnclosure previous,int radius,int stage,bool allowUnsealedCloseUnion=false,bool allowFollowerPublish=false)
     {
         string path=FrontierWallPath(group);
         var read=layerTerrain ?? Terrain;
@@ -231,10 +231,12 @@ public sealed unsafe partial class Captain
                 wallUnionGroup=uGroup; wallDividerTag=dTag;
                 return plan;
             }
-            if(seat!=group.Min(k=>k.Owner)) {
+            bool followerCanPublish=allowFollowerPublish && stage==2 && group.Count>=2 &&
+                previous!=null && previous.IsClosed(buildings,read);
+            if(seat!=group.Min(k=>k.Owner) && !followerCanPublish) {
                 // Non-architect cluster members wait for the architect's published union whenever
-                // allied fusion is eligible for this stage, and fall back cleanly to solo Ring 2/3
-                // when fusion is ineligible (e.g. >16-tile gap or impassable river split).
+                // allied fusion is eligible for this stage (unless follower-first publish is triggered),
+                // and fall back cleanly to solo Ring 2/3 when fusion is ineligible.
                 if(stage<2 || previous==null || !previous.IsClosed(buildings,read)) return null;
                 var unionProbe=TryPlanAlliedUnionForStage(group,opponent,buildings,previous,stage);
                 if(unionProbe!=null && !ConflictsWithResourceRoad(unionProbe)) return null;
@@ -469,7 +471,8 @@ public sealed unsafe partial class Captain
         if(type==WheatFarm || type==HopsFarm) { minOff=-4; maxOff=4; return; }
         if(type==Cathedral) { minOff=-6; maxOff=6; return; }
         if(type==Church) { minOff=-4; maxOff=4; return; }
-        if(type==StoneBarracks || type==Armoury || type==EngineersGuild || type==Quarry ||
+        if(type==StoneBarracks) { minOff=CastleServicePolicy.StoneBarracksMinOffset; maxOff=CastleServicePolicy.StoneBarracksMaxOffset; return; }
+        if(type==Armoury || type==EngineersGuild || type==Quarry ||
             type==Chapel || type==MercenaryPost || type==BedouinStockade) {
             minOff=-3; maxOff=2; return;
         }
@@ -1390,6 +1393,44 @@ public sealed unsafe partial class Captain
                     site.Next=tick+1200;
                     continue;
                 }
+                bool onStandingFarm = wall && ((tile.logic_layer & TeamEnclosure.FarmPlotFlag) != 0 ||
+                    TeamEnclosure.OnStandingFarmFootprint(buildings, site.X, site.Y));
+                bool wallTerrainUnbuildable = wall && !site.TowerAccess && !StandingWall(tile) &&
+                    !TeamEnclosure.NaturalBarrier(tile) &&
+                    (tile.structure_layer != 0 || tile.path_connection_layer <= 0 || onStandingFarm ||
+                     !TeamEnclosure.IsBuildableTile(tile));
+                bool needsWallBypass = shared != null && wall && !site.TowerAccess && RingContainingSite(site) == shared &&
+                    (wallTerrainUnbuildable || (site.Tries >= 4 && site.Tries % 2 == 0));
+                bool nativeWallEnemyBlocked = frontierName != null && needsWallBypass &&
+                    ClearanceHasEnemy(site.X, site.Y, site.Mapper, 0, 0, false, false, false, clearanceFoes);
+                // Offline plan bypass for an unbuildable or 4x-failed plain Ring wall does NOT issue a native build call.
+                // Run it before widened Clearance hysteresis (R_clear / VerifyClear) and the 31-tile ProblemBand so a
+                // physically unbuildable tile (e.g. Bow Ridge 436,388) cannot deadlock at Tries==4 when no enemy is inside R=15.
+                if(needsWallBypass && !observedRepair && !nativeWallEnemyBlocked &&
+                    (!curtainDeferred || site.Tries >= 4) &&
+                    !RepairWallWouldTrapInterior(site, buildings) &&
+                    !CurtainWallBlockedByUnbuiltGate(site, buildings, observedRepair, clearanceFoes) &&
+                    !CurtainWallBlockedByUnbuiltTower(site, buildings, observedRepair, activeReservedTowers)) {
+                    if(tick < nextBypass) {
+                        if(site.Tries >= 4) {
+                            site.Next = nextBypass;
+                            continue;
+                        }
+                    } else {
+                        if(BypassCurtain(site.X, site.Y, buildings)) {
+                            Log(tick, "Linking the wall around blocked tile " + site.X + "," + site.Y + ".");
+                            RefreshCurtain();
+                            nextBypass = tick + 180;
+                            return false;
+                        }
+                        Log(tick, "Wall bypass unavailable around blocked tile " + site.X + "," + site.Y +
+                            " (tries " + site.Tries + ", struct " + tile.structure_layer + ", path " + tile.path_connection_layer + ").");
+                        nextBypass = tick + 180;
+                        if(site.Tries >= 4) site.Tries++;
+                        site.Next = tick + (site.Tries >= 6 ? 3600 : 1200);
+                        if(site.Tries >= 4 || onStandingFarm) continue;
+                    }
+                }
                 // Contested-Zone Clearance FSM (b1cba4cf calibrated Euclidean distance; headless-safe):
                 // pause normal builds through R_clear / VerifyClear(300t), and pause active breach repairs while
                 // enemies remain inside R_native_block_cal (registering the sector for clearance sortie dispatch).
@@ -1469,10 +1510,6 @@ public sealed unsafe partial class Captain
                         return false;
                     }
                 }
-                bool onStandingFarm = wall && ((tile.logic_layer & TeamEnclosure.FarmPlotFlag) != 0 ||
-                    TeamEnclosure.OnStandingFarmFootprint(buildings, site.X, site.Y));
-                bool needsWallBypass = shared!=null && wall && !site.TowerAccess && RingContainingSite(site)==shared &&
-                    (tile.structure_layer!=0 || tile.path_connection_layer<=0 || onStandingFarm || (site.Tries>=4 && site.Tries%2==0));
                 if(needsWallBypass) {
                     if(tick<nextBypass) {
                         if(site.Tries>=4) {
@@ -1486,6 +1523,8 @@ public sealed unsafe partial class Captain
                             nextBypass=tick+180;
                             return false;
                         }
+                        Log(tick,"Wall bypass unavailable around blocked tile "+site.X+","+site.Y+
+                            " (tries "+site.Tries+", struct "+tile.structure_layer+", path "+tile.path_connection_layer+").");
                         nextBypass=tick+180;
                         if(site.Tries>=4)site.Tries++;
                         site.Next=tick+(site.Tries>=6 ? 3600 : 1200);
@@ -1528,6 +1567,8 @@ public sealed unsafe partial class Captain
                 site.LastAttempt=tick;
                 site.Next=tick+(observedRepair ? (site.Tries<3 ? 240 : 1200) :
                     mapper==StairMapper && site.Tries>=3 ? 60 :
+                    wall && !site.TowerAccess && shared!=null && site.Tries>=4 && site.Tries%2==0 ? 120 :
+                    wall && !site.TowerAccess && shared!=null && site.Tries==3 ? 360 :
                     shared!=null && site.Tries>=3 ? 1800 : 360);
                 int cadence=PeacePhasePolicy.CurtainBuildCadenceTicks(observedRepair,frontierName!=null,enclosed,CurrentPeacePhase(hud));
                 nextCurtainBuild=tick+cadence;
