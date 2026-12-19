@@ -242,6 +242,12 @@ public sealed unsafe partial class Captain
             }
             shooterQuota=Math.Max(6,Math.Min(12,totalField)-onTowers);
             heavyCap=Math.Min(4,Math.Max(2,totalField/12));
+            if(IsDefensivePosture(posture) || IsFortifyFocus(focus)) {
+                shooterQuota=Math.Min(Math.Min(18,totalField),shooterQuota+4);
+                heavyCap=Math.Min(8,heavyCap+2);
+            } else if(IsAggressivePosture(posture) && totalField>=48) {
+                shooterQuota=Math.Max(6,shooterQuota-2);
+            }
         } else {
             bool multiOpponent=opponents!=null && opponents.Count>1;
             if(totalField>=64) {
@@ -250,6 +256,10 @@ public sealed unsafe partial class Captain
             } else {
                 shooterQuota=Math.Min(16,Math.Max(12,(totalField+3)/4));
                 heavyCap=Math.Min(6,Math.Max(2,(shooterQuota+2)/3));
+            }
+            if(IsDefensivePosture(posture) || IsFortifyFocus(focus)) {
+                shooterQuota=Math.Min(totalField,shooterQuota+4);
+                heavyCap=Math.Min(10,heavyCap+2);
             }
         }
         var available=ours.Where(u=>!reliefParty.Contains(u.Serial) && !FrontierSupportReserved(u) &&
@@ -413,6 +423,97 @@ public sealed unsafe partial class Captain
         return false;
     }
 
+    private int FrontierRecruitReserve(E.PlayStateReturnData* hud,int fighters,int guard,int melee)
+    {
+        int reserve=hud->total_food<20 ? 300 : hud->total_food<40 ? 225 : 160;
+        // Maintain a small paid garrison when a short truce leaves little cash.
+        if(fighters<8 && hud->total_food>=25) reserve=Math.Min(reserve,35);
+        if(frontierThreat>=7 && hud->total_food>=25) reserve=Math.Min(reserve,75);
+        if(fighters>=8 && frontierThreat<7) {
+            if(IsBoomPosture(posture) || IsEconomyFocus(focus)) {
+                if(fighters>=guard) reserve+=(IsBoomPosture(posture) && IsEconomyFocus(focus)) ? 160 : 120;
+            } else if(IsDefensivePosture(posture) || IsFortifyFocus(focus)) {
+                if(fighters<guard+12 && hud->total_food>=25) reserve=Math.Max(80,reserve-50);
+                else if(!enclosed && fighters>=guard+12) reserve+=60;
+            } else if(IsAggressivePosture(posture) || IsArmyFocus(focus)) {
+                if(hud->total_food>=25) reserve=Math.Max(100,reserve-40);
+            } else if(IsRaidPosture(posture)) {
+                if(hud->total_food>=30) reserve=Math.Max(120,reserve-20);
+            }
+        }
+        // Pay for a field piece before spending the entire treasury on infantry.
+        int siegeEngineTarget=IsSiegeFocus(focus) || IsAggressivePosture(posture) ? 3 : 2;
+        int siegeReserveFighters=IsSiegeFocus(focus) ? Math.Max(14,guard-2) : guard;
+        if(!IsDefensivePosture(posture) && !IsBoomPosture(posture) &&
+            frontierThreat==0 && fighters>=siegeReserveFighters && melee>=2 && hud->total_food>=25 &&
+            Count(counts,EngineersGuild)>0 && freeFieldEngineers>=2 &&
+            Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet)<siegeEngineTarget)
+            reserve+=240;
+        return reserve;
+    }
+
+    // Discretionary recruitment bias driven by WarRoom posture & focus (after hard
+    // safety, workforce, keep-guard, heavy melee screen, and support guardrails).
+    // Returns -1 when boom/economy intentionally preserves treasury above guard floor.
+    private int SelectPostureDiscretionaryRecruit(int tick,E.PlayStateReturnData* hud,int fighters,int guard,
+        int shooters,int melee,int horses,int funds,int paidSupplyReserve,bool crossbows,bool bows)
+    {
+        double aggression=PostureAggression();
+        if(tick%40==0) {
+            if(focus=="mobile" && funds>=80) return Horse;
+            if(focus=="ranged" && funds>=75) return Bow;
+            if(focus=="ranged" && Count(counts,BedouinStockade)>0 && funds>=25) return BedouinSkirmisher;
+            if(focus=="heavy" && Count(counts,BedouinStockade)>0 && funds>=40) return CamelLancer;
+        }
+        if(IsSiegeFocus(focus)) {
+            int maxEngineers=specialty==FrontierLords.Specialty.Siege ? 14 : 10;
+            if(Count(counts,EngineersGuild)>0 && freeFieldEngineers<5 && Count(frontierRoster,Engineer)<maxEngineers && funds>=180)
+                return Engineer;
+            if(Count(counts,BedouinStockade)>0 && Count(frontierRoster,Sapper)<Math.Min(42,12+frontierFoes/3) &&
+                funds>=35 && tick%20==0)
+                return Sapper;
+            if(Count(counts,BedouinStockade)>0 && Count(frontierRoster,BedouinDemolisher)<12 &&
+                funds>=80 && tick%50==0)
+                return BedouinDemolisher;
+        }
+        if(IsDefensivePosture(posture) || IsFortifyFocus(focus)) {
+            if(crossbows && (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud)))
+                return Crossbowman;
+            if(bows && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud))
+                return Archer;
+            if(melee<Math.Max(8,fighters/3) && funds>=100 && tick%30==0)
+                return Sword;
+            if(shooters<guard+18 && funds>=75)
+                return Bow;
+            if(Count(counts,BedouinStockade)>0 && shooters<guard+18 && funds>=25)
+                return BedouinSkirmisher;
+        }
+        if(IsRaidPosture(posture)) {
+            int horseCost=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN,hud);
+            if(funds>=horseCost && horses<Math.Max(10,Math.Min(36,fighters/3)) && tick%30==0)
+                return Horse;
+            if(Count(counts,BedouinStockade)>0 && funds>=40 && Count(frontierRoster,CamelLancer)<Math.Max(10,fighters/3) && tick%30==10)
+                return CamelLancer;
+        }
+        if(aggression>=0.75 || IsArmyFocus(focus)) {
+            if(crossbows && (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud)))
+                return Crossbowman;
+            if(funds>=100 && Count(frontierRoster,Sword)<Math.Max(10,(fighters*2)/5) && tick%30==0)
+                return Sword;
+            if(Count(counts,BedouinStockade)>0 && funds>=40 && Count(frontierRoster,CamelLancer)<Math.Max(10,fighters/3) && tick%30==10)
+                return CamelLancer;
+        }
+        if(IsBoomPosture(posture) || IsEconomyFocus(focus)) {
+            if(crossbows && (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud)))
+                return Crossbowman;
+            if(bows && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud))
+                return Archer;
+            if(fighters>=guard && funds<220)
+                return -1;
+        }
+        return 0;
+    }
+
     private void RecruitFrontier(int tick,E.PlayStateReturnData* hud)
     {
         int nativeClock=hud->game_time;
@@ -446,13 +547,7 @@ public sealed unsafe partial class Captain
                 RecruitWorkforceEmergency(tick,hud);
             return;
         }
-        int reserve=hud->total_food<20 ? 300 : hud->total_food<40 ? 225 : 160;
-        // Maintain a small paid garrison when a short truce leaves little cash.
-        if(fighters<8 && hud->total_food>=25) reserve=Math.Min(reserve,35);
-        if(frontierThreat>=7 && hud->total_food>=25)reserve=Math.Min(reserve,75);
-        // Pay for a field piece before spending the entire treasury on infantry.
-        if(frontierThreat==0 && fighters>=guard && melee>=2 && hud->total_food>=25 && Count(counts,EngineersGuild)>0 && freeFieldEngineers>=2 &&
-            Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet)<2) reserve+=240;
+        int reserve=FrontierRecruitReserve(hud,fighters,guard,melee);
         int paidSupplyReserve=CopperPaidSupplyReserve(hud);
         if(paidSupplyReserve>reserve) reserve=paidSupplyReserve;
         int pendingDebits=paidSupplyReserve>0 ? 0 : PendingGoldDebits(nativeClock);
@@ -492,9 +587,14 @@ public sealed unsafe partial class Captain
             funds>=35 && (frontierHomeGuard.Count>=4 || frontierThreat>=5)) {
             RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER);return;
         }
-        if(tick>=nextEngineerHire && frontierThreat<5 && fighters>=18 && Count(counts,EngineersGuild)>0 &&
-            freeFieldEngineers<3 && Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet)<2 &&
-            (designatedEngineer==0 || designatedEngineer==seat) && hud->total_food>=35 && hud->gold>=300) {
+        bool allowFieldSiegePrep=!IsDefensivePosture(posture) && !IsBoomPosture(posture);
+        int wantedFieldEngineers=IsSiegeFocus(focus) ? 5 : IsAggressivePosture(posture) ? 4 : 3;
+        int wantedFieldGuns=IsSiegeFocus(focus) || IsAggressivePosture(posture) ? 3 : 2;
+        int minEngFighters=IsSiegeFocus(focus) ? 14 : 18;
+        int minEngGold=IsSiegeFocus(focus) ? 240 : 300;
+        if(allowFieldSiegePrep && tick>=nextEngineerHire && frontierThreat<5 && fighters>=minEngFighters && Count(counts,EngineersGuild)>0 &&
+            freeFieldEngineers<wantedFieldEngineers && Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet)<wantedFieldGuns &&
+            (designatedEngineer==0 || designatedEngineer==seat) && hud->total_food>=35 && hud->gold>=minEngGold) {
             if(RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ENGINEER))
                 nextEngineerHire=tick+100;
             return;
@@ -533,7 +633,8 @@ public sealed unsafe partial class Captain
         else if(shooters<guard && (frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers || tick%30!=0 || frontierThreat>=5))
             type=bows && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud) ? Archer
                 : funds>=(frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers ? UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW,hud) : 85) ? Bow : Sling;
-        else if(Count(counts,EngineersGuild)>0 && funds>420 && Count(frontierRoster,Engineer)<(specialty==FrontierLords.Specialty.Siege?12:8))
+        else if((allowFieldSiegePrep || IsSiegeFocus(focus)) && Count(counts,EngineersGuild)>0 && funds>420 &&
+            Count(frontierRoster,Engineer)<(specialty==FrontierLords.Specialty.Siege?12:8))
             type=Engineer;
         else if(tick%40==0) type=FrontierSupportRecruitType(hud);
         if(type==0 && Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0)
@@ -544,13 +645,12 @@ public sealed unsafe partial class Captain
         if(type==0 && Count(counts,StoneBarracks)>0 && hud->resources[GoodMaces]>0 && hud->resources[GoodLeatherArmour]>0 &&
             funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_MACEMAN,hud))
             type=Maceman;
-        // The team leader's chosen focus allocates discretionary recruits after the
-        // keep, engineer crew and allied siege escort have had first call on supplies.
-        if(type==0 && tick%40==0) {
-            if(focus=="mobile" && funds>=80) type=Horse;
-            else if(focus=="ranged" && funds>=75) type=Bow;
-            else if(focus=="ranged" && Count(counts,BedouinStockade)>0 && funds>=25) type=BedouinSkirmisher;
-            else if(focus=="heavy" && Count(counts,BedouinStockade)>0 && funds>=40) type=CamelLancer;
+        // The strategic director's posture and focus bias discretionary recruits after the
+        // keep, engineer crew, stocked barracks weapons, and allied siege escort have had first call.
+        if(type==0) {
+            int biased=SelectPostureDiscretionaryRecruit(tick,hud,fighters,guard,shooters,melee,horses,funds,paidSupplyReserve,crossbows,bows);
+            if(biased<0) return;
+            type=biased;
         }
         if(type==0) {
             if(funds<65) {
@@ -568,10 +668,10 @@ public sealed unsafe partial class Captain
             else if(frontierThreat>=8 && funds>=85 && shooters<guard+16) type=Bow;
             else if(specialty==FrontierLords.Specialty.Cavalry && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_HORSEMAN,hud) && horses<Math.Max(8,fighters/3)) type=Horse;
             else if(funds>140 && tick%50==0 && horses<(specialty==FrontierLords.Specialty.Cavalry?32:12)) type=Horse;
-            else if(Count(counts,BedouinStockade)>0 && Count(frontierRoster,Sapper)<Math.Min(38,8+frontierFoes/4) && tick%30==0) type=Sapper;
-            else if(Count(counts,BedouinStockade)>0 && tick%70==0 && Count(frontierRoster,BedouinDemolisher)<10) type=BedouinDemolisher;
+            else if(allowFieldSiegePrep && Count(counts,BedouinStockade)>0 && Count(frontierRoster,Sapper)<Math.Min(38,8+frontierFoes/4) && tick%30==0) type=Sapper;
+            else if(allowFieldSiegePrep && Count(counts,BedouinStockade)>0 && tick%70==0 && Count(frontierRoster,BedouinDemolisher)<10) type=BedouinDemolisher;
             else if(tick%40==0 && ownMix[1]<guard+25) type=paidSupplyReserve>0 && funds<75 ? Sling : Bow;
-            else if(assassinOpening && Count(frontierRoster,Assassin)<12 && funds>=80) type=Assassin;
+            else if(allowFieldSiegePrep && assassinOpening && Count(frontierRoster,Assassin)<12 && funds>=80) type=Assassin;
             else if(Count(counts,BedouinStockade)>0 && Count(frontierRoster,CamelLancer)<Math.Max(8,fighters/4)) type=CamelLancer;
             else type=funds>=100 && Count(frontierRoster,Sword)<fighters/3 ? Sword : (paidSupplyReserve>0 && funds<75 ? Sling : Bow);
         }
@@ -1107,6 +1207,7 @@ public sealed unsafe partial class Captain
         }
         var crew=ours.Where(u=>u.Type==Engineer && !assignedSiegeCrew.ContainsKey(u.Serial) && EngineerAvailable(u,tick) &&
             (!assignedTowerCrew.ContainsKey(u.Serial) || !ours.Any(g=>IsDefensiveTowerMount(g.Type) && g.Serial==assignedTowerCrew[u.Serial]))).ToList();
+        if(guns.Count==0 && !frontierMarching && (IsDefensivePosture(posture) || IsBoomPosture(posture)))return false;
         if(designatedEngineer>0 && designatedEngineer!=seat && guns.Count==0)return false;
         if(tick<nextSiteReview && guns.Count==0)return false;
         if(crew.Count<2 && guns.Count==0)return false;
@@ -1219,6 +1320,9 @@ public sealed unsafe partial class Captain
                 Log(tick,"Construct mobile catapult before the screened march.");return true;
             }
         }
+        int screenStepCooldown=IsSiegeFocus(focus) || IsAggressivePosture(posture) ? 1200 : 1500;
+        int batteryStepCooldown=IsSiegeFocus(focus) || IsAggressivePosture(posture) ? 1400 : 1800;
+        int maxBatteryGuns=IsSiegeFocus(focus) ? 4 : 3;
         if(!covered) {
             bool enemyFortress=sites.Any(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)));
             if(!frontierMarching && !OwnKeepReadyForOffensiveSiege(sites,ours,frontierFoes,enemyFortress))return false;
@@ -1263,7 +1367,7 @@ public sealed unsafe partial class Captain
                 if(MoveBatteryPiece(tick,mobile,follow[0],follow[1]))return true;
             }
             Order(tick,"Screen battery site",escorts,waypoint[0],waypoint[1],new int[0]);
-            nextBatteryScreen=tick+1500;return true;
+            nextBatteryScreen=tick+screenStepCooldown;return true;
         }
         if(tick<nextBattery)return false;
         // Catapults are mobile; trebuchets must be built at the final firing site.
@@ -1283,7 +1387,7 @@ public sealed unsafe partial class Captain
             mobileBatteryLeg[gun.Serial]=leg;
             if(MoveBatteryPiece(tick,gun,route[leg][0],route[leg][1]))return true;
         }
-        if(guns.Count>=3 || crew.Count<2 || hud->gold<260 || pendingSiegeBuilders!=null)return false;
+        if(guns.Count>=maxBatteryGuns || crew.Count<2 || hud->gold<260 || pendingSiegeBuilders!=null)return false;
         var near=crew.Where(u=>u.Distance(batteryX,batteryY)<13).OrderBy(u=>u.Distance(batteryX,batteryY)).ThenBy(u=>u.Serial).ToList();
         int range=sites.Where(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)))
             .Select(b=>ShotDistance(batteryX,batteryY,b.X+3,b.Y+3)).DefaultIfEmpty(100).Min();
@@ -1299,7 +1403,7 @@ public sealed unsafe partial class Captain
                 pendingSiegeX=x;pendingSiegeY=y;pendingSiegeTick=tick;
                 siegeCrew=builders.Select(u=>u.Id).ToArray();siegeX=x;siegeY=y;placementTick=tick;
                 siegeBuild=trebuchet?Enums.GameActionCommand.EngBuild_Trebuchet:Enums.GameActionCommand.EngBuild_Catapult;
-                AdvanceSiegePlacement(tick,hud);nextBattery=tick+1800;return true;
+                AdvanceSiegePlacement(tick,hud);nextBattery=tick+batteryStepCooldown;return true;
             }
             nextBattery=tick+1200;return false;
         }
@@ -1628,6 +1732,48 @@ public sealed unsafe partial class Captain
         Order(tick,"Castle cross verified breach",party,innerX,innerY,new int[0]);nextStorm=tick+1800;return true;
     }
 
+    internal int FrontierSiegeMusterTarget(int defenders,bool fortress,bool decisiveBreach)
+    {
+        int desired;
+        if(!fortress) {
+            desired=Math.Max(28,Math.Min(70,defenders*2));
+        } else if(decisiveBreach) {
+            desired=Math.Min(60,Math.Max(40,defenders*3/2));
+        } else {
+            int cap=frontierMilestone=="muster" ? 140 :
+                (specialty==FrontierLords.Specialty.Siege || specialty==FrontierLords.Specialty.Food) ? 120 : 110;
+            int floor=frontierMilestone=="muster" ? 90 :
+                (specialty==FrontierLords.Specialty.Siege || specialty==FrontierLords.Specialty.Food) ? 70 : 60;
+            desired=Math.Min(cap,Math.Max(floor,defenders*2+12));
+        }
+        if(IsDefensivePosture(posture)) {
+            desired=Math.Min(140,(desired*5+3)/4);
+        } else if(IsBoomPosture(posture)) {
+            desired=Math.Min(130,Math.Max(36,(desired*6+4)/5));
+        } else if(IsRaidPosture(posture)) {
+            if(fortress && !decisiveBreach && !IsSiegeFocus(focus)) desired=Math.Min(130,(desired*23+19)/20);
+            else if(!fortress) desired=Math.Max(24,(desired*9)/10);
+        } else if(IsAggressivePosture(posture)) {
+            int minFloor=fortress && !decisiveBreach ? 44 : 24;
+            desired=Math.Max(minFloor,(desired*4)/5);
+        }
+        if(IsSiegeFocus(focus) && fortress && !decisiveBreach && !IsDefensivePosture(posture) && !IsBoomPosture(posture))
+            desired=Math.Max(44,desired-6);
+        return Math.Max(24,desired-Math.Min(desired/2,frontierAllies));
+    }
+
+    private int FrontierSiegeMarchCooldown()
+    {
+        if(IsAggressivePosture(posture)) return 1800;
+        if(IsDefensivePosture(posture) || IsBoomPosture(posture)) return 3000;
+        return 2400;
+    }
+
+    private int FrontierSiegeBreachCooldown()
+    {
+        return IsAggressivePosture(posture) ? 1200 : 1500;
+    }
+
     private bool OffensiveSiegePriorityActive(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites)
     {
         if(peaceActive || home==null || enemy==null || enemyLord==null)return false;
@@ -1636,9 +1782,12 @@ public sealed unsafe partial class Captain
         if(DetectThreateningSiegeEngines(foes,sites,false).Count>0)return false;
         var field=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial) && !castleFlank.Contains(u.Serial)).ToList();
         if(frontierMarching && field.Count>=12)return true;
+        if(IsDefensivePosture(posture) || IsBoomPosture(posture))return false;
         bool fortress=sites!=null && sites.Any(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)));
         if(!OwnKeepReadyForOffensiveSiege(sites,ours,frontierFoes,fortress))return false;
-        return field.Count>=40 && field.Count+frontierAllies>=Math.Max(30,frontierFoes*3/2);
+        int minField=IsAggressivePosture(posture) ? 32 : 40;
+        int minCombined=IsAggressivePosture(posture) ? 24 : 30;
+        return field.Count>=minField && field.Count+frontierAllies>=Math.Max(minCombined,frontierFoes*3/2);
     }
 
     private bool RunFrontierSiege(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud)
@@ -1681,19 +1830,11 @@ public sealed unsafe partial class Captain
             defenders<=12 && field.Count>=32;
         bool decisiveBreach=breachOpen && (field.Count>=40 || clearSuperiority) &&
             (hasSiegeEngines || breachPassable || enemyFortDestroyed);
-        int desired;
-        if(!fortress) {
-            desired=Math.Max(28,Math.Min(70,defenders*2));
-        } else if(decisiveBreach) {
-            desired=Math.Min(60,Math.Max(40,defenders*3/2));
-        } else {
-            int cap=frontierMilestone=="muster" ? 140 :
-                (specialty==FrontierLords.Specialty.Siege || specialty==FrontierLords.Specialty.Food) ? 120 : 110;
-            int floor=frontierMilestone=="muster" ? 90 :
-                (specialty==FrontierLords.Specialty.Siege || specialty==FrontierLords.Specialty.Food) ? 70 : 60;
-            desired=Math.Min(cap,Math.Max(floor,defenders*2+12));
-        }
-        desired=Math.Max(24,desired-Math.Min(desired/2,frontierAllies));
+        bool holdForTurtle=!frontierMarching && IsDefensivePosture(posture) &&
+            !EnemyCrippledOrExposed(sites,defenders,fortress) && !AllyActivelyUnderSiege() &&
+            !(decisiveBreach && clearSuperiority);
+        if(holdForTurtle)return false;
+        int desired=FrontierSiegeMusterTarget(defenders,fortress,decisiveBreach);
         if(!frontierMarching && !OwnKeepReadyForOffensiveSiege(sites,ours,defenders,fortress))return false;
         if(!frontierMarching && field.Count<desired)return false;
         if(!frontierMarching) {
@@ -1713,6 +1854,7 @@ public sealed unsafe partial class Captain
         var force=field;
         if(replacements.Count>=18 && frontierColumn.Count>=18)force=replacements;
         foreach(var u in force)frontierColumn.Add(u.Serial);
+        int breachCooldown=FrontierSiegeBreachCooldown();
         bool atKeep=field.Count(u=>u.Distance(enemyLord.X,enemyLord.Y)<18)>=6;
         if(!fortress) {
             Order(tick,"Strike enemy lord",force,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
@@ -1724,7 +1866,7 @@ public sealed unsafe partial class Captain
             Order(tick,"Strike enemy lord",finish,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
         } else if(decisiveBreach && field.Count(u=>u.Distance(enemy.X,enemy.Y)<=90)>=12) {
             if(WorkBreach(tick,field,foes,true)) {
-                nextMarch=tick+1500;
+                nextMarch=tick+breachCooldown;
                 if(lastCompany!=objectiveSeat) {InviteSiege(tick,objectiveSeat,AlliedKeeps(sites,hud),hud);lastCompany=objectiveSeat;}
                 return true;
             }
@@ -1732,7 +1874,7 @@ public sealed unsafe partial class Captain
             return false;
         } else {
             if(!ChooseBattery(tick,enemy,foes,sites)) {
-                if(decisiveBreach && WorkBreach(tick,field,foes,true)) {nextMarch=tick+1500;return true;}
+                if(decisiveBreach && WorkBreach(tick,field,foes,true)) {nextMarch=tick+breachCooldown;return true;}
                 return false;
             }
             var vanguard=field.Where(u=>u.Distance(batteryX,batteryY)<17 || u.Distance(enemy.X,enemy.Y)<=85).ToList();
@@ -1740,7 +1882,7 @@ public sealed unsafe partial class Captain
                 Order(tick,"Castle rally outside fire",force,batteryX,batteryY,new int[0]);
             } else {
                 if(WorkBreach(tick,field,foes,decisiveBreach)) {
-                    nextMarch=tick+1500;
+                    nextMarch=tick+breachCooldown;
                     if(lastCompany!=objectiveSeat) {InviteSiege(tick,objectiveSeat,AlliedKeeps(sites,hud),hud);lastCompany=objectiveSeat;}
                     return true;
                 }
@@ -1750,7 +1892,7 @@ public sealed unsafe partial class Captain
                 return false;
             }
         }
-        nextMarch=tick+2400;
+        nextMarch=tick+FrontierSiegeMarchCooldown();
         if(lastCompany!=objectiveSeat) {InviteSiege(tick,objectiveSeat,AlliedKeeps(sites,hud),hud);lastCompany=objectiveSeat;}
         return true;
     }

@@ -338,8 +338,10 @@ public sealed unsafe partial class Captain
     {
         if(hud==null || hud->total_food<30)return false;
         bool hasArtilleryTower=own!=null && own.Any(SupportsBallista);
-        if(hasArtilleryTower && Count(counts,Granary)>0 && Count(counts,Market)>0 &&
-            Count(counts,StoneBarracks)>0 && Count(counts,Armoury)>0 && hud->gold>=350 &&
+        bool siegePush=IsSiegeFocus(focus) || IsAggressivePosture(posture);
+        if((hasArtilleryTower || siegePush) && Count(counts,Granary)>0 && Count(counts,Market)>0 &&
+            (Count(counts,StoneBarracks)>0 || siegePush && Count(counts,MercenaryPost)>0) &&
+            (Count(counts,Armoury)>0 || siegePush) && hud->gold>=(hasArtilleryTower ? 350 : 400) &&
             (tick>=4000 || !peaceActive))
             return true;
         return tick>=8000 && (hud->gold>750 || hasArtilleryTower && hud->gold>350);
@@ -754,7 +756,7 @@ public sealed unsafe partial class Captain
             }
             ReadArmies(troops);
             if(frontierName!=null) SurveyFrontierArmy(tick,troops,buildings);
-            if(frontierName==null || frontierLeader) WarRoom(tick,hud,buildings,troops);
+            if(frontierName==null || frontierLeader || (LocalDirectorEnabled && councilFile==null)) WarRoom(tick,hud,buildings,troops);
             ShareFrontierPlan(tick);
             Tactics(tick,troops,buildings,hud);
         }

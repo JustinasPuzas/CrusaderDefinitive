@@ -53,7 +53,7 @@ public sealed unsafe partial class Captain
             coverDemand=foes.Any(u=>Armored(u.Type) && u.Distance(coverX,coverY)<32) ? Pikeman : Horse;
             return;
         }
-        if(tick>=nextRaidOpportunity && raidTargetId==0 && posture!="fortify") {
+        if(tick>=nextRaidOpportunity && raidTargetId==0 && !IsDefensivePosture(posture) && !IsBoomPosture(posture)) {
             var victim=RaidOpportunity(buildings,foes);
             if(victim!=null) raidDemand=SupportSlave;
         }
@@ -102,15 +102,19 @@ public sealed unsafe partial class Captain
             if(Count(supportCounts,Horse)<12 && Count(counts,MercenaryPost)>0 && hud->gold>400) return Horse;
             if(Count(supportCounts,Bow)<24 && Count(counts,MercenaryPost)>0) return Bow;
         }
-        if(raidDemand!=0 || raidTargetId>0) {
+        if(!IsDefensivePosture(posture) && !IsBoomPosture(posture) && (raidDemand!=0 || raidTargetId>0)) {
+            bool raidPosture=IsRaidPosture(posture);
+            int horseCap=raidPosture ? 10 : 6;
+            int horseGold=raidPosture ? 300 : 400;
             int incendiaries=Count(supportCounts,SupportSlave)+Count(supportCounts,SupportFire);
             // Build a mounted escort alongside the raiders. A small early raid
             // must not consume every new peasant while the keep is thinly held.
-            if(Count(supportCounts,Horse)<Math.Min(6,(incendiaries+1)/2) && Count(counts,MercenaryPost)>0 && hud->gold>400)return Horse;
-            int raiders=Math.Min(18,Math.Max(4,supportCounts.Where(p=>p.Key!=SupportSlave && p.Key!=SupportFire &&
-                (p.Key>=Archer && p.Key<=Knight || p.Key>=Bow && p.Key<=BedouinDemolisher)).Sum(p=>p.Value)/8));
+            if(Count(supportCounts,Horse)<Math.Min(horseCap,(incendiaries+1)/2) && Count(counts,MercenaryPost)>0 && hud->gold>horseGold)return Horse;
+            int combatTotal=supportCounts.Where(p=>p.Key!=SupportSlave && p.Key!=SupportFire &&
+                (p.Key>=Archer && p.Key<=Knight || p.Key>=Bow && p.Key<=BedouinDemolisher)).Sum(p=>p.Value);
+            int raiders=raidPosture ? Math.Min(22,Math.Max(6,combatTotal/6)) : Math.Min(18,Math.Max(4,combatTotal/8));
             if(incendiaries<raiders && Count(counts,MercenaryPost)>0) return SupportSlave;
-            if(Count(supportCounts,Horse)<6 && Count(counts,MercenaryPost)>0 && hud->gold>400) return Horse;
+            if(Count(supportCounts,Horse)<horseCap && Count(counts,MercenaryPost)>0 && hud->gold>horseGold) return Horse;
         }
         return 0;
     }
@@ -144,15 +148,19 @@ public sealed unsafe partial class Captain
         if(coverOwner>0) return CoverSiege(tick,ours,foes,buildings);
         siegeCoverTroops.Clear();
         if(raidTargetId>0) return AdvanceRaid(tick,ours,foes,buildings);
-        if(committedSiege || tick<nextRaidOpportunity || raidDemand==0 || hud->total_food<15) return false;
+        if(committedSiege || tick<nextRaidOpportunity || raidDemand==0 || hud->total_food<15 ||
+            IsDefensivePosture(posture) || IsBoomPosture(posture)) return false;
         var target=RaidOpportunity(buildings,foes);
         if(target==null) return false;
         var spare=SupportSurplus(ours);
+        bool raidPosture=IsRaidPosture(posture);
         var raiders=spare.Where(u=>u.Type==SupportSlave || u.Type==SupportFire).Take(24).ToList();
-        int minimum=Math.Max(4,Math.Min(10,ours.Count(FieldSoldier)/8));
+        int minimum=raidPosture
+            ? Math.Max(4,Math.Min(8,ours.Count(FieldSoldier)/10))
+            : Math.Max(4,Math.Min(10,ours.Count(FieldSoldier)/8));
         if(raiders.Count<minimum || raiders.Count<10 && !spare.Any(u=>u.Type==Horse))return false;
         raidTroops.UnionWith(raiders.Select(u=>u.Serial));
-        raidScreen.UnionWith(spare.Where(u=>u.Type==Horse).Take(8).Select(u=>u.Serial));
+        raidScreen.UnionWith(spare.Where(u=>u.Type==Horse).Take(raidPosture ? 10 : 8).Select(u=>u.Serial));
         raidTargetId=target.Id; raidOwner=target.Owner; raidType=target.Type; raidX=target.X; raidY=target.Y;
         raidHealth=target.Health; raidDamaged=raidDispatched=false; raidStarted=raidLastProgress=tick; raidInitialSize=raiders.Count;
         raidDistance=raiders.Min(u=>u.Distance(raidX,raidY)); nextRaidOrder=tick; nextEscortOrder=tick;
@@ -178,7 +186,8 @@ public sealed unsafe partial class Captain
     private void EndRaid(int tick,string reason)
     {
         if(raidTargetId!=0) Log(tick,reason+"; ending raid on seat "+raidOwner+" after "+(tick-raidStarted)+" ticks.");
-        raidTargetId=raidDemand=0;raidTroops.Clear();raidScreen.Clear();nextRaidOpportunity=tick+5000;
+        int cooldown=IsRaidPosture(posture) ? 2800 : (IsDefensivePosture(posture) || IsBoomPosture(posture)) ? 7000 : 5000;
+        raidTargetId=raidDemand=0;raidTroops.Clear();raidScreen.Clear();nextRaidOpportunity=tick+cooldown;
     }
 
     private bool AdvanceRaid(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> buildings)

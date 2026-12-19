@@ -113,6 +113,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "45f8daa9c56128bfcb6313e4d9b8dfddac5d14dfeee8ba6c61574d89f0caedb4",  # b453bf9d: Offensive siege conversion (FindGateRoute gate/ford exit, breach-kill assault, unsealed-keep guard, tower ballista crew backoff, keep-guard cap) release
         "bdc251a708100fce1bc9c311fd584b557eeefe1827a8b0b2b382bab9a1ed753e",  # 02b3b13b fixes: post-peace Negative Fear hard-block, Fear dwell hysteresis, Dancing Bear (103) delete tile & bounded retries, raw hops buy/sell ping-pong guard release
         "4450608ae200813f27d64431e521a118503acd9bad25e7e77097ac3b99cd7ea2",  # a756d9ad: siege-engine counter-sniping sorties, defensive tower ballista/mangonel mounts, and enemy-gated auto wall/gate breach repair release
+        "bd9cb2a98500bd8d67d2b217a62082bd95fd27eda4b89f799b4c9d7db1b2b9e6",  # 754d79f8: deterministic local WarRoom posture/focus director wired into FrontierSiege, FrontierSupport, and Frontier release
     }),
 }
 
