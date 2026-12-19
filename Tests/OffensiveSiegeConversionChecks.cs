@@ -581,7 +581,8 @@ public sealed unsafe partial class Captain
         RequireSiege(reliefMarch && cap.frontierMarching,
             "Unsealed keep must allow offensive relief/counter-march when an ally is actively under siege");
 
-        // Exception 4: Unsealed keep with a viable defensive garrison (90 combat troops -> >=28 keep guards + 62 field) -> allowed!
+        // Exception 4: Unsealed keep with outpost-inflated troop count (90 total) MUST STILL hold off premature far-field march
+        // at midgame (t=40500), and only unlock past late-match anti-deadlock emergency (t=96000) with a viable defensive garrison!
         var bigUnsealedTroops = new List<Soldier>(troops);
         for (int i = 0; i < 38; i++)
             bigUnsealedTroops.Add(new Soldier { Id = (int)serial, Serial = serial++, Owner = 1, Type = (i % 2 == 0 ? Crossbowman : Sword), X = 165, Y = 166, Health = 1000, MaxHealth = 1000 });
@@ -589,11 +590,16 @@ public sealed unsafe partial class Captain
         cap.frontierMarching = false; cap.frontierColumn.Clear(); cap.activeOrder = null; cap.nextMarch = 0;
         cap.SurveyFrontierArmy(40500, bigUnsealedTroops, sites);
         RequireSiege(cap.frontierHomeGuard.Count >= 28,
-            "Large unsealed 2v2 army must hold viable >=28 keep garrison before marching (got " + cap.frontierHomeGuard.Count + ")");
-        bool viableUnsealedMarch = cap.RunFrontierSiege(40500, bigUnsealedTroops.Where(u => u.Owner == 1).ToList(),
+            "Large unsealed 2v2 army must hold viable >=28 keep garrison (got " + cap.frontierHomeGuard.Count + ")");
+        bool prematureLargeUnsealedMarch = cap.RunFrontierSiege(40500, bigUnsealedTroops.Where(u => u.Owner == 1).ToList(),
             bigUnsealedTroops.Where(u => u.Owner != 1).ToList(), sites, &hud);
-        RequireSiege(viableUnsealedMarch && cap.frontierMarching,
-            "Unsealed keep with viable defensive garrison (>=28 guards, 90 total) must be allowed to march instead of deadlocking");
+        RequireSiege(!prematureLargeUnsealedMarch && !cap.frontierMarching,
+            "Unsealed keep at t=40500 with 90 troops must NOT bypass keep enclosure over outpost-inflated headcount");
+        cap.SurveyFrontierArmy(96000, bigUnsealedTroops, sites);
+        bool lateEmergencyUnsealedMarch = cap.RunFrontierSiege(96000, bigUnsealedTroops.Where(u => u.Owner == 1).ToList(),
+            bigUnsealedTroops.Where(u => u.Owner != 1).ToList(), sites, &hud);
+        RequireSiege(lateEmergencyUnsealedMarch && cap.frontierMarching,
+            "Past late-match emergency (t=96000), unsealed keep with viable defensive garrison (>=28 guards, 90 total) may march instead of deadlocking");
 
         // Exception 3: Once own keep walls are physically sealed -> allowed immediately!
         cap.allyDefenses.Clear();
