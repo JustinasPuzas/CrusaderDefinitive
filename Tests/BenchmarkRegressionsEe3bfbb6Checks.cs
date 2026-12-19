@@ -630,14 +630,22 @@ public sealed unsafe partial class Captain
         RequireReg(!survey.QuarryFootprint(430, 336, out stoneTiles),
             "steep 6x6 Quarry with height spread 33 (> 32) must be rejected");
 
-        // Cliff/farm/water/ford/marsh/wall/occupancy must still reject on the sloped outcrop,
-        // while slope bit 0x0008 within QuarryMaxHeightDelta = 32 is accepted.
+        // Farm/water/ford/marsh/wall/occupancy and non-rock 0x0080 cliffs must still reject on the sloped outcrop,
+        // while slope bit 0x0008 and sloped rock 0x0080 within QuarryMaxHeightDelta = 32 are accepted.
         var origCorner = tiles[RegKey(412, 338)];
         var slopedCorner = origCorner; slopedCorner.logic_layer |= StoneHaulSurvey.SlopeFlag;
         tiles[RegKey(412, 338)] = slopedCorner;
         RequireReg(new StoneHaulSurvey(read, (px, py) => false, new[] { stockpile }, new Building[0]).Quarry(410, 336),
             "sloped quarry must accept slope bit 0x0008 within QuarryMaxHeightDelta = 32");
-        foreach (int flag in new[] { 0x0080, 0x0004, 0x100000, 0x200000, 0x20000000 }) {
+        var slopedRockCliff = origCorner; slopedRockCliff.logic_layer |= StoneHaulSurvey.CliffFlag;
+        tiles[RegKey(412, 338)] = slopedRockCliff;
+        RequireReg(new StoneHaulSurvey(read, (px, py) => false, new[] { stockpile }, new Building[0]).Quarry(410, 336),
+            "sloped quarry must accept sloped rock 0x0080 within QuarryMaxHeightDelta = 32");
+        var nonRockCliff = origCorner; nonRockCliff.logic_layer = (nonRockCliff.logic_layer & ~StoneHaulSurvey.StoneFlag) | StoneHaulSurvey.CliffFlag;
+        tiles[RegKey(412, 338)] = nonRockCliff;
+        RequireReg(!new StoneHaulSurvey(read, (px, py) => false, new[] { stockpile }, new Building[0]).Quarry(410, 336),
+            "sloped quarry must still reject non-rock 0x0080 cliff tile");
+        foreach (int flag in new[] { 0x0004, 0x100000, 0x200000, 0x20000000 }) {
             var bad = origCorner; bad.logic_layer |= flag;
             tiles[RegKey(412, 338)] = bad;
             RequireReg(!new StoneHaulSurvey(read, (px, py) => false, new[] { stockpile }, new Building[0]).Quarry(410, 336),

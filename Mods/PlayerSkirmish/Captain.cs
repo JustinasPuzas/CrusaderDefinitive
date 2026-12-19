@@ -298,6 +298,21 @@ public sealed unsafe partial class Captain
                     }
                 }
                 cells.AddRange(ironCursors);
+            } else if(frontierName!=null && p.Type==Quarry) {
+                var quarryCursors=new HashSet<int>();
+                for(int dx=-p.Radius;dx<=p.Radius;dx++) for(int dy=-p.Radius;dy<=p.Radius;dy++) {
+                    int sx=home.X+dx, sy=home.Y+dy;
+                    if(!GameWorld.ContainsCoordinate(sx,sy))continue;
+                    if((mineralTerrain(sx,sy).logic_layer & StoneHaulSurvey.StoneFlag)==0)continue;
+                    // Every legal 6x6 quarry cursor [cx-3..cx+2, cy-3..cy+2] overlapping (sx,sy)
+                    // lies at (sx + [-2..3], sy + [-2..3]), including when cursor town_stone_value == 0.
+                    for(int cxOff=-2;cxOff<=3;cxOff++) for(int cyOff=-2;cyOff<=3;cyOff++) {
+                        int cx=sx+cxOff, cy=sy+cyOff;
+                        if(GameWorld.ContainsCoordinate(cx,cy))
+                            quarryCursors.Add(cx*GameWorld.NativeWidth+cy);
+                    }
+                }
+                cells.AddRange(quarryCursors);
             } else {
                 for(int dx=-p.Radius;dx<=p.Radius;dx+=stride) for(int dy=-p.Radius;dy<=p.Radius;dy+=stride) {
                     if(!GameWorld.ContainsCoordinate(home.X+dx,home.Y+dy))continue;

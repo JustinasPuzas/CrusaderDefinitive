@@ -32,14 +32,16 @@ namespace Crusader.Game
         private const int GateRouteMargin = 8;
         private const int ArrivalMaxHeightDelta = 16;
         internal const int SlopeFlag = 0x0008;
+        internal const int CliffFlag = 0x0080;
         private const int WetOrPlannedMoat = 0x40000000 | 0x4000;
         // Sea, farm plot, slope, cliff, planned moat, river, ford, marsh/shallow water, wet moat.
         // Fords stay walkable for haul routes via DryLinked, but cannot host quarry/tether/iron footprints.
         private const int UnbuildableLogic =
-            0x0001 | 0x0004 | SlopeFlag | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
-        // Quarries accept sloped stone tiles (SlopeFlag 0x0008) within QuarryMaxHeightDelta = 32,
-        // while still rejecting sea, farm plot, cliff (0x0080), planned/wet moat, river, ford, and marsh.
-        private const int QuarryUnbuildableLogic = UnbuildableLogic & ~SlopeFlag;
+            0x0001 | 0x0004 | SlopeFlag | CliffFlag | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
+        // Quarries always reject sea, farm plot, planned/wet moat, river, ford, and marsh;
+        // SlopeFlag (0x0008) is allowed within QuarryMaxHeightDelta = 32, and CliffFlag (0x0080)
+        // is allowed ONLY on sloped stone rock tiles within QuarryMaxHeightDelta = 32 (never on non-rock or sheer cliffs).
+        private const int QuarryHardUnbuildableLogic = UnbuildableLogic & ~(SlopeFlag | CliffFlag);
         // Additional native map-edge/occupied/blocked flags checked by Iron Mine footprint validation.
         private const int IronMineUnbuildableLogic =
             UnbuildableLogic | 0x0010 | 0x0020 | 0x0400 | 0x0F000000 | 0x10000000;
@@ -72,24 +74,33 @@ namespace Crusader.Game
         internal bool QuarryFootprint(int x, int y, out int stoneTiles)
         {
             int heightSpread;
-            return QuarryFootprint(x, y, out stoneTiles, out heightSpread);
+            bool cursorOnStone;
+            return QuarryFootprint(x, y, out stoneTiles, out heightSpread, out cursorOnStone);
         }
 
         internal bool QuarryFootprint(int x, int y, out int stoneTiles, out int heightSpread)
         {
+            bool cursorOnStone;
+            return QuarryFootprint(x, y, out stoneTiles, out heightSpread, out cursorOnStone);
+        }
+
+        internal bool QuarryFootprint(int x, int y, out int stoneTiles, out int heightSpread, out bool cursorOnStone)
+        {
             stoneTiles = 0;
             heightSpread = 0;
+            cursorOnStone = false;
             if (stockpiles.Count == 0 || !GameWorld.ContainsCoordinate(x, y)) return false;
-            var center = Tile(x, y);
-            if (center.town_stone_value <= 0 || (center.logic_layer & StoneFlag) == 0) return false;
             int left = x - QuarryOriginOffset, top = y - QuarryOriginOffset;
-            if (!QuarryAreaFootprint(left, top, out heightSpread)) return false;
+            if (!GameWorld.ContainsCoordinate(left, top) ||
+                !GameWorld.ContainsCoordinate(left + QuarrySize - 1, top + QuarrySize - 1)) return false;
             int count = 0;
             for (int px = left; px < left + QuarrySize; px++)
                 for (int py = top; py < top + QuarrySize; py++)
                     if ((Tile(px, py).logic_layer & StoneFlag) != 0) count++;
             stoneTiles = count;
-            return count >= MinQuarryStoneTiles;
+            cursorOnStone = (Tile(x, y).logic_layer & StoneFlag) != 0;
+            if (count < MinQuarryStoneTiles) return false;
+            return QuarryAreaFootprint(left, top, out heightSpread);
         }
 
         internal bool QuarryRoute(int x, int y)
@@ -173,23 +184,57 @@ namespace Crusader.Game
                 (tile.logic_layer & WetOrPlannedMoat) == 0;
         }
 
+        private bool HasPerimeterWalkableExit(int x, int y, int left, int right, int top, int bottom, E.LogicDebugInfo edge)
+        {
+            for (int step = 0; step < Link.Length; step++) {
+                int nx = x + StepX[step], ny = y + StepY[step];
+                if (nx >= left && nx <= right && ny >= top && ny <= bottom) continue;
+                if (!GameWorld.ContainsCoordinate(nx, ny)) continue;
+                if ((edge.path_linkage_layer & Link[step]) == 0) continue;
+                var outside = Tile(nx, ny);
+                if ((outside.path_linkage_layer & Link[step ^ 1]) != 0 && Walkable(outside))
+                    return true;
+            }
+            return false;
+        }
+
         private bool QuarryAreaFootprint(int left, int top, out int heightSpread)
         {
             heightSpread = 0;
             if (!GameWorld.ContainsCoordinate(left, top) ||
                 !GameWorld.ContainsCoordinate(left + QuarrySize - 1, top + QuarrySize - 1)) return false;
+            int right = left + QuarrySize - 1, bottom = top + QuarrySize - 1;
             int minHeight = int.MaxValue, maxH = int.MinValue;
-            for (int x = left; x < left + QuarrySize; x++)
-                for (int y = top; y < top + QuarrySize; y++) {
+            bool hasCliffRock = false, hasUnlinkedRock = false, hasPerimeterWalkableExit = false;
+            for (int x = left; x <= right; x++)
+                for (int y = top; y <= bottom; y++) {
                     var tile = Tile(x, y);
-                    if (reserved(x, y) || !DryLinked(tile) || !Ground(tile) ||
-                        (tile.logic_layer & QuarryUnbuildableLogic) != 0 || tile.occupancy_layer != 0) return false;
+                    if (reserved(x, y) || !Ground(tile) ||
+                        (tile.logic_layer & QuarryHardUnbuildableLogic) != 0 || tile.occupancy_layer != 0) return false;
+                    bool isRock = (tile.logic_layer & StoneFlag) != 0;
+                    bool hasCliff = (tile.logic_layer & CliffFlag) != 0;
+                    bool dryLinked = DryLinked(tile);
+                    if (!isRock) {
+                        if (hasCliff || !dryLinked) return false;
+                    } else {
+                        if (hasCliff) hasCliffRock = true;
+                        if (!dryLinked) hasUnlinkedRock = true;
+                    }
                     int h = tile.default_height_layer;
                     if (h < minHeight) minHeight = h;
                     if (h > maxH) maxH = h;
                     if (maxH - minHeight > QuarryMaxHeightDelta) return false;
+                    if (!hasPerimeterWalkableExit && dryLinked &&
+                        (x == left || x == right || y == top || y == bottom) &&
+                        HasPerimeterWalkableExit(x, y, left, right, top, bottom, tile)) {
+                        hasPerimeterWalkableExit = true;
+                    }
                 }
             heightSpread = maxH - minHeight;
+            if (!hasPerimeterWalkableExit) return false;
+            // Allow 0x0080 and !DryLinked rock tiles ONLY on genuinely sloped stone outcrops
+            // within QuarryMaxHeightDelta = 32 (not flat cliff markers or unlinked flat corners).
+            if ((hasCliffRock || hasUnlinkedRock) && heightSpread == 0) return false;
             return true;
         }
 

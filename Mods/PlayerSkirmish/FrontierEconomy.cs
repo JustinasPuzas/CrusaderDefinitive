@@ -457,7 +457,8 @@ public sealed unsafe partial class Captain
             EconomyPolicy.DefaultTowerCrossbowGoldRichFloor, runningDairyTanner);
     }
 
-    private LeatherSupplyDecision EvaluateFrontierLeatherSupply(E.PlayStateReturnData* hud, RangedCompositionDecision rangedComp)
+    private LeatherSupplyDecision EvaluateFrontierLeatherSupply(E.PlayStateReturnData* hud, RangedCompositionDecision rangedComp,
+        int leatherOverride = -1, int availableGoldBonus = 0)
     {
         int oasisTiles = FrontierEffectiveOasisTiles();
         int wheatNeeded = frontierFoodMix.TotalDemandMo > 0.0 ? frontierFoodMix.WheatFarms : 0;
@@ -465,7 +466,7 @@ public sealed unsafe partial class Captain
         int dairies = counts == null ? 0 : Count(counts, DairyFarm);
         int tanners = counts == null ? 0 : Count(counts, Tanner);
         int xbows = hud != null ? hud->resources[GoodCrossbows] : 0;
-        int leather = hud != null ? hud->resources[GoodLeatherArmour] : 0;
+        int leather = leatherOverride >= 0 ? leatherOverride : (hud != null ? hud->resources[GoodLeatherArmour] : 0);
         int pop = hud != null ? hud->population : observedPopulation;
         int foodTarget = FrontierBreadTarget(frontierName, 60, pop);
         int targetRat = FrontierSustainableTargetRation(hud);
@@ -476,7 +477,7 @@ public sealed unsafe partial class Captain
             : EconomyPolicy.ComputeReserveFloor(pop, targetRat, warOrThreat, 0);
         int leatherFood = FrontierLeatherFoodFloor(frontierName, peaceActive, foodTarget, pop, xbows, leather, reserveFloor);
         int pendingDebits = hud != null ? PendingGoldDebits(hud->game_time) : 0;
-        int availGold = hud != null ? Math.Max(0, hud->gold - pendingDebits) : 0;
+        int availGold = hud != null ? Math.Max(0, hud->gold - pendingDebits + availableGoldBonus) : Math.Max(0, availableGoldBonus);
         int leatherQuote = hud != null ? GoodBuyQuote(hud, Goods.STORED_LEATHER_ARMOUR) : EconomyPolicy.LeatherBuyLotGold;
         bool preferCrossbows = rangedComp.ScaleDairyTanner || rangedComp.AllowGoldRichTowerCrossbows;
         int goal = rangedComp.Mode == RangedCompositionMode.MajorityArchers
@@ -514,6 +515,8 @@ public sealed unsafe partial class Captain
     {
         if(frontierName==null)return normal;
         if(plan.Type==Woodcutter) {
+            if(ShouldCapStalledZeroWoodWoodcutters(observedClock))
+                return Math.Min(normal,WoodcutterZeroWoodStalledCap);
             bool timberHealthy=workforce!=null && workforce.TimberStaffed &&
                 timberOutput!=null && timberOutput.Delivered &&
                 (observedClock<=0 || !timberOutput.Stalled(observedClock));
@@ -648,12 +651,15 @@ public sealed unsafe partial class Captain
         why="site occupied or reserved for minerals";
         if(ground.structure_layer!=0 || TeamEnclosure.Wall(ground) ||
             (ground.logic_layer&(MoatFlag|PlannedMoatFlag))!=0 || FrontierMineralReserved(plan.Type,x,y))return false;
-        why="no matching local resource";
-        if(plan.Type==Quarry && (ground.town_stone_value<=0 || (ground.logic_layer&StoneHaulSurvey.StoneFlag)==0))
-            return false;
         why="no owned stockpile for stone haul";
         var store=own.Where(b=>b.Type==Stockpile).OrderBy(b=>SupportDistance(x,y,b.X,b.Y)).FirstOrDefault();
         if(store==null)return false;
+        if(plan.Type==Quarry) {
+            int stoneTiles;
+            why="quarry footprint unbuildable, reserved, or insufficient stone rock";
+            if(!SurveyStoneHaul(buildings,stockpileReserve).QuarryFootprint(x,y,out stoneTiles))
+                return false;
+        }
         if(plan.Type==IronMine) {
             int ironTiles;
             why="iron mine footprint unbuildable, reserved, or insufficient iron ore";
@@ -675,12 +681,13 @@ public sealed unsafe partial class Captain
         var ranked=new List<QuarryCandidate>();
         foreach(int cell in cells) {
             int px=cell/GameWorld.NativeWidth,py=cell%GameWorld.NativeWidth,stoneTiles,heightSpread;
-            if(!survey.QuarryFootprint(px,py,out stoneTiles,out heightSpread) ||
+            bool cursorOnStone;
+            if(!survey.QuarryFootprint(px,py,out stoneTiles,out heightSpread,out cursorOnStone) ||
                 candidateAllowed!=null && !candidateAllowed(px,py))continue;
             int distance=Math.Abs(px-keep.X)+Math.Abs(py-keep.Y);
             ranked.Add(new QuarryCandidate {
                 X=px, Y=py, Distance=distance, HeightSpread=heightSpread,
-                Score=distance+(StoneHaulSurvey.QuarryArea-stoneTiles)*2
+                Score=distance+(StoneHaulSurvey.QuarryArea-stoneTiles)*2+(cursorOnStone ? 0 : 4)
             });
         }
         ranked.Sort((a,b)=>{
@@ -931,6 +938,25 @@ public sealed unsafe partial class Captain
             GoodsYardSlotsUsed(hud) + 1 >= totalSlots;
     }
 
+    private bool StockpileBlockedForStoneBuy(E.PlayStateReturnData* hud, int buyBatch)
+    {
+        if (hud == null || counts == null) return false;
+        if (StockpileSaturatedForIron(hud) || StockpileIronSlotReserved(hud)) return true;
+        int totalSlots = Count(counts, Stockpile);
+        if (totalSlots <= 0) return false;
+        int usedSlots = GoodsYardSlotsUsed(hud);
+        if (usedSlots >= totalSlots) return true;
+        int curStone = hud->resources[GoodStone];
+        int curStoneSlots = curStone > 0 ? (curStone + 23) / 24 : 0;
+        int nextStone = curStone + Math.Max(1, buyBatch);
+        int nextStoneSlots = (nextStone + 23) / 24;
+        int postBuySlots = usedSlots - curStoneSlots + nextStoneSlots;
+        if (postBuySlots > totalSlots) return true;
+        if (Count(counts, IronMine) > 0 && (hud->resources[GoodIron] % 16) == 0 && postBuySlots >= totalSlots)
+            return true;
+        return false;
+    }
+
     private int TryRelieveSaturatedStockpileForIron(E.PlayStateReturnData* hud, bool ironExported, bool woodExported)
     {
         lastStockpileRelievedGood = 0;
@@ -971,22 +997,35 @@ public sealed unsafe partial class Captain
         int flourBatch = MarketBatch(hud, GoodFlour);
         int wheatBatch = MarketBatch(hud, GoodWheat);
 
-        // Pass 1: Liquidate one lot (5) that IMMEDIATELY releases a Goods Yard tile right now.
+        // Pass 1: Liquidate unused junk that releases a tile immediately, then strictly prefer
+        // liquidating surplus Wood (wood > 48, 2+ tiles) ahead of Stone so stone is never dumped
+        // while wood occupies multiple tiles. While Tier 1 perimeter is unsealed / CurtainWallStartDeferred,
+        // also prefer freeing a surplus flour/wheat tile ahead of dipping into pre-seal stone (< 60).
+        bool woodSurplusMultiTile = wood > 48 && wood - woodBatch >= CopperTimberFloor;
+        bool curtainWallStarted = CurtainWallStarted(layerTerrain);
+        bool preSealStoneProtected = !layerBreachObserved &&
+            (FrontierCurtainStartDeferred(hud, curtainWallStarted) ||
+             (FirstRingNeedsStoneSeal(shared != null, ringStage, enclosed, previousPerimeters.Count) &&
+              (ringStage >= 1 || pendingStone > 0 || (curtain != null && curtain.Count > 0))));
+        bool stoneCanRelieveNow = wood <= 48 && stone > 24 && !layerBreachObserved &&
+            stone - stoneBatch >= stoneFloor && ((stone - stoneBatch + 23) / 24) < stoneSlots;
         int pick = 0;
         if (pitch > 0 && pitch <= pitchBatch)
             pick = (int)Goods.STORED_PITCH_RAW;
         else if (hopsUnused && hops > 0 && hops <= hopsBatch)
             pick = GoodHops;
-        else if (!woodExported && wood > 48 && wood - woodBatch >= CopperTimberFloor &&
-            ((wood - woodBatch + 47) / 48) < woodSlots)
+        else if (!woodExported && woodSurplusMultiTile)
             pick = GoodWood;
-        else if (stone > 24 && !layerBreachObserved && stone - stoneBatch >= stoneFloor &&
-            ((stone - stoneBatch + 23) / 24) < stoneSlots)
+        else if (woodExported && wood > 48)
+            return 0;
+        else if (stoneCanRelieveNow && (!preSealStoneProtected || stone >= 60 + stoneBatch))
             pick = GoodStone;
         else if (foodSafe && flour > 0 && (flour <= flourBatch || ((flour - flourBatch + 15) / 16) < flourSlots))
             pick = GoodFlour;
         else if (foodSafe && wheat > 0 && (wheat <= wheatBatch || ((wheat - wheatBatch + 15) / 16) < wheatSlots))
             pick = GoodWheat;
+        else if (stoneCanRelieveNow)
+            pick = GoodStone;
         else if (hops > 0 && hops <= hopsBatch && (Count(counts, Inn) == 0 || ale >= 4))
             pick = GoodHops;
 
@@ -995,13 +1034,10 @@ public sealed unsafe partial class Captain
         if (pick == 0) {
             if (pitch > 0) pick = (int)Goods.STORED_PITCH_RAW;
             else if (hopsUnused && hops > 0) pick = GoodHops;
+            else if (!woodExported && woodSurplusMultiTile) pick = GoodWood;
             else {
                 int bestGood = 0, bestRem = int.MaxValue;
-                if (!woodExported && wood > 48 && wood - woodBatch >= CopperTimberFloor) {
-                    int rem = ((wood - 1) % 48) + 1;
-                    if (rem < bestRem) { bestRem = rem; bestGood = GoodWood; }
-                }
-                if (stone > 24 && !layerBreachObserved && stone - stoneBatch >= stoneFloor) {
+                if (wood <= 48 && stone > 24 && !layerBreachObserved && stone - stoneBatch >= stoneFloor) {
                     int rem = ((stone - 1) % 24) + 1;
                     if (rem < bestRem) { bestRem = rem; bestGood = GoodStone; }
                 }
@@ -1156,6 +1192,23 @@ public sealed unsafe partial class Captain
             clock>=lastQuarryStoneClock && clock-lastQuarryStoneClock<QuarryHaulStallTicks;
     }
 
+    private bool FrontierCurtainStartDeferred(E.PlayStateReturnData* hud, bool curtainWallStarted)
+    {
+        if (frontierName == null || hud == null || curtain == null || curtain.Count == 0) return false;
+        var read = layerTerrain ?? Terrain;
+        var stairCells = CurtainStairCells();
+        int unbuiltGates = curtain.Count(s => IsStoneGateMapper(s.Mapper) && !s.Confirmed &&
+            (lastSurveyBuildings == null || !LayerGatePresent(s, lastSurveyBuildings)));
+        int unbuiltWalls = curtain.Count(s => s.Mapper == WallMapper && !s.TowerAccess && !s.Confirmed &&
+            !stairCells.Contains(s.X * GameWorld.NativeWidth + s.Y) &&
+            !StandingWall(read(s.X, s.Y)) && !TeamEnclosure.NaturalBarrier(read(s.X, s.Y)));
+        int remainingPeace = peaceActive && peaceEndClock > hud->game_time ? peaceEndClock - hud->game_time : 0;
+        int baseReserve = !layerBreachObserved ? CastleServicePolicy.StoneReserve(Count(counts, StoneBarracks) > 0) : 0;
+        int availableStone = Math.Max(0, hud->resources[GoodStone] - baseReserve);
+        return CurtainWallStartDeferred(true, peaceActive, remainingPeace, layerBreachObserved,
+            curtainWallStarted, availableStone, unbuiltGates, unbuiltWalls, Count(counts, Stockpile));
+    }
+
     private static int PreWallStoneExportReserve(bool peaceful,int peaceEndClock,int clock,
         int threat,bool hasBreach,bool curtainWallStarted,int quarries,bool quarryStoneDelivered,
         int lastQuarryStoneClock,bool hasBarracks,int gold,int marketRequest)
@@ -1166,9 +1219,9 @@ public sealed unsafe partial class Captain
             return int.MaxValue;
         if(peaceEndClock>0 && peaceEndClock-clock<=24000)
             return int.MaxValue;
-        // Preserve first-barracks stone + priority tower reserve while converting early
-        // quarry stone surplus into gold before wall construction is needed.
-        return CastleServicePolicy.StoneReserve(hasBarracks)+35+marketRequest;
+        // Preserve at least the 60-stone CurtainWallStartDeferred seal threshold plus barracks
+        // stone reserve so early quarries finish walls before converting true excess into gold.
+        return CastleServicePolicy.StoneReserve(hasBarracks)+60+marketRequest;
     }
 
     private bool TradeFrontierStone(int tick,E.PlayStateReturnData* hud)
@@ -1181,14 +1234,26 @@ public sealed unsafe partial class Captain
         int liquidReserve=target+marketRequests[GoodStone];
         int exportReserve=liquidReserve+(foodEmergency ? 0 : 10);
         bool curtainWallStarted=CurtainWallStarted(layerTerrain);
+        bool curtainDeferred=FrontierCurtainStartDeferred(hud,curtainWallStarted);
+        bool firstRingNeedsSeal=FirstRingNeedsStoneSeal(shared!=null,ringStage,enclosed,previousPerimeters.Count);
+        bool tier1Unsealed=firstRingNeedsSeal && (ringStage>=1 || pendingStone>0 || (curtain!=null && curtain.Count>0));
         bool recentPreWallQuarry=peaceActive && frontierThreat==0 && !layerBreachObserved &&
-            !curtainWallStarted && RecentQuarryStoneDelivery(quarries,quarryStoneDelivered,lastQuarryStoneClock,hud->game_time) &&
+            !curtainWallStarted && !curtainDeferred && !tier1Unsealed &&
+            RecentQuarryStoneDelivery(quarries,quarryStoneDelivered,lastQuarryStoneClock,hud->game_time) &&
             (peaceEndClock<=0 || peaceEndClock-hud->game_time>24000);
-        int preWallReserve=PreWallStoneExportReserve(peaceActive,peaceEndClock,hud->game_time,
-            frontierThreat,layerBreachObserved,curtainWallStarted,quarries,quarryStoneDelivered,
-            lastQuarryStoneClock,Count(counts,StoneBarracks)>0,hud->gold,marketRequests[GoodStone]);
-        if(preWallReserve<exportReserve)exportReserve=preWallReserve;
-        bool allowStoneExport=foodEmergency || recentPreWallQuarry || stoneSupplySurveyed;
+        int barracksStoneReserve=CastleServicePolicy.StoneReserve(Count(counts,StoneBarracks)>0);
+        if(!foodEmergency && (curtainDeferred || tier1Unsealed)) {
+            // Protect at least the 60+ stone curtain-start reserve and full wall/tower target
+            // while Tier 1 perimeter is unsealed or CurtainWallStartDeferred is active.
+            int sealProtectedReserve=barracksStoneReserve+60+marketRequests[GoodStone];
+            if(sealProtectedReserve>exportReserve)exportReserve=sealProtectedReserve;
+        } else {
+            int preWallReserve=PreWallStoneExportReserve(peaceActive,peaceEndClock,hud->game_time,
+                frontierThreat,layerBreachObserved,curtainWallStarted,quarries,quarryStoneDelivered,
+                lastQuarryStoneClock,Count(counts,StoneBarracks)>0,hud->gold,marketRequests[GoodStone]);
+            if(preWallReserve<exportReserve)exportReserve=preWallReserve;
+        }
+        bool allowStoneExport=foodEmergency || (!curtainDeferred && (recentPreWallQuarry || stoneSupplySurveyed));
         if(allowStoneExport && CanExport(hud,GoodStone,exportReserve)) {
             playerOrders.Sell(Goods.STORED_STONE_BLOCKS);nextStoneTrade=tick+300;return true;
         }
@@ -1209,14 +1274,13 @@ public sealed unsafe partial class Captain
             quarrySurveyMisses,hasFirstQuarry,firstQuarryClock,quarryStoneDelivered,
             lastQuarryStoneClock,hud->game_time);
         bool postPaid=peaceActive && frontierEarlyPost!=null && frontierEarlyPost.All(site=>site.Confirmed);
-        bool firstRingNeedsSeal=FirstRingNeedsStoneSeal(shared!=null,ringStage,enclosed,previousPerimeters.Count);
         bool firstRingRescue=firstRingNeedsSeal && !quarrySupplyViable;
+        int buyBatch=MarketBuyBatch(hud,GoodStone);
         // Use quarried stone for the next curtain once the first firing post is paid and
         // the initial perimeter is sealed or backed by viable quarry supply.
         if(stone>=target-5 || hud->total_food<30 || hud->popularity<50 ||
-            StockpileSaturatedForIron(hud) || StockpileIronSlotReserved(hud) ||
+            StockpileBlockedForStoneBuy(hud,buyBatch) ||
             postPaid && !firstRingRescue && stone>=15 && hud->gold<1500)return false;
-        int buyBatch=MarketBuyBatch(hud,GoodStone);
         bool preQuarryCapActive=peaceActive && firstRingNeedsSeal && quarrySupplyViable && !quarryStoneDelivered;
         if(preQuarryCapActive && preQuarryFirstRingStoneBought+buyBatch>PreQuarryFirstRingStoneCap)return false;
         bool resourceDemand=resourcePerimeter!=null && FrontierResourceStoneDemand>0;
@@ -1321,8 +1385,8 @@ public sealed unsafe partial class Captain
             int px=home.X+dx, py=home.Y+dy;
             if(!GameWorld.ContainsCoordinate(px,py))continue;
             var tile=read(px,py);
-            frontierIron|=tile.town_iron>0;
-            frontierStone|=tile.town_stone_value>0;
+            frontierIron|=tile.town_iron>0 || (tile.logic_layer & StoneHaulSurvey.IronFlag)!=0;
+            frontierStone|=tile.town_stone_value>0 || (tile.logic_layer & StoneHaulSurvey.StoneFlag)!=0;
             if(tile.town_oasis>0 && tile.path_connection_layer>0 &&
                 (world==null || WithinKeepEstate(home,world,px,py))) {
                 innerOasis.Add(EstateCell(px,py));
@@ -1474,9 +1538,10 @@ public sealed unsafe partial class Captain
 
     private static bool FrontierEstateExpansionAllowed(int type, int existingCount, int totalFood, int population,
         int gold, int wood, bool hasDefenseBuildings, bool localTimberHealthy, bool buyingWood, bool peaceActive,
-        bool zeroPeace = false)
+        bool zeroPeace = false, bool zeroWoodStalled = false)
     {
         if (type == Woodcutter) {
+            if (zeroWoodStalled && existingCount >= WoodcutterZeroWoodStalledCap) return false;
             if (existingCount >= FrontierMaxWoodcutterCap) return false;
             if (existingCount >= FrontierBaseWoodcutterCap)
                 return localTimberHealthy && !buyingWood && hasDefenseBuildings && gold >= 800 && wood < 40;
@@ -1535,7 +1600,7 @@ public sealed unsafe partial class Captain
                 timberOutput!=null && timberOutput.Delivered && !timberOutput.Stalled(hud->game_time);
             if(!FrontierEstateExpansionAllowed(plan.Type,Count(counts,plan.Type),hud->total_food,hud->population,
                 hud->gold,hud->resources[GoodWood],hasDefense,localTimberHealthy,frontierBuyingWood,peaceActive,
-                peaceMinutes==0))
+                peaceMinutes==0,ShouldCapStalledZeroWoodWoodcutters(hud->game_time)))
                 return false;
         }
         if(!FrontierEconomyActive) return true;
@@ -1883,6 +1948,75 @@ public sealed unsafe partial class Captain
         }
     }
 
+    private HybridTopUpDecision EvaluateFrontierLeatherHybridTopUp(
+        E.PlayStateReturnData* hud, int leatherStock, int foodTarget, int availGold,
+        out int hybridLeatherGoal, out bool hybridEligible)
+    {
+        hybridLeatherGoal = peaceActive ? Math.Max(15, hud != null ? hud->population / 4 : 0) : 10;
+        hybridEligible = false;
+        if (hud == null || counts == null || Count(counts, Armoury) == 0 || Count(counts, StoneBarracks) == 0)
+            return default(HybridTopUpDecision);
+        int hybridLeatherFood = FrontierLeatherFoodFloor(frontierName, peaceActive, foodTarget, hud->population,
+            hud->resources[GoodCrossbows], leatherStock, lastEconomyDecision.ResFlr);
+        if (hud->total_food < hybridLeatherFood || frontierRangedComp.FletcherMakesBows ||
+            !(frontierRangedComp.ScaleDairyTanner || frontierRangedComp.AllowGoldRichTowerCrossbows))
+            return default(HybridTopUpDecision);
+        int xbowFletchers = Count(counts, Fletcher);
+        if (xbowFletchers <= 0)
+            return default(HybridTopUpDecision);
+        double localLeatherMo = Count(counts, Tanner) > 0
+            ? Math.Min(Count(counts, Tanner) * EconomyPolicy.DefaultTannerLeatherPerMo,
+                IsDairyFarmRamped(hud->game_time) ? Count(counts, DairyFarm) * EconomyPolicy.DefaultDairyLeatherPerMo : 0.0)
+            : 0.0;
+        double leatherDeficitMo = Math.Max(0.0, xbowFletchers * 1.5 - localLeatherMo);
+        if (leatherDeficitMo <= 1e-9)
+            return default(HybridTopUpDecision);
+        hybridEligible = true;
+        int leatherQuote = GoodBuyQuote(hud, Goods.STORED_LEATHER_ARMOUR);
+        return EconomyPolicy.ComputeHybridDeficitTopUpLot5(
+            leatherStock, xbowFletchers, 1.0, leatherDeficitMo, leatherQuote, availGold, WorkforceBudget.OperatingCashReserve);
+    }
+
+    private bool CanExportFrontierLeather(E.PlayStateReturnData* hud, int bowReserve, bool famine, int foodTarget, int availGold)
+    {
+        if (hud == null) return false;
+        int leather = hud->resources[GoodLeatherArmour];
+        int crossbows = hud->resources[GoodCrossbows];
+        int sellBatch = MarketBatch(hud, GoodLeatherArmour);
+        int postSaleLeather = leather - sellBatch;
+        if (postSaleLeather < 0) return false;
+
+        int supplyGoal = frontierRangedComp.Mode == RangedCompositionMode.MajorityArchers
+            ? (frontierRangedComp.AllowGoldRichTowerCrossbows ? frontierRangedComp.PriorityTowerCrossbowSlots : crossbows)
+            : (peaceActive ? Math.Max(15, hud->population / 4) : 10);
+        int sellRevenue = hud->trade_sell_costs[GoodLeatherArmour] > 0 ? hud->trade_sell_costs[GoodLeatherArmour] : 60;
+        int hybridGoal;
+        bool hybridEligible;
+        HybridTopUpDecision postSaleHybrid = EvaluateFrontierLeatherHybridTopUp(
+            hud, postSaleLeather, foodTarget, availGold + sellRevenue, out hybridGoal, out hybridEligible);
+
+        int activeBuyThreshold = crossbows;
+        if (counts != null && Count(counts, Armoury) > 0 && Count(counts, StoneBarracks) > 0)
+        {
+            if (frontierRangedComp.ScaleDairyTanner || frontierRangedComp.AllowGoldRichTowerCrossbows)
+                activeBuyThreshold = Math.Max(activeBuyThreshold, supplyGoal);
+            if (hybridEligible)
+                activeBuyThreshold = Math.Max(activeBuyThreshold, Math.Min(hybridGoal, postSaleHybrid.TriggerThreshold));
+        }
+
+        int reserve = famine
+            ? 5
+            : Math.Max(bowReserve, Math.Max(crossbows + 10, activeBuyThreshold + 5));
+        if (!CanExport(hud, GoodLeatherArmour, reserve + marketRequests[GoodLeatherArmour]))
+            return false;
+
+        if (frontierLeatherSupply.ShouldBuyLeather) return false;
+        LeatherSupplyDecision postSaleSupply = EvaluateFrontierLeatherSupply(hud, frontierRangedComp, postSaleLeather, sellRevenue);
+        if (postSaleSupply.ShouldBuyLeather) return false;
+        if (hybridEligible && postSaleLeather < hybridGoal && postSaleHybrid.ShouldBuy) return false;
+        return true;
+    }
+
     private void RunFrontierHybridTopUps(
         int tick, E.PlayStateReturnData* hud, bool missingGranary, bool soldFood, bool buyWood,
         bool localTimberFlowing, bool useWheatImport, bool useFlourImport, bool boughtLeatherThisTick,
@@ -2013,32 +2147,20 @@ public sealed unsafe partial class Captain
         }
 
         // 5. Leather chain (BuyRaw infeasible -> Hybrid = Local Dairy+Tanner + BuyFinished Leather 125g/5).
-        int hybridLeatherFood = FrontierLeatherFoodFloor(frontierName, peaceActive, foodTarget, hud->population,
-            hud->resources[GoodCrossbows], hud->resources[GoodLeatherArmour], lastEconomyDecision.ResFlr);
-        if (!boughtLeatherThisTick && Count(counts, Armoury) > 0 && Count(counts, StoneBarracks) > 0 &&
-            hud->total_food >= hybridLeatherFood && !frontierRangedComp.FletcherMakesBows &&
-            (frontierRangedComp.ScaleDairyTanner || frontierRangedComp.AllowGoldRichTowerCrossbows))
+        if (!boughtLeatherThisTick)
         {
-            int xbowFletchers = Count(counts, Fletcher);
-            int leatherGoal = peaceActive ? Math.Max(15, hud->population / 4) : 10;
-            if (xbowFletchers > 0 && hud->resources[GoodLeatherArmour] < leatherGoal)
+            int leatherGoal;
+            bool hybridEligible;
+            int avail = LiveAvailableGold(hud, basePendingDebits, runSpentGold);
+            HybridTopUpDecision leatherTopUp = EvaluateFrontierLeatherHybridTopUp(
+                hud, hud->resources[GoodLeatherArmour], foodTarget, avail, out leatherGoal, out hybridEligible);
+            if (hybridEligible && hud->resources[GoodLeatherArmour] < leatherGoal)
             {
-                double localLeatherMo = Count(counts, Tanner) > 0
-                    ? Math.Min(Count(counts, Tanner) * EconomyPolicy.DefaultTannerLeatherPerMo,
-                        IsDairyFarmRamped(hud->game_time) ? Count(counts, DairyFarm) * EconomyPolicy.DefaultDairyLeatherPerMo : 0.0)
-                    : 0.0;
-                double leatherDeficitMo = Math.Max(0.0, xbowFletchers * 1.5 - localLeatherMo);
-                if (leatherDeficitMo > 1e-9)
+                lastLeatherTopUp = leatherTopUp;
+                if (lastLeatherTopUp.ShouldBuy && tick >= nextLeatherTopUp &&
+                    TryBuyManufacturingLot(hud, Goods.STORED_LEATHER_ARMOUR, reserve, basePendingDebits, ref runSpentGold))
                 {
-                    int leatherQuote = GoodBuyQuote(hud, Goods.STORED_LEATHER_ARMOUR);
-                    int avail = LiveAvailableGold(hud, basePendingDebits, runSpentGold);
-                    lastLeatherTopUp = EconomyPolicy.ComputeHybridDeficitTopUpLot5(
-                        hud->resources[GoodLeatherArmour], xbowFletchers, 1.0, leatherDeficitMo, leatherQuote, avail, reserve);
-                    if (lastLeatherTopUp.ShouldBuy && tick >= nextLeatherTopUp &&
-                        TryBuyManufacturingLot(hud, Goods.STORED_LEATHER_ARMOUR, reserve, basePendingDebits, ref runSpentGold))
-                    {
-                        nextLeatherTopUp = tick + 250;
-                    }
+                    nextLeatherTopUp = tick + 250;
                 }
             }
         }
@@ -2222,9 +2344,18 @@ public sealed unsafe partial class Captain
         bool armed=specialty==FrontierLords.Specialty.Armour || specialty==FrontierLords.Specialty.Siege || forgingForTeam;
         bool hasPoleOrArmour=armed || Count(counts,Poleturner)>0 || Count(counts,Armourer)>0;
         bool hasBlacksmith=Count(counts,Blacksmith)>0;
+        bool soldLeatherThisTick=false;
+        int leatherAvailGold=LiveAvailableGold(hud,basePendingDebits,runSpentGold);
         for(int good=GoodBows;good<=GoodMetalArmour;good++) {
             bool crossbowSupply=good==GoodCrossbows || good==GoodLeatherArmour;
             int bowReserve=peaceActive ? Math.Max(20,hud->population/4) : 20;
+            if(good==GoodLeatherArmour) {
+                if(CanExportFrontierLeather(hud,bowReserve,famine,foodTarget,leatherAvailGold)) {
+                    playerOrders.Sell(Goods.STORED_LEATHER_ARMOUR);
+                    soldLeatherThisTick=true;
+                }
+                continue;
+            }
             int reserve;
             if(famine)
                 reserve=(crossbowSupply || (good==GoodBows && frontierRangedComp.BowStockReserve>0)) ? 5 : 0;
@@ -2250,7 +2381,7 @@ public sealed unsafe partial class Captain
         if(Count(counts,Armoury)>0 && Count(counts,StoneBarracks)>0) {
             // Route Leather Armor buying (125g / 5) through EvaluateLeatherSupply so stranded crossbows
             // (crossbows > leather) are never left stalled at 0 leather while cash/food reserves stay respected.
-            if(hud->total_food>=leatherFood && frontierLeatherSupply.ShouldBuyLeather &&
+            if(!soldLeatherThisTick && hud->total_food>=leatherFood && frontierLeatherSupply.ShouldBuyLeather &&
                 TryBuyManufacturingLot(hud,Goods.STORED_LEATHER_ARMOUR,frontierLeatherSupply.BuyCashReserve,basePendingDebits,ref runSpentGold)) {
                 boughtLeatherThisTick=true;
             } else if(hud->total_food>=equipmentFood) {
@@ -2302,7 +2433,7 @@ public sealed unsafe partial class Captain
         // (Raw Wheat, Raw Flour, Wood for Fletchers/Poleturners, Raw Iron for Armourers/Blacksmiths,
         // and Hybrid Leather for Crossbowmen) strictly guarded by OperatingCashReserve + PendingGoldDebits.
         RunFrontierHybridTopUps(tick,hud,missingGranary,soldFood,buyWood,localTimberFlowing,
-            useWheatImport,useFlourImport,boughtLeatherThisTick,effectiveSellFloor,foodTarget,equipmentFood,
+            useWheatImport,useFlourImport,boughtLeatherThisTick || soldLeatherThisTick,effectiveSellFloor,foodTarget,equipmentFood,
             basePendingDebits,ref runSpentGold);
 
         SetFrontierTax(tick,hud,dec);
