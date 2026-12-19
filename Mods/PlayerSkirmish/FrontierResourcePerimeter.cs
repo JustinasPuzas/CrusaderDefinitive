@@ -195,8 +195,9 @@ public sealed unsafe partial class Captain
     }
 
     // Tier B graduation predicate: once the fortified outpost stands (haul gates + closed curtain +
-    // >=4 Lookouts + 1 Square with climbable stairs), its Square Tower Ballista is mounted & manned,
-    // and its towers are manned by ARCHER/ARAB_BOW/XBOWMAN, release the Tier A patrol back to main army!
+    // >=2 qualifying towers [>=1 Square + >=1 Lookout or >=2 Lookouts] with climbable stairs), any planned
+    // Square Tower Ballista is mounted & manned, and its towers are manned by ARCHER/ARAB_BOW/XBOWMAN,
+    // release the Tier A patrol back to main army!
     private bool IsTierBOutpostStandingAndManned(List<Building> buildings,List<Soldier> ours,Func<int,int,E.LogicDebugInfo> read=null)
     {
         if(resourcePerimeter==null || resourcePerimeter.Sites==null || buildings==null || ours==null) {
@@ -210,7 +211,7 @@ public sealed unsafe partial class Captain
         }
         var plannedLookouts=resourcePerimeter.Sites.Where(s=>s.Mapper==LookoutTowerMapper).ToList();
         var plannedSquares=resourcePerimeter.Sites.Where(s=>s.Mapper==SquareTowerMapper).ToList();
-        if(plannedLookouts.Count<TeamEnclosure.OutpostMinLookouts || plannedSquares.Count<TeamEnclosure.OutpostTargetSquares) {
+        if(!TeamEnclosure.MeetsOutpostTowerMinimum(plannedLookouts.Count,plannedSquares.Count)) {
             resourceOutpostManned=false;
             return false;
         }
@@ -226,12 +227,13 @@ public sealed unsafe partial class Captain
                 SupportDistance(t.X,t.Y,ps.X,ps.Y)<=4 && CastleHasStairs(t));
             if(b!=null && !standingSquares.Any(x=>x.Id==b.Id)) standingSquares.Add(b);
         }
-        if(standingLookouts.Count<TeamEnclosure.OutpostMinLookouts || standingSquares.Count<TeamEnclosure.OutpostTargetSquares) {
+        if(!TeamEnclosure.MeetsOutpostTowerMinimum(standingLookouts.Count,standingSquares.Count) ||
+            (plannedSquares.Count>0 && standingSquares.Count<1)) {
             resourceOutpostManned=false;
             return false;
         }
-        // Verify Square Tower Ballista is mounted and manned (2 engineers on/at ballista or recorded in mannedMounts).
-        bool ballistaManned=false;
+        // Verify planned Square Tower Ballista is mounted and manned (2 engineers on/at ballista or recorded in mannedMounts).
+        bool ballistaManned=plannedSquares.Count==0;
         foreach(var sq in standingSquares) {
             var mount=ours.FirstOrDefault(u=>u.Owner==seat && u.Type==MountedBallista &&
                 (reader(u.X,u.Y).structure_layer==sq.Id || SupportDistance(u.X,u.Y,sq.X+3,sq.Y+3)<=3));
@@ -340,7 +342,7 @@ public sealed unsafe partial class Captain
             var plan=PlanResourceDistrict(cluster,buildings,out info,out roads);
             if(plan==null || info==null || info.Status!=OutpostRecipeStatus.FullRecipe) {
                 sawFallback=true;
-                if(fallbackInfo==null || (info!=null && info.LookoutCount>fallbackInfo.LookoutCount))
+                if(fallbackInfo==null || (info!=null && (info.LookoutCount+info.SquareCount)>(fallbackInfo.LookoutCount+fallbackInfo.SquareCount)))
                     fallbackInfo=info;
                 continue;
             }
@@ -364,7 +366,7 @@ public sealed unsafe partial class Captain
             resourceOutpostFallback=true;
             ResourceSurveyResult(tick,fallbackInfo!=null && !String.IsNullOrEmpty(fallbackInfo.Reason)
                 ? fallbackInfo.Reason
-                : "ConstrainedFallback: <4 Lookout sites fit; retaining Tier A patrol");
+                : "ConstrainedFallback: <2 outpost tower sites fit; retaining Tier A patrol");
             return;
         }
         if(contested) {

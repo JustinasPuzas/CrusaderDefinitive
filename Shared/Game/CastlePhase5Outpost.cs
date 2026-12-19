@@ -381,7 +381,9 @@ namespace Crusader.Game
 
     public sealed partial class TeamEnclosure
     {
-        public const int OutpostMinLookouts = 4;
+        public const int OutpostMinTotalTowers = 2;
+        public const int OutpostMinLookouts = 1;
+        public const int OutpostPreferredLookouts = 4;
         public const int OutpostMaxLookouts = 5;
         public const int OutpostTargetSquares = 1;
         public const int OutpostMinTowerSpacing = 7;
@@ -390,6 +392,12 @@ namespace Crusader.Game
         public const int OutpostStoneReserveMargin = 40;
         public const int OutpostMinClusterDist = 28;
         public const int OutpostMaxClusterDist = 115;
+
+        public static bool MeetsOutpostTowerMinimum(int lookouts, int squares)
+        {
+            return (lookouts + squares >= OutpostMinTotalTowers) &&
+                ((squares >= 1 && lookouts >= 1) || lookouts >= OutpostMinTotalTowers);
+        }
 
         public sealed class OutpostBlueprintInfo
         {
@@ -438,11 +446,13 @@ namespace Crusader.Game
 
         // Phase 5 Tier B Fortified Resource Outpost Blueprint:
         //   - Haul gates (1-2) with verified interior cluster->gate & exterior gate->home haul roads.
-        //   - 1 +2 projecting Square Tower (113, artillery=true, for Tower Ballista + Engineer) facing enemy.
-        //   - 4-5 +2 projecting Lookout Towers (110, min spacing 7) around the contour.
+        //   - Prefers 1 +2 projecting Square Tower (113, artillery=true, for Tower Ballista + Engineer)
+        //     + 4-5 +2 projecting Lookout Towers (110, min spacing 7) on wide open patches.
+        //   - Qualifies on constrained mineral patches (e.g. Crater Lake, River Crossing) with >= 2 total towers
+        //     (>= 1 Square + >= 1 Lookout, or >= 2 Lookouts when Square crowds out Lookouts).
         //   - Every tower has a verified TeamEnclosure:502-520 stair (25 landing + 6t 27 stair + 3x3 ground landing)
         //     reachable from the outpost courtyard BFS.
-        //   - Returns null with info.Status == ConstrainedFallback if < 4 Lookouts or < 1 Square fit!
+        //   - Returns null with info.Status == ConstrainedFallback if < 2 qualifying towers fit!
         public static TeamEnclosure PlanResourceOutpost(Building home, List<Building> cluster, Building enemy,
             IList<Building> buildings, Func<int, int, E.LogicDebugInfo> read, IEnumerable<TeamEnclosure> existingRings,
             out OutpostBlueprintInfo info, out HashSet<int> roads, HashSet<int> extraForbid = null,
@@ -482,7 +492,9 @@ namespace Crusader.Game
                 int margin = margins[mi];
                 for (int si = 0; si < shifts.Length; si++)
                 {
-                    if (si > 0 && bestPlan != null) break;
+                    if (si > 0 && bestPlan != null &&
+                        bestInfo.SquareCount >= OutpostTargetSquares && bestInfo.LookoutCount >= OutpostPreferredLookouts)
+                        break;
                     int cx = baseCx + shifts[si][0];
                     int cy = baseCy + shifts[si][1];
                     int maxClusterR = 0;
@@ -502,10 +514,13 @@ namespace Crusader.Game
 
                     if (cand != null && candInfo.Status == OutpostRecipeStatus.FullRecipe)
                     {
+                        int candTowers = candInfo.LookoutCount + candInfo.SquareCount;
+                        int bestTowers = bestInfo == null ? 0 : (bestInfo.LookoutCount + bestInfo.SquareCount);
                         bool better = bestPlan == null ||
-                            candInfo.LookoutCount > bestInfo.LookoutCount ||
-                            (candInfo.LookoutCount == bestInfo.LookoutCount && candInfo.StoneBill < bestInfo.StoneBill) ||
-                            (candInfo.LookoutCount == bestInfo.LookoutCount && candInfo.StoneBill == bestInfo.StoneBill &&
+                            candTowers > bestTowers ||
+                            (candTowers == bestTowers && candInfo.SquareCount > bestInfo.SquareCount) ||
+                            (candTowers == bestTowers && candInfo.SquareCount == bestInfo.SquareCount && candInfo.StoneBill < bestInfo.StoneBill) ||
+                            (candTowers == bestTowers && candInfo.SquareCount == bestInfo.SquareCount && candInfo.StoneBill == bestInfo.StoneBill &&
                              CastlePlanScratch.DeterministicCompare(candInfo.WallTiles, candInfo.CenterX, candInfo.CenterY, 0,
                                  bestInfo.WallTiles, bestInfo.CenterX, bestInfo.CenterY, 0) < 0);
                         if (better)
@@ -514,7 +529,7 @@ namespace Crusader.Game
                             bestInfo = candInfo;
                             bestRoads = candRoads;
                         }
-                        if (bestInfo.LookoutCount >= OutpostMaxLookouts) break;
+                        if (bestInfo.SquareCount >= OutpostTargetSquares && bestInfo.LookoutCount >= OutpostMaxLookouts) break;
                     }
                     else if (candInfo != null && candInfo.Status == OutpostRecipeStatus.ConstrainedFallback)
                     {
@@ -525,7 +540,9 @@ namespace Crusader.Game
                         if (betterFb) bestFallback = candInfo;
                     }
                 }
-                if (bestPlan != null) break;
+                if (bestPlan != null &&
+                    bestInfo.SquareCount >= OutpostTargetSquares && bestInfo.LookoutCount >= OutpostPreferredLookouts)
+                    break;
             }
 
             if (bestPlan != null)
@@ -797,7 +814,8 @@ namespace Crusader.Game
                     builtSet.Add(Key(wx, wy));
                 }
             }
-            if (builtWall.Count < 24) return null;
+            int minWallTiles = naturalTiles >= 12 ? 16 : 24;
+            if (builtWall.Count < minWallTiles) return null;
 
             // Collect cluster building obstacle tiles so stairs/aprons never collide with mines/farms.
             var clusterObstacles = new HashSet<int>();
@@ -1060,23 +1078,40 @@ namespace Crusader.Game
                 return false;
             };
 
-            // Place 1 Square Tower (113, artillery=true) + up to 5 Lookout Towers (110, require >= 4).
+            // Prefer 1 Square Tower (113, artillery=true) + up to 5 Lookout Towers (110).
+            // On constrained shelves where a Square Tower crowds out Lookouts (leaving 1 Sq + 0 Lk),
+            // retry Lookouts-only so >= 2 Lookouts still qualify for a live Tier B outpost!
             for (int i = 0; i < OutpostTargetSquares; i++) tryAddTower(113);
             for (int i = 0; i < OutpostMaxLookouts; i++) tryAddTower(110);
 
             int lkCount = towers.Count(t => t.Mapper == 110);
             int sqCount = towers.Count(t => t.Mapper == 113);
+            if (!MeetsOutpostTowerMinimum(lkCount, sqCount) && sqCount > 0)
+            {
+                towers.Clear();
+                accessWalls.Clear();
+                stairs.Clear();
+                towerCells.Clear();
+                stairForbid.Clear();
+                stairForbid.UnionWith(gateAprons);
+                stairForbid.UnionWith(gateCutC1);
+                stairForbid.UnionWith(clusterObstacles);
+                for (int i = 0; i < OutpostMaxLookouts; i++) tryAddTower(110);
+                lkCount = towers.Count(t => t.Mapper == 110);
+                sqCount = towers.Count(t => t.Mapper == 113);
+            }
+
             info.GateCount = gates.Count;
             info.LookoutCount = lkCount;
             info.SquareCount = sqCount;
             info.VerifiedStairs = stairs.Count;
             info.NaturalBarrierTiles = naturalTiles;
 
-            if (lkCount < OutpostMinLookouts || sqCount < OutpostTargetSquares)
+            if (!MeetsOutpostTowerMinimum(lkCount, sqCount))
             {
                 info.Status = OutpostRecipeStatus.ConstrainedFallback;
                 info.Reason = "ConstrainedFallback: only " + lkCount + " lookouts and " + sqCount +
-                    " square fit (require >=" + OutpostMinLookouts + " lookouts + " + OutpostTargetSquares + " square)";
+                    " square fit (require >=" + OutpostMinTotalTowers + " towers: >=1 square + >=1 lookout or >=2 lookouts)";
                 return null;
             }
 

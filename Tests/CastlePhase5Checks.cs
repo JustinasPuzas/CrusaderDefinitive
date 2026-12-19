@@ -790,9 +790,9 @@ public sealed unsafe partial class Captain
         RequireP5(fbCap.resourcePerimeter == null && fbCap.resourceOutpostFallback && fbCap.ResourceOutpostStatus == OutpostRecipeStatus.ConstrainedFallback,
             "Canyon cluster fitting <4 Lookouts must trigger ConstrainedFallback instead of committing partial Tier B outpost");
 
-        // --- ConstrainedFallback Case B: shelf with valid contour + haul gate where 1..3 Lookouts fit (< 4!) ---
-        // Surround the cluster on N, E, S with cliffs right outside rad=15 (so the contour uses cliffs as natural barriers
-        // on 3 sides and ONLY the west built wall can carry towers, fitting 1..3 towers < 4 Lookouts!).
+        // --- ConstrainedFallback Case B: shelf with valid contour + haul gate where < 2 towers fit ---
+        // Surround the cluster on N, E, S with cliffs right outside rad=14 (so ONLY a tight west built wall
+        // exists — enough for a haul gate and at most 1 tower, failing the >= 2 total tower threshold!).
         var shelfTiles = new Dictionary<int, E.LogicDebugInfo>();
         Func<int, int, E.LogicDebugInfo> shelfRead = (x, y) => { E.LogicDebugInfo v; return shelfTiles.TryGetValue(P5Key(x, y), out v) ? v : P5Open(); };
         PaintP5Building(shelfTiles, keep, 7);
@@ -802,11 +802,11 @@ public sealed unsafe partial class Captain
         PaintP5Building(shelfTiles, sMine2, 6);
         for (int x = 250; x <= 345; x++)
         {
-            for (int y = 150; y <= 186; y++) shelfTiles[P5Key(x, y)] = P5Cliff();
-            for (int y = 213; y <= 250; y++) shelfTiles[P5Key(x, y)] = P5Cliff();
+            for (int y = 150; y <= 191; y++) shelfTiles[P5Key(x, y)] = P5Cliff();
+            for (int y = 208; y <= 250; y++) shelfTiles[P5Key(x, y)] = P5Cliff();
         }
         for (int x = 303; x <= 345; x++)
-            for (int y = 186; y <= 213; y++) shelfTiles[P5Key(x, y)] = P5Cliff();
+            for (int y = 191; y <= 208; y++) shelfTiles[P5Key(x, y)] = P5Cliff();
         var shelfBuildings = new List<Building> { keep, enemyKeep, sMine1, sMine2 };
         var shelfR1 = CreateP5BoxRing(1, keep, 178, 224, 178, 224, 224, 200, GateEastWestMapper, shelfTiles, shelfBuildings, sealedRing: true);
         TeamEnclosure.OutpostBlueprintInfo shelfInfo;
@@ -814,9 +814,10 @@ public sealed unsafe partial class Captain
         var shelfPlan = TeamEnclosure.PlanResourceOutpost(keep, new List<Building> { sMine1, sMine2 }, enemyKeep,
             shelfBuildings, shelfRead, new[] { shelfR1 }, out shelfInfo, out shelfRoads);
         RequireP5(shelfPlan == null && shelfInfo != null && shelfInfo.Status == OutpostRecipeStatus.ConstrainedFallback &&
-            shelfInfo.GateCount >= 1 && shelfInfo.LookoutCount < TeamEnclosure.OutpostMinLookouts,
-            "Shelf with haul gate fitting < 4 Lookouts must return null with ConstrainedFallback (g=" +
+            shelfInfo.GateCount >= 1 && !TeamEnclosure.MeetsOutpostTowerMinimum(shelfInfo.LookoutCount, shelfInfo.SquareCount),
+            "Shelf with haul gate fitting < 2 towers must return null with ConstrainedFallback (g=" +
             (shelfInfo == null ? -1 : shelfInfo.GateCount) + ", lk=" + (shelfInfo == null ? -1 : shelfInfo.LookoutCount) +
+            ", sq=" + (shelfInfo == null ? -1 : shelfInfo.SquareCount) +
             ", reason=" + (shelfInfo == null ? "null" : shelfInfo.Reason) + ")");
 
         // Verify Tier A activates immediately under ConstrainedFallback!

@@ -780,13 +780,14 @@ public sealed unsafe partial class Captain
         PaintKeepAndDoors82(loopTiles, lBuildings, lk1, 100);
         PaintKeepAndDoors82(loopTiles, lBuildings, lk2, 110);
         lBuildings.Add(lFoe);
-        // Exact QA repro: 2 slope tiles (0x0008) at (221,203) and (220,203) where safeR = 232 - 10 - 1 = 221!
+        // Exact QA repro: 2 slope tiles (0x0008) at (safeR,203) and (safeR-1,203) where safeR = lk2.X - Ring1AllyKeepHalo - 1!
+        int safeR = lk2.X - TeamEnclosure.Ring1AllyKeepHalo - 1;
         var slopeTile = new E.LogicDebugInfo {
             path_connection_layer = 1, path_linkage_layer = 255,
             height_layer = 8, default_height_layer = 8, logic_layer = 0x8000 | 0x0008
         };
-        loopTiles[Cell82(221, 203)] = slopeTile;
-        loopTiles[Cell82(220, 203)] = slopeTile;
+        loopTiles[Cell82(safeR, 203)] = slopeTile;
+        loopTiles[Cell82(safeR - 1, 203)] = slopeTile;
         TeamEnclosure loopPlan = null;
         Exception loopErr = null;
         var loopThread = new Thread(() => {
@@ -800,14 +801,14 @@ public sealed unsafe partial class Captain
         bool joined = loopThread.Join(1500);
         Require82(joined && loopErr == null,
             "3C: PlanRing1 with 2-tile obstacle at safeR/safeR-1 MUST terminate quickly without infinite oscillation (joined=" + joined + ")");
-        Require82(loopPlan != null && !loopPlan.Sites.Any(s => (s.X == 221 || s.X == 220) && s.Y == 203),
+        Require82(loopPlan != null && !loopPlan.Sites.Any(s => (s.X == safeR || s.X == safeR - 1) && s.Y == 203),
             "3C: PlanRing1 must trim inward past 2-tile obstacle at safeR/safeR-1 cleanly");
         int loopMaxX = loopPlan.Sites.Where(s => s.Mapper == WallMapper).Max(s => s.X);
-        Require82(loopMaxX < 220 && loopMaxX >= lk1.X + 11,
-            "3C: Trimmed East wall must clear (220,203)/(221,203) while respecting keep-core clearance (got maxX=" + loopMaxX + ")");
+        Require82(loopMaxX < safeR - 1 && loopMaxX >= lk1.X + 11,
+            "3C: Trimmed East wall must clear (safeR-1,203)/(safeR,203) while respecting keep-core clearance (got maxX=" + loopMaxX + ")");
 
         // Also verify solid slope band from safeR all the way to keep.X+10 terminates cleanly (returns null, never cuts keep!)
-        for (int sx = lk1.X + 10; sx <= 221; sx++) loopTiles[Cell82(sx, 203)] = slopeTile;
+        for (int sx = lk1.X + 10; sx <= safeR; sx++) loopTiles[Cell82(sx, 203)] = slopeTile;
         TeamEnclosure solidPlan = null;
         var solidThread = new Thread(() => {
             solidPlan = TeamEnclosure.PlanRing1(
@@ -824,52 +825,50 @@ public sealed unsafe partial class Captain
     // -------------------------------------------------------------------------
     private static void CheckBowRidgeStoneBarracksBypassCurtainAndPositiveFearPlusOne()
     {
-        // 4A: Bow Ridge StoneBarracks (mapper 87) DE 2.8.2 footprint validation + exact 5x5 terrace selection
+        // 4A: Bow Ridge StoneBarracks (mapper 87) DE 2.8.2 true 10x10 [-2..+7] footprint validation + exact terrace selection
         var tiles = new Dictionary<int, E.LogicDebugInfo>();
         Func<int, int, E.LogicDebugInfo> read = (x, y) => {
             E.LogicDebugInfo t;
             return tiles.TryGetValue(Cell82(x, y), out t) ? t : Open82(180);
         };
 
-        // Pure DE 2.8.2 rejection checks on StoneBarracksFootprintValid
+        // Pure DE 2.8.2 rejection checks on StoneBarracksFootprintValid (default [-2..+7])
         int cx = 310, cy = 310;
         Require82(CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read),
-            "4A: Flat 5x5 tile at elevation=180 must be valid for StoneBarracks");
+            "4A: Flat 10x10 [-2..+7] tile at elevation=180 must be valid for StoneBarracks");
 
-        // Rock 0x0400 inside 5x5 -> REJECT
-        tiles[Cell82(cx + 2, cy - 2)] = new E.LogicDebugInfo { path_connection_layer = 1, path_linkage_layer = 255, height_layer = 180, default_height_layer = 180, logic_layer = 0x8000 | 0x0400 };
-        Require82(!CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read), "4A: Rock (0x0400) inside 5x5 must reject StoneBarracks");
-        tiles.Remove(Cell82(cx + 2, cy - 2));
+        // Rock 0x0400 inside Q1/Q3 (+7, +7) -> REJECT
+        tiles[Cell82(cx + 7, cy + 7)] = new E.LogicDebugInfo { path_connection_layer = 1, path_linkage_layer = 255, height_layer = 180, default_height_layer = 180, logic_layer = 0x8000 | 0x0400 };
+        Require82(!CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read), "4A: Rock (0x0400) inside 10x10 Q3 (+7,+7) must reject StoneBarracks");
+        tiles.Remove(Cell82(cx + 7, cy + 7));
 
-        // Ridge border 0x10000000 inside 5x5 -> REJECT
+        // Ridge border 0x10000000 inside 10x10 -> REJECT
         tiles[Cell82(cx - 2, cy + 1)] = new E.LogicDebugInfo { path_connection_layer = 1, path_linkage_layer = 255, height_layer = 180, default_height_layer = 180, logic_layer = 0x8000 | 0x10000000 };
-        Require82(!CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read), "4A: Ridge border (0x10000000) inside 5x5 must reject StoneBarracks");
+        Require82(!CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read), "4A: Ridge border (0x10000000) inside 10x10 must reject StoneBarracks");
         tiles.Remove(Cell82(cx - 2, cy + 1));
 
-        // Shrub 0x2000 inside 5x5 -> REJECT
-        tiles[Cell82(cx, cy + 2)] = new E.LogicDebugInfo { path_connection_layer = 1, path_linkage_layer = 255, height_layer = 180, default_height_layer = 180, logic_layer = 0x8000 | 0x2000 };
-        Require82(!CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read), "4A: Shrub (0x2000) inside 5x5 must reject StoneBarracks");
-        tiles.Remove(Cell82(cx, cy + 2));
+        // Shrub 0x2000 inside Q2 (0, +5) -> REJECT
+        tiles[Cell82(cx, cy + 5)] = new E.LogicDebugInfo { path_connection_layer = 1, path_linkage_layer = 255, height_layer = 180, default_height_layer = 180, logic_layer = 0x8000 | 0x2000 };
+        Require82(!CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read), "4A: Shrub (0x2000) inside 10x10 Q2 (0,+5) must reject StoneBarracks");
+        tiles.Remove(Cell82(cx, cy + 5));
 
-        // Organism layer != 0 inside 5x5 -> REJECT
-        tiles[Cell82(cx + 1, cy)] = new E.LogicDebugInfo { path_connection_layer = 1, path_linkage_layer = 255, height_layer = 180, default_height_layer = 180, organism_layer = 7, logic_layer = 0x8000 };
-        Require82(!CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read), "4A: organism_layer!=0 inside 5x5 must reject StoneBarracks");
-        tiles.Remove(Cell82(cx + 1, cy));
+        // Organism layer != 0 inside 10x10 -> REJECT
+        tiles[Cell82(cx + 4, cy)] = new E.LogicDebugInfo { path_connection_layer = 1, path_linkage_layer = 255, height_layer = 180, default_height_layer = 180, organism_layer = 7, logic_layer = 0x8000 };
+        Require82(!CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read), "4A: organism_layer!=0 inside 10x10 must reject StoneBarracks");
+        tiles.Remove(Cell82(cx + 4, cy));
 
         // Elevation > 200 (201) -> REJECT
         tiles[Cell82(cx, cy)] = Open82(201);
         Require82(!CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read), "4A: Elevation > 200 must reject StoneBarracks");
         tiles.Remove(Cell82(cx, cy));
 
-        // Exact 5x5 [-2..+2] terrace with rock at dx=-3 -> fails roomy [-3..+2] but passes exact DE 2.8.2 [-2..+2]!
+        // Rock outside at dx=-3 -> accepted by exact DE 2.8.2 [-2..+7]!
         tiles[Cell82(cx - 3, cy)] = new E.LogicDebugInfo { path_connection_layer = 1, path_linkage_layer = 255, height_layer = 180, default_height_layer = 180, logic_layer = 0x8000 | 0x0400 };
-        Require82(!CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read, -3, 2),
-            "4A: Rock at dx=-3 must fail roomy 6x6 [-3..+2]");
-        Require82(CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read, -2, 2),
-            "4A: Exact DE 2.8.2 5x5 [-2..+2] must accept when rock is outside at dx=-3");
+        Require82(CastleServicePolicy.StoneBarracksFootprintValid(cx, cy, read),
+            "4A: Exact DE 2.8.2 10x10 [-2..+7] must accept when rock is outside at dx=-3");
 
         // End-to-end Bow Ridge terraced LayerPlacement: high ridge (>200) + rocky/ridge-border closer sites
-        // everywhere except one exact DE 2.8.2 5x5 terrace at (316, 330) (with rock at x=313 so 6x6 fails, 5x5 succeeds!).
+        // everywhere except one exact DE 2.8.2 10x10 terrace at [314..323, 328..337] (cursor (316, 330), with rock at x=313!).
         var brTiles = new Dictionary<int, E.LogicDebugInfo>();
         Func<int, int, E.LogicDebugInfo> brRead = (x, y) => {
             E.LogicDebugInfo t;
@@ -884,8 +883,8 @@ public sealed unsafe partial class Captain
         for (int x = 301; x <= 306; x++)
             for (int y = 315; y <= 333; y++)
                 brTiles[Cell82(x, y)] = Open82(208);
-        // Closer shelf [307..313, 326..333] at elevation 160, but marked with ridge border (0x10000000) / rock (0x0400)
-        // so native DE 2.8.2 refuses it (and x=313 prevents 6x6 [-3..+2] from fitting at 316,330!)
+        // Closer shelf [307..313, 326..333] at elevation 160, marked with ridge border (0x10000000) / rock (0x0400)
+        // so native DE 2.8.2 refuses it (and rock at x=313 proves exact [-2..+7] clears dx=-3!)
         for (int x = 307; x <= 313; x++)
             for (int y = 326; y <= 333; y++)
                 brTiles[Cell82(x, y)] = new E.LogicDebugInfo {
@@ -893,9 +892,9 @@ public sealed unsafe partial class Captain
                     height_layer = 160, default_height_layer = 160,
                     logic_layer = 0x8000 | (x == 313 ? 0x0400 : 0x10000000)
                 };
-        // Exact 5x5 flat terrace [314..318, 328..332] at height 160 (cursor (316, 330))
-        for (int x = 314; x <= 318; x++)
-            for (int y = 328; y <= 332; y++)
+        // Exact 10x10 flat terrace [314..323, 328..337] at height 160 (cursor (316, 330))
+        for (int x = 314; x <= 323; x++)
+            for (int y = 328; y <= 337; y++)
                 brTiles[Cell82(x, y)] = Open82(160);
 
         var brKeep = new Building { Id = 10, Owner = 1, Type = 41, X = 300, Y = 300 };
@@ -941,7 +940,7 @@ public sealed unsafe partial class Captain
         int bx = brKeep.X, by = brKeep.Y;
         bool placed = brCap.LayerPlacement(new Plan("barracks", 1, 40), brBuildings, ref bx, ref by);
         Require82(placed && bx == 316 && by == 330,
-            "4A: Bow Ridge LayerPlacement must skip elevation>200/ridge-border/rocky tiles and pick exact 5x5 terrace (316,330), got placed=" + placed + " at (" + bx + "," + by + ")");
+            "4A: Bow Ridge LayerPlacement must skip elevation>200/ridge-border/rocky tiles and pick exact 10x10 terrace (316,330), got placed=" + placed + " at (" + bx + "," + by + ")");
 
         // 4B: Bow Ridge BypassCurtain at Tries>=4 on blocked Ring 1 wall site (436,388) — never skip when nextBypass active!
         var byTiles = new Dictionary<int, E.LogicDebugInfo>();

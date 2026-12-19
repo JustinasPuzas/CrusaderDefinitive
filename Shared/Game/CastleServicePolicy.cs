@@ -10,14 +10,16 @@ public static class CastleServicePolicy {
     public const int StockpileReserveRadius = 3;
     public const int StockpileRelaxedMaxHeightDelta = 12;
     public const int StockpileRelaxedMaxPadSpread = 8;
-    // Verified DE 2.8.2 (CrusaderDE.dll 0x6a190 / 0x77e60 / 0x7b060):
-    //   - MAPPER_BARRACKS_STONE (87, STRUCT_BARRACKS_STONE=9) uses a 5x5 footprint [cx-2..cx+2, cy-2..cy+2]
-    //     with max tile elevation <= 200, max footprint spread <= 12, organism_layer == 0,
-    //     and strict rejection of slope (0x08), cliff/edge (0x01|0x04|0x10|0x20|0x80|0x0f000000|0x10000000|0x40000000),
-    //     rock (0x0400), trees/shrubs (0x1000|0x2000), moat/water/ford/marsh (0x4000|0x100000|0x200000|0x20000000).
+    // Verified DE 2.8.2 (CrusaderDE.dll 0x6a190 / 0x77e60 / 0x78aff->0x790df / 0x2d2e90[0] / 0x7b060):
+    //   - MAPPER_BARRACKS_STONE (87, STRUCT_BARRACKS_STONE=9) uses a four-quadrant 10x10 footprint
+    //     [cx-2..cx+7, cy-2..cy+7] (base 5x5 origin [cx-2..cx+2, cy-2..cy+2] + 3 quadrants offset by
+    //     (+5,0), (0,+5), (+5,+5) at default rot=0) with max tile elevation <= 200, max footprint spread <= 12,
+    //     organism_layer == 0, and strict rejection of slope (0x08), cliff/edge
+    //     (0x01|0x04|0x10|0x20|0x80|0x0f000000|0x10000000|0x40000000), rock (0x0400),
+    //     trees/shrubs (0x1000|0x2000), and moat/water/ford/marsh (0x4000|0x100000|0x200000|0x20000000).
     public const int MaxNativeServiceElevation = 200;
     public const int StoneBarracksMinOffset = -2;
-    public const int StoneBarracksMaxOffset = 2;
+    public const int StoneBarracksMaxOffset = 7;
     private const int StockpileSlopeFlag = 0x0008;
     private const int UnbuildableStockpileLogic =
         0x0001 | 0x0004 | 0x0008 | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;

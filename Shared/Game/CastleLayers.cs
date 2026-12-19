@@ -299,6 +299,12 @@ public sealed partial class TeamEnclosure {
         return GameWorld.ContainsCoordinate(footX,footY) && p1Component.Contains(Key(footX,footY));
     }
 
+    // Preferred roomy ally halo (10) tried first on open maps, relaxing to narrow keep-body + door clearance
+    // (Ring1AllyKeepHalo = 4 outside 8x8 keep = 7.5 tiles from ally keep center) on close allied pairs
+    // (<= 72 tiles, e.g. MP-Two Falls dist=44.6) so solo Ring 1 never over-trims to null.
+    internal const int PreferredRing1AllyKeepHalo = 10;
+    internal const int Ring1AllyKeepHalo = 4;
+
     // Phase 1 Minimal Ring 1 T0 Blueprint:
     //   - Locks Keep (8x8) + SP1 + contiguous Stockpile #2 (6x6) + 5 core pads with 3-tile aisles.
     //   - Minimal tight Ring 1 curtain (<= 85 stone base C1, <= 95 stone priority gates + 2 Lookouts + 1 Square + stairs).
@@ -317,7 +323,7 @@ public sealed partial class TeamEnclosure {
         MarkBox(info.CorePadTiles,keep.X,keep.Y,8,0);
 
         // Identify nearby allied/neighbor keeps (<= 72 tiles, e.g. MP-Two Falls dist=44.6) so solo Ring 1
-        // core pads, SP2, bounding outline, and gates NEVER collide with an allied teammate's keep/estate halo.
+        // core pads, SP2, bounding outline, and gates NEVER collide with an allied teammate's keep footprint.
         var nearbyAllies=new List<Building>();
         if(alliedKeeps!=null) {
             foreach(var ak in alliedKeeps)
@@ -329,15 +335,20 @@ public sealed partial class TeamEnclosure {
                     Distance(keep.X,keep.Y,b.X,b.Y)<=AlliedUnionMaxKeepDistance)
                     nearbyAllies.Add(b);
         }
+        var allyVoronoiForbid=new HashSet<int>();
         foreach(var ak in nearbyAllies) {
-            MarkBox(padForbid,ak.X,ak.Y,8,12);
-            // Also forbid placing solo Ring 1 core pads past the midpoint into the ally's Voronoi half.
+            MarkBox(padForbid,ak.X,ak.Y,8,10);
+            // Also prefer placing solo Ring 1 core pads on our own side of the midpoint with the close ally.
             int minPx=Math.Max(0,keep.X-30), maxPx=Math.Min(Width-1,keep.X+38);
             int minPy=Math.Max(0,keep.Y-30), maxPy=Math.Min(Width-1,keep.Y+38);
             for(int px=minPx;px<=maxPx;px++)for(int py=minPy;py<=maxPy;py++) {
                 int dOwn=Distance(px,py,keep.X+3,keep.Y+3);
                 int dAlly=Distance(px,py,ak.X+3,ak.Y+3);
-                if(dAlly<dOwn+4)padForbid.Add(Key(px,py));
+                if(dAlly<dOwn+4) {
+                    int k=Key(px,py);
+                    padForbid.Add(k);
+                    allyVoronoiForbid.Add(k);
+                }
             }
         }
 
@@ -357,9 +368,12 @@ public sealed partial class TeamEnclosure {
         var spForbid=new HashSet<int>();
         MarkBox(spForbid,keep.X,keep.Y,8,3);
         MarkBox(spForbid,sp1X,sp1Y,Math.Max(sp1W,sp1H),0);
-        foreach(var ak in nearbyAllies)MarkBox(spForbid,ak.X,ak.Y,8,12);
+        foreach(var ak in nearbyAllies)MarkBox(spForbid,ak.X,ak.Y,8,Ring1AllyKeepHalo+2);
+        var spForbidVoronoi=new HashSet<int>(spForbid);
+        spForbidVoronoi.UnionWith(allyVoronoiForbid);
         int sp2X,sp2Y;
-        bool hasSp2=FindContiguousStockpile2(survey,buildings,keep,sp1X,sp1Y,sp1W,sp1H,spForbid,keeps,mapSize,out sp2X,out sp2Y);
+        bool hasSp2=FindContiguousStockpile2(survey,buildings,keep,sp1X,sp1Y,sp1W,sp1H,spForbidVoronoi,keeps,mapSize,out sp2X,out sp2Y) ||
+            (allyVoronoiForbid.Count>0 && FindContiguousStockpile2(survey,buildings,keep,sp1X,sp1Y,sp1W,sp1H,spForbid,keeps,mapSize,out sp2X,out sp2Y));
         MarkBox(padForbid,sp1X,sp1Y,Math.Max(sp1W,sp1H),3);
         MarkBox(info.CorePadTiles,sp1X,sp1Y,Math.Max(sp1W,sp1H),0);
         if(hasSp2) {
@@ -389,125 +403,225 @@ public sealed partial class TeamEnclosure {
             }
         }
 
-        // Tight Ring 1 bounding box around core pads (+7 margin for 6-tile stairs + 3x3 landings),
-        // trimmed on ally-facing sides so close allied keeps (<= 72t) never overlap each other's keep/estate halo.
-        int coreMinX=keep.X,coreMaxX=keep.X+7,coreMinY=keep.Y,coreMaxY=keep.Y+7;
-        foreach(int cell in info.CorePadTiles) {
-            int cx=cell/Width,cy=cell%Width;
-            if(cx<coreMinX)coreMinX=cx; if(cx>coreMaxX)coreMaxX=cx;
-            if(cy<coreMinY)coreMinY=cy; if(cy>coreMaxY)coreMaxY=cy;
-        }
-        int padMargin=7;
-        var box=new Bounds{
-            L=Math.Max(5,coreMinX-padMargin), R=Math.Min(Width-6,coreMaxX+padMargin),
-            T=Math.Max(5,coreMinY-padMargin), B=Math.Min(Width-6,coreMaxY+padMargin)
-        };
-        const int allyBoxHalo=10;
-        Func<Bounds,bool> hitsAllyHalo=cand=>{
-            for(int ai=0;ai<nearbyAllies.Count;ai++) {
-                var ak=nearbyAllies[ai];
-                if(cand.R>=ak.X-allyBoxHalo && cand.L<=ak.X+7+allyBoxHalo &&
-                    cand.B>=ak.Y-allyBoxHalo && cand.T<=ak.Y+7+allyBoxHalo)
-                    return true;
-            }
-            return false;
-        };
-        foreach(var ak in nearbyAllies) {
-            // Trim ally-facing side(s) back clear of ak's keep+estate halo (keeping at least 4 tiles past keep/core).
-            int safeL=ak.X+7+allyBoxHalo+1, safeR=ak.X-allyBoxHalo-1;
-            int safeT=ak.Y+7+allyBoxHalo+1, safeB=ak.Y-allyBoxHalo-1;
-            int minAllowedL=Math.Min(keep.X-4,coreMinX-4);
-            int maxAllowedR=Math.Max(keep.X+11,coreMaxX+4);
-            int minAllowedT=Math.Min(keep.Y-4,coreMinY-4);
-            int maxAllowedB=Math.Max(keep.Y+11,coreMaxY+4);
-            bool overlapX=box.R>=ak.X-allyBoxHalo && box.L<=ak.X+7+allyBoxHalo;
-            bool overlapY=box.B>=ak.Y-allyBoxHalo && box.T<=ak.Y+7+allyBoxHalo;
-            if(overlapX && overlapY) {
-                if(ak.X>keep.X+7 && box.R>safeR) box.R=Math.Max(maxAllowedR,safeR);
-                else if(ak.X+7<keep.X && box.L<safeL) box.L=Math.Min(minAllowedL,safeL);
-                if(ak.Y>keep.Y+7 && box.B>safeB) box.B=Math.Max(maxAllowedB,safeB);
-                else if(ak.Y+7<keep.Y && box.T<safeT) box.T=Math.Min(minAllowedT,safeT);
-            }
-        }
-        if(mapSize>0 && mapSize<=400) {
-            box.L=Math.Max(box.L,keep.X-WallRadiusCap400);
-            box.R=Math.Min(box.R,keep.X+WallRadiusCap400);
-            box.T=Math.Max(box.T,keep.Y-WallRadiusCap400);
-            box.B=Math.Min(box.B,keep.Y+WallRadiusCap400);
-        }
-        // Clear any unbuildable non-barrier edge tile with bounded expansion (avoiding nearby ally keep halos).
-        var minBox=box;
+        // Tight Ring 1 bounding box around core pads:
+        //   Pass 0 prefers the roomy ally halo (10) with +7 margin so open 2v2 pairs stay generously separated;
+        //   Passes 1..4 relax to narrow keep+door clearance (Ring1AllyKeepHalo = 4) and tighter margins/core subsets
+        //   on cramped terrain (e.g. MP-Two Falls S1) so solo Ring 1 never over-trims to null.
         int keepMinL=Math.Max(5,keep.X-4), keepMaxR=Math.Min(Width-6,keep.X+11);
         int keepMinT=Math.Max(5,keep.Y-4), keepMaxB=Math.Min(Width-6,keep.Y+11);
-        Func<Bounds,int,bool> sideHitsAllyHalo=(cand,side)=>{
-            for(int ai=0;ai<nearbyAllies.Count;ai++) {
-                var ak=nearbyAllies[ai];
-                if(cand.R<ak.X-allyBoxHalo || cand.L>ak.X+7+allyBoxHalo ||
-                    cand.B<ak.Y-allyBoxHalo || cand.T>ak.Y+7+allyBoxHalo)continue;
-                if(side==0 && ak.X+7<keep.X && cand.L<=ak.X+7+allyBoxHalo)return true;
-                if(side==1 && ak.X>keep.X+7 && cand.R>=ak.X-allyBoxHalo)return true;
-                if(side==2 && ak.Y+7<keep.Y && cand.T<=ak.Y+7+allyBoxHalo)return true;
-                if(side==3 && ak.Y>keep.Y+7 && cand.B>=ak.Y-allyBoxHalo)return true;
-            }
-            return false;
-        };
-        bool trimL=false,trimR=false,trimT=false,trimB=false;
-        bool converged=false;
-        for(int iter=0;iter<48;iter++) {
-            if(box.L<5 || box.T<5 || box.R>=Width-5 || box.B>=Width-5 ||
-                minBox.L-box.L>12 || box.R-minBox.R>12 || minBox.T-box.T>12 || box.B-minBox.B>12 ||
-                box.R-box.L<16 || box.B-box.T<16 ||
-                box.L>keepMinL || box.R<keepMaxR || box.T>keepMinT || box.B<keepMaxB)return null;
-            if(mapSize>0 && mapSize<=400 && (!WithinWallRadiusCap(box.L,box.T,keeps,mapSize) ||
-                !WithinWallRadiusCap(box.R,box.B,keeps,mapSize)))return null;
-            bool west=box.ClearSide(survey,0,box.L),east=box.ClearSide(survey,1,box.R);
-            bool north=box.ClearSide(survey,2,box.T),south=box.ClearSide(survey,3,box.B);
-            if(west && east && north && south) {converged=true;break;}
-            var nextBox=box;
-            if(!west) {
-                if(trimL) nextBox.L=box.L+1;
-                else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=box.L-1,R=box.R,T=box.T,B=box.B},0)) {
-                    trimL=true; nextBox.L=box.L+1;
-                } else nextBox.L=box.L-1;
-            }
-            if(!east) {
-                if(trimR) nextBox.R=box.R-1;
-                else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=box.L,R=box.R+1,T=box.T,B=box.B},1)) {
-                    trimR=true; nextBox.R=box.R-1;
-                } else nextBox.R=box.R+1;
-            }
-            if(!north) {
-                if(trimT) nextBox.T=box.T+1;
-                else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=box.L,R=box.R,T=box.T-1,B=box.B},2)) {
-                    trimT=true; nextBox.T=box.T+1;
-                } else nextBox.T=box.T-1;
-            }
-            if(!south) {
-                if(trimB) nextBox.B=box.B-1;
-                else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=box.L,R=box.R,T=box.T,B=box.B+1},3)) {
-                    trimB=true; nextBox.B=box.B-1;
-                } else nextBox.B=box.B+1;
-            }
-            box=nextBox;
+
+        var tightCoreTiles=new HashSet<int>();
+        MarkBox(tightCoreTiles,keep.X,keep.Y,8,0);
+        if(Distance(sp1X+sp1W/2,sp1Y+sp1H/2,keep.X+3,keep.Y+3)<=18)
+            MarkBox(tightCoreTiles,sp1X,sp1Y,Math.Max(sp1W,sp1H),0);
+        if(hasSp2 && Distance(sp2X+3,sp2Y+3,keep.X+3,keep.Y+3)<=16)
+            MarkBox(tightCoreTiles,sp2X,sp2Y,6,0);
+        foreach(var cp in info.CorePads) {
+            if(Distance(cp.X,cp.Y,keep.X+3,keep.Y+3)<=16)
+                MarkBox(tightCoreTiles,cp.X-cp.Size/2,cp.Y-cp.Size/2,cp.Size,0);
         }
-        if(!converged)return null;
-        // Snap any side onto a nearby NaturalBarrierEx edge if it strictly reduces paid wall tiles without hitting an ally halo.
-        for(int side=0;side<4;side++) {
-            var bestBox=box; int bestCost=Cost(box,survey);
-            for(int shift=1;shift<=6;shift++) {
-                var cand=box;
-                if(side==0)cand.L-=shift; else if(side==1)cand.R+=shift; else if(side==2)cand.T-=shift; else cand.B+=shift;
-                if(cand.L<5 || cand.T<5 || cand.R>=Width-5 || cand.B>=Width-5)break;
-                if(mapSize>0 && mapSize<=400 && (!WithinWallRadiusCap(cand.L,cand.T,keeps,mapSize) ||
-                    !WithinWallRadiusCap(cand.R,cand.B,keeps,mapSize)))break;
-                if(nearbyAllies.Count>0 && hitsAllyHalo(cand))break;
-                int c=Cost(cand,survey);
-                if(c<bestCost) {bestBox=cand;bestCost=c;}
+        var minimalKeepTiles=new HashSet<int>();
+        MarkBox(minimalKeepTiles,keep.X,keep.Y,8,0);
+        if(Distance(sp1X+sp1W/2,sp1Y+sp1H/2,keep.X+3,keep.Y+3)<=18)
+            MarkBox(minimalKeepTiles,sp1X,sp1Y,Math.Max(sp1W,sp1H),0);
+
+        HashSet<int>[] passTileSets={ info.CorePadTiles, info.CorePadTiles, info.CorePadTiles, tightCoreTiles, minimalKeepTiles };
+        int[] passMargins={ 7, 7, 5, 5, 4 };
+        int[] passAllyHalos={ PreferredRing1AllyKeepHalo, Ring1AllyKeepHalo, Ring1AllyKeepHalo, Ring1AllyKeepHalo, Ring1AllyKeepHalo };
+        Bounds box=new Bounds();
+        int convergedPass=-1;
+        int convergedAllyHalo=Ring1AllyKeepHalo;
+
+        for(int pass=0;pass<passTileSets.Length;pass++) {
+            int allyBoxHalo=passAllyHalos[pass];
+            if(pass==1 && nearbyAllies.Count==0)continue; // Same margin/tiles as Pass 0 when no close allies exist.
+            Func<Bounds,bool> hitsAllyHalo=cand=>{
+                for(int ai=0;ai<nearbyAllies.Count;ai++) {
+                    var ak=nearbyAllies[ai];
+                    if(cand.R>=ak.X-allyBoxHalo && cand.L<=ak.X+7+allyBoxHalo &&
+                        cand.B>=ak.Y-allyBoxHalo && cand.T<=ak.Y+7+allyBoxHalo)
+                        return true;
+                }
+                return false;
+            };
+            Func<Bounds,int,bool> sideHitsAllyHalo=(cand,side)=>{
+                for(int ai=0;ai<nearbyAllies.Count;ai++) {
+                    var ak=nearbyAllies[ai];
+                    if(cand.R<ak.X-allyBoxHalo || cand.L>ak.X+7+allyBoxHalo ||
+                        cand.B<ak.Y-allyBoxHalo || cand.T>ak.Y+7+allyBoxHalo)continue;
+                    if(side==0 && ak.X+7<keep.X && cand.L<=ak.X+7+allyBoxHalo)return true;
+                    if(side==1 && ak.X>keep.X+7 && cand.R>=ak.X-allyBoxHalo)return true;
+                    if(side==2 && ak.Y+7<keep.Y && cand.T<=ak.Y+7+allyBoxHalo)return true;
+                    if(side==3 && ak.Y>keep.Y+7 && cand.B>=ak.Y-allyBoxHalo)return true;
+                }
+                return false;
+            };
+
+            int coreMinX=keep.X,coreMaxX=keep.X+7,coreMinY=keep.Y,coreMaxY=keep.Y+7;
+            foreach(int cell in passTileSets[pass]) {
+                int cx=cell/Width,cy=cell%Width;
+                if(cx<coreMinX)coreMinX=cx; if(cx>coreMaxX)coreMaxX=cx;
+                if(cy<coreMinY)coreMinY=cy; if(cy>coreMaxY)coreMaxY=cy;
             }
-            box=bestBox;
+            int padMargin=passMargins[pass];
+            var candBox=new Bounds{
+                L=Math.Max(5,coreMinX-padMargin), R=Math.Min(Width-6,coreMaxX+padMargin),
+                T=Math.Max(5,coreMinY-padMargin), B=Math.Min(Width-6,coreMaxY+padMargin)
+            };
+            foreach(var ak in nearbyAllies) {
+                int safeL=ak.X+7+allyBoxHalo+1, safeR=ak.X-allyBoxHalo-1;
+                int safeT=ak.Y+7+allyBoxHalo+1, safeB=ak.Y-allyBoxHalo-1;
+                int minAllowedL=Math.Min(keep.X-4,coreMinX-4);
+                int maxAllowedR=Math.Max(keep.X+11,coreMaxX+4);
+                int minAllowedT=Math.Min(keep.Y-4,coreMinY-4);
+                int maxAllowedB=Math.Max(keep.Y+11,coreMaxY+4);
+                bool overlapX=candBox.R>=ak.X-allyBoxHalo && candBox.L<=ak.X+7+allyBoxHalo;
+                bool overlapY=candBox.B>=ak.Y-allyBoxHalo && candBox.T<=ak.Y+7+allyBoxHalo;
+                if(overlapX && overlapY) {
+                    if(pass==0) {
+                        if(ak.X>keep.X+7 && candBox.R>safeR) candBox.R=Math.Max(maxAllowedR,safeR);
+                        else if(ak.X+7<keep.X && candBox.L<safeL) candBox.L=Math.Min(minAllowedL,safeL);
+                        if(ak.Y>keep.Y+7 && candBox.B>safeB) candBox.B=Math.Max(maxAllowedB,safeB);
+                        else if(ak.Y+7<keep.Y && candBox.T<safeT) candBox.T=Math.Min(minAllowedT,safeT);
+                    } else {
+                        // Relaxed passes: trim the less-pinched axis first and only trim the second if still overlapping.
+                        bool canEast=ak.X>keep.X+7 && candBox.R>safeR;
+                        bool canWest=ak.X+7<keep.X && candBox.L<safeL;
+                        bool canSouth=ak.Y>keep.Y+7 && candBox.B>safeB;
+                        bool canNorth=ak.Y+7<keep.Y && candBox.T<safeT;
+                        bool canX=canEast || canWest;
+                        bool canY=canSouth || canNorth;
+                        int costX=canEast ? candBox.R-safeR : canWest ? safeL-candBox.L : int.MaxValue;
+                        int costY=canSouth ? candBox.B-safeB : canNorth ? safeT-candBox.T : int.MaxValue;
+                        Action trimAxisX=()=>{
+                            if(canEast) candBox.R=Math.Max(maxAllowedR,safeR);
+                            else if(canWest) candBox.L=Math.Min(minAllowedL,safeL);
+                        };
+                        Action trimAxisY=()=>{
+                            if(canSouth) candBox.B=Math.Max(maxAllowedB,safeB);
+                            else if(canNorth) candBox.T=Math.Min(minAllowedT,safeT);
+                        };
+                        if(canX && (!canY || costX<=costY)) {
+                            trimAxisX();
+                            if(canY && candBox.R>=ak.X-allyBoxHalo && candBox.L<=ak.X+7+allyBoxHalo &&
+                                candBox.B>=ak.Y-allyBoxHalo && candBox.T<=ak.Y+7+allyBoxHalo)
+                                trimAxisY();
+                        } else if(canY) {
+                            trimAxisY();
+                            if(canX && candBox.R>=ak.X-allyBoxHalo && candBox.L<=ak.X+7+allyBoxHalo &&
+                                candBox.B>=ak.Y-allyBoxHalo && candBox.T<=ak.Y+7+allyBoxHalo)
+                                trimAxisX();
+                        }
+                    }
+                }
+            }
+            if(mapSize>0 && mapSize<=400) {
+                candBox.L=Math.Max(candBox.L,keep.X-WallRadiusCap400);
+                candBox.R=Math.Min(candBox.R,keep.X+WallRadiusCap400);
+                candBox.T=Math.Max(candBox.T,keep.Y-WallRadiusCap400);
+                candBox.B=Math.Min(candBox.B,keep.Y+WallRadiusCap400);
+            }
+            // Clear any unbuildable non-barrier edge tile with bounded 48-iteration latch termination
+            // while preserving keep-core clearance and ally keep-halo separation.
+            var minBox=candBox;
+            bool trimL=false,trimR=false,trimT=false,trimB=false;
+            bool converged=false;
+            for(int iter=0;iter<48;iter++) {
+                if(candBox.L<5 || candBox.T<5 || candBox.R>=Width-5 || candBox.B>=Width-5 ||
+                    minBox.L-candBox.L>12 || candBox.R-minBox.R>12 || minBox.T-candBox.T>12 || candBox.B-minBox.B>12 ||
+                    candBox.R-candBox.L<16 || candBox.B-candBox.T<16 ||
+                    candBox.L>keepMinL || candBox.R<keepMaxR || candBox.T>keepMinT || candBox.B<keepMaxB) {
+                    converged=false;
+                    break;
+                }
+                if(mapSize>0 && mapSize<=400 && (!WithinWallRadiusCap(candBox.L,candBox.T,keeps,mapSize) ||
+                    !WithinWallRadiusCap(candBox.R,candBox.B,keeps,mapSize))) {
+                    converged=false;
+                    break;
+                }
+                bool west=candBox.ClearSide(survey,0,candBox.L),east=candBox.ClearSide(survey,1,candBox.R);
+                bool north=candBox.ClearSide(survey,2,candBox.T),south=candBox.ClearSide(survey,3,candBox.B);
+                if(west && east && north && south) {converged=true;break;}
+                var nextBox=candBox;
+                if(!west) {
+                    if(trimL) nextBox.L=candBox.L+1;
+                    else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=candBox.L-1,R=candBox.R,T=candBox.T,B=candBox.B},0)) {
+                        trimL=true; nextBox.L=candBox.L+1;
+                    } else nextBox.L=candBox.L-1;
+                }
+                if(!east) {
+                    if(trimR) nextBox.R=candBox.R-1;
+                    else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=candBox.L,R=candBox.R+1,T=candBox.T,B=candBox.B},1)) {
+                        trimR=true; nextBox.R=candBox.R-1;
+                    } else nextBox.R=candBox.R+1;
+                }
+                if(!north) {
+                    if(trimT) nextBox.T=candBox.T+1;
+                    else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=candBox.L,R=candBox.R,T=candBox.T-1,B=candBox.B},2)) {
+                        trimT=true; nextBox.T=candBox.T+1;
+                    } else nextBox.T=candBox.T-1;
+                }
+                if(!south) {
+                    if(trimB) nextBox.B=candBox.B-1;
+                    else if(nearbyAllies.Count>0 && sideHitsAllyHalo(new Bounds{L=candBox.L,R=candBox.R,T=candBox.T,B=candBox.B+1},3)) {
+                        trimB=true; nextBox.B=candBox.B-1;
+                    } else nextBox.B=candBox.B+1;
+                }
+                candBox=nextBox;
+            }
+            if(!converged)continue;
+            // Snap any side onto a nearby NaturalBarrierEx edge if it strictly reduces paid wall tiles without hitting an ally halo.
+            for(int side=0;side<4;side++) {
+                var bestBox=candBox; int bestCost=Cost(candBox,survey);
+                for(int shift=1;shift<=6;shift++) {
+                    var cand=candBox;
+                    if(side==0)cand.L-=shift; else if(side==1)cand.R+=shift; else if(side==2)cand.T-=shift; else cand.B+=shift;
+                    if(cand.L<5 || cand.T<5 || cand.R>=Width-5 || cand.B>=Width-5)break;
+                    if(mapSize>0 && mapSize<=400 && (!WithinWallRadiusCap(cand.L,cand.T,keeps,mapSize) ||
+                        !WithinWallRadiusCap(cand.R,cand.B,keeps,mapSize)))break;
+                    if(nearbyAllies.Count>0 && hitsAllyHalo(cand))break;
+                    int c=Cost(cand,survey);
+                    if(c<bestCost) {bestBox=cand;bestCost=c;}
+                }
+                candBox=bestBox;
+            }
+            bool overlapsOtherKeep=false;
+            for(int bi=0;bi<buildings.Count;bi++) {
+                var k=buildings[bi];
+                if(k==null || k.Type<40 || k.Type>44 || survey.Owners.Contains(k.Owner))continue;
+                bool isCloseAlly=nearbyAllies.Any(a=>a.Owner==k.Owner);
+                if(isCloseAlly) {
+                    if(candBox.R>=k.X-3 && candBox.L<=k.X+10 && candBox.B>=k.Y-3 && candBox.T<=k.Y+10) {
+                        overlapsOtherKeep=true; break;
+                    }
+                } else if(k.X>=candBox.L-5 && k.X<=candBox.R+5 && k.Y>=candBox.T-5 && k.Y<=candBox.B+5) {
+                    overlapsOtherKeep=true; break;
+                }
+            }
+            if(overlapsOtherKeep)continue;
+            box=candBox;
+            convergedPass=pass;
+            convergedAllyHalo=allyBoxHalo;
+            break;
         }
-        if(buildings.Any(k=>k.Type>=40 && k.Type<=44 && !survey.Owners.Contains(k.Owner) &&
-            k.X>=box.L-5 && k.X<=box.R+5 && k.Y>=box.T-5 && k.Y<=box.B+5))return null;
+        if(convergedPass<0)return null;
+        if(convergedPass>=3) {
+            info.CorePads.RemoveAll(p=>p.X<box.L+3 || p.X>box.R-3 || p.Y<box.T+3 || p.Y>box.B-3);
+            if(info.ReservedStockpile2!=null &&
+                (info.ReservedStockpile2.X<box.L+3 || info.ReservedStockpile2.X>box.R-3 ||
+                 info.ReservedStockpile2.Y<box.T+3 || info.ReservedStockpile2.Y>box.B-3)) {
+                info.ReservedStockpile2=null;
+                info.Stockpile2Tiles.Clear();
+            }
+            info.CorePadTiles.Clear();
+            MarkBox(info.CorePadTiles,keep.X,keep.Y,8,0);
+            if(sp1X>=box.L+1 && sp1X+sp1W<=box.R && sp1Y>=box.T+1 && sp1Y+sp1H<=box.B)
+                MarkBox(info.CorePadTiles,sp1X,sp1Y,Math.Max(sp1W,sp1H),0);
+            if(info.ReservedStockpile2!=null)
+                info.CorePadTiles.UnionWith(info.Stockpile2Tiles);
+            foreach(var cp in info.CorePads)
+                MarkBox(info.CorePadTiles,cp.X-cp.Size/2,cp.Y-cp.Size/2,cp.Size,0);
+        }
 
         var plan=new TeamEnclosure(keeps);
         plan.boundary=box;
@@ -516,23 +630,27 @@ public sealed partial class TeamEnclosure {
         // Place 2 Ring 1 gates: enemy-facing primary gate + opposite/economy worker gate (avoiding nearby ally keep halos).
         var gateCands=new List<int>();
         var gateCandsFallback=new List<int>();
+        var gateCandsTight=new List<int>();
         foreach(int p in line) {
             int gx=p/Width,gy=p%Width;
             if(!GateSiteValid(box,survey,gx,gy,true))continue;
             int nx=gx==box.L?-1:gx==box.R?1:0,ny=gy==box.T?-1:gy==box.B?1:0;
             int px=-ny,py=nx;
-            bool hitsCore=false, hitsAlly=false;
-            for(int fwd=-5;fwd<=10 && !hitsCore;fwd++)for(int lat=-2;lat<=2;lat++) {
+            bool hitsCore=false, hitsTightKeep=false, hitsAlly=false;
+            for(int fwd=-5;fwd<=10;fwd++)for(int lat=-2;lat<=2;lat++) {
                 int ax=gx+nx*fwd+px*lat,ay=gy+ny*fwd+py*lat;
-                if(GameWorld.ContainsCoordinate(ax,ay) && info.CorePadTiles.Contains(Key(ax,ay))) {hitsCore=true;break;}
-                if(fwd>=0 && nearbyAllies.Any(ak=>ax>=ak.X-8 && ax<=ak.X+15 && ay>=ak.Y-8 && ay<=ak.Y+15)) hitsAlly=true;
+                if(GameWorld.ContainsCoordinate(ax,ay) && info.CorePadTiles.Contains(Key(ax,ay))) hitsCore=true;
+                if(fwd>=-3 && fwd<=6 && ax>=keep.X && ax<=keep.X+7 && ay>=keep.Y && ay<=keep.Y+7) hitsTightKeep=true;
+                if(fwd>=0 && nearbyAllies.Any(ak=>ax>=ak.X-convergedAllyHalo && ax<=ak.X+7+convergedAllyHalo && ay>=ak.Y-convergedAllyHalo && ay<=ak.Y+7+convergedAllyHalo)) hitsAlly=true;
             }
             if(!hitsCore) {
                 gateCandsFallback.Add(p);
                 if(!hitsAlly) gateCands.Add(p);
+            } else if(!hitsTightKeep) {
+                gateCandsTight.Add(p);
             }
         }
-        if(gateCands.Count==0) gateCands=gateCandsFallback;
+        if(gateCands.Count==0) gateCands=gateCandsFallback.Count>0 ? gateCandsFallback : gateCandsTight;
         int ecoX=keep.X-(enemy.X-keep.X),ecoY=keep.Y-(enemy.Y-keep.Y);
         int[][] gateTargets={ new[]{enemy.X,enemy.Y}, new[]{ecoX,ecoY} };
         var placedGates=new List<Site>();

@@ -827,7 +827,7 @@ public sealed unsafe partial class Captain
         Require3a(odCap.CurtainWallBlockedByUnbuiltGate(new Site { X = 412, Y = 410, Mapper = WallMapper }, odBuildings, false, eastRaiders),
             "Contested unbuilt gate must still protect its own aperture footprint (412,410)");
 
-        // --- 3B: Terraced exact-6x6 StoneBarracks fallback (Bow Ridge narrow 6-tile shelf) ---
+        // --- 3B: Terraced exact-10x10 StoneBarracks fallback (Bow Ridge narrow shelf [-2..+7]) ---
         const int RidgeH = 120, TerraceH = 90;
         var brTiles = new Dictionary<int, E.LogicDebugInfo>();
         var brBuildings = new List<Building>();
@@ -842,7 +842,7 @@ public sealed unsafe partial class Captain
         Func<int, int, E.LogicDebugInfo> brRead = (px, py) => {
             E.LogicDebugInfo v;
             if (brTiles.TryGetValue(Cell3a(px, py), out v)) return v;
-            // Inside Ring 1 [288..314, 288..314]: sloped ridge (height varies every 2 tiles -> FlatServiceFootprint(-3,2) fails!).
+            // Inside Ring 1 [288..314, 288..314]: sloped ridge (height varies every 2 tiles -> StoneBarracksFootprintValid fails!).
             if (px >= 288 && px <= 314 && py >= 288 && py <= 314) {
                 int sh = RidgeH - ((px + py) % 3) * 2;
                 return Open3a(sh);
@@ -851,10 +851,13 @@ public sealed unsafe partial class Captain
             if (px >= 301 && px <= 305 && py >= 315 && py <= 324) {
                 return Open3a(RidgeH - (py - 314) * 3);
             }
-            // Narrow exact-6x6 flat terrace at [308..313, 326..331] (cursor (311, 329) has [-3..+2] = [308..313, 326..331]!).
-            // Note: x=314 and y=332 are CLIFF so 7x7 ClearCursor(..., 3, 3) rejects (311, 329), ONLY exact 6x6 succeeds!
-            if (px >= 301 && px <= 313 && py >= 325 && py <= 333) {
-                if (px <= 307 || (py >= 326 && py <= 331)) return Open3a(TerraceH);
+            // Narrow exact-10x10 flat terrace at [309..318, 327..336] (cursor (311, 329) has [-2..+7] = [309..318, 327..336]!).
+            // Note: x=308 and y=326 are CLIFF so 7x7 ClearCursor(..., 3, 3) rejects (311, 329), ONLY exact DE 2.8.2 [-2..+7] succeeds!
+            if (px >= 301 && px <= 308 && py >= 325 && py <= 333) {
+                if (px <= 307 || py == 329) return Open3a(TerraceH);
+            }
+            if (px >= 309 && px <= 318 && py >= 327 && py <= 336) {
+                return Open3a(TerraceH);
             }
             return Cliff3a(RidgeH);
         };
@@ -865,7 +868,7 @@ public sealed unsafe partial class Captain
         var barracksPlan = new Plan("barracks", 1, 22);
         int bx = brKeep.X, by = brKeep.Y;
         Require3a(brCap.LayerPlacement(barracksPlan, brBuildings, ref bx, ref by) && bx == 311 && by == 329,
-            "Terraced StoneBarracks fallback must skip sloped inner pads and land on narrow exact-6x6 terrace (311,329), got (" + bx + "," + by + ")");
+            "Terraced StoneBarracks fallback must skip sloped inner pads and land on narrow exact-10x10 terrace (311,329), got (" + bx + "," + by + ")");
 
         // --- 3C: MP-Two Falls S1 close-ally keep-estate fallback (Hovel, Orchard, Quarry) + enemy negative control ---
         var tfTiles = new Dictionary<int, E.LogicDebugInfo>();
