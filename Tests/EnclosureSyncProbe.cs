@@ -72,7 +72,8 @@ internal static class EnclosureSyncProbe
 #if HEADLESS_LOCKSTEP
         Captain.CheckPublishedEnclosure(folder,group,foe,buildings,plan,false);
 #endif
-        Console.WriteLine("Shared blueprint, tower assignments, roads, physical closure and peer adoption checks passed.");
+        Captain.CheckPhase3UnionSync(folder);
+        Console.WriteLine("Shared blueprint, tower assignments, roads, physical closure, Phase 3 union sync and peer adoption checks passed.");
     }
 }
 
@@ -117,5 +118,145 @@ public sealed unsafe partial class Captain
 #endif
         EnclosureSyncProbe.Require(captain.shared.Export()==before && File.Exists(path+".request-2"),
             "The follower privately changed the team's bypass route.");
+    }
+
+    internal static void CheckPhase3UnionSync(string folder)
+    {
+        var keepA = new Building { Id = 11, Owner = 1, Type = 41, X = 260, Y = 260 };
+        var keepB = new Building { Id = 12, Owner = 2, Type = 41, X = 306, Y = 260 };
+        var foeC = new Building { Id = 13, Owner = 3, Type = 41, X = 540, Y = 260 };
+        var group = new List<Building> { keepA, keepB };
+        var buildings = new List<Building> { keepA, keepB, foeC };
+        var open = new E.LogicDebugInfo {
+            path_connection_layer = 1, path_linkage_layer = 255,
+            height_layer = 8, default_height_layer = 8, logic_layer = 0x8000
+        };
+        var tiles = new Dictionary<int, E.LogicDebugInfo>();
+        Action<int, int, int> paintKeep = (id, kx, ky) => {
+            for (int dx = 0; dx < 8; dx++)
+                for (int dy = 0; dy < 8; dy++)
+                    tiles[(kx + dx) * GameWorld.NativeWidth + (ky + dy)] = new E.LogicDebugInfo {
+                        structure_layer = id, path_connection_layer = 1, path_linkage_layer = 255,
+                        height_layer = 8, default_height_layer = 8, logic_layer = 0x8000
+                    };
+        };
+        paintKeep(keepA.Id, keepA.X, keepA.Y);
+        paintKeep(keepB.Id, keepB.X, keepB.Y);
+        Func<int, int, E.LogicDebugInfo> read = (x, y) => {
+            E.LogicDebugInfo t;
+            return tiles.TryGetValue(x * GameWorld.NativeWidth + y, out t) ? t : open;
+        };
+
+        var r1A = TeamEnclosure.PlanRing1(new List<Building> { keepA }, foeC, buildings, read, 800);
+        var r1B = TeamEnclosure.PlanRing1(new List<Building> { keepB }, foeC, buildings, read, 800);
+        EnclosureSyncProbe.Require(r1A != null && r1B != null, "Phase 3 sync probe failed to plan per-keep Ring 1.");
+        var scratch = new CastlePlanScratch();
+        var r2Union = TeamEnclosure.PlanAlliedUnionRing2(group, foeC, buildings, read, new[] { r1A, r1B }, scratch, 800);
+        EnclosureSyncProbe.Require(r2Union != null && r2Union.IsAlliedUnion && r2Union.HasDivider &&
+            r2Union.PlanStage == 2 && r2Union.UnionGroup == "union-1-2" && r2Union.DividerTag == "div-s2-1-2",
+            "Phase 3 sync probe expected fused Ring 2 union with stage=2, unionGroup, and dividerTag (null=" +
+            (r2Union == null) + (r2Union == null ? "" : ", stage=" + r2Union.PlanStage + ", ug=" + r2Union.UnionGroup + ", dt=" + r2Union.DividerTag) + ").");
+        var r3Union = TeamEnclosure.PlanAlliedUnionRing3(group, foeC, buildings, read, new[] { r1A, r1B }, r2Union, scratch, 800);
+        EnclosureSyncProbe.Require(r3Union != null && r3Union.IsAlliedUnion && r3Union.HasDivider &&
+            r3Union.PlanStage == 3 && r3Union.UnionGroup == "union-1-2" && r3Union.DividerTag == "div-s3-1-2",
+            "Phase 3 sync probe expected fused Ring 3 union with stage=3, unionGroup, and dividerTag.");
+
+        // 1. Verify Export/Import v3 exact round-trip including stage 1..3, unionGroup, dividerTag,
+        //    DividerSite, AssignedOwner, and missing mappers 26, 105, 114, 146, 147.
+        var roundTripR3 = TeamEnclosure.Import(r3Union.Export(), group.AsEnumerable().Reverse().ToList());
+        EnclosureSyncProbe.Require(roundTripR3.Export() == r3Union.Export(),
+            "Phase 3 union Ring 3 did not round-trip bit-for-bit through Export/Import v3.");
+        EnclosureSyncProbe.Require(roundTripR3.PlanStage == 3 && roundTripR3.UnionGroup == "union-1-2" &&
+            roundTripR3.DividerTag == "div-s3-1-2" && roundTripR3.HasDivider,
+            "Phase 3 Import v3 lost PlanStage, UnionGroup, DividerTag, or DividerSite metadata.");
+        for (int seat = 1; seat <= 2; seat++)
+            EnclosureSyncProbe.Require(
+                r3Union.WorkFor(seat, new[] { 1, 2 }).Select(s => s.X + "," + s.Y + "," + s.Mapper + "," + s.DividerSite)
+                    .SequenceEqual(roundTripR3.WorkFor(seat, new[] { 1, 2 }).Select(s => s.X + "," + s.Y + "," + s.Mapper + "," + s.DividerSite)),
+                "Phase 3 WorkFor diverged across Import v3 for seat " + seat);
+
+        // Verify all newly allowed mappers {26, 105, 114, 146, 147} round-trip cleanly
+        var mapperProbe = TeamEnclosure.Import(r2Union.Export(), group);
+        mapperProbe.Sites.Add(new TeamEnclosure.Site { X = keepA.X + 18, Y = keepA.Y, Mapper = 26 });
+        mapperProbe.Sites.Add(new TeamEnclosure.Site { X = keepA.X + 19, Y = keepA.Y, Mapper = 105 });
+        mapperProbe.Sites.Add(new TeamEnclosure.Site { X = keepA.X + 20, Y = keepA.Y, Mapper = 114 });
+        mapperProbe.Sites.Add(new TeamEnclosure.Site { X = keepA.X + 21, Y = keepA.Y, Mapper = 146, DividerSite = true, AssignedOwner = 1 });
+        mapperProbe.Sites.Add(new TeamEnclosure.Site { X = keepA.X + 22, Y = keepA.Y, Mapper = 147, DividerSite = true, AssignedOwner = 2 });
+        var mapperRt = TeamEnclosure.Import(mapperProbe.Export(), group);
+        foreach (int m in new[] { 26, 105, 114, 146, 147 })
+            EnclosureSyncProbe.Require(mapperRt.Sites.Any(s => s.Mapper == m), "Import v3 lost allowed mapper " + m);
+
+        // 2. Verify FrontierWallPath + PublishFrontierWall + SyncFrontierWalls across stages 1 -> 2 -> 3
+        var architect = new Captain(1, "Observer", false, new[] { 3 }, new[] { 2 });
+        architect.frontierName = "The Salt Widow";
+        architect.frontierBuilders = new[] { 1, 2 };
+        architect.sharedDistance = TeamEnclosure.AlliedUnionMaxKeepDistance;
+        architect.home = keepA;
+        architect.councilFile = Path.Combine(folder, "p3-union-team");
+
+        var follower = new Captain(2, "Observer", false, new[] { 3 }, new[] { 1 });
+        follower.frontierName = "The Copper Rider";
+        follower.frontierBuilders = new[] { 1, 2 };
+        follower.sharedDistance = TeamEnclosure.AlliedUnionMaxKeepDistance;
+        follower.home = keepB;
+        follower.councilFile = architect.councilFile;
+        follower.shared = r1B;
+        follower.ringStage = 1;
+        follower.curtain = follower.CurtainWork().Select(LocalSite).ToList();
+
+        string canonicalPath = architect.FrontierWallPath(group);
+        string stage2Path = architect.FrontierWallPath(group, 2, r2Union.UnionGroup, r2Union.DividerTag);
+        string stage3Path = architect.FrontierWallPath(group, 3, r3Union.UnionGroup, r3Union.DividerTag);
+        EnclosureSyncProbe.Require(stage2Path.Contains(".s2.union-1-2.div-s2-1-2") && stage3Path.Contains(".s3.union-1-2.div-s3-1-2"),
+            "FrontierWallPath must encode stage, unionGroup, and dividerTag deterministically.");
+
+        // Stage 2 publish & follower adoption
+        architect.wallPlanPath = canonicalPath;
+        architect.wallPlanStage = 2;
+        architect.shared = r2Union;
+        architect.PublishFrontierWall();
+#if HEADLESS_LOCKSTEP
+        follower.SyncFrontierWalls(2400, buildings);
+        EnclosureSyncProbe.Require(follower.ringStage == 1, "Lockstep stage 2 union leaked before frame barrier.");
+        architect.FlushFrontierWalls(2401);
+        follower.SyncFrontierWalls(2460, buildings);
+#else
+        follower.SyncFrontierWalls(2400, buildings);
+#endif
+        EnclosureSyncProbe.Require(File.Exists(stage2Path), "PublishFrontierWall did not mirror stage-2 union path.");
+        EnclosureSyncProbe.Require(follower.ringStage == 2 && follower.previousPerimeters.Count == 1 &&
+            follower.wallUnionGroup == "union-1-2" && follower.wallDividerTag == "div-s2-1-2" &&
+            follower.shared.Export() == r2Union.Export(),
+            "Follower failed to adopt Stage 2 allied union with unionGroup/dividerTag.");
+
+        // Stage 3 publish & follower adoption
+        architect.wallPlanStage = 3;
+        architect.shared = r3Union;
+        architect.PublishFrontierWall();
+#if HEADLESS_LOCKSTEP
+        follower.SyncFrontierWalls(3600, buildings);
+        EnclosureSyncProbe.Require(follower.ringStage == 2, "Lockstep stage 3 union leaked before frame barrier.");
+        architect.FlushFrontierWalls(3601);
+        follower.SyncFrontierWalls(3660, buildings);
+#else
+        follower.SyncFrontierWalls(3600, buildings);
+#endif
+        EnclosureSyncProbe.Require(File.Exists(stage3Path), "PublishFrontierWall did not mirror stage-3 union path.");
+        EnclosureSyncProbe.Require(follower.ringStage == 3 && follower.previousPerimeters.Count == 2 &&
+            follower.wallUnionGroup == "union-1-2" && follower.wallDividerTag == "div-s3-1-2" &&
+            follower.shared.Export() == r3Union.Export(),
+            "Follower failed to adopt Stage 3 allied union with unionGroup/dividerTag.");
+
+        // Tampered unionGroup in envelope MUST be rejected cleanly!
+        string badPath = Path.Combine(folder, "p3-tampered-union");
+        Publish(badPath, "3\n" + Guid.NewGuid().ToString("N") + "\nunion-1-4\ndiv-s3-1-2\n" + r3Union.Export());
+        bool rejected = false;
+        try
+        {
+            int st; string rev, ug, dt; TeamEnclosure badPlan;
+            follower.ReadFrontierWall(badPath, group, out st, out rev, out ug, out dt, out badPlan);
+        }
+        catch (InvalidDataException) { rejected = true; }
+        EnclosureSyncProbe.Require(rejected, "ReadFrontierWall failed to reject mismatched unionGroup.");
     }
 }

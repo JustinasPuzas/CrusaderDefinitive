@@ -66,9 +66,9 @@ public sealed unsafe partial class Captain
         // Never dig inside the castle interior or over planned single-owner belt masonry (C1-C3/CRENAL=26/Towers),
         // and allow zero-gap flush moats in each ring's exterior flush belt!
         if(InnerLayer!=null && InnerLayer.ContainsInterior(x,y,0))return false;
-        if(shared!=null && (shared.IsWallBeltMasonry(x,y) || (shared.Reserved(x,y) && !shared.IsFlushMoatBelt(x,y))))return false;
+        if(shared!=null && (shared.IsWallBeltMasonry(x,y) || shared.IsDividerExclusion(x,y) || (shared.Reserved(x,y) && !shared.IsFlushMoatBelt(x,y))))return false;
         if(reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
-        if(previousPerimeters!=null && previousPerimeters.Any(p=>p.IsWallBeltMasonry(x,y) || (p.Reserved(x,y) && !p.IsFlushMoatBelt(x,y))))return false;
+        if(previousPerimeters!=null && previousPerimeters.Any(p=>p.IsWallBeltMasonry(x,y) || p.IsDividerExclusion(x,y) || (p.Reserved(x,y) && !p.IsFlushMoatBelt(x,y))))return false;
         foreach(var site in masonry) {
             if(CastleTowerMapper(site.Mapper)) {
                 // Zero-gap flush moat: only exclude the tower's actual masonry footprint.
@@ -76,7 +76,9 @@ public sealed unsafe partial class Captain
                 continue;
             }
             if(IsStoneGateMapper(site.Mapper)) {
-                if(SupportDistance(x,y,site.X,site.Y)<=5)return false;
+                int guard=GateFootprintHalf(site.Mapper)+3;
+                if(SupportDistance(x,y,site.X,site.Y)<=guard)return false;
+                if(site.DividerSite)continue;
                 int dx=site.X-home.X,dy=site.Y-home.Y,span=Math.Max(1,Math.Max(Math.Abs(dx),Math.Abs(dy)));
                 if(MoatLane(x,y,home.X,home.Y,site.X+dx*28/span,site.Y+dy*28/span,5))return false;
                 continue;

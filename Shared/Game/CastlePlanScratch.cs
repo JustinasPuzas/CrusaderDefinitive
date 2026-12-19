@@ -44,6 +44,8 @@ namespace Crusader.Game
         public const byte RoleGateCorridor = 8;
         public const byte RoleStair = 9;
         public const byte RolePad = 10;
+        public const byte RoleDividerWall = 11;
+        public const byte RoleDividerGate = 12;
 
         // 28-tile 4-connected perimeter cycle around a 6x6 overflow pad (dx, dy offsets from top-left)
         private static readonly sbyte[] Ring28Dx = {
@@ -79,6 +81,7 @@ namespace Crusader.Game
         public readonly byte[] FreeGrid = new byte[MaxTiles];
         public readonly byte[] ClearMask = new byte[MaxTiles];
         public readonly byte[] WorkMask = new byte[MaxTiles];
+        public readonly byte[] DividerSideAMask = new byte[MaxTiles];
 
         // Epoch-stamped BFS/path buffers (zero-alloc across unlimited calls)
         public readonly int[] BfsQueue = new int[MaxTiles];
@@ -123,7 +126,7 @@ namespace Crusader.Game
         {
             get
             {
-                long tileBytes = (long)MaxTiles * (2L + 12L + 3L * 4L);
+                long tileBytes = (long)MaxTiles * (2L + 13L + 3L * 4L);
                 long dinicBytes = (long)MaxNodes * (7L * 4L + 1L) + (long)MaxEdges * (3L * 4L);
                 long sectorBytes = (long)MaxSectors * (1L + 4L + 4L);
                 long outBytes = ((long)MaxContour + MaxPath + 2L * MaxOverflowPads + 2L * MaxRejectedChokes) * 4L;
@@ -178,6 +181,7 @@ namespace Crusader.Game
             Array.Clear(FreeGrid, 0, tiles);
             Array.Clear(ClearMask, 0, tiles);
             Array.Clear(WorkMask, 0, tiles);
+            Array.Clear(DividerSideAMask, 0, tiles);
         }
 
         public void ResetGraph(int nodeCount)
@@ -426,6 +430,212 @@ namespace Crusader.Game
             for (int i = 0; i < tiles; i++)
                 if (srcMask[i] != 0) outMask[i] = 1;
             return flow;
+        }
+
+        // Zero-allocation 2x2 internal divider s-t min-cut strictly inside unionInterior:
+        //   S = coreA (R1_A U R1_A_belt), T = coreB (R1_B U R1_B_belt), outside unionInterior = capacity 0.
+        //   Grid: bw = (w + 1)/2 <= 140, bh = (h + 1)/2 <= 140 -> n + 2 <= 19,602 == MaxNodes.
+        //   Seam cost inside unionInterior: oc * 20 + unb * 35 + |dA - dB| / 4 (0 on barriers/outside).
+        //   Extracts exact 4-connected separator boundary tiles into ContourBuf[0..dividerCount-1].
+        public int SolveInternalDivider(int w, int h, int x0, int y0,
+            byte[] unionInterior, byte[] coreA, byte[] coreB,
+            int kaX, int kaY, int kbX, int kbY,
+            byte[] outSideA, out int dividerCount)
+        {
+            const int blockSize = 2;
+            int bw = (w + blockSize - 1) / blockSize;
+            int bh = (h + blockSize - 1) / blockSize;
+            int n = bw * bh;
+            int s = n, t = n + 1;
+            const int INF = 10000000;
+            ResetGraph(n + 2);
+
+            int keepDist = Math.Max(Math.Abs(kaX - kbX), Math.Abs(kaY - kbY));
+            int freeHalfBand = Math.Max(4, Math.Min(20, keepDist / 2));
+
+            for (int by = 0; by < bh; by++)
+            {
+                int ly0 = by * blockSize;
+                int ly1 = ly0 + blockSize < h ? ly0 + blockSize : h;
+                for (int bx = 0; bx < bw; bx++)
+                {
+                    int lx0 = bx * blockSize;
+                    int lx1 = lx0 + blockSize < w ? lx0 + blockSize : w;
+                    int cid = by * bw + bx;
+                    bool inA = false, inB = false, onUnionEdge = false;
+                    for (int ly = ly0; ly < ly1; ly++)
+                    {
+                        int ro = ly * w;
+                        for (int lx = lx0; lx < lx1; lx++)
+                        {
+                            int idx = ro + lx;
+                            if (coreA[idx] != 0) inA = true;
+                            if (coreB[idx] != 0) inB = true;
+                            if (!onUnionEdge && unionInterior[idx] != 0 &&
+                                (lx == 0 || lx == w - 1 || ly == 0 || ly == h - 1 ||
+                                 unionInterior[idx - 1] == 0 || unionInterior[idx + 1] == 0 ||
+                                 unionInterior[idx - w] == 0 || unionInterior[idx + w] == 0))
+                                onUnionEdge = true;
+                        }
+                    }
+                    if (inA && inB)
+                    {
+                        int cx = x0 + ((lx0 + lx1) >> 1);
+                        int cy = y0 + ((ly0 + ly1) >> 1);
+                        int dA = Math.Max(Math.Abs(cx - kaX), Math.Abs(cy - kaY));
+                        int dB = Math.Max(Math.Abs(cx - kbX), Math.Abs(cy - kbY));
+                        if (dA <= dB) AddEdge(s, cid, INF, 0);
+                        else AddEdge(cid, t, INF, 0);
+                    }
+                    else if (inA) AddEdge(s, cid, INF, 0);
+                    else if (inB) AddEdge(cid, t, INF, 0);
+                    else if (onUnionEdge)
+                    {
+                        // Anchor far-A / far-B outer edges of Union_Interior so the 2x2 min-cut
+                        // always forms a true bisecting chord (never a degenerate loop around coreA/B)
+                        // while keeping the central |dA - dB| <= freeHalfBand band free to snap to terrain!
+                        int cx = x0 + ((lx0 + lx1) >> 1);
+                        int cy = y0 + ((ly0 + ly1) >> 1);
+                        int dA = Math.Max(Math.Abs(cx - kaX), Math.Abs(cy - kaY));
+                        int dB = Math.Max(Math.Abs(cx - kbX), Math.Abs(cy - kbY));
+                        if (dA + freeHalfBand < dB) AddEdge(s, cid, INF, 0);
+                        else if (dB + freeHalfBand < dA) AddEdge(cid, t, INF, 0);
+                    }
+                }
+            }
+
+            for (int by = 0; by < bh; by++)
+            {
+                int ly0 = by * blockSize;
+                int ly1 = ly0 + blockSize < h ? ly0 + blockSize : h;
+                for (int bx = 0; bx < bw; bx++)
+                {
+                    int lx0 = bx * blockSize;
+                    int lx1 = lx0 + blockSize < w ? lx0 + blockSize : w;
+                    int u = by * bw + bx;
+                    int cx = x0 + ((lx0 + lx1) >> 1);
+                    int cy = y0 + ((ly0 + ly1) >> 1);
+                    int dA = Math.Max(Math.Abs(cx - kaX), Math.Abs(cy - kaY));
+                    int dB = Math.Max(Math.Abs(cx - kbX), Math.Abs(cy - kbY));
+                    int bias = Math.Abs(dA - dB) >> 2;
+
+                    if (bx + 1 < bw && lx1 < w)
+                    {
+                        int oc = 0, unb = 0;
+                        for (int ly = ly0; ly < ly1; ly++)
+                        {
+                            int il = ly * w + (lx1 - 1), ir = ly * w + lx1;
+                            if (unionInterior[il] != 0 && unionInterior[ir] != 0 &&
+                                (TerrainFlags[il] & FlagBarrier) == 0 && (TerrainFlags[ir] & FlagBarrier) == 0)
+                            {
+                                oc++;
+                                if (((TerrainFlags[il] | TerrainFlags[ir]) & FlagUnbuildWalk) != 0) unb++;
+                            }
+                        }
+                        if (oc > 0)
+                        {
+                            int cap = oc * 20 + unb * 35 + bias;
+                            AddEdge(u, u + 1, cap, cap);
+                        }
+                    }
+                    if (by + 1 < bh && ly1 < h)
+                    {
+                        int oc = 0, unb = 0;
+                        for (int lx = lx0; lx < lx1; lx++)
+                        {
+                            int it = (ly1 - 1) * w + lx, ib = ly1 * w + lx;
+                            if (unionInterior[it] != 0 && unionInterior[ib] != 0 &&
+                                (TerrainFlags[it] & FlagBarrier) == 0 && (TerrainFlags[ib] & FlagBarrier) == 0)
+                            {
+                                oc++;
+                                if (((TerrainFlags[it] | TerrainFlags[ib]) & FlagUnbuildWalk) != 0) unb++;
+                            }
+                        }
+                        if (oc > 0)
+                        {
+                            int cap = oc * 20 + unb * 35 + bias;
+                            AddEdge(u, u + bw, cap, cap);
+                        }
+                    }
+                }
+            }
+
+            int flow = RunDinic(n + 2, s, t);
+            ExtractReach(n + 2, s);
+            int tiles = w * h;
+            Array.Clear(outSideA, 0, tiles);
+            for (int by = 0; by < bh; by++)
+            {
+                int ly0 = by * blockSize;
+                int ly1 = ly0 + blockSize < h ? ly0 + blockSize : h;
+                for (int bx = 0; bx < bw; bx++)
+                {
+                    if (Reach[by * bw + bx] == 0) continue;
+                    int lx0 = bx * blockSize;
+                    int lx1 = lx0 + blockSize < w ? lx0 + blockSize : w;
+                    for (int ly = ly0; ly < ly1; ly++)
+                    {
+                        int ro = ly * w;
+                        for (int lx = lx0; lx < lx1; lx++)
+                        {
+                            int idx = ro + lx;
+                            if (unionInterior[idx] != 0) outSideA[idx] = 1;
+                        }
+                    }
+                }
+            }
+
+            dividerCount = 0;
+            for (int ly = 1; ly < h - 1; ly++)
+            {
+                int ro = ly * w;
+                for (int lx = 1; lx < w - 1; lx++)
+                {
+                    int i = ro + lx;
+                    if (outSideA[i] == 0) continue;
+                    if ((unionInterior[i - 1] != 0 && outSideA[i - 1] == 0 && (TerrainFlags[i - 1] & FlagBarrier) == 0) ||
+                        (unionInterior[i + 1] != 0 && outSideA[i + 1] == 0 && (TerrainFlags[i + 1] & FlagBarrier) == 0) ||
+                        (unionInterior[i - w] != 0 && outSideA[i - w] == 0 && (TerrainFlags[i - w] & FlagBarrier) == 0) ||
+                        (unionInterior[i + w] != 0 && outSideA[i + w] == 0 && (TerrainFlags[i + w] & FlagBarrier) == 0))
+                    {
+                        if (dividerCount < MaxContour) ContourBuf[dividerCount++] = i;
+                    }
+                }
+            }
+            return flow;
+        }
+
+        // Strict 1-tile 4-connected BFS checking whether seedA can reach seedB without crossing closedSolids or barriers.
+        // Returns true iff isolated (0 leaks from A to B). Zero heap allocations.
+        public bool VerifyClosedDividerIsolated(int w, int h, int seedA, int seedB, byte[] closedSolids)
+        {
+            int tiles = w * h;
+            if (seedA < 0 || seedA >= tiles || seedB < 0 || seedB >= tiles) return true;
+            if (seedA == seedB) return false;
+            int ep = NextEpoch();
+            int qh = 0, qt = 0;
+            BfsMark[seedA] = ep;
+            BfsQueue[qt++] = seedA;
+            while (qh < qt)
+            {
+                int u = BfsQueue[qh++];
+                if (u == seedB) return false;
+                int lx = u % w, ly = u / w;
+                for (int dir = 0; dir < 4; dir++)
+                {
+                    int ni = dir == 0 ? (lx > 0 ? u - 1 : -1) :
+                        dir == 1 ? (lx < w - 1 ? u + 1 : -1) :
+                        dir == 2 ? (ly > 0 ? u - w : -1) :
+                        (ly < h - 1 ? u + w : -1);
+                    if (ni < 0 || BfsMark[ni] == ep) continue;
+                    if ((TerrainFlags[ni] & FlagBarrier) != 0) continue;
+                    if (closedSolids != null && closedSolids[ni] != 0) continue;
+                    BfsMark[ni] = ep;
+                    if (ni == seedB) return false;
+                    BfsQueue[qt++] = ni;
+                }
+            }
+            return true;
         }
 
         // Keep single 4-connected component containing keep seeds, then iteratively trim 1-neighbor spurs

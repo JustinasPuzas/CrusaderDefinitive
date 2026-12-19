@@ -111,14 +111,14 @@ public sealed unsafe partial class Captain
     private bool TowerScreenClear(int x,int y,Building tower,List<Building> sites)
     {
         if(!GameWorld.ContainsCoordinate(x,y) || FrontierMoatGroundReserved(x,y) || FrontierResourceReserved(x,y) ||
-            reservedOuter!=null && reservedOuter.Reserved(x,y) || previousPerimeters.Any(p=>p.Reserved(x,y)) ||
-            (shared!=null && shared.IsFlushMoatBelt(x,y)) || previousPerimeters.Any(p=>p.IsFlushMoatBelt(x,y)))return false;
+            reservedOuter!=null && reservedOuter.Reserved(x,y) || previousPerimeters.Any(p=>p.Reserved(x,y) || p.IsDividerExclusion(x,y)) ||
+            (shared!=null && (shared.IsFlushMoatBelt(x,y) || shared.IsDividerExclusion(x,y))) || previousPerimeters.Any(p=>p.IsFlushMoatBelt(x,y)))return false;
         var tile=castleTerrain(x,y);
         if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || StandingWall(tile) ||
             (tile.logic_layer&(MoatFlag|PlannedMoatFlag|0x100000|0x200000|0x80|1))!=0 ||
             tile.town_oasis>0 || tile.town_iron>0 || tile.town_stone_value>0)return false;
         foreach(var post in MoatMasonry()) {
-            if(IsStoneGateMapper(post.Mapper) && NearGateRoad(x,y,post.X,post.Y,post.Mapper==GateEastWestMapper))return false;
+            if(IsStoneGateMapper(post.Mapper) && NearGateRoad(x,y,post.X,post.Y,IsEastWestGateMapper(post.Mapper)))return false;
             if(post.Mapper==StairMapper && MoatLane(x,y,post.X,post.Y,post.EndX,post.EndY,2))return false;
         }
         foreach(var site in sites.Where(b=>b.Owner==seat || alliedLords.Contains(b.Owner))) {
@@ -221,7 +221,7 @@ public sealed unsafe partial class Captain
     private bool WallBeltCourseClear(int x,int y,List<Building> sites,TeamEnclosure ownerRing,byte expectedRole)
     {
         if(!GameWorld.ContainsCoordinate(x,y) || FrontierMoatGroundReserved(x,y) || FrontierResourceReserved(x,y))return false;
-        if(ownerRing==null || ownerRing.WallBeltRoleAt(x,y)!=expectedRole)return false;
+        if(ownerRing==null || ownerRing.WallBeltRoleAt(x,y)!=expectedRole || ownerRing.IsDividerExclusion(x,y))return false;
         int w=GameWorld.NativeWidth;
         if(InnerLayer!=null && InnerLayer.Ring1Info!=null &&
             (InnerLayer.Ring1Info.CorePadTiles.Contains(x*w+y) || InnerLayer.Ring1Info.Stockpile2Tiles.Contains(x*w+y)))return false;
@@ -244,6 +244,7 @@ public sealed unsafe partial class Captain
     private bool CrenelCourseClear(int x,int y,List<Building> sites,TeamEnclosure ownerRing)
     {
         if(!GameWorld.ContainsCoordinate(x,y) || FrontierMoatGroundReserved(x,y) || FrontierResourceReserved(x,y))return false;
+        if(ownerRing!=null && ownerRing.IsDividerExclusion(x,y))return false;
         if(ownerRing!=null && ownerRing.HasPlannedWallBelt) {
             if(ownerRing.WallBeltRoleAt(x,y)!=CastlePlanScratch.RoleCrenel)return false;
             bool hasPlannedC3=false,hasBuiltC3=false;
@@ -313,7 +314,9 @@ public sealed unsafe partial class Captain
     private bool WallCourseClear(int x,int y,List<Building> sites)
     {
         if(!GameWorld.ContainsCoordinate(x,y) || FrontierMoatGroundReserved(x,y) ||
-            FrontierResourceReserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y))return false;
+            FrontierResourceReserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y) ||
+            shared!=null && shared.IsDividerExclusion(x,y) ||
+            previousPerimeters!=null && previousPerimeters.Any(p=>p.IsDividerExclusion(x,y)))return false;
         if(InnerLayer!=null && InnerLayer.Ring1Info!=null &&
             (InnerLayer.Ring1Info.CorePadTiles.Contains(x*GameWorld.NativeWidth+y) ||
              InnerLayer.Ring1Info.Stockpile2Tiles.Contains(x*GameWorld.NativeWidth+y)))return false;
@@ -325,7 +328,7 @@ public sealed unsafe partial class Captain
         // approaches and stair landings, including work assigned to a teammate.
         IEnumerable<Site> plan=(shared==null ? (IEnumerable<Site>)curtain : shared.Sites.Select(LocalSite)).Concat(previousPerimeters.SelectMany(p=>p.Sites).Select(LocalSite));
         foreach(var post in plan.Concat(frontierEarlyPost ?? Enumerable.Empty<Site>())) {
-            if(IsStoneGateMapper(post.Mapper) && NearGateRoad(x,y,post.X,post.Y,post.Mapper==GateEastWestMapper))return false;
+            if(IsStoneGateMapper(post.Mapper) && NearGateRoad(x,y,post.X,post.Y,IsEastWestGateMapper(post.Mapper)))return false;
             if(post.Mapper==StairMapper && x>=Math.Min(post.X,post.EndX)-2 && x<=Math.Max(post.X,post.EndX)+2 &&
                 y>=Math.Min(post.Y,post.EndY)-2 && y<=Math.Max(post.Y,post.EndY)+2)return false;
             if(CastleTowerMapper(post.Mapper) && SupportDistance(x,y,post.X,post.Y)<=4)return false;
@@ -434,7 +437,7 @@ public sealed unsafe partial class Captain
         var inwardRings=allRings.Where(r=>!r.HasPlannedWallBelt).ToList();
         var line=inwardRings.SelectMany(p=>p.Sites).Select(LocalSite)
             .Concat(shared!=null && !shared.HasPlannedWallBelt ? curtain : Enumerable.Empty<Site>())
-            .Where(p=>p.Mapper==WallMapper && !p.TowerAccess)
+            .Where(p=>p.Mapper==WallMapper && !p.TowerAccess && !p.DividerSite)
             .GroupBy(p=>p.X*w+p.Y).Select(g=>g.First()).ToList();
         foreach(var p in line)p.Confirmed=OwnWall(castleTerrain(p.X,p.Y),seat);
         if(line.Count==0 || line.Count(p=>p.Confirmed)*4<line.Count*3)return false;
