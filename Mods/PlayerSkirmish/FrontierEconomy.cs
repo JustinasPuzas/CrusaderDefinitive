@@ -95,9 +95,10 @@ public sealed unsafe partial class Captain
     private WeaponOrderDecision lastWeaponOrder;
     private FearPostureDecision frontierFearDecision;
     private FearPosture frontierActiveFearTarget;
-    private int nextFearActionTick, lastFearPostureSwitchClock;
+    private int nextFearActionTick, lastFearPostureSwitchClock, lastWartimeCombatSurgeExitClock;
     private int lastBadFearDemolishClock, lastGoodFearDemolishClock, frontierFearSpendGold;
-    private bool hasFearSwitchClock, hasBadFearDemolishClock, hasGoodFearDemolishClock;
+    private bool hasFearSwitchClock, hasWartimeCombatSurgeExitClock, lastFearSwitchWasForcedBoomExit;
+    private bool hasBadFearDemolishClock, hasGoodFearDemolishClock, lastGoodFearDemolishWasWartime;
     private Dictionary<uint, int> pendingFearDeletes;
     private Dictionary<uint, int> fearDeleteAttempts;
     private HashSet<uint> unDeletableFearStructures;
@@ -1272,6 +1273,25 @@ public sealed unsafe partial class Captain
         return CastleServicePolicy.StoneReserve(hasBarracks)+60+marketRequest;
     }
 
+    private bool HasFundedUnbuiltCurtainBlockingTower(E.PlayStateReturnData* hud,List<Building> own)
+    {
+        if(curtain==null || hud==null || own==null)return false;
+        bool hasBarracks=own.Any(b=>b.Type==StoneBarracks);
+        bool hasArmoury=own.Any(b=>b.Type==Armoury);
+        int reserve=CastleServicePolicy.StoneReserve(hasBarracks);
+        for(int i=0;i<curtain.Count;i++) {
+            var s=curtain[i];
+            if(!CastleTowerMapper(s.Mapper) || s.Confirmed || s.Tries>=6)continue;
+            if(!IsCurtainBlockingTower(s) || IsTowerStanding(s,own))continue;
+            bool basic=IsBasicLookoutDefenseSite(s,own);
+            bool funded=CastleServicePolicy.OptionalDefenseFunded(hasBarracks,hasArmoury,hud->gold,hud->total_food,basic) ||
+                (hasBarracks && hasArmoury && hud->gold>=200 && hud->total_food>=20);
+            if(funded && hud->resources[GoodStone]<CurtainSiteStoneCost(s.Mapper)+reserve)
+                return true;
+        }
+        return false;
+    }
+
     private bool TradeFrontierStone(int tick,E.PlayStateReturnData* hud)
     {
         if(frontierName==null || Count(counts,Market)==0 || tick<nextStoneTrade)return false;
@@ -1346,13 +1366,17 @@ public sealed unsafe partial class Captain
             StockpileBlockedForStoneBuy(hud,buyBatch) ||
             !breachStoneEmergency && postPaid && !firstRingRescue && stone>=15 && hud->gold<1500)return false;
         bool preQuarryCapActive=peaceActive && firstRingNeedsSeal && quarrySupplyViable && !quarryStoneDelivered;
-        if(preQuarryCapActive && preQuarryFirstRingStoneBought+buyBatch>PreQuarryFirstRingStoneCap)return false;
+        bool fundingBlockingTower=!enclosed && HasFundedUnbuiltCurtainBlockingTower(hud,lastSurveyOwn);
+        if(preQuarryCapActive && !(peacePhase==PeaceMacroPhase.P1_PreBellFortify && fundingBlockingTower) &&
+            preQuarryFirstRingStoneBought+buyBatch>PreQuarryFirstRingStoneCap)return false;
         bool resourceDemand=resourcePerimeter!=null && FrontierResourceStoneDemand>0;
         int resourceReserve=resourceDemand ? ResourceArmyCashReserve(hud) : 0;
         int reserve=FrontierStoneImportReserve(peaceActive,hud->population,hud->total_food,frontierThreat,
             Count(counts,Inn),Count(counts,Bakery),Count(counts,Orchard),shared!=null,ringStage,enclosed,
             previousPerimeters.Count,postPaid,peaceEndClock,hud->game_time,resourceDemand,resourceReserve,
             quarrySupplyViable);
+        if(fundingBlockingTower && !recentPreWallQuarry && peacePhase==PeaceMacroPhase.P1_PreBellFortify)
+            reserve=Math.Min(reserve,350);
         if(breachStoneEmergency)reserve=Math.Min(reserve,250);
         // Keep pre-wall stone exports (gold < 1000) and stone imports strictly disjoint while
         // quarries are actively delivering pre-wall stone, preventing sell-buy-sell ping-pong.
@@ -2940,23 +2964,35 @@ public sealed unsafe partial class Captain
                 ? FearPosture.CombatSurge
                 : FearPosture.Neutral;
             frontierActiveFearTarget = exitTarget;
-            lastFearPostureSwitchClock = clock;
-            hasFearSwitchClock = true;
+            if (exitTarget == FearPosture.Neutral)
+            {
+                // Forced peace-end/combat neutralization of EconomyBoom -> Neutral must NOT impose
+                // WartimeCombatSurgeDwellTicks against the first post-peace entry into CombatSurge (+5).
+                hasFearSwitchClock = false;
+                lastFearSwitchWasForcedBoomExit = true;
+            }
+            else
+            {
+                lastFearPostureSwitchClock = clock;
+                hasFearSwitchClock = true;
+                lastFearSwitchWasForcedBoomExit = false;
+            }
             return dec;
         }
 
         // Emergency 2: Decisive battle CombatSurge (+5) immediately preempts Neutral when justified by combat bonus,
-        // unless we recently tore down Good Fear structures or exited CombatSurge within the wartime dwell window.
+        // unless we recently tore down Good Fear structures in wartime or exited wartime CombatSurge within the dwell window.
         bool recentWartimeCombatSurgeChurn = !peaceActive &&
-            ((hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < WartimeCombatSurgeDwellTicks) ||
-             (hasFearSwitchClock && frontierActiveFearTarget == FearPosture.Neutral &&
-              clock - lastFearPostureSwitchClock < WartimeCombatSurgeDwellTicks));
+            ((hasGoodFearDemolishClock && lastGoodFearDemolishWasWartime && clock - lastGoodFearDemolishClock < WartimeCombatSurgeDwellTicks) ||
+             (hasWartimeCombatSurgeExitClock && frontierActiveFearTarget == FearPosture.Neutral &&
+              clock - lastWartimeCombatSurgeExitClock < WartimeCombatSurgeDwellTicks));
         if (!recentWartimeCombatSurgeChurn && snap.FightImminent && snap.CombatSurgeBonusGold > 0.0 &&
             dec.Posture == FearPosture.CombatSurge && frontierActiveFearTarget != FearPosture.CombatSurge)
         {
             frontierActiveFearTarget = FearPosture.CombatSurge;
             lastFearPostureSwitchClock = clock;
             hasFearSwitchClock = true;
+            lastFearSwitchWasForcedBoomExit = false;
             return dec;
         }
 
@@ -2974,11 +3010,30 @@ public sealed unsafe partial class Captain
                 : frontierActiveFearTarget == FearPosture.CombatSurge ? dec.TargetMetCombat : dec.TargetMetNeutral;
             bool newMet = dec.Posture == FearPosture.EconomyBoom ? dec.TargetMetBoom
                 : dec.Posture == FearPosture.CombatSurge ? dec.TargetMetCombat : dec.TargetMetNeutral;
-            int requiredDwell = (!peaceActive &&
-                (frontierActiveFearTarget == FearPosture.CombatSurge || dec.Posture == FearPosture.CombatSurge))
-                ? WartimeCombatSurgeDwellTicks
-                : FearPostureDwellTicks;
+            int requiredDwell;
+            if (!peaceActive && frontierActiveFearTarget == FearPosture.CombatSurge)
+            {
+                // Hold wartime CombatSurge (+5) through brief battle lulls before tearing down Good Fear.
+                requiredDwell = WartimeCombatSurgeDwellTicks;
+            }
+            else if (!peaceActive && dec.Posture == FearPosture.CombatSurge)
+            {
+                // Enforce WartimeCombatSurgeDwellTicks strictly for wartime CombatSurge -> Neutral -> CombatSurge
+                // anti-churn oscillations, never on the first post-peace entry after a forced EconomyBoom -> Neutral exit.
+                requiredDwell = (hasWartimeCombatSurgeExitClock || (hasGoodFearDemolishClock && lastGoodFearDemolishWasWartime))
+                    ? WartimeCombatSurgeDwellTicks
+                    : (lastFearSwitchWasForcedBoomExit ? 0 : FearPostureDwellTicks);
+            }
+            else
+            {
+                requiredDwell = FearPostureDwellTicks;
+            }
             bool dwellPassed = !hasFearSwitchClock || clock - lastFearPostureSwitchClock >= requiredDwell;
+            if (!peaceActive && dec.Posture == FearPosture.CombatSurge &&
+                hasWartimeCombatSurgeExitClock && clock - lastWartimeCombatSurgeExitClock < WartimeCombatSurgeDwellTicks)
+            {
+                dwellPassed = false;
+            }
             bool popularityEmergency = !curMet && newMet && hud != null && hud->popularity < 65;
 
             bool allowSwitch = false;
@@ -2988,7 +3043,7 @@ public sealed unsafe partial class Captain
             }
             else if (dwellPassed)
             {
-                int goodRebuildCooldown = peaceActive ? FearPostureDwellTicks : WartimeCombatSurgeDwellTicks;
+                int goodRebuildCooldown = (!peaceActive && lastGoodFearDemolishWasWartime) ? WartimeCombatSurgeDwellTicks : FearPostureDwellTicks;
                 bool rebuildBlocked =
                     (dec.Posture == FearPosture.EconomyBoom && hasBadFearDemolishClock && clock - lastBadFearDemolishClock < FearPostureDwellTicks) ||
                     (dec.Posture == FearPosture.CombatSurge && hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < goodRebuildCooldown);
@@ -3002,9 +3057,15 @@ public sealed unsafe partial class Captain
 
             if (allowSwitch)
             {
+                if (!peaceActive && frontierActiveFearTarget == FearPosture.CombatSurge && dec.Posture == FearPosture.Neutral)
+                {
+                    lastWartimeCombatSurgeExitClock = clock;
+                    hasWartimeCombatSurgeExitClock = true;
+                }
                 frontierActiveFearTarget = dec.Posture;
                 lastFearPostureSwitchClock = clock;
                 hasFearSwitchClock = true;
+                lastFearSwitchWasForcedBoomExit = false;
             }
         }
         return dec;
@@ -3203,6 +3264,11 @@ public sealed unsafe partial class Captain
                 FrontierCombatImminent(tick, hud)
                 ? FearPosture.CombatSurge
                 : FearPosture.Neutral;
+            if (frontierActiveFearTarget == FearPosture.Neutral)
+            {
+                hasFearSwitchClock = false;
+                lastFearSwitchWasForcedBoomExit = true;
+            }
         }
         if (ownBad.Count == 0) return false;
         int clock = hud != null ? hud->game_time : tick;
@@ -3541,7 +3607,11 @@ public sealed unsafe partial class Captain
             if (ownBad.Count > 0)
                 return TryDemolishFearBuilding(tick, clock, ownBad, "imminent battle neutralization (prevent -25% combat penalty)");
             if (target == FearPosture.EconomyBoom)
+            {
                 target = frontierActiveFearTarget = FearPosture.Neutral;
+                hasFearSwitchClock = false;
+                lastFearSwitchWasForcedBoomExit = true;
+            }
         }
 
         if (target == FearPosture.Neutral)
@@ -3566,6 +3636,7 @@ public sealed unsafe partial class Captain
                     nextFearActionTick = tick + FearBuildCadenceTicks;
                     lastGoodFearDemolishClock = clock;
                     hasGoodFearDemolishClock = true;
+                    lastGoodFearDemolishWasWartime = !peaceActive;
                     return true;
                 }
             }
@@ -3622,7 +3693,7 @@ public sealed unsafe partial class Captain
                 return true;
             }
         }
-        int goodRebuildCooldown = peaceActive ? FearPostureDwellTicks : WartimeCombatSurgeDwellTicks;
+        int goodRebuildCooldown = (!peaceActive && lastGoodFearDemolishWasWartime) ? WartimeCombatSurgeDwellTicks : FearPostureDwellTicks;
         bool goodRebuildCooling = hasGoodFearDemolishClock && clock - lastGoodFearDemolishClock < goodRebuildCooldown;
         if (!goodRebuildCooling && dec.Posture == FearPosture.CombatSurge &&
             ownBad.Count == 0 && effectiveGood < needed &&

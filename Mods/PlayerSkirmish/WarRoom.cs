@@ -454,7 +454,7 @@ public sealed unsafe partial class Captain
                 if(t.HasHomeBreach && t.HomeThreatCount>0) return String.Format(inv,"Castle breach detected (threat {0}); fortifying and repairing",t.HomeThreatCount);
                 if(t.EnemySiegeThreatCount>0) return String.Format(inv,"Hostile siege engines near keep ({0}); defending",t.EnemySiegeThreatCount);
                 if(t.HomeThreatCount>=3) return String.Format(inv,"Home keep threatened ({0} hostiles); holding defense",t.HomeThreatCount);
-                if(ratio<1.0) return String.Format(inv,"Outnumbered ({0} vs {1}, {2:0.00}x); consolidating defense",t.OwnArmyCount,t.EnemyArmyCount,ratio);
+                if(ratio<0.995) return String.Format(inv,"Outnumbered ({0} vs {1}, {2:0.00}x); consolidating defense",t.OwnArmyCount,t.EnemyArmyCount,ratio);
                 if(t.HomeThreatCount>0) return String.Format(inv,"Holding keep defense against {0} hostiles ({1} vs {2}, {3:0.00}x)",t.HomeThreatCount,t.OwnArmyCount,t.EnemyArmyCount,ratio);
                 if(t.HasHomeBreach) return "Repairing castle breach; holding defensive posture";
                 return String.Format(inv,"Holding defensive dwell ({0} vs {1}, {2:0.00}x); consolidating keep",t.OwnArmyCount,t.EnemyArmyCount,ratio);

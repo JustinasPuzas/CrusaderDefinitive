@@ -16,7 +16,11 @@ namespace Crusader.Game
     {
         public const int TicksPerPeaceMinute = 2400; // 40 TPS * 60s
         public const int FortifyLeadPerPeaceMinute = 600; // 15s per peace minute
-        public const int MaxFortifyLeadTicks = 7200; // 3m cap
+        public const int MaxFortifyLeadTicks = 10800; // 4.5m cap
+        public const int UrgentCurtainBuildCadenceTicks = 20;
+        public const int NormalCurtainBuildCadenceTicks = 60;
+        public const int FortifyLeadTicksPerSite = 40; // 20t/site cadence * 2x headroom for retries/services
+        public const int FortifyLeadSiteBufferTicks = 2400;
         public const int Ring1BaseStoneBudget = 85;
         public const int Ring1PriorityStoneBudget = 95;
         public const int PeaceBoomStoneReserve = 95;
@@ -31,11 +35,19 @@ namespace Crusader.Game
             return 0;
         }
 
-        public static int ComputeFortifyLeadTicks(int peaceMinutes, int peaceEndClock = 0)
+        public static int ComputeFortifyLeadTicks(int peaceMinutes, int peaceEndClock = 0, int plannedSiteCount = 0)
         {
             int effectiveMinutes = EffectivePeaceMinutes(peaceMinutes, peaceEndClock > 1, peaceEndClock);
             if (effectiveMinutes <= 0) return 0;
             int lead = effectiveMinutes * FortifyLeadPerPeaceMinute;
+            if (plannedSiteCount > 0)
+            {
+                int siteLead = plannedSiteCount * FortifyLeadTicksPerSite + FortifyLeadSiteBufferTicks;
+                int totalPeaceTicks = peaceEndClock > 1 ? (peaceEndClock - 1) : (effectiveMinutes * TicksPerPeaceMinute);
+                int maxHalfPeace = totalPeaceTicks / 2;
+                if (siteLead > maxHalfPeace) siteLead = maxHalfPeace;
+                if (siteLead > lead) lead = siteLead;
+            }
             return lead > MaxFortifyLeadTicks ? MaxFortifyLeadTicks : lead;
         }
 
@@ -53,14 +65,22 @@ namespace Crusader.Game
             return rem > 0 ? rem : 0;
         }
 
-        public static PeaceMacroPhase Evaluate(bool peaceActive, int peaceMinutes, int peaceEndClock, int clock)
+        public static PeaceMacroPhase Evaluate(bool peaceActive, int peaceMinutes, int peaceEndClock, int clock, int plannedSiteCount = 0)
         {
             int effectiveMinutes = EffectivePeaceMinutes(peaceMinutes, peaceActive, peaceEndClock);
             if (effectiveMinutes <= 0) return PeaceMacroPhase.ZeroPeaceWar;
             if (!peaceActive) return PeaceMacroPhase.P2_WarUnlock;
             int rem = ComputePeaceRemainingTicks(true, effectiveMinutes, peaceEndClock, clock);
-            int lead = ComputeFortifyLeadTicks(effectiveMinutes, peaceEndClock);
+            int lead = ComputeFortifyLeadTicks(effectiveMinutes, peaceEndClock, plannedSiteCount);
             return rem > lead ? PeaceMacroPhase.P0_EcoBoom : PeaceMacroPhase.P1_PreBellFortify;
+        }
+
+        public static int CurtainBuildCadenceTicks(bool observedRepair, bool isFrontier, bool enclosed, PeaceMacroPhase phase)
+        {
+            if (observedRepair) return UrgentCurtainBuildCadenceTicks;
+            if (isFrontier && (!enclosed || phase == PeaceMacroPhase.P1_PreBellFortify))
+                return UrgentCurtainBuildCadenceTicks;
+            return NormalCurtainBuildCadenceTicks;
         }
 
         public static bool IsMasonryFrozen(PeaceMacroPhase phase) { return phase == PeaceMacroPhase.P0_EcoBoom; }

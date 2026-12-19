@@ -19,6 +19,11 @@ public sealed unsafe partial class Captain
     private TeamEnclosure shared;
     private int nextSharedSurvey=100,nextBypass,nextCurtainBuild;
     private HashSet<string> layerObservedOpenGates;
+    private HashSet<string> failedTowerStairKeys;
+    private HashSet<string> FailedTowerStairKeys
+    {
+        get { return failedTowerStairKeys ?? (failedTowerStairKeys = new HashSet<string>()); }
+    }
     private bool enclosed;
     private Site drawing;
     private int drawPhase;
@@ -286,11 +291,68 @@ public sealed unsafe partial class Captain
         nextStoneReview=0;
         Log(tick,"Castle front planned around gate at "+curtain[0].X+","+curtain[0].Y+" with two flanking towers.");
     }
+    private static bool StairSiteCoversTile(Site site,int x,int y,int pad=1)
+    {
+        if(site==null || site.Mapper!=StairMapper)return false;
+        int sdx=Math.Sign(site.EndX-site.X),sdy=Math.Sign(site.EndY-site.Y);
+        int endX=site.EndX+sdx,endY=site.EndY+sdy;
+        int minX=Math.Min(site.X,endX)-pad,maxX=Math.Max(site.X,endX)+pad;
+        int minY=Math.Min(site.Y,endY)-pad,maxY=Math.Max(site.Y,endY)+pad;
+        return x>=minX && x<=maxX && y>=minY && y<=maxY;
+    }
+    private bool IsPlannedTowerStairPad(int x,int y,int pad=1)
+    {
+        if(!GameWorld.ContainsCoordinate(x,y))return false;
+        if(shared!=null && shared.IsStairPadTile(x,y,pad))return true;
+        if(previousPerimeters!=null) {
+            for(int i=0;i<previousPerimeters.Count;i++)
+                if(previousPerimeters[i]!=null && previousPerimeters[i].IsStairPadTile(x,y,pad))return true;
+        }
+        if(reservedOuter!=null && reservedOuter.IsStairPadTile(x,y,pad))return true;
+        if(curtain!=null) {
+            for(int i=0;i<curtain.Count;i++)
+                if(StairSiteCoversTile(curtain[i],x,y,pad))return true;
+        }
+        if(frontierEarlyPost!=null) {
+            for(int i=0;i<frontierEarlyPost.Count;i++)
+                if(StairSiteCoversTile(frontierEarlyPost[i],x,y,pad))return true;
+        }
+        return false;
+    }
+    private static void BuildingFootprintBounds(int type,out int minOff,out int maxOff)
+    {
+        if(type==Orchard || type==DairyFarm) { minOff=-5; maxOff=4; return; }
+        if(type==WheatFarm || type==HopsFarm) { minOff=-4; maxOff=4; return; }
+        if(type==Cathedral) { minOff=-6; maxOff=6; return; }
+        if(type==Church) { minOff=-4; maxOff=4; return; }
+        if(type==StoneBarracks || type==Armoury || type==EngineersGuild || type==Quarry ||
+            type==Chapel || type==MercenaryPost || type==BedouinStockade) {
+            minOff=-3; maxOff=2; return;
+        }
+        if(type==Granary || type==Market || type==Stockpile || type==Inn || type==Mill ||
+            type==Bakery || type==Brewer || type==Fletcher || type==Blacksmith ||
+            type==Poleturner || type==Armourer || type==Tanner || type==Dungeon) {
+            minOff=-2; maxOff=2; return;
+        }
+        if(type==IronMine || type==Hunter) { minOff=-2; maxOff=1; return; }
+        minOff=-1; maxOff=1;
+    }
+    private bool FootprintHitsPlannedStairPad(int type,int x,int y)
+    {
+        int minOff,maxOff;
+        BuildingFootprintBounds(type,out minOff,out maxOff);
+        for(int dx=minOff;dx<=maxOff;dx++)
+            for(int dy=minOff;dy<=maxOff;dy++)
+                if(IsPlannedTowerStairPad(x+dx,y+dy,1))return true;
+        return false;
+    }
     private bool Reserved(int x,int y)
     {
-        return FrontierResourceReserved(x,y) || FrontierMoatGroundReserved(x,y) || (previousPerimeters.Any(p=>p.Reserved(x,y)) || shared!=null && shared.Reserved(x,y)) ||
+        return FrontierResourceReserved(x,y) || FrontierMoatGroundReserved(x,y) ||
+            IsPlannedTowerStairPad(x,y,1) ||
+            (previousPerimeters!=null && previousPerimeters.Any(p=>p.Reserved(x,y)) || shared!=null && shared.Reserved(x,y)) ||
             frontierEarlyPost!=null && frontierEarlyPost.Any(s=>Math.Abs(s.X-x)<=3 && Math.Abs(s.Y-y)<=3) ||
-            curtain.Any(s=>Math.Abs(s.X-x)<=3 && Math.Abs(s.Y-y)<=3);
+            curtain!=null && curtain.Any(s=>Math.Abs(s.X-x)<=3 && Math.Abs(s.Y-y)<=3);
     }
 
     private void EnsureEarlyFiringPost(int tick,List<Building> own)
@@ -428,7 +490,8 @@ public sealed unsafe partial class Captain
         if(first==null)return work
             .OrderBy(s=>LayerRepairSite(s) && IsStoneGateMapper(s.Mapper) ? 0 :
                 LayerRepairSite(s) && s.Mapper==WallMapper && !s.TowerAccess ? 1 : 2)
-            .ThenBy(s=>s.Tries>=6?1:0).ThenBy(s=>IsStoneGateMapper(s.Mapper)?0:1).ThenBy(s=>s.Tries);
+            .ThenBy(s=>s.Tries>=6?1:0).ThenBy(s=>IsStoneGateMapper(s.Mapper)?0:1)
+            .ThenBy(s=>IsCurtainBlockingTower(s)?0:1).ThenBy(s=>s.Tries);
         Func<Site,bool> isFirstCluster=s=>s==first ||
             (s.TowerAccess || s.Mapper==StairMapper) && SupportDistance(s.X,s.Y,first.X,first.Y)<=6;
         Func<Site,int> rank=s=>{
@@ -445,13 +508,15 @@ public sealed unsafe partial class Captain
             }
             return s==first ? 0 :
                 (s.TowerAccess || s.Mapper==StairMapper) && SupportDistance(s.X,s.Y,first.X,first.Y)<=6 ? s.Mapper==WallMapper?1:2 :
-                prioritizeLookout && s.Mapper==LookoutTowerMapper && !s.KeepPost ? 2 : CastleTowerMapper(s.Mapper) ? 3 : s.TowerAccess ? 4 : s.Mapper==StairMapper ? 5 : IsStoneGateMapper(s.Mapper) ? 6 : 7;
+                IsStoneGateMapper(s.Mapper) ? 2 :
+                IsCurtainBlockingTower(s) ? (s.Mapper==LookoutTowerMapper ? 3 : 4) :
+                prioritizeLookout && s.Mapper==LookoutTowerMapper && !s.KeepPost ? 4 : CastleTowerMapper(s.Mapper) ? 5 : s.TowerAccess ? 6 : s.Mapper==StairMapper ? 7 : 8;
         };
         return work
             .OrderBy(s=>LayerRepairSite(s) && IsStoneGateMapper(s.Mapper) ? 0 :
                 LayerRepairSite(s) && s.Mapper==WallMapper && !s.TowerAccess ? 1 : 2)
             .ThenBy(s=>preferTowersFirst && isFirstCluster(s)?0:1)
-            .ThenBy(s=>ring1Mode ? 0 : (shared!=null && (s.Mapper==WallMapper && !s.TowerAccess || IsStoneGateMapper(s.Mapper))?0:1))
+            .ThenBy(s=>ring1Mode ? 0 : (shared!=null && (IsStoneGateMapper(s.Mapper) || IsCurtainBlockingTower(s) || s.Mapper==WallMapper && !s.TowerAccess)?0:1))
             .ThenBy(rank).ThenBy(s=>s.Tries);
     }
     private bool FrontierAccessReady(Site access,List<Building> own)
@@ -536,19 +601,373 @@ public sealed unsafe partial class Captain
         }
         return false;
     }
-    private bool CurtainWallBlockedByUnbuiltTower(Site site,List<Building> buildings,bool observedRepair)
+    private static int CurtainSiteStoneCost(int mapper)
+    {
+        return (mapper==WallMapper || mapper==CrenelMapper) ? 1 :
+            mapper==StairMapper ? 6 :
+            mapper==SquareTowerMapper ? 35 :
+            mapper==RoundTowerMapper ? 40 : 10;
+    }
+    private bool IsTowerStanding(Site tower,List<Building> buildings)
+    {
+        if(tower==null || !CastleTowerMapper(tower.Mapper) || buildings==null)return false;
+        int structType=TowerStructureForMapper(tower.Mapper);
+        for(int i=0;i<buildings.Count;i++) {
+            var b=buildings[i];
+            if(b.Owner==seat && b.Type==structType &&
+                Math.Abs(b.X-tower.X)<=3 && Math.Abs(b.Y-tower.Y)<=3)return true;
+        }
+        return false;
+    }
+    private bool IsCurtainBlockingTower(Site tower)
+    {
+        if(tower==null || !CastleTowerMapper(tower.Mapper))return false;
+        if(shared!=null && shared.IsOnBoundaryOutline(tower.X,tower.Y))return true;
+        if(curtain!=null) {
+            for(int i=0;i<curtain.Count;i++) {
+                var w=curtain[i];
+                if(w.Mapper==WallMapper && !w.TowerAccess && InTowerFootprint(w.X,w.Y,tower.X,tower.Y,tower.Mapper))
+                    return true;
+            }
+        }
+        return false;
+    }
+    private bool IsTowerFootprintClearToBuild(Site tower,Func<int,int,E.LogicDebugInfo> read,List<Building> buildings)
+    {
+        if(tower==null || !CastleTowerMapper(tower.Mapper) || read==null)return false;
+        int lo=tower.Mapper==SquareTowerMapper || tower.Mapper==RoundTowerMapper ? -3 : -1;
+        int hi=tower.Mapper==SquareTowerMapper || tower.Mapper==RoundTowerMapper ? 2 : 1;
+        for(int dx=lo;dx<=hi;dx++)for(int dy=lo;dy<=hi;dy++) {
+            int px=tower.X+dx,py=tower.Y+dy;
+            if(!GameWorld.ContainsCoordinate(px,py))return false;
+            var t=read(px,py);
+            if(t.path_connection_layer<=0 || t.structure_layer!=0 || StandingWall(t))return false;
+            if((t.logic_layer & TeamEnclosure.FarmPlotFlag)!=0 || TeamEnclosure.OnStandingFarmFootprint(buildings,px,py))return false;
+        }
+        return true;
+    }
+    private bool IsPeaceOutpostBlockedSite(Site site,List<Soldier> foes)
+    {
+        return peaceActive && site!=null && foes!=null && foes.Count>0 &&
+            ClearanceHasEnemy(site.X,site.Y,site.Mapper,0,0,false,false,false,foes);
+    }
+    private bool IsTowerContestedByClearanceReadOnly(Site tower,List<Soldier> foes)
+    {
+        if(peaceActive || frontierName==null || tower==null)return false;
+        int dynamicExtra=0;
+        if(clearanceSectors!=null) {
+            ClearanceSector sector;
+            if(clearanceSectors.TryGetValue(ClearancePolicy.SectorKey(tower.X,tower.Y),out sector) && sector.Active) {
+                if(sector.State!=ClearanceState.Clear)return true;
+                dynamicExtra=sector.DynamicExtra;
+            }
+        }
+        return ClearanceHasEnemy(tower.X,tower.Y,tower.Mapper,0,dynamicExtra,false,false,false,foes);
+    }
+    private bool IsTowerActivelyBuildableNext(Site tower,int tick,E.PlayStateReturnData* hud,List<Building> own,
+        List<Building> buildings,List<Soldier> foes,bool immediateOnly,bool observedRepair,bool curtainDeferred,
+        bool hasClimbableTower,int reserve,bool hasOtherCurtainWalls,Func<int,int,E.LogicDebugInfo> read)
+    {
+        if(tower==null || !CastleTowerMapper(tower.Mapper) || tower.Confirmed || tower.Tries>=6)return false;
+        if(IsTowerStanding(tower,buildings))return false;
+        if(tower.Next>tick)return false;
+        if(immediateOnly && SupportDistance(tower.X,tower.Y,home.X,home.Y)>26)return false;
+        if(!observedRepair && curtainDeferred && hasClimbableTower)return false;
+        if(CurtainSiteBlockedByResourceRoad(tower))return false;
+        if(IsPeaceOutpostBlockedSite(tower,foes))return false;
+        if(IsTowerContestedByClearanceReadOnly(tower,foes))return false;
+        if(!IsTowerFootprintClearToBuild(tower,read,buildings))return false;
+        if(frontierName!=null && hud!=null && !LayerDefenseSiteFunded(tower,hud,own))return false;
+        if(hud!=null) {
+            int cost=CurtainSiteStoneCost(tower.Mapper);
+            if(hud->resources[GoodStone]<cost+reserve)
+                return hasOtherCurtainWalls;
+        }
+        return true;
+    }
+    private HashSet<Site> ActiveReservedUnbuiltTowers(int tick,E.PlayStateReturnData* hud,List<Building> own,
+        List<Building> buildings,List<Soldier> foes,bool immediateOnly,bool observedRepair,bool curtainDeferred,
+        bool hasClimbableTower,int reserve,Func<int,int,E.LogicDebugInfo> read)
+    {
+        var active=new HashSet<Site>();
+        if(curtain==null)return active;
+        // Check whether any unbuilt curtain wall exists OUTSIDE every unbuilt tower's footprint.
+        var unbuiltTowers=new List<Site>();
+        for(int i=0;i<curtain.Count;i++) {
+            var s=curtain[i];
+            if(CastleTowerMapper(s.Mapper) && !s.Confirmed && s.Tries<6 && !IsTowerStanding(s,buildings))
+                unbuiltTowers.Add(s);
+        }
+        if(unbuiltTowers.Count==0)return active;
+        bool hasOtherCurtainWalls=false;
+        for(int i=0;i<curtain.Count;i++) {
+            var w=curtain[i];
+            if(w.Mapper!=WallMapper || w.TowerAccess || w.Confirmed)continue;
+            var t=read(w.X,w.Y);
+            if(StandingWall(t) || TeamEnclosure.NaturalBarrier(t) || t.structure_layer!=0)continue;
+            bool insideAnyTower=false;
+            for(int j=0;j<unbuiltTowers.Count;j++) {
+                if(InTowerFootprint(w.X,w.Y,unbuiltTowers[j].X,unbuiltTowers[j].Y,unbuiltTowers[j].Mapper)) {
+                    insideAnyTower=true; break;
+                }
+            }
+            if(!insideAnyTower) { hasOtherCurtainWalls=true; break; }
+        }
+        for(int i=0;i<unbuiltTowers.Count;i++) {
+            var tower=unbuiltTowers[i];
+            if(IsTowerActivelyBuildableNext(tower,tick,hud,own,buildings,foes,immediateOnly,observedRepair,
+                curtainDeferred,hasClimbableTower,reserve,hasOtherCurtainWalls,read))
+                active.Add(tower);
+        }
+        return active;
+    }
+    private bool CurtainWallBlockedByUnbuiltTower(Site site,List<Building> buildings,bool observedRepair,
+        HashSet<Site> activeReservedTowers=null)
     {
         if(site==null || site.Mapper!=WallMapper || site.TowerAccess || observedRepair)return false;
+        if(activeReservedTowers!=null) {
+            foreach(var tower in activeReservedTowers)
+                if(InTowerFootprint(site.X,site.Y,tower.X,tower.Y,tower.Mapper))return true;
+            return false;
+        }
         if(curtain!=null) {
             foreach(var tower in curtain) {
                 if(!CastleTowerMapper(tower.Mapper) || tower.Confirmed || tower.Tries>=6)continue;
-                if(buildings!=null && buildings.Any(b=>b.Owner==seat &&
-                    b.Type==TowerStructureForMapper(tower.Mapper) &&
-                    Math.Abs(b.X-tower.X)<=3 && Math.Abs(b.Y-tower.Y)<=3))continue;
+                if(IsTowerStanding(tower,buildings))continue;
                 if(InTowerFootprint(site.X,site.Y,tower.X,tower.Y,tower.Mapper))return true;
             }
         }
         return false;
+    }
+    private bool DemoteUnbuildableTowerToCurtainWall(int tick,Site tower,List<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+    {
+        if(shared==null || tower==null || !CastleTowerMapper(tower.Mapper) || IsTowerStanding(tower,buildings))return false;
+        var post=shared.Sites.FirstOrDefault(s=>s.Mapper==tower.Mapper && s.X==tower.X && s.Y==tower.Y);
+        if(post==null)return false;
+        shared.Sites.RemoveAll(s=>s==post || s.ForTower==post);
+        if(shared.IsOnBoundaryOutline(post.X,post.Y) &&
+            !shared.Sites.Any(s=>s.X==post.X && s.Y==post.Y) &&
+            !TeamEnclosure.NaturalBarrier(read(post.X,post.Y))) {
+            shared.Sites.Add(new TeamEnclosure.Site{X=post.X,Y=post.Y,Mapper=WallMapper});
+        }
+        RefreshCurtain();
+        Log(tick,"Closing curtain wall across unbuildable tower site at "+tower.X+","+tower.Y+" (mapper "+tower.Mapper+") so castle seals cleanly.");
+        if(wallPlanPath!=null && seat==shared.Keeps.Min(k=>k.Owner))PublishFrontierWall();
+        return true;
+    }
+    private bool IsStairSiteFailedOrObstructed(Site site,Func<int,int,E.LogicDebugInfo> read,List<Building> buildings)
+    {
+        if(site==null || (site.Mapper!=StairMapper && !site.TowerAccess) || read==null)return false;
+        if(site.Tries>=3)return true;
+        if(site.Mapper==StairMapper) {
+            int sdx=Math.Sign(site.EndX-site.X),sdy=Math.Sign(site.EndY-site.Y);
+            int len=Math.Max(Math.Abs(site.EndX-site.X),Math.Abs(site.EndY-site.Y));
+            if(len<=0 || Math.Abs(sdx)+Math.Abs(sdy)!=1)return true;
+            for(int i=0;i<=len;i++) {
+                int sx=site.X+i*sdx,sy=site.Y+i*sdy;
+                if(!GameWorld.ContainsCoordinate(sx,sy))return true;
+                var t=read(sx,sy);
+                if(t.path_connection_layer<=0 || t.structure_layer!=0 || StandingWall(t) ||
+                    (t.logic_layer & TeamEnclosure.FarmPlotFlag)!=0 ||
+                    TeamEnclosure.OnStandingFarmFootprint(buildings,sx,sy))return true;
+            }
+            return false;
+        }
+        var wt=read(site.X,site.Y);
+        return wt.path_connection_layer<=0 || wt.structure_layer!=0 ||
+            (wt.logic_layer & TeamEnclosure.FarmPlotFlag)!=0 ||
+            TeamEnclosure.OnStandingFarmFootprint(buildings,site.X,site.Y);
+    }
+    private bool TryRelocateFailedTowerStair(int tick,Site failedSite,List<Building> own,List<Building> buildings,
+        Func<int,int,E.LogicDebugInfo> read)
+    {
+        if(failedSite==null || (failedSite.Mapper!=StairMapper && !failedSite.TowerAccess) || read==null)return false;
+        TeamEnclosure.Site post=null;
+        if(shared!=null && shared.Sites!=null) {
+            var match=shared.Sites.FirstOrDefault(s=>s.Mapper==failedSite.Mapper && s.X==failedSite.X && s.Y==failedSite.Y);
+            if(match!=null)post=match.ForTower;
+        }
+        var workPool=frontierEarlyPost==null ? (IEnumerable<Site>)(curtain ?? Enumerable.Empty<Site>())
+            : (curtain==null ? frontierEarlyPost : frontierEarlyPost.Concat(curtain));
+        Site plannedTower=post!=null
+            ? workPool.FirstOrDefault(s=>CastleTowerMapper(s.Mapper) && s.X==post.X && s.Y==post.Y)
+            : workPool.Where(s=>CastleTowerMapper(s.Mapper) && SupportDistance(s.X,s.Y,failedSite.X,failedSite.Y)<=8)
+                .OrderBy(s=>SupportDistance(s.X,s.Y,failedSite.X,failedSite.Y)).FirstOrDefault();
+        Building standingTower=null;
+        if(own!=null) {
+            if(post!=null)
+                standingTower=own.FirstOrDefault(b=>b.Owner==seat && b.Type==TowerStructureForMapper(post.Mapper) &&
+                    Math.Abs(b.X-post.X)<=3 && Math.Abs(b.Y-post.Y)<=3);
+            if(standingTower==null && plannedTower!=null)
+                standingTower=own.FirstOrDefault(b=>b.Owner==seat && b.Type==TowerStructureForMapper(plannedTower.Mapper) &&
+                    Math.Abs(b.X-plannedTower.X)<=3 && Math.Abs(b.Y-plannedTower.Y)<=3);
+            if(standingTower==null)
+                standingTower=own.Where(b=>b.Owner==seat && TeamEnclosure.Tower(b.Type) &&
+                    SupportDistance(b.X,b.Y,failedSite.X,failedSite.Y)<=12)
+                    .OrderBy(b=>SupportDistance(b.X,b.Y,failedSite.X,failedSite.Y)).FirstOrDefault();
+        }
+        int tMinX,tMaxX,tMinY,tMaxY,tcx,tcy;
+        if(standingTower!=null) {
+            int span=standingTower.Type==LookoutTower ? 2 : 5;
+            tMinX=standingTower.X; tMaxX=standingTower.X+span;
+            tMinY=standingTower.Y; tMaxY=standingTower.Y+span;
+            tcx=(tMinX+tMaxX)/2; tcy=(tMinY+tMaxY)/2;
+        } else if(post!=null) {
+            int lo=post.Mapper==SquareTowerMapper || post.Mapper==RoundTowerMapper ? -3 : -1;
+            int hi=post.Mapper==SquareTowerMapper || post.Mapper==RoundTowerMapper ? 2 : 1;
+            tMinX=post.X+lo; tMaxX=post.X+hi; tMinY=post.Y+lo; tMaxY=post.Y+hi;
+            tcx=post.X; tcy=post.Y;
+        } else if(plannedTower!=null) {
+            int lo=plannedTower.Mapper==SquareTowerMapper || plannedTower.Mapper==RoundTowerMapper ? -3 : -1;
+            int hi=plannedTower.Mapper==SquareTowerMapper || plannedTower.Mapper==RoundTowerMapper ? 2 : 1;
+            tMinX=plannedTower.X+lo; tMaxX=plannedTower.X+hi; tMinY=plannedTower.Y+lo; tMaxY=plannedTower.Y+hi;
+            tcx=plannedTower.X; tcy=plannedTower.Y;
+        } else {
+            return false;
+        }
+        // Only skip relocation if a standing stair already directly connects to THIS tower's footprint
+        // (never mistake a neighboring tower's stair 9-12 tiles away for this tower's access!).
+        if(shared!=null && post!=null && shared.Sites.Any(s=>s.ForTower==post && s.Mapper==StairMapper &&
+            TeamEnclosure.Stair(read(s.X,s.Y))))return false;
+        Site curStair=failedSite.Mapper==StairMapper ? failedSite :
+            workPool.FirstOrDefault(s=>s.Mapper==StairMapper && SupportDistance(s.X,s.Y,failedSite.X,failedSite.Y)<=2);
+        var failedKeys=FailedTowerStairKeys;
+        if(curStair!=null)
+            failedKeys.Add(tcx+":"+tcy+":"+curStair.X+":"+curStair.Y+":"+curStair.EndX+":"+curStair.EndY);
+        var foes=observedAllEnemyUnits ?? observedEnemyTroops;
+        var ownOldAccess=new HashSet<int>();
+        if(post!=null && shared!=null) {
+            foreach(var s in shared.Sites.Where(p=>p.ForTower==post))
+                ownOldAccess.Add(s.X*GameWorld.NativeWidth+s.Y);
+        }
+        bool found=false;
+        int bestTier=int.MaxValue,bestFlat=int.MaxValue,bestPad=int.MaxValue,bestNeedsWall=int.MaxValue,bestKeepDist=int.MaxValue;
+        int bestWlX=0,bestWlY=0,bestSdx=0,bestSdy=0;
+        bool bestWlStanding=false;
+        int[][] faces={ new[]{-1,0}, new[]{1,0}, new[]{0,-1}, new[]{0,1} };
+        for(int f=0;f<faces.Length;f++) {
+            int fdx=faces[f][0],fdy=faces[f][1];
+            int count=fdx!=0 ? (tMaxY-tMinY+1) : (tMaxX-tMinX+1);
+            for(int idx=0;idx<count;idx++) {
+                int wlX=fdx<0 ? tMinX-1 : fdx>0 ? tMaxX+1 : tMinX+idx;
+                int wlY=fdy<0 ? tMinY-1 : fdy>0 ? tMaxY+1 : tMinY+idx;
+                if(!GameWorld.ContainsCoordinate(wlX,wlY))continue;
+                if(shared!=null && shared.BlocksGateOutlet(wlX,wlY,true))continue;
+                if(previousPerimeters!=null && previousPerimeters.Any(p=>p.BlocksGateOutlet(wlX,wlY,true)))continue;
+                var wt=read(wlX,wlY);
+                bool wlStanding=TeamEnclosure.SolidWall(wt) &&
+                    (wt.wall_owner_layer+1==seat || alliedLords!=null && alliedLords.Contains(wt.wall_owner_layer+1));
+                bool wlBuildable=TeamEnclosure.IsBuildableTile(wt) &&
+                    !TeamEnclosure.OnStandingFarmFootprint(buildings,wlX,wlY) &&
+                    !FrontierResourceReserved(wlX,wlY);
+                if(!wlStanding && !wlBuildable)continue;
+                if(!wlStanding && peaceActive && foes!=null && ClearanceHasEnemy(wlX,wlY,WallMapper,0,0,false,false,false,foes))continue;
+                int[][] dirs={ new[]{fdx,fdy}, new[]{-fdy,fdx}, new[]{fdy,-fdx} };
+                for(int d=0;d<dirs.Length;d++) {
+                    int sdx=dirs[d][0],sdy=dirs[d][1];
+                    int sx0=wlX+sdx,sy0=wlY+sdy;
+                    int ex=wlX+6*sdx,ey=wlY+6*sdy;
+                    int fx=wlX+7*sdx,fy=wlY+7*sdy;
+                    string candKey=tcx+":"+tcy+":"+sx0+":"+sy0+":"+ex+":"+ey;
+                    if(failedKeys.Contains(candKey))continue;
+                    if(!GameWorld.ContainsCoordinate(sx0,sy0) || !GameWorld.ContainsCoordinate(ex,ey) || !GameWorld.ContainsCoordinate(fx,fy))continue;
+                    int baseH=read(sx0,sy0).default_height_layer;
+                    int maxDelta=0;
+                    bool ok=true;
+                    bool hitsCore=false;
+                    for(int step=1;step<=6 && ok;step++) {
+                        int sx=wlX+step*sdx,sy=wlY+step*sdy;
+                        if(!GameWorld.ContainsCoordinate(sx,sy) ||
+                            (sx>=tMinX && sx<=tMaxX && sy>=tMinY && sy<=tMaxY)) { ok=false; break; }
+                        if(shared!=null && shared.BlocksGateOutlet(sx,sy,true)) { ok=false; break; }
+                        if(previousPerimeters!=null && previousPerimeters.Any(p=>p.BlocksGateOutlet(sx,sy,true))) { ok=false; break; }
+                        if(FrontierResourceReserved(sx,sy)) { ok=false; break; }
+                        var st=read(sx,sy);
+                        if(!TeamEnclosure.IsBuildableTile(st) || st.height_layer!=st.default_height_layer ||
+                            TeamEnclosure.OnStandingFarmFootprint(buildings,sx,sy)) { ok=false; break; }
+                        int delta=Math.Abs(st.default_height_layer-baseH);
+                        if(delta>8) { ok=false; break; }
+                        if(delta>maxDelta)maxDelta=delta;
+                        if(peaceActive && foes!=null && ClearanceHasEnemy(sx,sy,StairMapper,0,0,false,false,false,foes)) { ok=false; break; }
+                        if(curtain!=null) {
+                            for(int ci=0;ci<curtain.Count;ci++) {
+                                var other=curtain[ci];
+                                if(ownOldAccess.Contains(other.X*GameWorld.NativeWidth+other.Y))continue;
+                                if(other==curStair || other==failedSite)continue;
+                                if(CastleTowerMapper(other.Mapper) && InTowerFootprint(sx,sy,other.X,other.Y,other.Mapper)) { ok=false; break; }
+                                if(IsStoneGateMapper(other.Mapper) && SupportDistance(sx,sy,other.X,other.Y)<=3) { ok=false; break; }
+                                if(other.Mapper==WallMapper && !other.TowerAccess && other.X==sx && other.Y==sy) { ok=false; break; }
+                            }
+                        }
+                        if(shared!=null && shared.Ring1Info!=null && shared.Ring1Info.CorePadTiles.Contains(sx*GameWorld.NativeWidth+sy))
+                            hitsCore=true;
+                    }
+                    if(!ok)continue;
+                    if(fx>=tMinX && fx<=tMaxX && fy>=tMinY && fy<=tMaxY)continue;
+                    if(shared!=null && shared.BlocksGateOutlet(fx,fy,true))continue;
+                    if(previousPerimeters!=null && previousPerimeters.Any(p=>p.BlocksGateOutlet(fx,fy,true)))continue;
+                    if(FrontierResourceReserved(fx,fy))continue;
+                    var ft=read(fx,fy);
+                    if(ft.path_connection_layer<=0 || ft.structure_layer!=0 || TeamEnclosure.Wall(ft) ||
+                        TeamEnclosure.NaturalBarrier(ft) || (ft.logic_layer & (TeamEnclosure.PlannedMoatFlag|TeamEnclosure.WetMoatFlag))!=0)continue;
+                    if(shared!=null && shared.Ring1Info!=null && shared.Ring1Info.CorePadTiles.Contains(fx*GameWorld.NativeWidth+fy))
+                        hitsCore=true;
+                    bool landing3x3Clear=true;
+                    for(int rx=-1;rx<=1 && landing3x3Clear;rx++)for(int ry=-1;ry<=1;ry++) {
+                        int lx=fx+rx,ly=fy+ry;
+                        if(!GameWorld.ContainsCoordinate(lx,ly)) { landing3x3Clear=false; break; }
+                        var lt=read(lx,ly);
+                        if(lt.path_connection_layer<=0 || lt.structure_layer!=0 || TeamEnclosure.Wall(lt) ||
+                            TeamEnclosure.NaturalBarrier(lt) || (lt.logic_layer & (TeamEnclosure.PlannedMoatFlag|TeamEnclosure.WetMoatFlag))!=0) {
+                            landing3x3Clear=false; break;
+                        }
+                    }
+                    bool allInside=shared==null || (shared.ContainsInterior(sx0,sy0,0) && shared.ContainsInterior(ex,ey,0) && shared.ContainsInterior(fx,fy,0));
+                    int tier=allInside ? (landing3x3Clear ? 0 : 1) : (landing3x3Clear ? 2 : 3);
+                    int flat=maxDelta>0 ? 1 : 0;
+                    int pad=hitsCore ? 1 : 0;
+                    int needsWall=wlStanding ? 0 : 1;
+                    int keepDist=home!=null ? SupportDistance(fx,fy,home.X+3,home.Y+3) : 0;
+                    if(!found || tier<bestTier ||
+                        tier==bestTier && (pad<bestPad ||
+                        pad==bestPad && (flat<bestFlat ||
+                        flat==bestFlat && (needsWall<bestNeedsWall ||
+                        needsWall==bestNeedsWall && (keepDist<bestKeepDist ||
+                        keepDist==bestKeepDist && (wlX<bestWlX || wlX==bestWlX && (wlY<bestWlY ||
+                        wlY==bestWlY && (sdx<bestSdx || sdx==bestSdx && sdy<bestSdy)))))))) {
+                        found=true;
+                        bestTier=tier; bestPad=pad; bestFlat=flat; bestNeedsWall=needsWall; bestKeepDist=keepDist;
+                        bestWlX=wlX; bestWlY=wlY; bestSdx=sdx; bestSdy=sdy; bestWlStanding=wlStanding;
+                    }
+                }
+            }
+        }
+        if(!found)return false;
+        int newSx=bestWlX+bestSdx,newSy=bestWlY+bestSdy,newEx=bestWlX+6*bestSdx,newEy=bestWlY+6*bestSdy;
+        int oldX=curStair!=null ? curStair.X : failedSite.X, oldY=curStair!=null ? curStair.Y : failedSite.Y;
+        if(shared!=null && post!=null) {
+            shared.Sites.RemoveAll(s=>s.ForTower==post && (s.Mapper==StairMapper || s.TowerAccess));
+            TeamEnclosure.Site newAccess=null;
+            if(!bestWlStanding && !shared.Sites.Any(s=>s.Mapper==WallMapper && s.X==bestWlX && s.Y==bestWlY)) {
+                newAccess=new TeamEnclosure.Site{X=bestWlX,Y=bestWlY,Mapper=WallMapper,TowerAccess=true,ForTower=post};
+                shared.Sites.Add(newAccess);
+            }
+            var newStair=new TeamEnclosure.Site{X=newSx,Y=newSy,EndX=newEx,EndY=newEy,Mapper=StairMapper,ForTower=post};
+            shared.Sites.Add(newStair);
+            shared.ReserveStairAccess(newAccess,newStair);
+            RefreshCurtain();
+            if(wallPlanPath!=null && seat==shared.Keeps.Min(k=>k.Owner))PublishFrontierWall();
+        } else {
+            var targetList=frontierEarlyPost!=null && frontierEarlyPost.Contains(failedSite) ? frontierEarlyPost : curtain;
+            if(targetList==null)return false;
+            if(curStair!=null)targetList.Remove(curStair);
+            if(failedSite.TowerAccess)targetList.Remove(failedSite);
+            if(!bestWlStanding && !targetList.Any(s=>s.Mapper==WallMapper && s.X==bestWlX && s.Y==bestWlY))
+                targetList.Add(new Site{X=bestWlX,Y=bestWlY,Mapper=WallMapper,TowerAccess=true});
+            targetList.Add(new Site{X=newSx,Y=newSy,EndX=newEx,EndY=newEy,Mapper=StairMapper});
+        }
+        Log(tick,"Relocated failed tower stair from "+oldX+","+oldY+" to "+newSx+","+newSy+"->"+newEx+","+newEy+" (alternate-side fallback).");
+        return true;
     }
     private bool CurtainWallBlockedByUnbuiltGate(Site site,List<Building> buildings,bool observedRepair)
     {
@@ -668,6 +1087,9 @@ public sealed unsafe partial class Captain
             curtainWallStarted,Math.Max(0,hud->resources[GoodStone]-baseReserve),unbuiltGates,unbuiltWalls,
             own.Count(b=>b.Type==Stockpile));
         bool preferTowersFirst=frontierName!=null && !hasClimbableTower;
+        var clearanceFoes=observedAllEnemyUnits ?? observedEnemyTroops;
+        var activeReservedTowers=ActiveReservedUnbuiltTowers(tick,hud,own,buildings,clearanceFoes,
+            immediateOnly,initialBreach,curtainDeferred,hasClimbableTower,baseReserve,read);
         var orderedWork=FrontierCurtainWork(own,remainingPeace,fullDefenseFunded,preferTowersFirst).ToList();
         // Prioritize actionable observed breaches first; if every breached site is obstructed,
         // paused by enemy proximity, or cooling down after repeated failed repairs, fall through
@@ -699,10 +1121,66 @@ public sealed unsafe partial class Captain
                     ObserveLayerSite(site);site.Confirmed=true; site.Tries=0; site.Next=tick+1200; continue;
                 }
                 site.Confirmed=false;
+                // Alternate-side stair fallback: if a tower stair failed >= 3 times or its 6-tile run is
+                // physically obstructed, relocate to an alternate valid adjacent interior/side stair tile
+                // so artillery towers never lock at firstAccess: None.
+                if(frontierName!=null && (mapper==StairMapper || site.TowerAccess) &&
+                    FrontierAccessReady(site,own) && IsStairSiteFailedOrObstructed(site,read,buildings)) {
+                    if(TryRelocateFailedTowerStair(tick,site,own,buildings,read)) {
+                        nextCurtainBuild=tick+10;
+                        return false;
+                    }
+                }
+                // During PeaceActive, do NOT deadlock P1 fortification via Clearance FSM pauses over
+                // unattackable peace-time map outposts (with 0 troops). Respect native R=15.0 refusal
+                // cleanly via gate shift, wall bypass, stair relocation, or cooldown/blacklist.
+                if(frontierName!=null && IsPeaceOutpostBlockedSite(site,clearanceFoes)) {
+                    if(IsStoneGateMapper(mapper) && shared!=null && !observedRepair) {
+                        int shiftedX,shiftedY;
+                        if(shared.TryShiftBlockedGate(site.X,site.Y,mapper,buildings,read,
+                            (cx,cy)=>ClearanceHasEnemy(cx,cy,mapper,0,0,false,false,false,clearanceFoes),out shiftedX,out shiftedY)) {
+                            RefreshCurtain();
+                            if(wallPlanPath!=null && seat==shared.Keeps.Min(k=>k.Owner))PublishFrontierWall();
+                            Log(tick,"Shifted peace-outpost blocked gate from "+site.X+","+site.Y+" to "+shiftedX+","+shiftedY+".");
+                            nextCurtainBuild=tick+10;
+                            return false;
+                        }
+                        site.Tries++;
+                        site.Next=tick+360;
+                        continue;
+                    }
+                    if(wall && !site.TowerAccess && shared!=null && RingContainingSite(site)==shared) {
+                        if(tick>=nextBypass) {
+                            if(BypassCurtain(site.X,site.Y,buildings)) {
+                                Log(tick,"Bypassing wall around peace-outpost blocked tile "+site.X+","+site.Y+".");
+                                RefreshCurtain();
+                                nextBypass=tick+180;
+                                nextCurtainBuild=tick+10;
+                                return false;
+                            }
+                            nextBypass=tick+180;
+                        }
+                        site.Tries++;
+                        site.Next=tick+(site.Tries>=6 ? 3600 : 1200);
+                        continue;
+                    }
+                    if(mapper==StairMapper || site.TowerAccess) {
+                        site.Tries++;
+                        if(site.Tries>=3 && TryRelocateFailedTowerStair(tick,site,own,buildings,read)) {
+                            nextCurtainBuild=tick+10;
+                            return false;
+                        }
+                        site.Next=tick+360;
+                        continue;
+                    }
+                    site.Tries++;
+                    site.Next=tick+1200;
+                    continue;
+                }
                 // Contested-Zone Clearance FSM (b1cba4cf calibrated Euclidean distance; headless-safe):
                 // pause normal builds through R_clear / VerifyClear(300t), and pause active breach repairs while
                 // enemies remain inside R_native_block_cal (registering the sector for clearance sortie dispatch).
-                if(frontierName!=null && IsBuildSiteContestedByClearance(tick,site.X,site.Y,site.Mapper,0,observedAllEnemyUnits ?? observedEnemyTroops,observedRepair)) {
+                if(frontierName!=null && IsBuildSiteContestedByClearance(tick,site.X,site.Y,site.Mapper,0,clearanceFoes,observedRepair)) {
                     site.Next=0;
                     enemyPausedBreach=true;
                     if(tick>=nextBreachPauseLog) {
@@ -725,8 +1203,8 @@ public sealed unsafe partial class Captain
                     enemyPausedBreach=true;
                     continue;
                 }
-                if(frontierName!=null && site.Tries>=2 &&
-                    HasEnemyNearBuildProblemBand(site.X,site.Y,site.Mapper,observedAllEnemyUnits ?? observedEnemyTroops)) {
+                if(frontierName!=null && !peaceActive && site.Tries>=2 &&
+                    HasEnemyNearBuildProblemBand(site.X,site.Y,site.Mapper,clearanceFoes)) {
                     ReportBuildSiteProblemBuild(tick,site.X,site.Y,site.Mapper,0);
                     site.Next=0;
                     enemyPausedBreach=true;
@@ -735,7 +1213,7 @@ public sealed unsafe partial class Captain
                 if(wall && !site.TowerAccess && RepairWallWouldTrapInterior(site,buildings))continue;
                 if(!FrontierAccessReady(site,own))continue;
                 if(CurtainWallBlockedByUnbuiltGate(site,buildings,observedRepair))continue;
-                if(CurtainWallBlockedByUnbuiltTower(site,buildings,observedRepair))continue;
+                if(CurtainWallBlockedByUnbuiltTower(site,buildings,observedRepair,activeReservedTowers))continue;
                 if(!observedRepair && curtainDeferred && (wall && !site.TowerAccess || IsStoneGateMapper(mapper)))continue;
                 // Once a priority climbable tower stands while saving stone to seal the curtain,
                 // do not drain stone below the seal threshold on additional unstarted towers.
@@ -780,7 +1258,7 @@ public sealed unsafe partial class Captain
                     if(site.Tries>=4 || onStandingFarm)continue;
                 }
                 if (tile.path_connection_layer<=0 || tile.structure_layer!=0 || onStandingFarm || StandingWall(tile) || (shared==null && site.Tries>=6)) continue;
-                int cost=(wall || crenel)?1:mapper==StairMapper?6:mapper==SquareTowerMapper?35:mapper==RoundTowerMapper?40:10;
+                int cost=CurtainSiteStoneCost(mapper);
                 // Preserve the first barracks allocation from all new masonry.
                 // Previously observed curtain/gate repairs retain emergency priority.
                 bool actualRepair=observedRepair;
@@ -794,6 +1272,15 @@ public sealed unsafe partial class Captain
                     }
                     continue;
                 }
+                // If closing a plain curtain wall across an unbuildable tower's footprint, demote that
+                // tower now so any missing boundary outline cursor tile (e.g. East/South SquareTower 113)
+                // is restored as a plain wall tile and the perimeter seals cleanly.
+                if(wall && !site.TowerAccess && !observedRepair && shared!=null && curtain!=null) {
+                    Site overlapped=curtain.FirstOrDefault(t=>CastleTowerMapper(t.Mapper) && !t.Confirmed &&
+                        !activeReservedTowers.Contains(t) && !IsTowerStanding(t,buildings) &&
+                        InTowerFootprint(site.X,site.Y,t.X,t.Y,t.Mapper));
+                    if(overlapped!=null) DemoteUnbuildableTowerToCurtainWall(tick,overlapped,buildings,read);
+                }
                 LogEstateOrder(tick,hud,observedRepair ? "breach repair" : immediateOnly ? "close-threat fortification" : "curtain fortification",
                     mapper,site.X,site.Y,"assigned site at keep distance "+SupportDistance(site.X,site.Y,home.X,home.Y));
                 if(wall || crenel || mapper==StairMapper) {
@@ -803,13 +1290,32 @@ public sealed unsafe partial class Captain
                 if(observedRepair)
                     Log(tick,"Castle breach repair: "+(IsStoneGateMapper(mapper) ? "replacing destroyed gatehouse" : "re-sealing breached wall")+" at "+site.X+","+site.Y+".");
                 site.Tries++;
-                site.Next=tick+(observedRepair ? (site.Tries<3 ? 240 : 1200) : shared!=null && site.Tries>=3 ? 1800 : 360);
-                nextCurtainBuild=tick+(observedRepair ? 20 : 60);
+                site.Next=tick+(observedRepair ? (site.Tries<3 ? 240 : 1200) :
+                    mapper==StairMapper && site.Tries>=3 ? 60 :
+                    shared!=null && site.Tries>=3 ? 1800 : 360);
+                int cadence=PeacePhasePolicy.CurtainBuildCadenceTicks(observedRepair,frontierName!=null,enclosed,CurrentPeacePhase(hud));
+                nextCurtainBuild=tick+cadence;
                 return true;
             }
         }
+        // Final-gap outline tower check: if an unbuildable tower sits directly on the boundary outline
+        // without a plain wall tile at its cursor, demote it to a wall so LayerSealed never stalls on a 1-tile hole.
+        if(!enclosed && shared!=null && curtain!=null && !curtainDeferred) {
+            Site outlineGapTower=curtain.FirstOrDefault(t=>CastleTowerMapper(t.Mapper) && !t.Confirmed &&
+                !activeReservedTowers.Contains(t) && !IsTowerStanding(t,buildings) &&
+                shared.IsOnBoundaryOutline(t.X,t.Y) &&
+                !curtain.Any(w=>w.Mapper==WallMapper && !w.TowerAccess && w.X==t.X && w.Y==t.Y) &&
+                !TeamEnclosure.NaturalBarrier(read(t.X,t.Y)) && !StandingWall(read(t.X,t.Y)) &&
+                !IsPeaceOutpostBlockedSite(new Site{X=t.X,Y=t.Y,Mapper=WallMapper},clearanceFoes) &&
+                !IsTowerContestedByClearanceReadOnly(new Site{X=t.X,Y=t.Y,Mapper=WallMapper},clearanceFoes));
+            if(outlineGapTower!=null && DemoteUnbuildableTowerToCurtainWall(tick,outlineGapTower,buildings,read)) {
+                nextCurtainBuild=tick+10;
+                return false;
+            }
+        }
         FinalizePerimeterEnclosure(tick,buildings);
-        nextCurtainBuild=tick+(enemyPausedBreach ? 10 : 60);
+        int pollCadence=enemyPausedBreach ? 10 : PeacePhasePolicy.CurtainBuildCadenceTicks(false,frontierName!=null,enclosed,CurrentPeacePhase(hud));
+        nextCurtainBuild=tick+pollCadence;
         return false;
     }
 }

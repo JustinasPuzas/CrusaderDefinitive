@@ -90,8 +90,12 @@ public sealed unsafe partial class Captain
     // Calibrated DE 2.8.2 (b1cba4cf) live Euclidean check for any build/repair site.
     // Headless problem_build == 0, so we ALWAYS evaluate live enemy distance directly
     // AND also widen dynamically if live problem_build != 0 is observed.
+    // During PeaceActive, do NOT deadlock P1 fortification via Clearance FSM pauses over
+    // unattackable peace-time map outposts (with 0 recruits); native R=15.0 refusals are
+    // handled cleanly via bypass/shift/blacklist instead.
     private bool IsBuildSiteContestedByClearance(int tick, int x, int y, int mapper, int structureType, List<Soldier> foes, bool emergencyBreachRepair = false)
     {
+        if (peaceActive) return false;
         int key = ClearancePolicy.SectorKey(x, y);
         var sectors = ClearanceSectors;
         ClearanceSector sector;
@@ -151,6 +155,7 @@ public sealed unsafe partial class Captain
 
     private bool IsMoatSiteContestedByClearance(int tick, int x, int y, List<Soldier> troops)
     {
+        if (peaceActive) return false;
         int key = ClearancePolicy.SectorKey(x, y);
         var sectors = ClearanceSectors;
         bool siegeThreat = ClearanceSiegeThreatPresent(troops);
@@ -185,6 +190,7 @@ public sealed unsafe partial class Captain
 
     private void ReportBuildSiteProblemBuild(int tick, int x, int y, int mapper, int structureType = 0)
     {
+        if (peaceActive) return;
         int key = ClearancePolicy.SectorKey(x, y);
         var sectors = ClearanceSectors;
         ClearanceSector sector;
@@ -240,7 +246,7 @@ public sealed unsafe partial class Captain
     // Enforces: <= 40% surplus, >= 1.35x local threat, homeReserve >= 16, and ProtectFrontierLord priority.
     private bool RunContestedBuildClearance(int tick, List<Soldier> ours, List<Soldier> foes, List<Building> buildings)
     {
-        if (home == null || ours == null) return false;
+        if (peaceActive || home == null || ours == null) return false;
         var partySet = ClearanceParty;
         bool siegeThreat = ClearanceSiegeThreatPresent(foes);
         RefreshClearanceSectors(tick, foes, siegeThreat);
