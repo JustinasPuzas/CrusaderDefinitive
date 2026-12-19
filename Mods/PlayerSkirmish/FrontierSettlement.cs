@@ -175,11 +175,15 @@ public sealed unsafe partial class Captain
         bool religionSite = IsReligionStructure(plan.Type);
         int mapperGold = MapperGoldCost(plan.Building.Mapper);
         int goldCost = (frontierName == "The Copper Rider" || fearSite || religionSite) ? mapperGold : 0;
+        bool wartimeLeanGoodFear = fearSite && IsGoodFearStructure(plan.Type) && WartimeLeanGoodFearEligible(hud);
         if (goldCost > 0) {
-            if (frontierName == "The Copper Rider" && !CopperCanSpend(hud, goldCost)) return false;
+            if (frontierName == "The Copper Rider" && !wartimeLeanGoodFear && !CopperCanSpend(hud, goldCost)) return false;
             if ((fearSite || religionSite) && hud != null) {
                 int avail = hud->gold - PendingGoldDebits(hud->game_time);
-                if (avail - goldCost < WorkforceBudget.OperatingCashReserve) return false;
+                int cashReserve = wartimeLeanGoodFear
+                    ? GoodFearCashReserve(hud)
+                    : WorkforceBudget.OperatingCashReserve;
+                if (avail - goldCost < cashReserve) return false;
             }
         }
         // The human build menu calls the same managed availability check.

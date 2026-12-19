@@ -459,9 +459,10 @@ public sealed unsafe partial class Captain
         bool allowFarFallback=!hasStandingFood && (gold<0 || gold>=FarFarmMinGold);
         int granKeepOffset=own.Where(b=>b.Type==Granary)
             .Select(h=>SupportDistance(home.X,home.Y,h.X,h.Y)).DefaultIfEmpty(0).Max()+OrchardOriginOffset+4;
+        var alliedEstateSeats=EffectiveAlliedEstateSeats();
         int localX, localY, localDist;
         bool hasLocal=SelectCopperOrchardSite(home,plan.Radius,own,world,closedWorkerGates.Keys,orchardTimeouts,
-            read,reserved,allowed,out localX,out localY,out localDist);
+            read,reserved,allowed,out localX,out localY,out localDist,alliedEstateSeats);
         bool localAcceptable=hasLocal &&
             (localDist<=MaxFarmWalkSteps || allowFarFallback && localDist<=FarFarmAbsoluteMaxSteps);
         if(hasLocal && localDist<=MaxFarmWalkSteps && localDist<=Math.Max(0,plan.Radius-granKeepOffset)) {
@@ -474,7 +475,7 @@ public sealed unsafe partial class Captain
         int wideX, wideY, wideDist, usedRadius;
         bool hasWide=SelectFrontierFarmSite(Orchard,home,Math.Max(plan.Radius+45,135),clock,own,world,
             closedWorkerGates.Keys,farmSiteRetryAfter,farmBlacklistedSites,read,reserved,allowed,
-            out wideX,out wideY,out wideDist,out usedRadius,MaxFarmWalkSteps,allowFarFallback);
+            out wideX,out wideY,out wideDist,out usedRadius,MaxFarmWalkSteps,allowFarFallback,alliedEstateSeats);
         if(localAcceptable && (!hasWide || localDist<=wideDist)) {
             x=localX; y=localY;
             int site=EstateCell(x,y);
@@ -650,7 +651,7 @@ public sealed unsafe partial class Captain
         Dictionary<long,int> retryAfter,HashSet<long> blacklisted,
         Func<int,int,E.LogicDebugInfo> terrain,Func<int,int,bool> reserved,Func<int,int,bool> allowed,
         out int x,out int y,out int distance,out int usedRadius,
-        int maxWalkSteps=MaxFarmWalkSteps,bool allowFarFallback=false)
+        int maxWalkSteps=MaxFarmWalkSteps,bool allowFarFallback=false,HashSet<int> alliedSeats=null)
     {
         x=y=distance=usedRadius=0;
         if(keep==null || terrain==null)return false;
@@ -699,7 +700,7 @@ public sealed unsafe partial class Captain
             var tile=read(px,py);
             if(tile.town_oasis<=0 || !OrchardPlotTile(tile) || tile.town_iron>0 || tile.town_stone_value>0)return;
             if(IsFarmSiteRejected(retryAfter,blacklisted,type,px,py,clock))return;
-            if(!WithinKeepEstate(keep,world,px,py))return;
+            if(!WithinKeepEstate(keep,world,px,py,alliedSeats))return;
             fertileCells.Add(cell);
         };
 
@@ -830,7 +831,7 @@ public sealed unsafe partial class Captain
         int distance, usedRadius;
         if(!SelectFrontierFarmSite(plan.Type,home,plan.Radius,clock,own,world,closedWorkerGates.Keys,
             farmSiteRetryAfter,farmBlacklistedSites,read,reserved,allowed,out x,out y,out distance,out usedRadius,
-            MaxFarmWalkSteps,allowFarFallback))
+            MaxFarmWalkSteps,allowFarFallback,EffectiveAlliedEstateSeats()))
             return false;
         string hubLabel=(plan.Type==WheatFarm || plan.Type==HopsFarm) ? "stockpile" : "granary";
         reason="fertile clear "+plan.Name+" footprint (radius "+usedRadius+") with a worker-linked "+hubLabel+
@@ -885,7 +886,8 @@ public sealed unsafe partial class Captain
 
     private static bool SelectCopperOrchardSite(Building keep,int radius,List<Building> own,List<Building> world,
         IEnumerable<int> closedGates,Dictionary<int,int> timeouts,Func<int,int,E.LogicDebugInfo> terrain,
-        Func<int,int,bool> reserved,Func<int,int,bool> allowed,out int x,out int y,out int distance)
+        Func<int,int,bool> reserved,Func<int,int,bool> allowed,out int x,out int y,out int distance,
+        HashSet<int> alliedSeats=null)
     {
         x=y=distance=0;
         if(keep==null)return false;
@@ -934,7 +936,7 @@ public sealed unsafe partial class Captain
         // Validate expensive footprint, reservation, estate and post-placement checks lazily in
         // priority order so search stops as soon as pre-placement distance exceeds the best route.
         Func<int,int,bool> eligible=(px,py)=>
-            OrchardFootprintClear(px,py,read,isReserved) && WithinKeepEstate(keep,world,px,py) &&
+            OrchardFootprintClear(px,py,read,isReserved) && WithinKeepEstate(keep,world,px,py,alliedSeats) &&
             (allowed==null || allowed(px,py));
         int site=SelectPostPlacementOrchard(candidates,keepSeeds,granarySeeds,workerGround,preGranaryDist,read,eligible,out distance);
         if(site<0)return false;
@@ -1701,11 +1703,53 @@ public sealed unsafe partial class Captain
             ", "+why+", next native review "+retry.Next+".");
     }
 
-    private static bool WithinKeepEstate(Building keep,IList<Building> buildings,int x,int y)
+    private const int AlliedKeepCoreHalo=12;
+
+    private HashSet<int> EffectiveAlliedEstateSeats()
     {
+        HashSet<int> allies=null;
+        if(alliedLords!=null && alliedLords.Count>0) {
+            foreach(int s in alliedLords) {
+                if(s!=seat && !Opposes(s)) {
+                    if(allies==null)allies=new HashSet<int>();
+                    allies.Add(s);
+                }
+            }
+        }
+        if(frontierBuilders!=null && frontierBuilders.Length>1) {
+            for(int i=0;i<frontierBuilders.Length;i++) {
+                int s=frontierBuilders[i];
+                if(s!=seat && !Opposes(s)) {
+                    if(allies==null)allies=new HashSet<int>();
+                    allies.Add(s);
+                }
+            }
+        }
+        return allies;
+    }
+
+    private bool WithinKeepEstate(Building keep,IList<Building> buildings,int x,int y)
+    {
+        return WithinKeepEstate(keep,buildings,x,y,EffectiveAlliedEstateSeats());
+    }
+
+    private static bool WithinKeepEstate(Building keep,IList<Building> buildings,int x,int y,HashSet<int> alliedSeats)
+    {
+        if(keep==null || buildings==null)return true;
         int distance=SupportDistance(keep.X,keep.Y,x,y);
-        return !buildings.Any(b=>b.Owner!=keep.Owner && IsKeep(b.Type) &&
-            SupportDistance(b.X,b.Y,x,y)<distance);
+        for(int i=0;i<buildings.Count;i++) {
+            var b=buildings[i];
+            if(b==null || b.Owner==keep.Owner || !IsKeep(b.Type))continue;
+            int otherDist=SupportDistance(b.X,b.Y,x,y);
+            if(alliedSeats!=null && alliedSeats.Contains(b.Owner)) {
+                // Close allied teammate keeps share surrounding estate outside the ally's immediate keep core
+                // so 2v2 maps like MP-Two Falls never lock S1 out of hovels, farms, or quarries.
+                if(otherDist<AlliedKeepCoreHalo)return false;
+                continue;
+            }
+            if(otherDist<distance)return false;
+        }
+        return true;
     }
 
     private bool EstatePlacement(Plan plan, List<Building> own, List<Building> buildings,
@@ -1786,7 +1830,7 @@ public sealed unsafe partial class Captain
         Dictionary<int,int> retryAfter,HashSet<int> blacklisted,
         Func<int,int,E.LogicDebugInfo> terrain,Func<int,int,bool> reserved,Func<int,int,bool> allowed,
         out int x,out int y,out List<int> surveyedTrees,out int usedRadius,
-        Func<int,int,bool> treeHazardous = null)
+        Func<int,int,bool> treeHazardous = null,HashSet<int> alliedSeats = null)
     {
         x=y=usedRadius=0;
         var foundTrees=new List<int>();
@@ -1831,7 +1875,7 @@ public sealed unsafe partial class Captain
                     for(int ty=minY;ty<=maxY;ty+=step) {
                         if(prevRadius>=0 && Math.Abs(tx-keep.X)<=prevRadius && Math.Abs(ty-keep.Y)<=prevRadius)continue;
                         if(!ChoppableWildTree(tx,ty,read(tx,ty),world))continue;
-                        if(!WithinKeepEstate(keep,world,tx,ty))continue;
+                        if(!WithinKeepEstate(keep,world,tx,ty,alliedSeats))continue;
                         if(treeHazardous!=null && treeHazardous(tx,ty))continue;
                         int cell=EstateCell(tx,ty);
                         if(seenTrees.Add(cell)) {
@@ -1901,7 +1945,7 @@ public sealed unsafe partial class Captain
                             int candKey=EstateCell(px,py);
                             if(checkedGeometries.Contains(candKey))continue;
                             if(IsWoodcutterSiteRejected(retryAfter,blacklisted,px,py,clock) ||
-                                !WithinKeepEstate(keep,world,px,py) ||
+                                !WithinKeepEstate(keep,world,px,py,alliedSeats) ||
                                 !WoodcutterFootprintClear(px,py,read,isReserved)) {
                                 checkedGeometries.Add(candKey);
                                 continue;
@@ -1973,7 +2017,7 @@ public sealed unsafe partial class Captain
         int usedRadius;
         bool found=SelectFrontierWoodcutterSite(home,plan.Radius,clock,own,world,closedWorkerGates.Keys,
             woodcutterSiteRetryAfter,woodcutterBlacklistedSites,read,reserved,allowed,out x,out y,out trees,out usedRadius,
-            (tx,ty)=>IsWoodcutterZoneHazardous(tx,ty,clock));
+            (tx,ty)=>IsWoodcutterZoneHazardous(tx,ty,clock),EffectiveAlliedEstateSeats());
         estateTimberTrees=found ? trees : new List<int>();
         nextEstateTimberSurvey=tick+1200;
         if(!found)return false;

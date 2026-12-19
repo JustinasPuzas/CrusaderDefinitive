@@ -83,6 +83,7 @@ public sealed unsafe partial class Captain
     private const int FrontierExpansionCashReserve = 450;
     private const int FrontierHeavyExpansionCashReserve = 700;
     private int observedPopulation, observedHousingCap, observedRationing = 2, observedGold = -1, observedClock;
+    private int observedWood, observedBows, observedCrossbows, observedIron, observedPikes, observedMetalArmour;
     private FoodMixTarget frontierFoodMix;
     private ManufacturingModeDecision frontierBreadPlan;
     private DoubleRationsDecision lastDoubleRationsDecision;
@@ -370,6 +371,12 @@ public sealed unsafe partial class Captain
         observedPopulation = hud->population;
         observedHousingCap = hud->housing_cap;
         observedRationing = hud->rationing;
+        observedWood = hud->resources[GoodWood];
+        observedBows = hud->resources[GoodBows];
+        observedCrossbows = hud->resources[GoodCrossbows];
+        observedIron = hud->resources[GoodIron];
+        observedPikes = hud->resources[GoodPikes];
+        observedMetalArmour = hud->resources[GoodMetalArmour];
         ObserveProductionRampClocks(hud->game_time);
         int housingTarget = Math.Max(hud->population, hud->housing_cap);
         int targetPop = Math.Max(24, Math.Min(housingTarget, hud->population + 16));
@@ -548,9 +555,51 @@ public sealed unsafe partial class Captain
         return 1;
     }
 
-    private int FrontierSupplyGoal(Plan plan,int normal)
+    private bool RangedWeaponsDepleted(int bows, int crossbows)
+    {
+        if (bows < 5 && crossbows < 5) return true;
+        return frontierRangedComp.FletcherMakesBows ? bows < 5 : crossbows < 5;
+    }
+
+    private bool RangedWeaponsDepleted(E.PlayStateReturnData* hud)
+    {
+        if (hud == null) return RangedWeaponsDepleted(observedBows, observedCrossbows);
+        return RangedWeaponsDepleted(hud->resources[GoodBows], hud->resources[GoodCrossbows]);
+    }
+
+    private int WoodSurplusFletcherGoal(int baseGoal, int wood, int bows, int crossbows, int population)
+    {
+        if (wood < 80 || !RangedWeaponsDepleted(bows, crossbows)) return baseGoal;
+        int desired = wood >= 160 ? 8 : wood >= 120 ? 6 : 4;
+        int popCap = population > 0 ? Math.Max(4, Math.Min(8, population / 10)) : 6;
+        int scaled = Math.Min(desired, popCap);
+        return Math.Max(baseGoal, scaled);
+    }
+
+    private int FrontierSupplyGoal(Plan plan, int normal)
+    {
+        return FrontierSupplyGoal(plan, normal, null);
+    }
+
+    private int FrontierSupplyGoal(Plan plan, int normal, E.PlayStateReturnData* hud)
     {
         if(frontierName==null)return normal;
+        int wood = hud != null ? hud->resources[GoodWood] : observedWood;
+        int bows = hud != null ? hud->resources[GoodBows] : observedBows;
+        int crossbows = hud != null ? hud->resources[GoodCrossbows] : observedCrossbows;
+        int iron = hud != null ? hud->resources[GoodIron] : observedIron;
+        int pikes = hud != null ? hud->resources[GoodPikes] : observedPikes;
+        int metalArmour = hud != null ? hud->resources[GoodMetalArmour] : observedMetalArmour;
+        int pop = hud != null && hud->population > 0 ? hud->population : observedPopulation;
+        if(plan.Type==Fletcher) {
+            return WoodSurplusFletcherGoal(normal, wood, bows, crossbows, pop);
+        }
+        if(plan.Type==Poleturner && wood>=100 && pikes<5 && Count(counts,Armoury)>0) {
+            return Math.Max(normal, wood>=150 ? 3 : 2);
+        }
+        if(plan.Type==Armourer && frontierIron && iron>=15 && wood>=80 && metalArmour<5 && Count(counts,Armoury)>0) {
+            return Math.Max(normal, iron>=25 ? 4 : 3);
+        }
         if(plan.Type==Woodcutter) {
             if(ShouldCapStalledZeroWoodWoodcutters(observedClock))
                 return Math.Min(normal,WoodcutterZeroWoodStalledCap);
@@ -1751,10 +1800,18 @@ public sealed unsafe partial class Captain
         }
         // The first armoury and barracks must be affordable in a settlement
         // that never banks 1,400 gold. Barracks construction consumes stone.
+        // When wood stock is high (>= 80) and ranged weapon stocks are depleted,
+        // scale Fletchers in P0/P1/P2 without waiting for 600g peacetime cash.
+        bool woodSurplusFletcher=plan.Type==Fletcher && hud->resources[GoodWood]>=80 && RangedWeaponsDepleted(hud);
         bool militarySite=plan.Type==Armoury || plan.Type==StoneBarracks || plan.Type==Fletcher ||
             (frontierIron && (plan.Type==Armourer || plan.Type==Blacksmith));
-        int operatingCash=plan.Type==StoneBarracks ? 200 : plan.Type==Armoury ? 300 : 600;
-        if(militarySite && (hud->gold<operatingCash || hud->total_food<35 || hud->population<45))return false;
+        int operatingCash=plan.Type==StoneBarracks ? 200
+            : plan.Type==Armoury ? 300
+            : woodSurplusFletcher ? (!peaceActive && hud->resources[GoodWood]>=100 ? 200 : 250)
+            : 600;
+        int minFood=woodSurplusFletcher ? 20 : 35;
+        int minPop=woodSurplusFletcher ? 28 : 45;
+        if(militarySite && (hud->gold<operatingCash || hud->total_food<minFood || hud->population<minPop))return false;
         if(plan.Type==Bakery && hud->resources[GoodFlour]<8) {
             bool allowAridFlour=frontierBreadPlan.Mode==ManufacturingMode.BuyFlourAndBake && Count(counts,Market)>0;
             bool allowAridWheat=(frontierBreadPlan.Mode==ManufacturingMode.BuyRawAndCraft ||
@@ -2696,6 +2753,18 @@ public sealed unsafe partial class Captain
         if (religionBlacklistedSites != null) religionBlacklistedSites.Remove(key);
     }
 
+    private bool WartimeLeanGoodFearEligible(E.PlayStateReturnData* hud)
+    {
+        return !peaceActive && hud != null && hud->total_food >= 20 && CountFrontierCombatTroops(hud) >= 20;
+    }
+
+    private int GoodFearCashReserve(E.PlayStateReturnData* hud)
+    {
+        return WartimeLeanGoodFearEligible(hud)
+            ? WorkforceBudget.OperatingCashReserve / 2
+            : WorkforceBudget.OperatingCashReserve;
+    }
+
     private FearEconomySnapshot BuildFrontierFearSnapshot(int tick, E.PlayStateReturnData* hud, List<Building> own)
     {
         FearEconomySnapshot snap = default(FearEconomySnapshot);
@@ -2892,7 +2961,7 @@ public sealed unsafe partial class Captain
         snap.Popularity = hud->popularity;
         snap.BaseNonTaxPop25 = baseNonTax25;
         snap.Gold = availGold;
-        snap.OperatingCashReserve = WorkforceBudget.OperatingCashReserve;
+        snap.OperatingCashReserve = GoodFearCashReserve(hud);
         snap.EnforceCashReserve = true;
         snap.HorizonMonths = horizonMo;
         snap.CurrentPosture = currentPosture;
@@ -3706,7 +3775,7 @@ public sealed unsafe partial class Captain
             int cost = MapperGoldCost(opt.Mapper);
             if (frontierFearSpendGold + cost > MaxFearMatchSpendGold) return false;
             int availGold = LiveAvailableGold(hud, PendingGoldDebits(clock), 0);
-            if (availGold - cost < WorkforceBudget.OperatingCashReserve) return false;
+            if (availGold - cost < GoodFearCashReserve(hud)) return false;
             int x, y;
             string why;
             if (!FindSafeFearPlacementSite(opt, clock, own, buildings, out x, out y, out why))

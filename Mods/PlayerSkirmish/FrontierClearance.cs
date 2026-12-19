@@ -105,8 +105,16 @@ public sealed unsafe partial class Captain
         bool inTrigger = ClearanceHasEnemy(x, y, mapper, structureType, sector.DynamicExtra, false, false, false, foes);
         bool inClear = inTrigger || ClearanceHasEnemy(x, y, mapper, structureType, sector.DynamicExtra, false, false, true, foes);
 
-        // If the sector is already tracking a focus tile, also preserve hysteresis around that focus tile.
-        if (sector.State != ClearanceState.Clear && (sector.FocusX != x || sector.FocusY != y))
+        // Per-site / per-sector isolation: if this sector is tracking a distant contested focus tile (> 6 tiles away)
+        // and this specific site has no enemy within R_clear, let this uncontested site build without mutating the
+        // contested focus sector's state.
+        bool nearFocus = sector.State == ClearanceState.Clear ||
+            SupportDistance(x, y, sector.FocusX, sector.FocusY) <= 6;
+        if (!nearFocus && !inTrigger && !inClear)
+            return false;
+
+        // If the sector is already tracking a nearby focus tile (<= 6 tiles), preserve hysteresis around that focus tile.
+        if (sector.State != ClearanceState.Clear && nearFocus && (sector.FocusX != x || sector.FocusY != y))
         {
             if (!inClear && ClearanceHasEnemy(sector.FocusX, sector.FocusY, sector.Mapper, sector.StructureType,
                 sector.DynamicExtra, sector.IsMoatAction, ClearanceSiegeThreatPresent(foes), true, foes))
