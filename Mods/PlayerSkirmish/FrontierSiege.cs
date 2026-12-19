@@ -53,15 +53,71 @@ public sealed unsafe partial class Captain
     private int nextBatteryFormation,batteryFrontX,batteryFrontY,batteryRangedX,batteryRangedY,batteryReserveX,batteryReserveY;
     private bool batteryFormationReady;
     private readonly HashSet<uint> breachParty=new HashSet<uint>();
+    private Dictionary<int,int[]> trackedEnemyForts=new Dictionary<int,int[]>();
+    private bool enemyFortDestroyed;
+    private int destroyedFortX,destroyedFortY;
 
     private static int SiegeCrewSize(Soldier piece) {return piece.Type==FieldTrebuchet ? 3 : 2;}
     private static int ShotDistance(int x,int y,int a,int b)
     {int dx=x-a,dy=y-b;return (int)Math.Ceiling(Math.Sqrt(dx*dx+dy*dy));}
     private static int BombardRange(Soldier piece) {return piece.Type==FieldTrebuchet ? 78 : 58;}
+    private static bool OffensiveSiegeEngine(Soldier unit)
+    {return unit.Type==FieldCatapult || unit.Type==FieldTrebuchet || unit.Type==SiegeTowerUnit || unit.Type==BatteringRam;}
     private static bool BreachInfantry(Soldier unit)
     {return unit.Type==Spearman || FormationHeavy(unit) || unit.Type==Sapper || unit.Type==BedouinDemolisher;}
+    private static bool BreachAssaultUnit(Soldier unit)
+    {return BreachInfantry(unit) || unit.Type==Knight || unit.Type==CamelLancer || unit.Type==BedouinHeavyCamel || unit.Type==Assassin;}
     private static bool BatteryHeavy(Soldier unit) {return FormationHeavy(unit);}
     private static bool BatteryShooter(Soldier unit) {return Ranged(unit.Type) || unit.Type==BedouinSkirmisher;}
+
+    private Func<int,int,E.LogicDebugInfo> SiegeTerrainRead()
+    {
+        if(siegeTerrain!=null && siegeTerrain!=Terrain)return siegeTerrain;
+        return layerTerrain ?? siegeTerrain ?? Terrain;
+    }
+
+    private bool OwnKeepSealed(List<Building> sites)
+    {
+        var read=SiegeTerrainRead();
+        if(sites!=null && previousPerimeters!=null &&
+            previousPerimeters.Any(p=>p!=null && p.Keeps!=null && p.Keeps.Count>0 && p.Sites!=null && p.Sites.Count>0 && p.LayerSealed(sites,read)))
+            return true;
+        if(sites!=null && shared!=null && shared.Keeps!=null && shared.Keeps.Count>0 && shared.Sites!=null && shared.Sites.Count>0)
+            return shared.LayerSealed(sites,read);
+        return enclosed;
+    }
+
+    private bool EnemyCrippledOrExposed(List<Building> sites,int defenders,bool fortress)
+    {
+        if(assassinOpening)return true;
+        if(!fortress && defenders<=4)return true;
+        bool enemyCanHire=sites!=null && enemy!=null && sites.Any(b=>b.Owner==enemy.Owner &&
+            (b.Type==MercenaryPost || b.Type==StoneBarracks || b.Type==BedouinStockade));
+        return !enemyCanHire && defenders<=8;
+    }
+
+    private bool AllyActivelyUnderSiege()
+    {
+        return reliefSeat>0 || allyDefenses!=null && allyDefenses.Values.Any(a=>a!=null && a.Helping);
+    }
+
+    private bool OwnKeepReadyForOffensiveSiege(List<Building> sites,List<Soldier> ours,int defenders,bool fortress)
+    {
+        if(home==null || enemy==null)return false;
+        if(OwnKeepSealed(sites))return true;
+        if(SupportDistance(home.X,home.Y,enemy.X,enemy.Y)<=95)return true;
+        if(EnemyCrippledOrExposed(sites,defenders,fortress))return true;
+        if(AllyActivelyUnderSiege())return true;
+        int totalCombat=ours.Count(FieldSoldier);
+        int viableGarrison=opponents!=null && opponents.Count>1 ? 28 : 24;
+        int atHomeGuards=frontierHomeGuard.Count;
+        if(sites!=null) {
+            var forts=sites.Where(CastleOwnFort).Where(b=>SupportDistance(home.X,home.Y,b.X,b.Y)<=55).ToList();
+            if(forts.Count>0)
+                atHomeGuards+=ours.Count(u=>!frontierHomeGuard.Contains(u.Serial) && CastleShooter(u) && CastleOnTower(u,forts));
+        }
+        return atHomeGuards>=viableGarrison && totalCombat>=viableGarrison+40;
+    }
 
     private bool SiegeGround(int x,int y)
     {
@@ -107,9 +163,17 @@ public sealed unsafe partial class Captain
 
     private static bool GuardArcher(Soldier u) {return u.Type==Crossbowman || u.Type==Archer || u.Type==Bow || u.Type==Sling;}
     private static bool FieldSoldier(Soldier u) {return SupportFighter(u) && u.Type!=SupportSlave && u.Type!=BedouinHealer;}
+    private int ActiveHomeThreat()
+    {
+        return Math.Max(frontierThreat,Math.Max(closeWorkforceThreat,castleIncomingCount));
+    }
+
     private int HomeDefenders(int size)
     {
-        return Math.Max(12,Math.Max((size+4)/5,frontierThreat+12));
+        int activeThreat=ActiveHomeThreat();
+        if(activeThreat>0 || castleDefenseStarted>0)
+            return Math.Max(12,Math.Min(Math.Max(12,(size*2)/5),activeThreat+12));
+        return Math.Max(12,Math.Min(20,(size+4)/5));
     }
 
     private void SurveyFrontierArmy(int tick,List<Soldier> troops,List<Building> sites)
@@ -128,35 +192,78 @@ public sealed unsafe partial class Captain
         frontierAllies=troops.Count(u=>u.Owner!=seat && frontierBuilders.Contains(u.Owner) && FieldSoldier(u) && u.Distance(enemyKeep.X,enemyKeep.Y)<85);
         foreach(var serial in closeVolleyUntil.Where(k=>k.Value<=tick).Select(k=>k.Key).ToList())closeVolleyUntil.Remove(serial);
         foreach(var serial in closeVolleyTargets.Where(k=>k.Value<=tick).Select(k=>k.Key).ToList())closeVolleyTargets.Remove(serial);
-        SelectHomeGuard(ours);
-        defendersAtKeep=ours.Count(u=>FieldSoldier(u) && u.Distance(home.X+3,home.Y+3)<=30);
         closeWorkforceThreat=troops.Count(u=>Opposes(u.Owner) && (FieldSoldier(u) || Siege(u.Type)) &&
             u.Distance(home.X+3,home.Y+3)<=24);
+        SelectHomeGuard(ours,sites);
+        defendersAtKeep=ours.Count(u=>FieldSoldier(u) && u.Distance(home.X+3,home.Y+3)<=30);
         if(recordMatch)guardCensus=ours;
         frontierColumn.IntersectWith(ours.Select(u=>u.Serial));
+        if(trackedEnemyForts==null)trackedEnemyForts=new Dictionary<int,int[]>();
         if(objectiveSeat!=enemyKeep.Owner) {
             enemyIndustryPeak=0;exposedSince=-1;
             objectiveSeat=enemyKeep.Owner; frontierMarching=false; frontierColumn.Clear();
             musterStart=tick; batteryChosen=0; breachTick=0; lastBatteryTarget=0; nextMarch=0;
+            trackedEnemyForts.Clear(); enemyFortDestroyed=false; destroyedFortX=destroyedFortY=0;
+        }
+        if(sites!=null) {
+            var currentEnemyForts=sites.Where(b=>b.Owner==enemyKeep.Owner && (TeamEnclosure.Tower(b.Type) || TeamEnclosure.Gate(b.Type)) &&
+                SupportDistance(b.X,b.Y,enemyKeep.X,enemyKeep.Y)<=95).ToList();
+            var liveFortIds=new HashSet<int>(currentEnemyForts.Select(b=>b.Id));
+            foreach(var lostId in trackedEnemyForts.Keys.Where(id=>!liveFortIds.Contains(id)).ToList()) {
+                var pos=trackedEnemyForts[lostId];
+                enemyFortDestroyed=true; destroyedFortX=pos[0]; destroyedFortY=pos[1]; breachTick=0;
+                trackedEnemyForts.Remove(lostId);
+            }
+            foreach(var fort in currentEnemyForts) trackedEnemyForts[fort.Id]=new[]{fort.X+3,fort.Y+3};
         }
         SurveyAssassinOpening(tick,troops,sites);
         if(!peaceActive && (musterStart==0 || musterStart<peaceEndTick)) musterStart=tick;
     }
 
-    private void SelectHomeGuard(List<Soldier> ours)
+    private void SelectHomeGuard(List<Soldier> ours) { SelectHomeGuard(ours,null); }
+
+    private void SelectHomeGuard(List<Soldier> ours,List<Building> sites)
     {
-        int quota=HomeDefenders(ours.Count(FieldSoldier));
+        int totalField=ours.Count(FieldSoldier);
+        int activeThreat=ActiveHomeThreat();
+        bool underThreat=activeThreat>0 || castleDefenseStarted>0;
+        bool keepSealed=sites!=null ? OwnKeepSealed(sites) : enclosed;
+        int shooterQuota,heavyCap;
+        if(underThreat) {
+            shooterQuota=Math.Min(Math.Max(12,activeThreat+10),Math.Max(12,(totalField*2)/5));
+            heavyCap=Math.Min(16,Math.Max(4,(activeThreat+4)/2));
+        } else if(keepSealed) {
+            // Quiet sealed castle: keep a safe core garrison (~12 shooters + up to 4 heavy melee)
+            // instead of pinning ~40% (63/160) of an overwhelming army at home.
+            int onTowers=0;
+            if(sites!=null && home!=null) {
+                var forts=sites.Where(CastleOwnFort).Where(b=>SupportDistance(home.X,home.Y,b.X,b.Y)<=55).ToList();
+                if(forts.Count>0) onTowers=ours.Count(u=>CastleShooter(u) && CastleOnTower(u,forts));
+            }
+            shooterQuota=Math.Max(6,Math.Min(12,totalField)-onTowers);
+            heavyCap=Math.Min(4,Math.Max(2,totalField/12));
+        } else {
+            bool multiOpponent=opponents!=null && opponents.Count>1;
+            if(totalField>=64) {
+                shooterQuota=multiOpponent ? 20 : 18;
+                heavyCap=multiOpponent ? 8 : 6;
+            } else {
+                shooterQuota=Math.Min(16,Math.Max(12,(totalField+3)/4));
+                heavyCap=Math.Min(6,Math.Max(2,(shooterQuota+2)/3));
+            }
+        }
         var available=ours.Where(u=>!reliefParty.Contains(u.Serial) && !FrontierSupportReserved(u) &&
             !frontierColumn.Contains(u.Serial) && !batteryScreen.Contains(u.Serial) && !breachParty.Contains(u.Serial) &&
             !resourcePatrol.Contains(u.Serial) && !castleFlank.Contains(u.Serial) && !GateApproachReserved(u) &&
             !RiderManeuverReserved(u)).ToList();
-        var guards=available.Where(GuardArcher).OrderBy(u=>u.Type==Crossbowman?0:u.Type==Sling?2:1)
-            .ThenBy(u=>u.Distance(home.X+3,home.Y+3)).ThenBy(u=>u.Serial).Take(quota).ToList();
         // Never send every foot soldier out with the guns. Keep a blocking line
         // behind the gate, in addition to the shooters; leave a field escort too.
         var line=available.Where(u=>FormationHeavy(u) && u.Distance(home.X+3,home.Y+3)<=55)
             .OrderBy(u=>u.Distance(home.X+3,home.Y+3)).ThenBy(u=>u.Serial).ToList();
-        int hold=Math.Min(Math.Max(2,(quota+2)/3),(line.Count+1)/2);
+        int hold=Math.Min(heavyCap,(line.Count+1)/2);
+        int extraShooters=(!underThreat && !keepSealed && totalField>=64) ? Math.Max(0,heavyCap-hold) : 0;
+        var guards=available.Where(GuardArcher).OrderBy(u=>u.Type==Crossbowman?0:u.Type==Sling?2:1)
+            .ThenBy(u=>u.Distance(home.X+3,home.Y+3)).ThenBy(u=>u.Serial).Take(shooterQuota+extraShooters).ToList();
         frontierHomeGuard.Clear();
         frontierHomeGuard.UnionWith(guards.Concat(line.Take(hold)).Select(u=>u.Serial));
     }
@@ -995,6 +1102,12 @@ public sealed unsafe partial class Captain
         }
         if(lastBatteryTarget!=0 && previousTarget==null) {
             Log(tick,"Bombardment target removed; surveying passage before assault.");
+            enemyFortDestroyed=true;
+            int[] removedPos;
+            if(trackedEnemyForts!=null && trackedEnemyForts.TryGetValue(lastBatteryTarget,out removedPos)) {
+                destroyedFortX=removedPos[0]; destroyedFortY=removedPos[1];
+                trackedEnemyForts.Remove(lastBatteryTarget);
+            }
             lastBatteryTarget=0;breachTick=0;nextBombard=0;
         }
         foreach(var piece in guns) {
@@ -1089,16 +1202,20 @@ public sealed unsafe partial class Captain
             }
         }
         if(!covered) {
+            bool enemyFortress=sites.Any(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)));
+            if(!frontierMarching && !OwnKeepReadyForOffensiveSiege(sites,ours,frontierFoes,enemyFortress))return false;
             if(tick<nextBatteryScreen || tick<screenRouteRetry)return false;
             if(screenRoute==null) {
                 var lead=escorts.OrderBy(u=>u.Distance(batteryX,batteryY)).ElementAt(escorts.Count/2);
                 var forts=sites.Where(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type))).ToList();
                 screenRoute=FindGateRoute(lead.X,lead.Y,batteryX,batteryY,forts,foes,sites);
                 if(screenRoute==null) {
-                    // A physically unsuitable path must release the scored
-                    // destination or all future retries choose the same site.
-                    unreachableBatterySites[batteryX*800+batteryY]=tick+18000;
-                    batteryChosen=0;
+                    // Only blacklist truly disconnected island/cliff battery sites; do not poison
+                    // valid battery sites when our own worker gates are temporarily closed.
+                    if(!OwnPerimeterBlockedByClosedGates(lead.X,lead.Y,sites)) {
+                        unreachableBatterySites[batteryX*800+batteryY]=tick+18000;
+                        batteryChosen=0;
+                    }
                     screenRouteRetry=tick+1800;nextSiteReview=tick+1800;
                     Log(tick,"Battery route unavailable; holding engineers at home.");return false;
                 }
@@ -1325,12 +1442,13 @@ public sealed unsafe partial class Captain
 
     private bool BreachLaneClear(int depth)
     {
+        var read=SiegeTerrainRead();
         // A damaged outer course is not a passage. Check a three-tile lane all
         // the way to the inner landing, including every moat and masonry layer.
         for(int d=depth;d>=Math.Max(3,breachInner);d--)for(int width=-1;width<=1;width++) {
             int x=breachX+d*breachDx-width*breachDy,y=breachY+d*breachDy+width*breachDx;
             if(!GameWorld.ContainsCoordinate(x,y))return false;
-            var tile=siegeTerrain(x,y);
+            var tile=read(x,y);
             if(tile.path_connection_layer<=0 || TeamEnclosure.Wall(tile) || (tile.logic_layer&MoatFlag)!=0 ||
                 tile.structure_layer!=0 && tile.structure_layer!=enemy.Id)return false;
         }
@@ -1342,18 +1460,19 @@ public sealed unsafe partial class Captain
         if(tick<breachTick && breachOuter>0) {
             breachPassable=BreachLaneClear(breachOuter);return true;
         }
+        var read=SiegeTerrainRead();
         int best=int.MaxValue;
         for(int side=0;side<4;side++) {
             int dx=side==0?1:side==1?-1:0,dy=side==2?1:side==3?-1:0;
-            for(int offset=-18;offset<=18;offset+=3) {
+            for(int offset=-27;offset<=27;offset+=3) {
                 int ax=enemy.X+3-dy*offset,ay=enemy.Y+3+dx*offset;
                 int walls=0,moats=0,outer=0;bool blocked=false;
                 // Stop at an inner landing outside the keep's own footprint.
                 // Keep foundations are not an infantry path through the curtain.
-                for(int d=96;d>=12;d--) {
+                for(int d=96;d>=10;d--) {
                     int x=ax+d*dx,y=ay+d*dy;
                     if(!GameWorld.ContainsCoordinate(x,y)){blocked=true;break;}
-                    var tile=siegeTerrain(x,y);
+                    var tile=read(x,y);
                     bool wet=(tile.logic_layer&MoatFlag)!=0,wall=TeamEnclosure.Wall(tile);
                     if(tile.structure_layer!=0 && tile.structure_layer!=enemy.Id || !wet && !wall && tile.path_connection_layer<=0) {blocked=true;break;}
                     if(wet || wall) {outer=Math.Max(outer,d);if(wet)moats++;else walls++;}
@@ -1361,10 +1480,13 @@ public sealed unsafe partial class Captain
                 if(blocked || walls+moats>18)continue;
                 int landing=Math.Max(54,outer+4),x0=ax+landing*dx,y0=ay+landing*dy;
                 if(!SiegeGround(x0,y0))continue;
-                int cost=walls*8+moats*12+SupportDistance(batteryX,batteryY,x0,y0)/2+
+                int destroyedBonus=enemyFortDestroyed && destroyedFortX>0 &&
+                    Math.Abs((destroyedFortX-ax)*dy-(destroyedFortY-ay)*dx)<=8 &&
+                    (destroyedFortX-ax)*dx+(destroyedFortY-ay)*dy>0 ? -16 : 0;
+                int cost=walls*8+moats*12+destroyedBonus+SupportDistance(batteryX,batteryY,x0,y0)/2+
                     foes.Count(u=>(Ranged(u.Type)||Siege(u.Type)) && u.Distance(x0,y0)<35)*10;
                 if(cost>=best)continue;
-                best=cost;breachX=ax;breachY=ay;breachDx=dx;breachDy=dy;breachDepth=outer;breachOuter=landing;breachInner=12;
+                best=cost;breachX=ax;breachY=ay;breachDx=dx;breachDy=dy;breachDepth=outer;breachOuter=landing;breachInner=10;
             }
         }
         breachTick=tick+1800;
@@ -1372,30 +1494,89 @@ public sealed unsafe partial class Captain
         breachPassable=BreachLaneClear(breachOuter);return true;
     }
 
-    private bool WorkBreach(int tick,List<Soldier> field,List<Soldier> foes)
+    private bool WorkBreach(int tick,List<Soldier> field,List<Soldier> foes,bool decisiveBreach=false)
     {
-        if(peaceActive || !FindBreach(tick,foes))return false;
-        var suitable=field.Where(u=>BreachInfantry(u) && !frontierHomeGuard.Contains(u.Serial) &&
+        if(peaceActive)return false;
+        bool foundLane=FindBreach(tick,foes);
+        bool openPassage=foundLane && breachPassable || enemyFortDestroyed && decisiveBreach;
+        var suitable=field.Where(u=>BreachAssaultUnit(u) && !frontierHomeGuard.Contains(u.Serial) &&
             !batteryScreen.Contains(u.Serial) && !resourcePatrol.Contains(u.Serial) && !reliefParty.Contains(u.Serial) &&
             !reliefHomeGuard.Contains(u.Serial) && !FrontierSupportReserved(u) && !GateApproachReserved(u)).ToList();
-        if(!breachPassable) {
+        if(!openPassage) {
             breachParty.Clear();breachHoldUntil=0;breachAssault=false;
+            if(!foundLane)return false;
+            var read=SiegeTerrainRead();
             // Stone is the battery's job. Send dedicated sappers only to fill a
             // nearby, screened moat; ordinary infantry hold outside the curtain.
             int wetDepth=0;
-            for(int d=breachOuter;d>=Math.Max(3,breachInner);d--)if((siegeTerrain(breachX+d*breachDx,breachY+d*breachDy).logic_layer&MoatFlag)!=0){wetDepth=d;break;}
+            for(int d=breachOuter;d>=Math.Max(3,breachInner);d--)if((read(breachX+d*breachDx,breachY+d*breachDy).logic_layer&MoatFlag)!=0){wetDepth=d;break;}
             if(wetDepth==0 || tick<nextStorm)return false;
             int wx=breachX+wetDepth*breachDx,wy=breachY+wetDepth*breachDy;
             var sappers=suitable.Where(u=>u.Type==Sapper && u.Distance(wx,wy)<=18).Take(8).ToList();
             if(sappers.Count<4 || foes.Any(u=>(Ranged(u.Type)||Siege(u.Type)) && u.Distance(wx,wy)<34))return false;
             Order(tick,"Fill siege crossing",sappers,wx,wy,new int[0]);nextStorm=tick+1800;return true;
         }
+        int innerX,innerY;
+        if(foundLane && breachPassable && breachOuter>0) {
+            innerX=breachX+breachInner*breachDx;
+            innerY=breachY+breachInner*breachDy;
+        } else if(destroyedFortX>0 && enemy!=null) {
+            innerX=(destroyedFortX+enemy.X+3)/2;
+            innerY=(destroyedFortY+enemy.Y+3)/2;
+        } else {
+            innerX=enemyLord!=null ? enemyLord.X : enemy.X+3;
+            innerY=enemyLord!=null ? enemyLord.Y : enemy.Y+3;
+        }
+        if(decisiveBreach && enemyLord!=null) {
+            if(tick<nextStorm)return false;
+            var assaultMelee=field.Where(u=>BreachAssaultUnit(u) && !frontierHomeGuard.Contains(u.Serial) &&
+                !resourcePatrol.Contains(u.Serial) && !reliefParty.Contains(u.Serial) && !reliefHomeGuard.Contains(u.Serial) &&
+                !FrontierSupportReserved(u) && !GateApproachReserved(u))
+                .OrderBy(u=>u.Distance(innerX,innerY)).ThenBy(u=>u.Serial).ToList();
+            var assaultSupport=field.Where(u=>!BreachAssaultUnit(u) && !frontierHomeGuard.Contains(u.Serial) &&
+                !batteryScreen.Contains(u.Serial) && !resourcePatrol.Contains(u.Serial) && !reliefParty.Contains(u.Serial) &&
+                !reliefHomeGuard.Contains(u.Serial) && !FrontierSupportReserved(u) && !GateApproachReserved(u))
+                .OrderBy(u=>u.Distance(innerX,innerY)).ThenBy(u=>u.Serial).ToList();
+            var column=assaultMelee.Concat(assaultSupport).ToList();
+            if(column.Count<4)return false;
+            breachParty.UnionWith(column.Select(u=>u.Serial));
+            var inside=column.Where(u=>u.Distance(innerX,innerY)<=16 || u.Distance(enemyLord.X,enemyLord.Y)<=24).ToList();
+            var blockers=foes.Where(u=>(FieldSoldier(u) || Siege(u.Type)) &&
+                (u.Distance(innerX,innerY)<=14 || u.Distance(enemyLord.X,enemyLord.Y)<=20))
+                .OrderBy(u=>u.Distance(innerX,innerY)).ThenBy(u=>u.Serial).ToList();
+            int refIndex=Math.Min(column.Count-1,Math.Max(3,column.Count/3));
+            int curDist=column.OrderBy(u=>u.Distance(enemyLord.X,enemyLord.Y)).ElementAt(refIndex).Distance(enemyLord.X,enemyLord.Y);
+            if(breachLastProgress==0 || curDist<=breachDistance-3) {breachDistance=curDist;breachLastProgress=tick;}
+            else if(tick-breachLastProgress>=7500 && inside.Count<4) {
+                breachTick=0; breachLastProgress=tick;
+                if(!breachPassable) {
+                    enemyFortDestroyed=false; breachAssault=false; breachParty.Clear(); nextStorm=tick+1800;
+                    Log(tick,"Breach exploitation stalled outside an inner barrier; resuming siege bombardment.");
+                    return false;
+                }
+            }
+            if(inside.Count>=4) {
+                if(blockers.Count>=4 && !inside.Any(u=>u.Distance(enemyLord.X,enemyLord.Y)<=16) && assaultMelee.Count<blockers.Count*2) {
+                    var lead=blockers[0];
+                    Order(tick,"Clear breach defenders",column,lead.X,lead.Y,new[]{lead.Id});
+                    breachAssault=true;nextStorm=tick+1200;return true;
+                }
+                Order(tick,"Strike enemy lord",column,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
+                breachAssault=true;nextStorm=tick+1500;return true;
+            }
+            if(blockers.Count>=4 && column.Any(u=>u.Distance(blockers[0].X,blockers[0].Y)<=32)) {
+                var lead=blockers[0];
+                Order(tick,"Clear breach defenders",column,lead.X,lead.Y,new[]{lead.Id});
+            } else {
+                Order(tick,"Exploit verified breach",column,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
+            }
+            breachAssault=true;nextStorm=tick+1500;return true;
+        }
         if(breachAssault) {
             if(suitable.Count(u=>breachParty.Contains(u.Serial))>=4)return false;
             breachAssault=false;breachParty.Clear();breachHoldUntil=0;nextStorm=tick+2400;return false;
         }
         if(tick<nextStorm)return false;
-        int innerX=breachX+breachInner*breachDx,innerY=breachY+breachInner*breachDy;
         var arrived=suitable.Where(u=>breachParty.Contains(u.Serial) && u.Distance(innerX,innerY)<=7).ToList();
         if(breachParty.Count>0 && arrived.Count>=4) {
             if(breachHoldUntil==0) {
@@ -1429,6 +1610,18 @@ public sealed unsafe partial class Captain
         Order(tick,"Castle cross verified breach",party,innerX,innerY,new int[0]);nextStorm=tick+1800;return true;
     }
 
+    private bool OffensiveSiegePriorityActive(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites)
+    {
+        if(peaceActive || home==null || enemy==null || enemyLord==null)return false;
+        if(frontierThreat>0 || closeWorkforceThreat>0 || castleDefenseStarted>0)return false;
+        if(foes.Any(u=>(FieldSoldier(u) || Siege(u.Type)) && u.Distance(home.X,home.Y)<=75))return false;
+        var field=ours.Where(u=>FieldSoldier(u) && !frontierHomeGuard.Contains(u.Serial)).ToList();
+        if(frontierMarching && field.Count>=12)return true;
+        bool fortress=sites!=null && sites.Any(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)));
+        if(!OwnKeepReadyForOffensiveSiege(sites,ours,frontierFoes,fortress))return false;
+        return field.Count>=40 && field.Count+frontierAllies>=Math.Max(30,frontierFoes*3/2);
+    }
+
     private bool RunFrontierSiege(int tick,List<Soldier> ours,List<Soldier> foes,List<Building> sites,E.PlayStateReturnData* hud)
     {
         if(peaceActive || enemyLord==null)return false;
@@ -1460,10 +1653,29 @@ public sealed unsafe partial class Captain
         if(tick<nextMarch || field.Count==0 || danger)return false;
         int defenders=frontierFoes;
         bool fortress=sites.Any(b=>b.Owner==enemy.Owner && (TeamEnclosure.Tower(b.Type)||TeamEnclosure.Gate(b.Type)));
-        int desired=fortress ? Math.Min(MajorSiegeTarget,Math.Max(80,defenders*3)) : Math.Max(30,Math.Min(100,defenders*2));
-        if(fortress && (frontierMilestone=="muster" || specialty==FrontierLords.Specialty.Siege || specialty==FrontierLords.Specialty.Food))
-            desired=MajorSiegeTarget;
+        bool hasSiegeEngines=ours.Any(OffensiveSiegeEngine);
+        bool breachOpen=enemyFortDestroyed || fortress && FindBreach(tick,foes) && breachPassable;
+        double enemyGarrisonPower=CastleStrength(foes.Where(u=>u.Owner==enemy.Owner && FieldSoldier(u) && u.Distance(enemy.X,enemy.Y)<62));
+        double fieldPower=CastleStrength(field);
+        bool clearSuperiority=(field.Count>=40 || field.Count+frontierAllies>=40) &&
+            field.Count+frontierAllies>=Math.Max(24,defenders*3/2) && fieldPower>=enemyGarrisonPower*1.35 ||
+            defenders<=12 && field.Count>=32;
+        bool decisiveBreach=breachOpen && (field.Count>=40 || clearSuperiority) &&
+            (hasSiegeEngines || breachPassable || enemyFortDestroyed);
+        int desired;
+        if(!fortress) {
+            desired=Math.Max(28,Math.Min(70,defenders*2));
+        } else if(decisiveBreach) {
+            desired=Math.Min(60,Math.Max(40,defenders*3/2));
+        } else {
+            int cap=frontierMilestone=="muster" ? 140 :
+                (specialty==FrontierLords.Specialty.Siege || specialty==FrontierLords.Specialty.Food) ? 120 : 110;
+            int floor=frontierMilestone=="muster" ? 90 :
+                (specialty==FrontierLords.Specialty.Siege || specialty==FrontierLords.Specialty.Food) ? 70 : 60;
+            desired=Math.Min(cap,Math.Max(floor,defenders*2+12));
+        }
         desired=Math.Max(24,desired-Math.Min(desired/2,frontierAllies));
+        if(!frontierMarching && !OwnKeepReadyForOffensiveSiege(sites,ours,defenders,fortress))return false;
         if(!frontierMarching && field.Count<desired)return false;
         if(!frontierMarching) {
             frontierMarching=true;
@@ -1472,7 +1684,8 @@ public sealed unsafe partial class Captain
             Log(tick,"Mustered "+field.Count+" field troops for a siege (target "+desired+", "+frontierHomeGuard.Count+" keep defenders).");
         }
         if(fortress && defenders>15 && field.Count<columnDepartureSize/2 &&
-            field.Count(u=>u.Distance(enemyLord.X,enemyLord.Y)<18)<6) {
+            field.Count(u=>u.Distance(enemyLord.X,enemyLord.Y)<18)<6 &&
+            !decisiveBreach) {
             frontierMarching=false; frontierColumn.Clear(); musterStart=tick;
             nextMarch=tick+1500;
             return GuardKeep(tick,home,field,"Regroup siege column",true);
@@ -1485,16 +1698,33 @@ public sealed unsafe partial class Captain
         if(!fortress) {
             Order(tick,"Strike enemy lord",force,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
         } else if(atKeep) {
-            var finish=field.Where(u=>BreachInfantry(u) && u.Distance(enemyLord.X,enemyLord.Y)<24).ToList();
+            var finish=field.Where(u=>(BreachAssaultUnit(u) || u.Distance(enemyLord.X,enemyLord.Y)<24) &&
+                u.Distance(enemyLord.X,enemyLord.Y)<40).ToList();
+            if(finish.Count<4)finish=field.Where(u=>u.Distance(enemyLord.X,enemyLord.Y)<30).ToList();
             if(finish.Count<4)return false;
             Order(tick,"Strike enemy lord",finish,enemyLord.X,enemyLord.Y,new[]{enemyLord.Id});
+        } else if(decisiveBreach && field.Count(u=>u.Distance(enemy.X,enemy.Y)<=90)>=12) {
+            if(WorkBreach(tick,field,foes,true)) {
+                nextMarch=tick+1500;
+                if(lastCompany!=objectiveSeat) {InviteSiege(tick,objectiveSeat,AlliedKeeps(sites,hud),hud);lastCompany=objectiveSeat;}
+                return true;
+            }
+            nextMarch=tick+1200;
+            return false;
         } else {
-            if(!ChooseBattery(tick,enemy,foes,sites))return false;
-            var vanguard=field.Where(u=>u.Distance(batteryX,batteryY)<17).ToList();
+            if(!ChooseBattery(tick,enemy,foes,sites)) {
+                if(decisiveBreach && WorkBreach(tick,field,foes,true)) {nextMarch=tick+1500;return true;}
+                return false;
+            }
+            var vanguard=field.Where(u=>u.Distance(batteryX,batteryY)<17 || u.Distance(enemy.X,enemy.Y)<=85).ToList();
             if(vanguard.Count<10 || force==replacements) {
                 Order(tick,"Castle rally outside fire",force,batteryX,batteryY,new int[0]);
             } else {
-                if(WorkBreach(tick,field,foes))return true;
+                if(WorkBreach(tick,field,foes,decisiveBreach)) {
+                    nextMarch=tick+1500;
+                    if(lastCompany!=objectiveSeat) {InviteSiege(tick,objectiveSeat,AlliedKeeps(sites,hud),hud);lastCompany=objectiveSeat;}
+                    return true;
+                }
                 // Hold the battery line until the terrain and the landing have
                 // been observed passable. A surviving gate never triggers a blind storm.
                 nextMarch=tick+1200;

@@ -120,7 +120,8 @@ public sealed unsafe partial class Captain
         var riderReserves=ours;
         if(frontierName!=null && !peaceActive && orderPhase==0 && drawing==null &&
             ProtectFrontierLord(tick,ours,foes,buildings))return;
-        if(frontierName!=null && RunTowerBattery(tick,ours,foes,buildings,hud))return;
+        bool deferBallistaCrew=frontierName!=null && OffensiveSiegePriorityActive(tick,ours,foes,buildings);
+        if(frontierName!=null && RunTowerBattery(tick,ours,foes,buildings,hud,!deferBallistaCrew))return;
         if(peaceActive) return;
         if (orderPhase!=0 || drawing!=null || ours.Count==0) return;
         if(frontierName!=null && Riders(tick,ours,foes,riderReserves,true))return;
@@ -148,6 +149,7 @@ public sealed unsafe partial class Captain
             if(RunFrontierSupport(tick,ours,foes,buildings,hud,frontierMarching)) return;
             ours=ours.Where(u=>!FrontierSupportReserved(u)).ToList();
             if(RunFrontierSiege(tick,ours,foes,buildings,hud)) return;
+            if(deferBallistaCrew && RunTowerBattery(tick,riderReserves,foes,buildings,hud,true)) return;
             Riders(tick,ours,foes,riderReserves);
             return;
         }
