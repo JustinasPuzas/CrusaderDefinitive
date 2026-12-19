@@ -120,6 +120,7 @@ public sealed unsafe partial class Captain
     private const int WallMapper = (int)Enums.eMappers.MAPPER_WALL;
     private const int CrenelMapper = (int)Enums.eMappers.MAPPER_CRENAL;
     private const int StairMapper = (int)Enums.eMappers.MAPPER_STAIR;
+    private const int DrawbridgeMapper = (int)Enums.eMappers.MAPPER_DRAWBRIDGE;
     private const int LookoutTowerMapper = (int)Enums.eMappers.MAPPER_TOWER1;
     private const int SquareTowerMapper = (int)Enums.eMappers.MAPPER_TOWER4;
     private const int RoundTowerMapper = (int)Enums.eMappers.MAPPER_TOWER5;

@@ -95,6 +95,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "89cbf12e78931a419a36d2a5e088049ffb65a615f7f4c645ea4df066420a58e5",  # a69ce015-r2: QA rework (in-flight 80t tower settlement + Try #1/#2 retry protection, buildable outside-wall check, stair/access collision guard, TryShiftBlockedGate OutX/OutY) release
         "e583fd295ee1dcd1655ca0c22154d26b934124d030b85c9f409e91ebcadcdcee",  # 8572b8ae-r2: Castle Planning Phase 3 (2A Allied Union R2+R3, standing Stage 2 divider preservation, follower solo fallback, wide-gate guards) release
         "57b923c5af3b714f6eaa6bc8ec124a2a04013a8d1ba5c0167595cc4da0e3dd11",  # 3ac5e3a2 fixes: breach ground path & 2100t stall watchdog, 0-gold C2/C3/CRENAL & PlanRing3/BypassCurtain, sector Clearance, terraced Barracks, MP-Two Falls S1 estate, wartime PosFear & Fletcher scaling release
+        "8da97ae2d1206954b829a7b6d3bd8e63f6bc75d619ecb34385dda48d067c3d89",  # 62f675fe: Castle Planning Phase 4 (1A+5A) Adaptive Lush >=35% 240-tile farm reserve, atomic 3x3 zero-gap flush moats across 3 rings, dry R1 crossings, DRAWBRIDGE=105 & SetDrawbridgeRaised(1008) release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -129,6 +130,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "175100b8951175ed8ceb518974e9eb0e36279788b12a940a39bef661084c4358",  # a69ce015-r2: QA rework (in-flight 80t tower settlement + Try #1/#2 retry protection, buildable outside-wall check, stair/access collision guard, TryShiftBlockedGate OutX/OutY) release
         "52f2bdde960273e71e4a0e3b28d6b52102e49208f6f3f941f97bf0d4207c834c",  # 8572b8ae-r2: Castle Planning Phase 3 (2A Allied Union R2+R3, standing Stage 2 divider preservation, follower solo fallback, wide-gate guards) release
         "3f2caaf79a9bc7c285097842919530a6f730bdd73cb29a230e1370582f6bf212",  # 3ac5e3a2 fixes: breach ground path & 2100t stall watchdog, 0-gold C2/C3/CRENAL & PlanRing3/BypassCurtain, sector Clearance, terraced Barracks, MP-Two Falls S1 estate, wartime PosFear & Fletcher scaling release
+        "f19dfe6bd2a421522dc5310ac4c1446c7af7865fc5152a89f4b455ee5649ed30",  # 62f675fe: Castle Planning Phase 4 (1A+5A) Adaptive Lush >=35% 240-tile farm reserve, atomic 3x3 zero-gap flush moats across 3 rings, dry R1 crossings, DRAWBRIDGE=105 & SetDrawbridgeRaised(1008) release
     }),
 }
 

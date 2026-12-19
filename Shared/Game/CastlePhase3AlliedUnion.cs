@@ -1168,7 +1168,39 @@ namespace Crusader.Game
             plan.PlanStage = 2;
             plan.UnionGroup = unionGroup;
             plan.DividerTag = dividerTag;
+            plan.IsLushMap = win.LushMap;
             LockInteriorMetadata(plan, scratch, win, scratch.R2Mask);
+
+            // Step H (Owner Decision 5A): Reserve up to 240 fertile farm tiles on lush maps BEFORE finalizing moats!
+            if (win.LushMap)
+            {
+                var r2WallMasonry = new byte[tiles];
+                for (int i = 0; i < tiles; i++)
+                {
+                    byte br = scratch.BeltRole[i];
+                    if (allR1Masonry[i] != 0 || clippedDivWallMask[i] != 0 ||
+                        br == CastlePlanScratch.RoleTower || br == CastlePlanScratch.RoleCourse1 ||
+                        br == CastlePlanScratch.RoleCourse2 || br == CastlePlanScratch.RoleCourse3 || br == CastlePlanScratch.RoleCrenel)
+                        r2WallMasonry[i] = 1;
+                }
+                var r2WorkBank = new byte[tiles];
+                scratch.DilateMask(win.W, win.H, r2WallMasonry, 1, r2WorkBank);
+                var farmForbid = new byte[tiles];
+                for (int i = 0; i < tiles; i++)
+                {
+                    if (obsExact[i] != 0 || r2WorkBank[i] != 0 || dryCorridor[i] != 0 ||
+                        allR1GateApr[i] != 0 || placed.GateAprons[i] != 0 || placed.GateLocal[i] != 0 ||
+                        allR1StairF[i] != 0 || placed.StairReserve[i] != 0 ||
+                        preDivWallDil1[i] != 0 || preDiv.GateApronMask[i] != 0 || preDiv.HighwayMask[i] != 0)
+                        farmForbid[i] = 1;
+                }
+                ReserveLushInnerFarmTiles(scratch, win, orderedKeeps, scratch.R2Mask, allR1Int, farmForbid, null, plan.InnerFarmReserve);
+                if (plan.InnerFarmReserve.Count > 0)
+                {
+                    for (int k = 0; k < r1Plans.Length; k++)
+                        if (r1Plans[k] != null) r1Plans[k].ExcludeFlushMoatTiles(plan.InnerFarmReserve);
+                }
+            }
 
             foreach (var g in placed.Gates) plan.Sites.Add(g);
             for (int i = 0; i < placed.Towers.Count; i++)
@@ -1677,7 +1709,36 @@ namespace Crusader.Game
             plan.PlanStage = 3;
             plan.UnionGroup = unionGroup;
             plan.DividerTag = dividerTag;
+            plan.IsLushMap = win.LushMap;
             LockInteriorMetadata(plan, scratch, win, scratch.R3Mask);
+
+            // Step H (Owner Decision 5A): Reserve up to 240 fertile inner farm tiles on lush maps
+            // STRICTLY OUTSIDE pads, lanes, divider/highway, stairs, masonry/work banks, and minerals,
+            // BEFORE finalizing atomic 3x3 moats & connected Ring 3 overflow pads!
+            var masonryWorkBank = new byte[tiles];
+            scratch.DilateMask(win.W, win.H, allMasonry, 1, masonryWorkBank);
+            var innerFarmMask = new byte[tiles];
+            if (win.LushMap)
+            {
+                var farmForbid = new byte[tiles];
+                for (int i = 0; i < tiles; i++)
+                {
+                    if (obsExact[i] != 0 || masonryWorkBank[i] != 0 || dryCorridor[i] != 0 ||
+                        allR1StairF[i] != 0 || r2StairF[i] != 0 || placed.StairReserve[i] != 0 ||
+                        allR1GateApr[i] != 0 || r2GateApr[i] != 0 || placed.GateAprons[i] != 0 || placed.GateLocal[i] != 0 ||
+                        preDivWallDil1[i] != 0 || preDiv.GateApronMask[i] != 0 || preDiv.HighwayMask[i] != 0)
+                        farmForbid[i] = 1;
+                }
+                if (ring2Union != null && ring2Union.Ring2Info != null)
+                    foreach (int dk in ring2Union.Ring2Info.DryCorridorTiles) SetLocalBit(farmForbid, dk / Width, dk % Width, win);
+                ReserveLushInnerFarmTiles(scratch, win, orderedKeeps, scratch.R3Mask, allR1Int, farmForbid, innerFarmMask, plan.InnerFarmReserve);
+                if (plan.InnerFarmReserve.Count > 0)
+                {
+                    for (int k = 0; k < r1Plans.Length; k++)
+                        if (r1Plans[k] != null) r1Plans[k].ExcludeFlushMoatTiles(plan.InnerFarmReserve);
+                    if (ring2Union != null) ring2Union.ExcludeFlushMoatTiles(plan.InnerFarmReserve);
+                }
+            }
 
             foreach (var g in placed.Gates) plan.Sites.Add(g);
             for (int i = 0; i < placed.Towers.Count; i++)
@@ -1755,10 +1816,7 @@ namespace Crusader.Game
             unionInfo.DividerGateCount = clippedDivGates.Count;
             unionInfo.DividerFordWallCount = divFordWalls;
 
-            // Connected 6x6 Ring 3 overflow pads strictly disjoint from divider, wide gates, corridors, moats & R2!
-            var masonryWorkBank = new byte[tiles];
-            scratch.DilateMask(win.W, win.H, allMasonry, 1, masonryWorkBank);
-
+            // Connected 6x6 Ring 3 overflow pads strictly disjoint from divider, wide gates, corridors, farms, moats & R2!
             var preOvflObs = new byte[tiles];
             var ovflExcl = new byte[tiles];
             for (int i = 0; i < tiles; i++)
@@ -1771,7 +1829,7 @@ namespace Crusader.Game
                     for (int k = 0; k < r1Plans.Length; k++)
                         if (r1Plans[k] != null && r1Plans[k].IsFlushMoatBelt(wx, wy)) { isMoat = true; break; }
                 }
-                if (obsExact[i] != 0 || isMoat || (scratch.TerrainFlags[i] & CastlePlanScratch.FlagSolidObs) != 0)
+                if (obsExact[i] != 0 || isMoat || innerFarmMask[i] != 0 || (scratch.TerrainFlags[i] & CastlePlanScratch.FlagSolidObs) != 0)
                     preOvflObs[i] = 1;
                 if (preOvflObs[i] != 0 || masonryWorkBank[i] != 0 || dryCorridor[i] != 0 ||
                     allR1Int[i] != 0 || allR1Belt[i] != 0 || r2Int[i] != 0 || r2Belt[i] != 0 ||

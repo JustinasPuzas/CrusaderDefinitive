@@ -115,8 +115,9 @@ public sealed unsafe partial class Captain
             (shared!=null && (shared.IsFlushMoatBelt(x,y) || shared.IsDividerExclusion(x,y))) || previousPerimeters.Any(p=>p.IsFlushMoatBelt(x,y)))return false;
         var tile=castleTerrain(x,y);
         if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || StandingWall(tile) ||
-            (tile.logic_layer&(MoatFlag|PlannedMoatFlag|0x100000|0x200000|0x80|1))!=0 ||
-            tile.town_oasis>0 || tile.town_iron>0 || tile.town_stone_value>0)return false;
+            (tile.logic_layer&(MoatFlag|PlannedMoatFlag|0x100000|0x200000|0x80|1|TeamEnclosure.FarmPlotFlag))!=0 ||
+            tile.town_iron>0 || tile.town_stone_value>0 ||
+            !IsOasisTileAllowedForDefense(x,y,tile,castleTerrain,sites))return false;
         foreach(var post in MoatMasonry()) {
             if(IsStoneGateMapper(post.Mapper) && NearGateRoad(x,y,post.X,post.Y,IsEastWestGateMapper(post.Mapper)))return false;
             if(post.Mapper==StairMapper && MoatLane(x,y,post.X,post.Y,post.EndX,post.EndY,2))return false;
@@ -230,7 +231,8 @@ public sealed unsafe partial class Captain
         var tile=castleTerrain(x,y);
         if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || StandingWall(tile) ||
             (tile.logic_layer&(MoatFlag|PlannedMoatFlag|TeamEnclosure.UnbuildableTerrainMask))!=0 ||
-            tile.town_iron>0 || tile.town_stone_value>0)return false;
+            tile.town_iron>0 || tile.town_stone_value>0 ||
+            !IsOasisTileAllowedForDefense(x,y,tile,castleTerrain,sites))return false;
         foreach(var post in MoatMasonry()) {
             if(IsStoneGateMapper(post.Mapper) && NearGateRoad(x,y,post.X,post.Y,post.Mapper==GateEastWestMapper || post.Mapper==LargeGateEastWestMapper))return false;
             if(post.Mapper==StairMapper && x>=Math.Min(post.X,post.EndX)-2 && x<=Math.Max(post.X,post.EndX)+2 &&
@@ -267,7 +269,8 @@ public sealed unsafe partial class Captain
         var tile=castleTerrain(x,y);
         if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || StandingWall(tile) ||
             (tile.logic_layer&(MoatFlag|PlannedMoatFlag|TeamEnclosure.UnbuildableTerrainMask))!=0 ||
-            tile.town_iron>0 || tile.town_stone_value>0)return false;
+            tile.town_iron>0 || tile.town_stone_value>0 ||
+            !IsOasisTileAllowedForDefense(x,y,tile,castleTerrain,sites))return false;
         if(!HasCrenelSupportNeighbor(x,y,sites))return false;
         foreach(var post in MoatMasonry()) {
             if(IsStoneGateMapper(post.Mapper) && NearGateRoad(x,y,post.X,post.Y,post.Mapper==GateEastWestMapper || post.Mapper==LargeGateEastWestMapper))return false;
@@ -322,8 +325,9 @@ public sealed unsafe partial class Captain
              InnerLayer.Ring1Info.Stockpile2Tiles.Contains(x*GameWorld.NativeWidth+y)))return false;
         var tile=castleTerrain(x,y);
         if(tile.path_connection_layer<=0 || tile.structure_layer!=0 || StandingWall(tile) ||
-            (tile.logic_layer&(MoatFlag|PlannedMoatFlag|0x100000|0x200000|0x80|1))!=0 ||
-            tile.town_oasis>0 || tile.town_iron>0 || tile.town_stone_value>0)return false;
+            (tile.logic_layer&(MoatFlag|PlannedMoatFlag|0x100000|0x200000|0x80|1|TeamEnclosure.FarmPlotFlag))!=0 ||
+            tile.town_iron>0 || tile.town_stone_value>0 ||
+            !IsOasisTileAllowedForDefense(x,y,tile,castleTerrain,sites))return false;
         // A second course goes outside the existing solid run. Preserve gate
         // approaches and stair landings, including work assigned to a teammate.
         IEnumerable<Site> plan=(shared==null ? (IEnumerable<Site>)curtain : shared.Sites.Select(LocalSite)).Concat(previousPerimeters.SelectMany(p=>p.Sites).Select(LocalSite));

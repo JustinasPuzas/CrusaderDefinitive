@@ -668,7 +668,7 @@ public sealed unsafe partial class Captain
         return tower==null || own.Any(b=>b.Owner==seat && b.Type==TowerStructureForMapper(tower.Mapper) &&
             Math.Abs(b.X-tower.X)<=3 && Math.Abs(b.Y-tower.Y)<=3);
     }
-    private bool GatePassageOpen(int gx,int gy,int mapper,int gateId)
+    private bool GatePassageOpen(int gx,int gy,int mapper,int gateId,List<Building> buildings=null)
     {
         if(!IsStoneGateMapper(mapper) || !GameWorld.ContainsCoordinate(gx,gy))return false;
         int dx=IsEastWestGateMapper(mapper)?1:0,dy=1-dx;
@@ -676,12 +676,19 @@ public sealed unsafe partial class Captain
         int forward=dx==1?0x04:0x10,back=dx==1?0x40:0x01;
         // Native gatehouses keep path_connection_layer > 0 even when locked (or locked by an ally).
         // Require the standing gate footprint at the planned center/orientation and both reciprocal doorway links.
+        // A lowered friendly drawbridge (STRUCT=49) immediately outside the gate (step == +/-(half+1)) is passable.
         for(int step=-(half+1);step<=half+1;step++) {
             int px=gx+dx*step,py=gy+dy*step;
             if(!GameWorld.ContainsCoordinate(px,py))return false;
             var t=layerTerrain(px,py);
+            bool loweredBridge=Math.Abs(step)==half+1 && t.structure_layer!=0 && t.structure_layer!=gateId &&
+                (t.logic_layer & TeamEnclosure.DrawbridgeRaisedLogicFlag)==0 &&
+                buildings!=null && buildings.Any(b=>b.Id==t.structure_layer && b.Type==Drawbridge &&
+                    (b.Owner==seat || alliedLords!=null && alliedLords.Contains(b.Owner) ||
+                     shared!=null && shared.Keeps.Any(k=>k.Owner==b.Owner)) &&
+                    (raisedDrawbridges==null || !raisedDrawbridges.ContainsKey(b.Id)));
             if(t.path_connection_layer<=0 || (t.logic_layer&MoatFlag)!=0 ||
-                t.structure_layer!=0 && t.structure_layer!=gateId ||
+                t.structure_layer!=0 && t.structure_layer!=gateId && !loweredBridge ||
                 t.structure_layer!=gateId && TeamEnclosure.Wall(t))return false;
             if((step==-half || step==0 || step==half) && t.structure_layer!=gateId)return false;
             if(step<half+1 && (t.path_linkage_layer&forward)==0 || step>-(half+1) && (t.path_linkage_layer&back)==0)return false;
@@ -724,7 +731,7 @@ public sealed unsafe partial class Captain
             if(!TeamEnclosure.Gate(b.Type) || closedWorkerGates.ContainsKey(b.Id))continue;
             int half=GateStructureHalf(b.Type);
             if(SupportDistance(b.X+half,b.Y+half,gx,gy)>1 && SupportDistance(b.X,b.Y,gx,gy)>siteHalf+1)continue;
-            if(GatePassageOpen(gx,gy,mapper,b.Id)) {
+            if(GatePassageOpen(gx,gy,mapper,b.Id,buildings)) {
                 ObservedOpenGates.Add(GateSiteKey(gx,gy,mapper));
                 return true;
             }

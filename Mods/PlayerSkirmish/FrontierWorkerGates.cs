@@ -19,6 +19,30 @@ public sealed unsafe partial class Captain
     }
 
     private readonly Dictionary<int,ClosedWorkerGate> closedWorkerGates=new Dictionary<int,ClosedWorkerGate>();
+    private Dictionary<int,ClosedWorkerGate> raisedDrawbridges;
+    private Dictionary<int,ClosedWorkerGate> RaisedDrawbridges
+    {
+        get { return raisedDrawbridges ?? (raisedDrawbridges = new Dictionary<int,ClosedWorkerGate>()); }
+    }
+
+    private Building FindStandingDrawbridgeForSite(TeamEnclosure ring,TeamEnclosure.Site gateSite,List<Building> buildings)
+    {
+        if(ring==null || gateSite==null || buildings==null || gateSite.DividerSite)return null;
+        int dbX,dbY,ox,oy;
+        if(!TryGetRingGateDrawbridgeCursor(ring,gateSite,out dbX,out dbY,out ox,out oy))return null;
+        return FindStandingDrawbridgeAt(dbX,dbY,buildings);
+    }
+
+    private bool DrawbridgeOccupiedByFriendly(Building bridge,List<Soldier> troops)
+    {
+        if(bridge==null || troops==null)return false;
+        for(int i=0;i<troops.Count;i++) {
+            var u=troops[i];
+            if(u==null || Opposes(u.Owner))continue;
+            if(u.X>=bridge.X-1 && u.X<=bridge.X+5 && u.Y>=bridge.Y-1 && u.Y<=bridge.Y+5)return true;
+        }
+        return false;
+    }
 
     private void ManageFrontierGates(int tick,List<Soldier> troops,List<Building> buildings,Battlefield board)
     {
@@ -29,21 +53,80 @@ public sealed unsafe partial class Captain
             if(!buildings.Any(b=>b.Id==id && b.Owner==seat && TeamEnclosure.Gate(b.Type) && b.X==entry.X && b.Y==entry.Y))
                 closedWorkerGates.Remove(id);
         }
+        var raised=RaisedDrawbridges;
+        foreach(var id in raised.Keys.ToArray()) {
+            var entry=raised[id];
+            if(!buildings.Any(b=>b.Id==id && b.Owner==seat && b.Type==Drawbridge && b.X==entry.X && b.Y==entry.Y))
+                raised.Remove(id);
+        }
         bool allyNeedsRelief=allyDefenses!=null && allyDefenses.Values.Any(a=>a.Helping);
-        if(attackers.Count==0 && closedWorkerGates.Count==0 && !allyNeedsRelief)return;
+        if(attackers.Count==0 && closedWorkerGates.Count==0 && raised.Count==0 && !allyNeedsRelief)return;
         // Each completed or developing ring has its own alternatives. A gate in
         // a distant mine district cannot replace the sole entrance of the keep.
         if(previousPerimeters!=null) {
             foreach(var ring in previousPerimeters) {
                 if(ring==null)continue;
                 ManageFrontierGateRing(tick,ring.Sites,buildings,attackers,board);
+                ManageFrontierDrawbridges(tick,ring,buildings,troops,attackers,board);
             }
         }
-        if(shared!=null)ManageFrontierGateRing(tick,shared.Sites,buildings,attackers,board);
+        if(shared!=null) {
+            ManageFrontierGateRing(tick,shared.Sites,buildings,attackers,board);
+            ManageFrontierDrawbridges(tick,shared,buildings,troops,attackers,board);
+        }
         var activeDividerRing=(shared!=null && shared.HasDivider) ? shared
             : (previousPerimeters!=null ? previousPerimeters.LastOrDefault(r=>r!=null && r.HasDivider) : null);
         if(activeDividerRing!=null)ManageAlliedDividerGates(tick,activeDividerRing,buildings,troops,attackers,board);
         if(resourcePerimeter!=null)ManageFrontierGateRing(tick,resourcePerimeter.Sites,buildings,attackers,board);
+    }
+
+    // Verified DE 2.8.2 (b1cba4cf): GameAction(1008, id, RAISE=10 | LOWER=11, 0) on Ring 2/3 DRAWBRIDGE=105.
+    // Ring 1 crossings stay dry (no drawbridges); occupied raises are avoided safely.
+    private void ManageFrontierDrawbridges(int tick,TeamEnclosure ring,List<Building> buildings,
+        List<Soldier> troops,List<Soldier> attackers,Battlefield board)
+    {
+        if(frontierName==null || peaceActive || ring==null || ring.Sites==null || MoatRingTier(ring)<=1)return;
+        var raised=RaisedDrawbridges;
+        var exits=new List<WorkerExit>();
+        foreach(var site in ring.Sites.Where(s=>IsStoneGateMapper(s.Mapper) && !s.DividerSite)) {
+            var gate=FindStandingGateForSite(site,buildings);
+            if(gate==null || exits.Any(e=>e.Gate.Id==gate.Id))continue;
+            int close=0; bool siege=false, safe=true;
+            foreach(var unit in attackers) {
+                if(!Opposes(unit.Owner))continue;
+                int d=unit.Distance(site.X,site.Y);
+                if(d<=22)close++;
+                if(d<=34 && Siege(unit.Type))siege=true;
+                if(d<=(Siege(unit.Type)?42:29))safe=false;
+            }
+            exits.Add(new WorkerExit{Site=site,Gate=gate,UnderAttack=siege || close>=2,ClearOfEnemies=safe});
+        }
+        foreach(var exit in exits) {
+            var bridge=FindStandingDrawbridgeForSite(ring,exit.Site,buildings);
+            if(bridge==null || bridge.Owner!=seat)continue;
+            bool gateClosed=closedWorkerGates.ContainsKey(exit.Gate.Id);
+            ClosedWorkerGate entry;
+            if(raised.TryGetValue(bridge.Id,out entry)) {
+                if(!exit.ClearOfEnemies) entry.LastDanger=tick;
+                else if(!gateClosed && tick-entry.LastDanger>=600) {
+                    playerOrders.SetDrawbridgeRaised(bridge.Id,false);
+                    raised.Remove(bridge.Id);
+                    Log(tick,"Lowering Ring "+MoatRingTier(ring)+" drawbridge "+bridge.Id+" at "+bridge.X+","+bridge.Y+" after approach cleared.");
+                }
+                continue;
+            }
+            bool shouldRaise=gateClosed;
+            if(!shouldRaise && exit.UnderAttack) {
+                var spare=exits.FirstOrDefault(e=>e!=exit && e.ClearOfEnemies &&
+                    !closedWorkerGates.ContainsKey(e.Gate.Id) && WorkerGatePassable(e,buildings));
+                shouldRaise=spare!=null;
+            }
+            if(!shouldRaise)continue;
+            if(DrawbridgeOccupiedByFriendly(bridge,troops) || (board!=null && board.GateOccupied(exit.Gate)))continue;
+            playerOrders.SetDrawbridgeRaised(bridge.Id,true);
+            raised[bridge.Id]=new ClosedWorkerGate{X=bridge.X,Y=bridge.Y,LastDanger=tick};
+            Log(tick,"Raising Ring "+MoatRingTier(ring)+" drawbridge "+bridge.Id+" at "+bridge.X+","+bridge.Y+" against approaching enemy.");
+        }
     }
 
     private Building FindStandingGateForSite(TeamEnclosure.Site site,List<Building> buildings)
@@ -157,8 +240,8 @@ public sealed unsafe partial class Captain
             if(!exit.UnderAttack)continue;
             // Match a paid, clear alternate in this ring before closing the front.
             var spare=exits.FirstOrDefault(e=>e!=exit && e.ClearOfEnemies &&
-                !closedWorkerGates.ContainsKey(e.Gate.Id) && WorkerGatePassable(e));
-            if(spare==null || (board!=null && board.GateOccupied(gate)) || !WorkerGatePassable(exit))continue;
+                !closedWorkerGates.ContainsKey(e.Gate.Id) && WorkerGatePassable(e,buildings));
+            if(spare==null || (board!=null && board.GateOccupied(gate)) || !WorkerGatePassable(exit,buildings))continue;
             playerOrders.SetGateOpen(gate,false);
             closedWorkerGates[gate.Id]=new ClosedWorkerGate{X=gate.X,Y=gate.Y,LastDanger=tick};
             Log(tick,"Closing besieged worker gate at "+exit.Site.X+","+exit.Site.Y+
@@ -166,7 +249,7 @@ public sealed unsafe partial class Captain
         }
     }
 
-    private bool WorkerGatePassable(WorkerExit exit)
+    private bool WorkerGatePassable(WorkerExit exit,List<Building> buildings=null)
     {
         var read=gateTerrain ?? layerTerrain ?? Terrain;
         int dx=IsEastWestGateMapper(exit.Site.Mapper)?1:0,dy=1-dx;
@@ -175,11 +258,18 @@ public sealed unsafe partial class Captain
         int forward=dx==1?0x04:0x10,back=dx==1?0x40:0x01;
         // Native gatehouses keep their positive path_connection_layer
         // even when locked. Both directional links disappear at each doorway.
+        // A lowered friendly drawbridge (STRUCT=49) immediately outside the gate is passable;
+        // a raised drawbridge (logic & 0x40000000 or tracked in raisedDrawbridges) is impassable.
         int span=half+4;
         for(int step=-span;step<=span;step++) {
             var t=read(x+dx*step,y+dy*step);
+            bool loweredBridge=t.structure_layer!=0 && t.structure_layer!=exit.Gate.Id &&
+                (t.logic_layer & TeamEnclosure.DrawbridgeRaisedLogicFlag)==0 &&
+                buildings!=null && buildings.Any(b=>b.Id==t.structure_layer && b.Type==Drawbridge &&
+                    (b.Owner==seat || alliedLords!=null && alliedLords.Contains(b.Owner)) &&
+                    (raisedDrawbridges==null || !raisedDrawbridges.ContainsKey(b.Id)));
             if(t.path_connection_layer<=0 || (t.logic_layer&MoatFlag)!=0 ||
-                t.structure_layer!=0 && t.structure_layer!=exit.Gate.Id ||
+                t.structure_layer!=0 && t.structure_layer!=exit.Gate.Id && !loweredBridge ||
                 t.structure_layer!=exit.Gate.Id && TeamEnclosure.Wall(t))return false;
             if((step==-(half+1) || step==half) && (t.path_linkage_layer&forward)==0 ||
                 (step==-half || step==half+1) && (t.path_linkage_layer&back)==0)return false;

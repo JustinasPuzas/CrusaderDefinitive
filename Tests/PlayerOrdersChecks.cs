@@ -159,6 +159,17 @@ internal static class PlayerOrdersChecks
             "GameAction(" + (int)Enums.GameActionCommand.GateHouseState + ",88," + (int)Enums.GameActionValues.OPEN_GATE + ",0)",
             "GameAction(" + (int)Enums.GameActionCommand.GateHouseState + ",88," + (int)Enums.GameActionValues.CLOSE_GATE + ",0)");
 
+        orders.SetDrawbridgeRaised(92, true);
+        orders.SetDrawbridgeRaised(92, false);
+        var drawbridge = new Building { Id = 93, Owner = 2, Type = (int)Enums.eStructs.STRUCT_DRAWBRIDGE };
+        orders.SetDrawbridgeRaised(drawbridge, true);
+        orders.SetDrawbridgeRaised(drawbridge, false);
+        RequireCalls(sink,
+            "GameAction(1008,92,10,0)",
+            "GameAction(1008,92,11,0)",
+            "GameAction(1008,93,10,0)",
+            "GameAction(1008,93,11,0)");
+
         orders.OpenBuilding(Enums.eStructs.STRUCT_FLETCHERS_WORKSHOP, Enums.InBuildingModes.INSIDE_FLETCHERS_WORKSHOP);
         orders.CloseBuilding();
         RequireCalls(sink,
@@ -294,6 +305,16 @@ internal static class PlayerOrdersChecks
         RequireThrows<ArgumentException>(() => orders.SetGateOpen(notAGate, true), sink, "non-gate");
         RequireThrows<ArgumentException>(() => orders.SetGateOpen(badSlotGate, true), sink, "bad slot gate");
 
+        RequireThrows<ArgumentOutOfRangeException>(() => orders.SetDrawbridgeRaised(0, true), sink, "drawbridge slot 0");
+        RequireThrows<ArgumentOutOfRangeException>(() => orders.SetDrawbridgeRaised(Battlefield.MaxBuildingSlots, false), sink, "drawbridge slot max");
+        var wrongOwnerBridge = new Building { Id = 94, Owner = 1, Type = (int)Enums.eStructs.STRUCT_DRAWBRIDGE };
+        var notABridge = new Building { Id = 94, Owner = 2, Type = (int)Enums.eStructs.STRUCT_GATE_INNER };
+        var badSlotBridge = new Building { Id = Battlefield.MaxBuildingSlots, Owner = 2, Type = (int)Enums.eStructs.STRUCT_DRAWBRIDGE };
+        RequireThrows<ArgumentException>(() => orders.SetDrawbridgeRaised(null, true), sink, "null drawbridge");
+        RequireThrows<ArgumentException>(() => orders.SetDrawbridgeRaised(wrongOwnerBridge, true), sink, "foreign drawbridge");
+        RequireThrows<ArgumentException>(() => orders.SetDrawbridgeRaised(notABridge, true), sink, "non-drawbridge");
+        RequireThrows<ArgumentException>(() => orders.SetDrawbridgeRaised(badSlotBridge, false), sink, "bad slot drawbridge");
+
         RequireThrows<ArgumentOutOfRangeException>(() => orders.OpenBuilding(Enums.eStructs.STRUCT_NULL, Enums.InBuildingModes.INSIDE_KEEP), sink, "open null struct");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.OpenBuilding(Enums.eStructs.STRUCT_FLETCHERS_WORKSHOP, Enums.InBuildingModes.INSIDE_NULL), sink, "open null mode");
         RequireThrows<ArgumentOutOfRangeException>(() => orders.OpenBuilding((Enums.eStructs)9999, Enums.InBuildingModes.INSIDE_KEEP), sink, "open undefined struct");
@@ -425,7 +446,9 @@ public sealed unsafe partial class Captain
         RequireEq(BedouinDemolisher, 85, "BedouinDemolisher");
 
         RequireEq(WallMapper, 25, "WallMapper");
+        RequireEq(CrenelMapper, 26, "CrenelMapper");
         RequireEq(StairMapper, 27, "StairMapper");
+        RequireEq(DrawbridgeMapper, 105, "DrawbridgeMapper");
         RequireEq(LookoutTowerMapper, 110, "LookoutTowerMapper");
         RequireEq(SquareTowerMapper, 113, "SquareTowerMapper");
         RequireEq(RoundTowerMapper, 114, "RoundTowerMapper");

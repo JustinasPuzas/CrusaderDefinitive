@@ -622,6 +622,25 @@ public sealed partial class TeamEnclosure {
         info.VerifiedRoofsP1=towerCount;
         plan.Ring1Info=info;
         plan.PlanStage=1;
+        // Phase 4 (Owner Decision 5A): Adaptive Lush-Map Protection (>= 35% oasis reserves 240 fertile farm tiles
+        // disjoint from R1 interior, pads, walls, stairs, gate aprons, minerals, and moats).
+        plan.IsLushMap=SurveyLushEstate(keeps,survey.Tile,95,2);
+        if(plan.IsLushMap) {
+            var farmForbid=new HashSet<int>(info.CorePadTiles);
+            farmForbid.UnionWith(info.GateApronTiles);
+            farmForbid.UnionWith(info.StairAisleTiles);
+            for(int ix=box.L-1;ix<=box.R+1;ix++)for(int iy=box.T-1;iy<=box.B+1;iy++)
+                if(GameWorld.ContainsCoordinate(ix,iy))farmForbid.Add(Key(ix,iy));
+            foreach(var pt in placedTowers) {
+                int lo,hi; ProjectingTowerFootprintBounds(pt.Item1.Mapper,out lo,out hi);
+                for(int dx=lo-1;dx<=hi+1;dx++)for(int dy=lo-1;dy<=hi+1;dy++)
+                    if(GameWorld.ContainsCoordinate(pt.Item1.X+dx,pt.Item1.Y+dy))
+                        farmForbid.Add(Key(pt.Item1.X+dx,pt.Item1.Y+dy));
+            }
+            var farmReserve=ReserveLushFarmTilesFromSurvey(keeps,survey.Tile,farmForbid,flushBelt,85,LushInnerFarmReserveTarget);
+            plan.InnerFarmReserve.UnionWith(farmReserve);
+            if(farmReserve.Count>0)plan.ExcludeFlushMoatTiles(farmReserve);
+        }
         return plan;
     }
     public static TeamEnclosure Layered(List<Building> keeps,Building enemy,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,TeamEnclosure previous,int tier) {
@@ -1255,15 +1274,16 @@ public sealed partial class TeamEnclosure {
         int pad=Math.Max(12,margin);
         var result=new GroundRouteSurvey();
         var closed=new HashSet<int>(closedGates ?? Enumerable.Empty<int>());
-        // Gate passages bridge native components. A keep roof is a separate
+        // Gate passages and lowered friendly drawbridges bridge native components. A keep roof is a separate
         // surface, so neither its identity nor a positive connection is a seed.
         var gates=new HashSet<int>(buildings.Where(b=>Keeps.Any(k=>k.Owner==b.Owner) && Gate(b.Type) && !closed.Contains(b.Id)).Select(b=>b.Id));
+        var drawbridges=new HashSet<int>(buildings.Where(b=>Keeps.Any(k=>k.Owner==b.Owner) && b.Type==DrawbridgeStructureType && !closed.Contains(b.Id)).Select(b=>b.Id));
         // The native peasant campground (55) can occupy the ground doorstep.
         // Its observed ground/path fields are required, not a generic building whitelist.
         var camps=new HashSet<int>(buildings.Where(b=>b.Type==55 && Keeps.Any(k=>k.Owner==b.Owner && Distance(b.X,b.Y,k.X+3,k.Y+3)<=12)).Select(b=>b.Id));
         Func<int,int,bool> walk=(x,y)=>{
             if(x<boundary.L-pad || x>boundary.R+pad || y<boundary.T-pad || y>boundary.B+pad || !GameWorld.ContainsCoordinate(x,y))return false;
-            var t=read(x,y);return t.path_connection_layer>0 && (!Wall(t) || gates.Contains(t.structure_layer)) && (t.logic_layer&(0x4000|0x40000000))==0 && (t.structure_layer==0 || gates.Contains(t.structure_layer) || camps.Contains(t.structure_layer) && t.height_layer==t.default_height_layer);
+            var t=read(x,y);return t.path_connection_layer>0 && (!Wall(t) || gates.Contains(t.structure_layer)) && (t.logic_layer&(0x4000|0x40000000))==0 && (t.structure_layer==0 || gates.Contains(t.structure_layer) || drawbridges.Contains(t.structure_layer) || camps.Contains(t.structure_layer) && t.height_layer==t.default_height_layer);
         };
         foreach(var keep in Keeps) {
             var actual=buildings.FirstOrDefault(b=>b.Id==keep.Id && b.Owner==keep.Owner && b.Type>=40 && b.Type<=44);
