@@ -36,10 +36,10 @@ public sealed unsafe partial class Captain
     private int ComputeFrontierStoneTarget(out int pending)
     {
         pending=curtain==null ? 0 : curtain.Where(p=>!p.Confirmed)
-            .Sum(p=>p.Mapper==WallMapper ? 1 : p.Mapper==StairMapper ? 6 : p.Mapper==SquareTowerMapper ? 35 : 10);
+            .Sum(p=>CurtainSiteStoneCost(p.Mapper));
         pending+=LayerRepairWork().Where(p=>!p.Confirmed && LayerRepairSite(p) &&
             (p.Mapper==WallMapper && !p.TowerAccess || IsStoneGateMapper(p.Mapper)))
-            .Sum(p=>IsStoneGateMapper(p.Mapper) ? 10 : 1);
+            .Sum(p=>IsStoneGateMapper(p.Mapper) ? CurtainSiteStoneCost(p.Mapper) : 1);
         pending+=FrontierResourceStoneDemand;
         if(frontierEarlyPost!=null)pending+=frontierEarlyPost.Where(p=>!p.Confirmed)
             .Sum(p=>p.Mapper==SquareTowerMapper ? 35 : p.Mapper==StairMapper ? 6 : 1);

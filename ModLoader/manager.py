@@ -93,7 +93,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "81ce980ba408c8fc8e500f96dc2e88b94418f4aa43a38e875ba0ff7e84b417c7",  # 54be5049: Castle Planning Phase 2 (All-A, PackageVersion 2.5.0) CastlePlanScratch, PlanRing2/PlanRing3, 28-cycle overflow, 2-3 wall courses + CRENAL=26 release
         "b4fb14808336bbd3223cbf111d2e4a683d3e6e6cce371b8b1da2183e4c8d628b",  # a69ce015: P1 20t cadence + dynamic lead, unbuilt-tower curtain deadlock release & priority, stair fallback + pad protection, peace Clearance unblock, post-peace Positive Fear, Archer+Bow & Outnumbered guard release
         "89cbf12e78931a419a36d2a5e088049ffb65a615f7f4c645ea4df066420a58e5",  # a69ce015-r2: QA rework (in-flight 80t tower settlement + Try #1/#2 retry protection, buildable outside-wall check, stair/access collision guard, TryShiftBlockedGate OutX/OutY) release
-        "c89f281f72f5ee8214e022f67113b7a907d50e53d13307eb7f4fdc64e02e3377",  # 8572b8ae: Castle Planning Phase 3 (2A Allied Union R2+R3 <=16/keeps<=72, pre-pad 2x2 internal divider + 2 wide friendly GATE_STONE2A/B gates, synced FrontierWallPath & Import v3) release
+        "e583fd295ee1dcd1655ca0c22154d26b934124d030b85c9f409e91ebcadcdcee",  # 8572b8ae-r2: Castle Planning Phase 3 (2A Allied Union R2+R3, standing Stage 2 divider preservation, follower solo fallback, wide-gate guards) release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -126,7 +126,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "983ca2c5ddb30d7d4daa61a0c2fde8a19d546a333ce222a74040493a6620ca2e",  # 54be5049: Castle Planning Phase 2 (All-A, PackageVersion 2.5.0) CastlePlanScratch, PlanRing2/PlanRing3, 28-cycle overflow, 2-3 wall courses + CRENAL=26 release
         "80fe5edccbd940b76d5ede4ac7ecd78c425e173cfb4d46f04a7def170a141279",  # a69ce015: P1 20t cadence + dynamic lead, unbuilt-tower curtain deadlock release & priority, stair fallback + pad protection, peace Clearance unblock, post-peace Positive Fear, Archer+Bow & Outnumbered guard release
         "175100b8951175ed8ceb518974e9eb0e36279788b12a940a39bef661084c4358",  # a69ce015-r2: QA rework (in-flight 80t tower settlement + Try #1/#2 retry protection, buildable outside-wall check, stair/access collision guard, TryShiftBlockedGate OutX/OutY) release
-        "64108fa684be1c877c7093f139d1854eeee0e0b01b4ed96c3caec0e63150c52a",  # 8572b8ae: Castle Planning Phase 3 (2A Allied Union R2+R3 <=16/keeps<=72, pre-pad 2x2 internal divider + 2 wide friendly GATE_STONE2A/B gates, synced FrontierWallPath & Import v3) release
+        "52f2bdde960273e71e4a0e3b28d6b52102e49208f6f3f941f97bf0d4207c834c",  # 8572b8ae-r2: Castle Planning Phase 3 (2A Allied Union R2+R3, standing Stage 2 divider preservation, follower solo fallback, wide-gate guards) release
     }),
 }
 

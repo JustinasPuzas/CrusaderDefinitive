@@ -1403,7 +1403,7 @@ public sealed partial class TeamEnclosure {
         newX=gateX; newY=gateY;
         if(!GateMapper(mapper) || buildings==null || read==null)return false;
         var gate=Sites.FirstOrDefault(s=>s.Mapper==mapper && s.X==gateX && s.Y==gateY);
-        if(gate==null)return false;
+        if(gate==null || gate.DividerSite)return false;
         var b=boundary;
         int side=GateSide(b,gateX,gateY);
         if(side<0)return false;

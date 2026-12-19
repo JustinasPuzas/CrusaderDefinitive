@@ -236,8 +236,15 @@ namespace Crusader.Game
             return LocalIndex(keep.X + 3, keep.Y + 3, win);
         }
 
+        private static bool IsFriendlyStandingDividerWall(E.LogicDebugInfo tile, HashSet<int> owners)
+        {
+            return owners != null && tile.structure_layer == 0 && SolidWall(tile) &&
+                owners.Contains(tile.wall_owner_layer + 1);
+        }
+
         private static bool DomainConnectsSeeds(CastlePlanScratch scratch, MinCutWindow win,
-            byte[] domMask, int seedA, int seedB)
+            byte[] domMask, int seedA, int seedB, HashSet<int> owners, HashSet<int> friendlyGateIds,
+            Func<int, int, E.LogicDebugInfo> read)
         {
             int tiles = win.W * win.H;
             if (seedA < 0 || seedA >= tiles || seedB < 0 || seedB >= tiles) return false;
@@ -258,7 +265,14 @@ namespace Crusader.Game
                         (ly < win.H - 1 ? u + win.W : -1);
                     if (ni < 0 || scratch.BfsMark[ni] == ep) continue;
                     if (domMask[ni] == 0 || (scratch.TerrainFlags[ni] & CastlePlanScratch.FlagBarrier) != 0) continue;
-                    if ((scratch.TerrainFlags[ni] & CastlePlanScratch.FlagConn) == 0) continue;
+                    if ((scratch.TerrainFlags[ni] & CastlePlanScratch.FlagConn) == 0)
+                    {
+                        if (read == null) continue;
+                        var nt = read(win.X0 + (ni % win.W), win.Y0 + (ni / win.W));
+                        bool friendlyFort = (friendlyGateIds != null && nt.structure_layer != 0 && friendlyGateIds.Contains(nt.structure_layer)) ||
+                            IsFriendlyStandingDividerWall(nt, owners);
+                        if (!friendlyFort) continue;
+                    }
                     if (ni == seedB) return true;
                     scratch.BfsMark[ni] = ep;
                     scratch.BfsQueue[qt++] = ni;
@@ -270,7 +284,7 @@ namespace Crusader.Game
         private static bool ValidateWideDividerGateCandidate(CastlePlanScratch scratch, MinCutWindow win,
             int wx, int wy, int nx, int ny, byte[] r3Dom, byte[] sideAMask,
             byte[] r1Blocked, List<Building> keeps, int mapSize, Func<int, int, E.LogicDebugInfo> read,
-            List<Site> existingGates, int minSpacing, bool allowStandingGate)
+            List<Site> existingGates, int minSpacing, bool allowStandingGate, HashSet<int> friendlyGateIds)
         {
             for (int g = 0; g < existingGates.Count; g++)
                 if (Distance(wx, wy, existingGates[g].X, existingGates[g].Y) < minSpacing) return false;
@@ -314,8 +328,15 @@ namespace Crusader.Game
                 {
                     int gx = wx + nx * fwd + px * lat, gy = wy + ny * fwd + py * lat;
                     int gi = LocalIndex(gx, gy, win);
-                    if (gi < 0 || (scratch.TerrainFlags[gi] & CastlePlanScratch.FlagConn) == 0 || r1Blocked[gi] != 0)
-                        return false;
+                    if (gi < 0 || r1Blocked[gi] != 0) return false;
+                    if ((scratch.TerrainFlags[gi] & CastlePlanScratch.FlagConn) == 0)
+                    {
+                        if (!allowStandingGate || Math.Abs(fwd) > 3 || friendlyGateIds == null)
+                            return false;
+                        var gt = read(gx, gy);
+                        if (gt.structure_layer == 0 || !friendlyGateIds.Contains(gt.structure_layer))
+                            return false;
+                    }
                 }
             }
             int sideAProbe = LocalIndex(wx - nx * 4, wy - ny * 4, win);
@@ -327,13 +348,24 @@ namespace Crusader.Game
         }
 
         private static PreDividerResult PreSolveAlliedDivider(CastlePlanScratch scratch, MinCutWindow win,
-            byte[] r3Dom, byte[] r3OpenMargin9, List<Building> orderedKeeps, TeamEnclosure[] r1Plans,
+            byte[] r3Dom, byte[] r3OpenMargin9, List<Building> orderedKeeps, HashSet<int> owners,
+            IList<Building> buildings, TeamEnclosure[] r1Plans,
             byte[] allR1Masonry, byte[] allR1StairM, byte[] allR1Pads, byte[] allR1GateApr,
             Func<int, int, E.LogicDebugInfo> read, int mapSize, IList<Site> preferredGates)
         {
             int tiles = win.W * win.H;
             var keepA = orderedKeeps[0];
             var keepB = orderedKeeps[1];
+            var friendlyGateIds = new HashSet<int>();
+            if (buildings != null && owners != null)
+            {
+                for (int i = 0; i < buildings.Count; i++)
+                {
+                    var b = buildings[i];
+                    if (b != null && owners.Contains(b.Owner) && Gate(b.Type))
+                        friendlyGateIds.Add(b.Id);
+                }
+            }
 
             var coreA = new byte[tiles];
             var coreB = new byte[tiles];
@@ -367,7 +399,7 @@ namespace Crusader.Game
 
             int seedA = FindDryCourtyardSeedLocal(scratch, win, keepA, r1Plans[0], preObsBase);
             int seedB = FindDryCourtyardSeedLocal(scratch, win, keepB, r1Plans[1], preObsBase);
-            if (!DomainConnectsSeeds(scratch, win, unionDom, seedA, seedB))
+            if (!DomainConnectsSeeds(scratch, win, unionDom, seedA, seedB, owners, friendlyGateIds, read))
                 return null;
 
             int divCount;
@@ -419,7 +451,7 @@ namespace Crusader.Game
                     }
                     if (!onDivider) continue;
                     if (ValidateWideDividerGateCandidate(scratch, win, pg.X, pg.Y, nx, ny, unionDom, sideACopy,
-                        r1Blocked, orderedKeeps, mapSize, read, res.WideGates, 10, true))
+                        r1Blocked, orderedKeeps, mapSize, read, res.WideGates, 10, true, friendlyGateIds))
                     {
                         int mapper = (nx != 0) ? LargeGateEWMapper : LargeGateNSMapper;
                         int assignedOwner = (res.WideGates.Count == 0) ? keepA.Owner : keepB.Owner;
@@ -470,7 +502,7 @@ namespace Crusader.Game
                             scratch.OutwardNormal(win.W, win.H, wi, sideACopy, out nx, out ny);
                             if (nx == 0 && ny == 0) continue;
                             if (!ValidateWideDividerGateCandidate(scratch, win, wx, wy, nx, ny, unionDom, sideACopy,
-                                r1Blocked, orderedKeeps, mapSize, read, res.WideGates, minSpacing, false))
+                                r1Blocked, orderedKeeps, mapSize, read, res.WideGates, minSpacing, false, friendlyGateIds))
                                 continue;
                             int mapper = (nx != 0) ? LargeGateEWMapper : LargeGateNSMapper;
                             int assignedOwner = (res.WideGates.Count == 0) ? keepA.Owner : keepB.Owner;
@@ -492,7 +524,9 @@ namespace Crusader.Game
 
             if (res.WideGates.Count == 0) return null;
 
-            // 3. Split allDiv into divider wall tiles (> 3 Chebyshev from wide gates, 0 ford walls) vs gate apertures (<= 3)
+            // 3. Split allDiv into divider wall tiles (> 3 Chebyshev from wide gates, 0 ford walls) vs gate apertures (<= 3).
+            //    Accept BOTH open buildable tiles AND already-standing friendly Stage 2 divider walls so Stage 2->3
+            //    transitions in live matches preserve the full inner divider cleanly!
             for (int k = 0; k < divCount; k++)
             {
                 int wi = allDiv[k];
@@ -514,7 +548,11 @@ namespace Crusader.Game
                 else
                 {
                     ushort tf = scratch.TerrainFlags[wi];
-                    if ((tf & CastlePlanScratch.FlagFord) == 0 && (tf & CastlePlanScratch.FlagBuildableWall) != 0)
+                    if ((tf & (CastlePlanScratch.FlagFord | CastlePlanScratch.FlagBarrier)) != 0) continue;
+                    bool accept = (tf & CastlePlanScratch.FlagBuildableWall) != 0;
+                    if (!accept && read != null)
+                        accept = IsFriendlyStandingDividerWall(read(wx, wy), owners);
+                    if (accept)
                     {
                         res.WallTiles.Add(wi);
                         res.WallMask[wi] = 1;
@@ -588,33 +626,60 @@ namespace Crusader.Game
         }
 
         private static bool CheckTerritoriesWithinGap(CastlePlanScratch scratch, MinCutWindow win,
-            byte[] r3Dom, List<Building> orderedKeeps, int reachRadius, int maxGap)
+            byte[] r3Dom, List<Building> orderedKeeps, HashSet<int> owners, Func<int, int, E.LogicDebugInfo> read,
+            int reachRadius, int maxGap)
         {
             if (orderedKeeps == null || orderedKeeps.Count < 2) return false;
             int tiles = win.W * win.H;
-            var ka = orderedKeeps[0];
-            var kb = orderedKeeps[1];
-            var sideA = new byte[tiles];
-            var sideB = new byte[tiles];
+            int count = orderedKeeps.Count;
+            var ownerIdx = new sbyte[tiles];
+            for (int i = 0; i < tiles; i++) ownerIdx[i] = -1;
             for (int ly = 0; ly < win.H; ly++)
             {
                 int wy = win.Y0 + ly, ro = ly * win.W;
                 for (int lx = 0; lx < win.W; lx++)
                 {
                     int i = ro + lx;
-                    if (r3Dom[i] == 0 || (scratch.TerrainFlags[i] & CastlePlanScratch.FlagBuildableWall) == 0) continue;
+                    if (r3Dom[i] == 0) continue;
+                    bool usable = (scratch.TerrainFlags[i] & CastlePlanScratch.FlagBuildableWall) != 0;
+                    if (!usable && read != null && (scratch.TerrainFlags[i] & (CastlePlanScratch.FlagBarrier | CastlePlanScratch.FlagFord)) == 0)
+                        usable = IsFriendlyStandingDividerWall(read(win.X0 + lx, wy), owners);
+                    if (!usable) continue;
                     int wx = win.X0 + lx;
-                    int dA = Distance(wx, wy, ka.X, ka.Y);
-                    int dB = Distance(wx, wy, kb.X, kb.Y);
-                    if (dA <= reachRadius && dA < dB) sideA[i] = 1;
-                    else if (dB <= reachRadius && dB <= dA) sideB[i] = 1;
+                    int bestK = -1, bestD = int.MaxValue;
+                    for (int k = 0; k < count; k++)
+                    {
+                        int d = Distance(wx, wy, orderedKeeps[k].X, orderedKeeps[k].Y);
+                        if (d < bestD) { bestD = d; bestK = k; }
+                    }
+                    if (bestK >= 0 && bestD <= reachRadius) ownerIdx[i] = (sbyte)bestK;
                 }
             }
-            scratch.DilateMask(win.W, win.H, sideA, maxGap, scratch.WorkMask);
-            for (int i = 0; i < tiles; i++)
-                if (scratch.WorkMask[i] != 0 && sideB[i] != 0)
-                    return true;
-            return false;
+            // Verify spanning-tree connectivity where every keep's buildable Voronoi territory lies within <= maxGap
+            var connected = new bool[count];
+            connected[0] = true;
+            int connectedCount = 1;
+            var maskA = new byte[tiles];
+            while (connectedCount < count)
+            {
+                Array.Clear(maskA, 0, tiles);
+                for (int i = 0; i < tiles; i++)
+                    if (ownerIdx[i] >= 0 && connected[ownerIdx[i]]) maskA[i] = 1;
+                scratch.DilateMask(win.W, win.H, maskA, maxGap, scratch.WorkMask);
+                bool added = false;
+                for (int i = 0; i < tiles; i++)
+                {
+                    int k = ownerIdx[i];
+                    if (k >= 0 && !connected[k] && scratch.WorkMask[i] != 0)
+                    {
+                        connected[k] = true;
+                        connectedCount++;
+                        added = true;
+                    }
+                }
+                if (!added) return false;
+            }
+            return true;
         }
 
         // Phase 3 (Owner Decision 2A): Shared Allied Union Ring 2 Manufacturing Enclosure
@@ -643,7 +708,7 @@ namespace Crusader.Game
             var r3Dom = new byte[tiles];
             Buffer.BlockCopy(scratch.DomainMask, 0, r3Dom, 0, tiles);
             if (soloRing2PlansForGapCheck == null &&
-                !CheckTerritoriesWithinGap(scratch, win, r3Dom, orderedKeeps, 36, AlliedUnionMaxTerritoryGap))
+                !CheckTerritoriesWithinGap(scratch, win, r3Dom, orderedKeeps, owners, read, 36, AlliedUnionMaxTerritoryGap))
                 return null;
             var r3OpenEdge = new byte[tiles];
             for (int ly = 1; ly < win.H - 1; ly++)
@@ -702,7 +767,7 @@ namespace Crusader.Game
 
             // Step B: Pre-solve minimal 2x2 internal divider + 2 wide friendly gates + Keep A<->Keep B dry highway
             // STRICTLY BEFORE placing ANY Ring 2 manufacturing pads!
-            var preDiv = PreSolveAlliedDivider(scratch, win, r3Dom, r3OpenMargin9, orderedKeeps, r1Plans,
+            var preDiv = PreSolveAlliedDivider(scratch, win, r3Dom, r3OpenMargin9, orderedKeeps, owners, buildings, r1Plans,
                 allR1Masonry, allR1StairM, allR1Pads, allR1GateApr, read, mapSize, null);
             if (preDiv == null) return null;
 
@@ -1244,7 +1309,7 @@ namespace Crusader.Game
             var r3Dom = new byte[tiles];
             Buffer.BlockCopy(scratch.DomainMask, 0, r3Dom, 0, tiles);
             if (soloRing3PlansForGapCheck == null &&
-                !CheckTerritoriesWithinGap(scratch, win, r3Dom, orderedKeeps, r3Max, AlliedUnionMaxTerritoryGap))
+                !CheckTerritoriesWithinGap(scratch, win, r3Dom, orderedKeeps, owners, read, r3Max, AlliedUnionMaxTerritoryGap))
                 return null;
 
             // Combine ALL keeps' Ring 1 masks
@@ -1276,7 +1341,7 @@ namespace Crusader.Game
             var preferredDivGates = ring2Union != null
                 ? ring2Union.Sites.Where(s => s.DividerSite && GateMapper(s.Mapper)).ToList()
                 : null;
-            var preDiv = PreSolveAlliedDivider(scratch, win, r3Dom, null, orderedKeeps, r1Plans,
+            var preDiv = PreSolveAlliedDivider(scratch, win, r3Dom, null, orderedKeeps, owners, buildings, r1Plans,
                 allR1Masonry, allR1StairM, allR1Pads, allR1GateApr, read, mapSize, preferredDivGates);
             if (preDiv == null) return null;
 

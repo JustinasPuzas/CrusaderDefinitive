@@ -160,29 +160,47 @@ public sealed unsafe partial class Captain
         }
     }
 
+    private TeamEnclosure PlanSoloRingForStage(Building opponent,List<Building> buildings,TeamEnclosure previous,int stage)
+    {
+        if(home==null || previous==null)return null;
+        var read=layerTerrain ?? Terrain;
+        int effectiveMapSize=mapMax>mapMin ? mapMax-mapMin : 800;
+        var soloGroup=new List<Building>{home};
+        if(stage>=3)
+            return TeamEnclosure.PlanRing3(soloGroup,opponent,buildings,read,InnerLayer,previous,CastleScratch,effectiveMapSize);
+        if(stage==2)
+            return TeamEnclosure.PlanRing2(soloGroup,opponent,buildings,read,previous,CastleScratch,effectiveMapSize);
+        return null;
+    }
+
+    private TeamEnclosure TryPlanAlliedUnionForStage(List<Building> group,Building opponent,List<Building> buildings,
+        TeamEnclosure previous,int stage)
+    {
+        if(group==null || group.Count<2 || previous==null || stage<2)return null;
+        var read=layerTerrain ?? Terrain;
+        int effectiveMapSize=mapMax>mapMin ? mapMax-mapMin : 800;
+        var r1Hints=InnerLayer!=null ? (IList<TeamEnclosure>)new[]{InnerLayer} : null;
+        if(stage>=3)
+            return TeamEnclosure.PlanAlliedUnionRing3(group,opponent,buildings,read,r1Hints,previous,CastleScratch,effectiveMapSize);
+        return TeamEnclosure.PlanAlliedUnionRing2(group,opponent,buildings,read,r1Hints,CastleScratch,effectiveMapSize);
+    }
+
     private TeamEnclosure PlanRingForStage(List<Building> group,Building opponent,List<Building> buildings,
         TeamEnclosure previous,int stage)
     {
         var read=layerTerrain ?? Terrain;
         int effectiveMapSize=mapMax>mapMin ? mapMax-mapMin : 800;
-        var r1Hints=InnerLayer!=null ? (IList<TeamEnclosure>)new[]{InnerLayer} : null;
-        if(stage>=3 && previous!=null) {
+        if(stage>=2 && previous!=null) {
             if(group!=null && group.Count>=2) {
-                var unionR3=TeamEnclosure.PlanAlliedUnionRing3(group,opponent,buildings,read,r1Hints,previous,CastleScratch,effectiveMapSize);
-                if(unionR3!=null)return unionR3;
-                return TeamEnclosure.PlanRing3(new List<Building>{home},opponent,buildings,read,InnerLayer,previous,CastleScratch,effectiveMapSize);
-            }
-            return TeamEnclosure.PlanRing3(group,opponent,buildings,read,InnerLayer,previous,CastleScratch,effectiveMapSize);
-        }
-        if(stage==2 && previous!=null) {
-            if(group!=null && group.Count>=2) {
-                var unionR2=TeamEnclosure.PlanAlliedUnionRing2(group,opponent,buildings,read,r1Hints,CastleScratch,effectiveMapSize);
-                if(unionR2!=null)return unionR2;
-                var soloR2=TeamEnclosure.PlanRing2(new List<Building>{home},opponent,buildings,read,previous,CastleScratch,effectiveMapSize);
-                if(soloR2!=null)return soloR2;
+                var unionPlan=TryPlanAlliedUnionForStage(group,opponent,buildings,previous,stage);
+                if(unionPlan!=null && !ConflictsWithResourceRoad(unionPlan))return unionPlan;
+                var soloFallback=PlanSoloRingForStage(opponent,buildings,previous,stage);
+                if(soloFallback!=null)return soloFallback;
             } else {
-                var r2=TeamEnclosure.PlanRing2(group,opponent,buildings,read,previous,CastleScratch,effectiveMapSize);
-                if(r2!=null)return r2;
+                var soloPlan=stage>=3
+                    ? TeamEnclosure.PlanRing3(group,opponent,buildings,read,InnerLayer,previous,CastleScratch,effectiveMapSize)
+                    : TeamEnclosure.PlanRing2(group,opponent,buildings,read,previous,CastleScratch,effectiveMapSize);
+                if(soloPlan!=null)return soloPlan;
             }
         }
         return TeamEnclosure.Layered(group,opponent,buildings,read,previous,previous==null?1:2);
@@ -207,8 +225,17 @@ public sealed unsafe partial class Captain
                 wallUnionGroup=uGroup; wallDividerTag=dTag;
                 return plan;
             }
-            if(seat!=group.Min(k=>k.Owner) || published && existingStage+1!=stage ||
-                previous!=null && !previous.IsClosed(buildings,read)) return null;
+            if(seat!=group.Min(k=>k.Owner)) {
+                // Non-architect cluster members wait for the architect's published union whenever
+                // allied fusion is eligible for this stage, and fall back cleanly to solo Ring 2/3
+                // when fusion is ineligible (e.g. >16-tile gap or impassable river split).
+                if(stage<2 || previous==null || !previous.IsClosed(buildings,read)) return null;
+                var unionProbe=TryPlanAlliedUnionForStage(group,opponent,buildings,previous,stage);
+                if(unionProbe!=null && !ConflictsWithResourceRoad(unionProbe)) return null;
+                var soloFallback=PlanSoloRingForStage(opponent,buildings,previous,stage);
+                return soloFallback==null || ConflictsWithResourceRoad(soloFallback) ? null : soloFallback;
+            }
+            if(published && existingStage+1!=stage || previous!=null && !previous.IsClosed(buildings,read)) return null;
             plan=PlanRingForStage(group,opponent,buildings,previous,stage);
             if(plan==null || ConflictsWithResourceRoad(plan)) return null;
             if(plan.Keeps.Count<2)return plan;
@@ -1267,7 +1294,7 @@ public sealed unsafe partial class Captain
                 // unattackable peace-time map outposts (with 0 troops). Respect native R=15.0 refusal
                 // cleanly via gate shift, wall bypass, stair relocation, or cooldown/blacklist.
                 if(frontierName!=null && IsPeaceOutpostBlockedSite(site,clearanceFoes)) {
-                    if(IsStoneGateMapper(mapper) && shared!=null && !observedRepair) {
+                    if(IsStoneGateMapper(mapper) && !site.DividerSite && shared!=null && !observedRepair) {
                         int shiftedX,shiftedY;
                         if(shared.TryShiftBlockedGate(site.X,site.Y,mapper,buildings,read,
                             (cx,cy)=>ClearanceHasEnemy(cx,cy,mapper,0,0,false,false,false,clearanceFoes),out shiftedX,out shiftedY)) {

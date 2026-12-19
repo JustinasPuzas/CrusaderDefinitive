@@ -126,7 +126,7 @@ namespace Crusader.Game
                     }
 
                     bool isFriendlyGate = t.structure_layer != 0 && friendlyGateIds.Contains(t.structure_layer);
-                    if ((t.structure_layer != 0 && !isFriendlyGate) || isWall)
+                    if ((t.structure_layer != 0 && !isFriendlyGate) || (isWall && !isFriendlyGate))
                         flags |= CastlePlanScratch.FlagSolidObs;
 
                     if (t.path_connection_layer > 0 && t.structure_layer == 0 && !isWall && !onFarm &&

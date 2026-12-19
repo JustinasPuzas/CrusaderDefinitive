@@ -65,6 +65,8 @@ public sealed unsafe partial class Captain
         Check2v2UnionRing2AndRing3StoneSavingsAndWorkForSplit();
         CheckInterKeepDryPathingAndClosedDividerIsolation();
         CheckRuntimeDividerBreachGateClosureAndReopen();
+        CheckStage3PreservesStandingStage2DividerAndWideGates();
+        CheckFollowerSoloFallbackWhenUnionIneligible();
     }
 
     private static void RequireP3(bool ok, string reason)
@@ -793,5 +795,271 @@ public sealed unsafe partial class Captain
         RequireP3(sink2.GameActions.Any(a => a[0] == closeCmd && a[1] == gate1.Id && a[2] == openVal) &&
             !cap2.closedWorkerGates.ContainsKey(gate1.Id),
             "Seat 2 must reopen its wide friendly divider gate after 600t clear hysteresis");
+    }
+
+    private static void PaintP3SmallGate(Dictionary<int, E.LogicDebugInfo> tiles, Building gate, bool ew, bool open, int height = 8)
+    {
+        int cx = gate.X + 2, cy = gate.Y + 2;
+        for (int dx = -2; dx <= 2; dx++)
+            for (int dy = -2; dy <= 2; dy++)
+            {
+                bool lane = ew ? Math.Abs(dy) <= 1 : Math.Abs(dx) <= 1;
+                byte links = 0;
+                if (open && lane) links = (byte)(ew ? (0x04 | 0x40) : (0x01 | 0x10));
+                tiles[P3Key(cx + dx, cy + dy)] = new E.LogicDebugInfo {
+                    structure_layer = gate.Id, path_connection_layer = 1,
+                    path_linkage_layer = links,
+                    height_layer = height + 90, default_height_layer = height,
+                    wall_gfx_layer = 1, logic_layer = 0x8000
+                };
+            }
+    }
+
+    private static void PaintP3StandingRing(TeamEnclosure ring, Dictionary<int, E.LogicDebugInfo> tiles,
+        List<Building> buildings, ref int nextBuildingId, int defaultOwnerSeat, bool closeFirstDividerGate = false)
+    {
+        int[] builders = ring.Keeps.Select(k => k.Owner).Distinct().OrderBy(o => o).ToArray();
+        var seat1Work = builders.Length >= 2 ? new HashSet<TeamEnclosure.Site>(ring.WorkFor(builders[0], builders)) : null;
+        int divGatePainted = 0;
+        foreach (var s in ring.Sites)
+        {
+            int ownerSeat = s.AssignedOwner > 0 ? s.AssignedOwner
+                : (seat1Work != null ? (seat1Work.Contains(s) ? builders[0] : builders[1]) : defaultOwnerSeat);
+            if (s.Mapper == WallMapper && !s.TowerAccess)
+            {
+                tiles[P3Key(s.X, s.Y)] = new E.LogicDebugInfo {
+                    logic_layer = TeamEnclosure.WallLogicFlag,
+                    height_layer = 98, default_height_layer = 8,
+                    wall_gfx_layer = 1, path_connection_layer = 0,
+                    wall_owner_layer = (byte)(ownerSeat - 1)
+                };
+            }
+            else if (IsStoneGateMapper(s.Mapper))
+            {
+                bool large = IsLargeStoneGateMapper(s.Mapper);
+                int half = large ? 3 : 2;
+                var g = new Building {
+                    Id = nextBuildingId++, Owner = ownerSeat,
+                    Type = large ? MainGate : InnerGate,
+                    X = s.X - half, Y = s.Y - half,
+                    Health = 4000, MaxHealth = 4000
+                };
+                buildings.Add(g);
+                bool open = !(closeFirstDividerGate && s.DividerSite && divGatePainted == 0);
+                if (s.DividerSite) divGatePainted++;
+                if (large) PaintP3LargeGate(tiles, g, IsEastWestGateMapper(s.Mapper), open);
+                else PaintP3SmallGate(tiles, g, IsEastWestGateMapper(s.Mapper), open);
+            }
+        }
+    }
+
+    // =========================================================================
+    // 6. Live-Match Regression: Stage 2 -> Stage 3 Preserves Standing Divider Walls & Wide Gates
+    // =========================================================================
+    private static void CheckStage3PreservesStandingStage2DividerAndWideGates()
+    {
+        Building keepA, keepB, foeC, foeD;
+        List<Building> group, buildings;
+        Dictionary<int, E.LogicDebugInfo> tiles;
+        Func<int, int, E.LogicDebugInfo> read;
+        Build2v2Scenario(out keepA, out keepB, out foeC, out foeD, out group, out buildings, out tiles, out read);
+
+        var r1A = TeamEnclosure.PlanRing1(new List<Building> { keepA }, foeC, buildings, read, 800);
+        var r1B = TeamEnclosure.PlanRing1(new List<Building> { keepB }, foeC, buildings, read, 800);
+        RequireP3(r1A != null && r1B != null, "Standing-Stage-2 test Ring 1 plans must succeed");
+
+        var scratch = new CastlePlanScratch();
+        var r2Union = TeamEnclosure.PlanAlliedUnionRing2(group, foeC, buildings, read, new[] { r1A, r1B }, scratch, 800);
+        RequireP3(r2Union != null && r2Union.HasDivider && r2Union.UnionInfo.DividerWallTilesCount > 20,
+            "Standing-Stage-2 test Ring 2 union must build with divider walls");
+
+        // Materialize ALL standing Ring 1 + Stage 2 outer walls, divider walls, and wide friendly divider gates onto tiles!
+        int nextId = 400;
+        PaintP3StandingRing(r1A, tiles, buildings, ref nextId, keepA.Owner);
+        PaintP3StandingRing(r1B, tiles, buildings, ref nextId, keepB.Owner);
+        PaintP3StandingRing(r2Union, tiles, buildings, ref nextId, keepA.Owner);
+
+        RequireP3(r2Union.IsClosed(buildings, read),
+            "Materialized Stage 2 union must report IsClosed == true before Stage 3 planning");
+        RequireP3(r2Union.IsDividerClosed(buildings, read),
+            "Materialized Stage 2 divider must report IsDividerClosed == true before Stage 3 planning");
+
+        // Plan Stage 3 ON TOP OF the already-standing Stage 2 divider walls and wide gates!
+        var r3Live = TeamEnclosure.PlanAlliedUnionRing3(group, foeC, buildings, read, new[] { r1A, r1B }, r2Union, scratch, 800);
+        RequireP3(r3Live != null && r3Live.IsAlliedUnion && r3Live.HasDivider && r3Live.UnionInfo != null,
+            "PlanAlliedUnionRing3 must succeed when Stage 2 divider walls & wide gates are already standing");
+        RequireP3(r3Live.UnionInfo.DividerGateCount == 2,
+            "Stage 3 on standing Stage 2 must preserve both wide friendly divider gates (got " + r3Live.UnionInfo.DividerGateCount + ")");
+        RequireP3(r3Live.UnionInfo.DividerWallTilesCount >= r2Union.UnionInfo.DividerWallTilesCount,
+            "Stage 3 on standing Stage 2 must NOT drop standing inner-R2 divider wall tiles (R2=" +
+            r2Union.UnionInfo.DividerWallTilesCount + ", R3=" + r3Live.UnionInfo.DividerWallTilesCount + ")");
+
+        // Every standing Stage 2 divider wall tile strictly outside R1/R2/R3 outer ring masonry must be present in R3!
+        int preservedCount = 0;
+        foreach (int dk in r2Union.UnionInfo.DividerWallTiles)
+            if (r3Live.UnionInfo.DividerWallTiles.Contains(dk)) preservedCount++;
+        RequireP3(preservedCount == r2Union.UnionInfo.DividerWallTiles.Count,
+            "Stage 3 dropped standing Stage 2 divider wall tiles (" + preservedCount + "/" + r2Union.UnionInfo.DividerWallTiles.Count + ")");
+
+        RequireP3(r3Live.UnionInfo.DividerClosedIsolated,
+            "Stage 3 built over standing Stage 2 must maintain DividerClosedIsolated == true (0 leaks)");
+        RequireP3(r3Live.UnionInfo.KeepToKeepDryReachable,
+            "Stage 3 built over standing Stage 2 must preserve A<->B 3x3 dry pathing through the wide gates");
+        RequireP3(!r3Live.UnionInfo.InterKeepCorridorTiles.Overlaps(r3Live.UnionInfo.DividerWallTiles),
+            "Stage 3 A<->B dry corridor must route through the wide gates and NEVER overlap standing divider walls");
+        RequireP3(r3Live.Ring3Info.LostInteriorFreeTiles == 0,
+            "Stage 3 overflow pads over standing Stage 2 must lose 0 interior free tiles");
+
+        // Verify peace-outpost gate shift NEVER relocates an interior wide divider gate!
+        var dg0 = r3Live.UnionInfo.DividerGateSites[0];
+        int shiftX, shiftY;
+        RequireP3(!r3Live.TryShiftBlockedGate(dg0.X, dg0.Y, dg0.Mapper, buildings, read, (x, y) => false, out shiftX, out shiftY),
+            "TryShiftBlockedGate must refuse to relocate an interior DividerSite wide gate");
+
+        // Also verify Stage 3 still succeeds and preserves BOTH wide gates even if 1 standing divider gate is momentarily closed!
+        var dg0Bld = buildings.First(b => b.Type == MainGate && Math.Abs(b.X + 3 - dg0.X) <= 1 && Math.Abs(b.Y + 3 - dg0.Y) <= 1);
+        PaintP3LargeGate(tiles, dg0Bld, dg0.Mapper == LargeGateEastWestMapper, false);
+        var r3OneClosed = TeamEnclosure.PlanAlliedUnionRing3(group, foeC, buildings, read, new[] { r1A, r1B }, r2Union, scratch, 800);
+        RequireP3(r3OneClosed != null && r3OneClosed.UnionInfo.DividerGateCount == 2 &&
+            r3OneClosed.UnionInfo.DividerWallTilesCount == r3Live.UnionInfo.DividerWallTilesCount &&
+            r3OneClosed.UnionInfo.DividerClosedIsolated,
+            "Stage 3 must still preserve all standing divider walls & both wide gates when one wide gate is temporarily closed");
+    }
+
+    // =========================================================================
+    // 7. Live-Match Regression: Follower Solo Fallback When Union Is Ineligible (No Ring 1 Deadlock!)
+    // =========================================================================
+    private static void CheckFollowerSoloFallbackWhenUnionIneligible()
+    {
+        string tempDir = Path.Combine(@"D:\tmp\crusader-runners", "p3-fallback-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // 7A. River-split cluster (keeps 50t apart <= 72 so Cluster groups both, but impassable river forbids union):
+            //     BOTH Seat 1 (architect) AND Seat 2 (follower) MUST expand cleanly to solo Ring 2 & solo Ring 3!
+            var keepA = new Building { Id = 1, Owner = 1, Type = 41, X = 240, Y = 260 };
+            var keepB = new Building { Id = 2, Owner = 2, Type = 41, X = 290, Y = 260 };
+            var foeC = new Building { Id = 3, Owner = 3, Type = 41, X = 560, Y = 260 };
+            var group = new List<Building> { keepA, keepB };
+            var buildings = new List<Building> { keepA, keepB, foeC };
+            var riverTiles = new Dictionary<int, E.LogicDebugInfo>();
+            PaintP3Block(riverTiles, keepA.Id, keepA.X, keepA.Y, 8, 8);
+            PaintP3Block(riverTiles, keepB.Id, keepB.X, keepB.Y, 8, 8);
+            Func<int, int, E.LogicDebugInfo> riverRead = (x, y) => {
+                if (x >= 264 && x <= 268) return P3River();
+                E.LogicDebugInfo t;
+                return riverTiles.TryGetValue(P3Key(x, y), out t) ? t : P3Open();
+            };
+
+            var r1A = TeamEnclosure.PlanRing1(new List<Building> { keepA }, foeC, buildings, riverRead, 800);
+            var r1B = TeamEnclosure.PlanRing1(new List<Building> { keepB }, foeC, buildings, riverRead, 800);
+            RequireP3(r1A != null && r1B != null, "River-split solo fallback test Ring 1 plans must succeed");
+            int nextId = 500;
+            PaintP3StandingRing(r1A, riverTiles, buildings, ref nextId, keepA.Owner);
+            PaintP3StandingRing(r1B, riverTiles, buildings, ref nextId, keepB.Owner);
+            RequireP3(r1A.IsClosed(buildings, riverRead) && r1B.IsClosed(buildings, riverRead),
+                "River-split Ring 1 plans must be physically closed before Ring 2 fallback");
+
+            Phase3OrderSink sink1, sink2;
+            var cap1 = CreatePhase3Captain("The Salt Widow", keepA, foeC, new[] { 2 }, new[] { 1, 2 }, riverRead, out sink1);
+            var cap2 = CreatePhase3Captain("The Copper Rider", keepB, foeC, new[] { 1 }, new[] { 1, 2 }, riverRead, out sink2);
+            cap1.councilFile = Path.Combine(tempDir, "river-split-team");
+            cap2.councilFile = cap1.councilFile;
+            cap1.shared = r1A; cap1.ringStage = 1;
+            cap2.shared = r1B; cap2.ringStage = 1;
+
+            var plan1R2 = cap1.FrontierWallPlan(group, foeC, buildings, r1A, 20, 2);
+            var plan2R2 = cap2.FrontierWallPlan(group, foeC, buildings, r1B, 20, 2);
+            RequireP3(plan1R2 != null && plan1R2.Keeps.Count == 1 && plan1R2.Keeps[0].Owner == 1 &&
+                plan1R2.PlanStage == 2 && !plan1R2.IsAlliedUnion,
+                "Architect seat must fall back cleanly to solo Ring 2 on river-split cluster");
+            RequireP3(plan2R2 != null && plan2R2.Keeps.Count == 1 && plan2R2.Keeps[0].Owner == 2 &&
+                plan2R2.PlanStage == 2 && !plan2R2.IsAlliedUnion,
+                "Follower seat must NOT deadlock at Ring 1 on river-split cluster; must fall back cleanly to solo Ring 2");
+            RequireP3(!File.Exists(cap1.FrontierWallPath(group)),
+                "Solo fallback must NOT publish a private single-keep plan to the shared allied wall file");
+
+            // Follower must also expand cleanly from closed solo Ring 2 -> solo Ring 3!
+            PaintP3StandingRing(plan2R2, riverTiles, buildings, ref nextId, keepB.Owner);
+            cap2.previousPerimeters.Add(r1B);
+            cap2.shared = plan2R2;
+            cap2.ringStage = 2;
+            var plan2R3 = cap2.FrontierWallPlan(group, foeC, buildings, plan2R2, 28, 3);
+            RequireP3(plan2R3 != null && plan2R3.Keeps.Count == 1 && plan2R3.Keeps[0].Owner == 2 &&
+                plan2R3.PlanStage == 3 && !plan2R3.IsAlliedUnion,
+                "Follower seat must also expand cleanly to solo Ring 3 when Stage 3 union is ineligible");
+
+            // 7B. Wide >16-tile marsh gap (keeps == 72): follower MUST also fall back cleanly to solo Ring 2!
+            var keepBEdge = new Building { Id = 12, Owner = 2, Type = 41, X = 312, Y = 260 };
+            var marshGroup = new List<Building> { keepA, keepBEdge };
+            var marshBuildings = new List<Building> { keepA, keepBEdge, foeC };
+            var marshTiles = new Dictionary<int, E.LogicDebugInfo>();
+            PaintP3Block(marshTiles, keepA.Id, keepA.X, keepA.Y, 8, 8);
+            PaintP3Block(marshTiles, keepBEdge.Id, keepBEdge.X, keepBEdge.Y, 8, 8);
+            Func<int, int, E.LogicDebugInfo> marshRead = (x, y) => {
+                if (x >= 269 && x <= 288)
+                    return new E.LogicDebugInfo { path_connection_layer = 1, path_linkage_layer = 255, height_layer = 8, default_height_layer = 8, logic_layer = TeamEnclosure.MarshFlag };
+                E.LogicDebugInfo t;
+                return marshTiles.TryGetValue(P3Key(x, y), out t) ? t : P3Open();
+            };
+            var mR1A = TeamEnclosure.PlanRing1(new List<Building> { keepA }, foeC, marshBuildings, marshRead, 800);
+            var mR1B = TeamEnclosure.PlanRing1(new List<Building> { keepBEdge }, foeC, marshBuildings, marshRead, 800);
+            RequireP3(mR1A != null && mR1B != null, "Marsh-gap test Ring 1 plans must succeed");
+            PaintP3StandingRing(mR1A, marshTiles, marshBuildings, ref nextId, keepA.Owner);
+            PaintP3StandingRing(mR1B, marshTiles, marshBuildings, ref nextId, keepBEdge.Owner);
+            Phase3OrderSink ms1, ms2;
+            var mCap1 = CreatePhase3Captain("The Salt Widow", keepA, foeC, new[] { 2 }, new[] { 1, 2 }, marshRead, out ms1);
+            var mCap2 = CreatePhase3Captain("The Copper Rider", keepBEdge, foeC, new[] { 1 }, new[] { 1, 2 }, marshRead, out ms2);
+            mCap1.councilFile = Path.Combine(tempDir, "marsh-gap-team");
+            mCap2.councilFile = mCap1.councilFile;
+            mCap1.shared = mR1A; mCap1.ringStage = 1;
+            mCap2.shared = mR1B; mCap2.ringStage = 1;
+            var mPlan1 = mCap1.FrontierWallPlan(marshGroup, foeC, marshBuildings, mR1A, 20, 2);
+            var mPlan2 = mCap2.FrontierWallPlan(marshGroup, foeC, marshBuildings, mR1B, 20, 2);
+            RequireP3(mPlan1 != null && mPlan1.Keeps.Count == 1 && mPlan2 != null && mPlan2.Keeps.Count == 1,
+                "Both Seat 1 and Seat 2 must fall back to solo Ring 2 across a >16-tile marsh gap");
+
+            // 7C. Eligible union (keeps 48t apart on open terrain): follower MUST wait until architect publishes,
+            //     then adopt the architect's exact fused Stage 2 union!
+            var okA = new Building { Id = 21, Owner = 1, Type = 41, X = 250, Y = 260 };
+            var okB = new Building { Id = 22, Owner = 2, Type = 41, X = 298, Y = 260 };
+            var okGroup = new List<Building> { okA, okB };
+            var okBuildings = new List<Building> { okA, okB, foeC };
+            var okTiles = new Dictionary<int, E.LogicDebugInfo>();
+            PaintP3Block(okTiles, okA.Id, okA.X, okA.Y, 8, 8);
+            PaintP3Block(okTiles, okB.Id, okB.X, okB.Y, 8, 8);
+            Func<int, int, E.LogicDebugInfo> okRead = (x, y) => {
+                E.LogicDebugInfo t;
+                return okTiles.TryGetValue(P3Key(x, y), out t) ? t : P3Open();
+            };
+            var okR1A = TeamEnclosure.PlanRing1(new List<Building> { okA }, foeC, okBuildings, okRead, 800);
+            var okR1B = TeamEnclosure.PlanRing1(new List<Building> { okB }, foeC, okBuildings, okRead, 800);
+            PaintP3StandingRing(okR1A, okTiles, okBuildings, ref nextId, okA.Owner);
+            PaintP3StandingRing(okR1B, okTiles, okBuildings, ref nextId, okB.Owner);
+            Phase3OrderSink os1, os2;
+            var oCap1 = CreatePhase3Captain("The Salt Widow", okA, foeC, new[] { 2 }, new[] { 1, 2 }, okRead, out os1);
+            var oCap2 = CreatePhase3Captain("The Copper Rider", okB, foeC, new[] { 1 }, new[] { 1, 2 }, okRead, out os2);
+            oCap1.councilFile = Path.Combine(tempDir, "eligible-union-team");
+            oCap2.councilFile = oCap1.councilFile;
+            oCap1.shared = okR1A; oCap1.ringStage = 1;
+            oCap2.shared = okR1B; oCap2.ringStage = 1;
+
+            // Before architect publishes, eligible follower MUST wait (return null, NOT diverge into solo!)
+            var waitingFollower = oCap2.FrontierWallPlan(okGroup, foeC, okBuildings, okR1B, 20, 2);
+            RequireP3(waitingFollower == null,
+                "Follower must still wait for architect publication when allied union IS eligible");
+            // Architect plans and publishes fused Stage 2 union
+            var archUnion = oCap1.FrontierWallPlan(okGroup, foeC, okBuildings, okR1A, 20, 2);
+            RequireP3(archUnion != null && archUnion.IsAlliedUnion && archUnion.PlanStage == 2,
+                "Architect must publish fused Stage 2 union on eligible cluster");
+            // Now follower adopts architect's exact published union!
+            var adoptedFollower = oCap2.FrontierWallPlan(okGroup, foeC, okBuildings, okR1B, 20, 2);
+            RequireP3(adoptedFollower != null && adoptedFollower.Export() == archUnion.Export(),
+                "Follower must adopt architect's exact published Stage 2 union once published");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
     }
 }
