@@ -1127,15 +1127,15 @@ namespace Crusader.Game
             for (int i = 0; i < accessWalls.Count; i++) plan.Sites.Add(accessWalls[i]);
             for (int i = 0; i < stairs.Count; i++) plan.Sites.Add(stairs[i]);
 
-            int wallCount = 0;
             for (int i = 0; i < builtWall.Count; i++)
             {
                 int wx = builtWall[i][0], wy = builtWall[i][1];
                 int wk = Key(wx, wy);
                 if (gateCutC1.Contains(wk) || towerCells.Contains(wk)) continue;
                 plan.Sites.Add(new Site { X = wx, Y = wy, Mapper = 25, OutX = builtWall[i][2], OutY = builtWall[i][3] });
-                wallCount++;
             }
+            plan.DeduplicateSites();
+            int wallCount = plan.Sites.Count(s => s.Mapper == 25 && !s.TowerAccess);
 
             // Populate interiorDist for exact ContainsInterior() checks on the outpost.
             plan.interiorX0 = x0;

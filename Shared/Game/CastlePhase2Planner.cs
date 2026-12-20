@@ -1306,6 +1306,7 @@ namespace Crusader.Game
                 placed.GateAprons, info.DryCorridorTiles, info.GateApronTiles, info.StairAisleTiles);
             foreach (var wSite in plan.BeltInfo.Course1Sites)
                 plan.Sites.Add(wSite);
+            plan.DeduplicateSites();
 
             // Keep R2 manufacturing pads open in plan.reserved so workshops can build on their reserved pads
             plan.reserved.ExceptWith(info.ManufacturingPadTiles);
@@ -1626,6 +1627,7 @@ namespace Crusader.Game
                 placed.GateAprons, info.DryCorridorTiles, info.GateApronTiles, info.StairAisleTiles);
             foreach (var wSite in plan.BeltInfo.Course1Sites)
                 plan.Sites.Add(wSite);
+            plan.DeduplicateSites();
 
             // Connected 6x6 Overflow Manufacturing Pads in Ring 3 interior (O(1) 28-cycle guard + pinch-point BFS!)
             var preOvflObs = new byte[tiles];

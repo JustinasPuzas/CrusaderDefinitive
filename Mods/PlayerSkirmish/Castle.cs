@@ -360,23 +360,102 @@ public sealed unsafe partial class Captain
     private static Site LocalSite(TeamEnclosure.Site p)
     {return new Site{X=p.X,Y=p.Y,EndX=p.EndX,EndY=p.EndY,Mapper=p.Mapper,TowerAccess=p.TowerAccess,KeepPost=p.KeepPost,DividerSite=p.DividerSite};}
 
+    private static Site MergeDuplicateCurtainSite(Site current, Site incoming)
+    {
+        if(current==null)return incoming;
+        if(incoming==null)return current;
+        bool incomingBetter=
+            (incoming.Confirmed!=current.Confirmed) ? incoming.Confirmed :
+            (incoming.Tries!=current.Tries) ? incoming.Tries>current.Tries :
+            (incoming.TowerAccess!=current.TowerAccess) ? incoming.TowerAccess :
+            (incoming.LastAttempt!=current.LastAttempt) ? incoming.LastAttempt>current.LastAttempt :
+            (incoming.Next!=current.Next) ? incoming.Next>current.Next :
+            (incoming.EndX!=current.EndX) ? incoming.EndX<current.EndX :
+            incoming.EndY<current.EndY;
+        Site winner=incomingBetter ? incoming : current;
+        Site other=incomingBetter ? current : incoming;
+        winner.Confirmed=winner.Confirmed || other.Confirmed;
+        if(other.Tries>winner.Tries)winner.Tries=other.Tries;
+        if(other.LastAttempt>winner.LastAttempt)winner.LastAttempt=other.LastAttempt;
+        if(other.Next>winner.Next)winner.Next=other.Next;
+        winner.TowerAccess=winner.TowerAccess || other.TowerAccess;
+        winner.KeepPost=winner.KeepPost || other.KeepPost;
+        winner.DividerSite=winner.DividerSite && other.DividerSite;
+        if(winner.EndX==0 && winner.EndY==0 && (other.EndX!=0 || other.EndY!=0)) {
+            winner.EndX=other.EndX;
+            winner.EndY=other.EndY;
+        }
+        return winner;
+    }
+
     private IEnumerable<TeamEnclosure.Site> CurtainWork()
     {
         var work=shared.WorkFor(seat,frontierBuilders ?? new[]{seat});
+        var dedup=new List<TeamEnclosure.Site>();
+        var indexByKey=new Dictionary<Tuple<int,int,int>,int>();
+        foreach(var s in work) {
+            if(s==null)continue;
+            var key=Tuple.Create(s.X,s.Y,s.Mapper);
+            int idx;
+            if(indexByKey.TryGetValue(key,out idx)) {
+                var prev=dedup[idx];
+                bool preferIncoming=(prev.Mapper==WallMapper && prev.TowerAccess && !s.TowerAccess) ||
+                    (prev.DividerSite && !s.DividerSite && prev.TowerAccess==s.TowerAccess);
+                if(preferIncoming) dedup[idx]=s;
+            } else {
+                indexByKey[key]=dedup.Count;
+                dedup.Add(s);
+            }
+        }
         // Build our side first. Let native allies work through their own AIVs
         // before we check their side for gaps. Gates and tower access keep priority.
-        return work.OrderBy(s=>s.Mapper==WallMapper && !s.TowerAccess && shared.Keeps.Any(k=>
+        return dedup.OrderBy(s=>s.Mapper==WallMapper && !s.TowerAccess && shared.Keeps.Any(k=>
             k.Owner!=seat && Math.Max(Math.Abs(s.X-k.X),Math.Abs(s.Y-k.Y)) <
                 Math.Max(Math.Abs(s.X-home.X),Math.Abs(s.Y-home.Y))));
     }
 
     private void RefreshCurtain()
     {
-        var existing=curtain.ToDictionary(s=>Tuple.Create(s.X,s.Y,s.Mapper));
-        curtain=CurtainWork().Select(p=>{
+        if(shared==null) { enclosed=false; return; }
+        var existing=new Dictionary<Tuple<int,int,int>,Site>();
+        if(curtain!=null) {
+            for(int i=0;i<curtain.Count;i++) {
+                var s=curtain[i];
+                if(s==null)continue;
+                var key=Tuple.Create(s.X,s.Y,s.Mapper);
+                Site prev;
+                existing[key]=existing.TryGetValue(key,out prev) ? MergeDuplicateCurtainSite(prev,s) : s;
+            }
+        }
+        var rebuilt=new List<Site>();
+        var seen=new Dictionary<Tuple<int,int,int>,int>();
+        foreach(var p in CurtainWork()) {
+            var key=Tuple.Create(p.X,p.Y,p.Mapper);
+            int idx;
+            if(seen.TryGetValue(key,out idx)) {
+                var prev=rebuilt[idx];
+                if(p.Mapper==WallMapper && !p.TowerAccess) prev.TowerAccess=false;
+                if(!p.DividerSite) prev.DividerSite=false;
+                if(p.KeepPost) prev.KeepPost=true;
+                if(prev.EndX==0 && prev.EndY==0 && (p.EndX!=0 || p.EndY!=0)) {
+                    prev.EndX=p.EndX;
+                    prev.EndY=p.EndY;
+                }
+                continue;
+            }
             Site s;
-            return existing.TryGetValue(Tuple.Create(p.X,p.Y,p.Mapper),out s)?s:LocalSite(p);
-        }).ToList();
+            if(existing.TryGetValue(key,out s)) {
+                s.EndX=p.EndX; s.EndY=p.EndY;
+                s.TowerAccess=p.TowerAccess;
+                s.KeepPost=p.KeepPost;
+                s.DividerSite=p.DividerSite;
+            } else {
+                s=LocalSite(p);
+            }
+            seen[key]=rebuilt.Count;
+            rebuilt.Add(s);
+        }
+        curtain=rebuilt;
         enclosed=false;
     }
 
@@ -1061,6 +1140,14 @@ public sealed unsafe partial class Captain
                         if(other.Mapper==StairMapper && StairSiteCoversTile(other,wlX,wlY)) { wlConflict=true; break; }
                         if(other.TowerAccess && other.X==wlX && other.Y==wlY) { wlConflict=true; break; }
                     }
+                    if(!wlConflict && shared!=null && shared.Sites!=null) {
+                        for(int si=0;si<shared.Sites.Count;si++) {
+                            var other=shared.Sites[si];
+                            if(post!=null && other.ForTower==post)continue;
+                            if(other.Mapper==StairMapper && TeamEnclosure.StairSiteCoversTile(other,wlX,wlY)) { wlConflict=true; break; }
+                            if(other.TowerAccess && other.X==wlX && other.Y==wlY) { wlConflict=true; break; }
+                        }
+                    }
                     if(wlConflict)continue;
                 }
                 int[][] dirs={ new[]{fdx,fdy}, new[]{-fdy,fdx}, new[]{fdy,-fdx} };
@@ -1099,6 +1186,16 @@ public sealed unsafe partial class Captain
                                 if(IsStoneGateMapper(other.Mapper) && SupportDistance(sx,sy,other.X,other.Y)<=3) { ok=false; break; }
                                 if(other.Mapper==WallMapper && other.X==sx && other.Y==sy) { ok=false; break; }
                                 if(other.Mapper==StairMapper && StairSiteCoversTile(other,sx,sy)) { ok=false; break; }
+                            }
+                        }
+                        if(ok && shared!=null && shared.Sites!=null) {
+                            for(int si=0;si<shared.Sites.Count;si++) {
+                                var other=shared.Sites[si];
+                                if(post!=null && (other==post || other.ForTower==post))continue;
+                                if(CastleTowerMapper(other.Mapper) && InTowerFootprint(sx,sy,other.X,other.Y,other.Mapper)) { ok=false; break; }
+                                if(IsStoneGateMapper(other.Mapper) && SupportDistance(sx,sy,other.X,other.Y)<=3) { ok=false; break; }
+                                if(other.Mapper==WallMapper && other.X==sx && other.Y==sy) { ok=false; break; }
+                                if(other.Mapper==StairMapper && TeamEnclosure.StairSiteCoversTile(other,sx,sy)) { ok=false; break; }
                             }
                         }
                         if(shared!=null && shared.Ring1Info!=null && shared.Ring1Info.CorePadTiles.Contains(sx*GameWorld.NativeWidth+sy))
@@ -1154,8 +1251,14 @@ public sealed unsafe partial class Captain
                 newAccess=new TeamEnclosure.Site{X=bestWlX,Y=bestWlY,Mapper=WallMapper,TowerAccess=true,ForTower=post};
                 shared.Sites.Add(newAccess);
             }
-            var newStair=new TeamEnclosure.Site{X=newSx,Y=newSy,EndX=newEx,EndY=newEy,Mapper=StairMapper,ForTower=post};
-            shared.Sites.Add(newStair);
+            TeamEnclosure.Site newStair=shared.Sites.FirstOrDefault(s=>s.Mapper==StairMapper && s.X==newSx && s.Y==newSy);
+            if(newStair!=null) {
+                newStair.EndX=newEx; newStair.EndY=newEy; newStair.ForTower=post;
+            } else {
+                newStair=new TeamEnclosure.Site{X=newSx,Y=newSy,EndX=newEx,EndY=newEy,Mapper=StairMapper,ForTower=post};
+                shared.Sites.Add(newStair);
+            }
+            shared.DeduplicateSites();
             shared.ReserveStairAccess(newAccess,newStair);
             RefreshCurtain();
             if(wallPlanPath!=null && seat==shared.Keeps.Min(k=>k.Owner))PublishFrontierWall();
@@ -1166,7 +1269,13 @@ public sealed unsafe partial class Captain
             if(failedSite.TowerAccess)targetList.Remove(failedSite);
             if(!bestWlStanding && !targetList.Any(s=>s.Mapper==WallMapper && s.X==bestWlX && s.Y==bestWlY))
                 targetList.Add(new Site{X=bestWlX,Y=bestWlY,Mapper=WallMapper,TowerAccess=true});
-            targetList.Add(new Site{X=newSx,Y=newSy,EndX=newEx,EndY=newEy,Mapper=StairMapper});
+            var existingLocalStair=targetList.FirstOrDefault(s=>s.Mapper==StairMapper && s.X==newSx && s.Y==newSy);
+            if(existingLocalStair!=null) {
+                existingLocalStair.EndX=newEx; existingLocalStair.EndY=newEy;
+                existingLocalStair.Tries=0; existingLocalStair.Next=0; existingLocalStair.Confirmed=false;
+            } else {
+                targetList.Add(new Site{X=newSx,Y=newSy,EndX=newEx,EndY=newEy,Mapper=StairMapper});
+            }
         }
         Log(tick,"Relocated failed tower stair from "+oldX+","+oldY+" to "+newSx+","+newSy+"->"+newEx+","+newEy+" (alternate-side fallback).");
         return true;
@@ -1239,6 +1348,20 @@ public sealed unsafe partial class Captain
         }
         return false;
     }
+    private Dictionary<int, int> BuildFriendlyFortOwners(List<Building> buildings)
+    {
+        if (shared == null) return null;
+        var map = new Dictionary<int, int>();
+        if (buildings == null) return map;
+        for (int i = 0; i < buildings.Count; i++) {
+            var b = buildings[i];
+            if (b != null && (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type)) &&
+                shared.Keeps.Any(k => k.Owner == b.Owner))
+                map[b.Id] = b.Owner;
+        }
+        return map;
+    }
+
     private void FinalizePerimeterEnclosure(int tick, List<Building> buildings)
     {
         if (shared == null || curtain == null || drawing != null) return;
@@ -1247,8 +1370,7 @@ public sealed unsafe partial class Captain
         if (complete && (shared.PlanStage >= 2 || shared.BeltInfo != null))
             complete = shared.LayerSealed(buildings, read);
         if (complete && !enclosed) {
-            var friendlyForts = buildings.Where(b => shared.Keeps.Any(k => k.Owner == b.Owner) &&
-                (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))).ToDictionary(b => b.Id, b => b.Owner);
+            var friendlyForts = BuildFriendlyFortOwners(buildings);
             var contributions = new Dictionary<int, int>();
             foreach (var wallSite in curtain.Where(p => p.Mapper == WallMapper && !p.TowerAccess)) {
                 var tile = read(wallSite.X, wallSite.Y);
@@ -1278,8 +1400,7 @@ public sealed unsafe partial class Captain
         if (tick<600 || tick<nextCurtainBuild || drawing!=null || Count(counts,Market)==0 && !NeedsLayerRepair(buildings)) return false;
         EnsureEarlyFiringPost(tick,own);
         FinalizePerimeterEnclosure(tick,buildings);
-        var friendlyForts=shared==null ? null : buildings.Where(b=>shared.Keeps.Any(k=>k.Owner==b.Owner) &&
-            (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))).ToDictionary(b=>b.Id,b=>b.Owner);
+        var friendlyForts=BuildFriendlyFortOwners(buildings);
         if(shared!=null && !enclosed && tick%6000==0) {
             var pending=curtain.Where(s=>s.Mapper==WallMapper && !s.Confirmed).ToList();
             if(pending.Count>0) Log(tick,"Team walls awaiting construction: "+pending.Count+", stone "+hud->resources[GoodStone]+

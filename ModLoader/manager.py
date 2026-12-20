@@ -100,6 +100,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "29fb3ff1818983e9b3b35c4c248f5f6633b58423272871cec8cb50e924094205",  # 35c9097a: Wave 2 polish (wartime C2/C3/CRENAL=26 parity throttle + unsealed-ring guard, Ring 2 straddling CoreAccessReady + Border Patrol contour seal -> Ring 3, MP-Two Falls allied Ring 1 & Union Ring 2 unblock, Bow Ridge StoneBarracks/BypassCurtain/PosFear +1) release
         "20e5f6e9ca28b252b53e9239705a876f9ca21429852ac7662c19ac017d6bad19",  # 35c9097a-r2: QA rework (PlanRing1 ally-halo trim latches + iteration/keep-core caps, ReplaceWalls Ring 1 boundary guard, OutX/OutY & TryShiftBlockedGate outline guard) release
         "e55898bd77609599a0732f27ddb6f31df32ab4cc318c3716246091a26abd13bd",  # e2b4d215: Wave 2.1 fixes (MP-Two Falls PlanRing1 relaxed ally halo & follower-triggered Shared Union, Bow Ridge StoneBarracks true 10x10 [-2..+7] & 4-fail BypassCurtain, Tier B >=2 tower threshold) release
+        "196561fecf9996670e4da0d52a9420a69244377b71edf28f63cde6310ee0cef3",  # c428c277: P0 Captain.RefreshCurtain duplicate-key ArgumentException fix & TeamEnclosure/Castle site deduplication release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -140,6 +141,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "6f32630530b3d4036f6f48d7b6adf6123e2eff9fbd5d0b78397a1dfa422de234",  # 35c9097a-r2: QA rework (PlanRing1 ally-halo trim latches + iteration/keep-core caps, ReplaceWalls Ring 1 boundary guard, OutX/OutY & TryShiftBlockedGate outline guard) release
         "f25b1e1d52c2f47ef88b937aeb4be6d0c3d2f2aa2bed0678d10de08957f8ee96",  # 7002474c: Option A Part 1 (FrontierRecruitPolicy pure-C# 5 zero-alloc discretionary recruitment seam in FrontierSiege, policy=off default) release
         "6bca575485a4bb15ead21f88b8e7317e21d8a882949df3586748c4293bf93ae1",  # e2b4d215: Wave 2.1 fixes (MP-Two Falls PlanRing1 relaxed ally halo & follower-triggered Shared Union, Bow Ridge StoneBarracks true 10x10 [-2..+7] & 4-fail BypassCurtain, Tier B >=2 tower threshold) release
+        "9b2891575b70ccdc55e3dbfbe80ae8ec8d81ab8f8650c825a41c8928bf441a77",  # c428c277: P0 Captain.RefreshCurtain duplicate-key ArgumentException fix & TeamEnclosure/Castle site deduplication release
     }),
 }
 

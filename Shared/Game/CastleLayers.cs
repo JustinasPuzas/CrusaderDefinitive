@@ -789,6 +789,7 @@ public sealed partial class TeamEnclosure {
             if(!plan.Sites.Any(s=>s.X==w.X && s.Y==w.Y))
                 plan.Sites.Add(w);
         }
+        plan.DeduplicateSites();
 
         // Reserve C1 walls + zero-gap flush outward belt (d = 1..3 immediately outside outer wall/tower face, 0 dry bank).
         var flushBelt=new HashSet<int>();
@@ -913,8 +914,9 @@ public sealed partial class TeamEnclosure {
             var next=Around(Keeps,enemy,surveyBuildings,read,box,true,true,true,this);
             if(next==null || next.Sites.Any(p=>ResourceFootprintNear(read,p.X,p.Y)))continue;
             if(next.roadReserved!=null) {next.reserved.Clear();next.reserved.UnionWith(next.roadReserved);}
-            next.Sites.RemoveAll(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==27 || p.TowerAccess);
-            next.Sites.AddRange(Sites.Where(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==27 || p.TowerAccess));
+            next.Sites.RemoveAll(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==RoundTowerMapper || p.Mapper==27 || p.TowerAccess);
+            next.Sites.AddRange(Sites.Where(p=>p.Mapper==110 || p.Mapper==113 || p.Mapper==RoundTowerMapper || p.Mapper==27 || p.TowerAccess));
+            next.DeduplicateSites();
             foreach(var site in next.Sites)next.Reserve(site.X,site.Y,3);
             next.PopulateFlushMoatBelt();
             if(!ValidateOuterTierPlan(next,this,buildings,read,baseline))continue;
@@ -1360,6 +1362,7 @@ public sealed partial class TeamEnclosure {
             if(AddLayerTower(x,y,113,survey,previous))break;
         }
         Sites.AddRange(walls.Where(w=>!Sites.Any(p=>p.X==w.X && p.Y==w.Y && (p.Mapper==25 || GateMapper(p.Mapper)))));
+        DeduplicateSites();
         foreach(var site in Sites)Reserve(site.X,site.Y,3);
         PopulateFlushMoatBelt();
     }
@@ -1379,6 +1382,7 @@ public sealed partial class TeamEnclosure {
             Sites.RemoveAll(p=>wallSet.Contains(p));
             bool added=AddLayerTower(x,y,110,survey,null,rings,validate,walls);
             Sites.AddRange(walls);
+            DeduplicateSites();
             if(added)return true;
         }
         return false;
@@ -1523,7 +1527,11 @@ public sealed partial class TeamEnclosure {
             // Installed SDK: 71 KEEPDOOR_LEFT, 72 KEEPDOOR_RIGHT, 73 KEEPDOOR.
             // Require an observed footprint attached to this keep, and an actual
             // linked ground doorstep; the type/name alone proves no passability.
-            var entries=buildings.Where(b=>b.Owner==keep.Owner && b.Type>=71 && b.Type<=73 && Distance(b.X,b.Y,actual.X+3,actual.Y+3)<=10).ToDictionary(b=>b.Id);
+            var entries=new Dictionary<int,Building>();
+            foreach(var b in buildings) {
+                if(b.Owner==keep.Owner && b.Type>=71 && b.Type<=73 && Distance(b.X,b.Y,actual.X+3,actual.Y+3)<=10)
+                    entries[b.Id]=b;
+            }
             var attachedEntries=new HashSet<int>();
             foreach(int cell in body)foreach(int step in Neighbours) {
                 int next=cell+step,nx=next/Width,ny=next%Width;
@@ -1718,9 +1726,17 @@ public sealed partial class TeamEnclosure {
             for(int lat=-2;lat<=2;lat++) {
                 int wx=oldX+oldPx*lat,wy=oldY+oldPy*lat;
                 if(!IsOnBoundaryOutline(wx,wy))continue;
-                if(!Sites.Any(s=>s.X==wx && s.Y==wy) && !NaturalBarrier(survey.Tile(wx,wy)))
+                if(NaturalBarrier(survey.Tile(wx,wy)))continue;
+                var existingWall=Sites.FirstOrDefault(s=>s.Mapper==25 && s.X==wx && s.Y==wy);
+                if(existingWall!=null) {
+                    existingWall.TowerAccess=false;
+                    existingWall.ForTower=null;
+                    existingWall.DividerSite=false;
+                } else if(!Sites.Any(s=>s.X==wx && s.Y==wy)) {
                     Sites.Add(new Site{X=wx,Y=wy,Mapper=25});
+                }
             }
+            DeduplicateSites();
             int px=-ny,py=nx;
             for(int fwd=-5;fwd<=10;fwd++)for(int lat=-2;lat<=2;lat++) {
                 int ax=cx+nx*fwd+px*lat,ay=cy+ny*fwd+py*lat;
