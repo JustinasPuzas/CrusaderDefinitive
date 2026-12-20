@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,16 @@ def _run(command, **kwargs):
         sys.stderr.flush()
     result.check_returncode()
     return result
+
+
+_VT_SEQUENCE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+)
+
+
+def _strip_vt_sequences(text):
+    """Strip ANSI/VT CSI and OSC escape sequences while preserving real UTF-8 text."""
+    return _VT_SEQUENCE_RE.sub("", text)
 
 
 def _run_in_conpty(script_path):
@@ -1193,6 +1204,41 @@ class GameApiTest(unittest.TestCase):
                 if str(ROOT / "Mods/LargeMaps") in sys.path:
                     sys.path.remove(str(ROOT / "Mods/LargeMaps"))
 
+    def test_strip_vt_sequences_handles_conpty_midline_escapes(self):
+        observed_raw = (
+            "\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[H"
+            "TTY:\x1b]0;C:\\Users\\justa\\AppData\\Local\\Programs\\Python\\Python313\\python.exe\x07\x1b[?25h"
+            " True True\r\n"
+            "error CS2001: Source file 'miss_\u20ac_\u6f22_test.cs' could not be found\r\n"
+            "warning CS2008: No source files specified\r\n"
+            "\x1b[?9001l\x1b[?1004lCSC_RC: 1\r\n"
+        )
+        self.assertNotIn("TTY: True True", observed_raw)
+        stripped = _strip_vt_sequences(observed_raw)
+        self.assertEqual(
+            stripped,
+            "TTY: True True\r\n"
+            "error CS2001: Source file 'miss_\u20ac_\u6f22_test.cs' could not be found\r\n"
+            "warning CS2008: No source files specified\r\n"
+            "CSC_RC: 1\r\n",
+        )
+        self.assertNotIn("\x1b", stripped)
+
+        st_osc_and_csi = (
+            "Map_caf\u00e9_\x1b]0;Crusader \u6f22 Title\x1b\\\x1b[1;33m\u20ac_\u6f22\x1b[0m"
+            " | Restoring\u2026\r\n"
+        )
+        self.assertEqual(
+            _strip_vt_sequences(st_osc_and_csi),
+            "Map_caf\u00e9_\u20ac_\u6f22 | Restoring\u2026\r\n",
+        )
+
+        # Stripping VT sequences must never erase UTF-8 replacement characters.
+        self.assertEqual(
+            _strip_vt_sequences("\x1b[?25lcorrupt_\ufffd_output\x1b[?25h"),
+            "corrupt_\ufffd_output",
+        )
+
     def test_hidden_stdio_preserves_nested_piped_stdout_and_stderr(self):
         launcher = (
             "import subprocess, sys\n"
@@ -1254,11 +1300,12 @@ class GameApiTest(unittest.TestCase):
                     encoding="utf-8",
                 )
                 rc, conpty_out = _run_in_conpty(conpty_script)
+                conpty_text = _strip_vt_sequences(conpty_out)
                 self.assertEqual(rc, 0, conpty_out)
-                self.assertIn("TTY: True True", conpty_out)
-                self.assertIn("CS2001", conpty_out)
-                self.assertIn("CS2008", conpty_out)
-                self.assertIn("CSC_RC: 1", conpty_out)
+                self.assertIn("TTY: True True", conpty_text)
+                self.assertIn("CS2001", conpty_text)
+                self.assertIn("CS2008", conpty_text)
+                self.assertIn("CSC_RC: 1", conpty_text)
 
                 # Piped play_wide.py launcher exercising Mods/LargeMaps/play_wide.py:163-166.
                 src = work / "FakeWide.cs"
@@ -1386,13 +1433,14 @@ class GameApiTest(unittest.TestCase):
                     encoding="utf-8",
                 )
                 rc, csc_out = _run_in_conpty(csc_script)
+                csc_text = _strip_vt_sequences(csc_out)
                 self.assertEqual(rc, 0, csc_out)
-                self.assertIn("TTY: True True", csc_out)
-                self.assertIn("CS2001", csc_out)
-                self.assertIn("CS2008", csc_out)
-                self.assertIn("miss_\u20ac_\u6f22_test.cs", csc_out)
+                self.assertIn("TTY: True True", csc_text)
+                self.assertIn("CS2001", csc_text)
+                self.assertIn("CS2008", csc_text)
+                self.assertIn("miss_\u20ac_\u6f22_test.cs", csc_text)
                 self.assertNotIn("\ufffd", csc_out)
-                self.assertIn("CSC_RC: 1", csc_out)
+                self.assertIn("CSC_RC: 1", csc_text)
 
                 # Redirected UTF-8 pipe stays aligned end-to-end with /utf8output.
                 utf8_pipe = subprocess.run(
@@ -1499,18 +1547,19 @@ class GameApiTest(unittest.TestCase):
                     encoding="utf-8",
                 )
                 rc, mixed_out = _run_in_conpty(mixed_script)
+                mixed_text = _strip_vt_sequences(mixed_out)
                 self.assertEqual(rc, 0, mixed_out)
                 if oem_char is not None:
-                    self.assertIn("DOTNET_OEM_OUT_" + oem_char, mixed_out)
-                    self.assertIn("DOTNET_OEM_ERR_" + oem_char, mixed_out)
-                self.assertIn("DOTNET_UTF8_OUT_\u20ac_\u6f22", mixed_out)
-                self.assertIn("DOTNET_UTF8_ERR_\u20ac_\u6f22", mixed_out)
-                self.assertIn("PY_OUT_caf\u00e9_\u20ac_\u6f22", mixed_out)
-                self.assertIn("PY_ERR_caf\u00e9_\u20ac_\u6f22", mixed_out)
-                self.assertIn("CP1252_OUT_caf\u00e9_\u20ac", mixed_out)
-                self.assertIn("CP1252_ERR_caf\u00e9_\u20ac", mixed_out)
+                    self.assertIn("DOTNET_OEM_OUT_" + oem_char, mixed_text)
+                    self.assertIn("DOTNET_OEM_ERR_" + oem_char, mixed_text)
+                self.assertIn("DOTNET_UTF8_OUT_\u20ac_\u6f22", mixed_text)
+                self.assertIn("DOTNET_UTF8_ERR_\u20ac_\u6f22", mixed_text)
+                self.assertIn("PY_OUT_caf\u00e9_\u20ac_\u6f22", mixed_text)
+                self.assertIn("PY_ERR_caf\u00e9_\u20ac_\u6f22", mixed_text)
+                self.assertIn("CP1252_OUT_caf\u00e9_\u20ac", mixed_text)
+                self.assertIn("CP1252_ERR_caf\u00e9_\u20ac", mixed_text)
                 self.assertNotIn("\ufffd", mixed_out)
-                self.assertIn("MIXED_RC: 0 0 0 0", mixed_out)
+                self.assertIn("MIXED_RC: 0 0 0 0", mixed_text)
 
     def test_captured_and_logged_native_output_aligns_encodings(self):
         native_enc = shared_game.native_encoding()
@@ -1797,13 +1846,14 @@ class GameApiTest(unittest.TestCase):
                 encoding="utf-8",
             )
             rc, conpty_out = _run_in_conpty(conpty_runtime)
+            conpty_text = _strip_vt_sequences(conpty_out)
             self.assertEqual(rc, 0, conpty_out)
-            self.assertIn("Map_caf\u00e9_\u20ac_\u6f22 | The Captain vs The Iron Warden", conpty_out)
-            self.assertIn("CAPTAIN_ERR_\u2026_\u6f22", conpty_out)
-            self.assertIn("Restoring co-op match to frame 1200\u2026 | Map_\u20ac_\u6f22", conpty_out)
-            self.assertIn("WIDE_ERR_\u2026_\u6f22", conpty_out)
+            self.assertIn("Map_caf\u00e9_\u20ac_\u6f22 | The Captain vs The Iron Warden", conpty_text)
+            self.assertIn("CAPTAIN_ERR_\u2026_\u6f22", conpty_text)
+            self.assertIn("Restoring co-op match to frame 1200\u2026 | Map_\u20ac_\u6f22", conpty_text)
+            self.assertIn("WIDE_ERR_\u2026_\u6f22", conpty_text)
             self.assertNotIn("\ufffd", conpty_out)
-            self.assertIn("CONPTY_RUNTIME_UTF8_OK", conpty_out)
+            self.assertIn("CONPTY_RUNTIME_UTF8_OK", conpty_text)
 
     def test_frontier_probe_nested_peer_logs_preserve_unicode(self):
         if os.name != "nt" or not (framework_dir() / "csc.exe").is_file():
