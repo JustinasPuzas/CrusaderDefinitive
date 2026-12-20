@@ -107,6 +107,133 @@ namespace Crusader.Game
         public const int WallRadiusCap400 = 73;
         private static readonly int[] AllowedImportMappers = { 25, 26, 27, 105, 110, 113, 114, 144, 145, 146, 147 };
         private static readonly int[] Neighbours = {-Width, Width, -1, 1};
+        private struct SiteKey : IEquatable<SiteKey>
+        {
+            internal readonly int X, Y, Mapper;
+            internal SiteKey(int x, int y, int mapper) { X = x; Y = y; Mapper = mapper; }
+            public bool Equals(SiteKey other) { return X == other.X && Y == other.Y && Mapper == other.Mapper; }
+            public override bool Equals(object obj) { return obj is SiteKey && Equals((SiteKey)obj); }
+            public override int GetHashCode()
+            {
+                unchecked {
+                    int h = X * 397 ^ Y;
+                    return h * 397 ^ Mapper;
+                }
+            }
+        }
+        private static void MergeEnclosureSite(Site kept, Site incoming)
+        {
+            if(kept==null || incoming==null || ReferenceEquals(kept,incoming))return;
+            if(kept.Mapper==25) {
+                if(kept.TowerAccess && !incoming.TowerAccess) {
+                    // Plain contour wall (!TowerAccess) wins over TowerAccess landing wall so
+                    // castle sealing & tower demotion never lose or duplicate a contour tile.
+                    kept.TowerAccess=false;
+                    kept.ForTower=null;
+                    if(incoming.OutX!=0 || incoming.OutY!=0) { kept.OutX=incoming.OutX; kept.OutY=incoming.OutY; }
+                    if(incoming.BeltRole!=0) kept.BeltRole=incoming.BeltRole;
+                    if(incoming.AssignedOwner!=0) kept.AssignedOwner=incoming.AssignedOwner;
+                } else if(!kept.TowerAccess) {
+                    kept.ForTower=null;
+                    if(kept.OutX==0 && kept.OutY==0 && (incoming.OutX!=0 || incoming.OutY!=0)) { kept.OutX=incoming.OutX; kept.OutY=incoming.OutY; }
+                    if(kept.BeltRole==0 && incoming.BeltRole!=0) kept.BeltRole=incoming.BeltRole;
+                    if(kept.AssignedOwner==0 && incoming.AssignedOwner!=0) kept.AssignedOwner=incoming.AssignedOwner;
+                } else {
+                    if(kept.ForTower==null) kept.ForTower=incoming.ForTower;
+                    if(kept.OutX==0 && kept.OutY==0 && (incoming.OutX!=0 || incoming.OutY!=0)) { kept.OutX=incoming.OutX; kept.OutY=incoming.OutY; }
+                    if(kept.BeltRole==0 && incoming.BeltRole!=0) kept.BeltRole=incoming.BeltRole;
+                    if(kept.AssignedOwner==0 && incoming.AssignedOwner!=0) kept.AssignedOwner=incoming.AssignedOwner;
+                }
+                kept.DividerSite=kept.DividerSite && incoming.DividerSite;
+                kept.KeepPost=kept.KeepPost || incoming.KeepPost;
+                return;
+            }
+            if(kept.EndX==0 && kept.EndY==0 && (incoming.EndX!=0 || incoming.EndY!=0)) { kept.EndX=incoming.EndX; kept.EndY=incoming.EndY; }
+            if(kept.OutX==0 && kept.OutY==0 && (incoming.OutX!=0 || incoming.OutY!=0)) { kept.OutX=incoming.OutX; kept.OutY=incoming.OutY; }
+            if(kept.BeltRole==0 && incoming.BeltRole!=0) kept.BeltRole=incoming.BeltRole;
+            if(kept.ForTower==null && incoming.ForTower!=null) kept.ForTower=incoming.ForTower;
+            if(kept.AssignedOwner==0 && incoming.AssignedOwner!=0) kept.AssignedOwner=incoming.AssignedOwner;
+            kept.TowerAccess=kept.TowerAccess && incoming.TowerAccess;
+            kept.DividerSite=kept.DividerSite && incoming.DividerSite;
+            kept.KeepPost=kept.KeepPost || incoming.KeepPost;
+        }
+        public int DeduplicateSites()
+        {
+            if(Sites==null || Sites.Count<=1)return 0;
+            var indexByKey=new Dictionary<SiteKey,int>(Sites.Count);
+            Dictionary<Site,Site> remapped=null;
+            int write=0, removed=0;
+            for(int i=0;i<Sites.Count;i++) {
+                var s=Sites[i];
+                if(s==null) { removed++; continue; }
+                var key=new SiteKey(s.X,s.Y,s.Mapper);
+                int existingIdx;
+                if(indexByKey.TryGetValue(key,out existingIdx)) {
+                    var kept=Sites[existingIdx];
+                    MergeEnclosureSite(kept,s);
+                    if(remapped==null) remapped=new Dictionary<Site,Site>();
+                    remapped[s]=kept;
+                    removed++;
+                } else {
+                    indexByKey[key]=write;
+                    Sites[write++]=s;
+                }
+            }
+            if(removed==0)return 0;
+            Sites.RemoveRange(write,Sites.Count-write);
+            if(remapped!=null && remapped.Count>0) {
+                for(int i=0;i<Sites.Count;i++) {
+                    var ft=Sites[i].ForTower;
+                    Site target;
+                    if(ft!=null && remapped.TryGetValue(ft,out target))
+                        Sites[i].ForTower=target;
+                }
+                if(BeltInfo!=null && BeltInfo.Course1Sites.Count>0) {
+                    var seenBelt=new HashSet<SiteKey>();
+                    int bw=0;
+                    for(int i=0;i<BeltInfo.Course1Sites.Count;i++) {
+                        var bs=BeltInfo.Course1Sites[i];
+                        Site target;
+                        if(bs!=null && remapped.TryGetValue(bs,out target)) bs=target;
+                        if(bs!=null && seenBelt.Add(new SiteKey(bs.X,bs.Y,bs.Mapper)))
+                            BeltInfo.Course1Sites[bw++]=bs;
+                    }
+                    if(bw<BeltInfo.Course1Sites.Count)
+                        BeltInfo.Course1Sites.RemoveRange(bw,BeltInfo.Course1Sites.Count-bw);
+                }
+            }
+            return removed;
+        }
+        private static List<Site> BuildExportSiteList(List<Site> source, out Dictionary<Site, int> indexBySite)
+        {
+            indexBySite=new Dictionary<Site,int>();
+            var list=new List<Site>(source.Count);
+            var indexByKey=new Dictionary<SiteKey,int>(source.Count);
+            for(int i=0;i<source.Count;i++) {
+                var s=source[i];
+                if(s==null)continue;
+                var key=new SiteKey(s.X,s.Y,s.Mapper);
+                int existingIdx;
+                if(indexByKey.TryGetValue(key,out existingIdx)) {
+                    MergeEnclosureSite(list[existingIdx],s);
+                    indexBySite[s]=existingIdx;
+                } else {
+                    var clone=new Site {
+                        X=s.X, Y=s.Y, Mapper=s.Mapper,
+                        KeepPost=s.KeepPost, TowerAccess=s.TowerAccess,
+                        EndX=s.EndX, EndY=s.EndY,
+                        OutX=s.OutX, OutY=s.OutY,
+                        BeltRole=s.BeltRole, DividerSite=s.DividerSite,
+                        AssignedOwner=s.AssignedOwner, ForTower=s.ForTower
+                    };
+                    int idx=list.Count;
+                    indexByKey[key]=idx;
+                    indexBySite[s]=idx;
+                    list.Add(clone);
+                }
+            }
+            return list;
+        }
         private static int Key(int x,int y) {return x*Width+y;}
         private static int Distance(int x,int y,int a,int b) {return Math.Max(Math.Abs(x-a),Math.Abs(y-b));}
         private TeamEnclosure(List<Building> keeps) {Keeps=keeps;}
@@ -427,10 +554,12 @@ namespace Crusader.Game
         // helper adopts a plan. Re-surveying after construction can change both.
         public string Export()
         {
+            Dictionary<Site, int> exportIndex;
+            var exportSites = BuildExportSiteList(Sites, out exportIndex);
             bool useV4 = IsLushMap || (innerFarmReserve != null && innerFarmReserve.Count > 0);
             bool useV3 = !useV4 && (PlanStage > 0 || !String.IsNullOrEmpty(UnionGroup) || !String.IsNullOrEmpty(DividerTag) ||
-                Sites.Any(s => s.DividerSite || s.AssignedOwner != 0));
-            bool useV2 = !useV4 && !useV3 && (interiorDist != null || Sites.Any(s => s.OutX != 0 || s.OutY != 0 || s.BeltRole != 0));
+                exportSites.Any(s => s.DividerSite || s.AssignedOwner != 0));
+            bool useV2 = !useV4 && !useV3 && (interiorDist != null || exportSites.Any(s => s.OutX != 0 || s.OutY != 0 || s.BeltRole != 0));
             int version = useV4 ? 4 : (useV3 ? 3 : (useV2 ? 2 : 1));
             using(var stream=new MemoryStream()) {
                 using(var output=new BinaryWriter(stream)) {
@@ -442,12 +571,17 @@ namespace Crusader.Game
                     foreach(var keep in Keeps.OrderBy(k=>k.Owner)) {
                         output.Write(keep.Owner); output.Write(keep.X); output.Write(keep.Y);
                     }
-                    output.Write(Sites.Count);
-                    foreach(var site in Sites) {
+                    output.Write(exportSites.Count);
+                    foreach(var site in exportSites) {
                         output.Write(site.X); output.Write(site.Y); output.Write(site.Mapper);
                         output.Write(site.EndX); output.Write(site.EndY);
                         output.Write(site.KeepPost); output.Write(site.TowerAccess);
-                        output.Write(site.ForTower==null ? -1 : Sites.IndexOf(site.ForTower));
+                        int towerIdx=-1;
+                        if(site.ForTower!=null) {
+                            int mapped;
+                            if(exportIndex.TryGetValue(site.ForTower,out mapped)) towerIdx=mapped;
+                        }
+                        output.Write(towerIdx);
                         if(version>=2) {
                             output.Write((sbyte)site.OutX);
                             output.Write((sbyte)site.OutY);
@@ -529,6 +663,7 @@ namespace Crusader.Game
                     result.Sites.Add(site);
                 }
                 for(int i=0;i<count;i++) if(anchors[i]>=0) result.Sites[i].ForTower=result.Sites[anchors[i]];
+                result.DeduplicateSites();
                 int reservations=input.ReadInt32();
                 if(reservations<0 || reservations>Width*Width) throw new InvalidDataException("Invalid enclosure roads.");
                 for(int i=0;i<reservations;i++) {
@@ -624,11 +759,22 @@ namespace Crusader.Game
                 if(!GameWorld.ContainsCoordinate(tx,ty))continue;
                 bool onContour=IsContourTile(tx,ty) || (tx==post.X && ty==post.Y && IsOnBoundaryOutline(tx,ty));
                 if(!onContour)continue;
-                if(Sites.Any(s=>(s.Mapper==25 && !s.TowerAccess && s.X==tx && s.Y==ty) ||
-                    (GateMapper(s.Mapper) && Distance(s.X,s.Y,tx,ty)<=GateHalfExtent(s.Mapper))))continue;
+                if(Sites.Any(s=>GateMapper(s.Mapper) && Distance(s.X,s.Y,tx,ty)<=GateHalfExtent(s.Mapper)))continue;
+                if(Sites.Any(s=>s.Mapper==25 && !s.TowerAccess && s.X==tx && s.Y==ty))continue;
                 if(read!=null && NaturalBarrier(read(tx,ty)))continue;
-                var wallSite=new Site{X=tx,Y=ty,Mapper=25,BeltRole=BeltInfo!=null ? CastlePlanScratch.RoleCourse1 : (byte)0};
-                Sites.Add(wallSite);
+                var existingWall=Sites.FirstOrDefault(s=>s.Mapper==25 && s.X==tx && s.Y==ty);
+                Site wallSite;
+                if(existingWall!=null) {
+                    // Promote overlapping TowerAccess wall in-place to a plain contour wall instead of duplicating (tx, ty, 25).
+                    existingWall.TowerAccess=false;
+                    existingWall.ForTower=null;
+                    existingWall.DividerSite=false;
+                    if(BeltInfo!=null) existingWall.BeltRole=CastlePlanScratch.RoleCourse1;
+                    wallSite=existingWall;
+                } else {
+                    wallSite=new Site{X=tx,Y=ty,Mapper=25,BeltRole=BeltInfo!=null ? CastlePlanScratch.RoleCourse1 : (byte)0};
+                    Sites.Add(wallSite);
+                }
                 if(BeltInfo!=null) {
                     int k=Key(tx,ty);
                     BeltInfo.TowerTiles.Remove(k);
@@ -638,6 +784,7 @@ namespace Crusader.Game
                 }
                 restored++;
             }
+            DeduplicateSites();
             return restored;
         }
 
@@ -677,16 +824,33 @@ namespace Crusader.Game
             var active=new HashSet<int>(activeBuilders);
             var builders=Keeps.Where(k=>active.Contains(k.Owner)).OrderBy(k=>k.Owner).ToList();
             if(!builders.Any(k=>k.Owner==seat)) yield break;
+            var emitted=new List<Site>();
+            var indexByKey=new Dictionary<SiteKey,int>();
             foreach(var site in Sites) {
+                if(site==null)continue;
+                bool assigned;
                 if(site.AssignedOwner>0 && active.Contains(site.AssignedOwner) &&
                     builders.Any(k=>k.Owner==site.AssignedOwner)) {
-                    if(site.AssignedOwner==seat) yield return site;
-                    continue;
+                    assigned=site.AssignedOwner==seat;
+                } else {
+                    var anchor=site.ForTower ?? site;
+                    var builder=builders.OrderBy(k=>Distance(k.X,k.Y,anchor.X,anchor.Y)).First();
+                    assigned=builder.Owner==seat;
                 }
-                var anchor=site.ForTower ?? site;
-                var builder=builders.OrderBy(k=>Distance(k.X,k.Y,anchor.X,anchor.Y)).First();
-                if(builder.Owner==seat) yield return site;
+                if(!assigned)continue;
+                var key=new SiteKey(site.X,site.Y,site.Mapper);
+                int idx;
+                if(indexByKey.TryGetValue(key,out idx)) {
+                    var prev=emitted[idx];
+                    bool preferIncoming=(prev.Mapper==25 && prev.TowerAccess && !site.TowerAccess) ||
+                        (prev.DividerSite && !site.DividerSite && prev.TowerAccess==site.TowerAccess);
+                    if(preferIncoming) emitted[idx]=site;
+                } else {
+                    indexByKey[key]=emitted.Count;
+                    emitted.Add(site);
+                }
             }
+            for(int i=0;i<emitted.Count;i++) yield return emitted[i];
         }
         public static bool Wall(E.LogicDebugInfo t)
         {
@@ -750,7 +914,11 @@ namespace Crusader.Game
             internal Survey(Func<int,int,E.LogicDebugInfo> read,IList<Building> buildings,List<Building> keeps)
             {
                 this.read=read; Owners=new HashSet<int>(keeps.Select(b=>b.Owner));
-                Forts=buildings.Where(b=>Owners.Contains(b.Owner) && (Gate(b.Type)||Tower(b.Type))).ToDictionary(b=>b.Id);
+                Forts=new Dictionary<int,Building>();
+                foreach(var b in buildings) {
+                    if(Owners.Contains(b.Owner) && (Gate(b.Type)||Tower(b.Type)))
+                        Forts[b.Id]=b;
+                }
                 farmFootprints=new List<Bounds>();
                 foreach(var b in buildings) {
                     if(b.Id<=0) continue;
@@ -1368,6 +1536,7 @@ namespace Crusader.Game
             foreach(var post in Sites.Where(p=>p.Mapper==110 || p.Mapper==113).ToArray())
                 if(!AddTowerAccess(post,b,s)) Sites.Remove(post);
             Sites.AddRange(walls.Where(w=>!Sites.Any(p=>p.X==w.X && p.Y==w.Y)));
+            DeduplicateSites();
             foreach(var site in Sites) Reserve(site.X,site.Y,3);
             PopulateFlushMoatBelt();
             return true;
@@ -1708,6 +1877,9 @@ namespace Crusader.Game
         {
             var savedSites=Sites.ToList();
             var savedTowerAccess=Sites.Select(s=>s.TowerAccess).ToList();
+            var savedForTower=Sites.Select(s=>s.ForTower).ToList();
+            var savedBeltRole=Sites.Select(s=>s.BeltRole).ToList();
+            var savedDividerSite=Sites.Select(s=>s.DividerSite).ToList();
             var savedReserved=new HashSet<int>(reserved);
             var savedBoundary=boundary;
             List<Site> savedBeltC1Sites=BeltInfo!=null ? BeltInfo.Course1Sites.ToList() : null;
@@ -1716,12 +1888,16 @@ namespace Crusader.Game
             Dictionary<int,byte> savedBeltRoles=BeltInfo!=null ? new Dictionary<int,byte>(BeltInfo.RoleByKey) : null;
             ReplaceWalls(replaced,bypass,original,survey);
             if(ValidateBypassResult(innerRings,buildings,read,baseline)) {
+                DeduplicateSites();
                 PopulateFlushMoatBelt();
                 return true;
             }
             Sites.Clear();
             for(int i=0;i<savedSites.Count;i++) {
                 savedSites[i].TowerAccess=savedTowerAccess[i];
+                savedSites[i].ForTower=savedForTower[i];
+                savedSites[i].BeltRole=savedBeltRole[i];
+                savedSites[i].DividerSite=savedDividerSite[i];
                 Sites.Add(savedSites[i]);
             }
             reserved.Clear(); reserved.UnionWith(savedReserved);
@@ -1755,6 +1931,9 @@ namespace Crusader.Game
                     Sites.Add(landing);
                 } else {
                     landing.TowerAccess=false;
+                    landing.ForTower=null;
+                    landing.DividerSite=false;
+                    if(BeltInfo!=null) landing.BeltRole=CastlePlanScratch.RoleCourse1;
                 }
                 if(BeltInfo!=null) {
                     if(BeltInfo.Course1Tiles.Add(p)) BeltInfo.Course1Sites.Add(landing);

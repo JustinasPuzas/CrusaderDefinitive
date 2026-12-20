@@ -1214,6 +1214,7 @@ namespace Crusader.Game
                 placed.GateAprons, info.DryCorridorTiles, info.GateApronTiles, info.StairAisleTiles);
             foreach (var wSite in plan.BeltInfo.Course1Sites)
                 plan.Sites.Add(wSite);
+            plan.DeduplicateSites();
 
             // Commit clipped 2x2 internal divider walls & 2 wide friendly gates (GATE_STONE2A/B, 20 stone)
             var unionInfo = new AlliedUnionInfo
@@ -1277,6 +1278,7 @@ namespace Crusader.Game
             unionInfo.DividerWallTilesCount = clippedDivWallSites.Count;
             unionInfo.DividerGateCount = clippedDivGates.Count;
             unionInfo.DividerFordWallCount = divFordWalls;
+            plan.DeduplicateSites();
 
             // Keep R2 manufacturing pads buildable in plan.reserved
             plan.reserved.ExceptWith(info.ManufacturingPadTiles);
@@ -1752,6 +1754,7 @@ namespace Crusader.Game
                 placed.GateAprons, info.DryCorridorTiles, info.GateApronTiles, info.StairAisleTiles);
             foreach (var wSite in plan.BeltInfo.Course1Sites)
                 plan.Sites.Add(wSite);
+            plan.DeduplicateSites();
 
             // Commit clipped 2x2 internal divider walls & 2 wide friendly gates (GATE_STONE2A/B, 20 stone)
             var unionInfo = new AlliedUnionInfo
@@ -1815,6 +1818,7 @@ namespace Crusader.Game
             unionInfo.DividerWallTilesCount = clippedDivWallSites.Count;
             unionInfo.DividerGateCount = clippedDivGates.Count;
             unionInfo.DividerFordWallCount = divFordWalls;
+            plan.DeduplicateSites();
 
             // Connected 6x6 Ring 3 overflow pads strictly disjoint from divider, wide gates, corridors, farms, moats & R2!
             var preOvflObs = new byte[tiles];
