@@ -551,8 +551,9 @@ public sealed unsafe partial class Captain
         if(type==Cathedral) { minOff=-6; maxOff=6; return; }
         if(type==Church) { minOff=-4; maxOff=4; return; }
         if(type==StoneBarracks) { minOff=CastleServicePolicy.StoneBarracksMinOffset; maxOff=CastleServicePolicy.StoneBarracksMaxOffset; return; }
+        if(type==MercenaryPost) { minOff=CastleServicePolicy.MercenaryPostMinOffset; maxOff=CastleServicePolicy.MercenaryPostMaxOffset; return; }
         if(type==Armoury || type==EngineersGuild || type==Quarry ||
-            type==Chapel || type==MercenaryPost || type==BedouinStockade) {
+            type==Chapel || type==(int)Enums.eStructs.STRUCT_HEALER || type==BedouinStockade) {
             minOff=-3; maxOff=2; return;
         }
         if(type==Granary || type==Market || type==Stockpile || type==Inn || type==Mill ||
@@ -560,7 +561,7 @@ public sealed unsafe partial class Captain
             type==Poleturner || type==Armourer || type==Tanner || type==Dungeon) {
             minOff=-2; maxOff=2; return;
         }
-        if(type==IronMine || type==Hunter) { minOff=-2; maxOff=1; return; }
+        if(type==Hovel || type==IronMine || type==Hunter) { minOff=-2; maxOff=1; return; }
         minOff=-1; maxOff=1;
     }
     private bool FootprintHitsPlannedStairPad(int type,int x,int y)

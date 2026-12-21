@@ -551,7 +551,7 @@ public sealed unsafe partial class Captain
                     continue;
                 }
                 if (TryFrontierSettlementBuild(p,tick,hud,own,board,site.X,site.Y,site.Reason +
-                    ", initial recruiting 5x5, obstructed rim tiles " + site.RimObstructions,true)) return;
+                    ", initial recruiting 10x10, obstructed rim tiles " + site.RimObstructions,true)) return;
                 continue;
             }
             if (CopperOrchardPlacement(p.Type)) {
@@ -649,7 +649,9 @@ public sealed unsafe partial class Captain
             }
             if (!GameWorld.ContainsCoordinate(x,y) || Reserved(x,y) || reservedOuter!=null && reservedOuter.Reserved(x,y) ||
                 StockpileExpansionBlocked(p.Type,x,y,buildings) ||
-                FootprintHitsPlannedStairPad(p.Type,x,y)) {
+                FootprintHitsPlannedStairPad(p.Type,x,y) ||
+                FootprintOverlapsInFlightSettlement(p.Type,x,y) ||
+                IsSettlementSiteRejected(p.Type,x,y,hud->game_time)) {
                 if(frontierName!=null)EstateBuildMiss(p,tick,hud,"site outside buildable bounds or reserved");
                 continue;
             }

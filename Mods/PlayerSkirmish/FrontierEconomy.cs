@@ -3460,6 +3460,7 @@ public sealed unsafe partial class Captain
         if (FrontierResourceReserved(px, py) || FrontierMoatGroundReserved(px, py) || FrontierMineralReserved(type, px, py))
             return true;
         if (stockpileReserve != null && stockpileReserve.Contains(EstateCell(px, py))) return true;
+        if (TileBlockedByInFlightSettlement(px, py)) return true;
         return false;
     }
 
@@ -3499,6 +3500,8 @@ public sealed unsafe partial class Captain
                     return false;
             }
         }
+        if (FootprintOverlapsInFlightSettlement(type, sx, sy))
+            return false;
 
         // Never block standing gatehouses (keeps worker/troop gate approaches open).
         int gateClearance = 5 + halfExtent;
