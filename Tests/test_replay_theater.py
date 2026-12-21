@@ -65,18 +65,18 @@ function createMockCtx() {
       ops.push(lastArc);
     },
     ellipse() {}, bezierCurveTo() {},
-    roundRect(x, y, w, h, r) { ops.push({ op: 'roundRect', x: state.tx + x * state.sx, y: state.ty + y * state.sy, w: w * state.sx, h: h * state.sy, r }); },
+    roundRect(x, y, w, h, r) { ops.push({ op: 'roundRect', x: state.tx + x * state.sx, y: state.ty + y * state.sy, w: w * state.sx, h: h * state.sy, r, globalAlpha: state.globalAlpha }); },
     stroke(p) {
-      if (p instanceof Path2D) ops.push({ op: 'strokePath', d: p.d, x: state.tx, y: state.ty, strokeStyle: state.strokeStyle, lineDash: state.lineDash.slice() });
+      if (p instanceof Path2D) ops.push({ op: 'strokePath', d: p.d, x: state.tx, y: state.ty, strokeStyle: state.strokeStyle, lineDash: state.lineDash.slice(), globalAlpha: state.globalAlpha });
       else if (lastArc) ops.push({ op: 'strokeArc', x: lastArc.x, y: lastArc.y, r: lastArc.r, strokeStyle: state.strokeStyle, lineDash: state.lineDash.slice(), lineWidth: state.lineWidth, globalAlpha: state.globalAlpha });
-      else if (path.length) ops.push({ op: 'stroke', path: path.slice(), strokeStyle: state.strokeStyle, lineDash: state.lineDash.slice() });
+      else if (path.length) ops.push({ op: 'stroke', path: path.slice(), strokeStyle: state.strokeStyle, lineDash: state.lineDash.slice(), globalAlpha: state.globalAlpha });
     },
     fill(p) {
-      if (p instanceof Path2D) ops.push({ op: 'fillPath', d: p.d, x: state.tx, y: state.ty, fillStyle: state.fillStyle });
+      if (p instanceof Path2D) ops.push({ op: 'fillPath', d: p.d, x: state.tx, y: state.ty, fillStyle: state.fillStyle, globalAlpha: state.globalAlpha });
       else if (lastArc) ops.push({ op: 'fillArc', x: lastArc.x, y: lastArc.y, r: lastArc.r, fillStyle: state.fillStyle, globalAlpha: state.globalAlpha });
     },
     setLineDash(d) { state.lineDash = Array.isArray(d) ? d.slice() : []; },
-    fillText(text, x, y) { ops.push({ op: 'fillText', text: String(text), x: state.tx + x * state.sx, y: state.ty + y * state.sy, fillStyle: state.fillStyle }); },
+    fillText(text, x, y) { ops.push({ op: 'fillText', text: String(text), x: state.tx + x * state.sx, y: state.ty + y * state.sy, fillStyle: state.fillStyle, globalAlpha: state.globalAlpha }); },
     measureText(text) { return { width: String(text).length * 7 }; },
   };
   return ctx;
@@ -3010,5 +3010,207 @@ class ReplayTheaterTests(unittest.TestCase):
                 'Market (40,65) hotspot must keep correlated 1× with both placement reasons: ' + JSON.stringify(marketDetails));
             assert.ok(marketDetails.some(d => /1× Market blocked/.test(d) && /keep anchor · exact location unrecorded/.test(d) && /site outside buildable bounds or reserved/.test(d)),
                 'Market tick-180 blocked search must stay separate at keep anchor: ' + JSON.stringify(marketDetails));
+            env.dispose();
+        """)
+
+    def test_hotspot_fade_and_resolved_pure_helpers(self):
+        self.run_js("""
+            const near = (a, b, tol = 1e-6) => Math.abs(a - b) <= tol;
+
+            // 1. Recent 1x hotspot stays at full opacity 1.0 up to 1200 ticks after lastTick.
+            const oneOff = { id: '1/kind:34/40,40', owner: 1, kind: 34, tileX: 40, tileY: 40, x: 40, y: 40, count: 1, firstTick: 1000, lastTick: 1000, anchoredToKeep: false };
+            assert.equal(hotspotOpacity(oneOff, 999), 0, 'future hotspot before lastTick must have alpha 0');
+            assert.equal(hotspotOpacity(oneOff, 1000), 1);
+            assert.equal(hotspotOpacity(oneOff, 1600), 1);
+            assert.equal(hotspotOpacity(oneOff, 2200), 1);
+
+            // 2. Smooth fade over 1200..4800 ticks after lastTick, hiding cleanly at >= 4800.
+            const a2800 = hotspotOpacity(oneOff, 2800); // age 1800 -> 3000/3600 = 5/6
+            const a4000 = hotspotOpacity(oneOff, 4000); // age 3000 -> 0.5
+            const a5200 = hotspotOpacity(oneOff, 5200); // age 4200 -> 1/6
+            assert.ok(near(a2800, 5 / 6), 'expected 5/6 at age 1800, got ' + a2800);
+            assert.ok(near(a4000, 0.5), 'expected 0.5 at age 3000, got ' + a4000);
+            assert.ok(near(a5200, 1 / 6), 'expected 1/6 at age 4200, got ' + a5200);
+            assert.ok(a2800 > a4000 && a4000 > a5200 && a5200 > 0);
+            assert.equal(hotspotOpacity(oneOff, 5800), 0, 'age 4800 must hide cleanly');
+            assert.equal(hotspotOpacity(oneOff, 12000), 0, 'stale > fade window must stay 0');
+
+            // 3. Repeated unresolved hotspot (count >= 3) stays legible longer before fading and hides once stale.
+            const repeated = { ...oneOff, count: 5 };
+            assert.equal(hotspotOpacity(repeated, 2200), 1);
+            assert.equal(hotspotOpacity(repeated, 4600), 1, 'repeated hotspot should stay 1.0 at age 3600');
+            const rep4800 = hotspotOpacity(repeated, 5800); // age 4800 -> 0.8
+            assert.ok(rep4800 >= 0.75 && rep4800 < 1, 'repeated hotspot at age 4800 must remain clearly legible, got ' + rep4800);
+            assert.ok(near(hotspotOpacity(repeated, 7600), 0.5), 'repeated hotspot at age 6600 should be 0.5');
+            assert.equal(hotspotOpacity(repeated, 10600), 0, 'repeated hotspot past extended fade window must hide cleanly');
+
+            // 4. Resolved hotspot fades rapidly (<= 400 ticks) and clears cleanly without upward jump.
+            assert.ok(near(hotspotOpacity(oneOff, 1200, { resolvedTick: 1200 }), 0.65), 'resolved hotspot should soften immediately on build tick');
+            assert.ok(near(hotspotOpacity(oneOff, 1400, { resolvedTick: 1200 }), 0.325), 'resolved hotspot should fade rapidly at +200 ticks');
+            assert.equal(hotspotOpacity(oneOff, 1600, { resolvedTick: 1200 }), 0, 'resolved hotspot must clear cleanly by +400 ticks');
+            assert.equal(hotspotOpacity(oneOff, 2000, { resolvedTick: 1200 }), 0);
+            // Already faded to 0.5 at tick 4000 before resolution: resolving at 4000 must NOT jump upward to 0.65.
+            assert.ok(near(hotspotOpacity(oneOff, 4000, { resolvedTick: 4000 }), 0.5));
+            assert.ok(near(hotspotOpacity(oneOff, 4200, { resolvedTick: 4000 }), 0.325));
+            assert.equal(hotspotOpacity(oneOff, 4400, { resolvedTick: 4000 }), 0);
+
+            // 5. Selected hotspot ALWAYS stays at 1.0 (stale or resolved); hovered boosts visible fading hotspot only.
+            assert.equal(hotspotOpacity(oneOff, 20000, { selected: true }), 1, 'selected stale hotspot must stay 1.0');
+            assert.equal(hotspotOpacity(oneOff, 5000, { resolvedTick: 1200, selected: true }), 1, 'selected resolved hotspot must stay 1.0');
+            assert.equal(hotspotOpacity(oneOff, 999, { selected: true }), 0, 'future hotspot must still be 0 even if selected');
+            assert.ok(hotspotOpacity(oneOff, 5200, { hovered: true }) >= 0.9, 'hovering faintly visible hotspot must boost legibility');
+            assert.equal(hotspotOpacity(oneOff, 5800, { hovered: true }), 0, 'hovered flag must not revive already-hidden hotspot');
+
+            // 6. hotspotResolvedTick checks footprint overlap, friendly ownership/allies, build timeline, keep-anchor, and masonry.
+            const standingMillOverlap = [{ owner: 1, kind: 34, minX: 38, maxX: 40, minY: 38, maxY: 40, builtTick: 1200 }];
+            assert.equal(hotspotResolvedTick(oneOff, standingMillOverlap), 1200, 'multi-tile friendly building overlapping hotspot tile resolves it');
+            const adjacentNotOverlapping = [{ owner: 1, kind: 34, minX: 41, maxX: 43, minY: 40, maxY: 42, builtTick: 1200 }];
+            assert.equal(hotspotResolvedTick(oneOff, adjacentNotOverlapping), null, 'adjacent non-overlapping building must not resolve');
+            const preExistingBuilding = [{ owner: 1, kind: 17, minX: 38, maxX: 41, minY: 38, maxY: 41, builtTick: 500 }];
+            assert.equal(hotspotResolvedTick(oneOff, preExistingBuilding), null, 'building built BEFORE failure must not resolve newer failure');
+            const sameTickSameKind = [{ owner: 1, kind: 34, minX: 40, maxX: 42, minY: 40, maxY: 42, builtTick: 1000 }];
+            assert.equal(hotspotResolvedTick(oneOff, sameTickSameKind), 1000, 'same-tick matching kind resolves');
+            const sameTickKeep = [{ owner: 1, kind: 41, minX: 37, maxX: 43, minY: 37, maxY: 43, builtTick: 1000 }];
+            assert.equal(hotspotResolvedTick(oneOff, sameTickKeep), null, 'same-tick pre-existing different kind must not falsely resolve');
+            const keepAnchored = { ...oneOff, anchoredToKeep: true };
+            assert.equal(hotspotResolvedTick(keepAnchored, standingMillOverlap), null, 'keep-anchored hotspot must never resolve via keep overlap');
+            const enemyBuilding = [{ owner: 2, kind: 34, minX: 39, maxX: 41, minY: 39, maxY: 41, builtTick: 1200 }];
+            assert.equal(hotspotResolvedTick(oneOff, enemyBuilding), null, 'enemy building must not resolve friendly hotspot');
+            assert.equal(hotspotResolvedTick(oneOff, enemyBuilding, { isFriendly: (a, b) => a === b || (a === 2 && b === 1) }), 1200, 'allied friendly building resolves hotspot');
+            const standingWall = [{ owner: 1, kind: -25, minX: 40, maxX: 40, minY: 40, maxY: 40, builtTick: 1200 }];
+            assert.equal(hotspotResolvedTick(oneOff, standingWall), null, 'masonry must not resolve structure hotspot');
+            const wallHotspot = { ...oneOff, kind: -25 };
+            assert.equal(hotspotResolvedTick(wallHotspot, standingWall), 1200, 'standing matching masonry resolves masonry hotspot');
+        """)
+
+    def test_hotspot_fade_and_resolved_standing_building_in_viewer(self):
+        self.run_viewer_js(r"""
+            const near = (a, b, tol = 0.02) => Math.abs(a - b) <= tol;
+            const rec = {
+                schemaVersion: 3, matchId: 'hotspot-fade-viewer', map: 'Meadow', recordingSeat: 1, battlefieldSeat: 1,
+                clockMap: [[1, 100]], tick: 10001, nativeTick: 10100,
+                mapInfo: { width: 100, height: 100, loadedSize: 100 },
+                scores: [{ seat: 1, name: 'Copper', team: 1 }, { seat: 2, name: 'Widow', team: 2 }],
+                castleServiceChanges: [
+                    // 1. 1x Mill refused at (40, 40) at native 200 -> standing Mill built at (39, 39) (3x3 covers 39..41) at native 500!
+                    { tick: 101, seat: 1, name: 'mill', state: 'refused', reason: 'no native building after build-tool request', x: 40, y: 40 },
+                    // 2. 1x Hovel refused at (65, 65) at native 200, Bakery built at (65, 65) at native 500, THEN newer Hovel refusal at native 700!
+                    { tick: 101, seat: 1, name: 'hovel', state: 'refused', reason: 'temporary obstacle', x: 65, y: 65 },
+                    { tick: 601, seat: 1, name: 'hovel', state: 'refused', reason: 'still blocked after bakery stood', x: 65, y: 65 },
+                    // 3. Repeated 4x Iron mine refused at (75, 30) at native 200, 300, 400, 500 (never built).
+                    { tick: 101, seat: 1, name: 'iron', state: 'refused', reason: 'no iron patch', x: 75, y: 30 },
+                    { tick: 201, seat: 1, name: 'iron', state: 'refused', reason: 'no iron patch', x: 75, y: 30 },
+                    { tick: 301, seat: 1, name: 'iron', state: 'refused', reason: 'no iron patch', x: 75, y: 30 },
+                    { tick: 401, seat: 1, name: 'iron', state: 'refused', reason: 'no iron patch', x: 75, y: 30 },
+                    // 4. Keep-anchored 2x Barracks waiting at native 200..300 (must NOT be cleared by standing Keep!).
+                    { tick: 101, seat: 1, name: 'barracks', state: 'waiting', reason: 'service resource floors not met', x: 0, y: 0 },
+                    { tick: 201, seat: 1, name: 'barracks', state: 'waiting', reason: 'service resource floors not met', x: 0, y: 0 },
+                    // 5. 1x Bakery refused for Copper at (30, 30) at native 200, then ENEMY (Widow) builds on (30, 30) at native 500!
+                    { tick: 101, seat: 1, name: 'bakery', state: 'refused', reason: 'contested ground', x: 30, y: 30 },
+                ],
+                constructionChanges: [
+                    [1, 1, 'built', 41, 14, 14],      // Copper Keep (7x7 -> 14..20, 14..20)
+                    [1, 2, 'built', 41, 80, 80],      // Widow Keep
+                    [401, 1, 'built', 34, 39, 39],    // Copper Mill built at native 500 (3x3 -> 39..41, overlaps (40,40))
+                    [401, 1, 'built', 17, 65, 65],    // Copper Bakery built at native 500 at (65,65)
+                    [401, 2, 'built', 17, 30, 30],    // Enemy Widow Bakery built at native 500 at (30,30)
+                    [1, 1, 'plan', 20, 25, 75],       // Unresolved 1x Quarry cancelled at native 200
+                    [101, 1, 'cancel', 20, 25, 75],
+                ],
+                frames: [
+                    { tick: 1, nativeTick: 100, worldRecorded: true, buildings: [[1, 41, 14, 14], [2, 41, 80, 80]], troops: [] },
+                    { tick: 301, nativeTick: 400, worldRecorded: true, buildings: [[1, 41, 14, 14], [2, 41, 80, 80]], troops: [] },
+                    { tick: 401, nativeTick: 500, worldRecorded: true, buildings: [[1, 41, 14, 14], [2, 41, 80, 80], [1, 34, 39, 39], [1, 17, 65, 65], [2, 17, 30, 30]], troops: [] },
+                    { tick: 10001, nativeTick: 10100, worldRecorded: true, buildings: [[1, 41, 14, 14], [2, 41, 80, 80], [1, 34, 39, 39], [1, 17, 65, 65], [2, 17, 30, 30]], troops: [] },
+                ],
+            };
+            const env = createViewerEnv([rec]);
+            const allocAfterMount = Path2D.allocations;
+            const scrubTo = tick => { const s = env.ensure('scrub'); s.value = String(tick); s.dispatchEvent({ type: 'input' }); };
+            const pillOp = re => env.ctx.ops.find(o => o.op === 'fillText' && re.test(o.text));
+
+            // At tick 400 (before Mill is built): Mill hotspot is full opacity 1.0, Barracks keep-anchored is 1.0.
+            scrubTo(400);
+            assert.ok(near(pillOp(/^1× Mill/).globalAlpha, 1.0), 'recent unresolved Mill hotspot must render at alpha 1.0');
+            assert.ok(near(pillOp(/^2× Barracks/).globalAlpha, 1.0), 'keep-anchored Barracks must not be falsely cleared by Keep');
+
+            // At tick 500 (Mill stands on 39..41 overlapping 40,40): Mill hotspot immediately softens to 0.65.
+            scrubTo(500);
+            const mill500 = pillOp(/^1× Mill/);
+            assert.ok(mill500 && near(mill500.globalAlpha, 0.65), 'Mill hotspot should soften to ~0.65 when standing Mill appears, got ' + mill500?.globalAlpha);
+
+            // At tick 700 (+200 ticks after Mill stood): rapidly fading (~0.325).
+            scrubTo(700);
+            const mill700 = pillOp(/^1× Mill/);
+            assert.ok(mill700 && near(mill700.globalAlpha, 0.325), 'Mill hotspot should fade rapidly to ~0.325 at +200 ticks, got ' + mill700?.globalAlpha);
+
+            // At tick 900 (+400 ticks after Mill stood): Mill hotspot is completely cleared from canvas!
+            // Meanwhile Hovel at (65,65) had a NEWER failure at tick 700 (> builtTick 500) so it stays 1.0!
+            // And Bakery at (30,30) was only overlapped by ENEMY Widow's building so it stays 1.0!
+            scrubTo(900);
+            assert.equal(pillOp(/Mill/), undefined, 'resolved 1x Mill hotspot must clear completely by +400 ticks');
+            assert.ok(near(pillOp(/^2× Hovel/).globalAlpha, 1.0), 'newer failure after building stood must NOT be cleared');
+            assert.ok(near(pillOp(/^1× Bakery/).globalAlpha, 1.0), 'enemy building must NOT clear friendly hotspot');
+
+            // Clicking tile (40, 40) hits the standing Mill directly (zero ghost hotspot pill) while allowing sidebar inspection!
+            const pt40 = env.tilePoint(40, 40);
+            env.canvas.dispatchEvent({ type: 'click', clientX: pt40.clientX, clientY: pt40.clientY });
+            const picker = env.ensure('entity-picker');
+            const selectedOpt = [...picker.options].find(o => o.value === picker.value);
+            assert.ok(selectedOpt && /Mill · Copper/.test(selectedOpt.textContent), 'clicking built Mill tile must select Mill, got ' + selectedOpt?.textContent);
+            const millHotspotOpt = [...picker.options].find(o => o.value.startsWith('hotspot/') && /Mill/.test(o.textContent));
+            assert.ok(millHotspotOpt, 'resolved Mill hotspot should still be inspectable from sidebar #entity-picker');
+            picker.value = millHotspotOpt.value;
+            picker.dispatchEvent({ type: 'change' });
+            const selectedMillPill = pillOp(/^1× Mill/);
+            assert.ok(selectedMillPill && near(selectedMillPill.globalAlpha, 1.0), 'selecting resolved hotspot from sidebar must render it at 1.0 opacity');
+
+            // Clicking open ground deselects the hotspot and hides it cleanly again.
+            const openPt = env.tilePoint(5, 5);
+            env.canvas.dispatchEvent({ type: 'click', clientX: openPt.clientX, clientY: openPt.clientY });
+            assert.equal(pillOp(/Mill/), undefined, 'deselecting resolved hotspot must hide it again');
+
+            // Time-based fade on unresolved 1x Quarry (lastTick = 200):
+            // At tick 1400 (age 1200): 1.0; at tick 3200 (age 3000): 0.5; hovering boosts opacity >= 0.92!
+            scrubTo(1400);
+            assert.ok(near(pillOp(/^1× Quarry/).globalAlpha, 1.0), 'Quarry at age 1200 must stay 1.0');
+            scrubTo(3200);
+            const quarry3200 = pillOp(/^1× Quarry/);
+            assert.ok(quarry3200 && near(quarry3200.globalAlpha, 0.5), 'Quarry at age 3000 should fade to 0.5, got ' + quarry3200?.globalAlpha);
+            env.canvas.dispatchEvent({
+                type: 'pointermove', pointerId: 1, pointerType: 'mouse',
+                clientX: env.canvas._left + quarry3200.x, clientY: env.canvas._top + quarry3200.y,
+                offsetX: quarry3200.x, offsetY: quarry3200.y,
+            });
+            const quarryHovered = pillOp(/^1× Quarry/);
+            assert.ok(quarryHovered && quarryHovered.globalAlpha >= 0.9, 'hovering faded Quarry pill must boost opacity >= 0.9, got ' + quarryHovered?.globalAlpha);
+            env.canvas.dispatchEvent({ type: 'pointerleave', pointerId: 1, pointerType: 'mouse' });
+            assert.ok(near(pillOp(/^1× Quarry/).globalAlpha, 0.5), 'leaving faded Quarry pill must restore 0.5 opacity');
+
+            // Select Quarry at tick 3200, then scrub past stale window (tick 5500, age 5300 > 4800):
+            // Selected Quarry stays crisp 1.0 while unselected Bakery (lastTick 200, age 5300) is hidden!
+            env.canvas.dispatchEvent({ type: 'click', clientX: env.canvas._left + quarry3200.x, clientY: env.canvas._top + quarry3200.y });
+            scrubTo(5500);
+            assert.ok(near(pillOp(/^1× Quarry/).globalAlpha, 1.0), 'selected stale Quarry must remain 1.0');
+            assert.equal(pillOp(/Bakery/), undefined, 'unselected stale 1x Bakery past 4800 ticks must hide cleanly');
+
+            // Repeated 4x Iron mine (lastTick = 500) is STILL clearly legible at tick 5300 (age 4800 -> alpha 0.8),
+            // and hides cleanly at tick 10100 (age 9600)!
+            scrubTo(5300);
+            const iron5300 = pillOp(/^4× Iron mine/);
+            assert.ok(iron5300 && near(iron5300.globalAlpha, 0.8), 'repeated 4x Iron mine at age 4800 should stay legible at ~0.8, got ' + iron5300?.globalAlpha);
+            scrubTo(10100);
+            assert.equal(pillOp(/Iron mine/), undefined, 'repeated 4x Iron mine past extended fade window must hide cleanly');
+
+            // Layer toggle OFF hides even a currently selected hotspot cleanly; toggling ON restores it!
+            const hsToggle = env.ensure('show-hotspots');
+            hsToggle.checked = false;
+            hsToggle.dispatchEvent({ type: 'change' });
+            assert.equal(pillOp(/Quarry/), undefined, 'toggling #show-hotspots OFF must hide selected hotspot too');
+            hsToggle.checked = true;
+            hsToggle.dispatchEvent({ type: 'change' });
+            assert.ok(near(pillOp(/^1× Quarry/).globalAlpha, 1.0), 'toggling #show-hotspots ON must restore selected hotspot at 1.0');
+
+            assert.equal(Path2D.allocations, allocAfterMount, 'hotspot fade/resolution rendering must allocate zero new Path2D objects');
             env.dispose();
         """)
