@@ -58,7 +58,18 @@ public sealed unsafe partial class Captain
     private Dictionary<uint, TrackedWoodcutter> trackedWoodcutters;
     private List<WoodcutterZoneHazard> woodcutterZoneHazards;
     private int observedLocalWoodProduced, nextWoodcutterWorkerSurvey;
+    private int lastLocalWoodGainClock;
+    private bool hasLocalWoodGainClock;
+    private bool emergencyWoodTopUpActive;
     private bool woodcuttersStalledState3;
+    private const int EmergencyWoodStagnationTicks = 400;
+    private const int EmergencyWoodTriggerBelow = 25;
+    private const int EmergencyWoodRecoverTarget = 30;
+    private const int EmergencyWoodMinGold = 80;
+    private const int WoodcutterImpassableWaterMask =
+        0x0001 | 0x100000 | TeamEnclosure.MarshFlag;
+    private const int WoodcutterWaterCrossingMask =
+        WoodcutterImpassableWaterMask | TeamEnclosure.FordFlag;
     private Func<Battlefield, List<Building>, List<long[]>> readWoodcutterWorkers = null;
     private static readonly int[][] OrchardSteps = {
         new[]{0,-1,1,16}, new[]{1,0,4,64}, new[]{0,1,16,1}, new[]{-1,0,64,4}
@@ -178,6 +189,8 @@ public sealed unsafe partial class Captain
     {
         if (woodProduced > observedLocalWoodProduced) {
             observedLocalWoodProduced = woodProduced;
+            lastLocalWoodGainClock = clock;
+            hasLocalWoodGainClock = true;
             woodcuttersStalledState3 = false;
             if (trackedWoodcutters != null) {
                 foreach (var tw in trackedWoodcutters.Values) {
@@ -187,7 +200,26 @@ public sealed unsafe partial class Captain
             }
         } else if (woodProduced < observedLocalWoodProduced) {
             observedLocalWoodProduced = Math.Max(0, woodProduced);
+            hasLocalWoodGainClock = false;
+        } else if (woodProduced > 0 && !hasLocalWoodGainClock) {
+            lastLocalWoodGainClock = clock;
+            hasLocalWoodGainClock = true;
         }
+    }
+
+    private static bool IsLocalWoodStagnant(int woodProduced, int lastGainClock, int clock, int wood = 0)
+    {
+        if (woodProduced <= 0) return clock >= 2400 || wood < 15;
+        if (lastGainClock < 0) return false;
+        return clock - lastGainClock >= EmergencyWoodStagnationTicks;
+    }
+
+    private bool IsLocalWoodStagnant(int clock, int wood = 0)
+    {
+        if (timberOutput != null && timberOutput.Delivered && !timberOutput.Stalled(clock) &&
+            observedLocalWoodProduced <= 0 && !hasLocalWoodGainClock)
+            return false;
+        return IsLocalWoodStagnant(observedLocalWoodProduced, hasLocalWoodGainClock ? lastLocalWoodGainClock : -1, clock, wood);
     }
 
     private bool EnemyNearWoodcutterSite(int x, int y, int radius = WoodcutterEnemyProximityRadius)
@@ -1625,6 +1657,7 @@ public sealed unsafe partial class Captain
             case StoneBarracks:
             case MercenaryPost:
             case Armoury:
+            case Fletcher:
             case IronMine:
                 return existingCount == 0;
             default:
@@ -1652,8 +1685,8 @@ public sealed unsafe partial class Captain
             return existingCount < startupCap && wood >= Math.Max(3, woodCost) && idlePeasants >= 1;
         }
         if (!IsOpeningInfrastructureDuringTimberStartup(type, existingCount, quarries)) return false;
-        // Align Quarry #1 and IronMine #1 with the 20-wood opening threshold; retain the +5 margin for other builds.
-        int minWood = (type == Quarry || type == IronMine) && existingCount == 0
+        // Align Quarry #1, IronMine #1, and Fletcher #1 with the 20-wood opening threshold; retain the +5 margin for other builds.
+        int minWood = (type == Quarry || type == IronMine || type == Fletcher) && existingCount == 0
             ? Math.Max(20, woodCost)
             : Math.Max(20, woodCost + 5);
         if (wood < minWood) return false;
@@ -1829,6 +1862,123 @@ public sealed unsafe partial class Captain
         return false;
     }
 
+    private static bool WoodcutterTileCrossesWater(E.LogicDebugInfo tile)
+    {
+        return (tile.logic_layer & WoodcutterWaterCrossingMask) != 0;
+    }
+
+    private static Dictionary<int, int> WoodcutterStockpileDistances(Building keep, Building anchor, int routeRadius,
+        HashSet<int> workerGround, HashSet<int> keepSeeds, HashSet<int> openGates, HashSet<int> camps,
+        Func<int, int, E.LogicDebugInfo> read, bool drySameBankOnly)
+    {
+        var dist = new Dictionary<int, int>();
+        if (keep == null || anchor == null || read == null) return dist;
+        var queue = new Queue<int>();
+        bool useWorkerGround = workerGround != null && workerGround.Count > 0;
+
+        Func<E.LogicDebugInfo, bool> canStep = tile => {
+            if ((tile.logic_layer & WoodcutterImpassableWaterMask) != 0) return false;
+            if (drySameBankOnly && WoodcutterTileCrossesWater(tile)) return false;
+            return OrchardWalkable(tile, openGates, camps);
+        };
+
+        Action<int, int> trySeed = (sx, sy) => {
+            if (!GameWorld.ContainsCoordinate(sx, sy) || SupportDistance(keep.X, keep.Y, sx, sy) > routeRadius) return;
+            int cell = EstateCell(sx, sy);
+            if (dist.ContainsKey(cell)) return;
+            if (useWorkerGround && !workerGround.Contains(cell)) return;
+            var t = read(sx, sy);
+            if (!canStep(t)) return;
+            dist[cell] = 0;
+            queue.Enqueue(cell);
+        };
+
+        if (anchor.Type == Stockpile) {
+            bool sawAnchorBody = false;
+            for (int px = Math.Max(0, anchor.X - 2); px <= Math.Min(GameWorld.NativeWidth - 1, anchor.X + 6); px++) {
+                for (int py = Math.Max(0, anchor.Y - 2); py <= Math.Min(GameWorld.NativeWidth - 1, anchor.Y + 6); py++) {
+                    var t = read(px, py);
+                    if (t.structure_layer != anchor.Id) continue;
+                    sawAnchorBody = true;
+                    foreach (var step in OrchardSteps) {
+                        int nx = px + step[0], ny = py + step[1];
+                        if (!GameWorld.ContainsCoordinate(nx, ny)) continue;
+                        E.LogicDebugInfo ground;
+                        if (ReciprocalStep(t, nx, ny, step, read, out ground))
+                            trySeed(nx, ny);
+                    }
+                }
+            }
+            if (!sawAnchorBody) {
+                for (int px = Math.Max(0, anchor.X - 2); px <= Math.Min(GameWorld.NativeWidth - 1, anchor.X + 6); px++)
+                    for (int py = Math.Max(0, anchor.Y - 2); py <= Math.Min(GameWorld.NativeWidth - 1, anchor.Y + 6); py++)
+                        trySeed(px, py);
+            }
+        }
+        if (queue.Count == 0 && keepSeeds != null && keepSeeds.Count > 0) {
+            foreach (int seed in keepSeeds)
+                trySeed(seed / GameWorld.NativeWidth, seed % GameWorld.NativeWidth);
+        }
+        if (queue.Count == 0) {
+            for (int px = Math.Max(0, anchor.X - 2); px <= Math.Min(GameWorld.NativeWidth - 1, anchor.X + 9); px++)
+                for (int py = Math.Max(0, anchor.Y - 2); py <= Math.Min(GameWorld.NativeWidth - 1, anchor.Y + 9); py++)
+                    trySeed(px, py);
+        }
+
+        while (queue.Count > 0) {
+            int current = queue.Dequeue();
+            int steps = dist[current];
+            int px = current / GameWorld.NativeWidth, py = current % GameWorld.NativeWidth;
+            var tile = read(px, py);
+            foreach (var step in OrchardSteps) {
+                int nx = px + step[0], ny = py + step[1];
+                if (!GameWorld.ContainsCoordinate(nx, ny) || SupportDistance(keep.X, keep.Y, nx, ny) > routeRadius) continue;
+                int next = EstateCell(nx, ny);
+                if (dist.ContainsKey(next)) continue;
+                if (useWorkerGround && !workerGround.Contains(next)) continue;
+                E.LogicDebugInfo neighbor;
+                if (!ReciprocalStep(tile, nx, ny, step, read, out neighbor) || !canStep(neighbor)) continue;
+                dist[next] = steps + 1;
+                queue.Enqueue(next);
+            }
+        }
+        return dist;
+    }
+
+    private static int MinTreeRouteDistance(int tx, int ty, Func<int, int, E.LogicDebugInfo> read, Dictionary<int, int> distMap)
+    {
+        if (distMap == null || distMap.Count == 0) return int.MaxValue;
+        int best = int.MaxValue;
+        int d;
+        if (distMap.TryGetValue(EstateCell(tx, ty), out d) && d < best) best = d;
+        int th = read(tx, ty).default_height_layer;
+        foreach (var step in OrchardSteps) {
+            int nx = tx + step[0], ny = ty + step[1];
+            if (!GameWorld.ContainsCoordinate(nx, ny)) continue;
+            if (!distMap.TryGetValue(EstateCell(nx, ny), out d) || d >= best) continue;
+            if (Math.Abs(read(nx, ny).default_height_layer - th) <= 16) best = d;
+        }
+        return best;
+    }
+
+    private static int MinWoodcutterRouteDistance(int x, int y, Dictionary<int, int> distMap)
+    {
+        if (distMap == null || distMap.Count == 0) return int.MaxValue;
+        int best = int.MaxValue;
+        int edge = WoodcutterFootprintRadius + 1;
+        for (int off = -WoodcutterFootprintRadius; off <= WoodcutterFootprintRadius; off++) {
+            int[] xs = { x + off, x + off, x - edge, x + edge };
+            int[] ys = { y - edge, y + edge, y + off, y + off };
+            for (int i = 0; i < 4; i++) {
+                int d;
+                if (GameWorld.ContainsCoordinate(xs[i], ys[i]) &&
+                    distMap.TryGetValue(EstateCell(xs[i], ys[i]), out d) && d < best)
+                    best = d;
+            }
+        }
+        return best;
+    }
+
     private static bool SelectFrontierWoodcutterSite(Building keep,int baseRadius,int clock,
         List<Building> own,List<Building> world,IEnumerable<int> closedGates,
         Dictionary<int,int> retryAfter,HashSet<int> blacklisted,
@@ -1900,9 +2050,17 @@ public sealed unsafe partial class Captain
             HashSet<int> keepSeeds;
             var workerGround=WorkerGroundComponent(keep,routeRadius,world,openGates,camps,read,out keepSeeds);
             bool enforceRoute=workerGround.Count>0;
+            // Compute actual ground BFS walking distances from the Stockpile (or Keep):
+            // Tier 0 = same dry land bank (strictly avoiding river/ford/marsh crossings);
+            // Tier 1 = across-ford fallback only when no same-bank tree & hut site is available.
+            var sameBankDist=WoodcutterStockpileDistances(keep,anchor,routeRadius,workerGround,keepSeeds,openGates,camps,read,true);
+            var allWalkDist=WoodcutterStockpileDistances(keep,anchor,routeRadius,workerGround,keepSeeds,openGates,camps,read,false);
+            bool hasRouteMap=allWalkDist.Count>0;
 
             Func<List<int>,bool> tryTreeList=list=>{
                 var reachable=new List<int>(list.Count);
+                var treeBankTierMap=new Dictionary<int,int>(list.Count);
+                var treeWalkDistMap=new Dictionary<int,int>(list.Count);
                 for(int i=0;i<list.Count;i++) {
                     int tree=list[i];
                     int tx=tree/GameWorld.NativeWidth, ty=tree%GameWorld.NativeWidth;
@@ -1910,14 +2068,26 @@ public sealed unsafe partial class Captain
                         unreachedTrees.Add(tree);
                         continue;
                     }
+                    int sameD=MinTreeRouteDistance(tx,ty,read,sameBankDist);
+                    int allD=sameD<int.MaxValue ? sameD : MinTreeRouteDistance(tx,ty,read,allWalkDist);
+                    if(hasRouteMap && allD==int.MaxValue) {
+                        unreachedTrees.Add(tree);
+                        continue;
+                    }
+                    treeBankTierMap[tree]=sameD<int.MaxValue ? 0 : 1;
+                    treeWalkDistMap[tree]=allD<int.MaxValue ? allD : SupportDistance(anchor.X,anchor.Y,tx,ty);
                     reachable.Add(tree);
                 }
                 if(reachable.Count==0)return false;
                 reachable.Sort((a,b)=>{
+                    int ba=treeBankTierMap[a], bb=treeBankTierMap[b];
+                    if(ba!=bb)return ba.CompareTo(bb);
                     int ax=a/GameWorld.NativeWidth, ay=a%GameWorld.NativeWidth;
                     int bx=b/GameWorld.NativeWidth, by=b%GameWorld.NativeWidth;
                     int ta=WoodcutterTreeTier(read(ax,ay)), tb=WoodcutterTreeTier(read(bx,by));
                     if(ta!=tb)return ta.CompareTo(tb);
+                    int wa=treeWalkDistMap[a], wb=treeWalkDistMap[b];
+                    if(wa!=wb)return wa.CompareTo(wb);
                     int da=SupportDistance(anchor.X,anchor.Y,ax,ay), db=SupportDistance(anchor.X,anchor.Y,bx,by);
                     return da!=db ? da.CompareTo(db) : a.CompareTo(b);
                 });
@@ -1933,6 +2103,7 @@ public sealed unsafe partial class Captain
                 foreach(int tree in representatives) {
                     int tx=tree/GameWorld.NativeWidth, ty=tree%GameWorld.NativeWidth;
                     int treeTier=WoodcutterTreeTier(read(tx,ty));
+                    int treeBank=treeBankTierMap[tree];
                     int towardX=Math.Sign(anchor.X-tx), towardY=Math.Sign(anchor.Y-ty);
                     int[][] dirs={
                         new[]{towardX,towardY}, new[]{towardX,0}, new[]{0,towardY},
@@ -1941,6 +2112,8 @@ public sealed unsafe partial class Captain
                         new[]{1,1}, new[]{1,-1}, new[]{-1,1}, new[]{-1,-1}
                     };
                     bool sawUnreachedClear=false;
+                    bool hasBestCand=false;
+                    int bestX=0, bestY=0, bestBank=int.MaxValue, bestWalk=int.MaxValue, bestStraight=int.MaxValue;
                     foreach(int dist in new[]{4,6,8,3,5,7,9}) {
                         foreach(var d in dirs) {
                             if(d[0]==0 && d[1]==0)continue;
@@ -1958,20 +2131,42 @@ public sealed unsafe partial class Captain
                                 sawUnreachedClear=true;
                                 continue;
                             }
+                            int hutSame=MinWoodcutterRouteDistance(px,py,sameBankDist);
+                            int hutAll=hutSame<int.MaxValue ? hutSame : MinWoodcutterRouteDistance(px,py,allWalkDist);
+                            if(hasRouteMap && hutAll==int.MaxValue) {
+                                sawUnreachedClear=true;
+                                continue;
+                            }
+                            int hutBank=hutSame<int.MaxValue ? 0 : 1;
+                            // Always keep the woodcutter hut on the same land bank as its target tree
+                            // (never place a hut across a river/ford from the tree it is meant to chop).
+                            if(sameBankDist.Count>0 && hutBank!=treeBank) continue;
                             if(allowed!=null && !allowed(px,py)) {
                                 checkedGeometries.Add(candKey);
                                 continue;
                             }
-                            if(treeTier>=2) {
-                                if(!hasShrubFallback) {
-                                    hasShrubFallback=true;
-                                    shrubX=px; shrubY=py; shrubRadius=r;
-                                }
-                                continue;
+                            int hutWalk=hutAll<int.MaxValue ? hutAll : SupportDistance(anchor.X,anchor.Y,px,py);
+                            int hutStraight=SupportDistance(anchor.X,anchor.Y,px,py);
+                            if(!hasBestCand || hutBank<bestBank ||
+                                (hutBank==bestBank && (hutWalk<bestWalk ||
+                                    (hutWalk==bestWalk && (hutStraight<bestStraight ||
+                                        (hutStraight==bestStraight && candKey<EstateCell(bestX,bestY))))))) {
+                                hasBestCand=true;
+                                bestX=px; bestY=py; bestBank=hutBank; bestWalk=hutWalk; bestStraight=hutStraight;
                             }
-                            foundX=px; foundY=py; foundRadius=r;
-                            return true;
                         }
+                        if(hasBestCand)break;
+                    }
+                    if(hasBestCand) {
+                        if(treeTier>=2) {
+                            if(!hasShrubFallback) {
+                                hasShrubFallback=true;
+                                shrubX=bestX; shrubY=bestY; shrubRadius=r;
+                            }
+                            continue;
+                        }
+                        foundX=bestX; foundY=bestY; foundRadius=r;
+                        return true;
                     }
                     if(sawUnreachedClear)unreachedTrees.Add(tree);
                 }

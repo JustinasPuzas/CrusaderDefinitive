@@ -7,6 +7,7 @@ using E = EngineInterface;
 public sealed unsafe partial class Captain
 {
     private Dictionary<int, ClearanceSector> clearanceSectors;
+    private Dictionary<int, ClearanceSector> moatClearanceSectors;
     private HashSet<uint> clearanceParty;
     private int clearanceActiveSectorKey = -1;
     private int clearanceStartedTick;
@@ -17,6 +18,11 @@ public sealed unsafe partial class Captain
     private Dictionary<int, ClearanceSector> ClearanceSectors
     {
         get { return clearanceSectors ?? (clearanceSectors = new Dictionary<int, ClearanceSector>()); }
+    }
+
+    private Dictionary<int, ClearanceSector> MoatClearanceSectors
+    {
+        get { return moatClearanceSectors ?? (moatClearanceSectors = new Dictionary<int, ClearanceSector>()); }
     }
 
     private HashSet<uint> ClearanceParty
@@ -114,10 +120,11 @@ public sealed unsafe partial class Captain
             return false;
 
         // If the sector is already tracking a nearby focus tile (<= 6 tiles), preserve hysteresis around that focus tile.
+        // Never allow moat clearance radii (36-60t) to contaminate masonry wall/gate/tower build sectors.
         if (sector.State != ClearanceState.Clear && nearFocus && (sector.FocusX != x || sector.FocusY != y))
         {
             if (!inClear && ClearanceHasEnemy(sector.FocusX, sector.FocusY, sector.Mapper, sector.StructureType,
-                sector.DynamicExtra, sector.IsMoatAction, ClearanceSiegeThreatPresent(foes), true, foes))
+                sector.DynamicExtra, false, false, true, foes))
                 inClear = true;
         }
 
@@ -165,7 +172,7 @@ public sealed unsafe partial class Captain
     {
         if (peaceActive) return false;
         int key = ClearancePolicy.SectorKey(x, y);
-        var sectors = ClearanceSectors;
+        var sectors = MoatClearanceSectors;
         bool siegeThreat = ClearanceSiegeThreatPresent(troops);
         ClearanceSector sector;
         if (!sectors.TryGetValue(key, out sector) || !sector.Active)
@@ -229,14 +236,14 @@ public sealed unsafe partial class Captain
         return result;
     }
 
-    private void RefreshClearanceSectors(int tick, List<Soldier> foes, bool siegeThreat)
+    private void RefreshClearanceSectorTable(Dictionary<int, ClearanceSector> table, int tick, List<Soldier> foes, bool siegeThreat)
     {
-        if (clearanceSectors == null || clearanceSectors.Count == 0) return;
-        var keys = clearanceSectors.Keys.ToList();
+        if (table == null || table.Count == 0) return;
+        var keys = table.Keys.ToList();
         for (int i = 0; i < keys.Count; i++)
         {
             int key = keys[i];
-            var sector = clearanceSectors[key];
+            var sector = table[key];
             if (!sector.Active) continue;
             bool inTrigger = ClearanceHasEnemy(sector.FocusX, sector.FocusY, sector.Mapper, sector.StructureType,
                 sector.DynamicExtra, sector.IsMoatAction, siegeThreat, false, foes);
@@ -244,10 +251,16 @@ public sealed unsafe partial class Captain
                 sector.DynamicExtra, sector.IsMoatAction, siegeThreat, true, foes);
             ClearancePolicy.AdvanceSector(ref sector, tick, inTrigger, inClear, false, false);
             if (sector.State == ClearanceState.Clear && sector.DynamicExtra == 0 && tick - sector.StateEnteredTick > 12000)
-                clearanceSectors.Remove(key);
+                table.Remove(key);
             else
-                clearanceSectors[key] = sector;
+                table[key] = sector;
         }
+    }
+
+    private void RefreshClearanceSectors(int tick, List<Soldier> foes, bool siegeThreat)
+    {
+        RefreshClearanceSectorTable(clearanceSectors, tick, foes, siegeThreat);
+        RefreshClearanceSectorTable(moatClearanceSectors, tick, foes, siegeThreat);
     }
 
     // Wired in Strategy.Maneuver right after StationFrontierGuard.

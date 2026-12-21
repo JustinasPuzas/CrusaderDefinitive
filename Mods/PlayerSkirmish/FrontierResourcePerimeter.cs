@@ -66,7 +66,11 @@ public sealed unsafe partial class Captain
         int bill=plan.OutpostInfo!=null && plan.OutpostInfo.StoneBill>0
             ? plan.OutpostInfo.StoneBill
             : TeamEnclosure.ComputeOutpostStoneBill(plan.Sites);
-        return TeamEnclosure.CanAffordTierBOutpost(true,hud->gold,hud->total_food,hud->resources[GoodStone],bill,true);
+        var blds=lastSurveyBuildings ?? own;
+        bool ring2Sealed=IsRing2SealedForOutpost(blds,resourceTerrain);
+        int effectiveThreat=Math.Max(threatCount,frontierThreat);
+        return TeamEnclosure.CanAffordTierBOutpost(true,hud->gold,hud->total_food,hud->resources[GoodStone],
+            bill,true,ring2Sealed,effectiveThreat);
     }
 
     private void ResourceSurveyResult(int tick,string status)
@@ -119,6 +123,14 @@ public sealed unsafe partial class Captain
         if(r1==null)return false;
         var reader=read ?? resourceTerrain ?? layerTerrain ?? Terrain;
         return r1.LayerSealed(buildings,reader) || r1.IsClosed(buildings,reader);
+    }
+
+    private bool IsRing2SealedForOutpost(List<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
+    {
+        var r2=Ring2Layer;
+        if(r2==null)return false;
+        var reader=read ?? resourceTerrain ?? layerTerrain ?? Terrain;
+        return r2.LayerSealed(buildings,reader) || r2.IsClosed(buildings,reader);
     }
 
     // The full team curtain may be waiting on distant terrain. A sealed Ring 1
@@ -324,6 +336,9 @@ public sealed unsafe partial class Captain
             return;
         }
         var clusters=FindExposedRemoteResourceClusters(own,buildings,resourceTerrain);
+        bool ring2Sealed=IsRing2SealedForOutpost(buildings,resourceTerrain);
+        int effectiveThreat=Math.Max(threatCount,frontierThreat);
+        bool postRing2Relaxed=ring2Sealed && effectiveThreat<TeamEnclosure.OutpostPostRing2MaxThreatCount;
         int attempts=0;
         bool eligible=false, contested=false, sawFallback=false, unaffordable=false;
         TeamEnclosure.OutpostBlueprintInfo fallbackInfo=null;
@@ -347,7 +362,8 @@ public sealed unsafe partial class Captain
                 continue;
             }
             resourceOutpostLastBill=info.StoneBill;
-            if(!TeamEnclosure.CanAffordTierBOutpost(true,hud->gold,hud->total_food,hud->resources[GoodStone],info.StoneBill,true)) {
+            if(!TeamEnclosure.CanAffordTierBOutpost(true,hud->gold,hud->total_food,hud->resources[GoodStone],
+                info.StoneBill,true,ring2Sealed,effectiveThreat)) {
                 unaffordable=true;
                 continue;
             }
@@ -375,7 +391,9 @@ public sealed unsafe partial class Captain
         }
         if(unaffordable) {
             resourceOutpostFallback=false;
-            ResourceSurveyResult(tick,"waiting for Tier B reserves (gold>=900, food>=40, stone>=bill+25); Tier A patrol covers cluster");
+            ResourceSurveyResult(tick,postRing2Relaxed
+                ? "waiting for Tier B reserves (gold>=500, food>=35, stone>=bill+15); Tier A patrol covers cluster"
+                : "waiting for Tier B reserves (gold>=900, food>=40, stone>=bill+25); Tier A patrol covers cluster");
             return;
         }
         resourceOutpostFallback=false;
@@ -389,7 +407,7 @@ public sealed unsafe partial class Captain
         if(threatCount>=6 || frontierThreat>=4 || castleDefenseStarted!=0) {resourceHomeStable=0;return false;}
         var activeFoes=foes ?? observedAllEnemyUnits ?? observedEnemyTroops;
         SurveyResourcePerimeter(tick,hud,own,buildings,activeFoes);
-        if(resourcePerimeter==null || tick<nextResourceBuild || tick%60!=0 || hud->gold<500 || hud->total_food<30)return false;
+        if(resourcePerimeter==null || tick<nextResourceBuild || tick%60!=0 || hud->gold<300 || hud->total_food<25)return false;
         nextResourceBuild=tick+180;
         bool closed=resourcePerimeter.IsClosed(buildings,resourceTerrain);
         if(closed && !resourceClosed)Log(tick,"Resource perimeter: physical Tier B fortified outpost complete; worker haul roads retained.");

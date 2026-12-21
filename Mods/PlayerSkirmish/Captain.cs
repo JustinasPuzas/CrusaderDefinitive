@@ -467,7 +467,10 @@ public sealed unsafe partial class Captain
         }
         if(curtain==null) ChooseLayout(tick);
         bool housingReady=frontierName!=null && CanPlanFrontierHousing(tick,hud);
-        bool crowded=housingReady && hud->resources[GoodWood]>=5 &&
+        bool farmWoodReserveHovel=frontierName!=null &&
+            OpeningFarmWoodReserveBlocks(Hovel,Count(counts,Hovel),
+                Count(counts,WheatFarm)+Count(counts,Orchard),HasActiveOpeningFarmPlan(),hud->resources[GoodWood]);
+        bool crowded=housingReady && !farmWoodReserveHovel && hud->resources[GoodWood]>=5 &&
             SettlementBuildPolicy.NeedsHousing(hud->population,hud->housing_cap);
         if(estateReady && !crowded) {
             if(!peaceBoomP0) StartPeaceCurtain(tick,hud,buildings);
@@ -503,6 +506,10 @@ public sealed unsafe partial class Captain
             .Where(p => p.Type != Hovel || (frontierName!=null ? housingReady : hud->housing_cap-hud->population<12))
             .OrderBy(p => needsGranary && p.Type==Granary ? -3 : crowded && p.Type==Hovel ? -2 : (crowded && hud->resources[GoodWood]<6 || stockpileSaturatedIron) && p.Type==Stockpile ? -1 : peaceFortifyP1 && Count(counts,p.Type)==0 && (p.Type==StoneBarracks || p.Type==MercenaryPost || p.Type==Armoury || p.Type==EngineersGuild) ? -1 : Count(counts,p.Type) == 0 && (p.Type==Granary || p.Type==Market || p.Type==MercenaryPost) ? 0 : 1)
             .ThenBy(p => frontierName!=null && workforce.FirstFoodOrTimber(p.Type) ? 0 : 1)
+            .ThenBy(p => IsPriorityFirstFletcherWindow(hud) &&
+                ((p.Type==Armoury && Count(counts,Armoury)==0) ||
+                 (p.Type==Fletcher && Count(counts,Armoury)>0 && Count(counts,Fletcher)==0)) &&
+                tick-Count(lastTrial,p.Type)>=120 ? 0 : 1)
             .ThenBy(p => EarlyQuarryBuildPriority(frontierName!=null, frontierStone, p.Type,
                 Count(counts,Granary), Count(counts,Market), Count(counts,Stockpile), Count(counts,Woodcutter),
                 foodProducers, Count(counts,Quarry), Count(counts,OxTether), hud->resources[GoodWood],
@@ -685,9 +692,13 @@ public sealed unsafe partial class Captain
     }
     private void Economy(int tick, E.PlayStateReturnData* hud)
     {
-        if (TryTimberImport(tick,hud)) return;
-        if (FundLayerServices(tick,hud)) return;
-        if (TradeFrontierStone(tick,hud)) return;
+        int emergencyFoodSpent=0;
+        bool boughtEmergencyFood=TryEmergencyBuyFrontierFood(tick,hud,PendingGoldDebits(hud->game_time),ref emergencyFoodSpent);
+        if (!boughtEmergencyFood) {
+            if (TryTimberImport(tick,hud)) return;
+            if (FundLayerServices(tick,hud)) return;
+            if (TradeFrontierStone(tick,hud)) return;
+        }
         if (RunFrontierEconomy(tick,hud)) return;
         if (Count(counts,Market) == 0) return;
         int wood=hud->resources[GoodWood],gold=hud->gold;
@@ -725,13 +736,34 @@ public sealed unsafe partial class Captain
             else if(supportingRepairs && hud->resources[GoodStone]<40 && gold>700 && hud->total_food>=25 && tick%300==0)
                 playerOrders.Buy(Goods.STORED_STONE_BLOCKS);
         }
-        if(timberShortage && gold>70) playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
+        bool boughtEmergencyWood=false;
+        if(frontierName!=null) {
+            var score=(readScore ?? GameWorld.ReadScore)();
+            ObserveLocalWoodProduction(hud->game_time,score.wood_produced[seat]);
+            bool missingGranary=hadGranary && Count(counts,Granary)==0;
+            bool essentialWoodNeeded=NeedsEssentialOpeningWoodBuilding(hud);
+            bool woodStagnant=IsLocalWoodStagnant(hud->game_time,wood);
+            if(wood>=EmergencyWoodRecoverTarget || !woodStagnant || !essentialWoodNeeded)
+                emergencyWoodTopUpActive=false;
+            int breadQuote=GoodBuyQuote(hud,Goods.STORED_FOOD_BREAD);
+            int woodQuote=GoodBuyQuote(hud,Goods.STORED_WOOD_PLANKS);
+            int pendingDebits=PendingGoldDebits(hud->game_time)+emergencyFoodSpent;
+            if(ShouldEmergencyBuyFrontierWood(true,Count(counts,Stockpile)>0,missingGranary,
+                wood,gold,hud->total_food,breadQuote,woodQuote,pendingDebits,
+                essentialWoodNeeded,woodStagnant,emergencyWoodTopUpActive)) {
+                emergencyWoodTopUpActive=true;
+                int starvationReserve=hud->total_food<20 ? Math.Max(40,breadQuote) : 0;
+                boughtEmergencyWood=TryBuyFrontierGoods(hud,Goods.STORED_WOOD_PLANKS,starvationReserve,true);
+            }
+        }
+        if(boughtEmergencyWood) { }
+        else if(timberShortage && gold>70) playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
         else if(frontierName==null && wood>(supportingRepairs?55:openStart || tick<8000?40:22))playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
         else if(wood<(openStart?18:20) && gold>(openStart?(tick<16500?2200:290):(tick<8000?220:320)))playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
         if(frontierName==null && hud->resources[GoodBread]>(openStart?45:70))playerOrders.Sell(Goods.STORED_FOOD_BREAD);
         if(frontierName==null && hud->resources[GoodFruit]>(openStart?30:50))playerOrders.Sell(Goods.STORED_FOOD_FRUIT);
         if(Count(counts,Bakery)>0 && hud->resources[GoodFlour]<3 && gold>80)playerOrders.Buy(Goods.STORED_FLOUR);
-        if(hud->total_food<(openStart?24:18) && gold>(openStart?35:31))playerOrders.Buy(Goods.STORED_FOOD_BREAD);
+        if(!boughtEmergencyFood && hud->total_food<(openStart?24:18) && gold>(openStart?35:31))playerOrders.Buy(Goods.STORED_FOOD_BREAD);
         int warReserve=frontierName!=null && peaceMinutes>=10 ? Math.Min(1200,300+opponents.Count*200) : 0;
         if(hud->resources[GoodCheese]<(openStart?4:3) && gold>Math.Max(warReserve,openStart?750:135))playerOrders.Buy(Goods.STORED_FOOD_CHEESE);
         if(!openStart && hud->resources[GoodMeat]<3 && gold>Math.Max(warReserve,220))playerOrders.Buy(Goods.STORED_FOOD_MEAT);
