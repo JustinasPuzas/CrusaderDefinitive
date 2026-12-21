@@ -118,8 +118,8 @@ public sealed unsafe partial class Captain {
         foreach(var site in observePool.Where(p=>p.Mapper==WallMapper && !p.TowerAccess || IsStoneGateMapper(p.Mapper))) {
             var t=read(site.X,site.Y);
             bool standing=site.Mapper==WallMapper
-                ? StandingWall(t) || buildings.Any(b=>b.Id==t.structure_layer && (b.Owner==seat || alliedLords.Contains(b.Owner)) && (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type)))
-                : LayerGatePresent(site,buildings) || buildings.Any(b=>b.Id==t.structure_layer && (b.Owner==seat || alliedLords.Contains(b.Owner)) && TeamEnclosure.Gate(b.Type));
+                ? StandingWall(t) && IsFriendlyWallOwner(t.wall_owner_layer+1) || buildings.Any(b=>b.Id==t.structure_layer && IsFriendlyWallOwner(b.Owner) && (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type)))
+                : LayerGatePresent(site,buildings) || buildings.Any(b=>b.Id==t.structure_layer && IsFriendlyWallOwner(b.Owner) && TeamEnclosure.Gate(b.Type));
             if(standing)ObserveLayerSite(site);
         }
         if(shared==null || (!peaceActive && frontierThreat>0) || curtain==null)return;
@@ -278,8 +278,35 @@ public sealed unsafe partial class Captain {
         }
         return false;
     }
-    private TeamEnclosure RingContainingSite(Site site) {
+    private static long CurtainSiteRingLookupKey(int mapper,int x,int y) {
+        return ((long)mapper << 32) | ((long)(x & 0xFFFF) << 16) | (uint)(y & 0xFFFF);
+    }
+    private Dictionary<long,TeamEnclosure> BuildCurtainRingLookup() {
+        var map=new Dictionary<long,TeamEnclosure>();
+        if(shared!=null && shared.Sites!=null) {
+            for(int i=0;i<shared.Sites.Count;i++) {
+                var p=shared.Sites[i];
+                if(p!=null)map[CurtainSiteRingLookupKey(p.Mapper,p.X,p.Y)]=shared;
+            }
+        }
+        if(previousPerimeters!=null) {
+            for(int r=previousPerimeters.Count-1;r>=0;r--) {
+                var ring=previousPerimeters[r];
+                if(ring==null || ring.Sites==null)continue;
+                for(int i=0;i<ring.Sites.Count;i++) {
+                    var p=ring.Sites[i];
+                    if(p!=null)map[CurtainSiteRingLookupKey(p.Mapper,p.X,p.Y)]=ring;
+                }
+            }
+        }
+        return map;
+    }
+    private TeamEnclosure RingContainingSite(Site site,Dictionary<long,TeamEnclosure> ringLookup=null) {
         if(site==null)return null;
+        if(ringLookup!=null) {
+            TeamEnclosure cached;
+            return ringLookup.TryGetValue(CurtainSiteRingLookupKey(site.Mapper,site.X,site.Y),out cached) ? cached : null;
+        }
         if(previousPerimeters!=null) {
             foreach(var ring in previousPerimeters) {
                 if(ring!=null && ring.Sites!=null && ring.Sites.Any(p=>p.Mapper==site.Mapper && p.X==site.X && p.Y==site.Y))
@@ -290,27 +317,38 @@ public sealed unsafe partial class Captain {
             return shared;
         return null;
     }
-    private bool RingHasStandingGate(TeamEnclosure ring,List<Building> buildings) {
+    private bool RingHasStandingGate(TeamEnclosure ring,List<Building> buildings,List<TeamEnclosure.Site> ringGates=null) {
         if(ring==null || ring.Sites==null || buildings==null)return false;
-        foreach(var g in ring.Sites.Where(p=>IsStoneGateMapper(p.Mapper))) {
+        var gates=ringGates ?? ring.Sites.Where(p=>IsStoneGateMapper(p.Mapper)).ToList();
+        for(int i=0;i<gates.Count;i++) {
+            var g=gates[i];
             if(LayerGateUsable(g.X,g.Y,g.Mapper,buildings) || Tier1GateStandingDefensively(g.X,g.Y,g.Mapper,buildings))
                 return true;
         }
         return false;
     }
-    private bool RepairWallWouldTrapInterior(Site site,List<Building> buildings) {
+    private bool RepairWallWouldTrapInterior(Site site,List<Building> buildings,
+        bool? precomputedSharedUnderway=null,Dictionary<long,TeamEnclosure> ringLookup=null,
+        Dictionary<TeamEnclosure,List<TeamEnclosure.Site>> ringGatesLookup=null) {
         if(site==null || site.Mapper!=WallMapper || site.TowerAccess || buildings==null)return false;
-        var ring=RingContainingSite(site);
+        var ring=RingContainingSite(site,ringLookup);
         if(ring==null || ring.Sites==null)return false;
-        var ringGates=ring.Sites.Where(g=>IsStoneGateMapper(g.Mapper) && g.DividerSite==site.DividerSite).ToList();
+        List<TeamEnclosure.Site> allRingGates=null;
+        if(ringGatesLookup==null || !ringGatesLookup.TryGetValue(ring,out allRingGates)) {
+            allRingGates=ring.Sites.Where(g=>IsStoneGateMapper(g.Mapper)).ToList();
+            if(ringGatesLookup!=null)ringGatesLookup[ring]=allRingGates;
+        }
+        if(allRingGates.Count==0)return false;
+        var ringGates=allRingGates.Where(g=>g.DividerSite==site.DividerSite).ToList();
         if(ringGates.Count==0)return false;
         var read=layerTerrain ?? Terrain;
-        bool allowDefensiveClosed=ring!=shared || previousPerimeters.Count==0 || SharedTierWallsUnderway(read);
+        bool allowDefensiveClosed=ring!=shared || previousPerimeters.Count==0 ||
+            (precomputedSharedUnderway ?? SharedTierWallsUnderway(read));
         var missingGates=ringGates.Where(g=>!LayerGatePresent(LocalSite(g),buildings) &&
             (previousPerimeters.Count==0 || !IsRedundantFailedGate(ring,g,buildings,read,allowDefensiveClosed))).ToList();
         if(missingGates.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=GateFootprintHalf(g.Mapper)+1))return true;
         if(site.DividerSite)return false;
-        if(RingHasStandingGate(ring,buildings))return false;
+        if(RingHasStandingGate(ring,buildings,allRingGates))return false;
         bool hasPassableMissingGateGap=missingGates.Any(g=>{
             if(!GameWorld.ContainsCoordinate(g.X,g.Y))return false;
             var t=read(g.X,g.Y);
@@ -321,7 +359,7 @@ public sealed unsafe partial class Captain {
             !(w.X==site.X && w.Y==site.Y) &&
             !StandingWall(read(w.X,w.Y)) && !TeamEnclosure.NaturalBarrier(read(w.X,w.Y)) &&
             !buildings.Any(b=>b.Id==read(w.X,w.Y).structure_layer &&
-                (b.Owner==seat || alliedLords.Contains(b.Owner)) && (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))));
+                IsFriendlyWallOwner(b.Owner) && (TeamEnclosure.Gate(b.Type) || TeamEnclosure.Tower(b.Type))));
         return !hasOtherWallGap;
     }
     private List<Site> ObservedBreachedSites(List<Building> buildings) {
@@ -872,6 +910,178 @@ public sealed unsafe partial class Captain {
         int weight=tier==0 ? 3 : (tier==1 ? 8 : 12);
         return tier*100000+dist*10+(int)Math.Round(proj*weight);
     }
+    private static void MarkHaulCorridorBand(HashSet<int> tiles,int cx,int cy,int halfWidth) {
+        int mapW=GameWorld.NativeWidth;
+        for(int dx=-halfWidth;dx<=halfWidth;dx++) {
+            int px=cx+dx;
+            if(px<0 || px>=mapW)continue;
+            int row=px*mapW;
+            for(int dy=-halfWidth;dy<=halfWidth;dy++) {
+                int py=cy+dy;
+                if(py>=0 && py<mapW) tiles.Add(row+py);
+            }
+        }
+    }
+    private static void MarkStraightHaulCorridor(HashSet<int> tiles,int x0,int y0,int x1,int y1,int halfWidth=1) {
+        int dx=x1-x0, dy=y1-y0;
+        int steps=Math.Max(Math.Abs(dx),Math.Abs(dy));
+        if(steps==0) { MarkHaulCorridorBand(tiles,x0,y0,halfWidth); return; }
+        for(int s=0;s<=steps;s++) {
+            int px=x0+(dx*s)/steps;
+            int py=y0+(dy*s)/steps;
+            MarkHaulCorridorBand(tiles,px,py,halfWidth);
+        }
+    }
+    private static int MineralBuildingSpan(int type) {
+        if(type==Quarry)return StoneHaulSurvey.QuarrySize;
+        if(type==IronMine)return StoneHaulSurvey.IronMineSize;
+        if(type==OxTether)return StoneHaulSurvey.TetherSize;
+        if(type==Stockpile)return 5;
+        return 8;
+    }
+    private HashSet<int> CollectMineralHaulCorridorTiles(List<Building> own,List<Building> buildings,
+        Func<int,int,E.LogicDebugInfo> read) {
+        var corridor=new HashSet<int>();
+        if(own==null || own.Count==0)return corridor;
+        var producers=new List<Building>();
+        var quarries=new List<Building>();
+        var stockpiles=new List<Building>();
+        for(int i=0;i<own.Count;i++) {
+            var b=own[i];
+            if(b==null)continue;
+            if(b.Type==Quarry) { producers.Add(b); quarries.Add(b); }
+            else if(b.Type==OxTether || b.Type==IronMine) producers.Add(b);
+            else if(b.Type==Stockpile) stockpiles.Add(b);
+        }
+        if(producers.Count==0)return corridor;
+        if(stockpiles.Count==0) {
+            if(home!=null) stockpiles.Add(home);
+            else return corridor;
+        }
+        int mapW=GameWorld.NativeWidth;
+        int minX=int.MaxValue, maxX=int.MinValue, minY=int.MaxValue, maxY=int.MinValue;
+        Action<int,int,int> expandBounds=(bx,by,span)=>{
+            if(bx<minX)minX=bx;
+            if(bx+span>maxX)maxX=bx+span;
+            if(by<minY)minY=by;
+            if(by+span>maxY)maxY=by+span;
+        };
+        for(int i=0;i<stockpiles.Count;i++) expandBounds(stockpiles[i].X,stockpiles[i].Y,MineralBuildingSpan(stockpiles[i].Type));
+        for(int i=0;i<producers.Count;i++) {
+            var p=producers[i];
+            int pSpan=MineralBuildingSpan(p.Type);
+            int px=p.X+pSpan/2, py=p.Y+pSpan/2;
+            expandBounds(p.X,p.Y,pSpan);
+            // Protect producer/tether exit apron so 10x10 buildings never pinch right against an ox exit.
+            int apron=p.Type==OxTether ? 2 : 1;
+            for(int ax=p.X-apron;ax<p.X+pSpan+apron;ax++) {
+                if(ax<0 || ax>=mapW)continue;
+                int row=ax*mapW;
+                for(int ay=p.Y-apron;ay<p.Y+pSpan+apron;ay++)
+                    if(ay>=0 && ay<mapW) corridor.Add(row+ay);
+            }
+            // 1) Straight-line 3-tile-wide corridor to nearest own stockpile.
+            Building nearestSp=null;
+            int bestSpDist=int.MaxValue;
+            for(int si=0;si<stockpiles.Count;si++) {
+                var sp=stockpiles[si];
+                int spSpan=MineralBuildingSpan(sp.Type);
+                int d=SupportDistance(px,py,sp.X+spSpan/2,sp.Y+spSpan/2);
+                if(d<bestSpDist || (d==bestSpDist && (nearestSp==null || sp.Id<nearestSp.Id))) {
+                    bestSpDist=d; nearestSp=sp;
+                }
+            }
+            if(nearestSp!=null) {
+                int spSpan=MineralBuildingSpan(nearestSp.Type);
+                MarkStraightHaulCorridor(corridor,px,py,nearestSp.X+spSpan/2,nearestSp.Y+spSpan/2,1);
+            }
+            // Keep OxTether -> served Quarry link clear too.
+            if(p.Type==OxTether && quarries.Count>0) {
+                var served=NearestServedQuarry(quarries,p.X,p.Y);
+                if(served!=null)
+                    MarkStraightHaulCorridor(corridor,px,py,served.X+StoneHaulSurvey.QuarrySize/2,served.Y+StoneHaulSurvey.QuarrySize/2,1);
+            }
+        }
+        if(read==null)return corridor;
+        // 2) Bounded reverse BFS shortest walkable haul road from all own stockpiles to each quarry/tether/iron mine
+        //    (catches curved ox lanes routing around walls, cliffs, or lakes through castle gates).
+        var openGates=new HashSet<int>();
+        if(buildings!=null) {
+            for(int i=0;i<buildings.Count;i++) {
+                var b=buildings[i];
+                if(b!=null && TeamEnclosure.Gate(b.Type) && IsFriendlyWallOwner(b.Owner) &&
+                    (closedWorkerGates==null || !closedWorkerGates.ContainsKey(b.Id)))
+                    openGates.Add(b.Id);
+            }
+        }
+        minX=Math.Max(0,minX-28); maxX=Math.Min(mapW-1,maxX+28);
+        minY=Math.Max(0,minY-28); maxY=Math.Min(mapW-1,maxY+28);
+        const int HaulBlockedLogic=MoatFlag | PlannedMoatFlag | TeamEnclosure.NaturalBarrierMask | 0x80;
+        Func<E.LogicDebugInfo,bool> tileWalkable=t=>{
+            if(t.path_connection_layer<=0 || (t.logic_layer & HaulBlockedLogic)!=0)return false;
+            if(t.structure_layer!=0)return openGates.Contains(t.structure_layer);
+            return !TeamEnclosure.Wall(t) && t.height_layer==t.default_height_layer;
+        };
+        var prev=new Dictionary<int,int>();
+        var distMap=new Dictionary<int,int>();
+        var q=new Queue<int>();
+        for(int si=0;si<stockpiles.Count;si++) {
+            var sp=stockpiles[si];
+            int spSpan=MineralBuildingSpan(sp.Type);
+            int baseH=read(Math.Max(0,Math.Min(mapW-1,sp.X)),Math.Max(0,Math.Min(mapW-1,sp.Y))).default_height_layer;
+            for(int sx=sp.X-1;sx<=sp.X+spSpan;sx++) {
+                for(int sy=sp.Y-1;sy<=sp.Y+spSpan;sy++) {
+                    if(sx>=sp.X && sx<sp.X+spSpan && sy>=sp.Y && sy<sp.Y+spSpan)continue;
+                    if(sx<minX || sx>maxX || sy<minY || sy>maxY)continue;
+                    var t=read(sx,sy);
+                    if(!tileWalkable(t) || Math.Abs(t.default_height_layer-baseH)>16)continue;
+                    int k=sx*mapW+sy;
+                    if(!prev.ContainsKey(k)) { prev[k]=-1; distMap[k]=0; q.Enqueue(k); }
+                }
+            }
+        }
+        int[] dx4={1,-1,0,0}, dy4={0,0,1,-1};
+        const int MaxHaulBfsVisited=35000;
+        while(q.Count>0 && prev.Count<MaxHaulBfsVisited) {
+            int cur=q.Dequeue();
+            int cx=cur/mapW, cy=cur%mapW;
+            int cd=distMap[cur];
+            int ch=read(cx,cy).default_height_layer;
+            for(int dir=0;dir<4;dir++) {
+                int nx=cx+dx4[dir], ny=cy+dy4[dir];
+                if(nx<minX || nx>maxX || ny<minY || ny>maxY)continue;
+                int nk=nx*mapW+ny;
+                if(prev.ContainsKey(nk))continue;
+                var nt=read(nx,ny);
+                if(!tileWalkable(nt) || Math.Abs(nt.default_height_layer-ch)>16)continue;
+                prev[nk]=cur;
+                distMap[nk]=cd+1;
+                q.Enqueue(nk);
+            }
+        }
+        for(int i=0;i<producers.Count;i++) {
+            var p=producers[i];
+            int pSpan=MineralBuildingSpan(p.Type);
+            int bestKey=-1, bestSteps=int.MaxValue;
+            for(int px=p.X-1;px<=p.X+pSpan;px++) {
+                for(int py=p.Y-1;py<=p.Y+pSpan;py++) {
+                    if(px>=p.X && px<p.X+pSpan && py>=p.Y && py<p.Y+pSpan)continue;
+                    if(px<minX || px>maxX || py<minY || py>maxY)continue;
+                    int k=px*mapW+py;
+                    int steps;
+                    if(distMap.TryGetValue(k,out steps) && (steps<bestSteps || (steps==bestSteps && k<bestKey))) {
+                        bestSteps=steps; bestKey=k;
+                    }
+                }
+            }
+            for(int trace=bestKey;trace>=0;) {
+                MarkHaulCorridorBand(corridor,trace/mapW,trace%mapW,1);
+                int next;
+                trace=prev.TryGetValue(trace,out next) ? next : -1;
+            }
+        }
+        return corridor;
+    }
     private bool TryLayerServiceExteriorFallback(Plan plan,TeamEnclosure region,List<Building> own,List<Building> buildings,
         List<TeamEnclosure.CapacitySite> promises,HashSet<int> stockpileReserve,Func<int,int,bool> baseReserved,
         Func<int,int,bool> candidateAllowed,Func<int,int,int> externalCooldownUntil,ref int x,ref int y,int settlementClock=-1) {
@@ -914,11 +1124,15 @@ public sealed unsafe partial class Captain {
         // (StoneBarracks 87, MercenaryPost 86, BedouinStockade 79) on narrow Tier-2 bands and rocky shelves:
         // verifies DE 2.8.2 true 10x10 [cx-2..cx+7, cy-2..cy+7] native footprint (rocks/shrubs/trees/
         // elevation<=200/organism/slope), clearance from planned curtain sites, gate outlets, stair pads,
+        // active quarry/ox-tether/iron-mine -> stockpile haul lanes (3-tile-wide straight + BFS corridor),
         // Stockpile #2, minerals/roads/moat, and native enemy-proximity rules (15t/20t).
+        bool isBarracks=IsFourQuadBarracks(plan.Type);
         var barracksWallClearance=CollectPlannedCurtainClearanceTiles();
+        var mineralHaulCorridors=isBarracks ? CollectMineralHaulCorridorTiles(own,buildings,cachedRead) : null;
         Func<int,int,bool> barracksTileBlocked=(px,py)=>
             barracksWallClearance.Contains(px*width+py) ||
             plannedGateOutlets.Contains(px*width+py) ||
+            (mineralHaulCorridors!=null && mineralHaulCorridors.Contains(px*width+py)) ||
             shared!=null && shared.IsDividerExclusion(px,py) ||
             previousPerimeters!=null && previousPerimeters.Any(p=>p.IsDividerExclusion(px,py)) ||
             FrontierMineralReserved(plan.Type,px,py) ||
@@ -1011,7 +1225,6 @@ public sealed unsafe partial class Captain {
             return false;
         };
         int[] chosenOut=new int[2];
-        bool isBarracks=IsFourQuadBarracks(plan.Type);
         int bMinOff=CastleServicePolicy.StoneBarracksMinOffset,bMaxOff=CastleServicePolicy.StoneBarracksMaxOffset;
         if(isBarracks)FourQuadBarracksBounds(plan.Type,out bMinOff,out bMaxOff);
         // Priority 1: protected Tier 2 interior (outside the exhausted InnerLayer).

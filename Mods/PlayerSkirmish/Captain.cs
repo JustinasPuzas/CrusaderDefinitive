@@ -450,7 +450,7 @@ public sealed unsafe partial class Captain
         if(recordMatch && tick%100==0)RecordProductionGoals(tick,buildPlans);
         ObserveLayerServiceAttempts(tick,buildings,hud);
         ReconcileLayerSites(tick,buildings);
-        FinalizePerimeterEnclosure(tick,buildings);
+        FinalizePerimeterEnclosure(tick,buildings,hud);
         RecordCastleLayers(tick,buildings);
         bool peaceBoomP0=IsPeaceEcoBoom(hud);
         bool peaceFortifyP1=IsPeacePreBellFortify(hud);

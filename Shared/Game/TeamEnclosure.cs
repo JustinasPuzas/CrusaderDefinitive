@@ -65,9 +65,18 @@ namespace Crusader.Game
         private HashSet<int> flushMoatBelt;
         private HashSet<int> dividerExclusion;
         private HashSet<int> innerFarmReserve;
+        private HashSet<int> alliedOwners;
         public HashSet<int> InnerFarmReserve
         {
             get { return innerFarmReserve ?? (innerFarmReserve = new HashSet<int>()); }
+        }
+        public void SetAlliedOwners(IEnumerable<int> owners)
+        {
+            if (owners == null) { alliedOwners = null; return; }
+            var set = new HashSet<int>();
+            foreach (int owner in owners)
+                if (owner >= 1 && owner <= 8) set.Add(owner);
+            alliedOwners = set.Count > 0 ? set : null;
         }
         private Bounds boundary;
         private byte[] interiorDist;
@@ -734,7 +743,7 @@ namespace Crusader.Game
         {
             if(mapper!=110 && mapper!=113 && mapper!=RoundTowerMapper)return false;
             int lo,hi; ProjectingTowerFootprintBounds(mapper,out lo,out hi);
-            var survey=buildings!=null && read!=null ? new Survey(read,buildings,Keeps) : null;
+            var survey=buildings!=null && read!=null ? new Survey(read,buildings,Keeps,alliedOwners) : null;
             for(int dx=lo;dx<=hi;dx++)for(int dy=lo;dy<=hi;dy++) {
                 int tx=cx+dx, ty=cy+dy;
                 if(!IsContourTile(tx,ty))continue;
@@ -803,7 +812,7 @@ namespace Crusader.Game
         }
         private bool SitesClosed(IEnumerable<Site> targetSites,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read)
         {
-            var survey=new Survey(read,buildings,Keeps);
+            var survey=new Survey(read,buildings,Keeps,alliedOwners);
             bool sawGate=false;
             foreach(var site in targetSites) {
                 if(site.Mapper==25) {
@@ -911,9 +920,12 @@ namespace Crusader.Game
             internal readonly Dictionary<int,Building> Forts;
             internal readonly HashSet<int> Owners;
             private readonly List<Bounds> farmFootprints;
-            internal Survey(Func<int,int,E.LogicDebugInfo> read,IList<Building> buildings,List<Building> keeps)
+            internal Survey(Func<int,int,E.LogicDebugInfo> read,IList<Building> buildings,List<Building> keeps,IEnumerable<int> extraFriendlyOwners=null)
             {
                 this.read=read; Owners=new HashSet<int>(keeps.Select(b=>b.Owner));
+                if(extraFriendlyOwners!=null)
+                    foreach(int owner in extraFriendlyOwners)
+                        if(owner>=1 && owner<=8) Owners.Add(owner);
                 Forts=new Dictionary<int,Building>();
                 foreach(var b in buildings) {
                     if(Owners.Contains(b.Owner) && (Gate(b.Type)||Tower(b.Type)))
@@ -1796,7 +1808,7 @@ namespace Crusader.Game
         {
             if(InsideOwnGateFootprint(x,y))return false;
             int dx=x==boundary.L?-1:x==boundary.R?1:0,dy=y==boundary.T?-1:y==boundary.B?1:0;
-            var survey=new Survey(read,buildings,Keeps);
+            var survey=new Survey(read,buildings,Keeps,alliedOwners);
             var rings=innerRings==null ? new List<TeamEnclosure>() : innerRings.Where(r=>r!=null).ToList();
             var innerGates=new List<InnerGateCorridor>();
             foreach(var ring in rings)innerGates.AddRange(ring.CollectInnerGates());

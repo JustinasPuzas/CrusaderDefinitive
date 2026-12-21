@@ -846,6 +846,7 @@ public sealed partial class TeamEnclosure {
         info.VerifiedRoofsP1=towerCount;
         plan.Ring1Info=info;
         plan.PlanStage=1;
+        if(alliedKeeps!=null) plan.SetAlliedOwners(alliedKeeps.Where(k=>k!=null).Select(k=>k.Owner));
         // Phase 4 (Owner Decision 5A): Adaptive Lush-Map Protection (>= 35% oasis reserves 240 fertile farm tiles
         // disjoint from R1 interior, pads, walls, stairs, gate aprons, minerals, and moats).
         plan.IsLushMap=SurveyLushEstate(keeps,survey.Tile,95,2);
@@ -1647,7 +1648,7 @@ public sealed partial class TeamEnclosure {
         reason="protected facilities have observed adjacent walking routes";return true;
     }
     private bool PhysicalContour(IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read) {
-        var survey=new Survey(read,buildings,Keeps);
+        var survey=new Survey(read,buildings,Keeps,alliedOwners);
         int seedCount=HasDivider ? Keeps.Count : Math.Min(1,Keeps.Count);
         for(int ki=0;ki<seedCount;ki++) {
             var visited=new HashSet<int>();var q=new Queue<int>();
