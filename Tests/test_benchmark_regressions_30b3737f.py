@@ -71,7 +71,7 @@ class BenchmarkRegressions30b3737fTest(unittest.TestCase):
         self.assertIn("OutpostFoodFloor = 40", phase5_src)
         self.assertIn("OutpostStoneReserveMargin = 25", phase5_src)
         self.assertIn("gold>=900, food>=40, stone>=bill+25", outpost_src)
-        self.assertIn("hud->gold<500 || hud->total_food<30", outpost_src)
+        self.assertIn("hud->gold<300 || hud->total_food<25", outpost_src)
 
 
 if __name__ == "__main__":

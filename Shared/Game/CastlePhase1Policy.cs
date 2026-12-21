@@ -355,6 +355,12 @@ namespace Crusader.Game
                         sector.State = ClearanceState.Clear;
                         sector.StateEnteredTick = tick;
                         sector.VerifyUntilTick = 0;
+                        if (sector.DynamicExtra > 0)
+                        {
+                            sector.TriggerRadius = Math.Max(0, sector.TriggerRadius - sector.DynamicExtra);
+                            sector.ClearRadius = sector.TriggerRadius + ClearanceHysteresisExtra;
+                            sector.DynamicExtra = 0;
+                        }
                     }
                     break;
             }

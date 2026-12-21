@@ -384,10 +384,13 @@ public sealed unsafe partial class Captain
 
         // Determine if Tier B outpost is unaffordable/unbuilt/ConstrainedFallback -> Tier A activates!
         bool ring1Sealed=IsRing1SealedForOutpost(sites,read);
+        bool ring2Sealed=IsRing2SealedForOutpost(sites,read);
+        int effectiveThreat=Math.Max(threatCount,frontierThreat);
         int estimatedOutpostBill=resourceOutpostLastBill>0 ? resourceOutpostLastBill : 158;
         bool tierBAffordable=hud!=null && TeamEnclosure.CanAffordTierBOutpost(
             ring1Sealed,hud->gold,hud->total_food,hud->resources[GoodStone],estimatedOutpostBill,
-            !IsRemoteClusterContestedByClearance(tick,primaryCluster,anchorX,anchorY,foes,false));
+            !IsRemoteClusterContestedByClearance(tick,primaryCluster,anchorX,anchorY,foes,false),
+            ring2Sealed,effectiveThreat);
         bool needTierA=resourceOutpostFallback || resourcePerimeter==null && !tierBAffordable ||
             resourcePerimeter!=null; // Keep Tier A covering until Tier B finishes building & manning
 

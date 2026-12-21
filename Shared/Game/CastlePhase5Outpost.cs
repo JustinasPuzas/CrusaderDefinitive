@@ -390,6 +390,10 @@ namespace Crusader.Game
         public const int OutpostGoldFloor = 900;
         public const int OutpostFoodFloor = 40;
         public const int OutpostStoneReserveMargin = 25;
+        public const int OutpostPostRing2GoldFloor = 500;
+        public const int OutpostPostRing2FoodFloor = 35;
+        public const int OutpostPostRing2StoneReserveMargin = 15;
+        public const int OutpostPostRing2MaxThreatCount = 4;
         public const int OutpostMinClusterDist = 28;
         public const int OutpostMaxClusterDist = 115;
 
@@ -436,12 +440,17 @@ namespace Crusader.Game
             return HalfStoneCost(wallCount) + fixedStone;
         }
 
-        public static bool CanAffordTierBOutpost(bool ring1Sealed, int gold, int food, int stone, int stoneBill, bool clusterCleared)
+        public static bool CanAffordTierBOutpost(bool ring1Sealed, int gold, int food, int stone, int stoneBill,
+            bool clusterCleared, bool ring2Sealed = false, int threatCount = 0)
         {
-            return ring1Sealed && clusterCleared &&
-                gold >= OutpostGoldFloor &&
-                food >= OutpostFoodFloor &&
-                stone >= stoneBill + OutpostStoneReserveMargin;
+            if (!ring1Sealed || !clusterCleared) return false;
+            bool postRing2Relaxed = ring2Sealed && threatCount < OutpostPostRing2MaxThreatCount;
+            int goldFloor = postRing2Relaxed ? OutpostPostRing2GoldFloor : OutpostGoldFloor;
+            int foodFloor = postRing2Relaxed ? OutpostPostRing2FoodFloor : OutpostFoodFloor;
+            int stoneMargin = postRing2Relaxed ? OutpostPostRing2StoneReserveMargin : OutpostStoneReserveMargin;
+            return gold >= goldFloor &&
+                food >= foodFloor &&
+                stone >= stoneBill + stoneMargin;
         }
 
         // Phase 5 Tier B Fortified Resource Outpost Blueprint:

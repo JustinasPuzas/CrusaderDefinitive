@@ -10,8 +10,8 @@ public sealed unsafe partial class Captain
     private sealed class Site
     {
         public int X,Y,EndX,EndY,Mapper,Tries,Next;
-        public int LastAttempt=-1;
-        public bool Confirmed,TowerAccess,KeepPost,DividerSite;
+        public int LastAttempt=-1,LastProblemReportAttempt=-1;
+        public bool Confirmed,TowerAccess,KeepPost,DividerSite,LastAttemptInPeace;
     }
     private const int TowerPlacementInFlightWindow=80;
     private List<Site> curtain;
@@ -376,7 +376,12 @@ public sealed unsafe partial class Captain
         Site other=incomingBetter ? current : incoming;
         winner.Confirmed=winner.Confirmed || other.Confirmed;
         if(other.Tries>winner.Tries)winner.Tries=other.Tries;
-        if(other.LastAttempt>winner.LastAttempt)winner.LastAttempt=other.LastAttempt;
+        if(other.LastAttempt>winner.LastAttempt) {
+            winner.LastAttempt=other.LastAttempt;
+            winner.LastAttemptInPeace=other.LastAttemptInPeace;
+        }
+        if(other.LastProblemReportAttempt>winner.LastProblemReportAttempt)
+            winner.LastProblemReportAttempt=other.LastProblemReportAttempt;
         if(other.Next>winner.Next)winner.Next=other.Next;
         winner.TowerAccess=winner.TowerAccess || other.TowerAccess;
         winner.KeepPost=winner.KeepPost || other.KeepPost;
@@ -1623,7 +1628,11 @@ public sealed unsafe partial class Captain
                     continue;
                 }
                 if(frontierName!=null && !peaceActive && site.Tries>=2 &&
+                    site.LastAttempt>=0 && !site.LastAttemptInPeace &&
+                    site.LastProblemReportAttempt!=site.LastAttempt &&
+                    tick-site.LastAttempt<=600 &&
                     HasEnemyNearBuildProblemBand(site.X,site.Y,site.Mapper,clearanceFoes)) {
+                    site.LastProblemReportAttempt=site.LastAttempt;
                     ReportBuildSiteProblemBuild(tick,site.X,site.Y,site.Mapper,0);
                     site.Next=0;
                     enemyPausedBreach=true;
@@ -1730,6 +1739,7 @@ public sealed unsafe partial class Captain
                     Log(tick,"Castle breach repair: "+(IsStoneGateMapper(mapper) ? "replacing destroyed gatehouse" : "re-sealing breached wall")+" at "+site.X+","+site.Y+".");
                 site.Tries++;
                 site.LastAttempt=tick;
+                site.LastAttemptInPeace=peaceActive;
                 site.Next=tick+(observedRepair ? (site.Tries<3 ? 240 : 1200) :
                     mapper==StairMapper && site.Tries>=3 ? 60 :
                     wall && !site.TowerAccess && shared!=null && site.Tries>=4 && site.Tries%2==0 ? 120 :
