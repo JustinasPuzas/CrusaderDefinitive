@@ -187,6 +187,14 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
 
         # 1. Default weights across all 5 specialties x 8 focuses (40 cases)
         def_w = tune.default_weights()
+        def_sha_res = _run_proc([str(self._EXE), str(self._MANAGED), "--default-sha"], cwd=self._TEMP.name, timeout=30)
+        def_sha_line = next(
+            (line for line in def_sha_res.stdout.splitlines() if line.startswith("DEFAULT_SHA:")),
+            None,
+        )
+        self.assertIsNotNone(def_sha_line)
+        self.assertEqual(def_sha_line.split("DEFAULT_SHA:", 1)[1].strip(), tune.policy_weights_sha256(def_w))
+
         for s_idx, spec in enumerate(tune.SPECIALTIES):
             for f_idx, focus in enumerate(tune.FOCUSES):
                 cases.append({
@@ -222,38 +230,46 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
                     "sapperCount": f_idx * 3,
                     "demolisherCount": f_idx % 4,
                     "assassinCount": s_idx % 4,
+                    "towerGarrisonSlots": (s_idx + f_idx) % 5 * 6,
+                    "baseReserve": 160 + (f_idx % 3) * 60,
+                    "needSiegeReserve": (s_idx + f_idx) % 2 == 0,
                     "weights": def_w,
                 })
 
-        # 2. All-zero weights & crafted exact-tie cases across action subsets (25 cases)
+        # 2. All-zero weights, legacy 52-float padded vectors, and crafted exact-tie cases (35 cases)
         zeros = [0.0] * tune.WEIGHT_COUNT
-        for idx in range(25):
-            w = list(zeros)
-            if idx % 3 == 1:
-                # Craft exact tie between Horse (5), Sword (6), and CamelLancer (7) with zero curve/global scales
-                w[5] = 1.25
-                w[6] = 1.25
-                w[7] = 1.25
-            elif idx % 3 == 2:
-                # Craft exact tie between BedouinSkirmisher (8), Sapper (9), Assassin (11)
-                w[8] = -0.5
-                w[9] = -0.5
-                w[11] = -0.5
+        for idx in range(35):
+            if idx >= 25:
+                # Legacy 52-float weights (verify bit-identical padding across C# and Python)
+                w = [round(math.sin((idx + 1) * (j + 1) * 0.23) * 1.5, 4) for j in range(tune.LEGACY_WEIGHT_COUNT)]
+            else:
+                w = list(zeros)
+                if idx % 3 == 1:
+                    # Craft exact tie between Horse (5), Sword (6), and CamelLancer (7) with zero curve/global scales
+                    w[5] = 1.25
+                    w[6] = 1.25
+                    w[7] = 1.25
+                elif idx % 3 == 2:
+                    # Craft exact tie between BedouinSkirmisher (8), Sapper (9), Assassin (11)
+                    w[8] = -0.5
+                    w[9] = -0.5
+                    w[11] = -0.5
+                w = tune.canonicalize_weights(w)
             cases.append({
                 "funds": 150 if idx % 4 != 0 else 0,
                 "totalGold": 300 if idx % 4 != 0 else 0,
-                "food": 50,
+                "food": 15 if idx % 5 == 0 else 50,
                 "stockedCrossbowPairs": 3,
                 "stockedBows": 2,
                 "fighters": 30 if idx % 5 != 0 else 0,
                 "guard": 14 if idx % 6 != 0 else 0,
                 "shooters": 16 if idx % 2 == 0 else 8,
-                "melee": 8,
+                "melee": 8 if idx % 3 == 0 else 3,
                 "horses": 4,
                 "camelLancers": 2,
                 "activeHomeThreat": 0 if idx % 3 == 0 else 7,
                 "enemyCount": 20 if idx % 7 != 0 else 0,
-                "heavyEnemies": 6,
+                "heavyEnemies": 8 if idx % 2 == 0 else 5,
                 "rangedEnemies": 8,
                 "enemySiegeEngines": 1,
                 "enemyForts": 3,
@@ -272,16 +288,26 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
                 "sapperCount": 42 if idx == 10 else 2,
                 "demolisherCount": 12 if idx == 11 else 1,
                 "assassinCount": 12 if idx == 12 else 0,
-                "weights": tune.canonicalize_weights(w),
+                "towerGarrisonSlots": [0, 3, 6, 12, 18, 30][idx % 6],
+                "baseReserve": [35, 160, 225, 300, 320][idx % 5],
+                "needSiegeReserve": idx % 2 == 1,
+                "weights": w,
             })
 
-        # 3. 200 randomized stress cases (including tiny values, negatives, extremes, boundary masks)
-        for _ in range(200):
+        # 3. 210 randomized stress cases (including w[52..55] extremes, tiny values, negatives, boundary masks)
+        for idx in range(210):
             raw_w = [
                 0.0 if rng.random() < 0.08
                 else (rng.choice([-1e-5, 1e-5, -5.0, 5.0]) if rng.random() < 0.08 else rng.uniform(-3.5, 3.5))
                 for _ in range(tune.WEIGHT_COUNT)
             ]
+            if idx < 10:
+                # Sweep boundary values specifically across w[52..55]
+                sweep_vals = [-5.0, -2.0, -0.5, 0.0, 0.5, 2.0, 5.0, -1.25, 1.25, 3.5]
+                raw_w[52] = sweep_vals[idx]
+                raw_w[53] = sweep_vals[9 - idx]
+                raw_w[54] = sweep_vals[(idx * 3) % 10]
+                raw_w[55] = sweep_vals[(idx * 7) % 10]
             w = tune.canonicalize_weights(raw_w)
             funds = rng.choice([0, 10, 12, 20, 25, 40, 50, 60, 75, 80, 120, 250, 600])
             fighters = rng.choice([0, 1, 12, 35, 80, 140])
@@ -289,7 +315,7 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
             cases.append({
                 "funds": funds,
                 "totalGold": funds + rng.choice([0, 35, 200]),
-                "food": rng.choice([0, 10, 40, 80, 160]),
+                "food": rng.choice([0, 10, 19, 20, 40, 80, 160]),
                 "stockedCrossbowPairs": rng.randint(0, 12),
                 "stockedBows": rng.randint(0, 12),
                 "fighters": fighters,
@@ -300,7 +326,7 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
                 "camelLancers": rng.randint(0, 20),
                 "activeHomeThreat": rng.choice([0, 4, 5, 12, 25]),
                 "enemyCount": enemy_count,
-                "heavyEnemies": rng.randint(0, max(1, enemy_count)),
+                "heavyEnemies": rng.choice([0, 5, 6, 8, 12, rng.randint(0, max(1, enemy_count))]),
                 "rangedEnemies": rng.randint(0, max(1, enemy_count)),
                 "enemySiegeEngines": rng.randint(0, 6),
                 "enemyForts": rng.randint(0, 10),
@@ -319,9 +345,13 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
                 "sapperCount": rng.choice([0, 10, 41, 42]),
                 "demolisherCount": rng.choice([0, 5, 11, 12]),
                 "assassinCount": rng.choice([0, 4, 11, 12]),
+                "towerGarrisonSlots": rng.choice([0, 3, 6, 12, 18, 30]),
+                "baseReserve": rng.choice([35, 75, 120, 160, 225, 300, 320]),
+                "needSiegeReserve": rng.choice([True, False]),
                 "weights": w,
             })
 
+        self.assertGreaterEqual(len(cases), 265)
         in_path = Path(self._TEMP.name) / "parity_cases.json"
         in_path.write_text(json.dumps(cases), encoding="utf-8")
         res = _run_proc(
@@ -361,6 +391,7 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
                 assassin_opening=case["assassinOpening"],
                 peace_active=case["peaceActive"],
                 tick=case["tick"],
+                tower_garrison_slots=case["towerGarrisonSlots"],
             )
             py_mask = tune.build_legal_mask(
                 funds=case["funds"],
@@ -384,10 +415,28 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
             py_scores = tune.score_all(py_feat, case["specialty"], case["focus"], py_mask, case["weights"])
             py_selected = tune.select_action(py_feat, case["specialty"], case["focus"], py_mask, case["weights"])
             py_sha = tune.policy_weights_sha256(case["weights"])
+            py_res_scale = tune.compute_reserve_scale(case["weights"])
+            py_siege_bias = tune.compute_siege_reserve_bias(case["weights"])
+            py_mod_reserve = tune.modulate_reserve(
+                case["baseReserve"], case["needSiegeReserve"], case["food"], case["weights"]
+            )
 
             self.assertEqual(cs_row["weightsSha256"], py_sha, f"case {idx}: SHA-256 mismatch")
             self.assertEqual(cs_row["legalMask"], py_mask, f"case {idx}: legalMask mismatch")
             self.assertEqual(cs_row["selected"], py_selected, f"case {idx}: selected action mismatch")
+            self.assertLess(abs(float(cs_row["reserveScale"]) - py_res_scale), 1e-12, f"case {idx}: reserveScale mismatch")
+            self.assertLess(abs(float(cs_row["siegeReserveBias"]) - py_siege_bias), 1e-12, f"case {idx}: siegeReserveBias mismatch")
+            self.assertEqual(cs_row["modulatedReserve"], py_mod_reserve, f"case {idx}: modulatedReserve mismatch")
+            self.assertEqual(len(cs_row["features"]), tune.FEATURE_COUNT)
+            py_feat_vec = [
+                py_feat.funds_level, py_feat.food_security, py_feat.stocked_ranged, py_feat.treasury_tight,
+                py_feat.guard_deficit, py_feat.army_size, py_feat.ranged_share, py_feat.melee_share, py_feat.mobile_share,
+                py_feat.home_threat, py_feat.enemy_heavy_share, py_feat.enemy_ranged_share, py_feat.enemy_fort_pressure,
+                py_feat.posture_aggression, py_feat.siege_opportunity, py_feat.match_tempo,
+                py_feat.tower_garrison_deficit, py_feat.heavy_screen_deficit,
+            ]
+            for fk in range(tune.FEATURE_COUNT):
+                self.assertLess(abs(float(cs_row["features"][fk]) - py_feat_vec[fk]), 1e-12, f"case {idx} feat {fk}")
 
             for a in range(tune.ACTION_COUNT):
                 cs_s = cs_row["scores"][a]
@@ -409,7 +458,7 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
             self.skipTest("Crusader DE assemblies or csc.exe unavailable")
         rng = random.Random(7777)
         weights = tune.canonicalize_weights([
-            0.0 if i == 0 else (-1e-5 if i == 1 else (5.0 if i == 51 else rng.uniform(-4.0, 4.0)))
+            0.0 if i == 0 else (-1e-5 if i == 1 else (5.0 if i == 55 else (-2.5 if i == 52 else rng.uniform(-4.0, 4.0))))
             for i in range(tune.WEIGHT_COUNT)
         ])
         expected_sha = tune.policy_weights_sha256(weights)
@@ -445,8 +494,8 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
                 "            throw new Exception(\"Embedded SHA mismatch: \" + sha + \" vs \" + FrontierRecruitPolicy.ExportedCandidateSha256);\n"
                 "        FrontierRecruitFeatures f;\n"
                 "        FrontierRecruitPolicy.ExtractFeatures(\n"
-                "            240, 65, 3, 2, 32, 14, 18, 8, 4, 2, 2, 24, 9, 8, 1, 3,\n"
-                "            0.75, FrontierRecruitFocus.Mobile, false, false, 24000, out f);\n"
+                "            240, 65, 3, 2, 32, 14, 10, 6, 4, 2, 2, 24, 9, 8, 1, 3,\n"
+                "            0.75, FrontierRecruitFocus.Mobile, false, false, 24000, 18, out f);\n"
                 "        uint mask = (1u << FrontierRecruitPolicy.ActionCount) - 1u;\n"
                 "        FrontierRecruitAction act = FrontierRecruitPolicy.SelectAction(\n"
                 "            ref f, FrontierLords.Specialty.Cavalry, FrontierRecruitFocus.Mobile, mask,\n"
@@ -454,7 +503,9 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
                 "        double score = FrontierRecruitPolicy.ScoreAction(\n"
                 "            (int)act, ref f, FrontierLords.Specialty.Cavalry, FrontierRecruitFocus.Mobile,\n"
                 "            FrontierRecruitPolicy.ExportedCandidate);\n"
-                "        Console.WriteLine(sha + \"|\" + ((int)act) + \"|\" + score.ToString(\"R\", System.Globalization.CultureInfo.InvariantCulture));\n"
+                "        double rScale = FrontierRecruitPolicy.ComputeReserveScale(FrontierRecruitPolicy.ExportedCandidate);\n"
+                "        double sBias = FrontierRecruitPolicy.ComputeSiegeReserveBias(FrontierRecruitPolicy.ExportedCandidate);\n"
+                "        Console.WriteLine(sha + \"|\" + ((int)act) + \"|\" + score.ToString(\"R\", System.Globalization.CultureInfo.InvariantCulture) + \"|\" + rScale.ToString(\"R\", System.Globalization.CultureInfo.InvariantCulture) + \"|\" + sBias.ToString(\"R\", System.Globalization.CultureInfo.InvariantCulture));\n"
                 "        return 0;\n"
                 "    }\n"
                 "}\n",
@@ -474,21 +525,24 @@ class FrontierRecruitPolicyCSharpTests(unittest.TestCase):
                 str(driver_cs),
             ])
             out = _run_proc([str(exe), str(data / "Managed")], cwd=folder, timeout=20).stdout.strip()
-            cs_sha, cs_act_s, cs_score_s = out.split("|")
+            cs_sha, cs_act_s, cs_score_s, cs_rscale_s, cs_sbias_s = out.split("|")
             self.assertEqual(cs_sha, expected_sha)
 
             py_f = tune.extract_features(
                 funds=240, food=65, stocked_crossbow_pairs=3, stocked_bows=2,
-                fighters=32, guard=14, shooters=18, melee=8, horses=4, camel_lancers=2,
+                fighters=32, guard=14, shooters=10, melee=6, horses=4, camel_lancers=2,
                 active_home_threat=2, enemy_count=24, heavy_enemies=9, ranged_enemies=8,
                 enemy_siege_engines=1, enemy_forts=3, posture_aggression=0.75,
                 focus="mobile", assassin_opening=False, peace_active=False, tick=24000,
+                tower_garrison_slots=18,
             )
             mask = (1 << tune.ACTION_COUNT) - 1
             py_act = tune.select_action(py_f, "Cavalry", "mobile", mask, weights)
             py_score = tune.score_action(py_act, py_f, "Cavalry", "mobile", weights)
             self.assertEqual(int(cs_act_s), py_act)
             self.assertLess(abs(float(cs_score_s) - py_score), 1e-12)
+            self.assertLess(abs(float(cs_rscale_s) - tune.compute_reserve_scale(weights)), 1e-12)
+            self.assertLess(abs(float(cs_sbias_s) - tune.compute_siege_reserve_bias(weights)), 1e-12)
 
 
 class TuneRecruitPolicyDriverTests(unittest.TestCase):
@@ -624,7 +678,7 @@ class TuneRecruitPolicyDriverTests(unittest.TestCase):
             self.assertTrue(cs_path.is_file())
             cs_text = cs_path.read_text(encoding="utf-8")
             self.assertIn(summary["best_candidate"]["weights_sha256"], cs_text)
-            self.assertIn("public static readonly float[] CandidateWeights = new float[52]", cs_text)
+            self.assertIn("public static readonly float[] CandidateWeights = new float[56]", cs_text)
 
     def test_driver_checkpoint_resume_matches_uninterrupted_run_exactly(self):
         train, unseen = _make_saves()
@@ -792,8 +846,50 @@ class TuneRecruitPolicyDriverTests(unittest.TestCase):
             ])
             self.assertIn(tune.policy_weights_sha256(weights), exp_res.stdout)
             cs_text = out_cs.read_text(encoding="utf-8")
-            self.assertIn("public static readonly float[] PilotWeights = new float[52]", cs_text)
+            self.assertIn("public static readonly float[] PilotWeights = new float[56]", cs_text)
             self.assertIn(tune.policy_weights_sha256(weights), cs_text)
+
+            # Warm-start from legacy 52-float summary.json pads w[52..55] to 0.0f and seeds CMA-ES mean cleanly
+            legacy52 = [round(math.cos(i * 0.19) * 0.8, 4) for i in range(tune.LEGACY_WEIGHT_COUNT)]
+            warm_summary = root / "legacy_d7361db0e8_summary.json"
+            warm_summary.write_text(
+                json.dumps({"best_candidate": {"weights": legacy52}}),
+                encoding="utf-8",
+            )
+            expected_padded = tune.canonicalize_weights(legacy52)
+            self.assertEqual(len(expected_padded), tune.WEIGHT_COUNT)
+            self.assertEqual(expected_padded[52:], [0.0, 0.0, 0.0, 0.0])
+
+            plan_ws = _run_proc([
+                sys.executable, "-B",
+                str(ROOT / "Tools/FrontierSnapshots/tune_recruit_policy.py"),
+                "plan", "--config", str(cfg_path), "--warm-start", str(warm_summary),
+            ])
+            ws_plan = json.loads(plan_ws.stdout)
+            self.assertEqual(ws_plan["weight_count"], 56)
+            self.assertEqual(ws_plan["initial_weights_sha256"], tune.policy_weights_sha256(expected_padded))
+
+            loaded_cfg = tune.load_config(cfg_path, warm_start=warm_summary)
+            self.assertEqual(list(loaded_cfg.initial_weights), expected_padded)
+
+            # Warm-start from 56-float raw JSON list also works
+            warm56_path = root / "warm56.json"
+            warm56 = tune.canonicalize_weights([0.1 * ((i % 7) - 3) for i in range(tune.WEIGHT_COUNT)])
+            warm56_path.write_text(json.dumps(warm56), encoding="utf-8")
+            loaded_cfg56 = tune.load_config(cfg_path, warm_start=warm56_path)
+            self.assertEqual(list(loaded_cfg56.initial_weights), warm56)
+
+            # Export also accepts legacy 52-float summary.json and emits 56-float table
+            out_legacy_cs = root / "ExportedLegacy.cs"
+            _run_proc([
+                sys.executable, "-B",
+                str(ROOT / "Tools/FrontierSnapshots/tune_recruit_policy.py"),
+                "export", "--input", str(warm_summary), "--out", str(out_legacy_cs),
+                "--field-name", "LegacyWarmWeights",
+            ])
+            legacy_cs_text = out_legacy_cs.read_text(encoding="utf-8")
+            self.assertIn("public static readonly float[] LegacyWarmWeights = new float[56]", legacy_cs_text)
+            self.assertIn(tune.policy_weights_sha256(expected_padded), legacy_cs_text)
 
 
 if __name__ == "__main__":

@@ -116,8 +116,8 @@ internal static unsafe class Snapshot
             throw new InvalidDataException("Invalid snapshot request.");
         if (!resume && job.policyWeights != null)
             throw new InvalidDataException("policyWeights is only supported in resume mode.");
-        if (resume && job.policyWeights != null && job.policyWeights.Length == 0)
-            throw new InvalidDataException("policyWeights must not be empty.");
+        if (resume && job.policyWeights != null && job.policyWeights.Length != 56 && job.policyWeights.Length != 52)
+            throw new InvalidDataException("policyWeights must contain 56 (or legacy 52) finite weights.");
         string work = Environment.CurrentDirectory, assets = Path.Combine(data, "StreamingAssets");
         var setup = OfflineSimulation.BeginSetup(assets, work, resume);
         var names = Match.Register(setup, work, job.rivals, job.warChest, job.peaceMinutes, job.prebuilt, job.frontier);
