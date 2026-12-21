@@ -1786,7 +1786,7 @@ public sealed unsafe partial class Captain
     }
 
     private bool EstatePlacement(Plan plan, List<Building> own, List<Building> buildings,
-        int x, int y, E.LogicDebugInfo ground, out string why)
+        int x, int y, E.LogicDebugInfo ground, out string why, bool fourQuadFootprintChecked = false)
     {
         why = "outside the keep's estate";
         int distance = SupportDistance(home.X,home.Y,x,y);
@@ -1794,6 +1794,19 @@ public sealed unsafe partial class Captain
         if (FootprintOverlapsInFlightSettlement(plan.Type, x, y)) {
             why = "overlaps in-flight settlement build";
             return false;
+        }
+        if (IsFourQuadBarracks(plan.Type)) {
+            int bMin, bMax;
+            FourQuadBarracksBounds(plan.Type, out bMin, out bMax);
+            if (!WithinKeepEstate(home, buildings, x + bMin, y + bMin) ||
+                !WithinKeepEstate(home, buildings, x + bMax, y + bMin) ||
+                !WithinKeepEstate(home, buildings, x + bMin, y + bMax) ||
+                !WithinKeepEstate(home, buildings, x + bMax, y + bMax))
+                return false;
+            if (!fourQuadFootprintChecked && !FourQuadBarracksFootprintValid(plan.Type, x, y, layerTerrain ?? Terrain, bMin, bMax)) {
+                why = "10x10 recruiting footprint obstructed or sloped";
+                return false;
+            }
         }
 
         why = "no matching local resource";

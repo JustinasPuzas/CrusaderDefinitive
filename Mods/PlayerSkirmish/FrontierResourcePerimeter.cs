@@ -392,7 +392,7 @@ public sealed unsafe partial class Captain
         if(unaffordable) {
             resourceOutpostFallback=false;
             ResourceSurveyResult(tick,postRing2Relaxed
-                ? "waiting for Tier B reserves (gold>=500, food>=35, stone>=bill+15); Tier A patrol covers cluster"
+                ? "waiting for Tier B reserves (gold>=150, food>=35, stone>=bill+15); Tier A patrol covers cluster"
                 : "waiting for Tier B reserves (gold>=900, food>=40, stone>=bill+25); Tier A patrol covers cluster");
             return;
         }
@@ -401,13 +401,28 @@ public sealed unsafe partial class Captain
         ResourceSurveyResult(tick,!eligible ? "no exposed eligible resource cluster" : "no feasible Tier B outpost contour");
     }
 
+    private bool CanRunFrontierResourceOutpost(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings)
+    {
+        if(hud==null || own==null)return false;
+        if(LayerOptionalDefenseFunded(hud,own))return true;
+        if(frontierName!=null && (!own.Any(b=>b.Type==StoneBarracks) || !own.Any(b=>b.Type==Armoury)))return false;
+        if(resourcePerimeter!=null)
+            return hud->gold>=100 && hud->total_food>=25;
+        if(tick<nextResourceSurvey)return false;
+        if(hud->gold>=TeamEnclosure.OutpostGoldFloor && hud->total_food>=TeamEnclosure.OutpostFoodFloor)return true;
+        return Math.Max(threatCount,frontierThreat)<TeamEnclosure.OutpostPostRing2MaxThreatCount &&
+            hud->gold>=TeamEnclosure.OutpostPostRing2GoldFloor &&
+            hud->total_food>=TeamEnclosure.OutpostPostRing2FoodFloor &&
+            IsRing2SealedForOutpost(buildings,resourceTerrain);
+    }
+
     private bool BuildFrontierResourcePerimeter(int tick,E.PlayStateReturnData* hud,List<Building> own,List<Building> buildings,List<Soldier> foes=null)
     {
         if(frontierName==null || home==null || drawing!=null || IsPeaceEcoBoom(hud))return false;
         if(threatCount>=6 || frontierThreat>=4 || castleDefenseStarted!=0) {resourceHomeStable=0;return false;}
         var activeFoes=foes ?? observedAllEnemyUnits ?? observedEnemyTroops;
         SurveyResourcePerimeter(tick,hud,own,buildings,activeFoes);
-        if(resourcePerimeter==null || tick<nextResourceBuild || tick%60!=0 || hud->gold<300 || hud->total_food<25)return false;
+        if(resourcePerimeter==null || tick<nextResourceBuild || tick%60!=0 || hud->gold<100 || hud->total_food<25)return false;
         nextResourceBuild=tick+180;
         bool closed=resourcePerimeter.IsClosed(buildings,resourceTerrain);
         if(closed && !resourceClosed)Log(tick,"Resource perimeter: physical Tier B fortified outpost complete; worker haul roads retained.");

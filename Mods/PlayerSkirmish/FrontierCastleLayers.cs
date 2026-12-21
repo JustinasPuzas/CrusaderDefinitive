@@ -250,7 +250,7 @@ public sealed unsafe partial class Captain {
     }
     private void TrackLayerServiceRequest(int tick,Plan plan,List<Building> buildings,E.PlayStateReturnData* hud,int x,int y) {
         string name=plan.Building.Name;
-        if(frontierName==null || !LayerCore.Contains(name) && !LayerManufacturing(name) && name!="post")return;
+        if(frontierName==null || !LayerCore.Contains(name) && !LayerManufacturing(name) && name!="post" && name!="stockade")return;
         layerServiceAttempts.Add(new LayerServiceAttempt{Name=name,Type=plan.Type,X=x,Y=y,Tick=tick,
             PriorIds=new HashSet<int>(buildings.Select(b=>b.Id)),
             PriorSerials=new HashSet<uint>(buildings.Select(b=>b.Serial))});
@@ -366,9 +366,10 @@ public sealed unsafe partial class Captain {
         return false;
     }
     private bool FundLayerServices(int tick,E.PlayStateReturnData* hud) {
-        if(frontierName==null || InnerLayer==null || IsPeaceEcoBoom(hud) || Count(counts,Market)==0 || Count(counts,StoneBarracks)>0 || tick<nextLayerServiceStone || hud->resources[GoodStone]>=15 || hud->total_food<20)return false;
+        if(frontierName==null || InnerLayer==null || IsPeaceEcoBoom(hud) || Count(counts,Market)==0 || Count(counts,StoneBarracks)>0 || tick<nextLayerServiceStone || hud->resources[GoodStone]>=15 || hud->total_food<20 || WartimeBreadEmergencyCashFloor(hud)>0)return false;
         int quote=hud->trade_buy_costs[GoodStone];
-        if(quote<=0 || hud->gold<300+quote || !TryBuyFrontierGoods(hud,Enums.Goods.STORED_STONE_BLOCKS,300))return false;
+        int availableGold=hud->gold-PendingGoldDebits(hud->game_time);
+        if(quote<=0 || availableGold<300+quote || !TryBuyFrontierGoods(hud,Enums.Goods.STORED_STONE_BLOCKS,300))return false;
         nextLayerServiceStone=tick+300;
         ServiceDiagnostic(tick,"barracks","funding","buy native stone batch for protected first 15-stone service allocation",hud);return true;
     }
@@ -398,10 +399,92 @@ public sealed unsafe partial class Captain {
         }
         return false;
     }
+    private static bool IsFourQuadBarracks(int type) {
+        return type==StoneBarracks || type==MercenaryPost || type==BedouinStockade;
+    }
+    private static void FourQuadBarracksBounds(int type,out int minOff,out int maxOff) {
+        if(type==MercenaryPost) { minOff=CastleServicePolicy.MercenaryPostMinOffset; maxOff=CastleServicePolicy.MercenaryPostMaxOffset; return; }
+        if(type==BedouinStockade) { minOff=CastleServicePolicy.BedouinStockadeMinOffset; maxOff=CastleServicePolicy.BedouinStockadeMaxOffset; return; }
+        minOff=CastleServicePolicy.StoneBarracksMinOffset; maxOff=CastleServicePolicy.StoneBarracksMaxOffset;
+    }
+    private static bool FourQuadBarracksFootprintValid(int type,int x,int y,Func<int,int,E.LogicDebugInfo> read,int minOff,int maxOff) {
+        if(type==MercenaryPost)return CastleServicePolicy.MercenaryPostFootprintValid(x,y,read,minOff,maxOff);
+        if(type==BedouinStockade)return CastleServicePolicy.BedouinStockadeFootprintValid(x,y,read,minOff,maxOff);
+        return CastleServicePolicy.StoneBarracksFootprintValid(x,y,read,minOff,maxOff);
+    }
+    private static bool FourQuadBarracksFootprintValid(int type,int x,int y,Func<int,int,E.LogicDebugInfo> read) {
+        int minOff,maxOff;
+        FourQuadBarracksBounds(type,out minOff,out maxOff);
+        return FourQuadBarracksFootprintValid(type,x,y,read,minOff,maxOff);
+    }
+    private HashSet<int> CollectPlannedCurtainClearanceTiles() {
+        var rings=new List<TeamEnclosure>();
+        if(InnerLayer!=null)rings.Add(InnerLayer);
+        if(shared!=null && !rings.Contains(shared))rings.Add(shared);
+        if(reservedOuter!=null && !rings.Contains(reservedOuter))rings.Add(reservedOuter);
+        if(previousPerimeters!=null) {
+            foreach(var pr in previousPerimeters)
+                if(pr!=null && !rings.Contains(pr))rings.Add(pr);
+        }
+        var clearance=new HashSet<int>();
+        int mapW=GameWorld.NativeWidth;
+        Action<int,int,int> markSite=(sx,sy,mapper)=>{
+            if(mapper==StairMapper)return;
+            int pad=mapper==WallMapper ? 1
+                : (TeamEnclosure.IsLargeGateMapper(mapper) || mapper==SquareTowerMapper || mapper==RoundTowerMapper) ? 3
+                : 2;
+            for(int dx=-pad;dx<=pad;dx++)for(int dy=-pad;dy<=pad;dy++) {
+                int wx=sx+dx,wy=sy+dy;
+                if(GameWorld.ContainsCoordinate(wx,wy))clearance.Add(wx*mapW+wy);
+            }
+        };
+        for(int ri=0;ri<rings.Count;ri++) {
+            var ringSites=rings[ri].Sites;
+            if(ringSites==null)continue;
+            for(int si=0;si<ringSites.Count;si++)
+                markSite(ringSites[si].X,ringSites[si].Y,ringSites[si].Mapper);
+        }
+        if(curtain!=null) {
+            for(int i=0;i<curtain.Count;i++)
+                markSite(curtain[i].X,curtain[i].Y,curtain[i].Mapper);
+        }
+        if(frontierEarlyPost!=null) {
+            for(int i=0;i<frontierEarlyPost.Count;i++)
+                markSite(frontierEarlyPost[i].X,frontierEarlyPost[i].Y,frontierEarlyPost[i].Mapper);
+        }
+        return clearance;
+    }
+    private HashSet<int> CollectPlannedGateOutletTiles() {
+        var outlets=new HashSet<int>();
+        var rings=new List<TeamEnclosure>();
+        if(InnerLayer!=null)rings.Add(InnerLayer);
+        if(shared!=null && !rings.Contains(shared))rings.Add(shared);
+        if(reservedOuter!=null && !rings.Contains(reservedOuter))rings.Add(reservedOuter);
+        if(previousPerimeters!=null) {
+            foreach(var pr in previousPerimeters)
+                if(pr!=null && !rings.Contains(pr))rings.Add(pr);
+        }
+        int mapW=GameWorld.NativeWidth;
+        for(int ri=0;ri<rings.Count;ri++) {
+            var ring=rings[ri];
+            var sites=ring.Sites;
+            if(sites==null)continue;
+            for(int si=0;si<sites.Count;si++) {
+                var gs=sites[si];
+                if(!IsStoneGateMapper(gs.Mapper))continue;
+                for(int dx=-11;dx<=11;dx++)for(int dy=-11;dy<=11;dy++) {
+                    int px=gs.X+dx,py=gs.Y+dy;
+                    if(GameWorld.ContainsCoordinate(px,py) && ring.BlocksGateOutlet(px,py,true))
+                        outlets.Add(px*mapW+py);
+                }
+            }
+        }
+        return outlets;
+    }
     private TeamEnclosure LayerServiceRegion(string name) {
         if(frontierName==null || InnerLayer==null)return null;
         if(LayerCore.Contains(name))return InnerLayer;
-        return LayerManufacturing(name) || name=="post" ? (ringStage>=2?(Ring2Layer ?? shared):InnerLayer) : null;
+        return LayerManufacturing(name) || name=="post" || name=="stockade" ? (ringStage>=2?(Ring2Layer ?? shared):InnerLayer) : null;
     }
     private HashSet<int> StockpileExpansionReserve(List<Building> buildings,TeamEnclosure region,Func<int,int,E.LogicDebugInfo> terrain=null) {
         var read=terrain ?? layerTerrain;
@@ -423,12 +506,10 @@ public sealed unsafe partial class Captain {
         var tiles=reserve ?? StockpileExpansionReserve(buildings,InnerLayer);
         if(tiles.Count==0)return false;
         int minOff,maxOff;
-        if(type==StoneBarracks || type==MercenaryPost) {
-            minOff=type==MercenaryPost ? CastleServicePolicy.MercenaryPostMinOffset : CastleServicePolicy.StoneBarracksMinOffset;
-            maxOff=type==MercenaryPost ? CastleServicePolicy.MercenaryPostMaxOffset : CastleServicePolicy.StoneBarracksMaxOffset;
+        if(IsFourQuadBarracks(type)) {
+            FourQuadBarracksBounds(type,out minOff,out maxOff);
         } else {
-            int r=(type==BedouinStockade ||
-                type==Armoury || type==EngineersGuild || type==Market || type==Mill) ? 3 : 2;
+            int r=(type==Armoury || type==EngineersGuild || type==Market || type==Mill) ? 3 : 2;
             minOff=-r; maxOff=r;
         }
         for(int dx=minOff;dx<=maxOff;dx++)for(int dy=minOff;dy<=maxOff;dy++) {
@@ -467,17 +548,23 @@ public sealed unsafe partial class Captain {
         if(IsFertileFarm(type) || type==Quarry || type==IronMine || type==OxTether || type==Woodcutter)return false;
         // Once Shared Allied Union Ring 2 is adopted, both close allies share one outer enclosure.
         if(shared!=null && shared.IsAlliedUnion)return false;
-        // Never block pads inside our own solo Ring 1 interior (already trimmed away from ally halos).
-        if(InnerLayer!=null && InnerLayer.ContainsInterior(x,y,4))return false;
         int minOff,maxOff;
-        if(type==StoneBarracks || type==MercenaryPost) {
-            minOff=type==MercenaryPost ? CastleServicePolicy.MercenaryPostMinOffset : CastleServicePolicy.StoneBarracksMinOffset;
-            maxOff=type==MercenaryPost ? CastleServicePolicy.MercenaryPostMaxOffset : CastleServicePolicy.StoneBarracksMaxOffset;
+        bool fourQuad=IsFourQuadBarracks(type);
+        if(fourQuad) {
+            FourQuadBarracksBounds(type,out minOff,out maxOff);
         } else {
-            int r=(type==BedouinStockade || type==Armoury || type==EngineersGuild || type==Market || type==Mill) ? 3 : 2;
+            int r=(type==Armoury || type==EngineersGuild || type==Market || type==Mill) ? 3 : 2;
             minOff=-r; maxOff=r;
         }
         int bx0=x+minOff, bx1=x+maxOff, by0=y+minOff, by1=y+maxOff;
+        // Pads strictly inside our own solo Ring 1 interior skip the coarse ally keep-distance halo
+        // (already trimmed away from ally halos), but 10x10 four-quadrant footprints must fit all four
+        // corners inside our solo Ring 1 AND still never clip a close ally's standing walls, gates, or towers.
+        bool insideOwnRing1=InnerLayer!=null && (fourQuad
+            ? (InnerLayer.ContainsInterior(x,y,2) &&
+               InnerLayer.ContainsInterior(bx0,by0,2) && InnerLayer.ContainsInterior(bx1,by0,2) &&
+               InnerLayer.ContainsInterior(bx0,by1,2) && InnerLayer.ContainsInterior(bx1,by1,2))
+            : InnerLayer.ContainsInterior(x,y,4));
         int ownCx=home.X+3, ownCy=home.Y+3;
         int dOwn=SupportDistance(x,y,ownCx,ownCy);
         HashSet<int> closeAllyOwners=null;
@@ -490,28 +577,31 @@ public sealed unsafe partial class Captain {
             if(SupportDistance(home.X,home.Y,ak.X,ak.Y)>TeamEnclosure.AlliedUnionMaxKeepDistance)continue;
             if(closeAllyOwners==null)closeAllyOwners=new HashSet<int>();
             closeAllyOwners.Add(ak.Owner);
-            int akCx=ak.X+3, akCy=ak.Y+3;
-            int dxFp=bx0>akCx ? bx0-akCx : (akCx>bx1 ? akCx-bx1 : 0);
-            int dyFp=by0>akCy ? by0-akCy : (akCy>by1 ? akCy-by1 : 0);
-            int fpAllyDist=Math.Max(dxFp,dyFp);
-            int dAlly=SupportDistance(x,y,akCx,akCy);
-            // Respect a close teammate's solo Ring 1 footprint & contour margin during peace / pre-union
-            // (prevents cross-ally collision such as MP-Two Falls EngineersGuild / Fletcher / Armourer
-            // landing onto the ally's Ring 1 wall contour and blocking Shared Allied Union Ring 2).
-            if(fpAllyDist<=27 && dAlly<=dOwn+4)return true;
+            if(!insideOwnRing1) {
+                int akCx=ak.X+3, akCy=ak.Y+3;
+                int dxFp=bx0>akCx ? bx0-akCx : (akCx>bx1 ? akCx-bx1 : 0);
+                int dyFp=by0>akCy ? by0-akCy : (akCy>by1 ? akCy-by1 : 0);
+                int fpAllyDist=Math.Max(dxFp,dyFp);
+                int dAlly=SupportDistance(x,y,akCx,akCy);
+                // Respect a close teammate's solo Ring 1 footprint & contour margin during peace / pre-union
+                // (prevents cross-ally collision such as MP-Two Falls BedouinStockade / EngineersGuild / Fletcher / Armourer
+                // landing onto the ally's Ring 1 wall contour and blocking Shared Allied Union Ring 2).
+                if(fpAllyDist<=27 && Math.Min(dAlly,fpAllyDist)<=dOwn+4)return true;
+            }
         }
         if(closeAllyOwners==null)return false;
+        int allyPad=insideOwnRing1 ? 1 : 3;
         for(int i=0;i<buildings.Count;i++) {
             var b=buildings[i];
             if(b==null || !closeAllyOwners.Contains(b.Owner))continue;
             if(!TeamEnclosure.Gate(b.Type) && !TeamEnclosure.Tower(b.Type))continue;
             int fortHalf=TeamEnclosure.Gate(b.Type) ? GateStructureHalf(b.Type) : (b.Type==LookoutTower ? 1 : 3);
             int fx0=b.X, fx1=b.X+fortHalf*2, fy0=b.Y, fy1=b.Y+fortHalf*2;
-            if(bx1+3>=fx0 && bx0-3<=fx1 && by1+3>=fy0 && by0-3<=fy1)return true;
+            if(bx1+allyPad>=fx0 && bx0-allyPad<=fx1 && by1+allyPad>=fy0 && by0-allyPad<=fy1)return true;
         }
         if(read!=null) {
-            int x0=Math.Max(0,bx0-3), x1=Math.Min(GameWorld.NativeWidth-1,bx1+3);
-            int y0=Math.Max(0,by0-3), y1=Math.Min(GameWorld.NativeWidth-1,by1+3);
+            int x0=Math.Max(0,bx0-allyPad), x1=Math.Min(GameWorld.NativeWidth-1,bx1+allyPad);
+            int y0=Math.Max(0,by0-allyPad), y1=Math.Min(GameWorld.NativeWidth-1,by1+allyPad);
             for(int px=x0;px<=x1;px++) for(int py=y0;py<=y1;py++) {
                 var t=read(px,py);
                 if(TeamEnclosure.Wall(t) && closeAllyOwners.Contains(t.wall_owner_layer+1))return true;
@@ -554,12 +644,11 @@ public sealed unsafe partial class Captain {
             }
             if(FootprintOverlapsInFlightSettlement(plan.Type,x,y) || IsSettlementSiteRejected(plan.Type,x,y,settlementClock))return false;
             if(AlliedRing1ServiceBlocked(plan.Type,x,y,buildings,layerTerrain ?? Terrain))return false;
-            if(plan.Type==StoneBarracks || plan.Type==MercenaryPost) {
+            if(IsFourQuadBarracks(plan.Type)) {
                 var read=layerTerrain ?? Terrain;
-                bool isPost=plan.Type==MercenaryPost;
-                int bMin=isPost ? CastleServicePolicy.MercenaryPostMinOffset : CastleServicePolicy.StoneBarracksMinOffset;
-                int bMax=isPost ? CastleServicePolicy.MercenaryPostMaxOffset : CastleServicePolicy.StoneBarracksMaxOffset;
-                if(!(isPost ? CastleServicePolicy.MercenaryPostFootprintValid(x,y,read) : CastleServicePolicy.StoneBarracksFootprintValid(x,y,read)))return false;
+                int bMin,bMax;
+                FourQuadBarracksBounds(plan.Type,out bMin,out bMax);
+                if(!FourQuadBarracksFootprintValid(plan.Type,x,y,read,bMin,bMax))return false;
                 for(int dx=bMin;dx<=bMax;dx++)
                     for(int dy=bMin;dy<=bMax;dy++)
                         if(Reserved(x+dx,y+dy) || reservedOuter!=null && reservedOuter.Reserved(x+dx,y+dy) ||
@@ -630,6 +719,9 @@ public sealed unsafe partial class Captain {
         int reserveRadius=region!=InnerLayer ? 2 : 4;
         int regionMargin=region!=InnerLayer && region.Ring2Info!=null ? 3 : 4;
         bool avoidRing1ForMfg=!core && region!=InnerLayer && (Ring3Layer!=null || region.Ring2Info!=null);
+        bool isFourQuad=IsFourQuadBarracks(plan.Type);
+        HashSet<int> fourQuadWallClearance=isFourQuad ? CollectPlannedCurtainClearanceTiles() : null;
+        HashSet<int> fourQuadGateOutlets=isFourQuad ? CollectPlannedGateOutletTiles() : null;
         int innerGeometric=0,innerBlacklisted=0,earliestRetry=int.MaxValue;
         foreach(var slot in candidates) {
             int sx=slot.X,sy=slot.Y,until;
@@ -644,19 +736,25 @@ public sealed unsafe partial class Captain {
             if(FootprintHitsPlannedStairPad(plan.Type,sx,sy))continue;
             string reason;
             if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,4,reserveRadius,out reason))continue;
-            if(plan.Type==StoneBarracks || plan.Type==MercenaryPost) {
-                bool isPost=plan.Type==MercenaryPost;
-                int bMin=isPost ? CastleServicePolicy.MercenaryPostMinOffset : CastleServicePolicy.StoneBarracksMinOffset;
-                int bMax=isPost ? CastleServicePolicy.MercenaryPostMaxOffset : CastleServicePolicy.StoneBarracksMaxOffset;
-                if(!(isPost ? CastleServicePolicy.MercenaryPostFootprintValid(sx,sy,layerTerrain) : CastleServicePolicy.StoneBarracksFootprintValid(sx,sy,layerTerrain)))continue;
+            if(isFourQuad) {
+                int bMin,bMax;
+                FourQuadBarracksBounds(plan.Type,out bMin,out bMax);
+                if(!FourQuadBarracksFootprintValid(plan.Type,sx,sy,layerTerrain,bMin,bMax))continue;
                 bool bClear=true;
                 for(int dx=bMin;dx<=bMax && bClear;dx++)
-                    for(int dy=bMin;dy<=bMax;dy++)
-                        if(baseReserved(sx+dx,sy+dy) || FrontierMineralReserved(plan.Type,sx+dx,sy+dy)) { bClear=false; break; }
+                    for(int dy=bMin;dy<=bMax;dy++) {
+                        int px=sx+dx,py=sy+dy;
+                        int pKey=px*GameWorld.NativeWidth+py;
+                        if(!region.ContainsInterior(px,py,0) ||
+                            (avoidRing1ForMfg && InnerLayer.ContainsInterior(px,py,0)) ||
+                            baseReserved(px,py) || FrontierMineralReserved(plan.Type,px,py) ||
+                            fourQuadWallClearance.Contains(pKey) ||
+                            fourQuadGateOutlets.Contains(pKey)) { bClear=false; break; }
+                    }
                 if(!bClear)continue;
             }
             string estateWhy;
-            if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,layerTerrain(sx,sy),out estateWhy))continue;
+            if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,layerTerrain(sx,sy),out estateWhy,isFourQuad))continue;
             if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
             innerGeometric++;
             if(IsLayerSiteBlacklisted(name,sx,sy) || IsSettlementSiteBlacklisted(plan.Type,sx,sy)) {innerBlacklisted++;continue;}
@@ -685,20 +783,31 @@ public sealed unsafe partial class Captain {
                 if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
                 if(FootprintOverlapsInFlightSettlement(plan.Type,sx,sy))continue;
                 if(Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy) || FrontierMineralReserved(plan.Type,sx,sy))continue;
+                if(AlliedRing1ServiceBlocked(plan.Type,sx,sy,buildings,layerTerrain))continue;
                 if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
                 if(FootprintHitsPlannedStairPad(plan.Type,sx,sy))continue;
                 string reason;
                 if(!CastleServicePolicy.ClearCursor(sx,sy,layerTerrain,baseReserved,4,2,out reason))continue;
-                if(plan.Type==MercenaryPost) {
-                    if(!CastleServicePolicy.MercenaryPostFootprintValid(sx,sy,layerTerrain))continue;
+                if(isFourQuad) {
+                    int bMin,bMax;
+                    FourQuadBarracksBounds(plan.Type,out bMin,out bMax);
+                    if(!FourQuadBarracksFootprintValid(plan.Type,sx,sy,layerTerrain,bMin,bMax))continue;
                     bool bClear=true;
-                    for(int dx=CastleServicePolicy.MercenaryPostMinOffset;dx<=CastleServicePolicy.MercenaryPostMaxOffset && bClear;dx++)
-                        for(int dy=CastleServicePolicy.MercenaryPostMinOffset;dy<=CastleServicePolicy.MercenaryPostMaxOffset;dy++)
-                            if(baseReserved(sx+dx,sy+dy) || FrontierMineralReserved(plan.Type,sx+dx,sy+dy)) { bClear=false; break; }
+                    for(int dx=bMin;dx<=bMax && bClear;dx++)
+                        for(int dy=bMin;dy<=bMax;dy++) {
+                            int px=sx+dx,py=sy+dy;
+                            int pKey=px*GameWorld.NativeWidth+py;
+                            if(!Ring3Layer.ContainsInterior(px,py,0) ||
+                                InnerLayer.ContainsInterior(px,py,0) ||
+                                (Ring2Layer!=null && Ring2Layer.ContainsInterior(px,py,0)) ||
+                                baseReserved(px,py) || FrontierMineralReserved(plan.Type,px,py) ||
+                                fourQuadWallClearance.Contains(pKey) ||
+                                fourQuadGateOutlets.Contains(pKey)) { bClear=false; break; }
+                        }
                     if(!bClear)continue;
                 }
                 string estateWhy;
-                if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,layerTerrain(sx,sy),out estateWhy))continue;
+                if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,layerTerrain(sx,sy),out estateWhy,isFourQuad))continue;
                 if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
                 if(IsLayerSiteBlacklisted(name,sx,sy) || IsSettlementSiteBlacklisted(plan.Type,sx,sy))continue;
                 int coolUntil=0;
@@ -745,11 +854,11 @@ public sealed unsafe partial class Captain {
         List<TeamEnclosure.CapacitySite> promises,HashSet<int> stockpileReserve,Func<int,int,bool> baseReserved,
         Func<int,int,bool> candidateAllowed,Func<int,int,int> externalCooldownUntil,ref int x,ref int y,int settlementClock=-1) {
         string name=plan.Building.Name;
+        var plannedGateOutlets=CollectPlannedGateOutletTiles();
+        int width=GameWorld.NativeWidth;
         Func<int,int,bool> exteriorReserved=(px,py)=>
             baseReserved(px,py) ||
-            InnerLayer.BlocksGateOutlet(px,py,true) ||
-            shared!=null && shared.BlocksGateOutlet(px,py,true) ||
-            previousPerimeters!=null && previousPerimeters.Any(p=>p.BlocksGateOutlet(px,py,true));
+            plannedGateOutlets.Contains(px*width+py);
         var tileCache=new Dictionary<int,E.LogicDebugInfo>();
         Func<int,int,E.LogicDebugInfo> cachedRead=(px,py)=>{
             if(!GameWorld.ContainsCoordinate(px,py))return new E.LogicDebugInfo();
@@ -773,117 +882,106 @@ public sealed unsafe partial class Captain {
             return wideRoutes;
         };
         if(localRoutes==null && getWideRoutes()==null)return false;
-        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,bool,int,int,bool,int[],bool> pick=(pool,routesFilter,checkElevation,envRadius,resRadius,barracksMode,chosen)=>{
-            if(routesFilter==null || routesFilter.Count==0)return false;
-            bool isPost=plan.Type==MercenaryPost;
-            int rtMin=barracksMode ? (isPost ? CastleServicePolicy.MercenaryPostMinOffset : CastleServicePolicy.StoneBarracksMinOffset) : -2;
-            int rtMax=barracksMode ? (isPost ? CastleServicePolicy.MercenaryPostMaxOffset : CastleServicePolicy.StoneBarracksMaxOffset) : 2;
-            foreach(var slot in pool) {
-                int sx=slot.X,sy=slot.Y;
-                if(!GameWorld.ContainsCoordinate(sx,sy) || IsLayerSiteRejected(name,sx,sy) || IsSettlementSiteRejected(plan.Type,sx,sy,settlementClock))continue;
-                if(externalCooldownUntil!=null && externalCooldownUntil(sx,sy)>0)continue;
-                if(!ServiceFootprintTouchesRoute(sx,sy,routesFilter,rtMin,rtMax))continue;
-                if(checkElevation && home!=null && Math.Abs(cachedRead(sx,sy).default_height_layer-keepHeight)>16)continue;
-                if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
-                if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
-                if(FootprintOverlapsInFlightSettlement(plan.Type,sx,sy))continue;
-                if(Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy) || FrontierMineralReserved(plan.Type,sx,sy))continue;
-                if(home!=null && !WithinKeepEstate(home,buildings,sx,sy))continue;
-                if(AlliedRing1ServiceBlocked(plan.Type,sx,sy,buildings,cachedRead))continue;
-                if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
-                if(FootprintHitsPlannedStairPad(plan.Type,sx,sy))continue;
-                if(barracksMode) {
-                    if(!(isPost ? CastleServicePolicy.MercenaryPostFootprintValid(sx,sy,cachedRead) : CastleServicePolicy.StoneBarracksFootprintValid(sx,sy,cachedRead)))continue;
-                    bool bClear=true;
-                    for(int dx=rtMin;dx<=rtMax && bClear;dx++)
-                        for(int dy=rtMin;dy<=rtMax;dy++)
-                            if(exteriorReserved(sx+dx,sy+dy) || FrontierMineralReserved(plan.Type,sx+dx,sy+dy)) { bClear=false; break; }
-                    if(!bClear)continue;
-                    string reason;
-                    if(!CastleServicePolicy.ClearCursor(sx,sy,cachedRead,exteriorReserved,envRadius,resRadius,out reason))continue;
-                } else {
-                    string reason;
-                    if(!CastleServicePolicy.ClearCursor(sx,sy,cachedRead,exteriorReserved,envRadius,resRadius,out reason))continue;
-                    if(!CastleServicePolicy.FlatServiceFootprint(sx,sy,cachedRead))continue;
-                }
-                string estateWhy;
-                if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,cachedRead(sx,sy),out estateWhy))continue;
-                if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
-                chosen[0]=sx;chosen[1]=sy;
-                return true;
-            }
-            return false;
-        };
-        // Exact flat-terrace pass for StoneBarracks on narrow Tier-2 bands and Bow Ridge shelves:
-        // verifies DE 2.8.2 MAPPER_BARRACKS_STONE (87) true 10x10 [cx-2..cx+7, cy-2..cy+7] native footprint
-        // (rocks/shrubs/trees/elevation<=200/organism/slope), 1-tile clearance from planned curtain sites,
-        // gate outlets, stair pads, Stockpile #2, minerals/roads/moat, and native enemy-proximity rules (15t/20t).
-        var barracksRings=new List<TeamEnclosure>();
-        if(InnerLayer!=null) barracksRings.Add(InnerLayer);
-        if(shared!=null && !barracksRings.Contains(shared)) barracksRings.Add(shared);
-        if(reservedOuter!=null && !barracksRings.Contains(reservedOuter)) barracksRings.Add(reservedOuter);
-        if(previousPerimeters!=null) {
-            foreach(var pr in previousPerimeters)
-                if(pr!=null && !barracksRings.Contains(pr)) barracksRings.Add(pr);
-        }
-        var barracksWallClearance=new HashSet<int>();
-        for(int ri=0;ri<barracksRings.Count;ri++) {
-            var ringSites=barracksRings[ri].Sites;
-            if(ringSites==null)continue;
-            for(int si=0;si<ringSites.Count;si++) {
-                var rs=ringSites[si];
-                int pad=rs.Mapper==WallMapper ? 1 : 2;
-                for(int dx=-pad;dx<=pad;dx++) for(int dy=-pad;dy<=pad;dy++) {
-                    int wx=rs.X+dx, wy=rs.Y+dy;
-                    if(GameWorld.ContainsCoordinate(wx,wy)) barracksWallClearance.Add(wx*GameWorld.NativeWidth+wy);
-                }
-            }
-        }
+        // Exact flat-terrace pass for four-quadrant 10x10 recruiting buildings
+        // (StoneBarracks 87, MercenaryPost 86, BedouinStockade 79) on narrow Tier-2 bands and rocky shelves:
+        // verifies DE 2.8.2 true 10x10 [cx-2..cx+7, cy-2..cy+7] native footprint (rocks/shrubs/trees/
+        // elevation<=200/organism/slope), clearance from planned curtain sites, gate outlets, stair pads,
+        // Stockpile #2, minerals/roads/moat, and native enemy-proximity rules (15t/20t).
+        var barracksWallClearance=CollectPlannedCurtainClearanceTiles();
         Func<int,int,bool> barracksTileBlocked=(px,py)=>
-            barracksWallClearance.Contains(px*GameWorld.NativeWidth+py) ||
-            InnerLayer.BlocksGateOutlet(px,py,true) ||
-            shared!=null && (shared.BlocksGateOutlet(px,py,true) || shared.IsDividerExclusion(px,py)) ||
-            previousPerimeters!=null && previousPerimeters.Any(p=>p.BlocksGateOutlet(px,py,true) || p.IsDividerExclusion(px,py)) ||
+            barracksWallClearance.Contains(px*width+py) ||
+            plannedGateOutlets.Contains(px*width+py) ||
+            shared!=null && shared.IsDividerExclusion(px,py) ||
+            previousPerimeters!=null && previousPerimeters.Any(p=>p.IsDividerExclusion(px,py)) ||
             FrontierMineralReserved(plan.Type,px,py) ||
             FrontierResourceReserved(px,py) ||
             FrontierMoatGroundReserved(px,py) ||
             stockpileReserve.Contains(px*GameWorld.NativeWidth+py) ||
             TileBlockedByInFlightSettlement(px,py);
+        var exactGeoRejected=new HashSet<int>();
+        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,bool,int,int,bool,int[],bool> pick=(pool,routesFilter,checkElevation,envRadius,resRadius,barracksMode,chosen)=>{
+            if(routesFilter==null || routesFilter.Count==0)return false;
+            int rtMin=-2,rtMax=2;
+            if(barracksMode)FourQuadBarracksBounds(plan.Type,out rtMin,out rtMax);
+            int mapW=GameWorld.NativeWidth;
+            foreach(var slot in pool) {
+                int sx=slot.X,sy=slot.Y;
+                if(!GameWorld.ContainsCoordinate(sx,sy) || IsLayerSiteRejected(name,sx,sy) || IsSettlementSiteRejected(plan.Type,sx,sy,settlementClock))continue;
+                if(externalCooldownUntil!=null && externalCooldownUntil(sx,sy)>0)continue;
+                if(!ServiceFootprintTouchesRoute(sx,sy,routesFilter,rtMin,rtMax))continue;
+                int cellKey=sx*mapW+sy;
+                if(exactGeoRejected.Contains(cellKey))continue;
+                if(checkElevation && home!=null && Math.Abs(cachedRead(sx,sy).default_height_layer-keepHeight)>16)continue;
+                if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7)) { exactGeoRejected.Add(cellKey); continue; }
+                if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7)) { exactGeoRejected.Add(cellKey); continue; }
+                if(FootprintOverlapsInFlightSettlement(plan.Type,sx,sy)) { exactGeoRejected.Add(cellKey); continue; }
+                if(Reserved(sx,sy) || reservedOuter!=null && reservedOuter.Reserved(sx,sy) || FrontierMineralReserved(plan.Type,sx,sy))continue;
+                if(home!=null && !WithinKeepEstate(home,buildings,sx,sy)) { exactGeoRejected.Add(cellKey); continue; }
+                if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve)) { exactGeoRejected.Add(cellKey); continue; }
+                if(FootprintHitsPlannedStairPad(plan.Type,sx,sy)) { exactGeoRejected.Add(cellKey); continue; }
+                if(barracksMode) {
+                    if(!FourQuadBarracksFootprintValid(plan.Type,sx,sy,cachedRead,rtMin,rtMax)) { exactGeoRejected.Add(cellKey); continue; }
+                    bool bClear=true;
+                    for(int dx=rtMin;dx<=rtMax && bClear;dx++)
+                        for(int dy=rtMin;dy<=rtMax;dy++)
+                            if(exteriorReserved(sx+dx,sy+dy) || barracksTileBlocked(sx+dx,sy+dy)) { bClear=false; break; }
+                    if(!bClear)continue;
+                    if(AlliedRing1ServiceBlocked(plan.Type,sx,sy,buildings,cachedRead)) { exactGeoRejected.Add(cellKey); continue; }
+                    string reason;
+                    if(!CastleServicePolicy.ClearCursor(sx,sy,cachedRead,exteriorReserved,envRadius,resRadius,out reason))continue;
+                } else {
+                    if(AlliedRing1ServiceBlocked(plan.Type,sx,sy,buildings,cachedRead)) { exactGeoRejected.Add(cellKey); continue; }
+                    string reason;
+                    if(!CastleServicePolicy.ClearCursor(sx,sy,cachedRead,exteriorReserved,envRadius,resRadius,out reason))continue;
+                    if(!CastleServicePolicy.FlatServiceFootprint(sx,sy,cachedRead)) { exactGeoRejected.Add(cellKey); continue; }
+                }
+                string estateWhy;
+                if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,cachedRead(sx,sy),out estateWhy,barracksMode)) { exactGeoRejected.Add(cellKey); continue; }
+                if(candidateAllowed!=null && !candidateAllowed(sx,sy)) { exactGeoRejected.Add(cellKey); continue; }
+                chosen[0]=sx;chosen[1]=sy;
+                return true;
+            }
+            return false;
+        };
         var barracksFoes=observedAllEnemyUnits ?? observedEnemyTroops;
         Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,int,int,int[],bool> pickExactBarracks=(pool,routesFilter,minOff,maxOff,chosen)=>{
             if(routesFilter==null || routesFilter.Count==0)return false;
-            bool isPost=plan.Type==MercenaryPost;
+            int mapW=GameWorld.NativeWidth;
             foreach(var slot in pool) {
                 int sx=slot.X,sy=slot.Y;
                 if(!GameWorld.ContainsCoordinate(sx,sy) || IsLayerSiteRejected(name,sx,sy) || IsSettlementSiteRejected(plan.Type,sx,sy,settlementClock))continue;
                 if(externalCooldownUntil!=null && externalCooldownUntil(sx,sy)>0)continue;
                 if(!ServiceFootprintTouchesRoute(sx,sy,routesFilter,minOff,maxOff))continue;
-                if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7))continue;
-                if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7))continue;
-                if(FootprintOverlapsInFlightSettlement(plan.Type,sx,sy))continue;
-                if(home!=null && !WithinKeepEstate(home,buildings,sx,sy))continue;
-                if(AlliedRing1ServiceBlocked(plan.Type,sx,sy,buildings,cachedRead))continue;
-                if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve))continue;
-                if(FootprintHitsPlannedStairPad(plan.Type,sx,sy))continue;
-                if(!(isPost ? CastleServicePolicy.MercenaryPostFootprintValid(sx,sy,cachedRead,minOff,maxOff) : CastleServicePolicy.StoneBarracksFootprintValid(sx,sy,cachedRead,minOff,maxOff)))continue;
+                int cellKey=sx*mapW+sy;
+                if(exactGeoRejected.Contains(cellKey))continue;
+                if(promises.Any(p=>p.Purpose!=name && p.Purpose!="core reserve" && Math.Abs(p.X-sx)<7 && Math.Abs(p.Y-sy)<7)) { exactGeoRejected.Add(cellKey); continue; }
+                if(layerServiceAttempts!=null && layerServiceAttempts.Any(a=>Math.Abs(a.X-sx)<7 && Math.Abs(a.Y-sy)<7)) { exactGeoRejected.Add(cellKey); continue; }
+                if(FootprintOverlapsInFlightSettlement(plan.Type,sx,sy)) { exactGeoRejected.Add(cellKey); continue; }
+                if(home!=null && !WithinKeepEstate(home,buildings,sx,sy)) { exactGeoRejected.Add(cellKey); continue; }
+                if(StockpileExpansionBlocked(plan.Type,sx,sy,buildings,stockpileReserve)) { exactGeoRejected.Add(cellKey); continue; }
+                if(FootprintHitsPlannedStairPad(plan.Type,sx,sy)) { exactGeoRejected.Add(cellKey); continue; }
+                if(!FourQuadBarracksFootprintValid(plan.Type,sx,sy,cachedRead,minOff,maxOff)) { exactGeoRejected.Add(cellKey); continue; }
                 bool fpClear=true;
                 for(int dx=minOff;dx<=maxOff && fpClear;dx++) for(int dy=minOff;dy<=maxOff;dy++) {
                     if(barracksTileBlocked(sx+dx,sy+dy)) { fpClear=false; break; }
                 }
-                if(!fpClear)continue;
+                if(!fpClear) { exactGeoRejected.Add(cellKey); continue; }
+                if(AlliedRing1ServiceBlocked(plan.Type,sx,sy,buildings,cachedRead)) { exactGeoRejected.Add(cellKey); continue; }
                 if(barracksFoes!=null && barracksFoes.Count>0 &&
-                    ClearanceHasEnemy(sx,sy,ClearancePolicy.MapperStoneBarracks,StoneBarracks,0,false,false,false,barracksFoes))continue;
-                if(buildings!=null && buildings.Any(b=>b!=null && Opposes(b.Owner) && SupportDistance(b.X,b.Y,sx,sy)<=20))continue;
+                    ClearanceHasEnemy(sx,sy,ClearancePolicy.MapperStoneBarracks,StoneBarracks,0,false,false,false,barracksFoes)) { exactGeoRejected.Add(cellKey); continue; }
+                if(buildings!=null && buildings.Any(b=>b!=null && Opposes(b.Owner) && SupportDistance(b.X,b.Y,sx,sy)<=20)) { exactGeoRejected.Add(cellKey); continue; }
                 string estateWhy;
-                if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,cachedRead(sx,sy),out estateWhy))continue;
-                if(candidateAllowed!=null && !candidateAllowed(sx,sy))continue;
+                if(home!=null && !EstatePlacement(plan,own,buildings,sx,sy,cachedRead(sx,sy),out estateWhy,true)) { exactGeoRejected.Add(cellKey); continue; }
+                if(candidateAllowed!=null && !candidateAllowed(sx,sy)) { exactGeoRejected.Add(cellKey); continue; }
                 chosen[0]=sx;chosen[1]=sy;
                 return true;
             }
             return false;
         };
         int[] chosenOut=new int[2];
-        bool isBarracks=plan.Type==StoneBarracks || plan.Type==MercenaryPost;
+        bool isBarracks=IsFourQuadBarracks(plan.Type);
+        int bMinOff=CastleServicePolicy.StoneBarracksMinOffset,bMaxOff=CastleServicePolicy.StoneBarracksMaxOffset;
+        if(isBarracks)FourQuadBarracksBounds(plan.Type,out bMinOff,out bMaxOff);
         // Priority 1: protected Tier 2 interior (outside the exhausted InnerLayer).
         // Tier 2 Capacity packs 7x7 pads between the inner and outer +/-3 wall reservations,
         // so match Capacity's 3-tile reservation clearance while keeping full 9x9 structure clearance
@@ -910,8 +1008,8 @@ public sealed unsafe partial class Captain {
                 pick(tier2Pool,localRoutes,false,4,3,isBarracks,chosenOut) ||
                 pick(tier2Pool,getWideRoutes(),false,4,3,isBarracks,chosenOut) ||
                 (isBarracks && (
-                    pickExactBarracks(tier2Pool,localRoutes,CastleServicePolicy.StoneBarracksMinOffset,CastleServicePolicy.StoneBarracksMaxOffset,chosenOut) ||
-                    pickExactBarracks(tier2Pool,getWideRoutes(),CastleServicePolicy.StoneBarracksMinOffset,CastleServicePolicy.StoneBarracksMaxOffset,chosenOut)))) {
+                    pickExactBarracks(tier2Pool,localRoutes,bMinOff,bMaxOff,chosenOut) ||
+                    pickExactBarracks(tier2Pool,getWideRoutes(),bMinOff,bMaxOff,chosenOut)))) {
                 x=chosenOut[0];y=chosenOut[1];
                 return true;
             }
@@ -973,23 +1071,21 @@ public sealed unsafe partial class Captain {
                 if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(home.X+dx,home.Y+dy,68);
             if(pick(barracksPool,localRoutes,false,3,3,true,chosenOut) ||
                 pick(barracksPool,getWideRoutes(),false,3,3,true,chosenOut) ||
-                pickExactBarracks(exteriorPool,localRoutes,CastleServicePolicy.StoneBarracksMinOffset,CastleServicePolicy.StoneBarracksMaxOffset,chosenOut) ||
-                pickExactBarracks(barracksPool,localRoutes,CastleServicePolicy.StoneBarracksMinOffset,CastleServicePolicy.StoneBarracksMaxOffset,chosenOut) ||
-                pickExactBarracks(exteriorPool,getWideRoutes(),CastleServicePolicy.StoneBarracksMinOffset,CastleServicePolicy.StoneBarracksMaxOffset,chosenOut) ||
-                pickExactBarracks(barracksPool,getWideRoutes(),CastleServicePolicy.StoneBarracksMinOffset,CastleServicePolicy.StoneBarracksMaxOffset,chosenOut)) {
+                pickExactBarracks(exteriorPool,localRoutes,bMinOff,bMaxOff,chosenOut) ||
+                pickExactBarracks(barracksPool,localRoutes,bMinOff,bMaxOff,chosenOut) ||
+                pickExactBarracks(exteriorPool,getWideRoutes(),bMinOff,bMaxOff,chosenOut) ||
+                pickExactBarracks(barracksPool,getWideRoutes(),bMinOff,bMaxOff,chosenOut)) {
                 x=chosenOut[0];y=chosenOut[1];
                 return true;
             }
             // Priority 3 (Rocky keep estate flat-valley fallback — e.g. Bow Ridge):
-            // When the keep plateau has zero flat 10x10 [-2..+7] StoneBarracks/MercenaryPost pads inside Ring 1
+            // When the keep plateau has zero flat 10x10 [-2..+7] StoneBarracks/MercenaryPost/BedouinStockade pads inside Ring 1
             // or within the default d<=68 exterior search, spiral outward deterministically across reachable
             // exterior flat valley terrain (outside shared enclosures so closed ally dividers are never bypassed)
             // while honoring minerals, resource roads, ally Ring 1, and enemy safety.
             var valleyRoutes=ActingKeepRoutes(routePlan,buildings,cachedRead,85);
             if(valleyRoutes!=null && valleyRoutes.Count>0) {
-                bool isPost=plan.Type==MercenaryPost;
-                int vMin=isPost ? CastleServicePolicy.MercenaryPostMinOffset : CastleServicePolicy.StoneBarracksMinOffset;
-                int vMax=isPost ? CastleServicePolicy.MercenaryPostMaxOffset : CastleServicePolicy.StoneBarracksMaxOffset;
+                int vMin=bMinOff, vMax=bMaxOff;
                 int mapW=GameWorld.NativeWidth;
                 var valleySingle=new TeamEnclosure.CapacitySite[1];
                 Func<int,int,int,bool> valleyCornerOk=(px,py,expectedH)=>{
@@ -1003,12 +1099,15 @@ public sealed unsafe partial class Captain {
                         ct.town_iron==0 && ct.town_stone_value==0 &&
                         (ct.logic_layer & CastleServicePolicy.UnbuildableServiceLogic)==0;
                 };
-                for(int d=8;d<=112;d++) {
-                    for(int dx=-d;dx<=d;dx++) {
+                int valleyProbes=0;
+                const int maxValleyProbes=2000;
+                for(int d=8;d<=112 && valleyProbes<maxValleyProbes;d++) {
+                    for(int dx=-d;dx<=d && valleyProbes<maxValleyProbes;dx++) {
                         int dyStep=Math.Abs(dx)==d ? 1 : d*2;
-                        for(int dy=-d;dy<=d;dy+=dyStep) {
+                        for(int dy=-d;dy<=d && valleyProbes<maxValleyProbes;dy+=dyStep) {
                             int sx=home.X+dx, sy=home.Y+dy;
                             if(sx+vMin<0 || sy+vMin<0 || sx+vMax>=mapW || sy+vMax>=mapW)continue;
+                            if(exactGeoRejected.Contains(sx*mapW+sy))continue;
                             if(region.ContainsInterior(sx,sy,4))continue;
                             if(shared!=null && shared.ContainsInterior(sx,sy,0))continue;
                             if(!valleyRoutes.Contains(sx*mapW+sy))continue;
@@ -1016,6 +1115,7 @@ public sealed unsafe partial class Captain {
                             int baseH=cachedRead(sx,sy).default_height_layer;
                             if(!valleyCornerOk(sx+vMin,sy+vMin,baseH) || !valleyCornerOk(sx+vMax,sy+vMin,baseH) ||
                                 !valleyCornerOk(sx+vMin,sy+vMax,baseH) || !valleyCornerOk(sx+vMax,sy+vMax,baseH))continue;
+                            valleyProbes++;
                             valleySingle[0]=new TeamEnclosure.CapacitySite{X=sx,Y=sy,Purpose="valley barracks fallback",Size=10};
                             if(pickExactBarracks(valleySingle,valleyRoutes,vMin,vMax,chosenOut)) {
                                 x=chosenOut[0];y=chosenOut[1];

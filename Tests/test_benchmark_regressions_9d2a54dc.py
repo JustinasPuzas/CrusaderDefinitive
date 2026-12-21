@@ -71,11 +71,11 @@ class BenchmarkRegressions9d2a54dcTest(unittest.TestCase):
         self.assertIn("WoodcutterStockpileDistances(", estate_src)
         self.assertIn("ExpandBypassBarrierAnchor(", enclosure_src)
         self.assertIn("MoatClearanceSectors", clearance_src)
-        self.assertIn("OutpostPostRing2GoldFloor = 500", phase5_src)
+        self.assertIn("OutpostPostRing2GoldFloor = 150", phase5_src)
         self.assertIn("OutpostPostRing2FoodFloor = 35", phase5_src)
         self.assertIn("OutpostPostRing2StoneReserveMargin = 15", phase5_src)
         self.assertIn("IsRing2SealedForOutpost(", outpost_src)
-        self.assertIn("hud->gold<300 || hud->total_food<25", outpost_src)
+        self.assertIn("hud->gold<100 || hud->total_food<25", outpost_src)
 
 
 if __name__ == "__main__":

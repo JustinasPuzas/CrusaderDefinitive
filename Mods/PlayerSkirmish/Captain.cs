@@ -483,7 +483,7 @@ public sealed unsafe partial class Captain
             hud->resources[GoodStone]>=6 && (frontierEarlyPost==null || frontierEarlyPost.Any(s=>!s.Confirmed))) buildCastle=true;
         if(peaceBoomP0) buildCastle=false;
         bool needsGranary=frontierName!=null && hadGranary && Count(counts,Granary)==0;
-        bool optionalDefenseFunded = estateReady && LayerOptionalDefenseFunded(hud,own);
+        bool optionalDefenseFunded = estateReady && CanRunFrontierResourceOutpost(tick,hud,own,buildings);
         if(optionalDefenseFunded && !peaceBoomP0 && !needsGranary && !crowded && BuildFrontierResourcePerimeter(tick,hud,own,buildings,observedAllEnemyUnits ?? observedEnemyTroops))return;
         if(!peaceBoomP0 && !needsGranary && !crowded && (NeedsLayerRepair(buildings) || buildCastle && (estateReady || peaceFortifyP1) || closeWorkforceThreat>=7) &&
             BuildCurtain(tick,hud,own,buildings,!estateReady && !peaceFortifyP1)) return;
@@ -756,13 +756,15 @@ public sealed unsafe partial class Captain
                 boughtEmergencyWood=TryBuyFrontierGoods(hud,Goods.STORED_WOOD_PLANKS,starvationReserve,true);
             }
         }
+        int wartimeBreadFloor=WartimeBreadEmergencyCashFloor(hud);
+        int ecoAvailGold=gold-PendingGoldDebits(hud->game_time)-emergencyFoodSpent;
         if(boughtEmergencyWood) { }
-        else if(timberShortage && gold>70) playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
+        else if(timberShortage && gold>70 && (wartimeBreadFloor==0 || ecoAvailGold-GoodBuyQuote(hud,Goods.STORED_WOOD_PLANKS)>=wartimeBreadFloor)) playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
         else if(frontierName==null && wood>(supportingRepairs?55:openStart || tick<8000?40:22))playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
-        else if(wood<(openStart?18:20) && gold>(openStart?(tick<16500?2200:290):(tick<8000?220:320)))playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
+        else if(wood<(openStart?18:20) && gold>(openStart?(tick<16500?2200:290):(tick<8000?220:320)) && (wartimeBreadFloor==0 || ecoAvailGold-GoodBuyQuote(hud,Goods.STORED_WOOD_PLANKS)>=wartimeBreadFloor))playerOrders.Buy(Goods.STORED_WOOD_PLANKS);
         if(frontierName==null && hud->resources[GoodBread]>(openStart?45:70))playerOrders.Sell(Goods.STORED_FOOD_BREAD);
         if(frontierName==null && hud->resources[GoodFruit]>(openStart?30:50))playerOrders.Sell(Goods.STORED_FOOD_FRUIT);
-        if(Count(counts,Bakery)>0 && hud->resources[GoodFlour]<3 && gold>80)playerOrders.Buy(Goods.STORED_FLOUR);
+        if(Count(counts,Bakery)>0 && hud->resources[GoodFlour]<3 && gold>80 && (wartimeBreadFloor==0 || ecoAvailGold-GoodBuyQuote(hud,Goods.STORED_FLOUR)>=wartimeBreadFloor))playerOrders.Buy(Goods.STORED_FLOUR);
         if(!boughtEmergencyFood && hud->total_food<(openStart?24:18) && gold>(openStart?35:31))playerOrders.Buy(Goods.STORED_FOOD_BREAD);
         int warReserve=frontierName!=null && peaceMinutes>=10 ? Math.Min(1200,300+opponents.Count*200) : 0;
         if(hud->resources[GoodCheese]<(openStart?4:3) && gold>Math.Max(warReserve,openStart?750:135))playerOrders.Buy(Goods.STORED_FOOD_CHEESE);
@@ -793,15 +795,13 @@ public sealed unsafe partial class Captain
         ObserveCopperRecruitPlacement(hud,board);
         if(frontierName!=null) {
             ObserveReplayEconomy(hud);
-            if(frontierName=="The Copper Rider") {
-                bool awaitFirst=regularHireRequested && !firstRegularHireObserved && hud->game_time<=regularHireWindowEnd;
-                bool awaitDebit=pendingHireGold>0 && hud->game_time<=pendingHireExpires;
-                if(awaitFirst || awaitDebit) {
-                    var score=GameWorld.ReadScore();
-                    ObserveRegularHireCompletion(hud->game_time,score.troops_produced[seat]);
-                } else if(pendingHireGold>0 && hud->game_time>pendingHireExpires) {
-                    ObserveRegularHireCompletion(hud->game_time,pendingHireBaseTroops);
-                }
+            bool awaitFirst=frontierName=="The Copper Rider" && regularHireRequested && !firstRegularHireObserved && hud->game_time<=regularHireWindowEnd;
+            bool awaitDebit=pendingHireGold>0 && hud->game_time<=pendingHireExpires;
+            if(awaitFirst || awaitDebit) {
+                var score=GameWorld.ReadScore();
+                ObserveRegularHireCompletion(hud->game_time,score.troops_produced[seat]);
+            } else if(pendingHireGold>0 && hud->game_time>pendingHireExpires) {
+                ObserveRegularHireCompletion(hud->game_time,pendingHireBaseTroops);
             }
         }
         if(peaceActive && hud->game_time>=peaceEndClock) {
