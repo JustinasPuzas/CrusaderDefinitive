@@ -108,6 +108,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "d684bbfd3b536ed12d00a8a6c116997b165a8af24f04e8aedde463485ebd7349",  # 9d2a54dc: Wave 2.3 Eco & Sealing Polish (River Crossing 11-wood Market auto-buy + farm reserve + same-bank woodcutters, Open Desert Fletcher #1, Bow Ridge emergency food, MP-Two Falls 2-tile bypass & Clearance isolation, Tier B post-R2 500g gate) release
         "aef774d47f065a697950f092378e3d2d7d98174a1c9c706ff74c94037c1c44d4",  # b00655d9: Wave 2.4 Fix (BedouinStockade mapper 79 exact 10x10 [-2..+7] footprint & ally Ring 1 exclusion, Bow Ridge wartime 55g Bread floor at food<=20, post-R2 Tier B 150g/100g stone-only outpost gate) release
         "0bbb8b828bccf2066da5d27e2612588f157a1c52c691df73a4270e46c9e3abf0",  # ee514a01: Wave 2.5 Fix (Ring 2 0-attempt stall elimination, Bow Ridge food<=30 floor + surplus wood sale + wartime tax, rear-safe 10x10 Stockade fallback & 2v2 shared-union wartime throttle) release
+        "946616fadfa674092a9ee954c043a38daae60147736508ec82bb660924fc8f80",  # fc25f67b: Wave 2.6 Fix (allied standing wall exists check, quarry/iron ox-lane clearance & Ring 2/3 haul gates, BypassCurtain cooldown/per-tick cap & Ring 3 wartime army throttle + wall cap) release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -155,6 +156,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "c52a8c6fad46f458d23346b8245669bd54645a66b85d78858291c4b62315e0c6",  # 9d2a54dc: Wave 2.3 Eco & Sealing Polish (River Crossing 11-wood Market auto-buy + farm reserve + same-bank woodcutters, Open Desert Fletcher #1, Bow Ridge emergency food, MP-Two Falls 2-tile bypass & Clearance isolation, Tier B post-R2 500g gate) release
         "b537164e68c8eb60cf114b47e5c724a5c13908cc87387c7636ee7f7a7634a727",  # b00655d9: Wave 2.4 Fix (BedouinStockade mapper 79 exact 10x10 [-2..+7] footprint & ally Ring 1 exclusion, Bow Ridge wartime 55g Bread floor at food<=20, post-R2 Tier B 150g/100g stone-only outpost gate) release
         "26ad37e2dcf5329a45a06490a0ad86d0484f59b70b1656883822ec6cc8b235cd",  # ee514a01: Wave 2.5 Fix (Ring 2 0-attempt stall elimination, Bow Ridge food<=30 floor + surplus wood sale + wartime tax, rear-safe 10x10 Stockade fallback & 2v2 shared-union wartime throttle) release
+        "07066ade9ec991f74637e988e5df9ef859f4c7dcf3a8c13b3d2f4f8fc4de6c3d",  # fc25f67b: Wave 2.6 Fix (allied standing wall exists check, quarry/iron ox-lane clearance & Ring 2/3 haul gates, BypassCurtain cooldown/per-tick cap & Ring 3 wartime army throttle + wall cap) release
     }),
 }
 

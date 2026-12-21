@@ -144,9 +144,11 @@ public sealed unsafe partial class Captain
         InitialRecruitSite protectedSite = placed && candidateSite != null &&
             candidateSite.X == targetX && candidateSite.Y == targetY ? candidateSite : null;
 
-        return ResolveProtectedRecruitSite(plan.Type,protectedSite,() =>
-            SelectInitialRecruitSite(home,44,layerTerrain,
+        return ResolveProtectedRecruitSite(plan.Type,protectedSite,() => {
+            var mineralHaulCorridors = isFourQuadBarracks ? CollectMineralHaulCorridorTiles(own,buildings,layerTerrain) : null;
+            return SelectInitialRecruitSite(home,44,layerTerrain,
                 (x,y) => reserved(x,y) || region.ContainsInterior(x,y,0) ||
+                    (mineralHaulCorridors != null && mineralHaulCorridors.Contains(RecruitSiteKey(x,y))) ||
                     layerCapacity.Values.SelectMany(slots => slots).Any(p => Math.Abs(p.X-x)<7 && Math.Abs(p.Y-y)<7),
                 (x,y,tile) => {
                     bool touches = InitialRecruitTouchesRoute(x,y,routes,rtMin,rtMax);
@@ -157,7 +159,8 @@ public sealed unsafe partial class Captain
                     if (!touches) return null;
                     string why = allowed(x,y,tile);
                     return why == null ? null : why + ", reachable outside fallback";
-                }, checkUnlayeredRoute: false, minOff: rtMin, maxOff: rtMax));
+                }, checkUnlayeredRoute: false, minOff: rtMin, maxOff: rtMax);
+        });
     }
 
     private static InitialRecruitSite ResolveProtectedRecruitSite(int type, InitialRecruitSite protectedSite,

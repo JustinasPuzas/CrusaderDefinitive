@@ -776,13 +776,17 @@ namespace Crusader.Game
             scratch.DilateMask(win.W, win.H, allR1Belt, 2, r1BeltPlus2);
             scratch.DilateMask(win.W, win.H, preDiv.WallMask, 2, preDivWallDil2);
 
-            // Step C: Group-wide Ring 2 pad exclusion mask (NEVER touches divider, wide gates, or inter-keep highway!)
+            // Step C: Group-wide Ring 2 pad exclusion mask (NEVER touches divider, wide gates, inter-keep highway, or quarry/iron ox lanes!)
+            List<int[]> preUnionHaulUnused;
+            var preUnionMineralCorridor = ComputeMineralHaulCorridors(scratch, win, orderedKeeps, buildings, owners,
+                null, null, 0, out preUnionHaulUnused);
             var r2PadForbid = new byte[tiles];
             for (int i = 0; i < tiles; i++)
             {
                 if (r3Dom[i] == 0 || r3OpenMargin9[i] != 0 || allR1Int[i] != 0 ||
                     r1BeltPlus2[i] != 0 || allR1StairF[i] != 0 || allR1GateApr[i] != 0 ||
-                    preDivWallDil2[i] != 0 || preDiv.GateApronMask[i] != 0 || preDiv.HighwayMask[i] != 0)
+                    preDivWallDil2[i] != 0 || preDiv.GateApronMask[i] != 0 || preDiv.HighwayMask[i] != 0 ||
+                    preUnionMineralCorridor[i] != 0)
                     r2PadForbid[i] = 1;
             }
             for (int gi = 0; gi < allR1Gates.Count; gi++)
@@ -928,7 +932,12 @@ namespace Crusader.Game
             var builtWall = new int[builtCount];
             Array.Copy(scratch.ContourBuf, builtWall, builtCount);
 
-            // Place outer R2 gates aligned to ALL keeps' R1 gates + +2 projecting towers (avoiding divider!)
+            // Detect active quarry/ox-tether/iron-mine -> stockpile ox corridors crossing Union Ring 2 contour
+            List<int[]> r2HaulCrossings;
+            var r2MineralCorridor = ComputeMineralHaulCorridors(scratch, win, orderedKeeps, buildings, owners,
+                scratch.R2Mask, builtWall, builtCount, out r2HaulCrossings);
+
+            // Place outer R2 gates aligned to ALL keeps' R1 gates + quarry/iron haul gates + +2 projecting towers (avoiding divider!)
             var gateTargets = new List<int[]>();
             for (int gi = 0; gi < allR1Gates.Count; gi++)
             {
@@ -975,7 +984,7 @@ namespace Crusader.Game
             var innerRingList = r1Plans.Where(r => r != null).ToList();
             var placed = PlaceMinCutGatesAndTowers(scratch, win, scratch.R2Mask, builtWall, builtCount,
                 gateTargets, 2, 4, enemy, orderedKeeps, mapSize, buildForbid, walkBlock, cSeeds, read,
-                innerRingList, 14);
+                innerRingList, 14, r2HaulCrossings);
             if (placed.Gates.Count == 0) return null;
 
             // Compute single-owner outer R2 wall belt (excluding pre-solved divider & wide gates so 0 conflicts!)
@@ -991,6 +1000,7 @@ namespace Crusader.Game
                 if (baseForbid || allR1StairF[i] != 0 || placed.StairReserve[i] != 0 ||
                     allR1GateApr[i] != 0 || placed.GateAprons[i] != 0 ||
                     preDivWallDil1[i] != 0 || preDiv.GateApronMask[i] != 0 || preDiv.HighwayMask[i] != 0 ||
+                    r2MineralCorridor[i] != 0 ||
                     (scratch.TerrainFlags[i] & CastlePlanScratch.FlagResource) != 0)
                     scratch.GlobalForbidMoat[i] = 1;
             }
@@ -1065,7 +1075,7 @@ namespace Crusader.Game
 
             var dryCorridor = new byte[tiles];
             for (int i = 0; i < tiles; i++)
-                if ((placed.GateLocal[i] != 0 || preDiv.GateApronMask[i] != 0) && obsExact[i] == 0)
+                if ((placed.GateLocal[i] != 0 || preDiv.GateApronMask[i] != 0 || r2MineralCorridor[i] != 0) && obsExact[i] == 0)
                     dryCorridor[i] = 1;
 
             int failedRoutes = 0;
@@ -1122,6 +1132,13 @@ namespace Crusader.Game
                 if (!ok && (g.OutX != 0 || g.OutY != 0))
                     ok = scratch.BfsShortestPathClear(win.W, win.H, g.X + g.OutX * 3 - win.X0, g.Y + g.OutY * 3 - win.Y0,
                         oneGoalX, oneGoalY, 1, scratch.ClearMask, out pathLen);
+                if (!ok && (g.OutX != 0 || g.OutY != 0))
+                {
+                    oneGoalX[0] = g.X + g.OutX * 6 - win.X0;
+                    oneGoalY[0] = g.Y + g.OutY * 6 - win.Y0;
+                    ok = scratch.BfsShortestPathClear(win.W, win.H, g.X - win.X0, g.Y - win.Y0,
+                        oneGoalX, oneGoalY, 1, scratch.ClearMask, out pathLen);
+                }
                 if (ok) lockPath(pathLen, false);
                 else failedRoutes++;
             }
@@ -1456,7 +1473,12 @@ namespace Crusader.Game
             var builtWall = new int[builtCount];
             Array.Copy(scratch.ContourBuf, builtWall, builtCount);
 
-            // Place R3 outer gates (enemy-facing + aligned to west/east R2 gates!) + +2 projecting towers with verified stairs
+            // Detect active quarry/ox-tether/iron-mine -> stockpile ox corridors crossing Union Ring 3 contour
+            List<int[]> r3HaulCrossings;
+            var r3MineralCorridor = ComputeMineralHaulCorridors(scratch, win, orderedKeeps, buildings, owners,
+                scratch.R3Mask, builtWall, builtCount, out r3HaulCrossings);
+
+            // Place R3 outer gates (enemy-facing + aligned to west/east R2 gates + quarry/iron haul gates!) + +2 projecting towers with verified stairs
             var gateTargets = new List<int[]> { new[] { enemy.X, enemy.Y } };
             if (r2OuterGates.Count >= 2)
             {
@@ -1517,7 +1539,7 @@ namespace Crusader.Game
 
             var placed = PlaceMinCutGatesAndTowers(scratch, win, scratch.R3Mask, builtWall, builtCount,
                 gateTargets, nSq3, nLk3, enemy, orderedKeeps, mapSize, buildForbid, walkBlock, cSeeds, read,
-                innerRings, 18);
+                innerRings, 18, r3HaulCrossings);
             if (placed.Gates.Count == 0) return null;
 
             // Compute single-owner R3 outer wall belt (excluding pre-solved divider from C2/C3/Crenel/FlushMoat!)
@@ -1533,6 +1555,7 @@ namespace Crusader.Game
                 if (baseForbid || allR1StairF[i] != 0 || r2StairF[i] != 0 || placed.StairReserve[i] != 0 ||
                     allR1GateApr[i] != 0 || r2GateApr[i] != 0 || placed.GateAprons[i] != 0 ||
                     preDivWallDil1[i] != 0 || preDiv.GateApronMask[i] != 0 || preDiv.HighwayMask[i] != 0 ||
+                    r3MineralCorridor[i] != 0 ||
                     (scratch.TerrainFlags[i] & CastlePlanScratch.FlagResource) != 0)
                     scratch.GlobalForbidMoat[i] = 1;
             }
@@ -1611,7 +1634,7 @@ namespace Crusader.Game
 
             var dryCorridor = new byte[tiles];
             for (int i = 0; i < tiles; i++)
-                if ((placed.GateLocal[i] != 0 || preDiv.GateApronMask[i] != 0) && obsExact[i] == 0)
+                if ((placed.GateLocal[i] != 0 || preDiv.GateApronMask[i] != 0 || r3MineralCorridor[i] != 0) && obsExact[i] == 0)
                     dryCorridor[i] = 1;
 
             int failedRoutes = 0;
@@ -1666,6 +1689,13 @@ namespace Crusader.Game
                 if (!ok && (g.OutX != 0 || g.OutY != 0))
                     ok = scratch.BfsShortestPathClear(win.W, win.H, g.X + g.OutX * 3 - win.X0, g.Y + g.OutY * 3 - win.Y0,
                         oneGoalX, oneGoalY, 1, scratch.ClearMask, out pathLen);
+                if (!ok && (g.OutX != 0 || g.OutY != 0))
+                {
+                    oneGoalX[0] = g.X + g.OutX * 6 - win.X0;
+                    oneGoalY[0] = g.Y + g.OutY * 6 - win.Y0;
+                    ok = scratch.BfsShortestPathClear(win.W, win.H, g.X - win.X0, g.Y - win.Y0,
+                        oneGoalX, oneGoalY, 1, scratch.ClearMask, out pathLen);
+                }
                 if (ok) lockPath(pathLen, false);
                 else failedRoutes++;
             }
@@ -1835,7 +1865,7 @@ namespace Crusader.Game
                 }
                 if (obsExact[i] != 0 || isMoat || innerFarmMask[i] != 0 || (scratch.TerrainFlags[i] & CastlePlanScratch.FlagSolidObs) != 0)
                     preOvflObs[i] = 1;
-                if (preOvflObs[i] != 0 || masonryWorkBank[i] != 0 || dryCorridor[i] != 0 ||
+                if (preOvflObs[i] != 0 || masonryWorkBank[i] != 0 || dryCorridor[i] != 0 || r3MineralCorridor[i] != 0 ||
                     allR1Int[i] != 0 || allR1Belt[i] != 0 || r2Int[i] != 0 || r2Belt[i] != 0 ||
                     allR1StairF[i] != 0 || r2StairF[i] != 0 || placed.StairReserve[i] != 0 ||
                     allR1GateApr[i] != 0 || r2GateApr[i] != 0 || placed.GateAprons[i] != 0 ||

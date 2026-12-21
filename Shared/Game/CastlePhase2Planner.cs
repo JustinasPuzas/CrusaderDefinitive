@@ -446,11 +446,234 @@ namespace Crusader.Game
             public byte[] StairReserve;
         }
 
+        public const int MaxRing3TargetBuiltWalls = 280;
+        public const int MaxRing3HardBuiltWalls = 392;
+        public const int MaxRing3BuiltWallSites = 360;
+
+        private static byte[] ComputeMineralHaulCorridors(CastlePlanScratch scratch, MinCutWindow win,
+            List<Building> keeps, IList<Building> buildings, HashSet<int> owners,
+            byte[] interiorMask, int[] builtWall, int builtCount, out List<int[]> haulCrossings)
+        {
+            int tiles = win.W * win.H;
+            var corridor = new byte[tiles];
+            haulCrossings = new List<int[]>();
+            if (buildings == null || owners == null || owners.Count == 0) return corridor;
+
+            var producers = new List<Building>();
+            for (int i = 0; i < buildings.Count; i++)
+            {
+                var b = buildings[i];
+                if (b != null && b.Id > 0 && owners.Contains(b.Owner) && (b.Type == 20 || b.Type == 4 || b.Type == 5))
+                    producers.Add(b);
+            }
+            if (producers.Count == 0) return corridor;
+            producers.Sort((a, b) =>
+            {
+                int ra = a.Type == 20 ? 0 : (a.Type == 4 ? 1 : 2);
+                int rb = b.Type == 20 ? 0 : (b.Type == 4 ? 1 : 2);
+                int cmp = ra.CompareTo(rb);
+                if (cmp != 0) return cmp;
+                return a.Id.CompareTo(b.Id);
+            });
+
+            byte[] builtMask = null;
+            if (builtWall != null && builtCount > 0)
+            {
+                builtMask = new byte[tiles];
+                for (int k = 0; k < builtCount; k++) builtMask[builtWall[k]] = 1;
+            }
+
+            Action<int, int, int> markBand = (wx, wy, hw) =>
+            {
+                for (int dy = -hw; dy <= hw; dy++)
+                    for (int dx = -hw; dx <= hw; dx++)
+                    {
+                        int li = LocalIndex(wx + dx, wy + dy, win);
+                        if (li >= 0 && (scratch.TerrainFlags[li] & CastlePlanScratch.FlagBarrier) == 0)
+                            corridor[li] = 1;
+                    }
+            };
+            Action<int, int, int, int> markSegment = (x0, y0, x1, y1) =>
+            {
+                int dx = x1 - x0, dy = y1 - y0;
+                int steps = Math.Max(Math.Abs(dx), Math.Abs(dy));
+                if (steps == 0) { markBand(x0, y0, 1); return; }
+                for (int s = 0; s <= steps; s++)
+                    markBand(x0 + (dx * s) / steps, y0 + (dy * s) / steps, 1);
+            };
+
+            var prev = new int[tiles];
+            var bfsDist = new int[tiles];
+            foreach (int owner in owners.OrderBy(o => o))
+            {
+                var ownerProds = producers.Where(p => p.Owner == owner).ToList();
+                if (ownerProds.Count == 0) continue;
+                var hubs = buildings.Where(b => b != null && b.Owner == owner && b.Type == 10).ToList();
+                if (hubs.Count == 0 && keeps != null)
+                    hubs = keeps.Where(k => k != null && k.Owner == owner).ToList();
+                if (hubs.Count == 0) continue;
+
+                for (int i = 0; i < tiles; i++) { prev[i] = -2; bfsDist[i] = -1; }
+                int qh = 0, qt = 0;
+                for (int hi = 0; hi < hubs.Count; hi++)
+                {
+                    var hub = hubs[hi];
+                    int span = hub.Type == 10 ? 5 : 8;
+                    for (int hx = hub.X - 1; hx <= hub.X + span; hx++)
+                    {
+                        for (int hy = hub.Y - 1; hy <= hub.Y + span; hy++)
+                        {
+                            if (hx >= hub.X && hx < hub.X + span && hy >= hub.Y && hy < hub.Y + span) continue;
+                            int li = LocalIndex(hx, hy, win);
+                            if (li < 0 || prev[li] != -2) continue;
+                            ushort tf = scratch.TerrainFlags[li];
+                            if ((tf & CastlePlanScratch.FlagBarrier) != 0 || (tf & CastlePlanScratch.FlagConn) == 0 ||
+                                (tf & CastlePlanScratch.FlagSolidObs) != 0)
+                                continue;
+                            prev[li] = -1;
+                            bfsDist[li] = 0;
+                            scratch.BfsQueue[qt++] = li;
+                        }
+                    }
+                }
+                while (qh < qt)
+                {
+                    int u = scratch.BfsQueue[qh++];
+                    int nd = bfsDist[u] + 1;
+                    int lx = u % win.W, ly = u / win.W;
+                    for (int dir = 0; dir < 4; dir++)
+                    {
+                        int ni = dir == 0 ? (lx > 0 ? u - 1 : -1) :
+                            dir == 1 ? (lx < win.W - 1 ? u + 1 : -1) :
+                            dir == 2 ? (ly > 0 ? u - win.W : -1) :
+                            (ly < win.H - 1 ? u + win.W : -1);
+                        if (ni < 0 || prev[ni] != -2) continue;
+                        ushort tf = scratch.TerrainFlags[ni];
+                        if ((tf & CastlePlanScratch.FlagBarrier) != 0 || (tf & CastlePlanScratch.FlagConn) == 0 ||
+                            (tf & CastlePlanScratch.FlagSolidObs) != 0)
+                            continue;
+                        prev[ni] = u;
+                        bfsDist[ni] = nd;
+                        scratch.BfsQueue[qt++] = ni;
+                    }
+                }
+
+                for (int pi = 0; pi < ownerProds.Count; pi++)
+                {
+                    var p = ownerProds[pi];
+                    int span = p.Type == 20 ? 6 : (p.Type == 5 ? 4 : 2);
+                    int px = p.X + span / 2, py = p.Y + span / 2;
+                    Building nearestHub = null;
+                    int bestHubDist = int.MaxValue;
+                    for (int hi = 0; hi < hubs.Count; hi++)
+                    {
+                        var h = hubs[hi];
+                        int hSpan = h.Type == 10 ? 5 : 8;
+                        int d = Distance(px, py, h.X + hSpan / 2, h.Y + hSpan / 2);
+                        if (d < bestHubDist || (d == bestHubDist && (nearestHub == null || h.Id < nearestHub.Id)))
+                        {
+                            bestHubDist = d; nearestHub = h;
+                        }
+                    }
+                    int sx = nearestHub.X + (nearestHub.Type == 10 ? 2 : 3);
+                    int sy = nearestHub.Y + (nearestHub.Type == 10 ? 2 : 3);
+                    markSegment(px, py, sx, sy);
+
+                    int bestCell = -1, bestSteps = int.MaxValue;
+                    for (int rx = p.X - 1; rx <= p.X + span; rx++)
+                    {
+                        for (int ry = p.Y - 1; ry <= p.Y + span; ry++)
+                        {
+                            if (rx >= p.X && rx < p.X + span && ry >= p.Y && ry < p.Y + span) continue;
+                            int li = LocalIndex(rx, ry, win);
+                            if (li < 0 || bfsDist[li] < 0) continue;
+                            if (bfsDist[li] < bestSteps || (bfsDist[li] == bestSteps && li < bestCell))
+                            {
+                                bestSteps = bfsDist[li]; bestCell = li;
+                            }
+                        }
+                    }
+
+                    int crossX = -1, crossY = -1;
+                    if (bestCell >= 0)
+                    {
+                        int prevCell = -1;
+                        for (int cur = bestCell; cur >= 0; prevCell = cur, cur = prev[cur])
+                        {
+                            int wx = win.X0 + (cur % win.W), wy = win.Y0 + (cur / win.W);
+                            markBand(wx, wy, 1);
+                            if (crossX < 0 && builtMask != null && interiorMask != null)
+                            {
+                                if (builtMask[cur] != 0)
+                                {
+                                    crossX = wx; crossY = wy;
+                                }
+                                else if (prevCell >= 0 && interiorMask[prevCell] != interiorMask[cur])
+                                {
+                                    int insideCell = interiorMask[cur] != 0 ? cur : prevCell;
+                                    crossX = win.X0 + (insideCell % win.W);
+                                    crossY = win.Y0 + (insideCell / win.W);
+                                }
+                            }
+                        }
+                    }
+
+                    if (crossX < 0 && builtWall != null && builtCount > 0 && interiorMask != null)
+                    {
+                        int pLi = LocalIndex(px, py, win);
+                        int sLi = LocalIndex(sx, sy, win);
+                        bool pIn = pLi >= 0 && interiorMask[pLi] != 0;
+                        bool sIn = sLi >= 0 && interiorMask[sLi] != 0;
+                        if (pIn != sIn)
+                        {
+                            int segDx = sx - px, segDy = sy - py;
+                            long segLenSq = (long)segDx * segDx + (long)segDy * segDy;
+                            int bestScore = int.MaxValue;
+                            for (int k = 0; k < builtCount; k++)
+                            {
+                                int wi = builtWall[k];
+                                int wx = win.X0 + (wi % win.W), wy = win.Y0 + (wi / win.W);
+                                int perpPenalty = 0;
+                                if (segLenSq > 0)
+                                {
+                                    double tProj = ((double)(wx - px) * segDx + (double)(wy - py) * segDy) / segLenSq;
+                                    if (tProj < 0.0) tProj = 0.0;
+                                    else if (tProj > 1.0) tProj = 1.0;
+                                    double projX = px + tProj * segDx, projY = py + tProj * segDy;
+                                    perpPenalty = (int)Math.Round(Math.Sqrt((wx - projX) * (wx - projX) + (wy - projY) * (wy - projY))) * 3;
+                                }
+                                int score = perpPenalty + Distance(wx, wy, px, py);
+                                if (crossX < 0 || CastlePlanScratch.DeterministicCompare(score, wx, wy, 0, bestScore, crossX, crossY, 0) < 0)
+                                {
+                                    bestScore = score; crossX = wx; crossY = wy;
+                                }
+                            }
+                        }
+                    }
+
+                    if (crossX >= 0)
+                    {
+                        bool dup = false;
+                        for (int ci = 0; ci < haulCrossings.Count; ci++)
+                            if (Distance(haulCrossings[ci][0], haulCrossings[ci][1], crossX, crossY) <= 14) { dup = true; break; }
+                        if (!dup) haulCrossings.Add(new[] { crossX, crossY, px, py });
+                    }
+                }
+            }
+            haulCrossings.Sort((a, b) =>
+            {
+                int cmp = a[0].CompareTo(b[0]);
+                return cmp != 0 ? cmp : a[1].CompareTo(b[1]);
+            });
+            return corridor;
+        }
+
         private static MinCutPlacementResult PlaceMinCutGatesAndTowers(CastlePlanScratch scratch, MinCutWindow win,
             byte[] interiorMask, int[] builtWall, int builtCount, List<int[]> targetGates,
             int nSquares, int nLookouts, Building enemy, List<Building> keeps, int mapSize,
             byte[] buildForbidBase, byte[] walkBlock, List<int> courtyardSeeds,
-            Func<int, int, E.LogicDebugInfo> read, IList<TeamEnclosure> innerRings, int minTowerSpacing)
+            Func<int, int, E.LogicDebugInfo> read, IList<TeamEnclosure> innerRings, int minTowerSpacing,
+            List<int[]> haulGateTargets = null)
         {
             int tiles = win.W * win.H;
             var res = new MinCutPlacementResult
@@ -472,110 +695,166 @@ namespace Crusader.Game
             for (int k = 0; k < builtCount; k++) builtMask[builtWall[k]] = 1;
 
             // 1. Place aligned gates on contour tiles (deterministic Score, X, Y tie-break, 0 inner gate-outlet obstruction).
-            //    Pass 0 is strict (exact height, 0 trees, fwd -5..10); if 0 gates fit (e.g. Ring 3 curved/gently sloped/wooded
-            //    outer contour), Pass 1 relaxes height tolerance (<= 4), clearable trees/shrubs, and forward corridor (-3..6).
+            //    Haul-corridor crossings (active Quarry/OxTether/IronMine -> Stockpile) are placed first, preferring wide
+            //    7x7 gates (146/147) with 5x5 (144/145) + Pass 1 relaxation fallback so outer rings never wall off ox lanes.
             int relaxedBlockMask = NaturalBarrierMask | Cliff | MarshFlag | Ford | FarmPlotFlag | PlannedMoatFlag | WetMoatFlag;
-            for (int pass = 0; pass < 2; pass++)
+            Action<int, int, int, int, int> commitGate = (gx, gy, nx, ny, mapper) =>
             {
-                if (pass == 1 && res.Gates.Count > 0) break;
-                int maxHeightDelta = pass == 0 ? 0 : 4;
-                int fwdLo = pass == 0 ? -5 : -3;
-                int fwdHi = pass == 0 ? 10 : 6;
-                int probeIn = pass == 0 ? 4 : 3;
-                int probeOut = pass == 0 ? 5 : 4;
-                for (int tg = 0; tg < targetGates.Count; tg++)
+                res.Gates.Add(new Site { X = gx, Y = gy, Mapper = mapper, OutX = nx, OutY = ny });
+                int half = GateHalfExtent(mapper);
+                int px = -ny, py = nx;
+                for (int fwd = -half; fwd <= half; fwd++)
+                    for (int lat = -half; lat <= half; lat++)
+                        SetLocalBit(res.GateCutC1, gx + nx * fwd + px * lat, gy + ny * fwd + py * lat, win);
+                for (int fwd = -half; fwd <= half + 5; fwd++)
+                    for (int lat = -half; lat <= half; lat++)
+                        SetLocalBit(res.GateCutBelt, gx + nx * fwd + px * lat, gy + ny * fwd + py * lat, win);
+                for (int fwd = -(half + 1); fwd <= half + 8; fwd++)
+                    for (int lat = -(half + 1); lat <= half + 1; lat++)
+                        SetLocalBit(res.GateLocal, gx + nx * fwd + px * lat, gy + ny * fwd + py * lat, win);
+                for (int fwd = -(half + 3); fwd <= half + 8; fwd++)
+                    for (int lat = -half; lat <= half; lat++)
+                        SetLocalBit(res.GateAprons, gx + nx * fwd + px * lat, gy + ny * fwd + py * lat, win);
+            };
+
+            Func<int, int, int, int, bool, bool, int, int, bool> tryPlaceGateTarget =
+                (tx, ty, prodX, prodY, useLarge, relaxedPass, maxSearchDist, minSpacing) =>
+            {
+                int half = useLarge ? 3 : 2;
+                int maxHeightDelta = relaxedPass ? 4 : 0;
+                int fwdLo = relaxedPass ? -(half + 1) : -(half + 3);
+                int fwdHi = relaxedPass ? (half + 4) : (half + 8);
+                int probeIn = relaxedPass ? (half + 1) : (half + 2);
+                int probeOut = relaxedPass ? (half + 2) : (half + 3);
+                bool prodOutside = false;
+                if (prodX >= 0)
                 {
-                    int tx = targetGates[tg][0], ty = targetGates[tg][1];
-                    int bestWx = -1, bestWy = -1, bestNx = 0, bestNy = 0, bestScore = int.MaxValue;
-                    for (int k = 0; k < builtCount; k++)
+                    int pLi = LocalIndex(prodX, prodY, win);
+                    prodOutside = pLi < 0 || interiorMask[pLi] == 0;
+                }
+                int bestWx = -1, bestWy = -1, bestNx = 0, bestNy = 0, bestScore = int.MaxValue;
+                for (int k = 0; k < builtCount; k++)
+                {
+                    int wi = builtWall[k];
+                    int wx = win.X0 + (wi % win.W), wy = win.Y0 + (wi / win.W);
+                    if (maxSearchDist > 0 && Distance(wx, wy, tx, ty) > maxSearchDist) continue;
+                    bool tooClose = false;
+                    for (int g = 0; g < res.Gates.Count; g++)
                     {
-                        int wi = builtWall[k];
-                        int wx = win.X0 + (wi % win.W), wy = win.Y0 + (wi / win.W);
-                        bool tooClose = false;
-                        for (int g = 0; g < res.Gates.Count; g++)
-                            if (Distance(wx, wy, res.Gates[g].X, res.Gates[g].Y) < 12) { tooClose = true; break; }
-                        if (tooClose) continue;
-                        int nx, ny; scratch.OutwardNormal(win.W, win.H, wi, interiorMask, out nx, out ny);
-                        int inIdx = LocalIndex(wx - nx * probeIn, wy - ny * probeIn, win);
-                        int outIdx = LocalIndex(wx + nx * probeOut, wy + ny * probeOut, win);
-                        if (inIdx < 0 || outIdx < 0 ||
-                            (scratch.TerrainFlags[inIdx] & CastlePlanScratch.FlagConn) == 0 ||
-                            (scratch.TerrainFlags[outIdx] & CastlePlanScratch.FlagConn) == 0 ||
-                            interiorMask[inIdx] == 0 || interiorMask[outIdx] != 0)
-                            continue;
+                        int reqSpace = Math.Max(minSpacing, half + GateHalfExtent(res.Gates[g].Mapper) + 3);
+                        if (Distance(wx, wy, res.Gates[g].X, res.Gates[g].Y) < reqSpace) { tooClose = true; break; }
+                    }
+                    if (tooClose) continue;
+                    int nx, ny; scratch.OutwardNormal(win.W, win.H, wi, interiorMask, out nx, out ny);
+                    if (nx == 0 && ny == 0) continue;
+                    if (prodX >= 0 && prodOutside && nx * (prodX - wx) + ny * (prodY - wy) <= 0) continue;
+                    int inIdx = LocalIndex(wx - nx * probeIn, wy - ny * probeIn, win);
+                    int outIdx = LocalIndex(wx + nx * probeOut, wy + ny * probeOut, win);
+                    if (inIdx < 0 || outIdx < 0 ||
+                        (scratch.TerrainFlags[inIdx] & CastlePlanScratch.FlagConn) == 0 ||
+                        (scratch.TerrainFlags[outIdx] & CastlePlanScratch.FlagConn) == 0 ||
+                        interiorMask[inIdx] == 0 || interiorMask[outIdx] != 0)
+                        continue;
 
-                        int px = -ny, py = nx;
-                        int gateHeight = read(wx, wy).default_height_layer;
-                        bool gOk = true;
-                        for (int fwd = -2; fwd <= 2 && gOk; fwd++)
+                    int px = -ny, py = nx;
+                    int gateHeight = read(wx, wy).default_height_layer;
+                    bool gOk = true;
+                    for (int fwd = -half; fwd <= half && gOk; fwd++)
+                    {
+                        for (int lat = -half; lat <= half; lat++)
                         {
-                            for (int lat = -2; lat <= 2; lat++)
+                            int gx = wx + nx * fwd + px * lat, gy = wy + ny * fwd + py * lat;
+                            int gi = LocalIndex(gx, gy, win);
+                            if (gi < 0 || walkBlock[gi] != 0 || res.GateCutC1[gi] != 0 || !WithinWallRadiusCap(gx, gy, keeps, mapSize))
+                            { gOk = false; break; }
+                            var gTile = read(gx, gy);
+                            if (!relaxedPass)
                             {
-                                int gx = wx + nx * fwd + px * lat, gy = wy + ny * fwd + py * lat;
-                                int gi = LocalIndex(gx, gy, win);
-                                if (gi < 0 || walkBlock[gi] != 0 || !WithinWallRadiusCap(gx, gy, keeps, mapSize))
+                                if ((scratch.TerrainFlags[gi] & CastlePlanScratch.FlagBuildableWall) == 0)
                                 { gOk = false; break; }
-                                var gTile = read(gx, gy);
-                                if (pass == 0)
-                                {
-                                    if ((scratch.TerrainFlags[gi] & CastlePlanScratch.FlagBuildableWall) == 0)
-                                    { gOk = false; break; }
-                                }
-                                else
-                                {
-                                    if ((scratch.TerrainFlags[gi] & CastlePlanScratch.FlagConn) == 0 ||
-                                        (scratch.TerrainFlags[gi] & (CastlePlanScratch.FlagBarrier | CastlePlanScratch.FlagResource)) != 0 ||
-                                        gTile.structure_layer != 0 || Wall(gTile) ||
-                                        (gTile.logic_layer & relaxedBlockMask) != 0)
-                                    { gOk = false; break; }
-                                }
-                                if (Math.Abs(gTile.default_height_layer - gateHeight) > maxHeightDelta) { gOk = false; break; }
-                                if (innerRings != null)
-                                {
-                                    for (int r = 0; r < innerRings.Count; r++)
-                                        if (innerRings[r] != null && innerRings[r].BlocksGateOutlet(gx, gy, true)) { gOk = false; break; }
-                                }
                             }
-                        }
-                        if (!gOk) continue;
-
-                        for (int fwd = fwdLo; fwd <= fwdHi && gOk; fwd++)
-                        {
-                            for (int lat = -1; lat <= 1; lat++)
+                            else
                             {
-                                int gx = wx + nx * fwd + px * lat, gy = wy + ny * fwd + py * lat;
-                                int gi = LocalIndex(gx, gy, win);
-                                if (gi < 0 || (scratch.TerrainFlags[gi] & CastlePlanScratch.FlagConn) == 0 || walkBlock[gi] != 0)
+                                if ((scratch.TerrainFlags[gi] & CastlePlanScratch.FlagConn) == 0 ||
+                                    (scratch.TerrainFlags[gi] & (CastlePlanScratch.FlagBarrier | CastlePlanScratch.FlagResource)) != 0 ||
+                                    gTile.structure_layer != 0 || Wall(gTile) ||
+                                    (gTile.logic_layer & relaxedBlockMask) != 0)
                                 { gOk = false; break; }
-                                if ((fwd < -2 || fwd > 2) && builtMask[gi] != 0) { gOk = false; break; }
                             }
-                        }
-                        if (!gOk) continue;
-
-                        int score = Distance(wx, wy, tx, ty);
-                        if (bestWx < 0 || CastlePlanScratch.DeterministicCompare(score, wx, wy, 0, bestScore, bestWx, bestWy, 0) < 0)
-                        {
-                            bestScore = score; bestWx = wx; bestWy = wy; bestNx = nx; bestNy = ny;
+                            if (Math.Abs(gTile.default_height_layer - gateHeight) > maxHeightDelta) { gOk = false; break; }
+                            if (innerRings != null)
+                            {
+                                for (int r = 0; r < innerRings.Count; r++)
+                                    if (innerRings[r] != null && innerRings[r].BlocksGateOutlet(gx, gy, true)) { gOk = false; break; }
+                            }
                         }
                     }
-                    if (bestWx >= 0)
+                    if (!gOk) continue;
+
+                    int effFwdHi = fwdHi;
+                    if (prodX >= 0)
                     {
-                        res.Gates.Add(new Site { X = bestWx, Y = bestWy, Mapper = bestNx != 0 ? 145 : 144, OutX = bestNx, OutY = bestNy });
-                        int px = -bestNy, py = bestNx;
-                        for (int fwd = -2; fwd <= 2; fwd++)
-                            for (int lat = -2; lat <= 2; lat++)
-                                SetLocalBit(res.GateCutC1, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
-                        for (int fwd = -2; fwd <= 7; fwd++)
-                            for (int lat = -2; lat <= 2; lat++)
-                                SetLocalBit(res.GateCutBelt, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
-                        for (int fwd = -3; fwd <= 10; fwd++)
-                            for (int lat = -3; lat <= 3; lat++)
-                                SetLocalBit(res.GateLocal, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
-                        for (int fwd = -5; fwd <= 10; fwd++)
-                            for (int lat = -2; lat <= 2; lat++)
-                                SetLocalBit(res.GateAprons, bestWx + bestNx * fwd + px * lat, bestWy + bestNy * fwd + py * lat, win);
+                        int distToProd = Math.Max(1, Distance(wx, wy, prodX, prodY));
+                        effFwdHi = Math.Min(fwdHi, Math.Max(half + 2, distToProd - 3));
+                    }
+                    for (int fwd = fwdLo; fwd <= effFwdHi && gOk; fwd++)
+                    {
+                        for (int lat = -1; lat <= 1; lat++)
+                        {
+                            int gx = wx + nx * fwd + px * lat, gy = wy + ny * fwd + py * lat;
+                            int gi = LocalIndex(gx, gy, win);
+                            if (gi < 0 || (scratch.TerrainFlags[gi] & CastlePlanScratch.FlagConn) == 0 || walkBlock[gi] != 0)
+                            { gOk = false; break; }
+                            if ((fwd < -half || fwd > half) && builtMask[gi] != 0) { gOk = false; break; }
+                        }
+                    }
+                    if (!gOk) continue;
+
+                    int score = Distance(wx, wy, tx, ty);
+                    if (bestWx < 0 || CastlePlanScratch.DeterministicCompare(score, wx, wy, 0, bestScore, bestWx, bestWy, 0) < 0)
+                    {
+                        bestScore = score; bestWx = wx; bestWy = wy; bestNx = nx; bestNy = ny;
                     }
                 }
+                if (bestWx < 0) return false;
+                int mapper = bestNx != 0
+                    ? (useLarge ? LargeGateEWMapper : 145)
+                    : (useLarge ? LargeGateNSMapper : 144);
+                commitGate(bestWx, bestWy, bestNx, bestNy, mapper);
+                return true;
+            };
+
+            if (haulGateTargets != null && haulGateTargets.Count > 0)
+            {
+                for (int hi = 0; hi < haulGateTargets.Count; hi++)
+                {
+                    int tx = haulGateTargets[hi][0], ty = haulGateTargets[hi][1];
+                    int prodX = haulGateTargets[hi].Length >= 4 ? haulGateTargets[hi][2] : tx;
+                    int prodY = haulGateTargets[hi].Length >= 4 ? haulGateTargets[hi][3] : ty;
+                    int pLi = LocalIndex(prodX, prodY, win);
+                    bool prodOutside = pLi < 0 || interiorMask[pLi] == 0;
+                    bool alreadyCovered = false;
+                    for (int g = 0; g < res.Gates.Count; g++)
+                    {
+                        var eg = res.Gates[g];
+                        if (Distance(eg.X, eg.Y, tx, ty) <= 12 &&
+                            (!prodOutside || eg.OutX * (prodX - eg.X) + eg.OutY * (prodY - eg.Y) > 0))
+                        { alreadyCovered = true; break; }
+                    }
+                    if (alreadyCovered) continue;
+                    if (!tryPlaceGateTarget(tx, ty, prodX, prodY, true, false, 18, 10) &&
+                        !tryPlaceGateTarget(tx, ty, prodX, prodY, true, true, 18, 10) &&
+                        !tryPlaceGateTarget(tx, ty, prodX, prodY, false, false, 22, 10))
+                        tryPlaceGateTarget(tx, ty, prodX, prodY, false, true, 22, 10);
+                }
+            }
+
+            int preStdGateCount = res.Gates.Count;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                if (pass == 1 && res.Gates.Count > preStdGateCount) break;
+                for (int tg = 0; tg < targetGates.Count; tg++)
+                    tryPlaceGateTarget(targetGates[tg][0], targetGates[tg][1], -1, -1, false, pass == 1, 0, 12);
             }
 
             // 2. Single courtyard reachability BFS for O(1) stair ground-landing verification.
@@ -1004,12 +1283,16 @@ namespace Crusader.Game
             scratch.DilateMask(win.W, win.H, r1Belt, 2, r1BeltPlus2);
 
             // Build R2 pad exclusion mask: outside r3_dom, within 9t of open r3_dom edge, R1 U R1_Belt + 2,
-            // R1 stairs, straight 7t-wide R1 gate exit lanes (fwd -2..27, lat -3..3)
+            // R1 stairs, straight 7t-wide R1 gate exit lanes (fwd -2..27, lat -3..3), and active quarry/iron ox corridors.
+            List<int[]> unusedPreCrossings;
+            var preMineralCorridor = ComputeMineralHaulCorridors(scratch, win, keeps, buildings, owners,
+                null, null, 0, out unusedPreCrossings);
             var r2PadForbid = new byte[tiles];
             for (int i = 0; i < tiles; i++)
             {
                 if (r3Dom[i] == 0 || r3OpenMargin9[i] != 0 || r1Int[i] != 0 ||
-                    r1BeltPlus2[i] != 0 || r1StairF[i] != 0 || r1GateApr[i] != 0)
+                    r1BeltPlus2[i] != 0 || r1StairF[i] != 0 || r1GateApr[i] != 0 ||
+                    preMineralCorridor[i] != 0)
                     r2PadForbid[i] = 1;
             }
             var r1Gates = ring1.Sites.Where(s => GateMapper(s.Mapper)).ToList();
@@ -1171,7 +1454,12 @@ namespace Crusader.Game
             var builtWall = new int[builtCount];
             Array.Copy(scratch.ContourBuf, builtWall, builtCount);
 
-            // Place R2 gates aligned to R1 gates + 3-5 +2 projecting towers with verified stairs
+            // Detect active quarry/ox-tether/iron-mine -> stockpile ox corridors crossing Ring 2 contour
+            List<int[]> r2HaulCrossings;
+            var r2MineralCorridor = ComputeMineralHaulCorridors(scratch, win, keeps, buildings, owners,
+                scratch.R2Mask, builtWall, builtCount, out r2HaulCrossings);
+
+            // Place R2 gates aligned to R1 gates + wide haul gates on active quarry/iron corridors + 3-5 +2 projecting towers with verified stairs
             var gateTargets = new List<int[]>();
             foreach (var g in r1Gates)
             {
@@ -1208,7 +1496,7 @@ namespace Crusader.Game
 
             var placed = PlaceMinCutGatesAndTowers(scratch, win, scratch.R2Mask, builtWall, builtCount,
                 gateTargets, 2, 3, enemy, keeps, mapSize, buildForbid, walkBlock, cSeeds, read,
-                new[] { ring1 }, 14);
+                new[] { ring1 }, 14, r2HaulCrossings);
             if (placed.Gates.Count == 0) return null;
 
             // Compute single-owner wall belt (d=0 C1, d=1 C2, d=2 C3 flush w/ +2 wraps, d=3 CRENAL=26, 0-gap flush moat)
@@ -1221,7 +1509,7 @@ namespace Crusader.Game
                 if (baseForbid || !WithinWallRadiusCap(wx, wy, keeps, mapSize))
                     forbidMasonry[i] = 1;
                 if (baseForbid || r1StairF[i] != 0 || placed.StairReserve[i] != 0 ||
-                    r1GateApr[i] != 0 || placed.GateAprons[i] != 0 ||
+                    r1GateApr[i] != 0 || placed.GateAprons[i] != 0 || r2MineralCorridor[i] != 0 ||
                     (scratch.TerrainFlags[i] & CastlePlanScratch.FlagResource) != 0)
                     scratch.GlobalForbidMoat[i] = 1;
             }
@@ -1248,7 +1536,7 @@ namespace Crusader.Game
 
             var dryCorridor = new byte[tiles];
             for (int i = 0; i < tiles; i++)
-                if (placed.GateLocal[i] != 0 && obsExact[i] == 0) dryCorridor[i] = 1;
+                if ((placed.GateLocal[i] != 0 || r2MineralCorridor[i] != 0) && obsExact[i] == 0) dryCorridor[i] = 1;
 
             int failedRoutes = 0;
             Action<int> lockPath = pathLen =>
@@ -1297,6 +1585,13 @@ namespace Crusader.Game
                 if (!ok && (g.OutX != 0 || g.OutY != 0))
                     ok = scratch.BfsShortestPathClear(win.W, win.H, g.X + g.OutX * 3 - win.X0, g.Y + g.OutY * 3 - win.Y0,
                         oneGoalX, oneGoalY, 1, scratch.ClearMask, out pathLen);
+                if (!ok && (g.OutX != 0 || g.OutY != 0))
+                {
+                    oneGoalX[0] = g.X + g.OutX * 6 - win.X0;
+                    oneGoalY[0] = g.Y + g.OutY * 6 - win.Y0;
+                    ok = scratch.BfsShortestPathClear(win.W, win.H, g.X - win.X0, g.Y - win.Y0,
+                        oneGoalX, oneGoalY, 1, scratch.ClearMask, out pathLen);
+                }
                 if (ok) lockPath(pathLen);
                 else failedRoutes++;
             }
@@ -1465,6 +1760,8 @@ namespace Crusader.Game
             }
 
             // Solve 4x4 weighted min-cut (alphaBuild=12, alphaRes=26) -> CleanInterior guarding R2+2 -> ExtractContour (0 ford walls!)
+            var fullDomMask = new byte[tiles];
+            Buffer.BlockCopy(scratch.DomainMask, 0, fullDomMask, 0, tiles);
             scratch.SolveMinCut(win.W, win.H, 4, 12, 26, win.LushMap, scratch.SourceMask, scratch.DomainMask, scratch.R3Mask);
             var keepSeeds = new int[keeps.Count];
             int seedCount = 0;
@@ -1481,10 +1778,87 @@ namespace Crusader.Game
             scratch.ExtractContour(win.W, win.H, scratch.R3Mask, out builtCount, out naturalCount);
             if (builtCount < 8) return null;
 
+            // Cap PlanRing3 outer-overflow wall count on wide open maps (e.g. River Crossing 396-site bloat):
+            // natural-barrier basins (e.g. Crater Lake 115 sites) stay <= MaxRing3TargetBuiltWalls untouched;
+            // open-ground contours tighten DomainMask by distance band around a compact Ring 2 source
+            // (and alphaBuild=0 fallback) so Ring 3 stays compact and sustainable without starving midgame troops.
+            if (builtCount > MaxRing3TargetBuiltWalls)
+            {
+                var tightSrc = new byte[tiles];
+                var tightProt = new byte[tiles];
+                for (int i = 0; i < tiles; i++)
+                {
+                    bool inSrc = innerInt[i] != 0 || r1Int[i] != 0 ||
+                        ((innerMasonryDil4[i] != 0 || innerBeltDil2[i] != 0) &&
+                         (scratch.TerrainFlags[i] & CastlePlanScratch.FlagBarrier) == 0 &&
+                         (scratch.TerrainFlags[i] & CastlePlanScratch.FlagFord) == 0);
+                    if (inSrc)
+                    {
+                        int wx = win.X0 + (i % win.W), wy = win.Y0 + (i / win.W);
+                        if (WithinWallRadiusCap(wx, wy, keeps, mapSize))
+                            tightSrc[i] = 1;
+                    }
+                    if ((innerInt[i] != 0 || r1Int[i] != 0 || innerMasonryDil2[i] != 0) &&
+                        (scratch.TerrainFlags[i] & CastlePlanScratch.FlagFord) == 0)
+                        tightProt[i] = 1;
+                }
+                foreach (var g in r2GatesPre)
+                {
+                    int nx, ny; ring2.GateDirection(g, out nx, out ny);
+                    if (nx == 0 && ny == 0) continue;
+                    int px = -ny, py = nx;
+                    for (int fwd = -2; fwd <= 10; fwd++)
+                        for (int lat = -5; lat <= 5; lat++)
+                        {
+                            int gx = g.X + nx * fwd + px * lat, gy = g.Y + ny * fwd + py * lat;
+                            int li = LocalIndex(gx, gy, win);
+                            if (li >= 0 && (scratch.TerrainFlags[li] & CastlePlanScratch.FlagBarrier) == 0 &&
+                                (scratch.TerrainFlags[li] & CastlePlanScratch.FlagFord) == 0 &&
+                                WithinWallRadiusCap(gx, gy, keeps, mapSize))
+                            {
+                                tightSrc[li] = 1;
+                                tightProt[li] = 1;
+                            }
+                        }
+                }
+
+                var bestR3Mask = new byte[tiles];
+                Buffer.BlockCopy(scratch.R3Mask, 0, bestR3Mask, 0, tiles);
+                int bestBuilt = builtCount;
+                var bandMask = new byte[tiles];
+                int[] bands = { 24, 16, 12, 8 };
+                for (int bi = 0; bi < bands.Length && bestBuilt > MaxRing3TargetBuiltWalls; bi++)
+                {
+                    scratch.DilateMask(win.W, win.H, tightSrc, bands[bi], bandMask);
+                    for (int i = 0; i < tiles; i++)
+                    {
+                        if (tightSrc[i] != 0) scratch.DomainMask[i] = 1;
+                        else scratch.DomainMask[i] = (byte)((fullDomMask[i] != 0 && bandMask[i] != 0) ? 1 : 0);
+                    }
+                    scratch.SolveMinCut(win.W, win.H, 4, 12, 26, win.LushMap, tightSrc, scratch.DomainMask, scratch.R3Mask);
+                    scratch.CleanInterior(win.W, win.H, scratch.R3Mask, tightProt, keepSeeds, seedCount);
+                    int candBuilt, candNat;
+                    scratch.ExtractContour(win.W, win.H, scratch.R3Mask, out candBuilt, out candNat);
+                    if (candBuilt >= 8 && candBuilt < bestBuilt)
+                    {
+                        bestBuilt = candBuilt;
+                        Buffer.BlockCopy(scratch.R3Mask, 0, bestR3Mask, 0, tiles);
+                    }
+                }
+                Buffer.BlockCopy(bestR3Mask, 0, scratch.R3Mask, 0, tiles);
+                scratch.ExtractContour(win.W, win.H, scratch.R3Mask, out builtCount, out naturalCount);
+                if (builtCount < 8 || builtCount > MaxRing3HardBuiltWalls) return null;
+            }
+
             var builtWall = new int[builtCount];
             Array.Copy(scratch.ContourBuf, builtWall, builtCount);
 
-            // Place R3 gates (enemy + aligned to R2 gates) + +2 projecting towers with verified stairs
+            // Detect active quarry/ox-tether/iron-mine -> stockpile ox corridors crossing Ring 3 contour
+            List<int[]> r3HaulCrossings;
+            var r3MineralCorridor = ComputeMineralHaulCorridors(scratch, win, keeps, buildings, owners,
+                scratch.R3Mask, builtWall, builtCount, out r3HaulCrossings);
+
+            // Place R3 gates (enemy + aligned to R2 gates + wide quarry/iron haul gates) + +2 projecting towers with verified stairs
             var r2Gates = ring2 != null ? ring2.Sites.Where(s => GateMapper(s.Mapper)).ToList() : new List<Site>();
             var gateTargets = new List<int[]> { new[] { enemy.X, enemy.Y } };
             for (int g = 0; g < r2Gates.Count && gateTargets.Count < 3; g++)
@@ -1519,15 +1893,15 @@ namespace Crusader.Game
             }
             if (cSeeds.Count == 0 && seedCount > 0) cSeeds.Add(keepSeeds[0]);
 
-            int nSq3 = Math.Max(2, Math.Min(6, builtCount / 75 + 1));
-            int nLk3 = Math.Max(3, Math.Min(10, builtCount / 45 + 1));
+            int nSq3 = Math.Max(2, Math.Min(4, builtCount / 85 + 1));
+            int nLk3 = Math.Max(3, Math.Min(7, builtCount / 55 + 1));
             var innerRings = new List<TeamEnclosure>();
             if (ring1 != null) innerRings.Add(ring1);
             if (ring2 != null) innerRings.Add(ring2);
 
             var placed = PlaceMinCutGatesAndTowers(scratch, win, scratch.R3Mask, builtWall, builtCount,
                 gateTargets, nSq3, nLk3, enemy, keeps, mapSize, buildForbid, walkBlock, cSeeds, read,
-                innerRings, 18);
+                innerRings, 18, r3HaulCrossings);
             if (placed.Gates.Count == 0) return null;
 
             // Compute single-owner wall belt (d=0 C1, d=1 C2, d=2 C3, d=3 CRENAL=26, 0-gap flush moat)
@@ -1540,7 +1914,7 @@ namespace Crusader.Game
                 if (baseForbid || !WithinWallRadiusCap(wx, wy, keeps, mapSize))
                     forbidMasonry[i] = 1;
                 if (baseForbid || r1StairF[i] != 0 || r2StairF[i] != 0 || placed.StairReserve[i] != 0 ||
-                    r1GateApr[i] != 0 || r2GateApr[i] != 0 || placed.GateAprons[i] != 0 ||
+                    r1GateApr[i] != 0 || r2GateApr[i] != 0 || placed.GateAprons[i] != 0 || r3MineralCorridor[i] != 0 ||
                     (scratch.TerrainFlags[i] & CastlePlanScratch.FlagResource) != 0)
                     scratch.GlobalForbidMoat[i] = 1;
             }
@@ -1569,7 +1943,7 @@ namespace Crusader.Game
 
             var dryCorridor = new byte[tiles];
             for (int i = 0; i < tiles; i++)
-                if (placed.GateLocal[i] != 0 && obsExact[i] == 0) dryCorridor[i] = 1;
+                if ((placed.GateLocal[i] != 0 || r3MineralCorridor[i] != 0) && obsExact[i] == 0) dryCorridor[i] = 1;
 
             int failedRoutes = 0;
             Action<int> lockPath = pathLen =>
@@ -1618,6 +1992,13 @@ namespace Crusader.Game
                 if (!ok && (g.OutX != 0 || g.OutY != 0))
                     ok = scratch.BfsShortestPathClear(win.W, win.H, g.X + g.OutX * 3 - win.X0, g.Y + g.OutY * 3 - win.Y0,
                         oneGoalX, oneGoalY, 1, scratch.ClearMask, out pathLen);
+                if (!ok && (g.OutX != 0 || g.OutY != 0))
+                {
+                    oneGoalX[0] = g.X + g.OutX * 6 - win.X0;
+                    oneGoalY[0] = g.Y + g.OutY * 6 - win.Y0;
+                    ok = scratch.BfsShortestPathClear(win.W, win.H, g.X - win.X0, g.Y - win.Y0,
+                        oneGoalX, oneGoalY, 1, scratch.ClearMask, out pathLen);
+                }
                 if (ok) lockPath(pathLen);
                 else failedRoutes++;
             }
@@ -1664,6 +2045,7 @@ namespace Crusader.Game
 
             PopulateBeltInfoFromScratch(plan, scratch, win, scratch.R3Mask, placed, dryCorridor,
                 placed.GateAprons, info.DryCorridorTiles, info.GateApronTiles, info.StairAisleTiles);
+            if (plan.BeltInfo.Course1Sites.Count > MaxRing3BuiltWallSites) return null;
             foreach (var wSite in plan.BeltInfo.Course1Sites)
                 plan.Sites.Add(wSite);
             plan.DeduplicateSites();
@@ -1679,7 +2061,7 @@ namespace Crusader.Game
                     (ring2 != null && ring2.IsFlushMoatBelt(wx, wy));
                 if (obsExact[i] != 0 || isMoat || innerFarmMask[i] != 0 || (scratch.TerrainFlags[i] & CastlePlanScratch.FlagSolidObs) != 0)
                     preOvflObs[i] = 1;
-                if (preOvflObs[i] != 0 || masonryWorkBank[i] != 0 || dryCorridor[i] != 0 ||
+                if (preOvflObs[i] != 0 || masonryWorkBank[i] != 0 || dryCorridor[i] != 0 || r3MineralCorridor[i] != 0 ||
                     r1Int[i] != 0 || r1Belt[i] != 0 || r2Int[i] != 0 || r2Belt[i] != 0 ||
                     r1StairF[i] != 0 || r2StairF[i] != 0 || placed.StairReserve[i] != 0 ||
                     r1GateApr[i] != 0 || r2GateApr[i] != 0 || placed.GateAprons[i] != 0 ||

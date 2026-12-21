@@ -1395,6 +1395,7 @@ public sealed unsafe partial class Captain
         // Wartime Bread emergency cash floor: never spend gold on non-critical stone buys while Market stands and food <= 20.
         if(WartimeBreadEmergencyCashFloor(hud)>0)return false;
         if(!layerBreachObserved && IsSharedUnionCurtainThrottled(tick,hud,false))return false;
+        if(!layerBreachObserved && IsRing3CurtainThrottled(hud,false,false))return false;
         if(quarries>0) {
             quarrySurveyMisses=0;
             if(!hasFirstQuarry) {
