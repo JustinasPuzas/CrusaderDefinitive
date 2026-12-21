@@ -1020,6 +1020,20 @@ namespace Crusader.Game
             return false;
         }
 
+        public bool BlocksImmediateGateDoorway(int x, int y, bool includeGateBody = false)
+        {
+            foreach (var gate in Sites.Where(p => GateMapper(p.Mapper))) {
+                int dx, dy;
+                GateDirection(gate, out dx, out dy);
+                if (dx == 0 && dy == 0) continue;
+                int along = (x - gate.X) * dx + (y - gate.Y) * dy;
+                int across = Math.Abs((x - gate.X) * dy - (y - gate.Y) * dx);
+                if (across <= 3 && along >= -5 && along <= 5 && (includeGateBody || along != 0))
+                    return true;
+            }
+            return false;
+        }
+
         private static bool BlocksInnerGateOutlet(int x, int y, List<InnerGateCorridor> innerGates, bool allowReusedAxis)
         {
             if (innerGates == null || innerGates.Count == 0) return false;
@@ -1890,7 +1904,11 @@ namespace Crusader.Game
             var allAnchors=new List<int>(anchors);
             foreach(int ba in barrierAnchors)
                 if(!allAnchors.Contains(ba)) allAnchors.Add(ba);
-            if(allAnchors.Count<2)return false;
+            if(allAnchors.Count<2) {
+                if(blockedRun.Count<=4 && TryApplyValidatedBypass(blockedRun,new HashSet<int>(),original,survey,rings,buildings,read,baseline,true))
+                    return true;
+                return false;
+            }
 
             // Rank candidate endpoint pairs by separation (deterministic tie-break) and test up to 6 distinct pairs.
             // Allow barrier-to-barrier pairs (!aWall && !bWall) when separated across a 1-2 tile gap between two
@@ -1920,7 +1938,11 @@ namespace Crusader.Game
                 c=u.Item2.CompareTo(v.Item2);
                 return c!=0 ? c : u.Item3.CompareTo(v.Item3);
             });
-            if(pairs.Count==0)return false;
+            if(pairs.Count==0) {
+                if(blockedRun.Count<=4 && TryApplyValidatedBypass(blockedRun,new HashSet<int>(),original,survey,rings,buildings,read,baseline,true))
+                    return true;
+                return false;
+            }
 
             // Compute obstacle bounding box covering blockedRun plus any blocking building/farm footprint touching it.
             int obsMinX=int.MaxValue, obsMaxX=int.MinValue, obsMinY=int.MaxValue, obsMaxY=int.MinValue;
@@ -2055,10 +2077,13 @@ namespace Crusader.Game
                         return true;
                 }
             }
+            if(blockedRun.Count<=4 && TryApplyValidatedBypass(blockedRun,new HashSet<int>(),original,survey,rings,buildings,read,baseline,true))
+                return true;
             return false;
         }
         private bool TryApplyValidatedBypass(HashSet<int> replaced,HashSet<int> bypass,HashSet<int> original,Survey survey,
-            List<TeamEnclosure> innerRings,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,BypassBaseline baseline)
+            List<TeamEnclosure> innerRings,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,BypassBaseline baseline,
+            bool requirePhysicalContour=false)
         {
             var savedSites=Sites.ToList();
             var savedTowerAccess=Sites.Select(s=>s.TowerAccess).ToList();
@@ -2072,7 +2097,7 @@ namespace Crusader.Game
             HashSet<int> savedBeltMasonry=BeltInfo!=null ? new HashSet<int>(BeltInfo.MasonryTiles) : null;
             Dictionary<int,byte> savedBeltRoles=BeltInfo!=null ? new Dictionary<int,byte>(BeltInfo.RoleByKey) : null;
             ReplaceWalls(replaced,bypass,original,survey);
-            if(ValidateBypassResult(innerRings,buildings,read,baseline)) {
+            if(ValidateBypassResult(innerRings,buildings,read,baseline,requirePhysicalContour)) {
                 DeduplicateSites();
                 PopulateFlushMoatBelt();
                 return true;
@@ -2148,7 +2173,7 @@ namespace Crusader.Game
             var replaced=new HashSet<int>();
             for(int i=0;i<a;i++) replaced.Add(Key(cx+i*ix,cy));
             for(int i=0;i<b;i++) replaced.Add(Key(cx,cy+i*iy));
-            if(!replaced.IsSubsetOf(original))return false;
+            if(!replaced.Contains(targetKey) || !replaced.IsSubsetOf(original))return false;
             int start=Key(cx+a*ix,cy),end=Key(cx,cy+b*iy);
             // 1. Outward detour around the corner obstruction.
             for(int d=1;d<=16;d++) {

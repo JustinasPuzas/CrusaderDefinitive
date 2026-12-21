@@ -613,35 +613,35 @@ public sealed unsafe partial class Captain
             "2B: RecruitWorkforceEmergency at food=8, gold=75 allows 20g crossbow leaving exact 55g");
         cap.ObserveRegularHireCompletion(36131, 2);
 
-        // 2C. Hard policy=off behavior parity on healthy food > 20 states!
+        // 2C. Hard policy=off behavior parity on healthy food > 30 states!
         cap.closeWorkforceThreat = 0;
         cap.frontierThreat = 0;
         cap.frontierRoster.Clear();
         cap.frontierRoster[Crossbowman] = 4;
         cap.frontierRoster[Pikeman] = 2;
-        hud.total_food = 25; // > 20 -> healthy food parity!
+        hud.total_food = 31; // > 30 -> healthy food parity!
         hud.peasants_available_for_troops = 14;
         hud.resources[GoodBows] = 10;
         hud.resources[GoodCrossbows] = 0;
         hud.gold = 60; // fighters=6 < 8 & food>=25 -> legacy reserve=35 -> funds=25 -> hires 12g Archer leaving 48g!
         cap.SetFrontierRecruitPolicyWeights(null);
         RequireW24(cap.FrontierRecruitReserve(&hud, 6, 12, 2) == 35,
-            "2C: policy=off healthy food=25 reserve must stay exact legacy 35g");
+            "2C: policy=off healthy food=31 reserve must stay exact legacy 35g");
         cap.nextFrontierHire = 0;
         sink.Clear();
         cap.RecruitFrontier(36200, &hud);
         RequireW24(sink.Recruited.Count == 1 && sink.Recruited[0] == Enums.eChimps.CHIMP_TYPE_ARCHER,
-            "2C: policy=off healthy food=25, gold=60 must preserve exact baseline Archer hire (leaving 48g)");
+            "2C: policy=off healthy food=31, gold=60 must preserve exact baseline Archer hire (leaving 48g)");
 
-        // FundLayerServices also remains unblocked at food=25!
+        // FundLayerServices also remains unblocked at food=31!
         cap.counts[StoneBarracks] = 0;
         cap.nextLayerServiceStone = 0;
-        hud.total_food = 25;
+        hud.total_food = 31;
         hud.gold = 400;
         hud.resources[GoodStone] = 0;
         sink.Clear();
         RequireW24(cap.FundLayerServices(36250, &hud) && sink.Bought.Contains(Enums.Goods.STORED_STONE_BLOCKS),
-            "2C: FundLayerServices must remain unblocked on healthy food=25 state");
+            "2C: FundLayerServices must remain unblocked on healthy food=31 state");
     }
 
     // =========================================================================

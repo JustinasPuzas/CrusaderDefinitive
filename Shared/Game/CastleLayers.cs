@@ -1163,6 +1163,7 @@ public sealed partial class TeamEnclosure {
         internal List<Tuple<TeamEnclosure,OuterTierBaseline>> InnerBaselines=new List<Tuple<TeamEnclosure,OuterTierBaseline>>();
         internal Dictionary<int,int> FoodStepsBefore=new Dictionary<int,int>();
         internal Dictionary<int,int> ResourceStepsBefore=new Dictionary<int,int>();
+        internal HashSet<string> PreExistingInnerOutletBlockers=new HashSet<string>();
     }
     private BypassBaseline CaptureBypassBaseline(List<TeamEnclosure> innerRings,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read) {
         var b=new BypassBaseline();
@@ -1179,8 +1180,13 @@ public sealed partial class TeamEnclosure {
             bool pos=preVirtualSurvey.Cells.Contains(Key(og.X+7*dx,og.Y+7*dy));
             b.OwnGateOutlets.Add(Tuple.Create(og,neg,pos));
         }
-        foreach(var ring in innerRings) {
-            if(ring!=null)b.InnerBaselines.Add(Tuple.Create(ring,CaptureOuterBaseline(ring,preVirtualBuildings,preVirtualRead)));
+        for(int ri=0;ri<innerRings.Count;ri++) {
+            var ring=innerRings[ri];
+            if(ring==null)continue;
+            b.InnerBaselines.Add(Tuple.Create(ring,CaptureOuterBaseline(ring,preVirtualBuildings,preVirtualRead)));
+            foreach(var site in Sites.Where(p=>p.Mapper==25 || p.Mapper==110 || p.Mapper==113 || p.Mapper==27))
+                if(SiteBlocksInnerOutlet(ring,site))
+                    b.PreExistingInnerOutletBlockers.Add(ri+":"+site.Mapper+":"+site.X+":"+site.Y);
         }
         // Measure pre-bypass workplace step baselines on the pre-bypass virtual overlay so
         // sealing an unbuilt breach/rubble gap is compared apples-to-apples against the
@@ -1220,15 +1226,23 @@ public sealed partial class TeamEnclosure {
         }
         return false;
     }
-    private bool ValidateBypassResult(List<TeamEnclosure> innerRings,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,BypassBaseline baseline) {
-        foreach(var ring in innerRings) {
+    private bool ValidateBypassResult(List<TeamEnclosure> innerRings,IList<Building> buildings,Func<int,int,E.LogicDebugInfo> read,BypassBaseline baseline,bool requirePhysicalContour=false) {
+        int remainingPreExisting=0;
+        for(int ri=0;ri<innerRings.Count;ri++) {
+            var ring=innerRings[ri];
             if(ring==null)continue;
-            foreach(var site in Sites.Where(p=>p.Mapper==25 || p.Mapper==110 || p.Mapper==113 || p.Mapper==27))
-                if(SiteBlocksInnerOutlet(ring,site))return false;
+            foreach(var site in Sites.Where(p=>p.Mapper==25 || p.Mapper==110 || p.Mapper==113 || p.Mapper==27)) {
+                if(!SiteBlocksInnerOutlet(ring,site))continue;
+                string key=ri+":"+site.Mapper+":"+site.X+":"+site.Y;
+                if(!baseline.PreExistingInnerOutletBlockers.Contains(key))return false;
+                remainingPreExisting++;
+            }
         }
+        if(baseline.PreExistingInnerOutletBlockers.Count>0 && remainingPreExisting>baseline.PreExistingInnerOutletBlockers.Count)
+            return false;
         List<Building> virtualBuildings;Func<int,int,E.LogicDebugInfo> virtualRead;
         BuildVirtualPlanOverlay(this,buildings,read,out virtualBuildings,out virtualRead);
-        if(baseline.VirtualContourSealed && !PhysicalContour(virtualBuildings,virtualRead))
+        if((baseline.VirtualContourSealed || requirePhysicalContour) && !PhysicalContour(virtualBuildings,virtualRead))
             return false;
         if(!baseline.HasObservedIngress && baseline.FoodStepsBefore.Count==0 && baseline.ResourceStepsBefore.Count==0 &&
             baseline.InnerBaselines.All(ib=>!ib.Item2.HasObservedIngress))
