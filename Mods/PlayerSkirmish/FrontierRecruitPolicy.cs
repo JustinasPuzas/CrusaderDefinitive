@@ -55,21 +55,30 @@ public struct FrontierRecruitFeatures
     public double PostureAggression;
     public double SiegeOpportunity;
     public double MatchTempo;
+
+    // Widened seam urgency deficits (16..17)
+    public double TowerGarrisonDeficit;
+    public double HeavyScreenDeficit;
 }
 
 public static partial class FrontierRecruitPolicy
 {
     public const int ActionCount = 12;
-    public const int FeatureCount = 16;
+    public const int FeatureCount = 18;
     public const int CurvesPerAction = 3;
     public const int GlobalWeightOffset = ActionCount + ActionCount * CurvesPerAction; // 48
-    public const int GlobalWeightCount = 4;
-    public const int WeightCount = GlobalWeightOffset + GlobalWeightCount; // 52
+    public const int GlobalWeightCount = 8;
+    public const int LegacyWeightCount = 52;
+    public const int WeightCount = GlobalWeightOffset + GlobalWeightCount; // 56
 
     public const int WeightSpecialtyScaleIndex = 48;
     public const int WeightFocusScaleIndex = 49;
     public const int WeightCostScaleIndex = 50;
     public const int WeightThreatScaleIndex = 51;
+    public const int WeightReserveScaleIndex = 52;
+    public const int WeightSiegeReserveBiasIndex = 53;
+    public const int WeightTowerGarrisonUrgencyIndex = 54;
+    public const int WeightMeleeScreenUrgencyIndex = 55;
 
     private const int HorseCapCavalry = 40;
     private const int HorseCapOther = 18;
@@ -108,11 +117,15 @@ public static partial class FrontierRecruitPolicy
         0.65f, 0.45f, 0.55f, // 10: BedouinDemolisher
         0.75f, 0.55f, 0.35f, // 11: Assassin
 
-        // [48..51] Global affinity & tactical context scales
+        // [48..55] Global affinity, tactical context, reserve modulation & urgency weights
         1.00f, // 48: SpecialtyAffinityScale
         1.00f, // 49: FocusAffinityScale
         0.40f, // 50: CostEfficiencyScale
-        0.65f  // 51: ThreatDefenseScale
+        0.65f, // 51: ThreatDefenseScale
+        0.00f, // 52: ReserveScale (0.0 => 1.0x neutral)
+        0.00f, // 53: SiegeReserveBias (0.0 => 1.0x neutral)
+        0.40f, // 54: TowerGarrisonUrgency
+        0.35f  // 55: MeleeScreenUrgency
     };
 
     private static readonly double[] nominalCostEfficiency = new double[ActionCount]
@@ -147,6 +160,38 @@ public static partial class FrontierRecruitPolicy
         -1.0  // Assassin
     };
 
+    private static readonly double[] towerGarrisonRoleTag = new double[ActionCount]
+    {
+        0.0, // Hold
+        1.0, // Crossbowman
+        1.0, // Archer
+        1.0, // Bow
+        0.0, // Sling
+        0.0, // Horse
+        0.0, // Sword
+        0.0, // CamelLancer
+        0.0, // BedouinSkirmisher
+        0.0, // Sapper
+        0.0, // BedouinDemolisher
+        0.0  // Assassin
+    };
+
+    private static readonly double[] meleeScreenRoleTag = new double[ActionCount]
+    {
+        0.0, // Hold
+        0.0, // Crossbowman
+        0.0, // Archer
+        0.0, // Bow
+        0.0, // Sling
+        0.0, // Horse
+        1.0, // Sword
+        1.0, // CamelLancer
+        1.0, // BedouinSkirmisher
+        0.0, // Sapper
+        0.0, // BedouinDemolisher
+        1.0  // Assassin
+    };
+
     public static float[] CloneDefaultWeights()
     {
         float[] copy = new float[WeightCount];
@@ -158,15 +203,16 @@ public static partial class FrontierRecruitPolicy
     {
         if (weights == null)
             throw new ArgumentNullException("weights");
-        if (weights.Length != WeightCount)
-            throw new ArgumentException("Expected exactly " + WeightCount + " policy weights, got " + weights.Length + ".");
+        if (weights.Length != WeightCount && weights.Length != LegacyWeightCount)
+            throw new ArgumentException("Expected " + WeightCount + " (or legacy " + LegacyWeightCount + ") policy weights, got " + weights.Length + ".");
         float[] copy = new float[WeightCount];
-        for (int i = 0; i < WeightCount; i++) {
+        for (int i = 0; i < weights.Length; i++) {
             float v = weights[i];
             if (float.IsNaN(v) || float.IsInfinity(v))
                 throw new ArgumentException("Policy weight at index " + i + " must be finite.");
             copy[i] = v == 0.0f ? 0.0f : v;
         }
+        // Legacy 52-float vectors leave [52..55] padded with neutral 0.0f.
         return copy;
     }
 
@@ -229,11 +275,47 @@ public static partial class FrontierRecruitPolicy
         }
     }
 
+    public static double Clamp(double x, double min, double max)
+    {
+        if (x <= min) return min;
+        if (x >= max) return max;
+        return x;
+    }
+
     public static double Clamp01(double x)
     {
         if (x <= 0.0) return 0.0;
         if (x >= 1.0) return 1.0;
         return x;
+    }
+
+    public static double ComputeReserveScale(float[] weights)
+    {
+        if (weights == null) return 1.0;
+        if (weights.Length != WeightCount)
+            throw new ArgumentException("weights");
+        return Clamp(1.0 + 0.5 * Math.Tanh((double)weights[WeightReserveScaleIndex]), 0.35, 1.40);
+    }
+
+    public static double ComputeSiegeReserveBias(float[] weights)
+    {
+        if (weights == null) return 1.0;
+        if (weights.Length != WeightCount)
+            throw new ArgumentException("weights");
+        return Clamp(1.0 + 0.5 * Math.Tanh((double)weights[WeightSiegeReserveBiasIndex]), 0.0, 1.25);
+    }
+
+    public static int ModulateReserve(int baseReserve, bool needSiegeReserve, int food, float[] weights)
+    {
+        int siegeAdd = needSiegeReserve ? 240 : 0;
+        if (weights == null)
+            return baseReserve + siegeAdd;
+        double reserveScale = ComputeReserveScale(weights);
+        double siegeBias = ComputeSiegeReserveBias(weights);
+        int modulated = (int)Math.Round(baseReserve * reserveScale)
+            + (needSiegeReserve ? (int)Math.Round(240.0 * siegeBias) : 0);
+        int floor = food < 20 ? 150 : 35;
+        return modulated < floor ? floor : modulated;
     }
 
     public static double Smoothstep(double t)
@@ -285,6 +367,39 @@ public static partial class FrontierRecruitPolicy
         int tick,
         out FrontierRecruitFeatures features)
     {
+        ExtractFeatures(
+            funds, food, stockedCrossbowPairs, stockedBows,
+            fighters, guard, shooters, melee, horses, camelLancers,
+            activeHomeThreat, enemyCount, heavyEnemies, rangedEnemies,
+            enemySiegeEngines, enemyForts, postureAggression,
+            focus, assassinOpening, peaceActive, tick, 0, out features);
+    }
+
+    public static void ExtractFeatures(
+        int funds,
+        int food,
+        int stockedCrossbowPairs,
+        int stockedBows,
+        int fighters,
+        int guard,
+        int shooters,
+        int melee,
+        int horses,
+        int camelLancers,
+        int activeHomeThreat,
+        int enemyCount,
+        int heavyEnemies,
+        int rangedEnemies,
+        int enemySiegeEngines,
+        int enemyForts,
+        double postureAggression,
+        FrontierRecruitFocus focus,
+        bool assassinOpening,
+        bool peaceActive,
+        int tick,
+        int towerGarrisonSlots,
+        out FrontierRecruitFeatures features)
+    {
         features = default(FrontierRecruitFeatures);
         features.FundsLevel = Clamp01(funds / 400.0);
         features.FoodSecurity = Clamp01(food / 80.0);
@@ -307,6 +422,14 @@ public static partial class FrontierRecruitPolicy
             ? 1.0
             : (assassinOpening ? 0.85 : (focus == FrontierRecruitFocus.Army ? 0.5 : 0.0));
         features.MatchTempo = peaceActive ? 0.0 : Clamp01(tick / 60000.0);
+
+        features.TowerGarrisonDeficit = towerGarrisonSlots > 0
+            ? Clamp01((towerGarrisonSlots - shooters) / (double)towerGarrisonSlots)
+            : 0.0;
+        int heavyScreenTarget = Math.Min(heavyEnemies, Math.Max(0, fighters) / 3);
+        features.HeavyScreenDeficit = (heavyEnemies >= 6 && heavyScreenTarget > 0 && melee < heavyScreenTarget)
+            ? Clamp01((heavyScreenTarget - melee) / (double)heavyScreenTarget)
+            : 0.0;
     }
 
     public static uint BuildLegalMask(
@@ -567,6 +690,8 @@ public static partial class FrontierRecruitPolicy
         double focusAff = StaticFocusAffinity(focus, action);
         double costTerm = nominalCostEfficiency[action] * Smoothstep(features.TreasuryTight);
         double threatTerm = defenseRoleTag[action] * Smoothstep(features.HomeThreat);
+        double towerGarrisonTerm = towerGarrisonRoleTag[action] * features.TowerGarrisonDeficit;
+        double meleeScreenTerm = meleeScreenRoleTag[action] * features.HeavyScreenDeficit;
         int baseIdx = ActionCount + action * CurvesPerAction;
         return (double)weights[action]
             + (double)weights[baseIdx] * c0
@@ -575,7 +700,9 @@ public static partial class FrontierRecruitPolicy
             + (double)weights[WeightSpecialtyScaleIndex] * specAff
             + (double)weights[WeightFocusScaleIndex] * focusAff
             + (double)weights[WeightCostScaleIndex] * costTerm
-            + (double)weights[WeightThreatScaleIndex] * threatTerm;
+            + (double)weights[WeightThreatScaleIndex] * threatTerm
+            + (double)weights[WeightTowerGarrisonUrgencyIndex] * towerGarrisonTerm
+            + (double)weights[WeightMeleeScreenUrgencyIndex] * meleeScreenTerm;
     }
 
     public static void ScoreAll(

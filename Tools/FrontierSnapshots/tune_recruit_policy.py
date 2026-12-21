@@ -44,17 +44,22 @@ ACTION_NAMES = (
     "Assassin",
 )
 ACTION_COUNT = len(ACTION_NAMES)
-FEATURE_COUNT = 16
+FEATURE_COUNT = 18
 CURVES_PER_ACTION = 3
 GLOBAL_WEIGHT_OFFSET = ACTION_COUNT + ACTION_COUNT * CURVES_PER_ACTION  # 48
-GLOBAL_WEIGHT_COUNT = 4
-WEIGHT_COUNT = GLOBAL_WEIGHT_OFFSET + GLOBAL_WEIGHT_COUNT  # 52
+GLOBAL_WEIGHT_COUNT = 8
+LEGACY_WEIGHT_COUNT = 52
+WEIGHT_COUNT = GLOBAL_WEIGHT_OFFSET + GLOBAL_WEIGHT_COUNT  # 56
 assert WEIGHT_COUNT == snapshot.POLICY_WEIGHT_COUNT
 
 WEIGHT_SPECIALTY_SCALE_INDEX = 48
 WEIGHT_FOCUS_SCALE_INDEX = 49
 WEIGHT_COST_SCALE_INDEX = 50
 WEIGHT_THREAT_SCALE_INDEX = 51
+WEIGHT_RESERVE_SCALE_INDEX = 52
+WEIGHT_SIEGE_RESERVE_BIAS_INDEX = 53
+WEIGHT_TOWER_GARRISON_URGENCY_INDEX = 54
+WEIGHT_MELEE_SCREEN_URGENCY_INDEX = 55
 
 HORSE_CAP_CAVALRY = 40
 HORSE_CAP_OTHER = 18
@@ -102,6 +107,36 @@ _DEFENSE_ROLE_TAG = (
     -1.0,  # Assassin
 )
 
+_TOWER_GARRISON_ROLE_TAG = (
+    0.0,  # Hold
+    1.0,  # Crossbowman
+    1.0,  # Archer
+    1.0,  # Bow
+    0.0,  # Sling
+    0.0,  # Horse
+    0.0,  # Sword
+    0.0,  # CamelLancer
+    0.0,  # BedouinSkirmisher
+    0.0,  # Sapper
+    0.0,  # BedouinDemolisher
+    0.0,  # Assassin
+)
+
+_MELEE_SCREEN_ROLE_TAG = (
+    0.0,  # Hold
+    0.0,  # Crossbowman
+    0.0,  # Archer
+    0.0,  # Bow
+    0.0,  # Sling
+    0.0,  # Horse
+    1.0,  # Sword
+    1.0,  # CamelLancer
+    1.0,  # BedouinSkirmisher
+    0.0,  # Sapper
+    0.0,  # BedouinDemolisher
+    1.0,  # Assassin
+)
+
 _CURVE_LABELS = (
     ("Hold.TreasuryTight", "Hold.CalmArmy", "Hold.SafeHome"),
     ("Crossbowman.StockedRanged", "Crossbowman.EnemyHeavy", "Crossbowman.RangedHeadroom"),
@@ -125,6 +160,10 @@ WEIGHT_LABELS = (
         "Global:FocusAffinityScale",
         "Global:CostEfficiencyScale",
         "Global:ThreatDefenseScale",
+        "Global:ReserveScale",
+        "Global:SiegeReserveBias",
+        "Global:TowerGarrisonUrgency",
+        "Global:MeleeScreenUrgency",
     )
 )
 
@@ -144,8 +183,9 @@ _DEFAULT_WEIGHTS_RAW = [
     0.65, 0.60, 0.45,  # 9: Sapper
     0.65, 0.45, 0.55,  # 10: BedouinDemolisher
     0.75, 0.55, 0.35,  # 11: Assassin
-    # [48..51] Global scales
+    # [48..55] Global scales, reserve modulation & urgency weights
     1.00, 1.00, 0.40, 0.65,
+    0.00, 0.00, 0.40, 0.35,
 ]
 
 _SPECIALTY_AFFINITY = {
@@ -188,12 +228,47 @@ def policy_weights_sha256(weights):
     return snapshot.policy_weights_sha256(list(weights))
 
 
+def clamp(x, lo, hi):
+    if x <= lo:
+        return float(lo)
+    if x >= hi:
+        return float(hi)
+    return float(x)
+
+
 def clamp01(x):
     if x <= 0.0:
         return 0.0
     if x >= 1.0:
         return 1.0
     return float(x)
+
+
+def compute_reserve_scale(weights):
+    if weights is None:
+        return 1.0
+    w = canonicalize_weights(weights)
+    return clamp(1.0 + 0.5 * math.tanh(w[WEIGHT_RESERVE_SCALE_INDEX]), 0.35, 1.40)
+
+
+def compute_siege_reserve_bias(weights):
+    if weights is None:
+        return 1.0
+    w = canonicalize_weights(weights)
+    return clamp(1.0 + 0.5 * math.tanh(w[WEIGHT_SIEGE_RESERVE_BIAS_INDEX]), 0.0, 1.25)
+
+
+def modulate_reserve(base_reserve, need_siege_reserve, food, weights):
+    siege_add = 240 if need_siege_reserve else 0
+    if weights is None:
+        return int(base_reserve) + siege_add
+    reserve_scale = compute_reserve_scale(weights)
+    siege_bias = compute_siege_reserve_bias(weights)
+    modulated = int(round(base_reserve * reserve_scale)) + (
+        int(round(240.0 * siege_bias)) if need_siege_reserve else 0
+    )
+    floor = 150 if food < 20 else 35
+    return floor if modulated < floor else modulated
 
 
 def smoothstep(t):
@@ -251,6 +326,8 @@ class RecruitFeatures:
     posture_aggression: float
     siege_opportunity: float
     match_tempo: float
+    tower_garrison_deficit: float = 0.0
+    heavy_screen_deficit: float = 0.0
 
 
 def extract_features(
@@ -276,11 +353,23 @@ def extract_features(
     assassin_opening,
     peace_active,
     tick,
+    tower_garrison_slots=0,
 ):
     focus_norm = parse_focus(focus)
     siege_opp = (
         1.0 if focus_norm == "siege"
         else (0.85 if assassin_opening else (0.5 if focus_norm == "army" else 0.0))
+    )
+    tower_garrison_deficit = (
+        clamp01((tower_garrison_slots - shooters) / float(tower_garrison_slots))
+        if tower_garrison_slots > 0
+        else 0.0
+    )
+    heavy_screen_target = min(heavy_enemies, max(0, fighters) // 3)
+    heavy_screen_deficit = (
+        clamp01((heavy_screen_target - melee) / float(heavy_screen_target))
+        if (heavy_enemies >= 6 and heavy_screen_target > 0 and melee < heavy_screen_target)
+        else 0.0
     )
     return RecruitFeatures(
         funds_level=clamp01(funds / 400.0),
@@ -299,6 +388,8 @@ def extract_features(
         posture_aggression=clamp01(posture_aggression),
         siege_opportunity=siege_opp,
         match_tempo=0.0 if peace_active else clamp01(tick / 60000.0),
+        tower_garrison_deficit=tower_garrison_deficit,
+        heavy_screen_deficit=heavy_screen_deficit,
     )
 
 
@@ -463,6 +554,8 @@ def _score_action_canonical(action, features, specialty, focus, w):
     focus_aff = static_focus_affinity(focus, action)
     cost_term = _NOMINAL_COST_EFFICIENCY[action] * smoothstep(features.treasury_tight)
     threat_term = _DEFENSE_ROLE_TAG[action] * smoothstep(features.home_threat)
+    tower_garrison_term = _TOWER_GARRISON_ROLE_TAG[action] * features.tower_garrison_deficit
+    melee_screen_term = _MELEE_SCREEN_ROLE_TAG[action] * features.heavy_screen_deficit
     base_idx = ACTION_COUNT + action * CURVES_PER_ACTION
     return (
         w[action]
@@ -473,6 +566,8 @@ def _score_action_canonical(action, features, specialty, focus, w):
         + w[WEIGHT_FOCUS_SCALE_INDEX] * focus_aff
         + w[WEIGHT_COST_SCALE_INDEX] * cost_term
         + w[WEIGHT_THREAT_SCALE_INDEX] * threat_term
+        + w[WEIGHT_TOWER_GARRISON_URGENCY_INDEX] * tower_garrison_term
+        + w[WEIGHT_MELEE_SCREEN_URGENCY_INDEX] * melee_screen_term
     )
 
 
@@ -758,7 +853,7 @@ def export_csharp_weight_table(
     namespace=None,
     metadata=None,
 ):
-    """Export a 52-float weight vector as pure C# 5 static readonly float[] source."""
+    """Export a 56-float weight vector as pure C# 5 static readonly float[] source."""
     ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
     if not ident_re.match(class_name):
         raise ValueError(f"Invalid C# class name: {class_name!r}")
@@ -1372,10 +1467,28 @@ class RecruitPolicyTuner:
 # CLI
 # ---------------------------------------------------------------------------
 
-def load_config(path):
-    raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+def load_warm_start_weights(path):
+    """Load a 56-float (or legacy 52-float, zero-padded) warm-start weight vector from JSON."""
+    weights, _ = _extract_weights_from_json(path)
+    return weights
+
+
+def load_config(path, *, warm_start=None):
+    config_path = Path(path)
+    raw = json.loads(config_path.read_text(encoding="utf-8-sig"))
     train_saves = tuple(SnapshotSaveSpec.from_dict(item) for item in raw["train_saves"])
     unseen_saves = tuple(SnapshotSaveSpec.from_dict(item) for item in raw["unseen_saves"])
+    if warm_start is not None:
+        initial_weights = tuple(load_warm_start_weights(warm_start))
+    elif raw.get("warm_start"):
+        ws_path = Path(raw["warm_start"])
+        if not ws_path.is_absolute():
+            ws_path = config_path.parent / ws_path
+        initial_weights = tuple(load_warm_start_weights(ws_path))
+    elif raw.get("initial_weights"):
+        initial_weights = tuple(canonicalize_weights(list(raw["initial_weights"])))
+    else:
+        initial_weights = ()
     return TuningConfig(
         train_saves=train_saves,
         unseen_saves=unseen_saves,
@@ -1387,7 +1500,7 @@ def load_config(path):
         seed=int(raw.get("seed", 1234)),
         sigma=float(raw.get("sigma", DEFAULT_SIGMA)),
         weight_bound=float(raw.get("weight_bound", DEFAULT_WEIGHT_BOUND)),
-        initial_weights=tuple(raw.get("initial_weights", ())),
+        initial_weights=initial_weights,
         strict_f0942a88=bool(raw.get("strict_f0942a88", True)),
     )
 
@@ -1397,7 +1510,7 @@ def _extract_weights_from_json(path):
     if isinstance(raw, list):
         return canonicalize_weights(raw), {}
     if isinstance(raw, dict):
-        if "best_candidate" in raw and isinstance(raw["best_candidate"], dict):
+        if "best_candidate" in raw and isinstance(raw["best_candidate"], dict) and raw["best_candidate"].get("weights") is not None:
             return canonicalize_weights(raw["best_candidate"]["weights"]), {
                 "source": Path(path).name,
             }
@@ -1405,7 +1518,13 @@ def _extract_weights_from_json(path):
             return canonicalize_weights(raw["policyWeights"]), {}
         if "weights" in raw:
             return canonicalize_weights(raw["weights"]), {}
-    raise ValueError(f"Could not find a 52-float weight vector in {path}")
+        if "cma" in raw and isinstance(raw["cma"], dict) and raw["cma"].get("mean") is not None:
+            return canonicalize_weights(raw["cma"]["mean"]), {
+                "source": Path(path).name,
+            }
+    raise ValueError(
+        f"Could not find a {WEIGHT_COUNT}-float (or legacy {LEGACY_WEIGHT_COUNT}-float) weight vector in {path}"
+    )
 
 
 def main(argv=None):
@@ -1414,6 +1533,8 @@ def main(argv=None):
 
     p_plan = sub.add_parser("plan", help="Validate config and print launch budget breakdown")
     p_plan.add_argument("--config", type=Path, required=True)
+    p_plan.add_argument("--warm-start", type=Path, default=None,
+                        help="Optional weights JSON (56 or legacy 52 floats, summary.json, or checkpoint.json)")
 
     p_run = sub.add_parser("run", help="Run or resume the staged Sep-CMA-ES tuning schedule")
     p_run.add_argument("--config", type=Path, required=True)
@@ -1422,9 +1543,11 @@ def main(argv=None):
     p_run.add_argument("--reservation", type=Path, required=True, help="Active native slot receipt JSON")
     p_run.add_argument("--build", type=Path, default=None, help="Optional pre-compiled controller build dir")
     p_run.add_argument("--build-sha256", default=None, help="Pinned controller.json SHA-256")
+    p_run.add_argument("--warm-start", type=Path, default=None,
+                       help="Optional weights JSON (56 or legacy 52 floats, summary.json, or checkpoint.json) to seed CMA-ES mean")
     p_run.add_argument("--resume", action="store_true", help="Resume from existing checkpoint.json")
 
-    p_exp = sub.add_parser("export", help="Export a 52-float weight vector to a C# 5 static table")
+    p_exp = sub.add_parser("export", help="Export a 56-float (or legacy 52-float) weight vector to a C# 5 static table")
     p_exp.add_argument("--input", type=Path, required=True, help="JSON file (list, summary.json, or checkpoint.json)")
     p_exp.add_argument("--out", type=Path, required=True, help="Destination .cs file")
     p_exp.add_argument("--class-name", default="FrontierRecruitPolicy")
@@ -1433,9 +1556,14 @@ def main(argv=None):
 
     args = cli.parse_args(argv)
     if args.command == "plan":
-        cfg = load_config(args.config)
+        cfg = load_config(args.config, warm_start=args.warm_start)
         cfg.validate()
-        print(json.dumps(estimate_launch_plan(cfg), indent=2, sort_keys=True))
+        plan = estimate_launch_plan(cfg)
+        plan["weight_count"] = WEIGHT_COUNT
+        plan["initial_weights_sha256"] = policy_weights_sha256(
+            list(cfg.initial_weights) if cfg.initial_weights else default_weights()
+        )
+        print(json.dumps(plan, indent=2, sort_keys=True))
         return 0
     if args.command == "export":
         weights, meta = _extract_weights_from_json(args.input)
@@ -1451,7 +1579,7 @@ def main(argv=None):
         print("Exported", args.out, "SHA-256", policy_weights_sha256(weights))
         return 0
 
-    cfg = load_config(args.config)
+    cfg = load_config(args.config, warm_start=args.warm_start)
     runner = SnapshotSweepRunner(
         data_dir=args.data,
         reservation_path=args.reservation,

@@ -58,8 +58,8 @@ class RestoreTest(unittest.TestCase):
                              dict(tick=101, clock=102, survivors=0,
                                   peaceEndTick=90, peaceEndClock=91, peaceActive=False))
 
-            # Diagnostic policyWeights plumbing: valid 52-float array passes cleanly; empty / wrong-length rejected.
-            weights = [round((i - 26) * 0.05, 4) for i in range(snapshot.POLICY_WEIGHT_COUNT)]
+            # Diagnostic policyWeights plumbing: valid 56-float array AND legacy 52-float array (padded to 56) pass cleanly; empty / wrong-length rejected.
+            weights = [round((i - 28) * 0.05, 4) for i in range(snapshot.POLICY_WEIGHT_COUNT)]
             write(folder / "request.json", dict(mode="resume", frontier="The Copper Rider",
                                                 tick=100, rivals=1, ticks=20, peaceMinutes=1,
                                                 policyWeights=weights))
@@ -69,7 +69,17 @@ class RestoreTest(unittest.TestCase):
             self.assertAlmostEqual(diag["policyWeight0"], weights[0], places=5)
             self.assertAlmostEqual(diag["policyWeightLast"], weights[-1], places=5)
 
-            for bad_weights in ([], [0.1] * 10):
+            legacy_weights = [round((i - 26) * 0.05, 4) for i in range(snapshot.LEGACY_POLICY_WEIGHT_COUNT)]
+            write(folder / "request.json", dict(mode="resume", frontier="The Copper Rider",
+                                                tick=100, rivals=1, ticks=20, peaceMinutes=1,
+                                                policyWeights=legacy_weights))
+            subprocess.run([str(exe), "Data"], cwd=folder, check=True, timeout=10)
+            diag_legacy = json.loads((folder / "diagnostic.json").read_text())
+            self.assertEqual(diag_legacy["policyWeightCount"], snapshot.POLICY_WEIGHT_COUNT)
+            self.assertAlmostEqual(diag_legacy["policyWeight0"], legacy_weights[0], places=5)
+            self.assertAlmostEqual(diag_legacy["policyWeightLast"], 0.0, places=5)
+
+            for bad_weights in ([], [0.1] * 10, [0.1] * 55, [0.1] * 57):
                 write(folder / "request.json", dict(mode="resume", frontier="The Copper Rider",
                                                     tick=100, rivals=1, ticks=20, peaceMinutes=1,
                                                     policyWeights=bad_weights))
@@ -412,7 +422,7 @@ console.log(JSON.stringify(probe(html)));
 
         # Invalid policyWeights rejected before launching native process
         before_calls = self.launch.call_count
-        for bad in ([0.0] * 10, [True] + [0.0] * 51, ["bad"] + [0.0] * 51):
+        for bad in ([0.0] * 10, [0.0] * 55, [0.0] * 57, [True] + [0.0] * 55, ["bad"] + [0.0] * 55):
             bad_variants = self.root / "bad-variants.json"
             write(bad_variants, [
                 dict(name="bad", posture="balanced", focus="balanced", milestone="automatic", policyWeights=bad),
