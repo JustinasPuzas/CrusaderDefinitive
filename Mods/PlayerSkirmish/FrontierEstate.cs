@@ -447,7 +447,7 @@ public sealed unsafe partial class Captain
         var read=layerTerrain ?? Terrain;
         var stockpileReserve=StockpileExpansionReserve(world,InnerLayer,read);
         Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py) ||
-            stockpileReserve.Contains(EstateCell(px,py));
+            stockpileReserve.Contains(EstateCell(px,py)) || TileBlockedByInFlightSettlement(px,py);
         Func<int,int,bool> allowed=(px,py)=>{
             if(IsFarmSiteRejected(Orchard,px,py,clock))return false;
             int lx=px, ly=py, ox=px-OrchardOriginOffset, oy=py-OrchardOriginOffset;
@@ -818,7 +818,7 @@ public sealed unsafe partial class Captain
         bool hasAppleTrees;
         FarmPlotGeometry(plan.Type,out originOffset,out plotWidth,out minOasis,out hasAppleTrees);
         Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py) ||
-            stockpileReserve.Contains(EstateCell(px,py));
+            stockpileReserve.Contains(EstateCell(px,py)) || TileBlockedByInFlightSettlement(px,py);
         Func<int,int,bool> allowed=(px,py)=>{
             if(IsFarmSiteRejected(plan.Type,px,py,clock))return false;
             int lx=px, ly=py, ox=px-originOffset, oy=py-originOffset;
@@ -1037,7 +1037,7 @@ public sealed unsafe partial class Captain
         reason=null;
         var stockpileReserve=StockpileExpansionReserve(world,InnerLayer);
         Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py) ||
-            stockpileReserve.Contains(EstateCell(px,py));
+            stockpileReserve.Contains(EstateCell(px,py)) || TileBlockedByInFlightSettlement(px,py);
         var tiles=new Dictionary<int,E.LogicDebugInfo>();
         Func<int,int,E.LogicDebugInfo> read=(px,py)=>{
             int cell=EstateCell(px,py);
@@ -1758,6 +1758,10 @@ public sealed unsafe partial class Captain
         why = "outside the keep's estate";
         int distance = SupportDistance(home.X,home.Y,x,y);
         if (!WithinKeepEstate(home,buildings,x,y)) return false;
+        if (FootprintOverlapsInFlightSettlement(plan.Type, x, y)) {
+            why = "overlaps in-flight settlement build";
+            return false;
+        }
 
         why = "no matching local resource";
         if (IsFertileFarm(plan.Type) && ground.town_oasis<=0) return false;
@@ -1995,7 +1999,7 @@ public sealed unsafe partial class Captain
         var read=layerTerrain ?? Terrain;
         var stockpileReserve=StockpileExpansionReserve(world,InnerLayer,read);
         Func<int,int,bool> reserved=(px,py)=>Reserved(px,py) || reservedOuter!=null && reservedOuter.Reserved(px,py) ||
-            stockpileReserve.Contains(EstateCell(px,py));
+            stockpileReserve.Contains(EstateCell(px,py)) || TileBlockedByInFlightSettlement(px,py);
         // When keep body tiles are painted, SelectFrontierWoodcutterSite verifies full reciprocal
         // WorkerGroundComponent connectivity (including open gate detours); otherwise require EstateApproach.
         bool hasPaintedKeep=false;
@@ -2214,7 +2218,7 @@ public sealed unsafe partial class Captain
         var piles = own.Where(z => z.Type == Stockpile).ToList();
         if (piles.Count == 0) return new List<CastleServicePolicy.StockpilePad>();
         Func<int,int,bool> wallReserved = (px,py) => Reserved(px,py) || reservedOuter != null && reservedOuter.Reserved(px,py) ||
-            FrontierMineralReserved(Stockpile, px, py);
+            FrontierMineralReserved(Stockpile, px, py) || TileBlockedByInFlightSettlement(px, py);
         Func<int,int,bool> eligible = (px,py) => StockpileExpansionSiteEligible(buildings, px, py);
         var region = frontierName != null ? InnerLayer : null;
         var combined = new List<CastleServicePolicy.StockpilePad>();
@@ -2234,7 +2238,7 @@ public sealed unsafe partial class Captain
         // If all candidates honoring the full +/-3 speculative wall/outer-ring margin are exhausted or cooling,
         // broaden to adjacent faces that still clear actual walls (+/-1), towers (+/-3), gates/outlets, moats & minerals.
         if (!combined.Any(c => !IsStockpileSiteCooling(c.X, c.Y, clock))) {
-            Func<int,int,bool> strictWall = (px,py) => StrictStockpileWallBlocked(px, py);
+            Func<int,int,bool> strictWall = (px,py) => StrictStockpileWallBlocked(px, py) || TileBlockedByInFlightSettlement(px, py);
             addUnique(CastleServicePolicy.StockpileExpansionCandidates(piles, layerTerrain, strictWall, eligible));
         }
         if (combined.Count == 0) return combined;

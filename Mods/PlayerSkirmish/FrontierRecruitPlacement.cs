@@ -62,16 +62,24 @@ public sealed unsafe partial class Captain
         var region = LayerServiceRegion(plan.Building.Name);
         var stockpileReserve = StockpileExpansionReserve(buildings, InnerLayer);
         Func<int,int,bool> reserved = (x,y) => Reserved(x,y) || reservedOuter != null && reservedOuter.Reserved(x,y) ||
-            stockpileReserve.Contains(RecruitSiteKey(x,y));
+            stockpileReserve.Contains(RecruitSiteKey(x,y)) || TileBlockedByInFlightSettlement(x,y);
         bool isStoneBarracks = plan.Type == (int)Structure.STRUCT_BARRACKS_STONE;
-        int rtMin = isStoneBarracks ? CastleServicePolicy.StoneBarracksMinOffset : -RecruitFootprintRadius;
-        int rtMax = isStoneBarracks ? CastleServicePolicy.StoneBarracksMaxOffset : RecruitFootprintRadius;
+        bool isMercenaryPost = plan.Type == (int)Structure.STRUCT_BARRACKS_WOOD;
+        bool isFourQuadBarracks = isStoneBarracks || isMercenaryPost;
+        int rtMin = isMercenaryPost ? CastleServicePolicy.MercenaryPostMinOffset :
+            isStoneBarracks ? CastleServicePolicy.StoneBarracksMinOffset : -RecruitFootprintRadius;
+        int rtMax = isMercenaryPost ? CastleServicePolicy.MercenaryPostMaxOffset :
+            isStoneBarracks ? CastleServicePolicy.StoneBarracksMaxOffset : RecruitFootprintRadius;
         Func<int,int,E.LogicDebugInfo,string> geometricAllowed = (x,y,tile) => {
             if (FrontierMineralReserved(plan.Type,x,y) ||
-                StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve))
+                StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve) ||
+                FootprintOverlapsInFlightSettlement(plan.Type,x,y))
                 return null;
-            if (isStoneBarracks) {
-                if (!CastleServicePolicy.StoneBarracksFootprintValid(x,y,layerTerrain)) return null;
+            if (isFourQuadBarracks) {
+                bool valid = isMercenaryPost
+                    ? CastleServicePolicy.MercenaryPostFootprintValid(x,y,layerTerrain)
+                    : CastleServicePolicy.StoneBarracksFootprintValid(x,y,layerTerrain);
+                if (!valid) return null;
                 for (int dx = rtMin; dx <= rtMax; dx++)
                     for (int dy = rtMin; dy <= rtMax; dy++)
                         if (reserved(x+dx,y+dy) || FrontierMineralReserved(plan.Type,x+dx,y+dy))
@@ -82,12 +90,14 @@ public sealed unsafe partial class Captain
         };
         Func<int,int,E.LogicDebugInfo,string> allowed = (x,y,tile) => {
             if (InitialRecruitSiteCoolingDown(recruitSiteRetryAfter,plan.Type,x,y,clock) ||
-                IsLayerSiteRejected(plan.Building.Name,x,y))
+                IsLayerSiteRejected(plan.Building.Name,x,y) ||
+                IsSettlementSiteRejected(plan.Type,x,y,clock))
                 return null;
             return geometricAllowed(x,y,tile);
         };
 
-        if (region == null) return SelectInitialRecruitSite(home,radius,layerTerrain,reserved,allowed);
+        if (region == null) return SelectInitialRecruitSite(home,radius,layerTerrain,reserved,allowed,
+            checkUnlayeredRoute: true, minOff: rtMin, maxOff: rtMax);
 
         var routePlan = shared != null && ringStage >= 2 ? shared : region;
         var localRoutes = ActingKeepRoutes(routePlan,buildings,layerTerrain,12);
@@ -103,9 +113,11 @@ public sealed unsafe partial class Captain
         var routes = localRoutes ?? getWideRoutes();
         if (routes == null || routes.Count == 0) return null;
         Func<int,int,int> recruitCooldown = (x,y) => {
-            int after;
-            return recruitSiteRetryAfter.TryGetValue(RecruitSiteRetryKey(plan.Type,x,y), out after) && clock < after
-                ? layerPlacementTick + (after - clock) : 0;
+            int after, cool = 0;
+            if (recruitSiteRetryAfter.TryGetValue(RecruitSiteRetryKey(plan.Type,x,y), out after) && clock < after)
+                cool = layerPlacementTick + (after - clock);
+            int settleCool = SettlementSiteCooldownUntil(plan.Type,x,y,clock);
+            return settleCool > cool ? settleCool : cool;
         };
         InitialRecruitSite candidateSite = null;
         int targetX = home.X, targetY = home.Y;
@@ -121,14 +133,14 @@ public sealed unsafe partial class Captain
                 reaches = wider != null && InitialRecruitTouchesRoute(x,y,wider,rtMin,rtMax);
             }
             if (!reaches) return false;
-            int rim = InitialRecruitRim(x,y,layerTerrain,reserved);
+            int rim = InitialRecruitRim(x,y,layerTerrain,reserved,rtMin,rtMax);
             if (rim < 0) return false;
             candidateSite = new InitialRecruitSite {
                 X = x, Y = y, RimObstructions = rim,
                 Reason = why + (region.ContainsInterior(x,y,4) ? ", protected recruiting site" : ", exterior/Tier-2 recruiting fallback")
             };
             return true;
-        }, stockpileReserve, respectRetryAfter: false, externalCooldownUntil: recruitCooldown);
+        }, stockpileReserve, respectRetryAfter: false, externalCooldownUntil: recruitCooldown, settlementClock: clock);
         InitialRecruitSite protectedSite = placed && candidateSite != null &&
             candidateSite.X == targetX && candidateSite.Y == targetY ? candidateSite : null;
 
@@ -137,15 +149,15 @@ public sealed unsafe partial class Captain
                 (x,y) => reserved(x,y) || region.ContainsInterior(x,y,0) ||
                     layerCapacity.Values.SelectMany(slots => slots).Any(p => Math.Abs(p.X-x)<7 && Math.Abs(p.Y-y)<7),
                 (x,y,tile) => {
-                    bool touches = InitialRecruitTouchesRoute(x,y,routes);
+                    bool touches = InitialRecruitTouchesRoute(x,y,routes,rtMin,rtMax);
                     if (!touches) {
                         var wider = getWideRoutes();
-                        touches = wider != null && InitialRecruitTouchesRoute(x,y,wider);
+                        touches = wider != null && InitialRecruitTouchesRoute(x,y,wider,rtMin,rtMax);
                     }
                     if (!touches) return null;
                     string why = allowed(x,y,tile);
                     return why == null ? null : why + ", reachable outside fallback";
-                }, checkUnlayeredRoute: false));
+                }, checkUnlayeredRoute: false, minOff: rtMin, maxOff: rtMax));
     }
 
     private static InitialRecruitSite ResolveProtectedRecruitSite(int type, InitialRecruitSite protectedSite,
@@ -169,7 +181,8 @@ public sealed unsafe partial class Captain
 
     private static InitialRecruitSite SelectInitialRecruitSite(Building keep, int radius,
         Func<int,int,E.LogicDebugInfo> read, Func<int,int,bool> reserved,
-        Func<int,int,E.LogicDebugInfo,string> estateAllowed, bool checkUnlayeredRoute = true)
+        Func<int,int,E.LogicDebugInfo,string> estateAllowed, bool checkUnlayeredRoute = true,
+        int minOff = -RecruitFootprintRadius, int maxOff = RecruitFootprintRadius)
     {
         int keepX = keep.X + 3, keepY = keep.Y + 3;
         var cache = new Dictionary<int,E.LogicDebugInfo>();
@@ -181,23 +194,28 @@ public sealed unsafe partial class Captain
             return ground;
         };
         var candidates = new List<InitialRecruitSite>();
-        for (int dx = -radius / 4 * 4; dx <= radius; dx += 4) {
-            for (int dy = -radius / 4 * 4; dy <= radius; dy += 4) {
-                if (Math.Max(Math.Abs(dx),Math.Abs(dy)) < 8) continue;
-                int x = keepX + dx, y = keepY + dy;
-                int rim = InitialRecruitRim(x,y,tile,reserved);
-                if (rim < 0) continue;
-                string reason = estateAllowed(x,y,tile(x,y));
-                if (reason != null) candidates.Add(new InitialRecruitSite {
-                    X = x, Y = y, RimObstructions = rim, Reason = reason
-                });
+        Action<int> scan = stride => {
+            int start = -radius / stride * stride;
+            for (int dx = start; dx <= radius; dx += stride) {
+                for (int dy = start; dy <= radius; dy += stride) {
+                    if (Math.Max(Math.Abs(dx),Math.Abs(dy)) < 8) continue;
+                    int x = keepX + dx, y = keepY + dy;
+                    int rim = InitialRecruitRim(x,y,tile,reserved,minOff,maxOff);
+                    if (rim < 0) continue;
+                    string reason = estateAllowed(x,y,tile(x,y));
+                    if (reason != null) candidates.Add(new InitialRecruitSite {
+                        X = x, Y = y, RimObstructions = rim, Reason = reason
+                    });
+                }
             }
-        }
+        };
+        scan(4);
+        if (candidates.Count == 0 && maxOff > RecruitFootprintRadius) scan(2);
         // Room around the pad is a siting preference, not a native clearance rule.
         return candidates.OrderBy(site => site.RimObstructions)
             .ThenBy(site => SupportDistance(site.X,site.Y,keepX,keepY))
             .ThenBy(site => site.X).ThenBy(site => site.Y)
-            .FirstOrDefault(site => !checkUnlayeredRoute || InitialRecruitReachesKeep(site,keep,radius + 7,tile));
+            .FirstOrDefault(site => !checkUnlayeredRoute || InitialRecruitReachesKeep(site,keep,radius + 7,tile,minOff,maxOff));
     }
 
     private static bool RecruitDryGround(E.LogicDebugInfo tile)
@@ -206,12 +224,13 @@ public sealed unsafe partial class Captain
             (tile.logic_layer & (MoatFlag | PlannedMoatFlag)) == 0 && !EstateTree(tile);
     }
 
-    private static int InitialRecruitRim(int x, int y, Func<int,int,E.LogicDebugInfo> read, Func<int,int,bool> reserved)
+    private static int InitialRecruitRim(int x, int y, Func<int,int,E.LogicDebugInfo> read, Func<int,int,bool> reserved,
+        int minOff = -RecruitFootprintRadius, int maxOff = RecruitFootprintRadius)
     {
-        int rim = 0, edge = RecruitFootprintRadius + 1;
-        for (int dx = -edge; dx <= edge; dx++) {
-            for (int dy = -edge; dy <= edge; dy++) {
-                bool inFootprint = Math.Max(Math.Abs(dx),Math.Abs(dy)) <= RecruitFootprintRadius;
+        int rim = 0, negEdge = minOff - 1, posEdge = maxOff + 1;
+        for (int dx = negEdge; dx <= posEdge; dx++) {
+            for (int dy = negEdge; dy <= posEdge; dy++) {
+                bool inFootprint = dx >= minOff && dx <= maxOff && dy >= minOff && dy <= maxOff;
                 var tile = read(x+dx,y+dy);
                 if (inFootprint) {
                     if (!RecruitDryGround(tile) || reserved(x+dx,y+dy)) return -1;
@@ -224,23 +243,24 @@ public sealed unsafe partial class Captain
     }
 
     private static bool InitialRecruitReachesKeep(InitialRecruitSite site, Building keep, int radius,
-        Func<int,int,E.LogicDebugInfo> read)
+        Func<int,int,E.LogicDebugInfo> read, int minOff = -RecruitFootprintRadius, int maxOff = RecruitFootprintRadius)
     {
-        const int edge = RecruitFootprintRadius + 1;
+        int negEdge = minOff - 1, posEdge = maxOff + 1;
         var visited = new HashSet<int>();
         var open = new Queue<int>();
         Action<int,int> tryVisit = (x,y) => {
+            int dx = x - site.X, dy = y - site.Y;
             if (!GameWorld.ContainsCoordinate(x,y) ||
                 SupportDistance(x,y,keep.X+3,keep.Y+3) > radius ||
-                SupportDistance(x,y,site.X,site.Y) <= RecruitFootprintRadius) return;
+                (dx >= minOff && dx <= maxOff && dy >= minOff && dy <= maxOff)) return;
             int key = RecruitSiteKey(x,y);
             if (visited.Add(key) && RecruitDryGround(read(x,y))) open.Enqueue(key);
         };
-        for (int offset = -RecruitFootprintRadius; offset <= RecruitFootprintRadius; offset++) {
-            tryVisit(site.X+offset,site.Y-edge);
-            tryVisit(site.X+offset,site.Y+edge);
-            tryVisit(site.X-edge,site.Y+offset);
-            tryVisit(site.X+edge,site.Y+offset);
+        for (int offset = minOff; offset <= maxOff; offset++) {
+            tryVisit(site.X+offset,site.Y+negEdge);
+            tryVisit(site.X+offset,site.Y+posEdge);
+            tryVisit(site.X+negEdge,site.Y+offset);
+            tryVisit(site.X+posEdge,site.Y+offset);
         }
         while (open.Count > 0) {
             int key = open.Dequeue(), x = key / GameWorld.NativeWidth, y = key % GameWorld.NativeWidth;
