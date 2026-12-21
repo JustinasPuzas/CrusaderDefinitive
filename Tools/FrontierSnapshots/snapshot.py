@@ -435,13 +435,21 @@ def capture(args, lease):
 CHOICES = {"posture": ("balanced", "fortify", "raid", "assault"),
            "focus": ("balanced", "mobile", "ranged", "heavy"),
            "milestone": ("automatic", "economy", "outer_wall", "muster", "relief")}
-POLICY_WEIGHT_COUNT = 52
+POLICY_WEIGHT_COUNT = 56
+LEGACY_POLICY_WEIGHT_COUNT = 52
 
 
 def canonicalize_policy_weights(weights):
-    """Validate and round-trip a diagnostic policyWeights vector to IEEE-754 float32."""
-    if not isinstance(weights, list) or len(weights) != POLICY_WEIGHT_COUNT:
-        raise ValueError(f"policyWeights must be a JSON list of exactly {POLICY_WEIGHT_COUNT} finite numbers")
+    """Validate and round-trip a diagnostic policyWeights vector to 56 IEEE-754 float32s.
+
+    Accepts 56-float vectors directly, or legacy 52-float vectors padded with neutral 0.0f
+    for w[52..55] (ReserveScale, SiegeReserveBias, TowerGarrisonUrgency, MeleeScreenUrgency).
+    """
+    if not isinstance(weights, list) or len(weights) not in (POLICY_WEIGHT_COUNT, LEGACY_POLICY_WEIGHT_COUNT):
+        raise ValueError(
+            f"policyWeights must be a JSON list of {POLICY_WEIGHT_COUNT} "
+            f"(or legacy {LEGACY_POLICY_WEIGHT_COUNT}) finite numbers"
+        )
     canonical = []
     for index, raw in enumerate(weights):
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
@@ -457,6 +465,8 @@ def canonicalize_policy_weights(weights):
         if not math.isfinite(f32):
             raise ValueError(f"policyWeights[{index}] overflows float32")
         canonical.append(0.0 if f32 == 0.0 else f32)
+    while len(canonical) < POLICY_WEIGHT_COUNT:
+        canonical.append(0.0)
     return canonical
 
 
@@ -470,9 +480,16 @@ def policy_weights_sha256(weights):
 def _load_policy_weights_file(path):
     raw = read(path)
     if isinstance(raw, dict):
-        if "policyWeights" not in raw:
-            raise ValueError("Policy weights JSON object must contain a 'policyWeights' array")
-        raw = raw["policyWeights"]
+        if "best_candidate" in raw and isinstance(raw["best_candidate"], dict) and "weights" in raw["best_candidate"]:
+            raw = raw["best_candidate"]["weights"]
+        elif "policyWeights" in raw:
+            raw = raw["policyWeights"]
+        elif "weights" in raw:
+            raw = raw["weights"]
+        else:
+            raise ValueError(
+                "Policy weights JSON object must contain 'policyWeights', 'weights', or 'best_candidate.weights'"
+            )
     return canonicalize_policy_weights(raw)
 
 

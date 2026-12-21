@@ -70,12 +70,15 @@ unsafe partial class Captain
     public void SetFrontierRecruitPolicyWeights(float[] weights)
     {
         if (weights == null || weights.Length == 0) { policyWeights = null; return; }
-        if (weights.Length != 52)
-            throw new ArgumentException("Expected 52 policy weights.");
-        for (int i = 0; i < weights.Length; i++)
+        if (weights.Length != 56 && weights.Length != 52)
+            throw new ArgumentException("Expected 56 (or legacy 52) policy weights.");
+        float[] copy = new float[56];
+        for (int i = 0; i < weights.Length; i++) {
             if (float.IsNaN(weights[i]) || float.IsInfinity(weights[i]))
                 throw new ArgumentException("Non-finite policy weight.");
-        policyWeights = (float[])weights.Clone();
+            copy[i] = weights[i] == 0.0f ? 0.0f : weights[i];
+        }
+        policyWeights = copy;
     }
     public void ConfigureRecording(string session, int seat, int size) {}
     public void StartRecording(string[] names, string data) {}

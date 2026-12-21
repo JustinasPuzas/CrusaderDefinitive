@@ -78,7 +78,7 @@ public sealed unsafe partial class Captain
 
     internal void BuildDiscretionaryRecruitInput(int tick,E.PlayStateReturnData* hud,int fighters,int guard,
         int shooters,int melee,int horses,int funds,int paidSupplyReserve,bool crossbows,bool bows,
-        bool allowFieldSiegePrep,out FrontierRecruitFeatures features,out uint legalMask)
+        bool allowFieldSiegePrep,int towerGarrisonSlots,out FrontierRecruitFeatures features,out uint legalMask)
     {
         bool hasBarracks=Count(counts,StoneBarracks)>0;
         int stockedCrossbowPairs=hasBarracks
@@ -93,7 +93,7 @@ public sealed unsafe partial class Captain
             funds,hud->total_food,stockedCrossbowPairs,stockedBows,
             fighters,guard,shooters,melee,horses,camelLancers,
             activeHomeThreat,enemyCount,heavyEnemies,rangedEnemies,siegeEngines,enemyForts,
-            PostureAggression(),recruitFocus,assassinOpening,peaceActive,tick,
+            PostureAggression(),recruitFocus,assassinOpening,peaceActive,tick,towerGarrisonSlots,
             out features);
         legalMask=FrontierRecruitPolicy.BuildLegalMask(
             funds,hud->gold,paidSupplyReserve,shooters,guard,activeHomeThreat,
@@ -511,12 +511,13 @@ public sealed unsafe partial class Captain
         // Pay for a field piece before spending the entire treasury on infantry.
         int siegeEngineTarget=IsSiegeFocus(focus) || IsAggressivePosture(posture) ? 3 : 2;
         int siegeReserveFighters=IsSiegeFocus(focus) ? Math.Max(14,guard-2) : guard;
-        if(!IsDefensivePosture(posture) && !IsBoomPosture(posture) &&
+        bool needSiegeReserve=!IsDefensivePosture(posture) && !IsBoomPosture(posture) &&
             frontierThreat==0 && fighters>=siegeReserveFighters && melee>=2 && hud->total_food>=25 &&
             Count(counts,EngineersGuild)>0 && freeFieldEngineers>=2 &&
-            Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet)<siegeEngineTarget)
-            reserve+=240;
-        return reserve;
+            Count(frontierRoster,FieldCatapult)+Count(frontierRoster,FieldTrebuchet)<siegeEngineTarget;
+        if(frontierRecruitPolicyWeights==null)
+            return needSiegeReserve ? reserve+240 : reserve;
+        return FrontierRecruitPolicy.ModulateReserve(reserve,needSiegeReserve,hud->total_food,frontierRecruitPolicyWeights);
     }
 
     // Discretionary recruitment bias driven by WarRoom posture & focus (after hard
@@ -583,6 +584,7 @@ public sealed unsafe partial class Captain
 
     private void RecruitFrontier(int tick,E.PlayStateReturnData* hud)
     {
+        bool policyActive=frontierRecruitPolicyWeights!=null;
         int nativeClock=hud->game_time;
         if(nativeClock<nextFrontierHire || hud->gold<14)return;
         if(closeWorkforceThreat>=7)lastWorkforceAssault=nativeClock;
@@ -635,24 +637,38 @@ public sealed unsafe partial class Captain
         bool tierAPatrolRecruiting=tierAPatrolActive && tick-lastTierAPatrolSurvey<=400 && frontierThreat<5 &&
             (TierAPatrolRidersNeeded>0 || TierAPatrolEngineersNeeded>0) &&
             TierAPatrolPolicy.CanFundTierAPatrol(Count(counts,MercenaryPost)>0,Count(counts,EngineersGuild)>0,hud->gold,hud->total_food);
-        if(!tierAPatrolRecruiting && WantCavalryHorseArcher(hud,fighters,shooters,melee,horses,funds) &&
+        if(!policyActive && !tierAPatrolRecruiting && WantCavalryHorseArcher(hud,fighters,shooters,melee,horses,funds) &&
             RecruitFrontierUnit(tick,hud,(Enums.eChimps)Horse))
             return;
         int towerGarrisonSlots=StandingTowerGarrisonSlots();
-        int rangedGuard=Math.Max(guard,towerGarrisonSlots);
-        if(crossbows && EffectiveFrontierCount(Crossbowman,tick)<rangedGuard &&
-            (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) {
-            RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_XBOWMAN);return;
-        }
-        // Immediately recruit zero-leather European Archers (12g) to man tower roofs on early/0-peace
-        // and P2-Unlock starts (and on low-grass maps), progressively rotating to Crossbowmen as workshops mature.
-        if(bows && (frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers || !crossbows || towerGarrisonSlots>0) &&
-            shooters<rangedGuard && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud)) {
-            RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER);return;
-        }
-        if(towerGarrisonSlots>0 && !crossbows && !bows && Count(counts,MercenaryPost)>0 &&
-            shooters<towerGarrisonSlots && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW,hud)) {
-            RecruitFrontierUnit(tick,hud,(Enums.eChimps)Bow);return;
+        if(!policyActive) {
+            int rangedGuard=Math.Max(guard,towerGarrisonSlots);
+            if(crossbows && EffectiveFrontierCount(Crossbowman,tick)<rangedGuard &&
+                (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) {
+                RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_XBOWMAN);return;
+            }
+            // Immediately recruit zero-leather European Archers (12g) to man tower roofs on early/0-peace
+            // and P2-Unlock starts (and on low-grass maps), progressively rotating to Crossbowmen as workshops mature.
+            if(bows && (frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers || !crossbows || towerGarrisonSlots>0) &&
+                shooters<rangedGuard && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud)) {
+                RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER);return;
+            }
+            if(towerGarrisonSlots>0 && !crossbows && !bows && Count(counts,MercenaryPost)>0 &&
+                shooters<towerGarrisonSlots && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW,hud)) {
+                RecruitFrontierUnit(tick,hud,(Enums.eChimps)Bow);return;
+            }
+        } else {
+            // Minimal tower-garrison safety floor when policy is active: only hard-force stocked
+            // Crossbowman/Archer up to Math.Min(4, towerGarrisonSlots), never hard-buying 75g Arab Bows.
+            int towerFloor=Math.Min(4,towerGarrisonSlots);
+            if(shooters<towerFloor) {
+                if(crossbows && (paidSupplyReserve==0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) {
+                    RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_XBOWMAN);return;
+                }
+                if(bows && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud)) {
+                    RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER);return;
+                }
+            }
         }
         if(Count(counts,BedouinStockade)>0 && frontierLord!=null && frontierLord.Health<frontierLord.MaxHealth &&
             Count(frontierRoster,BedouinHealer)<2 && funds>110) {
@@ -701,7 +717,7 @@ public sealed unsafe partial class Captain
             return;
         }
         if(RecruitFrontierMoat(tick,hud))return;
-        if(Count(counts,MercenaryPost)==0) {
+        if(!policyActive && Count(counts,MercenaryPost)==0) {
             if(Count(counts,StoneBarracks)>0 && hud->resources[GoodBows]>0 &&
                 funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud))
                 RecruitFrontierUnit(tick,hud,Enums.eChimps.CHIMP_TYPE_ARCHER);
@@ -722,17 +738,25 @@ public sealed unsafe partial class Captain
         int type=0;
         // Skirmishers throw replenishing spears but do little in close combat
         // against a column of pikemen and swordsmen. Keep a paid melee reserve.
-        if(heavyEnemies>=6 && melee<
-                Math.Max(5,Math.Min(heavyEnemies,fighters/3)) && funds>=100 && tick%30!=0)
-            type=Sword;
-        else if(shooters<guard && (frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers || tick%30!=0 || frontierThreat>=5))
-            type=bows && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud) ? Archer
-                : funds>=(frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers ? UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW,hud) : 85) ? Bow : Sling;
-        else if((allowFieldSiegePrep || IsSiegeFocus(focus)) && Count(counts,EngineersGuild)>0 && funds>420 &&
-            Count(frontierRoster,Engineer)<(specialty==FrontierLords.Specialty.Siege?12:8))
-            type=Engineer;
-        else if(tick%40==0) type=FrontierSupportRecruitType(hud);
-        if(type==0 && Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0)
+        if(!policyActive) {
+            if(heavyEnemies>=6 && melee<
+                    Math.Max(5,Math.Min(heavyEnemies,fighters/3)) && funds>=100 && tick%30!=0)
+                type=Sword;
+            else if(shooters<guard && (frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers || tick%30!=0 || frontierThreat>=5))
+                type=bows && funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARCHER,hud) ? Archer
+                    : funds>=(frontierRangedComp.Mode==RangedCompositionMode.MajorityArchers ? UnitGoldCost(Enums.eChimps.CHIMP_TYPE_ARAB_BOW,hud) : 85) ? Bow : Sling;
+            else if((allowFieldSiegePrep || IsSiegeFocus(focus)) && Count(counts,EngineersGuild)>0 && funds>420 &&
+                Count(frontierRoster,Engineer)<(specialty==FrontierLords.Specialty.Siege?12:8))
+                type=Engineer;
+            else if(tick%40==0) type=FrontierSupportRecruitType(hud);
+        } else if(Count(counts,MercenaryPost)>0) {
+            if((allowFieldSiegePrep || IsSiegeFocus(focus)) && Count(counts,EngineersGuild)>0 && funds>420 &&
+                Count(frontierRoster,Engineer)<(specialty==FrontierLords.Specialty.Siege?12:8))
+                type=Engineer;
+            else if(tick%40==0) type=FrontierSupportRecruitType(hud);
+        }
+        if(type==0 && Count(counts,StoneBarracks)>0 && hud->resources[GoodPikes]>0 && hud->resources[GoodMetalArmour]>0 &&
+            (Count(counts,MercenaryPost)>0 || funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_PIKEMAN,hud)))
             type=Pikeman;
         if(type==0 && Count(counts,StoneBarracks)>0 && hud->resources[GoodSwords]>0 && hud->resources[GoodMetalArmour]>0 &&
             funds>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_SWORDSMAN,hud))
@@ -742,15 +766,24 @@ public sealed unsafe partial class Captain
             type=Maceman;
         // The strategic director's posture and focus bias discretionary recruits after the
         // keep, engineer crew, stocked barracks weapons, and allied siege escort have had first call.
-        if(type==0 && frontierRecruitPolicyWeights!=null) {
-            FrontierRecruitFeatures features;
-            uint legalMask;
-            BuildDiscretionaryRecruitInput(tick,hud,fighters,guard,shooters,melee,horses,
-                funds,paidSupplyReserve,crossbows,bows,allowFieldSiegePrep,out features,out legalMask);
-            FrontierRecruitAction chosen=FrontierRecruitPolicy.SelectAction(
-                ref features,specialty,FrontierRecruitPolicy.ParseFocus(focus),legalMask,frontierRecruitPolicyWeights);
-            if(chosen==FrontierRecruitAction.Hold) return;
-            type=FrontierRecruitPolicy.ActionToChimpType(chosen);
+        if(type==0 && policyActive) {
+            if(funds>=12 || (crossbows && paidSupplyReserve==0 && hud->gold>=UnitGoldCost(Enums.eChimps.CHIMP_TYPE_XBOWMAN,hud))) {
+                FrontierRecruitFeatures features;
+                uint legalMask;
+                BuildDiscretionaryRecruitInput(tick,hud,fighters,guard,shooters,melee,horses,
+                    funds,paidSupplyReserve,crossbows,bows,allowFieldSiegePrep,towerGarrisonSlots,out features,out legalMask);
+                FrontierRecruitAction chosen=FrontierRecruitPolicy.SelectAction(
+                    ref features,specialty,FrontierRecruitPolicy.ParseFocus(focus),legalMask,frontierRecruitPolicyWeights);
+                if(chosen==FrontierRecruitAction.Hold) {
+                    if((legalMask & ~1u)==0u)
+                        TryRecruitDefensiveFallback(tick,hud,fighters,guard,shooters,melee,horses);
+                    return;
+                }
+                type=FrontierRecruitPolicy.ActionToChimpType(chosen);
+            } else {
+                TryRecruitDefensiveFallback(tick,hud,fighters,guard,shooters,melee,horses);
+                return;
+            }
         }
         if(type==0) {
             int biased=SelectPostureDiscretionaryRecruit(tick,hud,fighters,guard,shooters,melee,horses,funds,paidSupplyReserve,crossbows,bows);

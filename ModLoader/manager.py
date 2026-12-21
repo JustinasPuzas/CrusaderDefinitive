@@ -146,6 +146,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "6bca575485a4bb15ead21f88b8e7317e21d8a882949df3586748c4293bf93ae1",  # e2b4d215: Wave 2.1 fixes (MP-Two Falls PlanRing1 relaxed ally halo & follower-triggered Shared Union, Bow Ridge StoneBarracks true 10x10 [-2..+7] & 4-fail BypassCurtain, Tier B >=2 tower threshold) release
         "9b2891575b70ccdc55e3dbfbe80ae8ec8d81ab8f8650c825a41c8928bf441a77",  # c428c277: P0 Captain.RefreshCurtain duplicate-key ArgumentException fix & TeamEnclosure/Castle site deduplication release
         "d395fc085bc5d0d4cd8a68540921bc79019c6e4ace15c7928281e657345c9066",  # da7dc59c: FrontierSettlement universal lockstep async confirmation, in-flight pad protection & DE 2.8.2 Mercenary Post (86) 10x10 footprint release
+        "433c3589a82900936d247ec1fdef7a59cd7eb20e6767121e0f76eeb31baf6925",  # f1aaeade: Wave 3 CMA-ES v2 Part 1 (56-float FrontierRecruitPolicy seam over reserve, tower garrison, cavalry & guard ceilings, policy=off bit-identical) release
     }),
 }
 
