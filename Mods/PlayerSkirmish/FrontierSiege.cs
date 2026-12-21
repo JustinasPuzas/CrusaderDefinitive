@@ -619,6 +619,8 @@ public sealed unsafe partial class Captain
         int reserve=FrontierRecruitReserve(hud,fighters,guard,melee);
         int paidSupplyReserve=CopperPaidSupplyReserve(hud);
         if(paidSupplyReserve>reserve) reserve=paidSupplyReserve;
+        int wartimeBreadFloor=WartimeBreadEmergencyCashFloor(hud);
+        if(wartimeBreadFloor>reserve) reserve=wartimeBreadFloor;
         int pendingDebits=paidSupplyReserve>0 ? 0 : PendingGoldDebits(nativeClock);
         int funds=hud->gold-reserve-pendingDebits;
         if(funds<10) {

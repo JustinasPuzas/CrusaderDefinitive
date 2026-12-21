@@ -63,22 +63,22 @@ public sealed unsafe partial class Captain
         var stockpileReserve = StockpileExpansionReserve(buildings, InnerLayer);
         Func<int,int,bool> reserved = (x,y) => Reserved(x,y) || reservedOuter != null && reservedOuter.Reserved(x,y) ||
             stockpileReserve.Contains(RecruitSiteKey(x,y)) || TileBlockedByInFlightSettlement(x,y);
-        bool isStoneBarracks = plan.Type == (int)Structure.STRUCT_BARRACKS_STONE;
-        bool isMercenaryPost = plan.Type == (int)Structure.STRUCT_BARRACKS_WOOD;
-        bool isFourQuadBarracks = isStoneBarracks || isMercenaryPost;
-        int rtMin = isMercenaryPost ? CastleServicePolicy.MercenaryPostMinOffset :
-            isStoneBarracks ? CastleServicePolicy.StoneBarracksMinOffset : -RecruitFootprintRadius;
-        int rtMax = isMercenaryPost ? CastleServicePolicy.MercenaryPostMaxOffset :
-            isStoneBarracks ? CastleServicePolicy.StoneBarracksMaxOffset : RecruitFootprintRadius;
+        bool isFourQuadBarracks = IsFourQuadBarracks(plan.Type);
+        int rtMin = -RecruitFootprintRadius, rtMax = RecruitFootprintRadius;
+        if (isFourQuadBarracks) FourQuadBarracksBounds(plan.Type, out rtMin, out rtMax);
         Func<int,int,E.LogicDebugInfo,string> geometricAllowed = (x,y,tile) => {
             if (FrontierMineralReserved(plan.Type,x,y) ||
                 StockpileExpansionBlocked(plan.Type,x,y,buildings,stockpileReserve) ||
-                FootprintOverlapsInFlightSettlement(plan.Type,x,y))
+                FootprintHitsPlannedStairPad(plan.Type,x,y) ||
+                FootprintOverlapsInFlightSettlement(plan.Type,x,y) ||
+                AlliedRing1ServiceBlocked(plan.Type,x,y,buildings,layerTerrain))
                 return null;
             if (isFourQuadBarracks) {
-                bool valid = isMercenaryPost
-                    ? CastleServicePolicy.MercenaryPostFootprintValid(x,y,layerTerrain)
-                    : CastleServicePolicy.StoneBarracksFootprintValid(x,y,layerTerrain);
+                bool valid = plan.Type == (int)Structure.STRUCT_BARRACKS_WOOD
+                    ? CastleServicePolicy.MercenaryPostFootprintValid(x,y,layerTerrain,rtMin,rtMax)
+                    : plan.Type == (int)Structure.STRUCT_BEDOUIN_STOCKADE
+                        ? CastleServicePolicy.BedouinStockadeFootprintValid(x,y,layerTerrain,rtMin,rtMax)
+                        : CastleServicePolicy.StoneBarracksFootprintValid(x,y,layerTerrain,rtMin,rtMax);
                 if (!valid) return null;
                 for (int dx = rtMin; dx <= rtMax; dx++)
                     for (int dy = rtMin; dy <= rtMax; dy++)
@@ -86,7 +86,7 @@ public sealed unsafe partial class Captain
                             return null;
             }
             string why;
-            return EstatePlacement(plan,own,buildings,x,y,tile,out why) ? why : null;
+            return EstatePlacement(plan,own,buildings,x,y,tile,out why,isFourQuadBarracks) ? why : null;
         };
         Func<int,int,E.LogicDebugInfo,string> allowed = (x,y,tile) => {
             if (InitialRecruitSiteCoolingDown(recruitSiteRetryAfter,plan.Type,x,y,clock) ||
@@ -163,7 +163,7 @@ public sealed unsafe partial class Captain
     private static InitialRecruitSite ResolveProtectedRecruitSite(int type, InitialRecruitSite protectedSite,
         Func<InitialRecruitSite> findOutsideSite)
     {
-        if (protectedSite != null || type != (int)Structure.STRUCT_BARRACKS_WOOD) return protectedSite;
+        if (protectedSite != null || (type != (int)Structure.STRUCT_BARRACKS_WOOD && type != (int)Structure.STRUCT_BEDOUIN_STOCKADE)) return protectedSite;
         return findOutsideSite();
     }
 

@@ -11,7 +11,8 @@ public static class CastleServicePolicy {
     public const int StockpileRelaxedMaxHeightDelta = 12;
     public const int StockpileRelaxedMaxPadSpread = 8;
     // Verified DE 2.8.2 (CrusaderDE.dll 0x6a190 / 0x9179e..0x917cc / 0x77e60 / 0x78aff->0x790df / 0x2d2e90[0] / 0x7b060 / 0x6d9f6->0x6dc6f->0x72e10):
-    //   - MAPPER_BARRACKS_WOOD (86, STRUCT_BARRACKS_WOOD=8, Mercenary Post) and
+    //   - MAPPER_BEDOUIN_STOCKADE (79, STRUCT_BEDOUIN_STOCKADE=108, Bedouin Stockade, sub-quads 108/57/58/56),
+    //     MAPPER_BARRACKS_WOOD (86, STRUCT_BARRACKS_WOOD=8, Mercenary Post), and
     //     MAPPER_BARRACKS_STONE (87, STRUCT_BARRACKS_STONE=9) share the identical four-quadrant 10x10 footprint
     //     [cx-2..cx+7, cy-2..cy+7] (base 5x5 origin [cx-2..cx+2, cy-2..cy+2] + 3 parade-ground quadrants offset by
     //     (+5,0), (0,+5), (+5,+5) at default rot=0; struct tables 0x2e7af0..0x2e5c20 bit-for-bit identical:
@@ -23,6 +24,8 @@ public static class CastleServicePolicy {
     public const int StoneBarracksMaxOffset = 7;
     public const int MercenaryPostMinOffset = -2;
     public const int MercenaryPostMaxOffset = 7;
+    public const int BedouinStockadeMinOffset = -2;
+    public const int BedouinStockadeMaxOffset = 7;
     private const int StockpileSlopeFlag = 0x0008;
     private const int UnbuildableStockpileLogic =
         0x0001 | 0x0004 | 0x0008 | 0x0080 | 0x4000 | 0x100000 | 0x200000 | 0x20000000 | 0x40000000;
@@ -78,6 +81,10 @@ public static class CastleServicePolicy {
     }
     public static bool MercenaryPostFootprintValid(int x,int y,Func<int,int,E.LogicDebugInfo> read,
         int minOffset=MercenaryPostMinOffset,int maxOffset=MercenaryPostMaxOffset) {
+        return StoneBarracksFootprintValid(x,y,read,minOffset,maxOffset);
+    }
+    public static bool BedouinStockadeFootprintValid(int x,int y,Func<int,int,E.LogicDebugInfo> read,
+        int minOffset=BedouinStockadeMinOffset,int maxOffset=BedouinStockadeMaxOffset) {
         return StoneBarracksFootprintValid(x,y,read,minOffset,maxOffset);
     }
     // Build commands use cursors, not positive-corner origins. A centered envelope

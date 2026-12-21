@@ -850,16 +850,16 @@ public sealed unsafe partial class Captain
         RequireW23(TeamEnclosure.CanAffordTierBOutpost(true, 900, 40, bill + 25, bill, true, false, 0),
             "4A: Pre-Ring-2 seal must pass at exact 900g/40f/bill+25s");
 
-        // After Ring 1 + Ring 2 seal with threatCount < 4: unlocks at exact 500g / 35f / bill+15s!
-        RequireW23(TeamEnclosure.CanAffordTierBOutpost(true, 500, 35, bill + 15, bill, true, true, 0),
-            "4A: Post-Ring-2 seal with threat=0 must pass at exact 500g/35f/bill+15s");
+        // After Ring 1 + Ring 2 seal with threatCount < 4: unlocks at exact 150g / 35f / bill+15s (Wave 2.4)!
+        RequireW23(TeamEnclosure.CanAffordTierBOutpost(true, 150, 35, bill + 15, bill, true, true, 0),
+            "4A: Post-Ring-2 seal with threat=0 must pass at exact 150g/35f/bill+15s");
         RequireW23(TeamEnclosure.CanAffordTierBOutpost(true, 500, 35, bill + 15, bill, true, true, 3),
-            "4A: Post-Ring-2 seal with threat=3 (<4) must pass at exact 500g/35f/bill+15s");
-        RequireW23(!TeamEnclosure.CanAffordTierBOutpost(true, 499, 35, bill + 15, bill, true, true, 0),
-            "4A: Post-Ring-2 seal must fail at gold=499 (<500)");
-        RequireW23(!TeamEnclosure.CanAffordTierBOutpost(true, 500, 34, bill + 15, bill, true, true, 0),
+            "4A: Post-Ring-2 seal with threat=3 (<4) must pass at 500g/35f/bill+15s");
+        RequireW23(!TeamEnclosure.CanAffordTierBOutpost(true, 149, 35, bill + 15, bill, true, true, 0),
+            "4A: Post-Ring-2 seal must fail at gold=149 (<150)");
+        RequireW23(!TeamEnclosure.CanAffordTierBOutpost(true, 150, 34, bill + 15, bill, true, true, 0),
             "4A: Post-Ring-2 seal must fail at food=34 (<35)");
-        RequireW23(!TeamEnclosure.CanAffordTierBOutpost(true, 500, 35, bill + 14, bill, true, true, 0),
+        RequireW23(!TeamEnclosure.CanAffordTierBOutpost(true, 150, 35, bill + 14, bill, true, true, 0),
             "4A: Post-Ring-2 seal must fail at stone=bill+14 (<bill+15)");
 
         // Threat & safety guards intact:
@@ -925,20 +925,20 @@ public sealed unsafe partial class Captain
         RequireW23(cap.resourcePerimeter != null && cap.ResourceOutpostStatus == OutpostRecipeStatus.FullRecipe,
             "4B: Sealed Ring 1 + Ring 2 with threat<4 at gold=540, food=36 must commit Tier B FullRecipe outpost");
 
-        // BuildFrontierResourcePerimeter proceeds down to 300g / 25f and pauses below 300g or 25f!
-        E.PlayStateReturnData lowGold = hud; lowGold.gold = 299; lowGold.total_food = 30;
+        // BuildFrontierResourcePerimeter proceeds down to 100g / 25f (Wave 2.4) and pauses below 100g or 25f!
+        E.PlayStateReturnData lowGold = hud; lowGold.gold = 99; lowGold.total_food = 30;
         cap.nextResourceBuild = 0; sink.Clear();
         RequireW23(!cap.BuildFrontierResourcePerimeter(70080, &lowGold, own, buildings, new List<Soldier>()),
-            "4B: BuildFrontierResourcePerimeter must pause below gold=300");
+            "4B: BuildFrontierResourcePerimeter must pause below gold=100");
 
         E.PlayStateReturnData lowFood = hud; lowFood.gold = 350; lowFood.total_food = 24;
         cap.nextResourceBuild = 0; sink.Clear();
         RequireW23(!cap.BuildFrontierResourcePerimeter(70140, &lowFood, own, buildings, new List<Soldier>()),
             "4B: BuildFrontierResourcePerimeter must pause below food=25");
 
-        E.PlayStateReturnData okBuild = hud; okBuild.gold = 310; okBuild.total_food = 26;
+        E.PlayStateReturnData okBuild = hud; okBuild.gold = 110; okBuild.total_food = 26;
         cap.nextResourceBuild = 0; sink.Clear();
         RequireW23(cap.BuildFrontierResourcePerimeter(70200, &okBuild, own, buildings, new List<Soldier>()),
-            "4B: BuildFrontierResourcePerimeter must build at gold=310, food=26 (300g/25f post-seal gate)");
+            "4B: BuildFrontierResourcePerimeter must build at gold=110, food=26 (100g/25f post-seal gate)");
     }
 }

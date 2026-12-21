@@ -390,7 +390,7 @@ namespace Crusader.Game
         public const int OutpostGoldFloor = 900;
         public const int OutpostFoodFloor = 40;
         public const int OutpostStoneReserveMargin = 25;
-        public const int OutpostPostRing2GoldFloor = 500;
+        public const int OutpostPostRing2GoldFloor = 150;
         public const int OutpostPostRing2FoodFloor = 35;
         public const int OutpostPostRing2StoneReserveMargin = 15;
         public const int OutpostPostRing2MaxThreatCount = 4;

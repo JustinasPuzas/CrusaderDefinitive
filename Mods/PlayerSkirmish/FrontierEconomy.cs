@@ -1389,6 +1389,8 @@ public sealed unsafe partial class Captain
         }
         // Peace Boom (P0): freeze stone purchases (0 gold spent buying stone while rem > FortifyLead).
         if(peaceBoomP0 && !layerBreachObserved)return false;
+        // Wartime Bread emergency cash floor: never spend gold on non-critical stone buys while Market stands and food <= 20.
+        if(WartimeBreadEmergencyCashFloor(hud)>0)return false;
         if(quarries>0) {
             quarrySurveyMisses=0;
             if(!hasFirstQuarry) {
@@ -1905,10 +1907,27 @@ public sealed unsafe partial class Captain
     private int nextWheatPurchase;
     private const int EmergencyFoodTriggerAtOrBelow = 10;
     private const int EmergencyFoodDoubleBuyMinGold = 100;
+    private const int WartimeBreadEmergencyFoodAtOrBelow = 20;
+    private const int WartimeBreadEmergencyMinGoldFloor = 55;
     private const int PriorityFirstFletcherPeaceLeadTicks = 14000;
     private bool hasEmergencyFoodBuyTick;
     private int lastEmergencyFoodBuyTick;
     private int lastEmergencyFoodSpentGold;
+
+    private static int WartimeBreadEmergencyCashFloor(bool isFrontier, bool peaceActive,
+        bool hasMarket, int food, int breadQuote)
+    {
+        if (!isFrontier || peaceActive || !hasMarket || food > WartimeBreadEmergencyFoodAtOrBelow)
+            return 0;
+        return Math.Max(WartimeBreadEmergencyMinGoldFloor, Math.Max(0, breadQuote));
+    }
+
+    private int WartimeBreadEmergencyCashFloor(E.PlayStateReturnData* hud)
+    {
+        if (hud == null || counts == null) return 0;
+        return WartimeBreadEmergencyCashFloor(frontierName != null, peaceActive,
+            Count(counts, Market) > 0, hud->total_food, GoodBuyQuote(hud, Goods.STORED_FOOD_BREAD));
+    }
 
     private static bool IsPriorityFirstFletcherWindow(bool isFrontier, int fletchers,
         int stockpiles, int granaries, int woodcutters, int foodBuildings,
@@ -2010,6 +2029,15 @@ public sealed unsafe partial class Captain
 
     private bool TryBuyFrontierGoods(E.PlayStateReturnData* hud,Goods good,int operatingFloor=0,bool allowEmergency=false)
     {
+        if(!Food((int)good)) {
+            int wartimeBreadFloor=WartimeBreadEmergencyCashFloor(hud);
+            if(wartimeBreadFloor>0) {
+                int quote=GoodBuyQuote(hud,good);
+                int available=hud->gold-PendingGoldDebits(hud->game_time);
+                if(available-quote<wartimeBreadFloor)return false;
+                if(wartimeBreadFloor>operatingFloor)operatingFloor=wartimeBreadFloor;
+            }
+        }
         if(frontierName=="The Copper Rider" &&
             !CopperCanSpend(hud,GoodBuyQuote(hud,good),operatingFloor,allowEmergency))
             return false;

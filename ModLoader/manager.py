@@ -106,6 +106,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "24b2d042a6c52aa512c1452674f5fbdbbb638ae54ad32026cf6a787e2c6c2e89",  # da7dc59c: FrontierSettlement universal lockstep async confirmation, in-flight pad protection & DE 2.8.2 Mercenary Post (86) 10x10 footprint release
         "e0a8529605ac07b963c10c4d0a613fb1b45bdf7221c54ab627e49877c75ce18b",  # 30b3737f: Wave 2.2 fixes (Ring 2 compact sizing & 0-try stall, rubble & multi-tile BypassCurtain, cross-ally Ring 1 exclusion, Bow Ridge Barracks valley fallback, Tier B 900g gate) release
         "d684bbfd3b536ed12d00a8a6c116997b165a8af24f04e8aedde463485ebd7349",  # 9d2a54dc: Wave 2.3 Eco & Sealing Polish (River Crossing 11-wood Market auto-buy + farm reserve + same-bank woodcutters, Open Desert Fletcher #1, Bow Ridge emergency food, MP-Two Falls 2-tile bypass & Clearance isolation, Tier B post-R2 500g gate) release
+        "aef774d47f065a697950f092378e3d2d7d98174a1c9c706ff74c94037c1c44d4",  # b00655d9: Wave 2.4 Fix (BedouinStockade mapper 79 exact 10x10 [-2..+7] footprint & ally Ring 1 exclusion, Bow Ridge wartime 55g Bread floor at food<=20, post-R2 Tier B 150g/100g stone-only outpost gate) release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -151,6 +152,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "433c3589a82900936d247ec1fdef7a59cd7eb20e6767121e0f76eeb31baf6925",  # f1aaeade: Wave 3 CMA-ES v2 Part 1 (56-float FrontierRecruitPolicy seam over reserve, tower garrison, cavalry & guard ceilings, policy=off bit-identical) release
         "0ae6eaff3879afd4bac8cde0f1630873bc4873fe1b78ed006ede1a7ceb3d48e4",  # 30b3737f: Wave 2.2 fixes (Ring 2 compact sizing & 0-try stall, rubble & multi-tile BypassCurtain, cross-ally Ring 1 exclusion, Bow Ridge Barracks valley fallback, Tier B 900g gate) release
         "c52a8c6fad46f458d23346b8245669bd54645a66b85d78858291c4b62315e0c6",  # 9d2a54dc: Wave 2.3 Eco & Sealing Polish (River Crossing 11-wood Market auto-buy + farm reserve + same-bank woodcutters, Open Desert Fletcher #1, Bow Ridge emergency food, MP-Two Falls 2-tile bypass & Clearance isolation, Tier B post-R2 500g gate) release
+        "b537164e68c8eb60cf114b47e5c724a5c13908cc87387c7636ee7f7a7634a727",  # b00655d9: Wave 2.4 Fix (BedouinStockade mapper 79 exact 10x10 [-2..+7] footprint & ally Ring 1 exclusion, Bow Ridge wartime 55g Bread floor at food<=20, post-R2 Tier B 150g/100g stone-only outpost gate) release
     }),
 }
 

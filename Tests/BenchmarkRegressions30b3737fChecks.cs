@@ -946,21 +946,21 @@ public sealed unsafe partial class Captain
         RequireW22(cap.resourcePerimeter != null && cap.ResourceOutpostStatus == OutpostRecipeStatus.FullRecipe,
             "5B: Sealed Ring 1 with gold=950, food=42, stone>=bill+25 must commit Tier B FullRecipe outpost");
 
-        // Pause below 300g or 25f (Wave 2.3 post-seal build gate)
-        E.PlayStateReturnData lowGoldHud = hud; lowGoldHud.gold = 299; lowGoldHud.total_food = 35;
+        // Pause below 100g or 25f (Wave 2.4 post-seal build gate)
+        E.PlayStateReturnData lowGoldHud = hud; lowGoldHud.gold = 99; lowGoldHud.total_food = 35;
         cap.nextResourceBuild = 0; sink.Clear();
         RequireW22(!cap.BuildFrontierResourcePerimeter(66720, &lowGoldHud, own, buildings, new List<Soldier>()),
-            "5C: BuildFrontierResourcePerimeter must pause when gold < 300");
+            "5C: BuildFrontierResourcePerimeter must pause when gold < 100");
 
         E.PlayStateReturnData lowFoodHud = hud; lowFoodHud.gold = 350; lowFoodHud.total_food = 24;
         cap.nextResourceBuild = 0; sink.Clear();
         RequireW22(!cap.BuildFrontierResourcePerimeter(66780, &lowFoodHud, own, buildings, new List<Soldier>()),
             "5C: BuildFrontierResourcePerimeter must pause when food < 25");
 
-        // Proceed cleanly at midgame wartime gold=350, food=28 (above 300g / 25f)
-        E.PlayStateReturnData midHud = hud; midHud.gold = 350; midHud.total_food = 28;
+        // Proceed cleanly at midgame wartime gold=150, food=28 (above 100g / 25f)
+        E.PlayStateReturnData midHud = hud; midHud.gold = 150; midHud.total_food = 28;
         cap.nextResourceBuild = 0; sink.Clear();
         RequireW22(cap.BuildFrontierResourcePerimeter(66840, &midHud, own, buildings, new List<Soldier>()),
-            "5D: BuildFrontierResourcePerimeter must issue build order at gold=350, food=28 (aligned 300g/25f build gate)");
+            "5D: BuildFrontierResourcePerimeter must issue build order at gold=150, food=28 (aligned 100g/25f build gate)");
     }
 }

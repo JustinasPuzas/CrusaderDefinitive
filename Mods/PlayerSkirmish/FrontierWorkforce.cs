@@ -203,16 +203,25 @@ public sealed unsafe partial class Captain
     private bool RecruitFrontierUnit(int tick,E.PlayStateReturnData* hud,Enums.eChimps type,bool emergency=false)
     {
         bool paidSupplyActive = CopperPaidSupplyActive(hud);
-        int unitCost = frontierName == "The Copper Rider" ? UnitGoldCost(type, hud) : 0;
-        if (!CopperRegularHirePreservesPaidSupply(frontierName, emergency, paidSupplyActive,
-            hud->gold, PendingGoldDebits(hud->game_time), unitCost))
+        int allUnitCost = UnitGoldCost(type, hud);
+        int unitCost = frontierName == "The Copper Rider" ? allUnitCost : 0;
+        int pendingDebits = PendingGoldDebits(hud->game_time);
+        int wartimeBreadFloor = WartimeBreadEmergencyCashFloor(hud);
+        if (wartimeBreadFloor > 0 && (!emergency || hud->total_food <= EmergencyFoodTriggerAtOrBelow) &&
+            hud->gold - pendingDebits - allUnitCost < wartimeBreadFloor)
             return false;
-        if (frontierName == "The Copper Rider" && ((!emergency && !firstRegularHireObserved) || (paidSupplyActive && unitCost > 0))) {
-            var score = (readScore ?? GameWorld.ReadScore)();
-            if (!emergency)
-                ObserveRegularHireRequest(hud->game_time, score.troops_produced[seat], unitCost);
+        if (!CopperRegularHirePreservesPaidSupply(frontierName, emergency, paidSupplyActive,
+            hud->gold, pendingDebits, unitCost))
+            return false;
+        bool trackBreadHireDebit = wartimeBreadFloor > 0 && allUnitCost > 0;
+        if ((frontierName == "The Copper Rider" && ((!emergency && !firstRegularHireObserved) || (paidSupplyActive && unitCost > 0))) ||
+            trackBreadHireDebit) {
+            var score = readScore != null ? readScore() : default(E.multiplayer_stats_export);
+            int debitCost = frontierName == "The Copper Rider" ? unitCost : allUnitCost;
+            if (!emergency && frontierName == "The Copper Rider")
+                ObserveRegularHireRequest(hud->game_time, score.troops_produced[seat], debitCost);
             else
-                ObserveHireGoldDebit(hud->game_time, score.troops_produced[seat], unitCost);
+                ObserveHireGoldDebit(hud->game_time, score.troops_produced[seat], debitCost);
         }
         playerOrders.Recruit(type,1);
         RecordFrontierHireInCensus((int)type,tick);
@@ -223,13 +232,18 @@ public sealed unsafe partial class Captain
         return true;
     }
 
-    private static int EmergencyBreadCashFloor(E.PlayStateReturnData* hud, bool closeAssault)
+    private int EmergencyBreadCashFloor(E.PlayStateReturnData* hud, bool closeAssault)
     {
         // Match FrontierEconomy.ShouldBuyFrontierBread: always preserve at least one emergency
-        // bread purchase at Math.Max(40, live bread quote) under close assault (including as food
-        // approaches 20 from above), and two bread purchases outside close assault.
+        // bread purchase at Math.Max(40, live bread quote) under close assault (and >= 55g wartime
+        // Bread floor when Market stands at food <= 10), and two bread purchases outside close assault.
         int breadQuote = Math.Max(40, GoodBuyQuote(hud, Enums.Goods.STORED_FOOD_BREAD));
-        return closeAssault ? breadQuote : breadQuote * 2;
+        int baseFloor = closeAssault ? breadQuote : breadQuote * 2;
+        if (hud != null && hud->total_food <= EmergencyFoodTriggerAtOrBelow) {
+            int wartimeFloor = WartimeBreadEmergencyCashFloor(hud);
+            if (wartimeFloor > baseFloor) baseFloor = wartimeFloor;
+        }
+        return baseFloor;
     }
 
     private void RecruitWorkforceEmergency(int tick,E.PlayStateReturnData* hud)

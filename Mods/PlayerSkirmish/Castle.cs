@@ -557,8 +557,9 @@ public sealed unsafe partial class Captain
         if(type==Church) { minOff=-4; maxOff=4; return; }
         if(type==StoneBarracks) { minOff=CastleServicePolicy.StoneBarracksMinOffset; maxOff=CastleServicePolicy.StoneBarracksMaxOffset; return; }
         if(type==MercenaryPost) { minOff=CastleServicePolicy.MercenaryPostMinOffset; maxOff=CastleServicePolicy.MercenaryPostMaxOffset; return; }
+        if(type==BedouinStockade) { minOff=CastleServicePolicy.BedouinStockadeMinOffset; maxOff=CastleServicePolicy.BedouinStockadeMaxOffset; return; }
         if(type==Armoury || type==EngineersGuild || type==Quarry ||
-            type==Chapel || type==(int)Enums.eStructs.STRUCT_HEALER || type==BedouinStockade) {
+            type==Chapel || type==(int)Enums.eStructs.STRUCT_HEALER) {
             minOff=-3; maxOff=2; return;
         }
         if(type==Granary || type==Market || type==Stockpile || type==Inn || type==Mill ||
@@ -569,13 +570,68 @@ public sealed unsafe partial class Captain
         if(type==Hovel || type==IronMine || type==Hunter) { minOff=-2; maxOff=1; return; }
         minOff=-1; maxOff=1;
     }
+    private static bool StairSiteIntersectsBox(Site site,int bx0,int bx1,int by0,int by1,int pad=1)
+    {
+        if(site==null || site.Mapper!=StairMapper)return false;
+        int sdx=Math.Sign(site.EndX-site.X),sdy=Math.Sign(site.EndY-site.Y);
+        int endX=site.EndX+sdx,endY=site.EndY+sdy;
+        int minX=Math.Min(site.X,endX)-pad,maxX=Math.Max(site.X,endX)+pad;
+        int minY=Math.Min(site.Y,endY)-pad,maxY=Math.Max(site.Y,endY)+pad;
+        return bx0<=maxX && bx1>=minX && by0<=maxY && by1>=minY;
+    }
+    private static bool RingStairPadIntersectsBox(TeamEnclosure ring,int bx0,int bx1,int by0,int by1,int pad=1)
+    {
+        if(ring==null)return false;
+        bool hasAisles=(ring.Ring1Info!=null && ring.Ring1Info.StairAisleTiles.Count>0) ||
+            (ring.Ring2Info!=null && ring.Ring2Info.StairAisleTiles.Count>0) ||
+            (ring.Ring3Info!=null && ring.Ring3Info.StairAisleTiles.Count>0);
+        if(hasAisles) {
+            int mapW=GameWorld.NativeWidth;
+            for(int px=bx0;px<=bx1;px++) {
+                if(px<0 || px>=mapW)continue;
+                int row=px*mapW;
+                for(int py=by0;py<=by1;py++) {
+                    if(py<0 || py>=mapW)continue;
+                    int key=row+py;
+                    if(ring.Ring1Info!=null && ring.Ring1Info.StairAisleTiles.Contains(key))return true;
+                    if(ring.Ring2Info!=null && ring.Ring2Info.StairAisleTiles.Contains(key))return true;
+                    if(ring.Ring3Info!=null && ring.Ring3Info.StairAisleTiles.Contains(key))return true;
+                }
+            }
+        }
+        var sites=ring.Sites;
+        if(sites!=null) {
+            for(int i=0;i<sites.Count;i++) {
+                var s=sites[i];
+                if(s==null || s.Mapper!=StairMapper)continue;
+                int sdx=Math.Sign(s.EndX-s.X),sdy=Math.Sign(s.EndY-s.Y);
+                int endX=s.EndX+sdx,endY=s.EndY+sdy;
+                int minX=Math.Min(s.X,endX)-pad,maxX=Math.Max(s.X,endX)+pad;
+                int minY=Math.Min(s.Y,endY)-pad,maxY=Math.Max(s.Y,endY)+pad;
+                if(bx0<=maxX && bx1>=minX && by0<=maxY && by1>=minY)return true;
+            }
+        }
+        return false;
+    }
     private bool FootprintHitsPlannedStairPad(int type,int x,int y)
     {
         int minOff,maxOff;
         BuildingFootprintBounds(type,out minOff,out maxOff);
-        for(int dx=minOff;dx<=maxOff;dx++)
-            for(int dy=minOff;dy<=maxOff;dy++)
-                if(IsPlannedTowerStairPad(x+dx,y+dy,1))return true;
+        int bx0=x+minOff,bx1=x+maxOff,by0=y+minOff,by1=y+maxOff;
+        if(RingStairPadIntersectsBox(shared,bx0,bx1,by0,by1,1))return true;
+        if(previousPerimeters!=null) {
+            for(int i=0;i<previousPerimeters.Count;i++)
+                if(RingStairPadIntersectsBox(previousPerimeters[i],bx0,bx1,by0,by1,1))return true;
+        }
+        if(RingStairPadIntersectsBox(reservedOuter,bx0,bx1,by0,by1,1))return true;
+        if(curtain!=null) {
+            for(int i=0;i<curtain.Count;i++)
+                if(StairSiteIntersectsBox(curtain[i],bx0,bx1,by0,by1,1))return true;
+        }
+        if(frontierEarlyPost!=null) {
+            for(int i=0;i<frontierEarlyPost.Count;i++)
+                if(StairSiteIntersectsBox(frontierEarlyPost[i],bx0,bx1,by0,by1,1))return true;
+        }
         return false;
     }
     private bool Reserved(int x,int y)
