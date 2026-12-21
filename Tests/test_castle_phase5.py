@@ -71,9 +71,9 @@ class CastlePhase5Test(unittest.TestCase):
         self.assertIn("OutpostMaxLookouts = 5", phase5_src)
         self.assertIn("OutpostTargetSquares = 1", phase5_src)
         self.assertIn("MeetsOutpostTowerMinimum(", phase5_src)
-        self.assertIn("OutpostGoldFloor = 2200", phase5_src)
-        self.assertIn("OutpostFoodFloor = 65", phase5_src)
-        self.assertIn("OutpostStoneReserveMargin = 40", phase5_src)
+        self.assertIn("OutpostGoldFloor = 900", phase5_src)
+        self.assertIn("OutpostFoodFloor = 40", phase5_src)
+        self.assertIn("OutpostStoneReserveMargin = 25", phase5_src)
         self.assertIn("ConstrainedFallback", phase5_src)
         self.assertIn("PlanResourceOutpost(", phase5_src)
 

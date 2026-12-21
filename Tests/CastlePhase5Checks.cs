@@ -381,7 +381,7 @@ public sealed unsafe partial class Captain
         RequireP5(!cap.tierAPatrolActive && cap.TierAPatrolRidersNeeded == 0 && cap.TierAPatrolEngineersNeeded == 0,
             "Resources inside Ring 1 must NOT trigger Tier A patrol");
 
-        // Remote mines OUTSIDE Ring 1 (dist=70) while Tier B is unaffordable (gold=700 < 2200, stone=20) MUST trigger Tier A!
+        // Remote mines OUTSIDE Ring 1 (dist=70) while Tier B is unaffordable (gold=700 < 900, stone=20) MUST trigger Tier A!
         var mine1 = new Building { Id = 11, Owner = 1, Type = IronMine, X = 270, Y = 200 };
         var mine2 = new Building { Id = 12, Owner = 1, Type = Quarry, X = 276, Y = 205 };
         var merc = new Building { Id = 13, Owner = 1, Type = MercenaryPost, X = 190, Y = 200 };
@@ -862,28 +862,28 @@ public sealed unsafe partial class Captain
         var sealedR1 = CreateP5BoxRing(1, keep, 178, 224, 178, 224, 224, 200, GateEastWestMapper, tiles, buildings, sealedRing: true);
         cap.shared = sealedR1;
 
-        // 4B. Gold < 2200 -> Tier B blocked!
-        var lowGold = MakePhase5Hud(gold: 2199, food: 80, stone: 350);
+        // 4B. Gold < 900 -> Tier B blocked!
+        var lowGold = MakePhase5Hud(gold: 899, food: 80, stone: 350);
         cap.nextResourceSurvey = 0;
         cap.SurveyResourcePerimeter(20100, &lowGold, own, buildings, new List<Soldier>());
-        RequireP5(cap.resourcePerimeter == null, "Gold < 2200 must block Tier B outpost");
+        RequireP5(cap.resourcePerimeter == null, "Gold < 900 must block Tier B outpost");
         int bill = cap.resourceOutpostLastBill;
         RequireP5(bill > 80, "Survey must record computed stone bill (" + bill + ")");
 
-        // 4C. Food < 65 -> Tier B blocked!
-        var lowFood = MakePhase5Hud(gold: 2500, food: 64, stone: bill + 60);
+        // 4C. Food < 40 -> Tier B blocked!
+        var lowFood = MakePhase5Hud(gold: 2500, food: 39, stone: bill + 60);
         cap.nextResourceSurvey = 0;
         cap.SurveyResourcePerimeter(20200, &lowFood, own, buildings, new List<Soldier>());
-        RequireP5(cap.resourcePerimeter == null, "Food < 65 must block Tier B outpost");
+        RequireP5(cap.resourcePerimeter == null, "Food < 40 must block Tier B outpost");
 
-        // 4D. Stone < bill + 40 -> Tier B blocked!
-        var lowStone = MakePhase5Hud(gold: 2500, food: 70, stone: bill + 39);
+        // 4D. Stone < bill + 25 -> Tier B blocked!
+        var lowStone = MakePhase5Hud(gold: 2500, food: 70, stone: bill + 24);
         cap.nextResourceSurvey = 0;
         cap.SurveyResourcePerimeter(20300, &lowStone, own, buildings, new List<Soldier>());
-        RequireP5(cap.resourcePerimeter == null, "Stone < bill + 40 must block Tier B outpost");
+        RequireP5(cap.resourcePerimeter == null, "Stone < bill + 25 must block Tier B outpost");
 
         // 4E. Enemy camping cluster -> Phase 1 Clearance FSM blocks Tier B through Contested + 300t VerifyClear!
-        var exactHud = MakePhase5Hud(gold: 2200, food: 65, stone: bill + 40);
+        var exactHud = MakePhase5Hud(gold: 900, food: 40, stone: bill + 25);
         var camper = new Soldier { Id = 601, Serial = 6001, Owner = 2, Type = Swordsman, X = 292, Y = 200, Health = 1000, MaxHealth = 1000 };
         cap.nextResourceSurvey = 0;
         cap.SurveyResourcePerimeter(20400, &exactHud, own, buildings, new List<Soldier> { camper });
@@ -901,7 +901,7 @@ public sealed unsafe partial class Captain
         cap.nextResourceSurvey = 0;
         cap.SurveyResourcePerimeter(20850, &exactHud, own, buildings, new List<Soldier>());
         RequireP5(cap.resourcePerimeter != null && cap.ResourceOutpostStatus == OutpostRecipeStatus.FullRecipe,
-            "Cleared remote cluster with Ring 1 sealed, gold>=2200, food>=65, stone>=bill+40 must commit FullRecipe Tier B outpost");
+            "Cleared remote cluster with Ring 1 sealed, gold>=900, food>=40, stone>=bill+25 must commit FullRecipe Tier B outpost");
 
         // 4F. Build order: haul gates first, and Tier A patrol stays active while outpost builds, then RELEASES once standing & manned!
         var patrolOurs = new List<Soldier>();

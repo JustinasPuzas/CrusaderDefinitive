@@ -1728,9 +1728,10 @@ namespace Crusader.Game
             if(!original.Contains(targetKey))return false;
 
             // 1. Walk contiguous blocked/failed wall tiles along the contour (4-way + diagonal min-cut steps).
+            //    Allow up to 48 tiles so wide 10x10 enemy farm + slope + corner obstacle runs are covered cleanly.
             var blockedRun=new HashSet<int>{targetKey};
             var q=new Queue<int>(); q.Enqueue(targetKey);
-            while(q.Count>0 && blockedRun.Count<20) {
+            while(q.Count>0 && blockedRun.Count<48) {
                 int cur=q.Dequeue();
                 int cx=cur/Width, cy=cur%Width;
                 for(int ddx=-1;ddx<=1;ddx++) for(int ddy=-1;ddy<=1;ddy++) {
@@ -1747,8 +1748,22 @@ namespace Crusader.Game
             }
 
             // 2. Collect clear anchor endpoints touching blockedRun on the contour.
-            //    Prefer planned wall tiles in original; if blockedRun abuts a NaturalBarrier, standing Tower,
-            //    or Gate on one side (e.g. Bow Ridge cliff abutment at 436,388), allow those as anchors too!
+            //    Always collect BOTH planned wall anchors AND NaturalBarrier / standing fort / planned gate-or-tower
+            //    anchors so a contour bend on one side (e.g. Bow Ridge west notch at 436,387..388) cannot shadow
+            //    the opposite cliff/gate/tower abutment (446,388).
+            var plannedFortTiles=new HashSet<int>();
+            for(int i=0;i<Sites.Count;i++) {
+                var s=Sites[i];
+                if(GateMapper(s.Mapper)) {
+                    int h=GateHalfExtent(s.Mapper);
+                    for(int dx=-h;dx<=h;dx++) for(int dy=-h;dy<=h;dy++)
+                        if(GameWorld.ContainsCoordinate(s.X+dx,s.Y+dy)) plannedFortTiles.Add(Key(s.X+dx,s.Y+dy));
+                } else if(s.Mapper==110 || s.Mapper==113 || s.Mapper==RoundTowerMapper) {
+                    int lo,hi; ProjectingTowerFootprintBounds(s.Mapper,out lo,out hi);
+                    for(int dx=lo;dx<=hi;dx++) for(int dy=lo;dy<=hi;dy++)
+                        if(GameWorld.ContainsCoordinate(s.X+dx,s.Y+dy)) plannedFortTiles.Add(Key(s.X+dx,s.Y+dy));
+                }
+            }
             var anchors=new List<int>();
             var barrierAnchors=new List<int>();
             foreach(int bk in blockedRun) {
@@ -1764,31 +1779,72 @@ namespace Crusader.Game
                             anchors.Add(nk);
                     } else if(Math.Abs(ddx)+Math.Abs(ddy)==1 && !barrierAnchors.Contains(nk)) {
                         var nt=survey.Tile(nx,ny);
-                        if(NaturalBarrier(nt) || survey.Friendly(nt)) barrierAnchors.Add(nk);
+                        if(NaturalBarrier(nt) || survey.Friendly(nt) || plannedFortTiles.Contains(nk))
+                            barrierAnchors.Add(nk);
                     }
                 }
             }
-            if(anchors.Count<2) {
-                foreach(int ba in barrierAnchors)
-                    if(!anchors.Contains(ba)) anchors.Add(ba);
-            }
-            if(anchors.Count<2)return false;
+            var allAnchors=new List<int>(anchors);
+            foreach(int ba in barrierAnchors)
+                if(!allAnchors.Contains(ba)) allAnchors.Add(ba);
+            if(allAnchors.Count<2)return false;
 
-            // Pick the two most separated anchor endpoints (deterministic tie-break).
-            int endA=-1, endB=-1, bestSep=-1;
-            for(int i=0;i<anchors.Count;i++) {
-                int ax=anchors[i]/Width, ay=anchors[i]%Width;
-                for(int j=i+1;j<anchors.Count;j++) {
-                    int bx=anchors[j]/Width, by=anchors[j]%Width;
+            // Rank candidate endpoint pairs by separation (deterministic tie-break) and test up to 4 distinct pairs.
+            var pairs=new List<Tuple<int,int,int>>();
+            for(int i=0;i<allAnchors.Count;i++) {
+                int ax=allAnchors[i]/Width, ay=allAnchors[i]%Width;
+                bool aWall=original.Contains(allAnchors[i]);
+                for(int j=i+1;j<allAnchors.Count;j++) {
+                    int bx=allAnchors[j]/Width, by=allAnchors[j]%Width;
+                    bool bWall=original.Contains(allAnchors[j]);
+                    if(!aWall && !bWall)continue;
                     int sep=Math.Abs(ax-bx)+Math.Abs(ay-by);
-                    if(sep>bestSep || (sep==bestSep && (anchors[i]<endA || (anchors[i]==endA && anchors[j]<endB)))) {
-                        bestSep=sep; endA=anchors[i]; endB=anchors[j];
-                    }
+                    if(sep<2)continue;
+                    int a=allAnchors[i], b=allAnchors[j];
+                    if(!aWall && bWall) { int tmp=a; a=b; b=tmp; }
+                    pairs.Add(Tuple.Create(sep,a,b));
                 }
             }
-            if(endA<0 || endB<0)return false;
+            pairs.Sort((u,v)=>{
+                int c=v.Item1.CompareTo(u.Item1);
+                if(c!=0)return c;
+                c=u.Item2.CompareTo(v.Item2);
+                return c!=0 ? c : u.Item3.CompareTo(v.Item3);
+            });
+            if(pairs.Count==0)return false;
 
-            // Allow stepping anchors up to 4 clear tiles outward along the contour if tight detour fails.
+            // Compute obstacle bounding box covering blockedRun plus any blocking building/farm footprint touching it.
+            int obsMinX=int.MaxValue, obsMaxX=int.MinValue, obsMinY=int.MaxValue, obsMaxY=int.MinValue;
+            var blockingStructIds=new HashSet<int>();
+            foreach(int k in blockedRun) {
+                int kx=k/Width, ky=k%Width;
+                if(kx<obsMinX)obsMinX=kx; if(kx>obsMaxX)obsMaxX=kx;
+                if(ky<obsMinY)obsMinY=ky; if(ky>obsMaxY)obsMaxY=ky;
+                int sid=survey.Tile(kx,ky).structure_layer;
+                if(sid>0) blockingStructIds.Add(sid);
+            }
+            if(buildings!=null) {
+                for(int i=0;i<buildings.Count;i++) {
+                    var b=buildings[i];
+                    if(b==null || b.Id<=0)continue;
+                    int fSpan=FarmPlotWidth(b.Type);
+                    bool touches=blockingStructIds.Contains(b.Id);
+                    if(!touches && fSpan>0) {
+                        foreach(int k in blockedRun) {
+                            int kx=k/Width, ky=k%Width;
+                            if(kx>=b.X && kx<b.X+fSpan && ky>=b.Y && ky<b.Y+fSpan) { touches=true; break; }
+                        }
+                    }
+                    if(!touches)continue;
+                    int span=fSpan>0 ? fSpan : (b.Type==40 || b.Type==41 || b.Type==42 || b.Type==43 || b.Type==44) ? 8 : 10;
+                    if(b.X<obsMinX)obsMinX=b.X;
+                    if(b.X+span-1>obsMaxX)obsMaxX=b.X+span-1;
+                    if(b.Y<obsMinY)obsMinY=b.Y;
+                    if(b.Y+span-1>obsMaxY)obsMaxY=b.Y+span-1;
+                }
+            }
+
+            // Step clear contour endpoints outward along original walls if a tight detour fails.
             Func<int,HashSet<int>,int> stepOutward=(anchor,excluded)=>{
                 if(!original.Contains(anchor))return -1;
                 int ax=anchor/Width, ay=anchor%Width;
@@ -1809,66 +1865,96 @@ namespace Crusader.Game
                 return bestNext;
             };
 
-            var replaced=new HashSet<int>(blockedRun);
-            for(int extra=0;extra<=4;extra++) {
-                if(extra>0) {
-                    var excl=new HashSet<int>(replaced); excl.Add(endA); excl.Add(endB);
-                    int nextA=stepOutward(endA,excl);
-                    if(nextA>=0) { replaced.Add(endA); endA=nextA; excl.Add(endA); }
-                    int nextB=stepOutward(endB,excl);
-                    if(nextB>=0) { replaced.Add(endB); endB=nextB; }
-                }
-                int minX=int.MaxValue, maxX=int.MinValue, minY=int.MaxValue, maxY=int.MinValue;
-                foreach(int k in replaced) {
-                    int kx=k/Width, ky=k%Width;
-                    if(kx<minX)minX=kx; if(kx>maxX)maxX=kx;
-                    if(ky<minY)minY=ky; if(ky>maxY)maxY=ky;
-                }
-                int ax=endA/Width, ay=endA%Width, bx=endB/Width, by=endB%Width;
-                minX=Math.Max(0,Math.Min(minX,Math.Min(ax,bx))-12);
-                maxX=Math.Min(Width-1,Math.Max(maxX,Math.Max(ax,bx))+12);
-                minY=Math.Max(0,Math.Min(minY,Math.Min(ay,by))-12);
-                maxY=Math.Min(Width-1,Math.Max(maxY,Math.Max(ay,by))+12);
-
-                // Bounded 4-way BFS from endA to endB avoiding blockedRun, gate bodies/lanes, keep cores, inner rings, and slopes.
-                var prev=new Dictionary<int,int>();
-                var bfs=new Queue<int>();
-                prev[endA]=-1;
-                bfs.Enqueue(endA);
-                bool reached=false;
-                while(bfs.Count>0) {
-                    int cur=bfs.Dequeue();
-                    if(cur==endB) { reached=true; break; }
-                    int px=cur/Width, py=cur%Width;
-                    for(int dir=0;dir<4;dir++) {
-                        int nx=px+(dir==0?-1:dir==1?1:0), ny=py+(dir==2?-1:dir==3?1:0);
-                        if(nx<minX || nx>maxX || ny<minY || ny>maxY)continue;
-                        int nk=Key(nx,ny);
-                        if(prev.ContainsKey(nk) || replaced.Contains(nk))continue;
-                        if(nk!=endB) {
-                            if(original.Contains(nk))continue;
-                            if(!BypassCellClear(survey,nx,ny,innerGates,failedWallKeys,targetKey))continue;
-                            if(IsDividerExclusion(nx,ny))continue;
-                            if(TouchesKeepCoreForBypass(nx,ny))continue;
-                            if(BlocksOwnGateForBypass(nx,ny))continue;
-                            if(rings.Any(r=>r.ContainsInterior(nx,ny,0)))continue;
-                        }
-                        prev[nk]=cur;
-                        bfs.Enqueue(nk);
+            int maxPairs=Math.Min(4,pairs.Count);
+            for(int pi=0;pi<maxPairs;pi++) {
+                int endA=pairs[pi].Item2, endB=pairs[pi].Item3;
+                var replaced=new HashSet<int>(blockedRun);
+                for(int extra=0;extra<=8;extra++) {
+                    if(extra>0) {
+                        var excl=new HashSet<int>(replaced); excl.Add(endA); excl.Add(endB);
+                        int nextA=stepOutward(endA,excl);
+                        if(nextA>=0) { replaced.Add(endA); endA=nextA; excl.Add(endA); }
+                        int nextB=stepOutward(endB,excl);
+                        if(nextB>=0) { replaced.Add(endB); endB=nextB; }
+                        if(nextA<0 && nextB<0)break;
                     }
-                }
-                if(!reached)continue;
-                var bypass=new HashSet<int>();
-                for(int cur=endB;cur!=-1;cur=prev[cur]) bypass.Add(cur);
-                if(bypass.Count<=2 && (!original.Contains(endA) || !original.Contains(endB))) {
-                    // Direct 1-tile barrier-to-wall bridge: allow if virtual PhysicalContour stays sealed!
+                    int minX=obsMinX, maxX=obsMaxX, minY=obsMinY, maxY=obsMaxY;
+                    foreach(int k in replaced) {
+                        int kx=k/Width, ky=k%Width;
+                        if(kx<minX)minX=kx; if(kx>maxX)maxX=kx;
+                        if(ky<minY)minY=ky; if(ky>maxY)maxY=ky;
+                    }
+                    int ax=endA/Width, ay=endA%Width, bx=endB/Width, by=endB%Width;
+                    minX=Math.Max(0,Math.Min(minX,Math.Min(ax,bx))-18);
+                    maxX=Math.Min(Width-1,Math.Max(maxX,Math.Max(ax,bx))+18);
+                    minY=Math.Max(0,Math.Min(minY,Math.Min(ay,by))-18);
+                    maxY=Math.Min(Width-1,Math.Max(maxY,Math.Max(ay,by))+18);
+
+                    // If endB is a NaturalBarrier (cliff/river/sea), accept ANY connected NaturalBarrier tile
+                    // on that same barrier component within the search box so inward detours around a farm
+                    // abutting a cliff (e.g. Bow Ridge 437..445,388 -> 446,386) terminate cleanly at the cliff.
+                    var goalSet=new HashSet<int>{endB};
+                    if(!original.Contains(endB) && NaturalBarrier(survey.Tile(bx,by))) {
+                        var bq=new Queue<int>(); bq.Enqueue(endB);
+                        while(bq.Count>0 && goalSet.Count<1024) {
+                            int bc=bq.Dequeue();
+                            int bcx=bc/Width, bcy=bc%Width;
+                            for(int dir=0;dir<4;dir++) {
+                                int nx=bcx+(dir==0?-1:dir==1?1:0), ny=bcy+(dir==2?-1:dir==3?1:0);
+                                if(nx<minX || nx>maxX || ny<minY || ny>maxY)continue;
+                                int nk=Key(nx,ny);
+                                if(goalSet.Contains(nk) || original.Contains(nk) || replaced.Contains(nk))continue;
+                                if(NaturalBarrier(survey.Tile(nx,ny))) { goalSet.Add(nk); bq.Enqueue(nk); }
+                            }
+                        }
+                    }
+
+                    // Bounded 4-way BFS from endA (plus any clear wall-anchor immediately adjacent to endA) to goalSet.
+                    var prev=new Dictionary<int,int>();
+                    var bfs=new Queue<int>();
+                    prev[endA]=-1;
+                    bfs.Enqueue(endA);
+                    if(extra==0 && original.Contains(endA)) {
+                        for(int i=0;i<anchors.Count;i++) {
+                            int a=anchors[i];
+                            if(a==endA || goalSet.Contains(a) || replaced.Contains(a))continue;
+                            if(Distance(a/Width,a%Width,ax,ay)<=2) {
+                                prev[a]=-1;
+                                bfs.Enqueue(a);
+                            }
+                        }
+                    }
+                    int reachedGoal=-1;
+                    int expanded=0;
+                    while(bfs.Count>0 && expanded<16000) {
+                        int cur=bfs.Dequeue();
+                        expanded++;
+                        if(goalSet.Contains(cur)) { reachedGoal=cur; break; }
+                        int px=cur/Width, py=cur%Width;
+                        for(int dir=0;dir<4;dir++) {
+                            int nx=px+(dir==0?-1:dir==1?1:0), ny=py+(dir==2?-1:dir==3?1:0);
+                            if(nx<minX || nx>maxX || ny<minY || ny>maxY)continue;
+                            int nk=Key(nx,ny);
+                            if(prev.ContainsKey(nk) || replaced.Contains(nk))continue;
+                            if(!goalSet.Contains(nk)) {
+                                if(original.Contains(nk))continue;
+                                if(!BypassCellClear(survey,nx,ny,innerGates,failedWallKeys,targetKey))continue;
+                                if(IsDividerExclusion(nx,ny))continue;
+                                if(TouchesKeepCoreForBypass(nx,ny))continue;
+                                if(BlocksOwnGateForBypass(nx,ny))continue;
+                                if(rings.Any(r=>r.ContainsInterior(nx,ny,0)))continue;
+                            }
+                            prev[nk]=cur;
+                            bfs.Enqueue(nk);
+                        }
+                    }
+                    if(reachedGoal<0)continue;
+                    var bypass=new HashSet<int>();
+                    for(int cur=reachedGoal;cur!=-1;cur=prev[cur]) bypass.Add(cur);
+                    if(bypass.Count<=2 && original.Contains(endA) && original.Contains(reachedGoal))continue;
                     if(TryApplyValidatedBypass(replaced,bypass,original,survey,rings,buildings,read,baseline))
                         return true;
-                    continue;
                 }
-                if(bypass.Count<=2)continue;
-                if(TryApplyValidatedBypass(replaced,bypass,original,survey,rings,buildings,read,baseline))
-                    return true;
             }
             return false;
         }
@@ -1964,14 +2050,38 @@ namespace Crusader.Game
             for(int i=0;i<b;i++) replaced.Add(Key(cx,cy+i*iy));
             if(!replaced.IsSubsetOf(original))return false;
             int start=Key(cx+a*ix,cy),end=Key(cx,cy+b*iy);
+            // 1. Outward detour around the corner obstruction.
             for(int d=1;d<=16;d++) {
                 var path=new HashSet<int>();
                 for(int i=-d;i<=a;i++)path.Add(Key(cx+i*ix,cy-d*iy));
                 for(int i=-d;i<=b;i++)path.Add(Key(cx-d*ix,cy+i*iy));
                 for(int i=-d;i<=0;i++) {path.Add(Key(cx+a*ix,cy+i*iy)); path.Add(Key(cx+i*ix,cy+b*iy));}
-                if(path.Any(p=> !BypassCellClear(s,p/Width,p%Width,innerGates,failedWallKeys,targetKey) || (p!=start && p!=end && original.Contains(p)) ||
+                if(path.Any(p=> !GameWorld.ContainsCoordinate(p/Width,p%Width) ||
+                    !BypassCellClear(s,p/Width,p%Width,innerGates,failedWallKeys,targetKey) ||
+                    (p!=start && p!=end && original.Contains(p)) ||
                     BlocksOwnGateForBypass(p/Width,p%Width)))continue;
                 if(TryApplyValidatedBypass(replaced,path,original,s,innerRings,buildings,read,baseline)) return true;
+            }
+            // 2. Inward corner cut (clean L-detour inside the boundary when outward side is blocked by an
+            //    ally estate, enemy farm, slope, or cliff — e.g. MP-Two Falls 6x6 Engineers Guild at SE corner).
+            for(int extra=0;extra<=4;extra++) {
+                int ca=a+extra, cb=b+extra;
+                if(ca>24 || cb>24)break;
+                var inReplaced=new HashSet<int>();
+                for(int i=0;i<ca;i++) inReplaced.Add(Key(cx+i*ix,cy));
+                for(int i=0;i<cb;i++) inReplaced.Add(Key(cx,cy+i*iy));
+                if(!inReplaced.IsSubsetOf(original))break;
+                int inStart=Key(cx+ca*ix,cy), inEnd=Key(cx,cy+cb*iy);
+                var path=new HashSet<int>();
+                for(int i=0;i<=ca;i++) path.Add(Key(cx+i*ix,cy+cb*iy));
+                for(int j=0;j<=cb;j++) path.Add(Key(cx+ca*ix,cy+j*iy));
+                if(path.Any(p=> !GameWorld.ContainsCoordinate(p/Width,p%Width) ||
+                    !BypassCellClear(s,p/Width,p%Width,innerGates,failedWallKeys,targetKey) ||
+                    (p!=inStart && p!=inEnd && original.Contains(p)) ||
+                    TouchesKeepCoreForBypass(p/Width,p%Width) ||
+                    BlocksOwnGateForBypass(p/Width,p%Width) ||
+                    innerRings.Any(r=>r.ContainsInterior(p/Width,p%Width,0))))continue;
+                if(TryApplyValidatedBypass(inReplaced,path,original,s,innerRings,buildings,read,baseline)) return true;
             }
             return false;
         }

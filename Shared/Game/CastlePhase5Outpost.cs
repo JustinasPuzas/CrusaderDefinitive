@@ -387,9 +387,9 @@ namespace Crusader.Game
         public const int OutpostMaxLookouts = 5;
         public const int OutpostTargetSquares = 1;
         public const int OutpostMinTowerSpacing = 7;
-        public const int OutpostGoldFloor = 2200;
-        public const int OutpostFoodFloor = 65;
-        public const int OutpostStoneReserveMargin = 40;
+        public const int OutpostGoldFloor = 900;
+        public const int OutpostFoodFloor = 40;
+        public const int OutpostStoneReserveMargin = 25;
         public const int OutpostMinClusterDist = 28;
         public const int OutpostMaxClusterDist = 115;
 

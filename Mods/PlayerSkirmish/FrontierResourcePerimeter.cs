@@ -375,7 +375,7 @@ public sealed unsafe partial class Captain
         }
         if(unaffordable) {
             resourceOutpostFallback=false;
-            ResourceSurveyResult(tick,"waiting for Tier B reserves (gold>=2200, food>=65, stone>=bill+40); Tier A patrol covers cluster");
+            ResourceSurveyResult(tick,"waiting for Tier B reserves (gold>=900, food>=40, stone>=bill+25); Tier A patrol covers cluster");
             return;
         }
         resourceOutpostFallback=false;
@@ -389,7 +389,7 @@ public sealed unsafe partial class Captain
         if(threatCount>=6 || frontierThreat>=4 || castleDefenseStarted!=0) {resourceHomeStable=0;return false;}
         var activeFoes=foes ?? observedAllEnemyUnits ?? observedEnemyTroops;
         SurveyResourcePerimeter(tick,hud,own,buildings,activeFoes);
-        if(resourcePerimeter==null || tick<nextResourceBuild || tick%60!=0 || hud->gold<1000 || hud->total_food<40)return false;
+        if(resourcePerimeter==null || tick<nextResourceBuild || tick%60!=0 || hud->gold<500 || hud->total_food<30)return false;
         nextResourceBuild=tick+180;
         bool closed=resourcePerimeter.IsClosed(buildings,resourceTerrain);
         if(closed && !resourceClosed)Log(tick,"Resource perimeter: physical Tier B fortified outpost complete; worker haul roads retained.");

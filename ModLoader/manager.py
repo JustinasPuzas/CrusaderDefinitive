@@ -104,6 +104,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "e55898bd77609599a0732f27ddb6f31df32ab4cc318c3716246091a26abd13bd",  # e2b4d215: Wave 2.1 fixes (MP-Two Falls PlanRing1 relaxed ally halo & follower-triggered Shared Union, Bow Ridge StoneBarracks true 10x10 [-2..+7] & 4-fail BypassCurtain, Tier B >=2 tower threshold) release
         "196561fecf9996670e4da0d52a9420a69244377b71edf28f63cde6310ee0cef3",  # c428c277: P0 Captain.RefreshCurtain duplicate-key ArgumentException fix & TeamEnclosure/Castle site deduplication release
         "24b2d042a6c52aa512c1452674f5fbdbbb638ae54ad32026cf6a787e2c6c2e89",  # da7dc59c: FrontierSettlement universal lockstep async confirmation, in-flight pad protection & DE 2.8.2 Mercenary Post (86) 10x10 footprint release
+        "e0a8529605ac07b963c10c4d0a613fb1b45bdf7221c54ab627e49877c75ce18b",  # 30b3737f: Wave 2.2 fixes (Ring 2 compact sizing & 0-try stall, rubble & multi-tile BypassCurtain, cross-ally Ring 1 exclusion, Bow Ridge Barracks valley fallback, Tier B 900g gate) release
     }),
     "captainpeer.exe": frozenset({
         "a62b37298b517a61748d34c75e5622f949d036eb5520a63141df8edfb487110c",  # prior 2.8.2 release
@@ -146,6 +147,7 @@ VERIFIED_STOCK_COMPILED_CONTROLLER_HASHES = {
         "6bca575485a4bb15ead21f88b8e7317e21d8a882949df3586748c4293bf93ae1",  # e2b4d215: Wave 2.1 fixes (MP-Two Falls PlanRing1 relaxed ally halo & follower-triggered Shared Union, Bow Ridge StoneBarracks true 10x10 [-2..+7] & 4-fail BypassCurtain, Tier B >=2 tower threshold) release
         "9b2891575b70ccdc55e3dbfbe80ae8ec8d81ab8f8650c825a41c8928bf441a77",  # c428c277: P0 Captain.RefreshCurtain duplicate-key ArgumentException fix & TeamEnclosure/Castle site deduplication release
         "d395fc085bc5d0d4cd8a68540921bc79019c6e4ace15c7928281e657345c9066",  # da7dc59c: FrontierSettlement universal lockstep async confirmation, in-flight pad protection & DE 2.8.2 Mercenary Post (86) 10x10 footprint release
+        "dacf91e2f4ad7a1ddffacab8d2833097fad3a2e65519c7dd806026ff2a425ae5",  # 30b3737f: Wave 2.2 fixes (Ring 2 compact sizing & 0-try stall, rubble & multi-tile BypassCurtain, cross-ally Ring 1 exclusion, Bow Ridge Barracks valley fallback, Tier B 900g gate) release
     }),
 }
 
