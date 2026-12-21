@@ -1106,14 +1106,15 @@ namespace Crusader.Game
                     }
                 }
             }
-            // Include R1 gate outlets (fwd -2..12, lat -5..5) in R2 source & protected masks so R2 C1 NEVER cuts across an R1 gate outlet!
+            // Include R1 gate outlets (fwd -2..14, lat -6..6) in R2 source & protected masks so 2x2 min-cut
+            // quantization and ExtractContour place R2 C1 outside BlocksGateOutlet (along -11..11, across <=4).
             foreach (var g in r1Gates)
             {
                 int nx, ny; ring1.GateDirection(g, out nx, out ny);
                 if (nx == 0 && ny == 0) continue;
                 int px = -ny, py = nx;
-                for (int fwd = -2; fwd <= 12; fwd++)
-                    for (int lat = -5; lat <= 5; lat++)
+                for (int fwd = -2; fwd <= 14; fwd++)
+                    for (int lat = -6; lat <= 6; lat++)
                     {
                         int gx = g.X + nx * fwd + px * lat, gy = g.Y + ny * fwd + py * lat;
                         int li = LocalIndex(gx, gy, win);
@@ -1447,8 +1448,8 @@ namespace Crusader.Game
                 int nx, ny; ring2.GateDirection(g, out nx, out ny);
                 if (nx == 0 && ny == 0) continue;
                 int px = -ny, py = nx;
-                for (int fwd = -2; fwd <= 12; fwd++)
-                    for (int lat = -5; lat <= 5; lat++)
+                for (int fwd = -2; fwd <= 16; fwd++)
+                    for (int lat = -8; lat <= 8; lat++)
                     {
                         int gx = g.X + nx * fwd + px * lat, gy = g.Y + ny * fwd + py * lat;
                         int li = LocalIndex(gx, gy, win);

@@ -10,10 +10,32 @@ public sealed unsafe partial class Captain
     private sealed class Site
     {
         public int X,Y,EndX,EndY,Mapper,Tries,Next;
-        public int LastAttempt=-1,LastProblemReportAttempt=-1;
+        public int LastAttempt=-1,LastProblemReportAttempt=-1,OutletBypassAttempts;
         public bool Confirmed,TowerAccess,KeepPost,DividerSite,LastAttemptInPeace;
     }
     private const int TowerPlacementInFlightWindow=80;
+    private const int SharedUnionMinDefenseArmy=25;
+
+    private static bool SharedUnionWallThrottledForDefense(
+        bool isFrontier,bool peaceActive,bool isAlliedUnion,int ringStage,
+        bool observedRepair,int ownArmy,int closeThreat,int frontierThreatLevel,int incomingCount)
+    {
+        if(!isFrontier || peaceActive || !isAlliedUnion || ringStage<2 || observedRepair)
+            return false;
+        bool activeCloseThreat=closeThreat>0 || frontierThreatLevel>=5 || incomingCount>0;
+        return ownArmy<SharedUnionMinDefenseArmy || activeCloseThreat;
+    }
+
+    private bool IsSharedUnionCurtainThrottled(int tick,E.PlayStateReturnData* hud,bool observedRepair)
+    {
+        if(shared==null || !shared.IsAlliedUnion)return false;
+        int activeIncoming=(castleIncomingCount>0 && tick>=castleIncomingTick && tick-castleIncomingTick<=300)
+            ? castleIncomingCount : 0;
+        int ownArmy=CountFrontierCombatTroops(hud);
+        return SharedUnionWallThrottledForDefense(frontierName!=null,peaceActive,shared.IsAlliedUnion,
+            Math.Max(ringStage,shared.PlanStage),observedRepair,ownArmy,closeWorkforceThreat,
+            frontierThreat,activeIncoming);
+    }
     private List<Site> curtain;
     private List<Site> frontierEarlyPost;
     private int nextEarlyPostSurvey;
@@ -299,7 +321,7 @@ public sealed unsafe partial class Captain
                 wallRequests[member]=request;
                 string[] parts=request.Split('|'); int x,y;
                 if(parts.Length!=4 || parts[0]!=wallRevision || !int.TryParse(parts[1],out x) || !int.TryParse(parts[2],out y)) continue;
-                if(shared.TryBypass(x,y,buildings,Terrain,previousPerimeters)) {
+                if(shared.TryBypass(x,y,buildings,layerTerrain ?? Terrain,previousPerimeters,CollectFailedCurtainWallKeys())) {
                     PublishFrontierWall(); RefreshCurtain();
                     Log(tick,"Updated team wall around obstruction reported by seat "+member+".");
                 }
@@ -382,6 +404,8 @@ public sealed unsafe partial class Captain
         }
         if(other.LastProblemReportAttempt>winner.LastProblemReportAttempt)
             winner.LastProblemReportAttempt=other.LastProblemReportAttempt;
+        if(other.OutletBypassAttempts>winner.OutletBypassAttempts)
+            winner.OutletBypassAttempts=other.OutletBypassAttempts;
         if(other.Next>winner.Next)winner.Next=other.Next;
         winner.TowerAccess=winner.TowerAccess || other.TowerAccess;
         winner.KeepPost=winner.KeepPost || other.KeepPost;
@@ -899,8 +923,10 @@ public sealed unsafe partial class Captain
             if(!GateFootprintAligned(gx,gy,mapper,b.Id))continue;
             bool bridgeRaised=raisedDrawbridges!=null && raisedDrawbridges.Values.Any(rb=>
                 SupportDistance(rb.X+2,rb.Y+2,gx,gy)<=siteHalf+4);
+            bool standingWarMemberGate=!peaceActive && (b.Owner==seat ||
+                shared!=null && shared.Keeps.Any(k=>k.Owner==b.Owner));
             if(closedWorkerGates!=null && closedWorkerGates.ContainsKey(b.Id) || bridgeRaised ||
-                observedBefore || (!peaceActive && b.Owner==seat))
+                observedBefore || standingWarMemberGate)
                 return true;
         }
         return false;
@@ -952,6 +978,7 @@ public sealed unsafe partial class Captain
             if(!GameWorld.ContainsCoordinate(px,py))return false;
             var t=read(px,py);
             if(t.path_connection_layer<=0 || t.structure_layer!=0 || StandingWall(t))return false;
+            if(!TeamEnclosure.IsBuildableTile(t))return false;
             if((t.logic_layer & TeamEnclosure.FarmPlotFlag)!=0 || TeamEnclosure.OnStandingFarmFootprint(buildings,px,py))return false;
         }
         return true;
@@ -989,7 +1016,8 @@ public sealed unsafe partial class Captain
     }
     private bool IsTowerActivelyBuildableNext(Site tower,int tick,E.PlayStateReturnData* hud,List<Building> own,
         List<Building> buildings,List<Soldier> foes,bool immediateOnly,bool observedRepair,bool curtainDeferred,
-        bool hasClimbableTower,int reserve,bool hasOtherCurtainWalls,Func<int,int,E.LogicDebugInfo> read)
+        bool hasClimbableTower,int reserve,bool hasOtherCurtainWalls,Func<int,int,E.LogicDebugInfo> read,
+        bool finalOuterRingGap=false)
     {
         if(tower==null || !CastleTowerMapper(tower.Mapper) || tower.Confirmed || tower.Tries>=6)return false;
         if(IsTowerStanding(tower,buildings))return false;
@@ -1009,14 +1037,14 @@ public sealed unsafe partial class Captain
         if(hud!=null) {
             int cost=CurtainSiteStoneCost(tower.Mapper);
             if(hud->resources[GoodStone]<cost+reserve)
-                return hasOtherCurtainWalls;
+                return hasOtherCurtainWalls && !finalOuterRingGap;
         }
         if(tower.Next>tick) {
             // While cooling down after an early transient attempt (e.g. a walking unit crossed the
             // footprint on Try #1), keep a funded clear-footprint tower reserved until repeated
             // failures prove the site unbuildable: Tries < 3 while other walls remain, or Tries < 2
             // on the final gap once the in-flight window has elapsed.
-            if(hasOtherCurtainWalls)return tower.Tries>0 && tower.Tries<3;
+            if(hasOtherCurtainWalls && !finalOuterRingGap)return tower.Tries>0 && tower.Tries<3;
             return tower.Tries==1;
         }
         return true;
@@ -1036,6 +1064,7 @@ public sealed unsafe partial class Captain
         }
         if(unbuiltTowers.Count==0)return active;
         bool hasOtherCurtainWalls=false;
+        int totalRemainingWalls=0;
         for(int i=0;i<curtain.Count;i++) {
             var w=curtain[i];
             if(w.Mapper!=WallMapper || w.TowerAccess || w.Confirmed)continue;
@@ -1043,22 +1072,28 @@ public sealed unsafe partial class Captain
             if(immediateOnly && SupportDistance(w.X,w.Y,home.X,home.Y)>26)continue;
             var t=read(w.X,w.Y);
             if(StandingWall(t) || TeamEnclosure.NaturalBarrier(t) || t.structure_layer!=0 || t.path_connection_layer<=0)continue;
+            if(!TeamEnclosure.IsBuildableTile(t))continue;
             if((t.logic_layer & TeamEnclosure.FarmPlotFlag)!=0 || TeamEnclosure.OnStandingFarmFootprint(buildings,w.X,w.Y))continue;
             if(IsPeaceOutpostBlockedSite(w,foes) || IsTowerContestedByClearanceReadOnly(w,foes))continue;
             if(FrontierResourceReserved(w.X,w.Y) || CurtainSiteBlockedByResourceRoad(w))continue;
+            if(RepairWallWouldTrapInterior(w,buildings))continue;
             if(CurtainWallBlockedByUnbuiltGate(w,buildings,observedRepair,foes))continue;
+            if(previousPerimeters.Count>0 && RingContainingSite(w)==shared &&
+                previousPerimeters.Any(p=>p.BlocksImmediateGateDoorway(w.X,w.Y,false)))continue;
+            totalRemainingWalls++;
             bool insideAnyTower=false;
             for(int j=0;j<unbuiltTowers.Count;j++) {
                 if(InTowerFootprint(w.X,w.Y,unbuiltTowers[j].X,unbuiltTowers[j].Y,unbuiltTowers[j].Mapper)) {
                     insideAnyTower=true; break;
                 }
             }
-            if(!insideAnyTower) { hasOtherCurtainWalls=true; break; }
+            if(!insideAnyTower) hasOtherCurtainWalls=true;
         }
+        bool finalOuterRingGap=previousPerimeters.Count>0 && SharedTierWallsUnderway(read) && totalRemainingWalls<=12;
         for(int i=0;i<unbuiltTowers.Count;i++) {
             var tower=unbuiltTowers[i];
             if(IsTowerActivelyBuildableNext(tower,tick,hud,own,buildings,foes,immediateOnly,observedRepair,
-                curtainDeferred,hasClimbableTower,reserve,hasOtherCurtainWalls,read))
+                curtainDeferred,hasClimbableTower,reserve,hasOtherCurtainWalls,read,finalOuterRingGap))
                 active.Add(tower);
         }
         return active;
@@ -1380,15 +1415,77 @@ public sealed unsafe partial class Captain
         int threshold=Math.Min(16,Math.Max(1,total/4));
         return standing>=threshold;
     }
+    private bool IsRedundantFailedGate(TeamEnclosure ring,TeamEnclosure.Site g,List<Building> buildings,
+        Func<int,int,E.LogicDebugInfo> read,bool allowDefensiveClosed)
+    {
+        if(ring==null || ring.Sites==null || g==null || !IsStoneGateMapper(g.Mapper))return false;
+        if(LayerGatePresent(LocalSite(g),buildings))return false;
+        bool hasOtherWorking=ring.Sites.Any(o=>o!=g && IsStoneGateMapper(o.Mapper) && o.DividerSite==g.DividerSite &&
+            (LayerGateUsable(o.X,o.Y,o.Mapper,buildings) ||
+             (allowDefensiveClosed && GateStandingDefensively(o.X,o.Y,o.Mapper,buildings))));
+        if(!hasOtherWorking)return false;
+        bool failedCurtain=curtain!=null && curtain.Any(c=>IsStoneGateMapper(c.Mapper) && c.X==g.X && c.Y==g.Y && c.Tries>=6);
+        bool rubbleBlocked=read!=null && read(g.X,g.Y).structure_layer!=0;
+        return failedCurtain || rubbleBlocked;
+    }
+    private bool DemoteRedundantFailedGateToCurtainWall(int tick,TeamEnclosure.Site gate,List<Building> buildings,
+        Func<int,int,E.LogicDebugInfo> read)
+    {
+        if(shared==null || shared.Sites==null || gate==null || !IsStoneGateMapper(gate.Mapper) || gate.DividerSite)return false;
+        if(LayerGatePresent(LocalSite(gate),buildings))return false;
+        int half=GateFootprintHalf(gate.Mapper);
+        bool ew=IsEastWestGateMapper(gate.Mapper);
+        shared.Sites.Remove(gate);
+        for(int d=-half;d<=half;d++) {
+            int wx=ew ? gate.X : gate.X+d;
+            int wy=ew ? gate.Y+d : gate.Y;
+            if(!GameWorld.ContainsCoordinate(wx,wy))continue;
+            if(read!=null && TeamEnclosure.NaturalBarrier(read(wx,wy)))continue;
+            if(!shared.Sites.Any(s=>s.Mapper==WallMapper && !s.TowerAccess && s.X==wx && s.Y==wy)) {
+                var wallSite=new TeamEnclosure.Site {
+                    X=wx, Y=wy, Mapper=WallMapper,
+                    BeltRole=shared.BeltInfo!=null ? CastlePlanScratch.RoleCourse1 : (byte)0
+                };
+                shared.Sites.Add(wallSite);
+                if(shared.BeltInfo!=null) {
+                    int key=wx*GameWorld.NativeWidth+wy;
+                    if(shared.BeltInfo.Course1Tiles.Add(key)) shared.BeltInfo.Course1Sites.Add(wallSite);
+                    shared.BeltInfo.MasonryTiles.Add(key);
+                    shared.BeltInfo.RoleByKey[key]=CastlePlanScratch.RoleCourse1;
+                }
+            }
+        }
+        shared.DeduplicateSites();
+        RefreshCurtain();
+        if(read!=null && buildings!=null) {
+            var rubbleWall=shared.Sites.FirstOrDefault(s=>s.Mapper==WallMapper && !s.TowerAccess &&
+                Math.Abs(s.X-gate.X)<=half && Math.Abs(s.Y-gate.Y)<=half &&
+                !StandingWall(read(s.X,s.Y)) && !TeamEnclosure.NaturalBarrier(read(s.X,s.Y)) &&
+                (read(s.X,s.Y).structure_layer!=0 || read(s.X,s.Y).path_connection_layer<=0 ||
+                 !TeamEnclosure.IsBuildableTile(read(s.X,s.Y))));
+            if(rubbleWall!=null && BypassCurtain(rubbleWall.X,rubbleWall.Y,buildings))
+                RefreshCurtain();
+        }
+        Log(tick,"Demoted redundant failed gate at "+gate.X+","+gate.Y+" to curtain walls so Ring "+ringStage+" seals cleanly.");
+        if(wallPlanPath!=null && seat==shared.Keeps.Min(k=>k.Owner))PublishFrontierWall();
+        return true;
+    }
     private bool CurtainWallBlockedByUnbuiltGate(Site site,List<Building> buildings,bool observedRepair,List<Soldier> clearanceFoes=null)
     {
         if(shared==null || site.Mapper!=WallMapper || site.TowerAccess)return false;
         var allGates=shared.Sites.Where(g=>IsStoneGateMapper(g.Mapper)).ToList();
         var unbuiltAll=allGates.Where(g=>!LayerGateUsable(g.X,g.Y,g.Mapper,buildings)).ToList();
         if(unbuiltAll.Count==0)return false;
-        // Always protect every unbuilt gate's own aperture footprint regardless of Clearance state.
-        if(unbuiltAll.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=GateFootprintHalf(g.Mapper)+1))return true;
-        var sameKindGates=allGates.Where(g=>g.DividerSite==site.DividerSite).ToList();
+        var read=layerTerrain ?? Terrain;
+        // On Ring 1, or on Ring 2/3 once wall construction is already underway (e.g. Crater Lake finishing
+        // its final Ring 2 walls), never let a standing aligned defensively-closed gate or raised
+        // drawbridge freeze sealing; keep brand-new Tier 2 crossing holdback intact before Tier 2 walls begin.
+        bool allowDefensiveClosed=previousPerimeters.Count==0 || SharedTierWallsUnderway(read);
+        // Protect every truly unbuilt (not standing) gate's own aperture footprint regardless of Clearance
+        // state, without freezing walls abutting an already-standing gatehouse (or a redundant-failed outer-ring gate)!
+        if(unbuiltAll.Any(g=>!LayerGatePresent(LocalSite(g),buildings) &&
+            (previousPerimeters.Count==0 || !IsRedundantFailedGate(shared,g,buildings,read,allowDefensiveClosed)) &&
+            SupportDistance(site.X,site.Y,g.X,g.Y)<=GateFootprintHalf(g.Mapper)+1))return true;
         var unbuilt=unbuiltAll.Where(g=>g.DividerSite==site.DividerSite).ToList();
         if(unbuilt.Count==0)return false;
         // Per-sector Clearance FSM: a gate paused by enemies in its contested sector must NOT freeze
@@ -1399,22 +1496,12 @@ public sealed unsafe partial class Captain
             // Every unbuilt gate is currently Clearance-contested; only pause walls in the same contested sector.
             return unbuilt.Any(g=>ClearancePolicy.SectorKey(site.X,site.Y)==ClearancePolicy.SectorKey(g.X,g.Y));
         }
-        var read=layerTerrain ?? Terrain;
-        // On Ring 1, or on Ring 2/3 once wall construction is already underway (e.g. Crater Lake finishing
-        // its final 22 Ring 2 walls), never let a standing aligned defensively-closed gate or raised
-        // drawbridge freeze sealing; keep brand-new Tier 2 crossing holdback intact before Tier 2 walls begin.
-        bool allowDefensiveClosed=previousPerimeters.Count==0 || SharedTierWallsUnderway(read);
         var blocking=allowDefensiveClosed
             ? nonContestedUnbuilt.Where(g=>!GateStandingDefensively(g.X,g.Y,g.Mapper,buildings)).ToList()
             : nonContestedUnbuilt;
         if(blocking.Count==0)return false;
         if(observedRepair)return false;
-        bool hasWorkingGate=sameKindGates.Any(g=>LayerGateUsable(g.X,g.Y,g.Mapper,buildings) ||
-            (allowDefensiveClosed && GateStandingDefensively(g.X,g.Y,g.Mapper,buildings)));
-        Func<TeamEnclosure.Site,bool> redundantFailed=g=>hasWorkingGate && (
-            (curtain!=null && curtain.Any(c=>IsStoneGateMapper(c.Mapper) && c.X==g.X && c.Y==g.Y && c.Tries>=6)) ||
-            (read!=null && !LayerGatePresent(LocalSite(g),buildings) && read(g.X,g.Y).structure_layer!=0));
-        var required=blocking.Where(g=>!redundantFailed(g)).ToList();
+        var required=blocking.Where(g=>!IsRedundantFailedGate(shared,g,buildings,read,allowDefensiveClosed)).ToList();
         if(required.Count==0)return false;
         // Tier 2+ (outer ring) requires all non-contested, buildable planned replacement gates of the
         // same kind to stand before closing wall crossings, without deadlocking on closed/destroyed gates.
@@ -1528,6 +1615,7 @@ public sealed unsafe partial class Captain
             curtainWallStarted,Math.Max(0,hud->resources[GoodStone]-baseReserve),unbuiltGates,unbuiltWalls,
             own.Count(b=>b.Type==Stockpile));
         bool preferTowersFirst=frontierName!=null && !hasClimbableTower;
+        bool sharedUnionThrottled=IsSharedUnionCurtainThrottled(tick,hud,false);
         var clearanceFoes=observedAllEnemyUnits ?? observedEnemyTroops;
         var activeReservedTowers=ActiveReservedUnbuiltTowers(tick,hud,own,buildings,clearanceFoes,
             immediateOnly,initialBreach,curtainDeferred,hasClimbableTower,baseReserve,read);
@@ -1554,7 +1642,7 @@ public sealed unsafe partial class Captain
                 bool exists=mapper==StairMapper ? TeamEnclosure.Stair(tile) :
                     crenel ? OwnCrenel(tile,seat) :
                     wall ? (shared==null ? StandingWall(tile) :
-                    TeamEnclosure.SolidWall(tile) && shared.Keeps.Any(k=>k.Owner==tile.wall_owner_layer+1) || friendlyForts.ContainsKey(tile.structure_layer)) :
+                    TeamEnclosure.Wall(tile) && shared.Keeps.Any(k=>k.Owner==tile.wall_owner_layer+1) || friendlyForts.ContainsKey(tile.structure_layer)) :
                     CastleTowerMapper(mapper) ? own.Any(b=>b.Type==TowerStructureForMapper(mapper) && Math.Abs(b.X-site.X)<=3 && Math.Abs(b.Y-site.Y)<=3) : LayerGatePresent(site,buildings);
                 if (exists) {
                     if(!site.Confirmed && (!wall || !curtain.Any(s=>s.Mapper==WallMapper && s.Confirmed)))
@@ -1562,7 +1650,15 @@ public sealed unsafe partial class Captain
                     if(IsStoneGateMapper(mapper))LayerGateUsable(site.X,site.Y,mapper,buildings);
                     ObserveLayerSite(site);site.Confirmed=true; site.Tries=0; site.Next=tick+1200; continue;
                 }
+                if(wall && !site.TowerAccess && TeamEnclosure.NaturalBarrier(tile)) {
+                    site.Confirmed=true; site.Tries=0; site.Next=tick+1200; continue;
+                }
                 site.Confirmed=false;
+                // 2v2 Shared-Union wartime defense throttle: while under-garrisoned (< 25 troops) or under
+                // active close threat on own keep, defer non-repair outer union masonry so Seat 2 builds
+                // troops and survives while preserving Ring 1 / observed breach repairs.
+                if(sharedUnionThrottled && !observedRepair && shared!=null && RingContainingSite(site)==shared)
+                    continue;
                 // Alternate-side stair fallback: if a tower stair failed >= 3 times or its 6-tile run is
                 // physically obstructed, relocate to an alternate valid adjacent interior/side stair tile
                 // so artillery towers never lock at firstAccess: None.
@@ -1621,10 +1717,10 @@ public sealed unsafe partial class Captain
                 }
                 bool onStandingFarm = wall && ((tile.logic_layer & TeamEnclosure.FarmPlotFlag) != 0 ||
                     TeamEnclosure.OnStandingFarmFootprint(buildings, site.X, site.Y));
-                bool wallTerrainUnbuildable = wall && !site.TowerAccess && !StandingWall(tile) &&
+                bool wallTerrainUnbuildable = wall && !site.TowerAccess &&
                     !TeamEnclosure.NaturalBarrier(tile) &&
                     (tile.structure_layer != 0 || tile.path_connection_layer <= 0 || onStandingFarm ||
-                     !TeamEnclosure.IsBuildableTile(tile));
+                     StandingWall(tile) || !TeamEnclosure.IsBuildableTile(tile));
                 bool needsWallBypass = shared != null && wall && !site.TowerAccess && RingContainingSite(site) == shared &&
                     (wallTerrainUnbuildable || (site.Tries >= 4 && site.Tries % 2 == 0));
                 bool nativeWallEnemyBlocked = frontierName != null && needsWallBypass &&
@@ -1703,16 +1799,37 @@ public sealed unsafe partial class Captain
                 // do not drain stone below the seal threshold on additional unstarted towers.
                 if(!observedRepair && curtainDeferred && hasClimbableTower && CastleTowerMapper(mapper))continue;
                 if(CurtainAccessBlocksInnerOutlet(site)) { site.Next=tick+600; continue; }
-                // Never build a new outer wall tile across an existing inner-tier gatehouse outlet.
+                // Route outer wall tiles around an existing inner-tier gatehouse outlet; if no detour exists
+                // outside BlocksGateOutlet (e.g. Crater Lake cliff/lake right past the inner gate) and the tile
+                // leaves the immediate inner doorway throat clear (!BlocksImmediateGateDoorway), fall through
+                // and build the tile so Ring 2 seals instead of stalling forever at Tries == 0.
                 if(shared!=null && wall && !site.TowerAccess && previousPerimeters.Count>0 &&
                     RingContainingSite(site)==shared &&
                     previousPerimeters.Any(p=>p.BlocksGateOutlet(site.X,site.Y,false))) {
-                    if(tick>=nextBypass) {
-                        if(BypassCurtain(site.X,site.Y,buildings))RefreshCurtain();
-                        nextBypass=tick+600;
+                    bool immediateDoorway=previousPerimeters.Any(p=>p.BlocksImmediateGateDoorway(site.X,site.Y,false));
+                    bool followerSeat=wallPlanPath!=null && shared.Keeps.Count>=2 && seat!=shared.Keeps.Min(k=>k.Owner);
+                    int maxBypassTries=followerSeat ? 2 : 1;
+                    if(immediateDoorway || site.OutletBypassAttempts<maxBypassTries) {
+                        if(tick>=nextBypass) {
+                            site.OutletBypassAttempts++;
+                            bool bypassed=BypassCurtain(site.X,site.Y,buildings);
+                            nextBypass=tick+180;
+                            if(bypassed) {
+                                RefreshCurtain();
+                                nextCurtainBuild=tick+10;
+                                return false;
+                            }
+                            if(!immediateDoorway && site.OutletBypassAttempts>=maxBypassTries) {
+                                Log(tick,"Inner-gate outlet bypass unavailable at "+site.X+","+site.Y+" (outside immediate doorway); building Ring "+ringStage+" wall to seal.");
+                            } else {
+                                site.Next=tick+180;
+                                continue;
+                            }
+                        } else {
+                            site.Next=nextBypass;
+                            continue;
+                        }
                     }
-                    site.Next=tick+600;
-                    continue;
                 }
                 // Each teammate enforces its own surveyed worker routes, even on
                 // a revised shared plan published by another lord.
@@ -1809,7 +1926,7 @@ public sealed unsafe partial class Captain
         // Final-gap outline/contour tower check: if an unbuildable tower sits directly on the Ring 1
         // boundary outline OR covers a Ring 2/3 min-cut contour gap without plain walls, demote it
         // and restore all missing contour wall tiles so LayerSealed never stalls on a physical hole.
-        if(!enclosed && shared!=null && curtain!=null && !curtainDeferred) {
+        if(!enclosed && shared!=null && curtain!=null && !curtainDeferred && !sharedUnionThrottled) {
             Site outlineGapTower=curtain.FirstOrDefault(t=>CastleTowerMapper(t.Mapper) && !t.Confirmed &&
                 !activeReservedTowers.Contains(t) && !IsTowerStanding(t,buildings) &&
                 ((shared.IsOnBoundaryOutline(t.X,t.Y) &&
@@ -1819,6 +1936,19 @@ public sealed unsafe partial class Captain
                 !IsPeaceOutpostBlockedSite(new Site{X=t.X,Y=t.Y,Mapper=WallMapper},clearanceFoes) &&
                 !IsTowerContestedByClearanceReadOnly(new Site{X=t.X,Y=t.Y,Mapper=WallMapper},clearanceFoes));
             if(outlineGapTower!=null && DemoteUnbuildableTowerToCurtainWall(tick,outlineGapTower,buildings,read)) {
+                nextCurtainBuild=tick+10;
+                return false;
+            }
+        }
+        // Final-gap redundant failed gate demotion: if an outer ring has a permanently failed/rubble
+        // non-divider gate while another gate stands, replace its aperture with plain walls so Ring 2/3 seals.
+        if(!enclosed && shared!=null && curtain!=null && !curtainDeferred && !initialBreach && !sharedUnionThrottled && previousPerimeters.Count>0) {
+            bool allowDefensiveClosedPost=SharedTierWallsUnderway(read);
+            var redundantGate=shared.Sites.FirstOrDefault(g=>IsStoneGateMapper(g.Mapper) && !g.DividerSite &&
+                IsRedundantFailedGate(shared,g,buildings,read,allowDefensiveClosedPost) &&
+                !IsPeaceOutpostBlockedSite(new Site{X=g.X,Y=g.Y,Mapper=WallMapper},clearanceFoes) &&
+                !IsTowerContestedByClearanceReadOnly(new Site{X=g.X,Y=g.Y,Mapper=WallMapper},clearanceFoes));
+            if(redundantGate!=null && DemoteRedundantFailedGateToCurtainWall(tick,redundantGate,buildings,read)) {
                 nextCurtainBuild=tick+10;
                 return false;
             }

@@ -304,11 +304,13 @@ public sealed unsafe partial class Captain {
         if(ring==null || ring.Sites==null)return false;
         var ringGates=ring.Sites.Where(g=>IsStoneGateMapper(g.Mapper) && g.DividerSite==site.DividerSite).ToList();
         if(ringGates.Count==0)return false;
-        var missingGates=ringGates.Where(g=>!LayerGatePresent(LocalSite(g),buildings)).ToList();
+        var read=layerTerrain ?? Terrain;
+        bool allowDefensiveClosed=ring!=shared || previousPerimeters.Count==0 || SharedTierWallsUnderway(read);
+        var missingGates=ringGates.Where(g=>!LayerGatePresent(LocalSite(g),buildings) &&
+            (previousPerimeters.Count==0 || !IsRedundantFailedGate(ring,g,buildings,read,allowDefensiveClosed))).ToList();
         if(missingGates.Any(g=>SupportDistance(site.X,site.Y,g.X,g.Y)<=GateFootprintHalf(g.Mapper)+1))return true;
         if(site.DividerSite)return false;
         if(RingHasStandingGate(ring,buildings))return false;
-        var read=layerTerrain ?? Terrain;
         bool hasPassableMissingGateGap=missingGates.Any(g=>{
             if(!GameWorld.ContainsCoordinate(g.X,g.Y))return false;
             var t=read(g.X,g.Y);
@@ -850,10 +852,36 @@ public sealed unsafe partial class Captain {
         if(survey==null || survey.Cells==null || survey.Cells.Count==0)return null;
         return survey.Seeds.Any(s=>s.KeepId==home.Id && s.Reached) ? survey.Cells : null;
     }
+    private static int ExteriorBarracksRearTier(int sx,int sy,int homeX,int homeY,int enemyX,int enemyY) {
+        double vx=(enemyX+3)-(homeX+3), vy=(enemyY+3)-(homeY+3);
+        double vLen=Math.Sqrt(vx*vx+vy*vy);
+        if(vLen<1.0)return 0;
+        double dx=(sx+2.5)-(homeX+3), dy=(sy+2.5)-(homeY+3);
+        double dLen=Math.Sqrt(dx*dx+dy*dy);
+        double proj=(dx*vx+dy*vy)/vLen;
+        if(proj<=0.0)return 0;
+        if(proj<=dLen*0.35)return 1;
+        return 2;
+    }
+    private static int ExteriorBarracksRearScore(int sx,int sy,int homeX,int homeY,int enemyX,int enemyY) {
+        int tier=ExteriorBarracksRearTier(sx,sy,homeX,homeY,enemyX,enemyY);
+        double vx=(enemyX+3)-(homeX+3), vy=(enemyY+3)-(homeY+3);
+        double vLen=Math.Sqrt(vx*vx+vy*vy);
+        double proj=vLen<1.0 ? 0.0 : (((sx+2.5)-(homeX+3))*vx+((sy+2.5)-(homeY+3))*vy)/vLen;
+        int dist=SupportDistance(homeX+3,homeY+3,sx+3,sy+3);
+        int weight=tier==0 ? 3 : (tier==1 ? 8 : 12);
+        return tier*100000+dist*10+(int)Math.Round(proj*weight);
+    }
     private bool TryLayerServiceExteriorFallback(Plan plan,TeamEnclosure region,List<Building> own,List<Building> buildings,
         List<TeamEnclosure.CapacitySite> promises,HashSet<int> stockpileReserve,Func<int,int,bool> baseReserved,
         Func<int,int,bool> candidateAllowed,Func<int,int,int> externalCooldownUntil,ref int x,ref int y,int settlementClock=-1) {
         string name=plan.Building.Name;
+        Building rearEnemy=null;
+        if(home!=null && buildings!=null) {
+            rearEnemy=buildings.Where(b=>b!=null && IsKeep(b.Type) && Opposes(b.Owner))
+                .OrderBy(b=>SupportDistance(home.X,home.Y,b.X,b.Y)).ThenBy(b=>b.Owner).FirstOrDefault();
+        }
+        if(rearEnemy==null) rearEnemy=enemy;
         var plannedGateOutlets=CollectPlannedGateOutletTiles();
         int width=GameWorld.NativeWidth;
         Func<int,int,bool> exteriorReserved=(px,py)=>
@@ -899,7 +927,7 @@ public sealed unsafe partial class Captain {
             stockpileReserve.Contains(px*GameWorld.NativeWidth+py) ||
             TileBlockedByInFlightSettlement(px,py);
         var exactGeoRejected=new HashSet<int>();
-        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,bool,int,int,bool,int[],bool> pick=(pool,routesFilter,checkElevation,envRadius,resRadius,barracksMode,chosen)=>{
+        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,bool,int,int,bool,int,int[],bool> pick=(pool,routesFilter,checkElevation,envRadius,resRadius,barracksMode,maxRearTier,chosen)=>{
             if(routesFilter==null || routesFilter.Count==0)return false;
             int rtMin=-2,rtMax=2;
             if(barracksMode)FourQuadBarracksBounds(plan.Type,out rtMin,out rtMax);
@@ -907,6 +935,8 @@ public sealed unsafe partial class Captain {
             foreach(var slot in pool) {
                 int sx=slot.X,sy=slot.Y;
                 if(!GameWorld.ContainsCoordinate(sx,sy) || IsLayerSiteRejected(name,sx,sy) || IsSettlementSiteRejected(plan.Type,sx,sy,settlementClock))continue;
+                if(barracksMode && maxRearTier<2 && home!=null && rearEnemy!=null &&
+                    ExteriorBarracksRearTier(sx,sy,home.X,home.Y,rearEnemy.X,rearEnemy.Y)>maxRearTier)continue;
                 if(externalCooldownUntil!=null && externalCooldownUntil(sx,sy)>0)continue;
                 if(!ServiceFootprintTouchesRoute(sx,sy,routesFilter,rtMin,rtMax))continue;
                 int cellKey=sx*mapW+sy;
@@ -944,12 +974,14 @@ public sealed unsafe partial class Captain {
             return false;
         };
         var barracksFoes=observedAllEnemyUnits ?? observedEnemyTroops;
-        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,int,int,int[],bool> pickExactBarracks=(pool,routesFilter,minOff,maxOff,chosen)=>{
+        Func<IEnumerable<TeamEnclosure.CapacitySite>,HashSet<int>,int,int,int,int[],bool> pickExactBarracks=(pool,routesFilter,minOff,maxOff,maxRearTier,chosen)=>{
             if(routesFilter==null || routesFilter.Count==0)return false;
             int mapW=GameWorld.NativeWidth;
             foreach(var slot in pool) {
                 int sx=slot.X,sy=slot.Y;
                 if(!GameWorld.ContainsCoordinate(sx,sy) || IsLayerSiteRejected(name,sx,sy) || IsSettlementSiteRejected(plan.Type,sx,sy,settlementClock))continue;
+                if(maxRearTier<2 && home!=null && rearEnemy!=null &&
+                    ExteriorBarracksRearTier(sx,sy,home.X,home.Y,rearEnemy.X,rearEnemy.Y)>maxRearTier)continue;
                 if(externalCooldownUntil!=null && externalCooldownUntil(sx,sy)>0)continue;
                 if(!ServiceFootprintTouchesRoute(sx,sy,routesFilter,minOff,maxOff))continue;
                 int cellKey=sx*mapW+sy;
@@ -1003,13 +1035,23 @@ public sealed unsafe partial class Captain {
             for(int d=12;d<=64;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
                 if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)
                     addT2(new TeamEnclosure.CapacitySite{X=home.X+dx,Y=home.Y+dy,Purpose="tier2 service fallback",Size=6});
-            if(pick(tier2Pool,localRoutes,true,4,3,isBarracks,chosenOut) ||
-                pick(tier2Pool,getWideRoutes(),true,4,3,isBarracks,chosenOut) ||
-                pick(tier2Pool,localRoutes,false,4,3,isBarracks,chosenOut) ||
-                pick(tier2Pool,getWideRoutes(),false,4,3,isBarracks,chosenOut) ||
+            if(isBarracks && home!=null && rearEnemy!=null) {
+                tier2Pool.Sort((a,b)=>{
+                    int sa=ExteriorBarracksRearScore(a.X,a.Y,home.X,home.Y,rearEnemy.X,rearEnemy.Y);
+                    int sb=ExteriorBarracksRearScore(b.X,b.Y,home.X,home.Y,rearEnemy.X,rearEnemy.Y);
+                    int cmp=sa.CompareTo(sb);
+                    if(cmp!=0)return cmp;
+                    cmp=a.X.CompareTo(b.X);
+                    return cmp!=0 ? cmp : a.Y.CompareTo(b.Y);
+                });
+            }
+            if(pick(tier2Pool,localRoutes,true,4,3,isBarracks,2,chosenOut) ||
+                pick(tier2Pool,getWideRoutes(),true,4,3,isBarracks,2,chosenOut) ||
+                pick(tier2Pool,localRoutes,false,4,3,isBarracks,2,chosenOut) ||
+                pick(tier2Pool,getWideRoutes(),false,4,3,isBarracks,2,chosenOut) ||
                 (isBarracks && (
-                    pickExactBarracks(tier2Pool,localRoutes,bMinOff,bMaxOff,chosenOut) ||
-                    pickExactBarracks(tier2Pool,getWideRoutes(),bMinOff,bMaxOff,chosenOut)))) {
+                    pickExactBarracks(tier2Pool,localRoutes,bMinOff,bMaxOff,2,chosenOut) ||
+                    pickExactBarracks(tier2Pool,getWideRoutes(),bMinOff,bMaxOff,2,chosenOut)))) {
                 x=chosenOut[0];y=chosenOut[1];
                 return true;
             }
@@ -1039,92 +1081,139 @@ public sealed unsafe partial class Captain {
         }
         for(int d=8;d<=68;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
             if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addExt(home.X+dx,home.Y+dy);
-        if(pick(exteriorPool,localRoutes,true,4,4,isBarracks,chosenOut) ||
-            pick(exteriorPool,getWideRoutes(),true,4,4,isBarracks,chosenOut) ||
-            pick(exteriorPool,localRoutes,false,4,4,isBarracks,chosenOut) ||
-            pick(exteriorPool,getWideRoutes(),false,4,4,isBarracks,chosenOut) ||
-            pick(exteriorPool,localRoutes,false,3,3,isBarracks,chosenOut) ||
-            pick(exteriorPool,getWideRoutes(),false,3,3,isBarracks,chosenOut)) {
-            x=chosenOut[0];y=chosenOut[1];
-            return true;
-        }
-        if(isBarracks) {
-            var barracksAnchors=own.Where(b=>b.Type==Granary || b.Type==Market || b.Type==Stockpile ||
-                b.Type==Mill || b.Type==Bakery || b.Type==Armoury || b.Type==MercenaryPost ||
-                b.Type==BedouinStockade || b.Type==Hovel || b.Type==Woodcutter ||
-                b.Type==Orchard || b.Type==WheatFarm || b.Type==DairyFarm)
-                .OrderBy(b=>SupportDistance(home.X,home.Y,b.X,b.Y)).Take(20).ToList();
-            var barracksPool=new List<TeamEnclosure.CapacitySite>();
-            Action<int,int,int> addDense=(px,py,maxDist)=>{
-                if(GameWorld.ContainsCoordinate(px,py) && !region.ContainsInterior(px,py,4) &&
-                    SupportDistance(home.X,home.Y,px,py)<=maxDist &&
-                    seenExt.Add(px*GameWorld.NativeWidth+py))
-                    barracksPool.Add(new TeamEnclosure.CapacitySite{X=px,Y=py,Purpose="barracks dense fallback",Size=6});
-            };
-            foreach(var anchor in barracksAnchors) {
-                for(int d=5;d<=18;d++)for(int dx=-d;dx<=d;dx++)for(int dy=-d;dy<=d;dy++)
-                    if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(anchor.X+dx,anchor.Y+dy,68);
-                for(int d=20;d<=32;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
-                    if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(anchor.X+dx,anchor.Y+dy,68);
-            }
-            for(int d=8;d<=44;d++)for(int dx=-d;dx<=d;dx++)for(int dy=-d;dy<=d;dy++)
-                if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(home.X+dx,home.Y+dy,68);
-            if(pick(barracksPool,localRoutes,false,3,3,true,chosenOut) ||
-                pick(barracksPool,getWideRoutes(),false,3,3,true,chosenOut) ||
-                pickExactBarracks(exteriorPool,localRoutes,bMinOff,bMaxOff,chosenOut) ||
-                pickExactBarracks(barracksPool,localRoutes,bMinOff,bMaxOff,chosenOut) ||
-                pickExactBarracks(exteriorPool,getWideRoutes(),bMinOff,bMaxOff,chosenOut) ||
-                pickExactBarracks(barracksPool,getWideRoutes(),bMinOff,bMaxOff,chosenOut)) {
+        if(!isBarracks) {
+            if(pick(exteriorPool,localRoutes,true,4,4,false,2,chosenOut) ||
+                pick(exteriorPool,getWideRoutes(),true,4,4,false,2,chosenOut) ||
+                pick(exteriorPool,localRoutes,false,4,4,false,2,chosenOut) ||
+                pick(exteriorPool,getWideRoutes(),false,4,4,false,2,chosenOut) ||
+                pick(exteriorPool,localRoutes,false,3,3,false,2,chosenOut) ||
+                pick(exteriorPool,getWideRoutes(),false,3,3,false,2,chosenOut)) {
                 x=chosenOut[0];y=chosenOut[1];
                 return true;
             }
-            // Priority 3 (Rocky keep estate flat-valley fallback — e.g. Bow Ridge):
-            // When the keep plateau has zero flat 10x10 [-2..+7] StoneBarracks/MercenaryPost/BedouinStockade pads inside Ring 1
-            // or within the default d<=68 exterior search, spiral outward deterministically across reachable
-            // exterior flat valley terrain (outside shared enclosures so closed ally dividers are never bypassed)
-            // while honoring minerals, resource roads, ally Ring 1, and enemy safety.
-            var valleyRoutes=ActingKeepRoutes(routePlan,buildings,cachedRead,85);
-            if(valleyRoutes!=null && valleyRoutes.Count>0) {
-                int vMin=bMinOff, vMax=bMaxOff;
-                int mapW=GameWorld.NativeWidth;
-                var valleySingle=new TeamEnclosure.CapacitySite[1];
-                Func<int,int,int,bool> valleyCornerOk=(px,py,expectedH)=>{
-                    if(barracksTileBlocked(px,py))return false;
-                    var ct=cachedRead(px,py);
-                    return ct.structure_layer==0 && ct.path_connection_layer>0 && !TeamEnclosure.Wall(ct) &&
-                        ct.occupancy_layer==0 && ct.organism_layer==0 &&
-                        ct.height_layer==ct.default_height_layer &&
-                        ct.default_height_layer<=CastleServicePolicy.MaxNativeServiceElevation &&
-                        (expectedH<0 || ct.default_height_layer==expectedH) &&
-                        ct.town_iron==0 && ct.town_stone_value==0 &&
-                        (ct.logic_layer & CastleServicePolicy.UnbuildableServiceLogic)==0;
-                };
-                int valleyProbes=0;
-                const int maxValleyProbes=2000;
-                for(int d=8;d<=112 && valleyProbes<maxValleyProbes;d++) {
-                    for(int dx=-d;dx<=d && valleyProbes<maxValleyProbes;dx++) {
-                        int dyStep=Math.Abs(dx)==d ? 1 : d*2;
-                        for(int dy=-d;dy<=d && valleyProbes<maxValleyProbes;dy+=dyStep) {
-                            int sx=home.X+dx, sy=home.Y+dy;
-                            if(sx+vMin<0 || sy+vMin<0 || sx+vMax>=mapW || sy+vMax>=mapW)continue;
-                            if(exactGeoRejected.Contains(sx*mapW+sy))continue;
-                            if(region.ContainsInterior(sx,sy,4))continue;
-                            if(shared!=null && shared.ContainsInterior(sx,sy,0))continue;
-                            if(!valleyRoutes.Contains(sx*mapW+sy))continue;
-                            if(!valleyCornerOk(sx,sy,-1))continue;
-                            int baseH=cachedRead(sx,sy).default_height_layer;
-                            if(!valleyCornerOk(sx+vMin,sy+vMin,baseH) || !valleyCornerOk(sx+vMax,sy+vMin,baseH) ||
-                                !valleyCornerOk(sx+vMin,sy+vMax,baseH) || !valleyCornerOk(sx+vMax,sy+vMax,baseH))continue;
-                            valleyProbes++;
-                            valleySingle[0]=new TeamEnclosure.CapacitySite{X=sx,Y=sy,Purpose="valley barracks fallback",Size=10};
-                            if(pickExactBarracks(valleySingle,valleyRoutes,vMin,vMax,chosenOut)) {
-                                x=chosenOut[0];y=chosenOut[1];
-                                return true;
+            return false;
+        }
+        var barracksAnchors=own.Where(b=>b.Type==Granary || b.Type==Market || b.Type==Stockpile ||
+            b.Type==Mill || b.Type==Bakery || b.Type==Armoury || b.Type==MercenaryPost ||
+            b.Type==BedouinStockade || b.Type==Hovel || b.Type==Woodcutter ||
+            b.Type==Orchard || b.Type==WheatFarm || b.Type==DairyFarm)
+            .OrderBy(b=>SupportDistance(home.X,home.Y,b.X,b.Y)).Take(20).ToList();
+        var barracksPool=new List<TeamEnclosure.CapacitySite>();
+        Action<int,int,int> addDense=(px,py,maxDist)=>{
+            if(GameWorld.ContainsCoordinate(px,py) && !region.ContainsInterior(px,py,4) &&
+                SupportDistance(home.X,home.Y,px,py)<=maxDist &&
+                seenExt.Add(px*GameWorld.NativeWidth+py))
+                barracksPool.Add(new TeamEnclosure.CapacitySite{X=px,Y=py,Purpose="barracks dense fallback",Size=6});
+        };
+        foreach(var anchor in barracksAnchors) {
+            for(int d=5;d<=18;d++)for(int dx=-d;dx<=d;dx++)for(int dy=-d;dy<=d;dy++)
+                if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(anchor.X+dx,anchor.Y+dy,68);
+            for(int d=20;d<=32;d+=2)for(int dx=-d;dx<=d;dx+=2)for(int dy=-d;dy<=d;dy+=2)
+                if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(anchor.X+dx,anchor.Y+dy,68);
+        }
+        for(int d=8;d<=44;d++)for(int dx=-d;dx<=d;dx++)for(int dy=-d;dy<=d;dy++)
+            if(Math.Max(Math.Abs(dx),Math.Abs(dy))==d)addDense(home.X+dx,home.Y+dy,68);
+        if(home!=null && rearEnemy!=null) {
+            Comparison<TeamEnclosure.CapacitySite> rearCmp=(a,b)=>{
+                int sa=ExteriorBarracksRearScore(a.X,a.Y,home.X,home.Y,rearEnemy.X,rearEnemy.Y);
+                int sb=ExteriorBarracksRearScore(b.X,b.Y,home.X,home.Y,rearEnemy.X,rearEnemy.Y);
+                int cmp=sa.CompareTo(sb);
+                if(cmp!=0)return cmp;
+                cmp=a.X.CompareTo(b.X);
+                return cmp!=0 ? cmp : a.Y.CompareTo(b.Y);
+            };
+            exteriorPool.Sort(rearCmp);
+            barracksPool.Sort(rearCmp);
+        }
+        Func<int,bool> tryPriority2BarracksTier=tierCap=>
+            pick(exteriorPool,localRoutes,true,4,4,true,tierCap,chosenOut) ||
+            pick(exteriorPool,getWideRoutes(),true,4,4,true,tierCap,chosenOut) ||
+            pick(exteriorPool,localRoutes,false,4,4,true,tierCap,chosenOut) ||
+            pick(exteriorPool,getWideRoutes(),false,4,4,true,tierCap,chosenOut) ||
+            pick(exteriorPool,localRoutes,false,3,3,true,tierCap,chosenOut) ||
+            pick(exteriorPool,getWideRoutes(),false,3,3,true,tierCap,chosenOut) ||
+            pick(barracksPool,localRoutes,false,3,3,true,tierCap,chosenOut) ||
+            pick(barracksPool,getWideRoutes(),false,3,3,true,tierCap,chosenOut) ||
+            pickExactBarracks(exteriorPool,localRoutes,bMinOff,bMaxOff,tierCap,chosenOut) ||
+            pickExactBarracks(barracksPool,localRoutes,bMinOff,bMaxOff,tierCap,chosenOut) ||
+            pickExactBarracks(exteriorPool,getWideRoutes(),bMinOff,bMaxOff,tierCap,chosenOut) ||
+            pickExactBarracks(barracksPool,getWideRoutes(),bMinOff,bMaxOff,tierCap,chosenOut);
+        // Rear-protected 10x10 exterior fallback: strongly prefer Rear hemisphere (Tier 0) behind
+        // own keep & Ring 1 away from enemy keep, then Flank (Tier 1), reserving Front (Tier 2) as last resort.
+        if(tryPriority2BarracksTier(0) || tryPriority2BarracksTier(1)) {
+            x=chosenOut[0];y=chosenOut[1];
+            return true;
+        }
+        // Priority 3 (Rocky keep estate flat-valley fallback — e.g. Bow Ridge):
+        // When the keep plateau has zero flat 10x10 [-2..+7] StoneBarracks/MercenaryPost/BedouinStockade pads inside Ring 1
+        // or within the default d<=68 rear/flank exterior search, spiral outward deterministically across reachable
+        // exterior flat valley terrain (preferring rear -> flank -> front) while honoring minerals, resource roads,
+        // ally Ring 1, and enemy safety.
+        int bestValleyTier=3, bestValleyScore=int.MaxValue, bestValleyDist=int.MaxValue;
+        int bestValleyX=-1, bestValleyY=-1;
+        var valleyRoutes=ActingKeepRoutes(routePlan,buildings,cachedRead,85);
+        if(valleyRoutes!=null && valleyRoutes.Count>0) {
+            int vMin=bMinOff, vMax=bMaxOff;
+            int mapW=GameWorld.NativeWidth;
+            var valleySingle=new TeamEnclosure.CapacitySite[1];
+            Func<int,int,int,bool> valleyCornerOk=(px,py,expectedH)=>{
+                if(barracksTileBlocked(px,py))return false;
+                var ct=cachedRead(px,py);
+                return ct.structure_layer==0 && ct.path_connection_layer>0 && !TeamEnclosure.Wall(ct) &&
+                    ct.occupancy_layer==0 && ct.organism_layer==0 &&
+                    ct.height_layer==ct.default_height_layer &&
+                    ct.default_height_layer<=CastleServicePolicy.MaxNativeServiceElevation &&
+                    (expectedH<0 || ct.default_height_layer==expectedH) &&
+                    ct.town_iron==0 && ct.town_stone_value==0 &&
+                    (ct.logic_layer & CastleServicePolicy.UnbuildableServiceLogic)==0;
+            };
+            int valleyProbes=0;
+            const int maxValleyProbes=2000;
+            for(int d=8;d<=112 && valleyProbes<maxValleyProbes;d++) {
+                if(bestValleyTier==0 && d>bestValleyDist+10)break;
+                for(int dx=-d;dx<=d && valleyProbes<maxValleyProbes;dx++) {
+                    int dyStep=Math.Abs(dx)==d ? 1 : d*2;
+                    for(int dy=-d;dy<=d && valleyProbes<maxValleyProbes;dy+=dyStep) {
+                        int sx=home.X+dx, sy=home.Y+dy;
+                        if(sx+vMin<0 || sy+vMin<0 || sx+vMax>=mapW || sy+vMax>=mapW)continue;
+                        int candTier=(home!=null && rearEnemy!=null) ? ExteriorBarracksRearTier(sx,sy,home.X,home.Y,rearEnemy.X,rearEnemy.Y) : 0;
+                        if(candTier>bestValleyTier)continue;
+                        if(exactGeoRejected.Contains(sx*mapW+sy))continue;
+                        if(region.ContainsInterior(sx,sy,4))continue;
+                        if(shared!=null && shared.ContainsInterior(sx,sy,0))continue;
+                        if(!valleyRoutes.Contains(sx*mapW+sy))continue;
+                        if(!valleyCornerOk(sx,sy,-1))continue;
+                        int baseH=cachedRead(sx,sy).default_height_layer;
+                        if(!valleyCornerOk(sx+vMin,sy+vMin,baseH) || !valleyCornerOk(sx+vMax,sy+vMin,baseH) ||
+                            !valleyCornerOk(sx+vMin,sy+vMax,baseH) || !valleyCornerOk(sx+vMax,sy+vMax,baseH))continue;
+                        valleyProbes++;
+                        valleySingle[0]=new TeamEnclosure.CapacitySite{X=sx,Y=sy,Purpose="valley barracks fallback",Size=10};
+                        if(pickExactBarracks(valleySingle,valleyRoutes,vMin,vMax,2,chosenOut)) {
+                            int candScore=(home!=null && rearEnemy!=null) ? ExteriorBarracksRearScore(sx,sy,home.X,home.Y,rearEnemy.X,rearEnemy.Y) : d*10;
+                            if(candTier<bestValleyTier || (candTier==bestValleyTier &&
+                                (candScore<bestValleyScore || candScore==bestValleyScore && (sx<bestValleyX || sx==bestValleyX && sy<bestValleyY)))) {
+                                bestValleyTier=candTier;
+                                bestValleyScore=candScore;
+                                bestValleyDist=d;
+                                bestValleyX=chosenOut[0];
+                                bestValleyY=chosenOut[1];
                             }
                         }
                     }
                 }
             }
+        }
+        if(bestValleyTier<=1) {
+            x=bestValleyX;y=bestValleyY;
+            return true;
+        }
+        if(tryPriority2BarracksTier(2)) {
+            x=chosenOut[0];y=chosenOut[1];
+            return true;
+        }
+        if(bestValleyTier==2 && bestValleyX>=0) {
+            x=bestValleyX;y=bestValleyY;
+            return true;
         }
         return false;
     }

@@ -863,8 +863,8 @@ namespace Crusader.Game
                 int nx, ny; r1.GateDirection(g, out nx, out ny);
                 if (nx == 0 && ny == 0) continue;
                 int px = -ny, py = nx;
-                for (int fwd = -2; fwd <= 12; fwd++)
-                    for (int lat = -5; lat <= 5; lat++)
+                for (int fwd = -2; fwd <= 14; fwd++)
+                    for (int lat = -6; lat <= 6; lat++)
                     {
                         int gx = g.X + nx * fwd + px * lat, gy = g.Y + ny * fwd + py * lat;
                         int li = LocalIndex(gx, gy, win);
@@ -1422,8 +1422,8 @@ namespace Crusader.Game
                 int nx, ny; ring2Union.GateDirection(g, out nx, out ny);
                 if (nx == 0 && ny == 0) continue;
                 int px = -ny, py = nx;
-                for (int fwd = -2; fwd <= 12; fwd++)
-                    for (int lat = -5; lat <= 5; lat++)
+                for (int fwd = -2; fwd <= 16; fwd++)
+                    for (int lat = -8; lat <= 8; lat++)
                     {
                         int gx = g.X + nx * fwd + px * lat, gy = g.Y + ny * fwd + py * lat;
                         int li = LocalIndex(gx, gy, win);

@@ -1178,7 +1178,10 @@ public sealed unsafe partial class Captain
             ironExported=true;
         }
         bool woodExported=false;
-        if(CanExport(hud,GoodWood,FrontierWoodReserve+marketRequests[GoodWood])) {
+        bool emergencyWoodSale=ShouldEmergencySellWoodForFood(
+            frontierName!=null, Count(counts,Market)>0,
+            hud->total_food, hud->gold, hud->resources[GoodWood], MarketBatch(hud,GoodWood));
+        if(CanExport(hud,GoodWood,FrontierWoodReserve+marketRequests[GoodWood]) || emergencyWoodSale) {
             playerOrders.Sell(Goods.STORED_WOOD_PLANKS);
             woodExported=true;
         }
@@ -1391,6 +1394,7 @@ public sealed unsafe partial class Captain
         if(peaceBoomP0 && !layerBreachObserved)return false;
         // Wartime Bread emergency cash floor: never spend gold on non-critical stone buys while Market stands and food <= 20.
         if(WartimeBreadEmergencyCashFloor(hud)>0)return false;
+        if(!layerBreachObserved && IsSharedUnionCurtainThrottled(tick,hud,false))return false;
         if(quarries>0) {
             quarrySurveyMisses=0;
             if(!hasFirstQuarry) {
@@ -1907,12 +1911,40 @@ public sealed unsafe partial class Captain
     private int nextWheatPurchase;
     private const int EmergencyFoodTriggerAtOrBelow = 10;
     private const int EmergencyFoodDoubleBuyMinGold = 100;
-    private const int WartimeBreadEmergencyFoodAtOrBelow = 20;
+    private const int WartimeBreadEmergencyFoodAtOrBelow = 30;
     private const int WartimeBreadEmergencyMinGoldFloor = 55;
+    private const int EmergencyWoodSellFoodAtOrBelow = 25;
+    private const int EmergencyWoodSellGoldBelow = 60;
+    private const int EmergencyWoodSellAbove = 45;
+    private const int EmergencyWoodSellMinRemaining = 35;
+    private const int WartimeLiquidityTaxMinPopularity = 95;
+    private const int WartimeLiquidityTaxMaxGold = 100;
     private const int PriorityFirstFletcherPeaceLeadTicks = 14000;
     private bool hasEmergencyFoodBuyTick;
     private int lastEmergencyFoodBuyTick;
     private int lastEmergencyFoodSpentGold;
+
+    private static bool ShouldEmergencySellWoodForFood(bool isFrontier, bool hasMarket,
+        int food, int gold, int wood, int woodBatch = 5)
+    {
+        if (!isFrontier || !hasMarket || food > EmergencyWoodSellFoodAtOrBelow ||
+            gold >= EmergencyWoodSellGoldBelow || wood <= EmergencyWoodSellAbove)
+            return false;
+        int batch = woodBatch > 0 ? woodBatch : 5;
+        return wood - batch >= EmergencyWoodSellMinRemaining;
+    }
+
+    private static int WartimeLiquidityTaxFloor(bool isFrontier, bool peaceActive,
+        int popularity, int gold, int food, int currentTax)
+    {
+        if (!isFrontier || peaceActive || popularity < WartimeLiquidityTaxMinPopularity ||
+            gold >= WartimeLiquidityTaxMaxGold)
+            return 0;
+        int clampedCurrent = Math.Max(0, Math.Min(11, currentTax));
+        int desired = (popularity >= 98 && (food <= WartimeBreadEmergencyFoodAtOrBelow || gold < 60)) ? 5 : 4;
+        int stepped = EconomyPolicy.StepTaxRate(clampedCurrent, desired);
+        return Math.Max(4, Math.Min(desired, stepped));
+    }
 
     private static int WartimeBreadEmergencyCashFloor(bool isFrontier, bool peaceActive,
         bool hasMarket, int food, int breadQuote)
@@ -1980,6 +2012,10 @@ public sealed unsafe partial class Captain
                 tax=decStep;
             }
         }
+        // Wartime liquidity tax: when popularity >= 95 and gold < 100, never sit at taxRate=3 (0% tax)
+        // while starving for Bread/economy cash; apply a modest positive tax step (-2 / -4).
+        int liquidityTax=WartimeLiquidityTaxFloor(frontierName!=null,peaceActive,hud->popularity,hud->gold,hud->total_food,current);
+        if(liquidityTax>tax) tax=liquidityTax;
         // P1 Pre-Bell Readiness: ensure enough free peasants arrive before war bell for instant roof garrison recruitment.
         if(IsPeacePreBellFortify(hud) && hud->peasants_available_for_troops<PeacePhasePolicy.PeaceReadinessMinPeasants &&
             hud->popularity<85 && tax>3)
