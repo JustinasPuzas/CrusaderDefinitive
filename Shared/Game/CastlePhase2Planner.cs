@@ -316,14 +316,17 @@ namespace Crusader.Game
         {
             foundX = foundY = 0;
             ushort reqFlag = allowOasis ? CastlePlanScratch.FlagBuildableWall : CastlePlanScratch.FlagBuildable;
+            int half = size / 2;
             for (int r = minR; r <= maxR; r++)
             {
+                bool ringFound = false;
+                int bestDistSq = int.MaxValue, bestX = 0, bestY = 0;
                 for (int dx = -r; dx <= r; dx++)
                 {
                     int stepY = Math.Abs(dx) < r ? 2 * r : 1;
                     for (int dy = -r; dy <= r; dy += stepY)
                     {
-                        int px = cx + dx, py = cy + dy;
+                        int px = cx + dx - half, py = cy + dy - half;
                         bool ok = true;
                         for (int iy = 0; iy < size && ok; iy++)
                         {
@@ -338,9 +341,25 @@ namespace Crusader.Game
                                 { ok = false; break; }
                             }
                         }
-                        if (ok) { foundX = px; foundY = py; return true; }
+                        if (ok)
+                        {
+                            int distSq = dx * dx + dy * dy;
+                            if (!ringFound || CastlePlanScratch.DeterministicCompare(distSq, px, py, 0, bestDistSq, bestX, bestY, 0) < 0)
+                            {
+                                ringFound = true;
+                                bestDistSq = distSq;
+                                bestX = px;
+                                bestY = py;
+                            }
+                        }
                         if (stepY == 0) break;
                     }
+                }
+                if (ringFound)
+                {
+                    foundX = bestX;
+                    foundY = bestY;
+                    return true;
                 }
             }
             return false;
@@ -1004,22 +1023,41 @@ namespace Crusader.Game
                         SetLocalBit(r2PadForbid, g.X + nx * fwd + px * lat, g.Y + ny * fwd + py * lat, win);
             }
 
-            // Reserve up to 12 5x5 manufacturing pads per keep strictly outside r2PadForbid
+            // Reserve up to 12 5x5 manufacturing pads per keep strictly outside r2PadForbid.
+            // Keep Ring 2 compact: fill up to 12 pads inside the compact ring around Ring 1
+            // (trying oasis on lush maps inside compactMaxR before expanding outward), and only
+            // expand past compactMaxR (up to extendedMaxR) while fewer than 6 pads have been placed
+            // so exterior 10x10 barracks/buildings or peninsula terrain never inflate Ring 2 to 396 walls.
+            const int CompactRing2MinPads = 4;
             var info = new Ring2BlueprintInfo();
             var r2PadMask = new byte[tiles];
             int minX = ring1.boundary.L - 12, maxX = ring1.boundary.R + 12;
             int minY = ring1.boundary.T - 12, maxY = ring1.boundary.B + 12;
             foreach (var keep in keeps)
             {
+                int kcx = keep.X + 3, kcy = keep.Y + 3;
+                int r1Half = Math.Max(
+                    Math.Max(Math.Abs(ring1.boundary.L - kcx), Math.Abs(ring1.boundary.R - kcx)),
+                    Math.Max(Math.Abs(ring1.boundary.T - kcy), Math.Abs(ring1.boundary.B - kcy)));
+                int compactMaxR = Math.Min(36, Math.Max(30, r1Half + 14));
+                int extendedMaxR = Math.Min(42, compactMaxR + 6);
                 int placedForKeep = 0;
                 for (int p = 0; p < 12; p++)
                 {
                     int px, py;
-                    bool found = FindSpiralLocalPad(scratch, win, keep.X + 3, keep.Y + 3, 5, r2PadForbid,
-                        16, 48, false, keeps, mapSize, out px, out py);
+                    bool found = FindSpiralLocalPad(scratch, win, kcx, kcy, 5, r2PadForbid,
+                        16, compactMaxR, false, keeps, mapSize, out px, out py);
                     if (!found && win.LushMap)
-                        found = FindSpiralLocalPad(scratch, win, keep.X + 3, keep.Y + 3, 5, r2PadForbid,
-                            16, 48, true, keeps, mapSize, out px, out py);
+                        found = FindSpiralLocalPad(scratch, win, kcx, kcy, 5, r2PadForbid,
+                            16, compactMaxR, true, keeps, mapSize, out px, out py);
+                    if (!found && placedForKeep < CompactRing2MinPads)
+                    {
+                        found = FindSpiralLocalPad(scratch, win, kcx, kcy, 5, r2PadForbid,
+                            compactMaxR + 1, extendedMaxR, false, keeps, mapSize, out px, out py);
+                        if (!found && win.LushMap)
+                            found = FindSpiralLocalPad(scratch, win, kcx, kcy, 5, r2PadForbid,
+                                compactMaxR + 1, extendedMaxR, true, keeps, mapSize, out px, out py);
+                    }
                     if (!found) break;
                     placedForKeep++;
                     info.ManufacturingPads.Add(new CapacitySite { Purpose = "manufacturing", X = px + 2, Y = py + 2, Size = 5, TopLeftX = px, TopLeftY = py });

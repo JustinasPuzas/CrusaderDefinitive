@@ -1157,7 +1157,9 @@ public sealed partial class TeamEnclosure {
     }
     private sealed class BypassBaseline {
         internal bool HasObservedIngress;
+        internal bool PreVirtualIngress;
         internal bool VirtualContourSealed;
+        internal List<Tuple<Site,bool,bool>> OwnGateOutlets=new List<Tuple<Site,bool,bool>>();
         internal List<Tuple<TeamEnclosure,OuterTierBaseline>> InnerBaselines=new List<Tuple<TeamEnclosure,OuterTierBaseline>>();
         internal Dictionary<int,int> FoodStepsBefore=new Dictionary<int,int>();
         internal Dictionary<int,int> ResourceStepsBefore=new Dictionary<int,int>();
@@ -1169,11 +1171,22 @@ public sealed partial class TeamEnclosure {
         List<Building> preVirtualBuildings;Func<int,int,E.LogicDebugInfo> preVirtualRead;
         BuildVirtualPlanOverlay(this,buildings,read,out preVirtualBuildings,out preVirtualRead);
         b.VirtualContourSealed=PhysicalContour(preVirtualBuildings,preVirtualRead);
-        foreach(var ring in innerRings) {
-            if(ring!=null)b.InnerBaselines.Add(Tuple.Create(ring,CaptureOuterBaseline(ring,buildings,read)));
+        var preVirtualSurvey=SurveyGroundRoutes(preVirtualBuildings,preVirtualRead);
+        b.PreVirtualIngress=preVirtualSurvey.AllKeepsConnected;
+        foreach(var og in Sites.Where(p=>GateMapper(p.Mapper))) {
+            int dx,dy;GateDirection(og,out dx,out dy);
+            bool neg=preVirtualSurvey.Cells.Contains(Key(og.X-7*dx,og.Y-7*dy));
+            bool pos=preVirtualSurvey.Cells.Contains(Key(og.X+7*dx,og.Y+7*dy));
+            b.OwnGateOutlets.Add(Tuple.Create(og,neg,pos));
         }
-        b.FoodStepsBefore=MeasureWorkplaceSteps(Keeps,buildings,read,19,FoodWorkplaceTypes,boundary);
-        b.ResourceStepsBefore=MeasureWorkplaceSteps(Keeps,buildings,read,10,ResourceWorkplaceTypes,boundary);
+        foreach(var ring in innerRings) {
+            if(ring!=null)b.InnerBaselines.Add(Tuple.Create(ring,CaptureOuterBaseline(ring,preVirtualBuildings,preVirtualRead)));
+        }
+        // Measure pre-bypass workplace step baselines on the pre-bypass virtual overlay so
+        // sealing an unbuilt breach/rubble gap is compared apples-to-apples against the
+        // planned enclosed perimeter rather than against raw shortcut paths through the breach.
+        b.FoodStepsBefore=MeasureWorkplaceSteps(Keeps,preVirtualBuildings,preVirtualRead,19,FoodWorkplaceTypes,boundary);
+        b.ResourceStepsBefore=MeasureWorkplaceSteps(Keeps,preVirtualBuildings,preVirtualRead,10,ResourceWorkplaceTypes,boundary);
         return b;
     }
     private static bool SiteBlocksInnerOutlet(TeamEnclosure ring,Site site) {
@@ -1220,13 +1233,16 @@ public sealed partial class TeamEnclosure {
         if(!baseline.HasObservedIngress && baseline.FoodStepsBefore.Count==0 && baseline.ResourceStepsBefore.Count==0 &&
             baseline.InnerBaselines.All(ib=>!ib.Item2.HasObservedIngress))
             return true;
-        if(baseline.HasObservedIngress) {
+        if(baseline.PreVirtualIngress || baseline.HasObservedIngress) {
             var postOuter=SurveyGroundRoutes(virtualBuildings,virtualRead);
             if(!postOuter.AllKeepsConnected)return false;
-            foreach(var og in Sites.Where(p=>GateMapper(p.Mapper))) {
-                int dx,dy;GateDirection(og,out dx,out dy);
-                if(!postOuter.Cells.Contains(Key(og.X-7*dx,og.Y-7*dy)) || !postOuter.Cells.Contains(Key(og.X+7*dx,og.Y+7*dy)))
-                    return false;
+            // Enforce every own gate outlet that was reachable in the pre-bypass virtual overlay;
+            // pre-existing defensively closed wartime gates or cliff-adjacent +7 tiles must not
+            // deadlock rubble/building bypasses when they were already unreachable before bypass.
+            foreach(var entry in baseline.OwnGateOutlets) {
+                var og=entry.Item1;int dx,dy;GateDirection(og,out dx,out dy);
+                if(entry.Item2 && !postOuter.Cells.Contains(Key(og.X-7*dx,og.Y-7*dy)))return false;
+                if(entry.Item3 && !postOuter.Cells.Contains(Key(og.X+7*dx,og.Y+7*dy)))return false;
             }
         }
         foreach(var ib in baseline.InnerBaselines) {

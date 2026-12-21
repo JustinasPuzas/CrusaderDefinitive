@@ -882,14 +882,15 @@ public sealed unsafe partial class Captain
             "shared Tier 2 with closed worker gate must still find initial Copper StoneBarracks site");
 
         // Case 1b (Wide-detour-only interior pad): block all buildable pads on home's west side (x <= 321)
-        // while keeping (325, 272) clear inside home's estate (dist to home=28 < dist to ally=30) so the
-        // ONLY valid Tier-2/recruiting pad requires the wide 68-tile detour around y=238..362!
+        // across the full barrier & valley-search span (170..430) while keeping (325, 272) clear inside home's
+        // estate (dist to home=28 < dist to ally=30) so the ONLY valid Tier-2/recruiting pad requires the wide
+        // 68-tile detour around y=238..362!
         var detourTiles = new Dictionary<int, E.LogicDebugInfo>(tiles);
-        for (int px = 220; px <= 321; px++) {
-            for (int py = 220; py <= 380; py++) {
+        for (int px = 170; px <= 321; px++) {
+            for (int py = 170; py <= 430; py++) {
                 if (detourTiles.ContainsKey(ILKey(px, py))) continue;
                 if (px >= 299 && px <= 307 && py >= 306 && py <= 314) continue; // keep door ingress
-                if ((px - 220) % 4 == 0 && (py - 220) % 4 == 0) {
+                if ((px - 170) % 4 == 0 && (py - 170) % 4 == 0) {
                     detourTiles[ILKey(px, py)] = new E.LogicDebugInfo {
                         structure_layer = 0, path_connection_layer = 1, path_linkage_layer = 255,
                         height_layer = H, default_height_layer = H, logic_layer = 0x1000, organism_layer = 1
