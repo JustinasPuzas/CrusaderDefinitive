@@ -761,7 +761,7 @@ public sealed unsafe partial class Captain
         r3Tiles[W26Key(breachTarget.X, breachTarget.Y)] = W26Wall(1);
         r3Cap.drawing = null;
 
-        // Ring 2 sealing (ringStage == 2) MUST ALSO proceed even when ownArmy == 30 (< 45)!
+        // Ring 2 sealing (ringStage == 2) MUST ALSO proceed when ownArmy == 40 (>= 35 Ring 2 gate, < 45 Ring 3 gate)!
         var sealR2Tiles = new Dictionary<int, E.LogicDebugInfo>(r3Tiles);
         var sealWallSite = innerRing2.Sites.First(s => s.Mapper == WallMapper && s.X == 286 && s.Y == 258);
         sealR2Tiles[W26Key(sealWallSite.X, sealWallSite.Y)] = W26Open();
@@ -773,12 +773,12 @@ public sealed unsafe partial class Captain
         var sealR2Cap = CreateCaptainW26(1, "The Copper Rider", r3Keep, r3Enemy, sealR2Read, innerRing2, out sealR2Sink);
         sealR2Cap.ringStage = 2;
         sealR2Cap.peaceActive = false;
-        sealR2Cap.frontierRoster[Crossbowman] = 20;
-        sealR2Cap.frontierRoster[Pikeman] = 10;
+        sealR2Cap.frontierRoster[Crossbowman] = 25;
+        sealR2Cap.frontierRoster[Pikeman] = 15;
         sealR2Cap.nextCurtainBuild = 0;
         bool sealedR2UnderArmy = sealR2Cap.BuildCurtain(65040, &r3Hud, r3Own, r3Buildings, false);
         RequireW26(sealedR2UnderArmy && sealR2Cap.drawing != null && sealR2Cap.drawing.X == sealWallSite.X && sealR2Cap.drawing.Y == sealWallSite.Y,
-            "3B: Ring 2 sealing MUST proceed even when ownArmy == 30 (< 45)");
+            "3B: Ring 2 sealing MUST proceed when ownArmy == 40 (>= 35 Ring 2 gate, < 45 Ring 3 gate)");
 
         // Raise army to 50 (>= 45), threat < 4, stone >= 40 -> Ring 3 expansion MUST resume!
         r3Cap.frontierRoster[Crossbowman] = 30;

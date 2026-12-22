@@ -896,6 +896,30 @@ public sealed unsafe partial class Captain
         return false;
     }
 
+    private struct OxTetherCandidate
+    {
+        public int X, Y, RingSideTier, HubSideTier, EdgeDist, HubDist;
+    }
+
+    private static int QuarryFootprintEdgeDistance(int originX,int originY,Building quarry)
+    {
+        int tRight=originX+StoneHaulSurvey.TetherSize-1;
+        int tBottom=originY+StoneHaulSurvey.TetherSize-1;
+        int qRight=quarry.X+StoneHaulSurvey.QuarrySize-1;
+        int qBottom=quarry.Y+StoneHaulSurvey.QuarrySize-1;
+        int dx=tRight<quarry.X ? quarry.X-tRight : (originX>qRight ? originX-qRight : 0);
+        int dy=tBottom<quarry.Y ? quarry.Y-tBottom : (originY>qBottom ? originY-qBottom : 0);
+        return Math.Max(dx,dy);
+    }
+
+    private static int OxTetherSideTier(int px,int py,int qcx,int qcy,int hubX,int hubY)
+    {
+        int vx=hubX-qcx, vy=hubY-qcy;
+        if(vx==0 && vy==0)return 0;
+        int dot=(px-qcx)*vx+(py-qcy)*vy;
+        return dot>0 ? 0 : (dot==0 ? 1 : 2);
+    }
+
     private bool SelectOxTetherSite(List<Building> own,StoneHaulSurvey survey,
         Func<int,int,bool> mineralReserved,Func<int,int,bool> reserved,
         Func<int,int,bool> candidateAllowed,Func<Building,int> oxNeed,out int x,out int y)
@@ -906,17 +930,53 @@ public sealed unsafe partial class Captain
         var quarries=allQuarries
             .Select(b=>new {site=b,served=Count(service,b.Id),need=oxNeed(b)})
             .Where(b=>b.served<b.need).OrderBy(b=>(double)b.served/b.need).ThenBy(b=>b.site.Id).ToList();
-        foreach(var quarry in quarries)
-        for(int radius=4;radius<=13;radius++)for(int dx=-radius;dx<=radius;dx++)for(int dy=-radius;dy<=radius;dy++) {
-            if(Math.Abs(dx)!=radius && Math.Abs(dy)!=radius)continue;
-            int px=quarry.site.X+dx,py=quarry.site.Y+dy;
-            int originX=px-StoneHaulSurvey.TetherOriginOffset,originY=py-StoneHaulSurvey.TetherOriginOffset;
-            if(!GameWorld.ContainsCoordinate(px,py) || !GameWorld.ContainsCoordinate(originX,originY) ||
-                mineralReserved(px,py) || reserved(px,py))continue;
-            var nearest=NearestServedQuarry(allQuarries,originX,originY);
-            if(nearest==null || nearest.Id!=quarry.site.Id)continue;
-            if(candidateAllowed!=null && !candidateAllowed(px,py) || !survey.Tether(px,py,nearest))continue;
-            x=px;y=py;return true;
+        var ownStockpiles=own.Where(b=>b.Type==Stockpile).ToList();
+        var activeRing2=Ring2Layer ?? (shared!=null && shared.PlanStage>=2 ? shared : reservedOuter);
+        foreach(var quarry in quarries) {
+            int qcx=quarry.site.X+StoneHaulSurvey.QuarrySize/2;
+            int qcy=quarry.site.Y+StoneHaulSurvey.QuarrySize/2;
+            Building hub=ownStockpiles
+                .OrderBy(b=>SupportDistance(qcx,qcy,b.X+2,b.Y+2)).ThenBy(b=>b.Id).FirstOrDefault() ?? home;
+            int hubX=hub!=null ? hub.X+(hub.Type==Stockpile ? 2 : 3) : qcx;
+            int hubY=hub!=null ? hub.Y+(hub.Type==Stockpile ? 2 : 3) : qcy;
+            bool checkRingSide=activeRing2!=null;
+            bool quarryInRing=checkRingSide && activeRing2.ContainsInterior(qcx,qcy,0);
+            var candidates=new List<OxTetherCandidate>();
+            for(int dx=-13;dx<=16;dx++)for(int dy=-13;dy<=16;dy++) {
+                int px=quarry.site.X+dx, py=quarry.site.Y+dy;
+                int originX=px-StoneHaulSurvey.TetherOriginOffset, originY=py-StoneHaulSurvey.TetherOriginOffset;
+                if(!GameWorld.ContainsCoordinate(px,py) || !GameWorld.ContainsCoordinate(originX,originY))continue;
+                int edgeDist=QuarryFootprintEdgeDistance(originX,originY,quarry.site);
+                if(edgeDist<1 || SupportDistance(originX,originY,quarry.site.X,quarry.site.Y)>14)continue;
+                if(mineralReserved(px,py) || reserved(px,py))continue;
+                var nearest=NearestServedQuarry(allQuarries,originX,originY);
+                if(nearest==null || nearest.Id!=quarry.site.Id)continue;
+                int ringSideTier=checkRingSide && activeRing2.ContainsInterior(px,py,0)!=quarryInRing ? 1 : 0;
+                int hubSideTier=OxTetherSideTier(px,py,qcx,qcy,hubX,hubY);
+                int hubDist=Math.Abs(px-hubX)+Math.Abs(py-hubY);
+                candidates.Add(new OxTetherCandidate {
+                    X=px, Y=py, RingSideTier=ringSideTier, HubSideTier=hubSideTier,
+                    EdgeDist=edgeDist, HubDist=hubDist
+                });
+            }
+            candidates.Sort((a,b)=>{
+                int cmp=a.RingSideTier.CompareTo(b.RingSideTier);
+                if(cmp!=0)return cmp;
+                cmp=a.HubSideTier.CompareTo(b.HubSideTier);
+                if(cmp!=0)return cmp;
+                cmp=a.EdgeDist.CompareTo(b.EdgeDist);
+                if(cmp!=0)return cmp;
+                cmp=a.HubDist.CompareTo(b.HubDist);
+                if(cmp!=0)return cmp;
+                cmp=a.X.CompareTo(b.X);
+                return cmp!=0 ? cmp : a.Y.CompareTo(b.Y);
+            });
+            for(int i=0;i<candidates.Count;i++) {
+                int px=candidates[i].X, py=candidates[i].Y;
+                var nearest=quarry.site;
+                if(candidateAllowed!=null && !candidateAllowed(px,py) || !survey.Tether(px,py,nearest))continue;
+                x=px; y=py; return true;
+            }
         }
         return false;
     }
@@ -1395,6 +1455,7 @@ public sealed unsafe partial class Captain
         // Wartime Bread emergency cash floor: never spend gold on non-critical stone buys while Market stands and food <= 20.
         if(WartimeBreadEmergencyCashFloor(hud)>0)return false;
         if(!layerBreachObserved && IsSharedUnionCurtainThrottled(tick,hud,false))return false;
+        if(!layerBreachObserved && IsRing2CurtainThrottled(hud,false,false))return false;
         if(!layerBreachObserved && IsRing3CurtainThrottled(hud,false,false))return false;
         if(quarries>0) {
             quarrySurveyMisses=0;

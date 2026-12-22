@@ -18,6 +18,12 @@ public sealed unsafe partial class Captain
     private const int BypassTileCooldownTicks=360;
     private const int MaxBypassCallsPerTick=2;
     private const int Ring3MaxSitesScannedPerTick=48;
+    private const int Ring2WartimeMinArmy=35;
+    private const int Ring2WartimeMaxThreat=4;
+    private const int Ring2WartimeMinStone=30;
+    private const int Ring2CrenelWindowTarget=12;
+    private const int Ring2CrenelWindowMinStone=25;
+    private const int Ring2CrenelWindowMaxThreat=4;
     private const int Ring3WartimeMinArmy=45;
     private const int Ring3WartimeMaxThreat=4;
     private const int Ring3WartimeMinStone=40;
@@ -41,6 +47,184 @@ public sealed unsafe partial class Captain
         return SharedUnionWallThrottledForDefense(frontierName!=null,peaceActive,shared.IsAlliedUnion,
             Math.Max(ringStage,shared.PlanStage),observedRepair,ownArmy,closeWorkforceThreat,
             frontierThreat,activeIncoming);
+    }
+
+    private static bool Ring2WallThrottledForArmyReadiness(
+        bool isFrontier,bool peaceActive,int ringStage,bool ring2Sealed,bool observedRepair,
+        int ownArmy,int activeThreat,int stone,bool checkStone=true)
+    {
+        if(!isFrontier || peaceActive || ringStage!=2 || ring2Sealed || observedRepair)
+            return false;
+        if(ownArmy<Ring2WartimeMinArmy || activeThreat>=Ring2WartimeMaxThreat)
+            return true;
+        return checkStone && stone<Ring2WartimeMinStone;
+    }
+
+    private bool IsRing2AdoptionThrottled(E.PlayStateReturnData* hud,bool isAlliedUnion=false)
+    {
+        if(frontierName==null || peaceActive || isAlliedUnion)return false;
+        int ownArmy=CountFrontierCombatTroops(hud);
+        int activeThreat=Math.Max(threatCount,frontierThreat);
+        int stone=hud!=null ? hud->resources[GoodStone] : 0;
+        return Ring2WallThrottledForArmyReadiness(true,false,2,false,false,
+            ownArmy,activeThreat,stone,true);
+    }
+
+    private bool IsRing2CurtainThrottled(E.PlayStateReturnData* hud,bool observedRepair,bool checkStone=true)
+    {
+        if(shared==null || shared.IsAlliedUnion)return false;
+        int effectiveStage=Math.Max(ringStage,shared.PlanStage);
+        if(effectiveStage!=2 || enclosed)return false;
+        int ownArmy=CountFrontierCombatTroops(hud);
+        int activeThreat=Math.Max(threatCount,frontierThreat);
+        int stone=hud!=null ? hud->resources[GoodStone] : 0;
+        return Ring2WallThrottledForArmyReadiness(frontierName!=null,peaceActive,effectiveStage,
+            enclosed,observedRepair,ownArmy,activeThreat,stone,checkStone);
+    }
+
+    private static bool SealedRing2CrenelWindowActive(
+        bool isFrontier,bool peaceBoom,bool ring2Sealed,bool hasPlannedBelt,
+        int standingRing2Crenels,int stone,int activeThreat,int totalFood)
+    {
+        if(!isFrontier || peaceBoom || !ring2Sealed || !hasPlannedBelt)
+            return false;
+        if(standingRing2Crenels>=Ring2CrenelWindowTarget)
+            return false;
+        return stone>=Ring2CrenelWindowMinStone &&
+            activeThreat<Ring2CrenelWindowMaxThreat &&
+            totalFood>=10;
+    }
+
+    private TeamEnclosure FindSealedRing2ForCrenelWindow(List<Building> buildings,Func<int,int,E.LogicDebugInfo> read,E.PlayStateReturnData* hud=null)
+    {
+        TeamEnclosure cand=Ring2Layer;
+        if(cand==null && shared!=null && shared.PlanStage==2)cand=shared;
+        if(cand==null && previousPerimeters!=null) {
+            for(int i=previousPerimeters.Count-1;i>=0;i--) {
+                var r=previousPerimeters[i];
+                if(r!=null && r.PlanStage==2) { cand=r; break; }
+            }
+        }
+        if(cand==null || !cand.HasPlannedWallBelt || cand.BeltInfo==null || cand.BeltInfo.CrenelSites.Count==0)
+            return null;
+        SyncAlliedOwnersToEnclosure(cand,hud);
+        return cand.LayerSealed(buildings,read) ? cand : null;
+    }
+
+    private bool TryPlaceSealedRing2PriorityCrenel(int tick,E.PlayStateReturnData* hud,List<Building> own,
+        List<Building> buildings,List<Soldier> clearanceFoes,Func<int,int,E.LogicDebugInfo> read)
+    {
+        if(frontierName==null || hud==null || drawing!=null || buildings==null)return false;
+        var prevCastleTerrain=castleTerrain;
+        if(castleTerrain==null)castleTerrain=read ?? Terrain;
+        try {
+            ObservePendingWallCourse(tick);
+            var ring2=FindSealedRing2ForCrenelWindow(buildings,read ?? castleTerrain,hud);
+            if(ring2==null)return false;
+            int standingCrenels=0;
+            var crenelSites=ring2.BeltInfo.CrenelSites;
+            for(int i=0;i<crenelSites.Count;i++)
+                if(FriendlyCrenel(crenelSites[i].X,crenelSites[i].Y))standingCrenels++;
+            int activeThreat=Math.Max(threatCount,frontierThreat);
+            int stone=hud->resources[GoodStone];
+            if(!SealedRing2CrenelWindowActive(true,IsPeaceEcoBoom(hud),true,true,
+                standingCrenels,stone,activeThreat,hud->total_food))
+                return false;
+            int reserve=CastleServicePolicy.StoneReserve(own!=null && own.Any(b=>b.Type==StoneBarracks));
+            if(stone<1+reserve)return false;
+
+            int w=GameWorld.NativeWidth;
+            int cadence=PeacePhasePolicy.CurtainBuildCadenceTicks(false,true,false,CurrentPeacePhase(hud));
+            var orderedCrenels=crenelSites
+                .OrderBy(s=>enemy!=null ? SupportDistance(s.X,s.Y,enemy.X,enemy.Y) : 0)
+                .ThenBy(s=>s.X).ThenBy(s=>s.Y).ToList();
+
+            Func<int,int,bool> tileCooling=(tx,ty)=>{
+                int until;
+                return nextWidthTrial!=null && nextWidthTrial.TryGetValue(tx*w+ty,out until) && tick<until;
+            };
+            Func<int,int,int,bool> siteBlockedByEnemies=(tx,ty,mapper)=>{
+                var probe=new Site{X=tx,Y=ty,Mapper=mapper};
+                return IsPeaceOutpostBlockedSite(probe,clearanceFoes) ||
+                    IsBuildSiteContestedByClearance(tick,tx,ty,mapper,0,clearanceFoes,false);
+            };
+            Action<int,int,int,int,string> issueDrag=(tx,ty,mapper,depth,reason)=>{
+                var placedSite=new Site{X=tx,Y=ty,Mapper=mapper};
+                pendingWallDepth=depth;
+                pendingWallCourse=placedSite;
+                pendingTowerScreen=false;
+                drawing=placedSite;
+                drawPhase=0;
+                MouseX=tx;
+                MouseY=ty;
+                LogEstateOrder(tick,hud,mapper==CrenelMapper ? "crenellation" : "wall widening",mapper,tx,ty,reason);
+                playerOrders.BeginMapTool((Enums.eMappers)mapper);
+                if(nextWidthTrial!=null)nextWidthTrial[tx*w+ty]=tick+7200;
+                nextCurtainBuild=tick+cadence;
+            };
+
+            // Pass 1: Place CRENAL=26 immediately on any enemy-facing Ring 2 crenel site whose backing C3 already stands.
+            var eligible=new List<TeamEnclosure.Site>();
+            for(int i=0;i<orderedCrenels.Count;i++) {
+                var s=orderedCrenels[i];
+                if(FriendlyCrenel(s.X,s.Y) || tileCooling(s.X,s.Y))continue;
+                if(!CrenelSiteGroundClear(s.X,s.Y,buildings,ring2))continue;
+                if(siteBlockedByEnemies(s.X,s.Y,CrenelMapper))continue;
+                if(CrenelCourseClear(s.X,s.Y,buildings,ring2)) {
+                    issueDrag(s.X,s.Y,CrenelMapper,4,"sealed Ring 2 priority CRENAL=26 window");
+                    return true;
+                }
+                eligible.Add(s);
+            }
+
+            // Pass 2: Place backing C3 (d=2) directly behind enemy-facing crenel sites whose backing C2 already stands
+            // so the 3-thick wall belt (C1+C2+C3+CRENAL=26) stays solid with zero hollow pockets.
+            int[] dxs={-1,1,0,0}, dys={0,0,-1,1};
+            for(int i=0;i<eligible.Count;i++) {
+                var s=eligible[i];
+                for(int d=0;d<4;d++) {
+                    int c3x=s.X+dxs[d], c3y=s.Y+dys[d];
+                    if(ring2.WallBeltRoleAt(c3x,c3y)!=CastlePlanScratch.RoleCourse3)continue;
+                    if(FriendlyCourse(c3x,c3y) || tileCooling(c3x,c3y))continue;
+                    bool hasPlannedC2=false, hasBuiltC2=false;
+                    for(int d2=0;d2<4;d2++) {
+                        int nx=c3x+dxs[d2], ny=c3y+dys[d2];
+                        if(ring2.WallBeltRoleAt(nx,ny)==CastlePlanScratch.RoleCourse2) {
+                            hasPlannedC2=true;
+                            if(FriendlyCourse(nx,ny))hasBuiltC2=true;
+                        }
+                    }
+                    if(hasPlannedC2 ? !hasBuiltC2 : !HasSolidWallNeighbor(c3x,c3y))continue;
+                    if(!WallBeltCourseClear(c3x,c3y,buildings,ring2,CastlePlanScratch.RoleCourse3))continue;
+                    if(siteBlockedByEnemies(c3x,c3y,WallMapper))continue;
+                    issueDrag(c3x,c3y,WallMapper,3,"sealed Ring 2 CRENAL=26 backing C3 (d=2)");
+                    return true;
+                }
+            }
+
+            // Pass 3: Place backing C2 (d=1) directly behind enemy-facing crenel columns (adjacent to sealed C1).
+            for(int i=0;i<eligible.Count;i++) {
+                var s=eligible[i];
+                for(int d=0;d<4;d++) {
+                    int c3x=s.X+dxs[d], c3y=s.Y+dys[d];
+                    if(ring2.WallBeltRoleAt(c3x,c3y)!=CastlePlanScratch.RoleCourse3)continue;
+                    if(!FriendlyCourse(c3x,c3y) && (tileCooling(c3x,c3y) || !WallBeltCourseClear(c3x,c3y,buildings,ring2,CastlePlanScratch.RoleCourse3)))continue;
+                    for(int d2=0;d2<4;d2++) {
+                        int c2x=c3x+dxs[d2], c2y=c3y+dys[d2];
+                        if(ring2.WallBeltRoleAt(c2x,c2y)!=CastlePlanScratch.RoleCourse2)continue;
+                        if(FriendlyCourse(c2x,c2y) || tileCooling(c2x,c2y))continue;
+                        if(!HasSolidWallNeighbor(c2x,c2y))continue;
+                        if(!WallBeltCourseClear(c2x,c2y,buildings,ring2,CastlePlanScratch.RoleCourse2))continue;
+                        if(siteBlockedByEnemies(c2x,c2y,WallMapper))continue;
+                        issueDrag(c2x,c2y,WallMapper,2,"sealed Ring 2 CRENAL=26 backing C2 (d=1)");
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } finally {
+            castleTerrain=prevCastleTerrain;
+        }
     }
 
     private static bool Ring3WallThrottledForArmyReadiness(
@@ -1762,6 +1946,7 @@ public sealed unsafe partial class Captain
             own.Count(b=>b.Type==Stockpile));
         bool preferTowersFirst=frontierName!=null && !hasClimbableTower;
         bool sharedUnionThrottled=IsSharedUnionCurtainThrottled(tick,hud,false);
+        bool ring2Throttled=IsRing2CurtainThrottled(hud,false,true);
         bool ring3Throttled=IsRing3CurtainThrottled(hud,false,true);
         bool isRing3Stage=shared!=null && Math.Max(ringStage,shared.PlanStage)>=3;
         bool sharedUnderway=SharedTierWallsUnderway(read);
@@ -1775,6 +1960,12 @@ public sealed unsafe partial class Captain
         var activeReservedTowers=ActiveReservedUnbuiltTowers(tick,hud,own,buildings,clearanceFoes,
             immediateOnly,initialBreach,curtainDeferred,hasClimbableTower,baseReserve,read,
             sharedUnderway,ringLookup,ringGatesLookup,sharedGates);
+        // Sealed Ring 2 CRENAL=26 priority window: before Ring 3 consumes stone on non-repair masonry,
+        // mount up to 12 enemy-facing CRENAL=26 battlements on sealed Ring 2 when stone >= 25 & threat < 4
+        // (never delaying observed Ring 1 / Ring 2 breach repairs!).
+        if(isRing3Stage && !initialBreach && !immediateOnly &&
+            TryPlaceSealedRing2PriorityCrenel(tick,hud,own,buildings,clearanceFoes,read))
+            return true;
         var orderedWork=FrontierCurtainWork(own,remainingPeace,fullDefenseFunded,preferTowersFirst).ToList();
         // On Ring 3+, rotate non-repair plain wall evaluation order so the per-tick scan cap
         // covers the full outer perimeter fairly without O(N^2) per-tick wall scans.
@@ -1818,6 +2009,12 @@ public sealed unsafe partial class Captain
                     wall && !site.TowerAccess))continue;
                 var siteRing=RingContainingSite(site,ringLookup);
                 bool siteInShared=shared!=null && siteRing==shared;
+                // Wartime Ring 2 rush/stone-drain throttle: while solo Ring 2 is unsealed in wartime
+                // (!peaceActive), require minimum military stability (ownArmy >= 35, threat < 4, stone >= 30)
+                // before spending stone/builder cycles on non-repair Ring 2 masonry; never throttles
+                // peacetime Ring 2, Ring 1 sealing/repairs, or already-sealed Ring 2 breach repairs.
+                if(ring2Throttled && !observedRepair && siteInShared)
+                    continue;
                 bool isRing3PlainExpansion=isRing3Stage && !observedRepair && siteInShared && wall && !site.TowerAccess;
                 if(isRing3PlainExpansion && ring3PlainWallsEvaluated>=Ring3MaxSitesScannedPerTick)continue;
                 var tile=read(site.X,site.Y);
@@ -2129,7 +2326,7 @@ public sealed unsafe partial class Captain
         // Final-gap outline/contour tower check: if an unbuildable tower sits directly on the Ring 1
         // boundary outline OR covers a Ring 2/3 min-cut contour gap without plain walls, demote it
         // and restore all missing contour wall tiles so LayerSealed never stalls on a physical hole.
-        if(!enclosed && shared!=null && curtain!=null && !curtainDeferred && !sharedUnionThrottled && !ring3Throttled) {
+        if(!enclosed && shared!=null && curtain!=null && !curtainDeferred && !sharedUnionThrottled && !ring2Throttled && !ring3Throttled) {
             Site outlineGapTower=curtain.FirstOrDefault(t=>CastleTowerMapper(t.Mapper) && !t.Confirmed &&
                 !activeReservedTowers.Contains(t) && !IsTowerStanding(t,buildings) &&
                 ((shared.IsOnBoundaryOutline(t.X,t.Y) &&
@@ -2145,7 +2342,7 @@ public sealed unsafe partial class Captain
         }
         // Final-gap redundant failed gate demotion: if an outer ring has a permanently failed/rubble
         // non-divider gate while another gate stands, replace its aperture with plain walls so Ring 2/3 seals.
-        if(!enclosed && shared!=null && curtain!=null && !curtainDeferred && !initialBreach && !sharedUnionThrottled && !ring3Throttled && previousPerimeters.Count>0) {
+        if(!enclosed && shared!=null && curtain!=null && !curtainDeferred && !initialBreach && !sharedUnionThrottled && !ring2Throttled && !ring3Throttled && previousPerimeters.Count>0) {
             bool allowDefensiveClosedPost=sharedUnderway;
             var redundantGate=shared.Sites.FirstOrDefault(g=>IsStoneGateMapper(g.Mapper) && !g.DividerSite &&
                 IsRedundantFailedGate(shared,g,buildings,read,allowDefensiveClosedPost) &&
@@ -2157,6 +2354,11 @@ public sealed unsafe partial class Captain
             }
         }
         FinalizePerimeterEnclosure(tick,buildings,hud);
+        // Once Ring 2 is sealed (tier == 2) with no observed breach or remaining Ring 2 sealing work,
+        // give enemy-facing Ring 2 CRENAL=26 battlements their priority window ahead of Ring 3.
+        if(shared!=null && Math.Max(ringStage,shared.PlanStage)==2 && enclosed && !initialBreach && !immediateOnly &&
+            TryPlaceSealedRing2PriorityCrenel(tick,hud,own,buildings,clearanceFoes,read))
+            return true;
         int pollCadence=enemyPausedBreach ? 10 : PeacePhasePolicy.CurtainBuildCadenceTicks(false,frontierName!=null,enclosed,CurrentPeacePhase(hud));
         nextCurtainBuild=tick+pollCadence;
         return false;

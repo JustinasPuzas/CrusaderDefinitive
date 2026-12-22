@@ -449,6 +449,346 @@ namespace Crusader.Game
         public const int MaxRing3TargetBuiltWalls = 280;
         public const int MaxRing3HardBuiltWalls = 392;
         public const int MaxRing3BuiltWallSites = 360;
+        private const int Ring2QuarrySourceProximity = 12;
+        private const int Ring2QuarryTetherClusterRange = 18;
+        private const int Ring2QuarryTetherApron = 3;
+
+        private sealed class QuarryTetherCluster
+        {
+            public readonly List<Building> Quarries = new List<Building>();
+            public readonly List<Building> Tethers = new List<Building>();
+        }
+
+        private static bool QuarryTetherAssociated(Building quarry, Building tether)
+        {
+            int qcx = quarry.X + StoneHaulSurvey.QuarrySize / 2;
+            int qcy = quarry.Y + StoneHaulSurvey.QuarrySize / 2;
+            int tcx = tether.X + StoneHaulSurvey.TetherSize / 2;
+            int tcy = tether.Y + StoneHaulSurvey.TetherSize / 2;
+            return Distance(qcx, qcy, tcx, tcy) <= Ring2QuarryTetherClusterRange ||
+                Distance(quarry.X, quarry.Y, tether.X, tether.Y) <= Ring2QuarryTetherClusterRange;
+        }
+
+        private static List<QuarryTetherCluster> BuildQuarryTetherClusters(IList<Building> buildings, HashSet<int> owners)
+        {
+            var clusters = new List<QuarryTetherCluster>();
+            if (buildings == null || owners == null || owners.Count == 0) return clusters;
+            var ownQuarries = new List<Building>();
+            var ownTethers = new List<Building>();
+            for (int i = 0; i < buildings.Count; i++)
+            {
+                var b = buildings[i];
+                if (b == null || b.Id <= 0 || !owners.Contains(b.Owner)) continue;
+                if (b.Type == 20) ownQuarries.Add(b);
+                else if (b.Type == 4) ownTethers.Add(b);
+            }
+            if (ownQuarries.Count == 0 || ownTethers.Count == 0) return clusters;
+            ownQuarries.Sort((a, b) => a.Id.CompareTo(b.Id));
+            ownTethers.Sort((a, b) => a.Id.CompareTo(b.Id));
+
+            var visitedQ = new bool[ownQuarries.Count];
+            for (int qi = 0; qi < ownQuarries.Count; qi++)
+            {
+                if (visitedQ[qi]) continue;
+                var cluster = new QuarryTetherCluster();
+                var qQueue = new Queue<int>();
+                visitedQ[qi] = true;
+                qQueue.Enqueue(qi);
+                var tetherSet = new HashSet<int>();
+                while (qQueue.Count > 0)
+                {
+                    int curIdx = qQueue.Dequeue();
+                    var curQ = ownQuarries[curIdx];
+                    cluster.Quarries.Add(curQ);
+                    for (int ti = 0; ti < ownTethers.Count; ti++)
+                    {
+                        var t = ownTethers[ti];
+                        if (QuarryTetherAssociated(curQ, t))
+                            tetherSet.Add(ti);
+                    }
+                    for (int nqi = 0; nqi < ownQuarries.Count; nqi++)
+                    {
+                        if (visitedQ[nqi]) continue;
+                        var nq = ownQuarries[nqi];
+                        bool linked = Distance(curQ.X + 3, curQ.Y + 3, nq.X + 3, nq.Y + 3) <= Ring2QuarrySourceProximity;
+                        if (!linked)
+                        {
+                            foreach (int ti in tetherSet)
+                            {
+                                if (QuarryTetherAssociated(nq, ownTethers[ti])) { linked = true; break; }
+                            }
+                        }
+                        if (linked)
+                        {
+                            visitedQ[nqi] = true;
+                            qQueue.Enqueue(nqi);
+                        }
+                    }
+                }
+                if (tetherSet.Count == 0) continue;
+                foreach (int ti in tetherSet.OrderBy(idx => idx))
+                    cluster.Tethers.Add(ownTethers[ti]);
+                clusters.Add(cluster);
+            }
+            return clusters;
+        }
+
+        private static void CheckBuildingFootprintInMask(Building b, int size, int pad, byte[] mask,
+            CastlePlanScratch scratch, MinCutWindow win, out bool anyIn, out bool allIn)
+        {
+            anyIn = false;
+            allIn = true;
+            for (int dy = -pad; dy < size + pad; dy++)
+            {
+                for (int dx = -pad; dx < size + pad; dx++)
+                {
+                    int wx = b.X + dx, wy = b.Y + dy;
+                    int li = LocalIndex(wx, wy, win);
+                    if (li < 0)
+                    {
+                        if (dx >= 0 && dx < size && dy >= 0 && dy < size) allIn = false;
+                        continue;
+                    }
+                    bool inFootprint = dx >= 0 && dx < size && dy >= 0 && dy < size;
+                    if (!inFootprint && (scratch.TerrainFlags[li] & (CastlePlanScratch.FlagBarrier | CastlePlanScratch.FlagFord)) != 0)
+                        continue;
+                    if (mask[li] != 0) anyIn = true;
+                    else allIn = false;
+                }
+            }
+        }
+
+        private static bool CanCoEncloseQuarryCluster(QuarryTetherCluster cluster, CastlePlanScratch scratch,
+            MinCutWindow win, byte[] r3Dom, List<Building> keeps, int mapSize)
+        {
+            for (int qi = 0; qi < cluster.Quarries.Count; qi++)
+            {
+                var q = cluster.Quarries[qi];
+                int cx = q.X + StoneHaulSurvey.QuarrySize / 2, cy = q.Y + StoneHaulSurvey.QuarrySize / 2;
+                int li = LocalIndex(cx, cy, win);
+                if (li < 0 || r3Dom[li] == 0 || !WithinWallRadiusCap(cx, cy, keeps, mapSize))
+                    return false;
+            }
+            for (int ti = 0; ti < cluster.Tethers.Count; ti++)
+            {
+                var t = cluster.Tethers[ti];
+                int cx = t.X + StoneHaulSurvey.TetherSize / 2, cy = t.Y + StoneHaulSurvey.TetherSize / 2;
+                int li = LocalIndex(cx, cy, win);
+                if (li < 0 || r3Dom[li] == 0 || !WithinWallRadiusCap(cx, cy, keeps, mapSize))
+                    return false;
+                // Require tether + apron edge to stay within buildable Voronoi territory & wall radius cap.
+                for (int dy = -Ring2QuarryTetherApron; dy < StoneHaulSurvey.TetherSize + Ring2QuarryTetherApron; dy += Ring2QuarryTetherApron)
+                {
+                    for (int dx = -Ring2QuarryTetherApron; dx < StoneHaulSurvey.TetherSize + Ring2QuarryTetherApron; dx += Ring2QuarryTetherApron)
+                    {
+                        int wx = t.X + dx, wy = t.Y + dy;
+                        int ai = LocalIndex(wx, wy, win);
+                        if (ai < 0) return false;
+                        if ((scratch.TerrainFlags[ai] & CastlePlanScratch.FlagBarrier) != 0) continue;
+                        if (r3Dom[ai] == 0 || !WithinWallRadiusCap(wx, wy, keeps, mapSize)) return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        private static void MarkQuarryClusterInSourceMask(QuarryTetherCluster cluster, CastlePlanScratch scratch,
+            MinCutWindow win, byte[] r3Dom, List<Building> keeps, int mapSize,
+            ref int minX, ref int maxX, ref int minY, ref int maxY)
+        {
+            int loX = minX, hiX = maxX, loY = minY, hiY = maxY;
+            Action<int, int> markTile = (wx, wy) =>
+            {
+                int li = LocalIndex(wx, wy, win);
+                if (li < 0) return;
+                if ((scratch.TerrainFlags[li] & (CastlePlanScratch.FlagBarrier | CastlePlanScratch.FlagFord)) != 0)
+                    return;
+                if (r3Dom[li] == 0 || !WithinWallRadiusCap(wx, wy, keeps, mapSize))
+                    return;
+                scratch.SourceMask[li] = 1;
+                if (wx - 4 < loX) loX = wx - 4;
+                if (wx + 4 > hiX) hiX = wx + 4;
+                if (wy - 4 < loY) loY = wy - 4;
+                if (wy + 4 > hiY) hiY = wy + 4;
+            };
+            Action<Building, int> markBuilding = (b, size) =>
+            {
+                for (int dy = -Ring2QuarryTetherApron; dy < size + Ring2QuarryTetherApron; dy++)
+                    for (int dx = -Ring2QuarryTetherApron; dx < size + Ring2QuarryTetherApron; dx++)
+                        markTile(b.X + dx, b.Y + dy);
+            };
+            for (int qi = 0; qi < cluster.Quarries.Count; qi++)
+                markBuilding(cluster.Quarries[qi], StoneHaulSurvey.QuarrySize);
+            for (int ti = 0; ti < cluster.Tethers.Count; ti++)
+            {
+                var t = cluster.Tethers[ti];
+                markBuilding(t, StoneHaulSurvey.TetherSize);
+                int tcx = t.X + StoneHaulSurvey.TetherSize / 2, tcy = t.Y + StoneHaulSurvey.TetherSize / 2;
+                Building nearestQ = cluster.Quarries[0];
+                int bestDist = int.MaxValue;
+                for (int qi = 0; qi < cluster.Quarries.Count; qi++)
+                {
+                    var q = cluster.Quarries[qi];
+                    int d = Distance(tcx, tcy, q.X + 3, q.Y + 3);
+                    if (d < bestDist) { bestDist = d; nearestQ = q; }
+                }
+                int qcx = nearestQ.X + StoneHaulSurvey.QuarrySize / 2, qcy = nearestQ.Y + StoneHaulSurvey.QuarrySize / 2;
+                int sdx = qcx - tcx, sdy = qcy - tcy;
+                int steps = Math.Max(Math.Abs(sdx), Math.Abs(sdy));
+                for (int s = 0; s <= steps; s++)
+                {
+                    int mx = steps == 0 ? tcx : tcx + (sdx * s) / steps;
+                    int my = steps == 0 ? tcy : tcy + (sdy * s) / steps;
+                    for (int ox = -2; ox <= 2; ox++)
+                        for (int oy = -2; oy <= 2; oy++)
+                            markTile(mx + ox, my + oy);
+                }
+            }
+            minX = loX; maxX = hiX; minY = loY; maxY = hiY;
+        }
+
+        private static void ApplyPreSolveQuarryTetherCoEnclosure(List<QuarryTetherCluster> clusters,
+            CastlePlanScratch scratch, MinCutWindow win, byte[] coreSourceMask, byte[] srcNear12,
+            byte[] r3Dom, List<Building> keeps, int mapSize,
+            ref int minX, ref int maxX, ref int minY, ref int maxY)
+        {
+            if (clusters == null || clusters.Count == 0) return;
+            for (int ci = 0; ci < clusters.Count; ci++)
+            {
+                var cluster = clusters[ci];
+                bool qInCore = false, qNear12 = false, tInCore = false;
+                for (int qi = 0; qi < cluster.Quarries.Count; qi++)
+                {
+                    bool anyCore, allCore, anyNear, allNear;
+                    CheckBuildingFootprintInMask(cluster.Quarries[qi], StoneHaulSurvey.QuarrySize, 0, coreSourceMask, scratch, win, out anyCore, out allCore);
+                    CheckBuildingFootprintInMask(cluster.Quarries[qi], StoneHaulSurvey.QuarrySize, 0, srcNear12, scratch, win, out anyNear, out allNear);
+                    if (anyCore) qInCore = true;
+                    if (anyNear) qNear12 = true;
+                }
+                for (int ti = 0; ti < cluster.Tethers.Count; ti++)
+                {
+                    bool anyCore, allCore;
+                    CheckBuildingFootprintInMask(cluster.Tethers[ti], StoneHaulSurvey.TetherSize, 0, coreSourceMask, scratch, win, out anyCore, out allCore);
+                    if (anyCore) tInCore = true;
+                }
+                if ((qInCore || (qNear12 && tInCore)) &&
+                    CanCoEncloseQuarryCluster(cluster, scratch, win, r3Dom, keeps, mapSize))
+                {
+                    MarkQuarryClusterInSourceMask(cluster, scratch, win, r3Dom, keeps, mapSize,
+                        ref minX, ref maxX, ref minY, ref maxY);
+                }
+            }
+        }
+
+        private static void EnforcePostSolveQuarryTetherSameSide(List<QuarryTetherCluster> clusters,
+            CastlePlanScratch scratch, MinCutWindow win, byte[] coreSourceMask, byte[] srcNear12,
+            byte[] r3Dom, byte[] r3OpenMargin6, List<Building> keeps, int mapSize,
+            int[] keepSeeds, int seedCount, ref int minX, ref int maxX, ref int minY, ref int maxY)
+        {
+            if (clusters == null || clusters.Count == 0) return;
+            int tiles = win.W * win.H;
+            byte[] excludedMask = null;
+            for (int iter = 0; iter < 2; iter++)
+            {
+                bool changed = false;
+                for (int ci = 0; ci < clusters.Count; ci++)
+                {
+                    var cluster = clusters[ci];
+                    bool anyQIn = false, allQInWithMargin = true;
+                    bool anyTIn = false, allTInWithMargin = true;
+                    bool qInCore = false, qNear12 = false, tInCore = false;
+                    for (int qi = 0; qi < cluster.Quarries.Count; qi++)
+                    {
+                        var q = cluster.Quarries[qi];
+                        bool a0, f0, a1, f1, ac, fc, an, fn;
+                        CheckBuildingFootprintInMask(q, StoneHaulSurvey.QuarrySize, 0, scratch.R2Mask, scratch, win, out a0, out f0);
+                        CheckBuildingFootprintInMask(q, StoneHaulSurvey.QuarrySize, 1, scratch.R2Mask, scratch, win, out a1, out f1);
+                        CheckBuildingFootprintInMask(q, StoneHaulSurvey.QuarrySize, 0, coreSourceMask, scratch, win, out ac, out fc);
+                        CheckBuildingFootprintInMask(q, StoneHaulSurvey.QuarrySize, 0, srcNear12, scratch, win, out an, out fn);
+                        if (a0) anyQIn = true;
+                        if (!f1) allQInWithMargin = false;
+                        if (ac) qInCore = true;
+                        if (an) qNear12 = true;
+                    }
+                    for (int ti = 0; ti < cluster.Tethers.Count; ti++)
+                    {
+                        var t = cluster.Tethers[ti];
+                        bool a0, f0, a1, f1, ac, fc;
+                        CheckBuildingFootprintInMask(t, StoneHaulSurvey.TetherSize, 0, scratch.R2Mask, scratch, win, out a0, out f0);
+                        CheckBuildingFootprintInMask(t, StoneHaulSurvey.TetherSize, 1, scratch.R2Mask, scratch, win, out a1, out f1);
+                        CheckBuildingFootprintInMask(t, StoneHaulSurvey.TetherSize, 0, coreSourceMask, scratch, win, out ac, out fc);
+                        if (a0) anyTIn = true;
+                        if (!f1) allTInWithMargin = false;
+                        if (ac) tInCore = true;
+                    }
+
+                    // Already cleanly all-outside OR cleanly all-inside (with interior margin) -> no split!
+                    if ((!anyQIn && !anyTIn) || (allQInWithMargin && allTInWithMargin))
+                        continue;
+
+                    bool shouldCoEnclose = (qInCore || qNear12 || anyQIn || tInCore) &&
+                        CanCoEncloseQuarryCluster(cluster, scratch, win, r3Dom, keeps, mapSize);
+                    if (shouldCoEnclose)
+                    {
+                        MarkQuarryClusterInSourceMask(cluster, scratch, win, r3Dom, keeps, mapSize,
+                            ref minX, ref maxX, ref minY, ref maxY);
+                        changed = true;
+                    }
+                    else
+                    {
+                        // Co-exclude both quarry and tether footprints (+ 2-tile outer buffer) from DomainMask
+                        // without touching core Ring 1 / manufacturing pad tiles.
+                        if (excludedMask == null) excludedMask = new byte[tiles];
+                        Action<Building, int> excludeBuilding = (b, size) =>
+                        {
+                            for (int dy = -2; dy < size + 2; dy++)
+                                for (int dx = -2; dx < size + 2; dx++)
+                                {
+                                    int li = LocalIndex(b.X + dx, b.Y + dy, win);
+                                    if (li >= 0 && coreSourceMask[li] == 0)
+                                    {
+                                        excludedMask[li] = 1;
+                                        scratch.DomainMask[li] = 0;
+                                        scratch.SourceMask[li] = 0;
+                                        scratch.ProtectedMask[li] = 0;
+                                    }
+                                }
+                        };
+                        for (int qi = 0; qi < cluster.Quarries.Count; qi++)
+                            excludeBuilding(cluster.Quarries[qi], StoneHaulSurvey.QuarrySize);
+                        for (int ti = 0; ti < cluster.Tethers.Count; ti++)
+                            excludeBuilding(cluster.Tethers[ti], StoneHaulSurvey.TetherSize);
+                        changed = true;
+                    }
+                }
+                if (!changed) break;
+
+                int dLx0 = Math.Max(2, minX - 6 - win.X0), dLx1 = Math.Min(win.W - 3, maxX + 6 - win.X0);
+                int dLy0 = Math.Max(2, minY - 6 - win.Y0), dLy1 = Math.Min(win.H - 3, maxY + 6 - win.Y0);
+                for (int ly = dLy0; ly <= dLy1; ly++)
+                {
+                    int ro = ly * win.W;
+                    for (int lx = dLx0; lx <= dLx1; lx++)
+                    {
+                        int i = ro + lx;
+                        if (excludedMask != null && excludedMask[i] != 0) continue;
+                        if ((scratch.TerrainFlags[i] & CastlePlanScratch.FlagBarrier) == 0 &&
+                            (scratch.SourceMask[i] != 0 || (r3Dom[i] != 0 && r3OpenMargin6[i] == 0)))
+                            scratch.DomainMask[i] = 1;
+                    }
+                }
+                for (int i = 0; i < tiles; i++)
+                {
+                    if (scratch.SourceMask[i] != 0)
+                    {
+                        scratch.DomainMask[i] = 1;
+                        scratch.ProtectedMask[i] = 1;
+                    }
+                }
+                scratch.SolveMinCut(win.W, win.H, 2, 0, 0, win.LushMap, scratch.SourceMask, scratch.DomainMask, scratch.R2Mask);
+                scratch.CleanInterior(win.W, win.H, scratch.R2Mask, scratch.ProtectedMask, keepSeeds, seedCount);
+            }
+        }
 
         private static byte[] ComputeMineralHaulCorridors(CastlePlanScratch scratch, MinCutWindow win,
             List<Building> keeps, IList<Building> buildings, HashSet<int> owners,
@@ -1413,6 +1753,14 @@ namespace Crusader.Game
                         }
                     }
             }
+            var coreSourceMask = new byte[tiles];
+            Buffer.BlockCopy(scratch.SourceMask, 0, coreSourceMask, 0, tiles);
+            var srcNear12 = new byte[tiles];
+            scratch.DilateMask(win.W, win.H, coreSourceMask, Ring2QuarrySourceProximity, srcNear12);
+            var quarryClusters = BuildQuarryTetherClusters(buildings, owners);
+            ApplyPreSolveQuarryTetherCoEnclosure(quarryClusters, scratch, win, coreSourceMask, srcNear12,
+                r3Dom, keeps, mapSize, ref minX, ref maxX, ref minY, ref maxY);
+
             int dLx0 = Math.Max(2, minX - 6 - win.X0), dLx1 = Math.Min(win.W - 3, maxX + 6 - win.X0);
             int dLy0 = Math.Max(2, minY - 6 - win.Y0), dLy1 = Math.Min(win.H - 3, maxY + 6 - win.Y0);
             for (int ly = dLy0; ly <= dLy1; ly++)
@@ -1434,7 +1782,7 @@ namespace Crusader.Game
             for (int i = 0; i < tiles; i++)
                 if (r1Int[i] != 0 || scratch.SourceMask[i] != 0) scratch.ProtectedMask[i] = 1;
 
-            // Solve 2x2 Dinic (alpha=0) -> CleanInterior -> ExtractContour (0 ford walls!)
+            // Solve 2x2 Dinic (alpha=0) -> CleanInterior -> quarry+tether same-side enforcement -> ExtractContour (0 ford walls!)
             scratch.SolveMinCut(win.W, win.H, 2, 0, 0, win.LushMap, scratch.SourceMask, scratch.DomainMask, scratch.R2Mask);
             var keepSeeds = new int[keeps.Count];
             int seedCount = 0;
@@ -1446,6 +1794,8 @@ namespace Crusader.Game
                 if (si >= 0) keepSeeds[seedCount++] = si;
             }
             scratch.CleanInterior(win.W, win.H, scratch.R2Mask, scratch.ProtectedMask, keepSeeds, seedCount);
+            EnforcePostSolveQuarryTetherSameSide(quarryClusters, scratch, win, coreSourceMask, srcNear12,
+                r3Dom, r3OpenMargin6, keeps, mapSize, keepSeeds, seedCount, ref minX, ref maxX, ref minY, ref maxY);
 
             int builtCount, naturalCount;
             scratch.ExtractContour(win.W, win.H, scratch.R2Mask, out builtCount, out naturalCount);

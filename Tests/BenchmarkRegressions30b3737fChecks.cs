@@ -197,6 +197,7 @@ public sealed unsafe partial class Captain
         set("moatTerrain", read);
         set("resourceTerrain", read);
         set("counts", new Dictionary<int, int>());
+        set("frontierRoster", new Dictionary<int, int>());
         set("trials", new Dictionary<int, int>());
         set("lastTrial", new Dictionary<int, int>());
         set("events", new List<object>());
@@ -397,6 +398,7 @@ public sealed unsafe partial class Captain
         cap.shared = sr2;
         cap.ringStage = 2;
         cap.peaceActive = false;
+        cap.frontierRoster[Crossbowman] = 40; // >= 35 wartime Ring 2 army stability gate (Wave 2.7)
         cap.counts[Market] = 1;
         cap.counts[StoneBarracks] = 1;
         cap.counts[Armoury] = 1;

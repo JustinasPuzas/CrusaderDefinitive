@@ -243,23 +243,12 @@ public sealed unsafe partial class Captain
             WallCoursePassage(x,y);
     }
 
-    private bool CrenelCourseClear(int x,int y,List<Building> sites,TeamEnclosure ownerRing)
+    private bool CrenelSiteGroundClear(int x,int y,List<Building> sites,TeamEnclosure ownerRing)
     {
         if(!GameWorld.ContainsCoordinate(x,y) || FrontierMoatGroundReserved(x,y) || FrontierResourceReserved(x,y))return false;
         if(ownerRing!=null && ownerRing.IsDividerExclusion(x,y))return false;
-        if(ownerRing!=null && ownerRing.HasPlannedWallBelt) {
-            if(ownerRing.WallBeltRoleAt(x,y)!=CastlePlanScratch.RoleCrenel)return false;
-            bool hasPlannedC3=false,hasBuiltC3=false;
-            int[] dxs={-1,1,0,0},dys={0,0,-1,1};
-            for(int d=0;d<4;d++) {
-                int nx=x+dxs[d],ny=y+dys[d];
-                if(ownerRing.WallBeltRoleAt(nx,ny)==CastlePlanScratch.RoleCourse3) {
-                    hasPlannedC3=true;
-                    if(FriendlyCourse(nx,ny))hasBuiltC3=true;
-                }
-            }
-            if(hasPlannedC3 && !hasBuiltC3)return false;
-        }
+        if(ownerRing!=null && ownerRing.HasPlannedWallBelt &&
+            ownerRing.WallBeltRoleAt(x,y)!=CastlePlanScratch.RoleCrenel)return false;
         if(AdjacentToLookoutTower(x,y,sites))return false;
         int w=GameWorld.NativeWidth;
         if(InnerLayer!=null && InnerLayer.Ring1Info!=null &&
@@ -271,7 +260,6 @@ public sealed unsafe partial class Captain
             (tile.logic_layer&(MoatFlag|PlannedMoatFlag|TeamEnclosure.UnbuildableTerrainMask))!=0 ||
             tile.town_iron>0 || tile.town_stone_value>0 ||
             !IsOasisTileAllowedForDefense(x,y,tile,castleTerrain,sites))return false;
-        if(!HasCrenelSupportNeighbor(x,y,sites))return false;
         foreach(var post in MoatMasonry()) {
             if(IsStoneGateMapper(post.Mapper) && NearGateRoad(x,y,post.X,post.Y,post.Mapper==GateEastWestMapper || post.Mapper==LargeGateEastWestMapper))return false;
             if(post.Mapper==StairMapper && x>=Math.Min(post.X,post.EndX)-2 && x<=Math.Max(post.X,post.EndX)+2 &&
@@ -279,6 +267,24 @@ public sealed unsafe partial class Captain
         }
         return !sites.Any(b=>!TeamEnclosure.Gate(b.Type) && !TeamEnclosure.Tower(b.Type) && SupportDistance(x,y,b.X+2,b.Y+2)<=4) &&
             WallCoursePassage(x,y);
+    }
+
+    private bool CrenelCourseClear(int x,int y,List<Building> sites,TeamEnclosure ownerRing)
+    {
+        if(!CrenelSiteGroundClear(x,y,sites,ownerRing))return false;
+        if(ownerRing!=null && ownerRing.HasPlannedWallBelt) {
+            bool hasPlannedC3=false,hasBuiltC3=false;
+            int[] dxs={-1,1,0,0},dys={0,0,-1,1};
+            for(int d=0;d<4;d++) {
+                int nx=x+dxs[d],ny=y+dys[d];
+                if(ownerRing.WallBeltRoleAt(nx,ny)==CastlePlanScratch.RoleCourse3) {
+                    hasPlannedC3=true;
+                    if(FriendlyCourse(nx,ny))hasBuiltC3=true;
+                }
+            }
+            if(hasPlannedC3 && !hasBuiltC3)return false;
+        }
+        return HasCrenelSupportNeighbor(x,y,sites);
     }
 
     private static bool NearGateRoad(int x,int y,int gx,int gy,bool eastWest)
@@ -380,23 +386,28 @@ public sealed unsafe partial class Captain
         return enemyArmy;
     }
 
+    private void ObservePendingWallCourse(int tick)
+    {
+        if(pendingWallCourse==null || castleTerrain==null)return;
+        int w=GameWorld.NativeWidth;
+        var tile=castleTerrain(pendingWallCourse.X,pendingWallCourse.Y);
+        if(pendingWallCourse.Mapper==CrenelMapper) {
+            if(OwnCrenel(tile,seat) && ObservedCrenelCourses.Add(pendingWallCourse.X*w+pendingWallCourse.Y))
+                Log(tick,"Crenellated battlement (CRENAL=26) placed at "+pendingWallCourse.X+","+pendingWallCourse.Y+".");
+        } else if(OwnWall(tile,seat) && observedWallCourses!=null && observedWallCourses.Add(pendingWallCourse.X*w+pendingWallCourse.Y)) {
+            Log(tick,(pendingTowerScreen?"Tower protective wall course ":"Wall widened to ")+pendingWallDepth+
+                (pendingTowerScreen?" at ":" tiles at ")+pendingWallCourse.X+","+pendingWallCourse.Y+".");
+        }
+        pendingWallCourse=null;
+        pendingTowerScreen=false;
+    }
+
     private bool WidenFrontierWall(int tick,E.PlayStateReturnData* hud,List<Building> sites)
     {
         if(frontierName==null || curtain==null || drawing!=null || tick<nextWidthSurvey || IsPeaceEcoBoom(hud))return false;
         nextWidthSurvey=tick+240;
         int w=GameWorld.NativeWidth;
-        if(pendingWallCourse!=null) {
-            var tile=castleTerrain(pendingWallCourse.X,pendingWallCourse.Y);
-            if(pendingWallCourse.Mapper==CrenelMapper) {
-                if(OwnCrenel(tile,seat) && ObservedCrenelCourses.Add(pendingWallCourse.X*w+pendingWallCourse.Y))
-                    Log(tick,"Crenellated battlement (CRENAL=26) placed at "+pendingWallCourse.X+","+pendingWallCourse.Y+".");
-            } else if(OwnWall(tile,seat) && observedWallCourses.Add(pendingWallCourse.X*w+pendingWallCourse.Y)) {
-                Log(tick,(pendingTowerScreen?"Tower protective wall course ":"Wall widened to ")+pendingWallDepth+
-                    (pendingTowerScreen?" at ":" tiles at ")+pendingWallCourse.X+","+pendingWallCourse.Y+".");
-            }
-            pendingWallCourse=null;
-            pendingTowerScreen=false;
-        }
+        ObservePendingWallCourse(tick);
         int stone=hud->resources[GoodStone];
         int ownArmy=CountFrontierCombatTroops(hud);
         if(ownArmy==0 && observedOwnTroops!=null && observedOwnTroops.Count>0) {

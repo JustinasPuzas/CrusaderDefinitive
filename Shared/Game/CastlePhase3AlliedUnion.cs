@@ -893,6 +893,14 @@ namespace Crusader.Game
                 if (dg.Y + 10 > maxY) maxY = dg.Y + 10;
             }
 
+            var coreSourceMask = new byte[tiles];
+            Buffer.BlockCopy(scratch.SourceMask, 0, coreSourceMask, 0, tiles);
+            var srcNear12 = new byte[tiles];
+            scratch.DilateMask(win.W, win.H, coreSourceMask, Ring2QuarrySourceProximity, srcNear12);
+            var quarryClusters = BuildQuarryTetherClusters(buildings, owners);
+            ApplyPreSolveQuarryTetherCoEnclosure(quarryClusters, scratch, win, coreSourceMask, srcNear12,
+                r3Dom, orderedKeeps, mapSize, ref minX, ref maxX, ref minY, ref maxY);
+
             int dLx0 = Math.Max(2, minX - 6 - win.X0), dLx1 = Math.Min(win.W - 3, maxX + 6 - win.X0);
             int dLy0 = Math.Max(2, minY - 6 - win.Y0), dLy1 = Math.Min(win.H - 3, maxY + 6 - win.Y0);
             for (int ly = dLy0; ly <= dLy1; ly++)
@@ -914,7 +922,7 @@ namespace Crusader.Game
             for (int i = 0; i < tiles; i++)
                 if (allR1Int[i] != 0 || scratch.SourceMask[i] != 0) scratch.ProtectedMask[i] = 1;
 
-            // Solve ONE fused union 2x2 Dinic (alpha=0) -> CleanInterior -> ExtractContour (0 ford walls!)
+            // Solve ONE fused union 2x2 Dinic (alpha=0) -> CleanInterior -> quarry+tether same-side enforcement -> ExtractContour (0 ford walls!)
             scratch.SolveMinCut(win.W, win.H, 2, 0, 0, win.LushMap, scratch.SourceMask, scratch.DomainMask, scratch.R2Mask);
             var keepSeeds = new int[orderedKeeps.Count];
             int seedCount = 0;
@@ -924,6 +932,8 @@ namespace Crusader.Game
                 if (si >= 0) keepSeeds[seedCount++] = si;
             }
             scratch.CleanInterior(win.W, win.H, scratch.R2Mask, scratch.ProtectedMask, keepSeeds, seedCount);
+            EnforcePostSolveQuarryTetherSameSide(quarryClusters, scratch, win, coreSourceMask, srcNear12,
+                r3Dom, r3OpenMargin6, orderedKeeps, mapSize, keepSeeds, seedCount, ref minX, ref maxX, ref minY, ref maxY);
 
             int builtCount, naturalCount;
             scratch.ExtractContour(win.W, win.H, scratch.R2Mask, out builtCount, out naturalCount);
