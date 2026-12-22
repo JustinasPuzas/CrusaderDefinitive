@@ -1052,6 +1052,7 @@ public sealed unsafe partial class Captain
             }
         };
         standUpRing(gCap.shared);
+        gCap.frontierRoster[Crossbowman] = 40; // >= 35 wartime Ring 2 army stability gate (Wave 2.7)
         var gHud = default(E.PlayStateReturnData);
         gHud.game_time = 20000; gHud.gold = 2500; gHud.total_food = 100; gHud.resources[GoodStone] = 120;
         gCap.nextGrowthSurvey = 0;

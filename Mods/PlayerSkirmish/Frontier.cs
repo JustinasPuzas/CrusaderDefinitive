@@ -116,6 +116,8 @@ public sealed unsafe partial class Captain
     {
         if(frontierName==null || hud==null || IsPeaceEcoBoom(hud) || shared==null ||
             ringStage<1 || ringStage>=3 || hud->total_food<20 || hud->gold<110)return false;
+        if(ringStage==1 && !(alliedLords!=null && alliedLords.Count>0) && IsRing2AdoptionThrottled(hud,false))
+            return false;
         if(hud->resources[GoodStone]>=40)return true;
         // Close allied pairs on Ring 1 (e.g. MP-Two Falls) can survey Shared Allied Union Ring 2
         // once Ring 1 seals (or after peace ends) using the 8-stone / 320-gold Ring 2 threshold.
@@ -229,6 +231,7 @@ public sealed unsafe partial class Captain
             return;
         }
         if(!unionStage2Ready && !shared.IsClosed(buildings,read))return;
+        if(ringStage==1 && !unionStage2Ready && IsRing2AdoptionThrottled(hud,false))return;
         if(hud->resources[GoodStone]<8 && hud->gold<320) return;
         var enemyKeep=buildings.Where(b=>IsKeep(b.Type) && Opposes(b.Owner))
             .OrderBy(b=>unionCluster.Min(k=>Math.Max(Math.Abs(k.X-b.X),Math.Abs(k.Y-b.Y)))).ThenBy(b=>b.Owner).FirstOrDefault();

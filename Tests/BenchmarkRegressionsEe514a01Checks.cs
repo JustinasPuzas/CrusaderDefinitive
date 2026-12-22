@@ -446,6 +446,7 @@ public sealed unsafe partial class Captain
             cap.shared = r2;
             cap.ringStage = 2;
             cap.peaceActive = false;
+            cap.frontierRoster[Crossbowman] = 40; // >= 35 wartime Ring 2 army stability gate (Wave 2.7)
             cap.counts[Market] = 1;
             cap.counts[StoneBarracks] = 1;
             cap.counts[Armoury] = 1;
@@ -526,6 +527,7 @@ public sealed unsafe partial class Captain
             cap.shared = r2;
             cap.ringStage = 2;
             cap.peaceActive = false;
+            cap.frontierRoster[Crossbowman] = 40; // >= 35 wartime Ring 2 army stability gate (Wave 2.7)
             cap.counts[Market] = 1;
             cap.counts[StoneBarracks] = 1;
             cap.RefreshCurtain();
@@ -625,7 +627,7 @@ public sealed unsafe partial class Captain
             cap.previousPerimeters.Add(r1);
             cap.shared = r2;
             cap.ringStage = 2;
-            cap.peaceActive = false;
+            cap.peaceActive = true; // Peacetime Ring 2: tests 28 stone (< 35 SquareTower) release without wartime 30-stone reserve (Wave 2.7)
             cap.counts[Market] = 1; cap.counts[StoneBarracks] = 1; cap.counts[Armoury] = 1;
             cap.RefreshCurtain();
 
@@ -699,6 +701,7 @@ public sealed unsafe partial class Captain
             cap.shared = r2;
             cap.ringStage = 2;
             cap.peaceActive = false;
+            cap.frontierRoster[Crossbowman] = 40; // >= 35 wartime Ring 2 army stability gate (Wave 2.7)
             cap.counts[Market] = 1; cap.counts[StoneBarracks] = 1;
             cap.RefreshCurtain();
             var localG2 = cap.curtain.First(c => IsStoneGateMapper(c.Mapper) && c.X == g2Site.X && c.Y == g2Site.Y);
